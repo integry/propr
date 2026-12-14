@@ -80,8 +80,11 @@ Each runner infers how many runs it can hold, and the operator can set a lower `
 | Docker | The CPUs and memory `docker info` reports, divided by the per-run limits (`AGENT_CONTAINER_CPU_LIMIT`, `AGENT_CONTAINER_MEMORY_LIMIT`); the lower of the two, and at least one. Without `AGENT_CONTAINER_CPU_LIMIT` the per-run CPU limit is the one containers are launched with, the worker's CPUs up to four, not the daemon's. On Docker Desktop these are the CPUs and memory assigned to its Linux VM, not the Mac's totals. Read once and refreshed every five minutes; a failed read keeps the last one, and with no reading the runner infers no limit. |
 | Sprites | The task pool size: the Settings override (Redis), else `PROPR_SPRITES_MAX` or the default, within `PROPR_SPRITES_TOKEN_MAX` less the login Sprite. |
 | Fly Machines | `PROPR_FLY_MACHINES_MAX`; unlimited without it. |
+| Remote runner (`remote`) | The CPUs and memory the runner's Docker engine reports (in its `capabilities`), divided by the per-run limits as for Docker, and at least one. It is cached for a minute. While the runner is not connected, its last report stands; before any report, nothing is inferred. A runner refused for its protocol version infers 0. |
+| Ephemeral runner (`ephemeral`) | 1: a disposable runner accepts exactly one run. |
+| Provider-backed runner (`plugin`) | `maxMachines` × `runsPerMachine` (one run per machine on an `ephemeral` provider). The machines themselves are bounded separately: by `maxMachines` per runner and by `PROPR_PROVIDER_MACHINES_MAX` (default 10) for every provider runner together. |
 
-`PROPR_FLY_MACHINES_MAX` also seeds the operator limit of the built-in `fly-machines` runner. Each runtime reports its inference through `AgentRuntime.capacity()`, with its source and, where known, the provider-side usage counted beside admitted runs.
+`PROPR_FLY_MACHINES_MAX` also seeds the operator limit of the built-in `fly-machines` runner. Set a runner's operator limit with `propr runner limit <id> <n|none>` or **Settings > Runners > Set limit**. `propr admission` and **Settings > Runners** show the inferred, operator and effective limits side by side. See [Operate runners](./runner-operations.md#scaling-limits). Each runtime reports its inference through `AgentRuntime.capacity()`, with its source and, where known, the provider-side usage counted beside admitted runs.
 
 - **No drain.** Like per-agent ceilings, runner limits are outside the fenced admission identity: an operator change (or a new `docker info` reading) applies to the next acquire, including those of runs already waiting.
 - **Lowering** a limit below the number of running runs stops none of them. The runner admits nothing new until its count is under the limit.
@@ -115,6 +118,10 @@ For an upgrade across a boundary (and for rollback):
 4. Deploy the target version to every execution process with matching limits, generation and per-agent policy, then restart and resume intake. The first admission checks emptiness and initializes the new identity. Under `runners-v1` and `runners-v2`, each runner's first admission also checks that runner's emptiness and registers its identity (a runner already registered keeps its entry). Confirm capacity reports show `current`. Keep incompatible old processes stopped: their acquire and recovery calls will be refused after initialization.
 
 The stopped interval is required because legacy release has no configuration check, and a process already holding a recovery result could resume after a reset. Checking Redis and runner emptiness while processes can still mutate either system does not close that avoidable window. Redis and the runners do not offer a shared atomic operation; the procedure relies on quiescing all execution processes before resetting the configuration.
+
+### Runner protocol version
+
+The runner protocol between the instance and `propr runner` processes is versioned separately from admission (currently v2: `RUNNER_PROTOCOL_VERSION`). An instance refuses a runner whose version it does not support, and a refused runner infers a limit of 0, so nothing is admitted on it. Crossing a runner protocol version takes the same kind of drain on the runners: disable them and wait for their runs to finish, upgrade the instance, install the matching CLI on every runner and restart it. See [Upgrade the runner process](./runner-operations.md#upgrade-the-runner-process). The coordinated drain for the admission protocol change (`nested-v1` to `runners-v2`) is described above and in the release notes.
 
 ### Changing a runner's endpoint
 

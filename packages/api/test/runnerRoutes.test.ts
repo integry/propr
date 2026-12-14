@@ -250,7 +250,7 @@ describe('runner routes', () => {
             assert.equal(body.join.token, body.enrolment.token);
             assert.equal(body.join.expiresAt, body.enrolment.expiresAt);
             assert.equal(body.join.instanceUrl, 'https://propr.example');
-            assert.equal(body.join.command, `propr runner join 'https://propr.example' --token '${body.enrolment.token}' && propr runner install`);
+            assert.equal(body.join.command, `propr runner join 'https://propr.example' --token '${body.enrolment.token}' --no-connect && propr runner install`);
             assert.match(body.join.sshCommand, /^ssh ci@build-box '/);
 
             const enrolled = responseRecorder();

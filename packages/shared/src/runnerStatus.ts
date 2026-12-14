@@ -170,7 +170,7 @@ export interface RunnerJoinInstructions {
     token: string;
     expiresAt: string;
     instanceUrl: string;
-    /** `propr runner join <url> --token <token> && propr runner install`. */
+    /** `propr runner join <url> --token <token> --no-connect && propr runner install`. */
     command: string;
     /** The same command run on `user@host` over SSH; `<user@host>` is a placeholder unless `sshTarget` was given. */
     sshCommand: string;

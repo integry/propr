@@ -342,7 +342,7 @@ export async function runRunnerToken(id: string, options: RunnerTokenOptions, de
     } else {
       console.log("");
       console.log("On the machine, run (the instance has no public URL configured; set API_PUBLIC_URL for the full command):");
-      console.log(`  propr runner join <instance url> --token ${result.enrolment.token} && propr runner install`);
+      console.log(`  propr runner join <instance url> --token ${result.enrolment.token} --no-connect && propr runner install`);
     }
     return 0;
   } catch (error) {

@@ -83,8 +83,8 @@ test('a run interrupted before its agent starts gives the Sprite back', { timeou
     // The launch is sent but the agent never reports that it spawned: a pause just before `agy` starts.
     provider.setup = sprite => { sprite.pendingSpawn = true; };
     const run = runtime.start(spec);
-    while (!provider.created[0]) await new Promise(resolve => setTimeout(resolve, 5));
-    await provider.created[0].launched.promise;
+    // The launch session exists (inert behind its start gate); `launched` resolves only once the agent starts, which it never does here.
+    while (!provider.created[0]?.launches.length) await new Promise(resolve => setTimeout(resolve, 5));
     run.interrupt!();
     await assert.rejects(run.wait(), AgentRunInterruptedBeforeStartError);
     await assertReleased();

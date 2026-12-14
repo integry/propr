@@ -372,10 +372,10 @@ export class RunnerStatusService {
 /** The join command and its SSH form for a one-time enrolment token. */
 export function runnerJoinInstructions(token: string, expiresAt: string, instanceUrl: string, sshTarget?: string): RunnerJoinInstructions {
     const quoted = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-    const command = `propr runner join ${quoted(instanceUrl)} --token ${quoted(token)} && propr runner install`;
+    const command = `propr runner join ${quoted(instanceUrl)} --token ${quoted(token)} --no-connect && propr runner install`;
     const target = sshTarget?.trim() && /^[A-Za-z0-9._@:-]+$/.test(sshTarget.trim()) ? sshTarget.trim() : '<user@host>';
-    // Over SSH the token travels in the environment of the remote command, not on its process list.
-    const remote = `${RUNNER_JOIN_TOKEN_ENV}=${quoted(token)} propr runner join ${quoted(instanceUrl)} && propr runner install`;
+    // Keep the token out of the runner argv. The SSH command itself still contains it.
+    const remote = `${RUNNER_JOIN_TOKEN_ENV}=${quoted(token)} propr runner join ${quoted(instanceUrl)} --no-connect && propr runner install`;
     return { token, expiresAt, instanceUrl, command, sshCommand: `ssh ${target} ${quoted(remote)}` };
 }
 

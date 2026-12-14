@@ -257,8 +257,8 @@ test('a remote runner gets a definition once, and the connection test reports th
 
 test('join instructions carry the token in the command and in the SSH form', () => {
     const join = runnerJoinInstructions('prre_x.secret', '2026-12-13T13:00:00.000Z', 'https://propr.example.com', 'ops@build-1');
-    assert.equal(join.command, "propr runner join 'https://propr.example.com' --token 'prre_x.secret' && propr runner install");
-    assert.equal(join.sshCommand, `ssh ops@build-1 'PROPR_RUNNER_TOKEN='\\''prre_x.secret'\\'' propr runner join '\\''https://propr.example.com'\\'' && propr runner install'`);
+    assert.equal(join.command, "propr runner join 'https://propr.example.com' --token 'prre_x.secret' --no-connect && propr runner install");
+    assert.equal(join.sshCommand, `ssh ops@build-1 'PROPR_RUNNER_TOKEN='\\''prre_x.secret'\\'' propr runner join '\\''https://propr.example.com'\\'' --no-connect && propr runner install'`);
     assert.match(runnerJoinInstructions('t', 'e', 'https://x', 'bad target; rm').sshCommand, /^ssh <user@host> /, 'an unsafe target is not interpolated');
 });
 

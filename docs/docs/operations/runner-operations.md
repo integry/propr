@@ -1,0 +1,290 @@
+---
+sidebar_label: "Operate runners"
+title: "Operate runners"
+description: "Add a runner by join command or over SSH on Linux and macOS, add provider-backed runners, set scaling limits, rates and cost, revoke, upgrade, recover after a crash and clean up machines a provider left behind."
+---
+# Operate runners
+
+This guide covers the operator's tasks for runners: adding them, sizing them,
+pricing them, and keeping them healthy. For how runners work, see
+[Runner architecture](../architecture/runners.md). For the Settings page,
+`propr runner` and the MCP tools, see [Manage and observe runners](./runners.md).
+
+## Before you start
+
+- **Supported hosts.**
+  - **Linux `amd64`** with Docker Engine is native and recommended.
+  - **Apple Silicon macOS** with Docker Desktop runs the Linux `amd64` agent
+    image under emulation. The runner is shown as emulated, and runs are
+    slower.
+  - Native `arm64` images are **not available yet**.
+- **On the runner machine.** Install Docker and the ProPR CLI
+  (`npm install -g propr-cli`, Node.js 22 or newer). The account that runs the
+  runner must be able to run `docker info` without `sudo`. The machine needs
+  outbound HTTPS to the instance and to the registry that serves the agent
+  image. It needs no inbound ports.
+- **On the instance.**
+  - **Agent-run admission.** A runner preference list needs admission:
+    `PROPR_AGENT_RUN_LIMIT` with `PROPR_INSTANCE_ID`, or the Hosted
+    entitlement.
+  - **An address runners reach.** Runners dial `API_PUBLIC_URL`, or
+    `PROPR_RUNNER_INSTANCE_URL` when it is set. The address must reach the API
+    and forward WebSocket upgrades on `/api/runners/connect`. A hosted UI
+    tunnel URL works.
+  - **The agent image by digest.** Set
+    `PROPR_REMOTE_RUNNER_IMAGE=<registry>/<name>@sha256:<digest>` on the API
+    and workers, or in the runner's settings. The runner pulls exactly that
+    image. A tag is refused.
+  - **ProPR MCP.** Runs reach ProPR MCP through the runner's loopback forward
+    unless a public MCP URL is configured. `PROPR_INTERNAL_API_URL` must then be
+    a plain `http://` URL on a loopback, private or internal address.
+
+## Add a runner with the join command
+
+1. In **Settings > Runners**, choose **Add remote runner**, or run
+   `propr runner add <name> [--label gpu]`. The instance creates the runner
+   and a `remote` definition with the same id, then shows the join command
+   with a one-time token. The token is shown once. It expires after an hour
+   unless you choose another lifetime with `--expires-in`, up to 24 hours.
+2. On the runner machine, run the join command as the account that will run
+   the runner:
+
+   ```bash
+   propr runner join 'https://propr.example.com' --token 'prre_<id>.<secret>' --no-connect && propr runner install
+   ```
+
+   `join` generates the runner's key, enrols, pins the instance's host key,
+   pulls and probes the agent image, and checks whether it can enforce
+   restricted networking. It prints, for example, `Restricted network
+   enforced through the egress proxy.` With `--no-connect` it then exits;
+   without that flag it stays connected in the foreground and the shell
+   never reaches `install` during normal operation.
+   `install` writes a service definition and prints the commands that start
+   it.
+3. Start the service with the printed commands (see below), then check:
+   - `propr runner status` on the runner shows it connected;
+   - `propr runner list` on your workstation shows `connected`, and its health
+     is `ok`;
+   - **Test connection** in Settings shows the image ready, and `emulated` on
+     a Mac.
+4. Add the runner to an agent: choose its runners and their order in the agent
+   editor.
+
+If the token expired or was lost before the machine joined, issue a new one
+with **New join token** or `propr runner token <id>`. The old token stops
+working.
+
+### Linux (systemd)
+
+`propr runner install` writes a **user** unit to
+`~/.config/systemd/user/propr-runner.service` and prints:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now propr-runner.service
+loginctl enable-linger "$USER"   # start at boot, before anyone logs in
+```
+
+For a system unit in `/etc/systemd/system`, use
+`sudo propr runner install --system --user <account>`, then
+`sudo systemctl daemon-reload && sudo systemctl enable --now propr-runner.service`.
+Logs: `journalctl --user -u propr-runner -f`, or without `--user` for a
+system unit.
+
+### macOS (launchd)
+
+Docker Desktop runs in the user's session, so the runner is a **launchd user
+agent**, not a daemon.
+
+1. In Docker Desktop, open **Settings > General** and turn on **Use Rosetta
+   for x86_64/amd64 emulation on Apple Silicon**, or keep the default QEMU.
+   Apply and restart Docker Desktop.
+2. Run the join command. `install` writes
+   `~/Library/LaunchAgents/dev.propr.runner.plist` and prints:
+
+   ```bash
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.propr.runner.plist
+   launchctl kickstart -k gui/$(id -u)/dev.propr.runner
+   ```
+
+3. Logs go to `~/Library/Logs/propr-runner.log`.
+
+The agent starts at login and restarts when the process fails. A refused
+runner (revoked, or its key no longer accepted) exits with status 0 under
+launchd, so launchd does not restart it endlessly. When the Mac sleeps, the
+runner notices the wall-clock jump on wake, drops the stale session and
+reconnects at once. Runs whose lease lapsed during sleep are removed and
+reported when it reconnects. To keep a Mac runner available, keep it awake
+(**System Settings > Battery > Options > Prevent automatic sleeping when the
+display is off** on power), and keep the user logged in.
+
+## Add a runner over SSH
+
+When you can reach the machine over SSH, bootstrap it from your workstation.
+
+- **Join over SSH.** Use `propr runner add <name> --ssh user@host`, or
+  `propr runner token <id> --ssh user@host` for an existing runner. Either
+  prints a ready-to-run command:
+
+  ```bash
+  ssh user@host 'PROPR_RUNNER_TOKEN='\''prre_…'\'' propr runner join '\''https://propr.example.com'\'' --no-connect && propr runner install'
+  ```
+
+  The runner reads the token from its environment, but the SSH command
+  itself contains it. Treat both printed commands as secrets: they can
+  appear in process arguments and shell history. Then run the printed service commands over the same SSH connection,
+  for example `ssh user@host 'systemctl --user enable --now propr-runner.service && loginctl enable-linger $USER'`.
+  The runner then dials out like any joined runner: SSH is only the bootstrap.
+- **macOS over SSH.** `launchctl bootstrap gui/<uid>` needs the user's GUI
+  session, so the user must be logged in at the Mac. A non-interactive SSH
+  session also lacks Homebrew and Docker Desktop on `PATH`. Prefix the
+  command with `PATH=/opt/homebrew/bin:/usr/local/bin:$PATH`.
+- **Driving a runner directly over SSH.** `ssh user@host propr runner run --transport stdio`
+  speaks the runner protocol on the SSH session's stdin and stdout. ProPR's
+  live acceptance suite (`test/remoteRunner.live.test.ts`) uses this to test
+  a host before it joins.
+
+## Add a provider-backed runner
+
+A provider plugin starts machines on demand and destroys them when idle.
+
+1. Install the plugin on the **Plugins** page, approve `runners.provision`,
+   enter its connection (for example the Hetzner API token or a Fly deploy
+   token) and enable it. See [Hetzner Cloud](../plugins/hetzner-cloud.md) and
+   [Fly Machines](../plugins/fly-machines.md).
+2. Choose **Add provider runner** in **Settings > Runners**, pick the provider,
+   and fill in its settings and the scaling limits. Or use the CLI:
+
+   ```bash
+   propr runner add cloud --provider hetzner-cloud/server --max-machines 4 \
+     --runs-per-machine 2 --idle-seconds 900 --setting location=fsn1 --setting serverType=cx42
+   ```
+
+3. Add the runner to an agent. The first waiting run starts a machine, and the
+   Runners page shows it `provisioning`, `starting`, `ready` once its runner
+   joined, then `destroying` and `destroyed`.
+
+Machines reach the instance at `PROPR_RUNNER_INSTANCE_URL`, or `API_PUBLIC_URL`
+when that is unset.
+
+## Scaling limits
+
+The built-in `docker`, `sprites` and `fly-machines` entries are read-only.
+Use an operator-defined runner of the same kind for a custom limit.
+
+| Setting | Where | Effect |
+| --- | --- | --- |
+| Operator limit | `propr runner limit <id> <n>` (or `none`), **Set limit** | Concurrent runs on the runner. The effective limit is the lower of this and the inferred limit. It applies to the next admission without a drain, and lowering it stops no running run. |
+| Inferred limit | Reported by the runner | Remote runner: the engine's CPUs and memory divided by `AGENT_CONTAINER_CPU_LIMIT` and `AGENT_CONTAINER_MEMORY_LIMIT`. Ephemeral: 1. Provider: `maxMachines × runsPerMachine`. |
+| `maxMachines` | Provider runner | Hard cap on machines at once, 1–100. This is your spend guard. |
+| `minWarm` | Provider runner | Host machines kept running while idle (default 0). |
+| `runsPerMachine` | Provider runner (host mode) | Runs one machine holds at once (default 2). Ephemeral providers always hold 1. |
+| `idleSeconds` | Provider runner | Idle time before a host machine above `minWarm` is destroyed (default 600). |
+| `joinTimeoutSeconds` | Provider runner | Time a new machine has to join before it is destroyed (default 600). |
+| `PROPR_PROVIDER_MACHINES_MAX` | Worker environment | Machines of all provider runners together (default 10). |
+| `PROPR_AGENT_RUNNER_SPILL_SECONDS` | Worker environment | How long a run waits on its preferred runner before the next listed runner may take it (default 60, `0` spills at once). |
+| `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` | API environment | How long a runner must be full, with runs waiting, before `at_limit` is raised (default 300). |
+
+`propr admission` shows each runner's effective limit, its running and waiting
+counts, and why launches wait (`runner_limit`, `global_limit`, …). See
+[Agent-run capacity](./agent-run-capacity.md#per-runner-limits).
+
+## Rates and cost
+
+Each run's compute cost is priced at its runner's rate. The source is shown
+with the cost (`costSource`) on the task page, in `propr stats cost` and in
+`get_cost_breakdown`:
+
+| Source | Set by |
+| --- | --- |
+| `runner_rate` | `propr runner rate <id> --per-hour 0.12`, or `--monthly 80` for an owned machine (billed while idle, so its idle cost is reported too), or **Set rate**. |
+| `provider_price` | The provider plugin's price handler, with no operator rate set. Hetzner Cloud prices from its API, converted at the plugin's **USD per EUR** setting. Fly Machines publishes no prices, so it falls through to the next source. |
+| `rate_table` | `PROPR_COMPUTE_RATES`, keyed by runner id, then by kind. For example `{"build-box":{"perHourUsd":0.05},"remote":{"perHourUsd":0.03}}`. |
+| none | No rate is known. The run is shown unpriced; ProPR never guesses. |
+
+`propr runner rate <id> --clear` removes the operator rate, so the provider's
+price or the rate table applies. Prices are list prices: discounts, free
+allowances and taxes are not included.
+
+## Revoke a runner
+
+```bash
+propr runner revoke <id>       # or Settings > Runners > Revoke
+```
+
+Revocation is immediate:
+
+- The runner's state becomes `revoked`, and its session is closed in whichever
+  API process holds it.
+- Every admission holder on the runner is fenced. A run in flight fails on the
+  instance, and its slot is released once the runner removes the run or its
+  lease lapses.
+- The runner's reconnects are refused (close code 4403). The process keeps
+  supervising its runs until their leases lapse and they are removed, then
+  exits with code 78, or 0 under launchd. Its service manager does not restart
+  it.
+- A provider machine whose runner is revoked is destroyed.
+
+If fencing failed (`RUNNER_FENCE_FAILED`), run `revoke` again: it repeats the
+closing and fencing. To reuse the machine, add a new runner and join again
+with a new token, after removing `~/.propr/runner/config.json`.
+
+## Upgrade the runner process
+
+Upgrade the instance and its runners together.
+
+1. **Drain** the runner: run `propr runner disable <id>` and wait until
+   `propr admission` shows nothing running on it. For an upgrade that crosses
+   a runner protocol version (v1 to v2 in this release), drain every runner,
+   because a v1 runner has no capacity for new runs on a v2 worker.
+2. Upgrade the instance (API and every worker).
+3. On each runner machine, install the matching CLI with
+   `npm install -g propr-cli@<version>`, then restart the service:
+   - Linux: `systemctl --user restart propr-runner`;
+   - macOS: `launchctl kickstart -k gui/$(id -u)/dev.propr.runner`.
+4. Run **Test connection**. A runner with the wrong protocol version is
+   refused with a message naming both versions. Then `propr runner enable <id>`.
+
+A restart without a protocol change does not need a drain: the new process
+adopts the running containers by their labels. The service file records the
+paths of Node and the CLI. If Node moved (for example a new `nvm` version),
+run `propr runner install` again.
+
+Provider machines install the CLI version from their settings when they boot
+(`provider.cliVersion` on Hetzner Cloud). New machines get the new version;
+destroy idle ones to roll them over.
+
+## Recover after a crash
+
+| What crashed | What happens | What to do |
+| --- | --- | --- |
+| The runner process | Containers keep running. The restarted process (the service manager restarts it) finds them by label, adopts runs whose lease is still valid, and removes and reports those whose lease lapsed while it was down. A second `propr runner run` started while the first still supervises runs relays through its attach endpoint instead of being refused. | Nothing. Output written while no process was attached is not replayed, and the stream marks the gap. |
+| The runner machine (reboot) | Leases lapse during the outage. On boot, the runner removes the lapsed runs and reports them. The instance fails those runs and frees their slots once removal is confirmed or the leases lapse. | Check that the service started: `propr runner status`. |
+| The network (NAT timeout, Wi-Fi) | The runner reconnects with backoff (1 s doubling to 1 min). Within the grace window, runs continue and missed output is replayed in order. Past it, the run fails and the runner removes it. | Nothing. Raise both grace values together if outages are longer than 3 minutes. |
+| An API process holding sessions | Runners reconnect to another API process. The pending disconnect fence is kept in Redis and carried out by a surviving or restarted API process. | Nothing. |
+| A worker | Holders stop renewing. Recovery removes their executions through the runner, and admission waits with `recovering` until that is confirmed. | Restart the worker. Holders on a runner no process can reach stay `recovering` until it reconnects or is revoked. |
+
+## Clean up machines a provider left behind
+
+The controller destroys orphans by itself: a periodic `list` finds machines
+tagged with this instance that it no longer tracks, and destroys them. A
+failed `destroy` is retried with backoff and raised as a system alert,
+because a surviving machine keeps costing money. To check by hand:
+
+1. **Settings > Runners** lists each provider runner's machines with their
+   state, age and cost so far. `propr runner list --json` shows the same.
+2. Compare with the service:
+   - **Hetzner Cloud:** servers labelled `propr-instance=<hash>` and
+     `propr-plugin=hetzner-cloud`;
+   - **Fly Machines:** `fly machine list -a <app>` with the
+     `propr-instance` metadata.
+3. A machine still present but no longer listed in ProPR is an orphan. Delete
+   it on the service. ProPR never touches machines tagged for another instance
+   or created by hand without its tags.
+4. Before uninstalling a provider plugin, remove its runner definitions, so
+   their machines are destroyed while the plugin can still call `destroy`.
+
+A machine deleted outside ProPR is noticed too. When its runner disconnects,
+the controller asks the service for its status, at most once a minute. A
+machine the service reports gone is dropped, and a new one is started when
+runs wait.

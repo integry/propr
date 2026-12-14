@@ -47,7 +47,7 @@ export interface AddRemoteRunnerResponse {
     token: string;
     expiresAt: string;
     instanceUrl: string;
-    /** `propr runner join <url> --token <token> && propr runner install`, run on the machine. */
+    /** `propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine. */
     command: string;
     /** The same over SSH, with the token in the remote command's environment. */
     sshCommand: string;
@@ -2754,7 +2754,7 @@ export interface RotatedRunnerEnrolmentToken {
     token: string;
     expiresAt: string;
     instanceUrl: string;
-    /** `propr runner join <url> --token <token> && propr runner install`, run on the machine. */
+    /** `propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine. */
     command: string;
     /** The same over SSH, with the token in the remote command's environment. */
     sshCommand: string;

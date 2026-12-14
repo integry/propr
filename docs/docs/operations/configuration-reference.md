@@ -177,6 +177,41 @@ Queue and worker behavior; see [Worker Runtime](../architecture/worker-runtime.m
 | `PROPR_IDLE_SCHEDULED_WAKE` | unset | `external`: your own scheduler (a systemd timer, a cron job) starts the instance at the wake hint file's `nextDueAt`. Without it and without Connect intake, nothing wakes a stopped instance for scheduled work, so any scheduled work (however far off) keeps it running. | Optional. |
 | `PROPR_IDLE_WAKE_HINT_FILE` | `<DATA_DIR>/idle-wake-hint.json` | Where the daemon writes the wake hint (next due time of scheduled work) before an idle exit, for supervisors other than Connect. | Optional. |
 
+## Runners
+
+Runners outside the instance (`propr runner`) and provider-backed runners. See [Runner architecture](../architecture/runners.md) and [Operate runners](./runner-operations.md). A runner preference list needs agent-run admission (`PROPR_AGENT_RUN_LIMIT` with `PROPR_INSTANCE_ID`). `PROPR_RUNNER_SESSION_URL` is listed under [Workers & Queue](#workers--queue).
+
+**Instance (API and workers)**
+
+| Variable | Default (shipped / code) | What it does | Required when |
+|---|---|---|---|
+| `PROPR_AGENT_RUNNER_SPILL_SECONDS` | `60` | How long a run waits on its preferred runner before the next listed runner may admit it, and so on down the list. `0` spills at once. Set on workers. | Optional tuning. |
+| `PROPR_REMOTE_RUNNER_IMAGE` | Unset | The agent image remote runners pull, by digest (`<registry>/<name>@sha256:<digest>`). Named in the enrolment answer, so `propr runner join` probes it. A `remote` runner's settings may name another. A tag is refused. Without it, a run whose own image is a digest reference uses that image; otherwise the run is refused. | Remote runners, unless every run's image is a digest. |
+| `PROPR_RUNNER_INSTANCE_URL` | `API_PUBLIC_URL` | The URL runners and provisioned machines reach this instance at: shown in join commands and passed to provider plugins. It must forward WebSocket upgrades on `/api/runners/connect`. Adding a runner fails with `RUNNER_INSTANCE_URL_UNSET` when neither is set. | When runners reach the instance at another URL than `API_PUBLIC_URL`, or `API_PUBLIC_URL` is unset. |
+| `PROPR_REMOTE_RUNNER_GRACE_MS` | `180000` (3 minutes) | How long a remote run survives a dropped runner connection before it fails; also the run's lease. Keep the runner's `--grace-seconds` no longer than this. A `remote` runner's settings may set it too. | Optional tuning. |
+| `PROPR_RUNNER_MCP_TRANSPORT` | `auto` | How runs on runners reach ProPR MCP. `auto` uses a public MCP URL when one is configured, otherwise the runner's loopback forward. `forward` always uses the forward. The forward relays to `PROPR_INTERNAL_API_URL`, which must then be a plain `http://` URL on a loopback, private or internal address. | Optional. |
+| `PROPR_REMOTE_RUNNER_CATALOG_MCP` | On | `0`, `false`, `off` or `no` stops operator catalog stdio MCP servers on remote runners, for a runner whose agent image lacks them. Also a `remote` runner setting. | Optional. |
+| `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` | `300` | How long a runner must stay full, with launches waiting, before it reports `at_limit` (health alert and the `runner.at_limit` event). Set on the API. | Optional tuning. |
+| `PROPR_PROVIDER_MACHINES_MAX` | `10` | The most machines all provider-backed runners may have at once, on top of each runner's `maxMachines`. `0` allows none. Set on workers. | Optional spend guard. |
+| `PROPR_COMPUTE_RATES` | Unset | JSON rate table pricing runs whose runner has no operator rate or provider price, keyed by runner id, then by runtime kind. For example `{"build-box":{"perHourUsd":0.05},"remote":{"perHourUsd":0.03}}`. Each entry may set `perHourUsd`, `perCpuSecondUsd` and `perGiBHourUsd`. A malformed table is ignored with a warning. See [Compute usage](../architecture/coding-agent-integration.md#compute-usage). | Optional; runs without any rate are left unpriced. |
+
+**Runner definition settings** (`settings` of a runner in **Settings > Runners**, not environment variables)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `PROPR_REMOTE_RUNNER_ID` | The definition's id | On a `remote` definition: the enrolled machine it drives, so several definitions can share one machine. |
+| `PROPR_RUNNER_SERVICE_ALLOWLIST` | Unset | `1` on an `ephemeral` runner whose job service enforces the network allowlist itself. Set the same in the job's environment. |
+| `plugin`, `provider`, `maxMachines`, `minWarm`, `runsPerMachine`, `idleSeconds`, `joinTimeoutSeconds`, `provider.<key>` | `minWarm` 0, `runsPerMachine` 2, `idleSeconds` 600, `joinTimeoutSeconds` 600 | On a `plugin` (provider-backed) definition: the plugin's runner provider, its scaling limits, and its provider settings. |
+
+**Runner machine** (the environment of `propr runner`)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PROPR_RUNNER_HOME` | `~/.propr/runner` | The runner's config directory: its key (`runner-key.pem`), its identity (`config.json`) and its status. Owner-only. `--config-dir` overrides it. |
+| `PROPR_RUNNER_URL` / `PROPR_RUNNER_TOKEN` | Unset | The instance URL and one-time enrolment token `propr runner join` reads when no argument gives them. The SSH form of the join command passes the token this way, but the SSH command itself contains the token and can appear in process arguments or shell history. |
+| `PROPR_RUNNER_EPHEMERAL` | Unset | `1` in a disposable agent image started by a job service: the image runs `propr runner run --ephemeral`, which joins with `PROPR_RUNNER_URL` and `PROPR_RUNNER_TOKEN`, runs one run as root and exits. |
+| `DOCKER_HOST` | Docker's default | Followed by the runner's Docker CLI, as for any Docker client. |
+
 ## Slim Control Plane (All-in-One)
 
 The default stack runs one container per control-plane component (daemon, worker, indexing worker, API) plus a static UI container. The `minimal` profile runs Redis and a single all-in-one app container instead: one Node process hosts the daemon, worker and API, shares their SQLite and queue connections, and serves the Web UI from the API on the same origin. See [Setup → Control-plane footprint](../tutorials/setup.md#control-plane-footprint) for measured memory. The multi-container stack remains the default.
