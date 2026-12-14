@@ -136,7 +136,7 @@ test('the agent editor orders the agent\'s runners and saves the list', async ({
 
   await page.goto('/ai-agents');
   await page.getByRole('button', { name: 'More actions for claude' }).first().click();
-  await page.getByRole('menuitem', { name: 'Edit path' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
   const dialog = page.getByRole('dialog', { name: 'Edit agent' });
   const picker = dialog.getByTestId('agent-runner-order');
   await expect(picker.getByTestId('agent-runner-order-item')).toHaveCount(2);
