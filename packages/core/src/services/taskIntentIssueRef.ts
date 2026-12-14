@@ -7,7 +7,7 @@ export interface IntentTarget {
     number: number;
     kind: 'issue' | 'pr';
     triggeringLabel?: string;
-    /** A pre-claim withdrawal may release only confirmed local siblings' labels. */
+    /** Only these local triggers may release processing labels; [] means none. */
     releaseProcessingFor?: string[];
 }
 
@@ -92,14 +92,19 @@ export function withdrawalCandidate(target: IntentTarget, data: Record<string, u
 
 export function withdrawalScope(target: IntentTarget, candidates: Iterable<{ target: IntentTarget }>): IntentTarget {
     const refs = Array.from(candidates, entry => entry.target);
-    if (!refs.some(ref => ref.releaseProcessingFor)) return target;
+    // A closure stops every trigger. Preserve the union of local claims for
+    // delayed cleanup, not the list of all configured processing labels.
+    if (!refs.some(ref => ref.releaseProcessingFor || ref.triggeringLabel)) return target;
     const owned = refs.flatMap(ref => !ref.releaseProcessingFor && ref.triggeringLabel ? [ref.triggeringLabel] : []);
-    return { ...target, releaseProcessingFor: owned };
+    return { ...target, releaseProcessingFor: [...new Set(owned)] };
 }
 
 export function withdrawalLabels(target: IntentTarget, triggers: string[], staleDone: string[]): string[] {
+    // Direct worker cleanup has no sibling scan: only its own trigger is
+    // evidence. Leave unscoped, triggerless legacy requests unchanged.
+    const scope = target.releaseProcessingFor ?? (target.triggeringLabel ? [target.triggeringLabel] : triggers);
     return [...new Set(triggers)].flatMap(trigger => [
-        ...(!target.releaseProcessingFor || target.releaseProcessingFor.includes(trigger) ? [`${trigger}-processing`] : []),
+        ...(scope.includes(trigger) ? [`${trigger}-processing`] : []),
         `${trigger}-waiting`, ...staleDone.filter(label => label === `${trigger}-done`),
     ]);
 }
