@@ -297,7 +297,9 @@ for (const runCount of [2, 50]) {
     const port = (await owner.boundingBox())!;
     expect(runCount === 2 ? height < port.height : height > port.height).toBe(true);
     if (runCount === 2) {
-      await owner.evaluate(node => { node.scrollTop = 500; });
+      // The summary now precedes the columns; scroll past it before asserting that the timeline pins.
+      const distance = (await timeline.boundingBox())!.y - port.y;
+      await owner.evaluate((node, offset) => { node.scrollTop += offset; }, Math.max(0, distance) + 300);
       await expect.poll(async () => Math.round((await timeline.boundingBox())!.y)).toBe(Math.round(port.y));
     } else {
       await page.getByTestId('run-timeline-run').last().scrollIntoViewIfNeeded();
@@ -408,6 +410,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     const timeline = details.getByRole('region', { name: 'Task timeline' });
     await expect(overview).toContainText('Run 2 of 2');
     await expect(overview.getByTestId('task-summary')).toContainText('Implementation summary final marker.');
+    await expect(details.getByText('Implementation summary final marker.', { exact: false })).toHaveCount(1);
     expect((await overview.boundingBox())!.y).toBeLessThan((await timeline.boundingBox())!.y);
     await expect(timeline.getByText('Analyzing Request', { exact: true })).toHaveCount(1);
     await expect(timeline.getByText(/Agent token:|GitHub token access/)).toHaveCount(0);

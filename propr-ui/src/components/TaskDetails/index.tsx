@@ -152,6 +152,15 @@ const TimelineHeading: React.FC<{ runCount: number }> = ({ runCount }) => (
   </div>
 );
 
+function getFollowupActions(
+  props: Pick<React.ComponentProps<typeof ActionBar>, 'onFollowUp' | 'followupCommands'>,
+  merged: boolean | null | undefined,
+  hasTarget: boolean,
+) {
+  // A task without a GitHub thread (e.g. an automation run) has no follow-up target.
+  return merged === false && hasTarget ? props : {};
+}
+
 /** Pin timelines that fit; taller ones must scroll freely to keep every run reachable. */
 const observeTimeline = (node: HTMLDivElement | null) => {
   const scroller = node?.parentElement;
@@ -280,9 +289,9 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     onViewLogs: runLogs.open,
     hasRunDiagnostics: runLogs.hasDiagnostics,
     onDeleteTask: handleDeleteTask,
-    // A merged pull request takes no more follow-ups, so none are offered until the PR is known to be unmerged.
-    // A task with no issue or pull request (an automation run's) has no thread to comment on.
-    ...(pullRequest.merged !== false || !hasFollowupTarget(taskData.taskInfo, derivedData.prInfo) ? {} : { followupCommands: <LatestRunCommands runs={runs} taskId={taskId} />, onFollowUp: handleOpenFollowup }),
+    ...getFollowupActions({
+      followupCommands: <LatestRunCommands runs={runs} taskId={taskId} />, onFollowUp: handleOpenFollowup,
+    }, pullRequest.merged, hasFollowupTarget(taskData.taskInfo, derivedData.prInfo)),
     liveRun,
   };
 
