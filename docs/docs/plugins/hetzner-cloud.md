@@ -93,3 +93,13 @@ rate.
 ## Outbound hosts
 
 The handlers call `api.hetzner.cloud` only.
+
+## Live acceptance
+
+Besides the smoke-test checklist in the plugin's README, the runner acceptance
+run **A5** exercises this provider against a real account: a waiting run
+starts a machine, the run completes, the machine is destroyed after the idle
+time, the run's cost and its source are recorded, and a machine deleted outside
+ProPR is noticed. See
+[Runner acceptance](../operations/runner-acceptance.md#a5-and-a6-official-provider-plugins-against-a-real-account)
+for the commands and the recorded outcome.

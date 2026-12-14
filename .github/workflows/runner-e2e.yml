@@ -1,0 +1,97 @@
+name: Runner End-to-End
+
+# Runs `propr runner` end to end against a second Docker daemon, the
+# non-live part of the runner acceptance (docs/docs/operations/runner-acceptance.md).
+# The second daemon is Docker-in-Docker in a container on the hosted runner;
+# the runner under test reaches it with DOCKER_HOST, as a runner on another
+# host reaches its own engine. The suite
+# (packages/cli/src/runner/runner.dockerE2e.test.ts) checks that it drives the
+# second daemon and not the host's, then covers: capabilities and the image
+# probe; a run's live output, exit code, collection and removal; the loopback
+# forward ProPR MCP uses; reattach with resume offsets; replay of
+# unacknowledged output from the spool; grace-window expiry with the run
+# removed before it is reported; and a restarted runner adopting its runs.
+#
+# The live suite against a real second host (test/remoteRunner.live.test.ts)
+# needs a machine and SSH access, so it is run by hand, not here.
+
+on:
+  schedule:
+    - cron: '45 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packages/cli/src/runner/**'
+      - 'packages/cli/src/commands/runnerCommands.ts'
+      - 'packages/cli/src/commands/runnerDialOutCommands.ts'
+      - 'packages/shared/src/runnerProtocol.ts'
+      - 'packages/shared/src/runnerEgress.ts'
+      - 'packages/shared/src/agentRunDocker.ts'
+      - '.github/workflows/runner-e2e.yml'
+
+concurrency:
+  group: runner-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  second-daemon:
+    name: Runner against a second Docker daemon
+    # The agent image platform is linux/amd64 (RUNNER_AGENT_IMAGE_PLATFORM): native here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NODE_ENV: test
+      PROPR_RUNNER_E2E_DOCKER_HOST: tcp://127.0.0.1:23750
+      # Has `sh` and `node` (the forward sidecar is a Node script); resolved to its digest on the second daemon.
+      PROPR_RUNNER_E2E_IMAGE: node:22-bookworm-slim
+      # A missing daemon is a failure here, not a skipped suite.
+      PROPR_TEST_REQUIRE_DOCKER: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspace packages
+        run: npm run test:prepare
+
+      - name: Start a second Docker daemon
+        # Plain TCP on loopback only: the published port is bound to 127.0.0.1 of the job's VM.
+        run: |
+          docker run --detach --privileged --name propr-runner-e2e-dind \
+            --publish 127.0.0.1:23750:2375 \
+            --env DOCKER_TLS_CERTDIR= \
+            docker:27-dind \
+            --host=tcp://0.0.0.0:2375 --host=unix:///var/run/docker.sock --tls=false
+          for attempt in $(seq 1 60); do
+            if docker --host "$PROPR_RUNNER_E2E_DOCKER_HOST" info >/dev/null 2>&1; then break; fi
+            if [ "$attempt" = 60 ]; then docker logs propr-runner-e2e-dind; exit 1; fi
+            sleep 2
+          done
+          echo "Host daemon:   $(docker info --format '{{.ID}} {{.ServerVersion}}')"
+          echo "Second daemon: $(docker --host "$PROPR_RUNNER_E2E_DOCKER_HOST" info --format '{{.ID}} {{.ServerVersion}} {{.Architecture}}')"
+
+      - name: Runner end to end against the second daemon
+        run: npx tsx --test --test-reporter=spec packages/cli/src/runner/runner.dockerE2e.test.ts
+
+      - name: Second daemon state on failure
+        if: failure()
+        run: |
+          docker --host "$PROPR_RUNNER_E2E_DOCKER_HOST" ps --all --filter label=propr.runner.id || true
+          docker logs --tail 200 propr-runner-e2e-dind || true
+
+      - name: Stop the second daemon
+        if: always()
+        run: docker rm --force propr-runner-e2e-dind || true

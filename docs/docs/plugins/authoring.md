@@ -310,7 +310,12 @@ A plugin can add a runner type: a **runner provider** starts and stops
 machines, containers or sandboxes on its service, and each one runs the ProPR
 runner (`propr runner join`) and joins the instance. Declare it in
 `contributes.runnerProviders[]`, request the `runners.provision` permission
-and list the service's API hosts in `outboundHosts`:
+and list the service's API hosts in `outboundHosts`. The provider only
+provisions: runs never pass through the plugin. See
+[Runner architecture: runner providers](../architecture/runners.md#runner-providers)
+for how core scales its machines, and
+[Runner acceptance](../operations/runner-acceptance.md#a5-and-a6-official-provider-plugins-against-a-real-account)
+for the live acceptance an official provider needs before it ships:
 
 ```json
 {
