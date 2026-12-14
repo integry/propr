@@ -2,12 +2,6 @@ import { formatDateTime } from '../../utils/dateFormat';
 import { taskLabelMode } from './taskKind';
 import type { HistoryItem, TaskInfo } from './types';
 
-export function diagnosticEvents(history: HistoryItem[], hasGrants: boolean) {
-  return history.filter(item => item.metadata?.event === 'github.token_scope'
-    ? !hasGrants
-    : item.state?.toUpperCase() === 'PROCESSING');
-}
-
 /** The original events remain inspectable even when the timeline combines the phase. */
 export function RunProgressDiagnostics({ events, taskInfo }: { events: HistoryItem[]; taskInfo?: TaskInfo | null }) {
   if (!events.length) return null;

@@ -12,7 +12,7 @@ interface ResultOverviewProps {
 
 /** Start with the selected run's outcome. History and the detailed trace follow. */
 const ResultOverview: React.FC<ResultOverviewProps> = ({ extractedSummary, renderMarkdown, run, state, warning, className }) => {
-  if (!extractedSummary && !warning) return null;
+  if (!extractedSummary && !warning && !run) return null;
   return (
     <section aria-label="Selected run overview" className={`min-w-0 border-b border-slate-200 bg-slate-50/60 px-4 py-3 ${className ?? ''}`}>
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">

@@ -272,6 +272,8 @@ const ActionBar: React.FC<ActionBarProps> = ({
   );
 
 
+  const logsPath = historyItemWithPaths?.logsPath;
+  const hasLogs = Boolean(logsPath || hasRunDiagnostics);
   const followUp = taskBusy ? undefined : onFollowUp;
 
   if (compact || mobileSummary) {
@@ -309,9 +311,9 @@ const ActionBar: React.FC<ActionBarProps> = ({
       )}
 
       {/* View Logs Button - Ghost style */}
-      {(historyItemWithPaths?.logsPath || hasRunDiagnostics) && (
+      {hasLogs && (
         <button
-          onClick={() => onViewLogs(historyItemWithPaths?.logsPath)}
+          onClick={() => onViewLogs(logsPath)}
           title="View Logs"
           className={ghostButtonClass}
         >
@@ -333,7 +335,7 @@ const ActionBar: React.FC<ActionBarProps> = ({
       )}
 
       {/* Divider before destructive actions, only when it divides them from something */}
-      {taskBusy && (historyItemWithPaths?.promptPath || historyItemWithPaths?.logsPath || hasRunDiagnostics) && (
+      {taskBusy && (historyItemWithPaths?.promptPath || hasLogs) && (
         <div aria-hidden="true" className="h-4 w-px bg-slate-200 mx-1" />
       )}
 

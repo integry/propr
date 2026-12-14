@@ -8,45 +8,22 @@ interface ThinkingLogEvent extends LiveEvent {
   relativeTime?: string | null;
 }
 
-// Extract "Summary of Changes" section from a thinking log entry
-// The summary is typically found in the last thinking log entry and contains
-// a "Summary of Changes" heading followed by the actual summary content
-const extractSummaryOfChanges = (content: string): string | null => {
-  if (!content) return null;
-
-  // Look for "Summary of Changes" heading (handles both markdown ## and HTML h2)
-  // Match patterns like:
-  // ## Summary of Changes
-  // ### Summary of Changes
-  // <h2>Summary of Changes</h2>
-  const summaryPattern = /(?:^|\n)(?:#{1,3}\s*Summary of Changes|<h2[^>]*>Summary of Changes<\/h2>)/i;
-  const match = content.match(summaryPattern);
-
-  if (!match) return null;
-
-  // Get everything from the "Summary of Changes" heading onwards
-  const summaryStartIndex = match.index! + match[0].length;
-  const summaryContent = content.substring(summaryStartIndex);
-
-  return summaryContent.trim();
-};
-
-// Find the thinking log entry containing the summary and return the extracted summary
-const findSummaryFromThinkingLog = (events: LiveEvent[]): string | null => {
-  if (!events || events.length === 0) return null;
-
-  // Search from the end since Summary of Changes is typically the last item
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
-    if (event.type === 'thought' && event.content) {
-      const summary = extractSummaryOfChanges(event.content);
-      if (summary) {
-        return summary;
-      }
-    }
+// Lift only the most recent summary, not the action text above it or the raw log.
+const splitRunSummary = (events: LiveEvent[]): { summary: string | null; trace: LiveEvent[] } => {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    const content = event.content ?? '';
+    const heading = /(?:^|\n)(?:#{1,3}\s*Summary of Changes|<h2[^>]*>Summary of Changes<\/h2>)/i.exec(content);
+    if (!heading) continue;
+    const summary = content.slice(heading.index + heading[0].length).trim();
+    if (!summary) continue;
+    const lead = content.slice(0, heading.index).trimEnd();
+    return {
+      summary,
+      trace: [...events.slice(0, index), ...(lead ? [{ ...event, content: lead }] : []), ...events.slice(index + 1)],
+    };
   }
-
-  return null;
+  return { summary: null, trace: events };
 };
 
 export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[]) => {
@@ -54,9 +31,8 @@ export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[])
   const [eventsCollapsed, setEventsCollapsed] = useState<boolean>(true);
 
   // Raw wire payloads and redaction placeholders never reach the human-readable log.
-  const thinkingLogEvents = useMemo(() => {
-    return readableThoughts(liveDetails.events.filter(e => e.type === 'thought'));
-  }, [liveDetails.events]);
+  const { summary: extractedSummary, trace: thinkingLogEvents } = useMemo(() =>
+    splitRunSummary(readableThoughts(liveDetails.events.filter(e => e.type === 'thought'))), [liveDetails.events]);
 
   const executionStartTime = useMemo(() => {
     const starts = new Set(executionStarts(history));
@@ -71,11 +47,6 @@ export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[])
       return { ...event, relativeTime: Number.isFinite(elapsed) ? formatRelativeTime(elapsed) : null };
     });
   }, [thinkingLogEvents, executionStartTime]);
-
-  // Extract "Summary of Changes" from thinking log events
-  const extractedSummary = useMemo(() => {
-    return findSummaryFromThinkingLog(liveDetails.events);
-  }, [liveDetails.events]);
 
   useEffect(() => {
     if (liveDetails.events.length > 0) {
