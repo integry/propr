@@ -278,7 +278,12 @@ for (const runCount of [2, 50]) {
   test(`desktop keeps a ${runCount}-run timeline reachable beside a long trace`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 820 });
     await stubTaskDetailsApis(page, 0, runCount);
-    await page.route(`**/api/task/${taskId}/live-details`, route => route.fulfill({ json: { events, todos: [], currentTask: null } }));
+    // Keep the trace long on its own; the summary is no longer duplicated there.
+    const longTrace = events.map(event => event.id === 'thought-27' ? {
+      ...event,
+      content: Array.from({ length: 28 }, (_, index) => `Action ${index + 1}: Verified the run can scroll past the selected overview.`).join('\n\n'),
+    } : event);
+    await page.route(`**/api/task/${taskId}/live-details`, route => route.fulfill({ json: { events: longTrace, todos: [], currentTask: null } }));
     await page.route(`**/api/task/${taskId}/history`, route => route.fulfill({ json: {
       history: history.slice(0, 1),
       taskInfo: { title: 'Pinned timeline beside a long execution trace', type: 'issue', number: 2252,
@@ -298,6 +303,7 @@ for (const runCount of [2, 50]) {
     expect(runCount === 2 ? height < port.height : height > port.height).toBe(true);
     if (runCount === 2) {
       // The summary now precedes the columns; scroll past it before asserting that the timeline pins.
+      await expect(page.getByTestId('task-summary')).toContainText('Implementation summary final marker.');
       const distance = (await timeline.boundingBox())!.y - port.y;
       await owner.evaluate((node, offset) => { node.scrollTop += offset; }, Math.max(0, distance) + 300);
       await expect.poll(async () => Math.round((await timeline.boundingBox())!.y)).toBe(Math.round(port.y));
