@@ -9,6 +9,7 @@ import { formatRelativeTime } from './utils';
 import {
   CheckpointLogEntry,
 } from './CheckpointLogEntry';
+import CopySummaryMarkdown from './CopySummaryMarkdown';
 import {
   prepareCheckpointEvents,
   type CheckpointOutcome,
@@ -204,6 +205,8 @@ const TerminalLogEntry: React.FC<TerminalLogEntryProps> = ({ event, todoContext,
               {renderMarkdown(displayContent)}
             </div>
           )}
+          {/* Only a finished run's non-empty closing message offers its Markdown source. */}
+          {event.final && !!displayContent?.trim() && <CopySummaryMarkdown markdown={displayContent} />}
         </div>
       </div>
     </div>
