@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -47,11 +48,45 @@ function fixtureParent(): string {
 }
 const root = fs.mkdtempSync(path.join(fixtureParent(), '.propr-mcp-sshd-'));
 if (rootRunner && sshdPath) fs.chmodSync(root, 0o711);
+// Linux OpenSSH checks the login account even with AuthenticationMethods
+// publickey. A system nobody account may be locked on the runner. Give only
+// these fixture processes an isolated NSS files view, without changing any
+// host account, opening password auth, or altering the production config.
+function sshdCommand(...args: string[]): [string, string[]] {
+    const command = unprivileged(sshdPath!, ...args);
+    if (!rootRunner) return command;
+    return ['/usr/bin/unshare', ['--mount', '--propagation', 'private', '--', '/bin/sh', '-eu', '-c', [
+        'mount --bind "$1" /etc/passwd',
+        'if [ -f /etc/shadow ]; then mount --bind "$2" /etc/shadow; fi',
+        'shift 2',
+        'exec "$@"',
+    ].join('\n'), 'propr-test-sshd', path.join(root, 'passwd'), path.join(root, 'shadow'), command[0], ...command[1]]];
+}
+
+function stageFixtureIdentity() {
+    // Random non-crypt value: it is not a valid password hash, but has none
+    // of OpenSSH's platform-specific locked-account prefixes. Never copy
+    // host shadow entries. Password and interactive auth remain disabled.
+    const marker = randomBytes(32).toString('hex');
+    const entries = fs.readFileSync('/etc/passwd', 'utf8').split('\n').map(line => {
+        const fields = line.split(':');
+        if (fields[0] !== me) return line;
+        assert.equal(Number(fields[2]), fixtureUid);
+        assert.equal(Number(fields[3]), fixtureGid);
+        fields[1] = marker;
+        return fields.join(':');
+    });
+    assert.ok(entries.some(line => line.startsWith(`${me}:${marker}:`)), 'local fixture account is missing');
+    fs.writeFileSync(path.join(root, 'passwd'), entries.join('\n'), { mode: 0o444 });
+    fs.writeFileSync(path.join(root, 'shadow'), `${me}:${marker}:1:0:99999:7:::\n`, { mode: 0o444 });
+}
+
 let api: http.Server;
 let apiPort = 0;
 const daemons = new Set<ChildProcess>();
 
 before(async () => {
+    if (rootRunner && sshdPath) stageFixtureIdentity();
     api = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.write(`data: ${req.method} ${req.url} ${req.headers.authorization}\n\n`);
@@ -89,11 +124,11 @@ async function startSshd(dir: string): Promise<ChildProcess> {
         fs.chmodSync(configPath, 0o644);
         for (const file of ['host_key', 'authorized_keys']) fs.chownSync(path.join(dir, file), fixtureUid, fixtureGid);
     }
-    const check = spawnSync(...unprivileged(sshdPath!, '-t', '-f', configPath), { encoding: 'utf8' });
+    const check = spawnSync(...sshdCommand('-t', '-f', configPath), { encoding: 'utf8' });
     assert.equal(check.status, 0, check.stderr);
     // -d exits after one connection, so the first rejected key would end the test.
     const debug = process.env.PROPR_TEST_SSHD_DEBUG;
-    const daemon = spawn(...unprivileged(sshdPath!, '-D', '-e', ...(debug ? ['-o', 'LogLevel=DEBUG1'] : []), '-f', configPath), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const daemon = spawn(...sshdCommand('-D', '-e', ...(debug ? ['-o', 'LogLevel=DEBUG1'] : []), '-f', configPath), { stdio: ['ignore', 'ignore', 'pipe'] });
     daemons.add(daemon);
     daemon.once('exit', () => daemons.delete(daemon));
     let log = '';
