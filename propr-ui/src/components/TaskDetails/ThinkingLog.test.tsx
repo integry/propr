@@ -86,6 +86,16 @@ describe('ThinkingLog summary', () => {
     expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();
   });
 
+  it('keeps an unheaded progress message in the trace when a tool runs after it', () => {
+    const progress = { type: 'thought' as const, content: 'Checking the handlers now.' };
+    const tool = { type: 'tool_use' as const, toolName: 'Read' };
+    const { result } = renderHook(() => useThinkingLog({
+      events: [progress, tool], todos: [], currentTask: null,
+    }, [{ state: 'COMPLETED' }], true));
+    expect(result.current.extractedSummary).toBeNull();
+    expect(result.current.thinkingLogWithTimestamps).toEqual([progress]);
+  });
+
   it('names no summary while the run is still streaming', () => {
     render(<ThinkingLog events={events} streaming />);
     expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();

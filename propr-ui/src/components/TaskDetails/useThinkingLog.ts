@@ -14,7 +14,8 @@ const isSummaryCandidate = (event: LiveEvent) =>
   !event.isSubagentSummary && !event.internalReasoning && !event.rawFallback;
 
 // Lift only the most recent summary, not the action text above it or the raw log.
-const splitRunSummary = (events: LiveEvent[], lift: boolean, completed: boolean): { summary: string | null; trace: LiveEvent[] } => {
+const splitRunSummary = (liveEvents: LiveEvent[], lift: boolean, completed: boolean): { summary: string | null; trace: LiveEvent[] } => {
+  const events = liveEvents.filter(event => event.type === 'thought');
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (lift && !isSummaryCandidate(event)) continue;
@@ -30,8 +31,12 @@ const splitRunSummary = (events: LiveEvent[], lift: boolean, completed: boolean)
     };
   }
   if (lift && completed) {
+    // An unheaded thought that precedes a later tool interaction is a trace step, not a result.
+    let firstClosingIndex = liveEvents.length;
+    while (firstClosingIndex > 0 && liveEvents[firstClosingIndex - 1].type === 'thought') firstClosingIndex--;
+    const closingThoughts = liveEvents.length - firstClosingIndex;
     const prepared = prepareCheckpointEvents(events, undefined);
-    for (let index = prepared.length - 1; index >= 0; index--) {
+    for (let index = prepared.length - 1; index >= prepared.length - closingThoughts; index--) {
       const event = prepared[index];
       const summary = event.content?.trim();
       if (!event.checkpoint && isSummaryCandidate(event) && summary && !formatReviewPromptOverview(summary)) return {
@@ -50,7 +55,7 @@ export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[],
   // Raw wire payloads and redaction placeholders never reach the human-readable log.
   const completed = history[history.length - 1]?.state?.toUpperCase() === 'COMPLETED';
   const { summary: extractedSummary, trace: thinkingLogEvents } = useMemo(() =>
-    splitRunSummary(readableThoughts(liveDetails.events.filter(e => e.type === 'thought')), liftRunSummary, completed),
+    splitRunSummary(readableThoughts(liveDetails.events), liftRunSummary, completed),
   [liveDetails.events, liftRunSummary, completed]);
 
   const executionStartTime = useMemo(() => {
