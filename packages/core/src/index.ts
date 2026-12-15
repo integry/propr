@@ -467,7 +467,7 @@ export {
 export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export {
-    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
+    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, RemoteLoginCleanupError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
 export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
 export { emulatedRemoteRunnerIds, remoteRunnerAgentImage, REMOTE_RUNNER_IMAGE_SETTING } from './agents/runtime/remote/remoteRunnerImage.js';

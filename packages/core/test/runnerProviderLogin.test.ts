@@ -2,16 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PLUGIN_PROVIDER_AGENT_RUNTIME, type AgentRunnerDefinition } from '@propr/shared';
 import { ProviderRunnerRuntime, type ProviderRunnerRuntimeDeps } from '../src/runners/providers/runnerProviderRuntime.js';
-import type { RemoteLoginProcess, RemoteLoginRequest } from '../src/agents/runtime/remoteLogin.js';
+import { RemoteLoginCleanupError, type RemoteLoginProcess, type RemoteLoginRequest } from '../src/agents/runtime/remoteLogin.js';
 
 const RUNNER = { id: 'flym2', kind: PLUGIN_PROVIDER_AGENT_RUNTIME, enabled: true, settings: {} } as unknown as AgentRunnerDefinition;
 
-function harness(startLogin: (request: RemoteLoginRequest, options: { image?: string; location?: string; onClose?: () => Promise<void> }) => Promise<RemoteLoginProcess>) {
+function harness(startLogin: (request: RemoteLoginRequest, options: { image?: string; location?: string; onClose?: () => Promise<void> }) => Promise<RemoteLoginProcess>, failRelease = false) {
     const calls: string[] = [];
     const controller = {
         acquire: async (runner: string) => { calls.push(`acquire ${runner}`); return { machine: { runnerId: 'pm-1' }, claimId: 'claim-1', waitedMs: 91_000 }; },
         renew: async () => { calls.push('renew'); },
-        release: async (claim: string) => { calls.push(`release ${claim}`); },
+        release: async (claim: string) => { calls.push(`release ${claim}`); if (failRelease) { failRelease = false; throw new Error('Retry'); } },
     };
     const deps = {
         controller: async () => controller,
@@ -44,4 +44,12 @@ test('a login that cannot start on the machine releases its claim at once', asyn
     const { runtime, calls } = harness(async () => { throw new Error('Runner pm-1 cannot run an interactive login'); });
     await assert.rejects(runtime.startLogin(request()), /cannot run an interactive login/);
     assert.deepEqual(calls.filter(call => call.startsWith('release')), ['release claim-1']);
+});
+
+test('a transient release failure is recoverable without starting another machine', async () => {
+    const { runtime, calls } = harness(async () => { throw new Error('Start cancelled'); }, true);
+    const outcome = await runtime.startLogin(request()).catch(error => error);
+    assert.ok(outcome instanceof RemoteLoginCleanupError);
+    await outcome.retry();
+    assert.deepEqual(calls, ['acquire flym2', 'runtime pm-1', 'release claim-1', 'release claim-1']);
 });

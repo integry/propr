@@ -22,7 +22,7 @@ import { unsupportedRemoteRunnerMount } from '../../agents/runtime/remote/remote
 import { remoteRunnerCliVersionRefusal } from '../../agents/runtime/remote/remoteRunnerImage.js';
 import { recordRemoteRunTimeline, type RemoteRunTimelineRecorder } from '../../agents/runtime/remote/remoteRunTimeline.js';
 import { RemoteRunnerRuntime } from '../../agents/runtime/remoteRunnerRuntime.js';
-import type { RemoteLoginProcess, RemoteLoginRequest } from '../../agents/runtime/remoteLogin.js';
+import { RemoteLoginCleanupError, type RemoteLoginProcess, type RemoteLoginRequest } from '../../agents/runtime/remoteLogin.js';
 import type {
     AgentExecutionAdmission, AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunInspection, AgentRunLiveness, AgentRunSpec,
     AgentRuntime, AgentRuntimeAdmission, AgentRuntimeCapabilities, AgentRuntimeCapacity,
@@ -136,6 +136,7 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
     async startLogin(request: RemoteLoginRequest, options: { image?: string } = {}): Promise<RemoteLoginProcess> {
         if (this.closing) throw new Error(`The runtime of runner ${this.runner.id} is closed`);
         const controller = await this.deps.controller();
+        request.signal.throwIfAborted();
         request.onProgress?.(`Starting a machine on runner ${this.runner.id} (this can take a few minutes)…`);
         const acquired = await controller.acquire(this.runner.id, { signal: request.signal });
         const machineRunner = acquired.machine.runnerId!;
@@ -143,16 +144,23 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
         const renew = setInterval(() => { void controller.renew(acquired.claimId).catch(() => {}); }, this.deps.renewMs ?? 60_000);
         renew.unref?.();
         let released: Promise<void> | undefined;
-        const release = () => released ??= (async () => {
-            clearInterval(renew);
-            await controller.release(acquired.claimId).catch(error => logger.warn({ runner: this.runner.id, error: (error as Error).message }, '[runner-providers] Could not release the login\'s machine claim'));
-        })();
+        const stopRenewing = () => clearInterval(renew);
+        const release = (): Promise<void> => released ??= (async () => {
+            stopRenewing();
+            await controller.release(acquired.claimId);
+        })().catch(() => {
+            released = undefined;
+            throw new RemoteLoginCleanupError(release);
+        });
         try {
+            request.signal.throwIfAborted();
             const runtime = this.deps.machineRuntime(machineRunner, this.runner, this.provider) as Partial<Pick<RemoteRunnerRuntime, 'startLogin'>>;
             if (typeof runtime.startLogin !== 'function') throw new Error(`The machine of runner ${this.runner.id} cannot run a login`);
-            return await runtime.startLogin(request, { ...options, location: `runner ${this.runner.id} (machine runner ${machineRunner})`, onClose: release });
+            return await runtime.startLogin(request, { ...options, location: `runner ${this.runner.id} (machine runner ${machineRunner})`, onClosing: stopRenewing, onClose: release });
         } catch (error) {
-            await release();
+            stopRenewing();
+            // The outstanding removal knows how to release the claim once the run is gone.
+            if (!(error instanceof RemoteLoginCleanupError)) await release();
             throw error;
         }
     }

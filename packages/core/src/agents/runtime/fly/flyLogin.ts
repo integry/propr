@@ -4,10 +4,10 @@ import logger from '../../../utils/logger.js';
 import {
     assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS,
     REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment, remoteLoginFileDirectories, remoteLoginFiles,
-    RemoteLoginCapacityError, shellQuote, type RemoteLoginProcess, type RemoteLoginRequest,
+    RemoteLoginCapacityError, RemoteLoginCleanupError, shellQuote, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import type { MachineLaunch, MachinesApi } from './api.js';
-import { FlyMachineSlot } from './capacity.js';
+import { deleteFlyMachine, FlyMachineSlot } from './capacity.js';
 import type { FlyConfig } from './config.js';
 import { ownFlyLoginMachine, reclaimLeftoverFlyLoginMachines } from './flyLoginLeftovers.js';
 import { machineLimitRefusal } from './machineLimit.js';
@@ -190,6 +190,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             signal: waitSignal, cancel: request.signal, pollMs: capacityPollMs, waitMs: slotWaitMs, spare: request.spareMachines,
             onWaiting: () => request.onProgress?.(`All ${config.maxMachines} Fly Machines are in use; waiting up to ${Math.round(slotWaitMs / 1000)}s for a free one…`),
         });
+        request.signal.throwIfAborted();
         // Owned (and its lease renewed) before it exists, so no other process's sweep takes it for a leftover.
         disown = ownFlyLoginMachine(config.app, name);
         const expiresAt = String(Date.now() + flyLoginLifetimeMs(config, request));
@@ -199,7 +200,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         } };
         request.onProgress?.(`Starting a Fly Machine from ${config.image} for the login…`);
         // A slot this worker lost while stalled (its entry taken over) creates nothing.
-        try { id = await slot.create(async () => { await slot.confirm(); return api.create(launch); }); }
+        try { id = await slot.create(async () => { await slot.confirm(); request.signal.throwIfAborted(); return api.create(launch); }); }
         catch (error) {
             if (machineLimitRefusal(error)) {
                 throw new RemoteLoginCapacityError('Fly refused the login Machine: the organization is at its machine limit (the Free Plan allows 3 Machines). '
@@ -221,6 +222,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         catch (error) {
             logger.warn({ app: config.app, machine, err: error }, 'Could not destroy the Fly Machine used for an agent login');
             void slot.releaseUndeleted(machine);
+            throw new RemoteLoginCleanupError(() => deleteFlyMachine(api, machine, { app: config.app, run: 'agent-login' }));
         } finally {
             // Destroyed, or left to the next sweep (by its deadline, or its lapsed lease).
             disown?.();

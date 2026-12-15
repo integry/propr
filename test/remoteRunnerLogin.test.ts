@@ -6,6 +6,8 @@ import {
     MAX_PREATTACH_LOGIN_CHARS, RunnerLoginUnsupportedError, runnerLoginScript, runnerLoginSpec, startRunnerLogin, type RunnerLoginContext,
 } from '../packages/core/src/agents/runtime/remote/remoteRunnerLogin.ts';
 
+import { RemoteLoginCleanupError } from '../packages/core/src/agents/runtime/remoteLogin.ts';
+
 const IMAGE = `registry.example/propr-agent@sha256:${'a'.repeat(64)}`;
 
 function fakeConnection(options: { interactiveStdin?: boolean; transientInteractiveOutput?: boolean; ephemeral?: boolean; files?: Record<string, string> } = {}) {
@@ -94,6 +96,27 @@ test('a login streams output, forwards input, reads the login files back and rem
     assert.equal(fake.requests.filter(item => item.op === 'remove').length, 1);
     assert.equal(closed, 1, 'the machine is released once');
     assert.equal(fake.listeners.size, 0);
+});
+
+test('retry removes only the original run before releasing its machine', async () => {
+    const fake = fakeConnection();
+    const original = fake.connection.request.bind(fake.connection);
+    const removed: string[] = [];
+    let released = 0;
+    (fake.connection as { request: unknown }).request = async (item: RunnerRequest) => {
+        if (item.op === 'remove' && removed.push(item.runId) === 1) throw new Error('Runner disconnected');
+        return original(item as never);
+    };
+    const login = await startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE,
+        authorize: async () => {}, onClose: async () => { released++; } }, request());
+    const outcome = await login.close().catch(error => error);
+    assert.ok(outcome instanceof RemoteLoginCleanupError);
+    assert.equal(fake.listeners.size, 0);
+    assert.equal(released, 0);
+    await outcome.retry();
+    assert.equal(removed.length, 2);
+    assert.equal(removed[0], removed[1]);
+    assert.equal(released, 1);
 });
 
 test('a runner without interactive stdin refuses the login before anything starts, saying how to fix it', async () => {

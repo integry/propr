@@ -118,6 +118,58 @@ test('a remote runtime finishing startup after cancellation is closed before the
   assert.deepEqual(calls, ['kill', 'close', 'image', 'create']);
 });
 
+test('Docker cleanup can be retried after the old terminal has expired', async t => {
+  let removals = 0;
+  let attached = 0;
+  const manager = new AgentLoginSessionManager({
+    sessionRetentionMs: 1,
+    runDocker: async ([cmd]) => {
+      if (cmd === 'rm') {
+        if (++removals < 3) throw new Error('Docker unavailable');
+        throw new Error('No such container');
+      }
+      return success;
+    },
+    spawnDocker: () => { attached++; return fakeChild(); },
+  });
+  t.after(() => manager.close());
+  const first = await manager.start(agent(), 'alice');
+  await manager.cancel(first.id, 'alice');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.throws(() => manager.get(first.id, 'alice'));
+  await assert.rejects(manager.start(agent(), 'bob'), /Check the runtime/);
+  assert.equal(attached, 1);
+  assert.equal((await manager.start(agent(), 'bob')).status, 'running');
+  assert.equal(removals, 3);
+  assert.equal(attached, 2);
+});
+
+test('a late remote cleanup remains reserved until a single shared retry succeeds', async t => {
+  const started = Promise.withResolvers<RemoteLoginProcess>();
+  const retry = Promise.withResolvers<void>();
+  let closes = 0;
+  let remote = true;
+  const manager = new AgentLoginSessionManager({
+    resolveRemoteLogin: async () => remote ? { runtime: 'sprites', start: async () => started.promise } : undefined,
+    runDocker: async () => success, spawnDocker: fakeChild,
+  });
+  t.after(() => { retry.resolve(); return manager.close(); });
+  await manager.start(agent(), 'alice');
+  remote = false;
+  const replacement = manager.start(agent(), 'bob', {}, await confirm(manager));
+  started.resolve({
+    location: 'test', write: async () => {}, onOutput: () => {}, exited: Promise.resolve(0),
+    readFile: async () => undefined, kill: () => {},
+    close: async () => { if (++closes === 1) throw new Error('Unavailable'); await retry.promise; },
+  });
+  await assert.rejects(replacement, /Check the runtime/);
+  const resumed = Promise.allSettled([manager.start(agent(), 'bob'), manager.start(agent(), 'carol')]);
+  retry.resolve();
+  const result = await resumed;
+  assert.equal(result.filter(item => item.status === 'fulfilled').length, 1);
+  assert.equal(closes, 2);
+});
+
 describe('agent login controls', () => {
   test('prevents concurrent logins that write the same credential directory', async () => {
     const manager = managerWith(fakeChild());

@@ -5,6 +5,7 @@ import {
   effectiveAgentRuntimeEnvironment,
   redactSecrets,
   RemoteLoginCapacityError,
+  RemoteLoginCleanupError,
   FLY_MACHINES_AGENT_RUNTIME,
   FlyMachinesRuntime,
   PLUGIN_PROVIDER_AGENT_RUNTIME,
@@ -152,6 +153,7 @@ export function createDefaultRemoteLoginResolver(
         runtime,
         start: async request => {
           const current = await effectiveAgentRunner(agent, environment);
+          request.signal?.throwIfAborted();
           if (current.kind !== runtime) throw new Error(`Agent runner "${current.id}" no longer runs on ${runtime}`);
           // Disabled since `resolve`: refused before any Sprite or Machine is provisioned.
           const disabled = disabledAgentRunnerRefusal(current);
@@ -224,6 +226,9 @@ export interface RemoteLoginSessionHooks {
   /** Whether the session already ended (cancelled, timed out). */
   terminal(): boolean;
   attach(process: RemoteLoginProcess): void;
+  /** A cancelled startup can still return a process or an outstanding cleanup. */
+  dispose(process: RemoteLoginProcess): Promise<void>;
+  pending(retry: () => Promise<void>): void;
   finish(status: TerminalStatus, exitCode?: number, error?: string): void;
   /** Stores the login files; must store nothing once `signal` aborts. */
   collect(process: RemoteLoginProcess, signal: AbortSignal): Promise<number>;
@@ -252,6 +257,7 @@ export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Pro
       onProgress: message => hooks.output(`${message}\n`),
     });
   } catch (error) {
+    if (error instanceof RemoteLoginCleanupError) hooks.pending(error.retry);
     if (hooks.terminal()) return;
     const message = redactSecrets((error as Error).message || 'Could not start the remote login');
     hooks.output(`${message}\n`);
@@ -260,7 +266,7 @@ export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Pro
   }
   if (hooks.terminal()) {
     remote.kill();
-    await remote.close();
+    await hooks.dispose(remote);
     return;
   }
   hooks.attach(remote);

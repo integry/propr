@@ -383,12 +383,13 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
      * instance without a local Docker daemon. `image` is the agent's image, used when the runner's
      * settings name no agent image by digest.
      */
-    async startLogin(request: RemoteLoginRequest, options: { image?: string; location?: string; onClose?: () => Promise<void> } = {}): Promise<RemoteLoginProcess> {
+    async startLogin(request: RemoteLoginRequest, options: { image?: string; location?: string; onClosing?: () => void; onClose?: () => Promise<void> } = {}): Promise<RemoteLoginProcess> {
         if (this.closing) throw new Error(`The runtime of runner ${this.runnerId} is closed`);
         const { startRunnerLogin } = await import('./remote/remoteRunnerLogin.js');
         return startRunnerLogin({
             connection: this.connection, runnerId: this.runnerId, image: this.agentImage(options.image),
             authorize: (runId, ephemeral) => this.authorizeRunnerStart(this.runnerId, runId, ephemeral),
+            onClosing: options.onClosing,
             ...(options.location ? { location: options.location } : {}), ...(options.onClose ? { onClose: options.onClose } : {}),
         }, request);
     }

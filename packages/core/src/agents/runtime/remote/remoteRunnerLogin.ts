@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto';
 import type { RunnerRunEvent, RunnerRunSpec } from '@propr/shared';
 import {
-    REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS, assertRemoteLoginPath, remoteLoginEnvironment, shellQuote,
+    RemoteLoginCleanupError, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS, assertRemoteLoginPath, remoteLoginEnvironment, shellQuote,
     type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { startupStep } from '../startupStep.js';
@@ -81,10 +81,25 @@ export interface RunnerLoginContext {
     authorize(runId: string, ephemeral: boolean): Promise<void>;
     /** Where the login runs, for the terminal ("runner flym2 (machine runner pm-…)"). */
     location?: string;
+    /** Stop renewing a provider claim before the first removal attempt. */
+    onClosing?: () => void;
     /** Called once the login run is removed (a provider-backed runner releases its machine). */
     onClose?: () => Promise<void>;
     leaseMs?: number;
     limitMs?: number;
+}
+
+/** The retained retry has no terminal listener, request, or user input. */
+async function removeLogin(connection: RunnerLoginContext['connection'], runId: string, release: RunnerLoginContext['onClose']): Promise<void> {
+    try {
+        // Remove, not Stop, also cancels a registered run that has not finished starting.
+        await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal: AbortSignal.timeout(60_000) });
+    } catch (error) {
+        if (!/Unknown run/.test((error as Error).message)) {
+            throw new RemoteLoginCleanupError(() => removeLogin(connection, runId, release));
+        }
+    }
+    await release?.();
 }
 
 /** Starts `request` as a run on the runner and returns it as a login process. */
@@ -167,14 +182,14 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         signal.removeEventListener('abort', onAbort);
         pending = '';
         listener = undefined;
-        if (dispatched) {
-            // Remove, not Stop, cancels a registered run that has not finished starting.
-            const cleanup = AbortSignal.timeout(60_000);
-            await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal: cleanup }).catch(() => undefined);
+        context.onClosing?.();
+        try {
+            if (dispatched) await removeLogin(connection, runId, context.onClose);
+            else await context.onClose?.();
+        } finally {
+            connection.unregister(runId);
+            finish(new Error('The login was closed'));
         }
-        connection.unregister(runId);
-        finish(new Error('The login was closed'));
-        await context.onClose?.();
     });
 
     try {

@@ -26,6 +26,7 @@ import {
 } from './agentLoginRemote.js';
 import { AgentLoginTerminal, limitTerminalOutput, sanitizeTerminalChunk, type TerminalSanitizerState } from './agentLoginTerminal.js';
 
+import { PendingLoginCleanup, dockerRemoval } from './agentLoginControl.js';
 import { AgentLoginConflictError, AgentLoginSessionNotFoundError, type AgentLoginStartControl } from './agentLoginErrors.js';
 export { AgentLoginConflictError, AgentLoginSessionNotFoundError, type AgentLoginStartControl } from './agentLoginErrors.js';
 
@@ -63,13 +64,19 @@ export interface AgentLoginSessionSnapshot {
   error?: string;
 }
 
+function loginReservations(agent: AgentConfig, descriptor: AgentLoginDescriptor): string[] {
+  const credentialPath = resolveAgentLoginConfigPath(agent);
+  if (descriptor.additionalCredentialStore !== 'opencode-data') return [credentialPath];
+  return [credentialPath, resolveOpenCodeDataPath(credentialPath, isManagedAgentConfigPath(agent.configPath))];
+}
+
 interface AgentLoginSession extends AgentLoginSessionSnapshot, TerminalSanitizerState {
   owner: string;
   credentialPaths: string[];
   takeoverToken: string;
   preparing?: Promise<RemoteLoginBackend | undefined>;
   background?: Promise<void>;
-  removing?: Promise<boolean>;
+  removing?: Promise<void>;
   retired?: Promise<void>;
   dockerCreated?: boolean;
   containerName: string;
@@ -119,6 +126,7 @@ export class AgentLoginSessionManager {
   private readonly sessions = new Map<string, AgentLoginSession>();
   private readonly activeCredentialPaths = new Map<string, AgentLoginSession>();
   private closing = false;
+  private readonly pending = new PendingLoginCleanup();
   private readonly runDocker: NonNullable<AgentLoginSessionManagerDeps['runDocker']>;
   private readonly spawnDocker: NonNullable<AgentLoginSessionManagerDeps['spawnDocker']>;
   private readonly now: NonNullable<AgentLoginSessionManagerDeps['now']>;
@@ -162,12 +170,9 @@ export class AgentLoginSessionManager {
 
   async start(agent: AgentConfig, owner: string, options: AgentLoginOptions = {}, control: AgentLoginStartControl = {}): Promise<AgentLoginSessionSnapshot> {
     const { descriptor, loginOptions } = resolveAgentLoginDescriptor(agent, options);
-    const credentialPath = resolveAgentLoginConfigPath(agent);
-    const credentialPaths = [credentialPath];
-    if (descriptor.additionalCredentialStore === 'opencode-data') {
-      credentialPaths.push(resolveOpenCodeDataPath(credentialPath, isManagedAgentConfigPath(agent.configPath)));
-    }
+    const credentialPaths = loginReservations(agent, descriptor);
     const current = () => credentialPaths.map(key => this.activeCredentialPaths.get(key)).find(Boolean);
+    if (!current() && this.pending.has(credentialPaths)) await this.pending.recheck(credentialPaths);
     const open = current();
     if (open) {
       if (!control.takeOver || control.takeoverToken !== open.takeoverToken || isTerminal(open.status)) {
@@ -180,6 +185,7 @@ export class AgentLoginSessionManager {
       const other = current();
       if (other) throw new AgentLoginConflictError(other.createdAt, isTerminal(other.status) ? undefined : other.takeoverToken);
     }
+    if (this.pending.has(credentialPaths)) throw new AgentLoginConflictError();
     if (this.closing) throw new AgentLoginInputError('Agent login service is stopping');
 
     const id = this.id();
@@ -358,11 +364,8 @@ export class AgentLoginSessionManager {
   }
 
   private async retire(session: AgentLoginSession): Promise<void> {
-    const [removed] = await Promise.all([session.removing, session.background]);
-    if (!removed) {
-      session.error = 'Could not confirm login cleanup. Check the login runtime before retrying.';
-      return;
-    }
+    await Promise.all([session.removing, session.background]);
+    if (this.pending.has(session.credentialPaths)) session.error = 'Could not confirm login cleanup. Check the runtime and retry.';
     for (const key of session.credentialPaths) {
       if (this.activeCredentialPaths.get(key) === session) this.activeCredentialPaths.delete(key);
     }
@@ -427,6 +430,8 @@ export class AgentLoginSessionManager {
       output: chunk => this.appendOutput(session, chunk),
       processOutput: chunk => this.appendOutput(session, chunk, 'pty'),
       terminal: () => isTerminal(session.status),
+      dispose: remote => this.pending.remove(session.credentialPaths, remote.close.bind(remote)),
+      pending: retry => this.pending.remember(session.credentialPaths, retry),
       attach: remote => {
         session.remote = remote;
         session.status = 'running';
@@ -437,16 +442,10 @@ export class AgentLoginSessionManager {
     }).catch(() => this.finish(session, 'failed', undefined, 'Could not complete the remote login'));
   }
 
-  private async removeResources(session: AgentLoginSession): Promise<boolean> {
+  private async removeResources(session: AgentLoginSession): Promise<void> {
     await session.preparing;
-    try {
-      if (session.remote) await session.remote.close();
-      else if (session.dockerCreated) await this.runDocker(['rm', '-f', session.containerName]);
-      return true;
-    } catch (error) {
-      // Only a confirmed absence is equivalent to successful removal.
-      return !!session.dockerCreated && /no such container/i.test((error as Error).message);
-    }
+    if (session.remote) await this.pending.remove(session.credentialPaths, session.remote.close.bind(session.remote));
+    else if (session.dockerCreated) await this.pending.remove(session.credentialPaths, dockerRemoval(this.runDocker, session.containerName));
   }
 
   private snapshot(session: AgentLoginSession): AgentLoginSessionSnapshot {
