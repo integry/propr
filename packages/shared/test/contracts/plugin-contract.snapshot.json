@@ -1294,8 +1294,12 @@
       "required": false
     },
     "contributes.runnerProviders[].machine.size": {
-      "type": "string",
-      "required": true
+      "type": "string | string[]",
+      "required": true,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 4
+      }
     },
     "contributes.runnerProviders[].machine.region": {
       "type": "string",
