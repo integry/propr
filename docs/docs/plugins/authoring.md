@@ -924,7 +924,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.runnerProviders[].capabilities.add` | `string[]`; default `[]`; at most 3 entries; each one of `restricted-network`, `runtime-packages`, `catalog-mcp` | Capabilities the service adds, such as `restricted-network` (the service enforces the run's network allowlist). |
 | `contributes.runnerProviders[].capabilities.remove` | `string[]`; default `[]`; at most 3 entries; each one of `restricted-network`, `runtime-packages`, `catalog-mcp` | Capabilities the service takes away: `restricted-network`, `runtime-packages`, `catalog-mcp`. |
 | `contributes.runnerProviders[].machine` | `object` | The provider settings naming the machine a `price` call is asked about: `size` (one string setting, or a list of up to 4 string or number settings joined with `:`) and `region`. |
-| `contributes.runnerProviders[].machine.size` | `string \| string[]`; **required** | The setting holding the machine size, or a list of up to 4 string or number settings whose values are joined with `:` in order. |
+| `contributes.runnerProviders[].machine.size` | `string \| string[]`; **required** | The string setting holding the machine size, or a list of up to 4 string or number settings whose values are joined with `:` (unset ones at their defaults). |
 | `contributes.runnerProviders[].machine.region` | `string`; matches `^[A-Za-z][A-Za-z0-9_]{0,47}$` | The string setting holding the region. |
 
 ### Permissions
