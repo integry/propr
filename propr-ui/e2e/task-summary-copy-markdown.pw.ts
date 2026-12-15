@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { ago, capture, detailsEvents, fixture, historicalEvents, historicalRun, selectedRun } from './task-list-desktop.fixture';
+import { ago, capture, detailsEvents, fixRun, fixture, historicalEvents, historicalRun, selectedRun } from './task-list-desktop.fixture';
 
 // The closing message of the earlier review run: the Markdown its Review Findings summary renders from.
 const FINDINGS = [
@@ -78,5 +78,64 @@ for (const { name, width, height } of [{ name: 'desktop', width: 1440, height: 9
     await expect(log.getByRole('status')).toHaveText(/Could not copy the summary/);
     await expect(log.getByRole('button', { name: 'Copy failed' })).toBeVisible();
     await capture(page, `task-summary-copy-markdown-failed-${name}`);
+  });
+}
+
+// A regular execution's closing message: its "Summary of Changes" is lifted into the overview above the trace.
+const CHANGES = [
+  '- Restricted withdrawal labels to [intent labels](https://github.com/integry/propr/blob/main/src/jobs/withdrawalLabels.ts)',
+  '- Added `isIntentLabel` and its tests',
+  '',
+  '### Verification',
+  '1. `npm test -w propr-ui` passes  ',
+  'on both runners',
+].join('\n');
+const CLOSING = `Pushed the fix to the branch.\n\n## Summary of Changes\n\n${CHANGES}\n`;
+
+async function overviewFixture(page: Page) {
+  await summaryFixture(page);
+  await page.route(`**/api/task/${fixRun}/live-details`, route => route.fulfill({ json: {
+    events: [
+      { id: 'fix-thought-1', type: 'thought', timestamp: ago(47.5), content: 'Implement the label guard in the withdrawal handler.' },
+      { id: 'fix-summary', type: 'thought', timestamp: ago(46.2), content: CLOSING },
+    ],
+    todos: [], currentTask: null,
+  } }));
+  // The running run has already written a summary heading, which is not final until it finishes.
+  await page.route(`**/api/task/${selectedRun}/live-details`, route => route.fulfill({ json: {
+    events: [...detailsEvents, { id: 'thought-2', type: 'thought', timestamp: ago(0.4), content: '## Summary of Changes\n\n- Draft, still linting' }],
+    todos: [], currentTask: null,
+  } }));
+}
+
+for (const { name, width, height } of [{ name: 'desktop', width: 1440, height: 900 }, { name: 'mobile', width: 390, height: 844 }]) {
+  test(`a finished run's Summary of Changes copies as Markdown from the overview on ${name}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await overviewFixture(page);
+
+    // The running run's interim summary is shown but cannot be copied.
+    await page.goto(`/tasks/${selectedRun}`);
+    const overview = page.getByTestId('task-summary');
+    await expect(overview).toContainText('Draft, still linting');
+    await expect(page.getByRole('button', { name: 'Copy Markdown' })).toHaveCount(0);
+
+    // The finished run: one action, under the overview's summary, for the text the trace's closing message carries.
+    await page.goto(`/tasks/${fixRun}`);
+    await expect(overview).toContainText('Restricted withdrawal labels');
+    await expect(page.locator('#thinking-log-section')).toContainText('Implement the label guard');
+    const button = page.getByRole('button', { name: 'Copy Markdown' });
+    await expect(button).toHaveCount(1);
+    await expect(page.locator('#thinking-log-section').getByRole('button', { name: 'Copy Markdown' })).toHaveCount(0);
+    const [buttonBox, textBox] = await Promise.all([button.boundingBox(), overview.locator('ol').boundingBox()]);
+    expect(buttonBox!.y).toBeGreaterThanOrEqual(textBox!.y + textBox!.height);
+    expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(width);
+
+    await button.focus();
+    await page.keyboard.press('Enter');
+    const control = page.getByTestId('copy-summary-markdown').locator('..');
+    await expect(control.getByRole('status')).toHaveText('Summary copied as Markdown');
+    await expect(control.getByRole('button', { name: 'Copied' })).toBeVisible();
+    expect(await copied(page)).toEqual([CHANGES]);
+    await capture(page, `task-overview-copy-markdown-${name}`);
   });
 }

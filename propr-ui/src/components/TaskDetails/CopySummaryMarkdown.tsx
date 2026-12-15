@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 type CopyState = 'idle' | 'copied' | 'failed';
@@ -17,17 +17,25 @@ const CopySummaryMarkdown: React.FC<{ markdown: string }> = ({ markdown }) => {
     const timer = window.setTimeout(() => setState('idle'), FEEDBACK_MS);
     return () => window.clearTimeout(timer);
   }, [state]);
-  // A different run's summary starts fresh rather than claiming the earlier copy.
-  useEffect(() => setState('idle'), [markdown]);
+  // Each attempt reports only while it is the newest one for the summary still shown: a write that
+  // settles after another run's summary replaced this one must not claim that summary was copied.
+  const attempt = useRef(0);
+  useEffect(() => {
+    setState('idle');
+    return () => { attempt.current += 1; };
+  }, [markdown]);
 
   const copy = async () => {
+    const id = ++attempt.current;
+    let outcome: CopyState;
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(markdown);
-      setState('copied');
+      outcome = 'copied';
     } catch {
-      setState('failed');
+      outcome = 'failed';
     }
+    if (attempt.current === id) setState(outcome);
   };
 
   const label = state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy Markdown';

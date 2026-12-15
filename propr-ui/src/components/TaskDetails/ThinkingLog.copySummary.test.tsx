@@ -89,3 +89,23 @@ describe('ThinkingLog copy summary as Markdown', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Could not copy the summary');
   });
 });
+
+describe('ThinkingLog copy summary feedback across runs', () => {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  afterEach(() => {
+    if (original) Object.defineProperty(navigator, 'clipboard', original);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  });
+
+  it('drops a copy that settles after another summary replaced the copied one', async () => {
+    let resolve!: () => void;
+    const pending = new Promise<void>(done => { resolve = done; });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn().mockReturnValue(pending) }, configurable: true });
+    const { rerender } = render(<ThinkingLog events={run('Previous run summary')} />);
+    fireEvent.click(copyButton());
+    rerender(<ThinkingLog events={run('Newly selected summary')} />);
+    await act(async () => { resolve(); await pending; });
+    expect(copyButton()).toBeInTheDocument();
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+  });
+});

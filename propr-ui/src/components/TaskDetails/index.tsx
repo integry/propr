@@ -388,11 +388,12 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
                 {...logHeaderProps}
                 className={`z-[1] flex ${PANE_HEADER_HEIGHT} flex-shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4 sm:sticky sm:top-0`}
               />
-              <ResultOverview extractedSummary={thinkingLog.extractedSummary} renderMarkdown={renderMarkdown} />
+              <ResultOverview extractedSummary={thinkingLog.extractedSummary} renderMarkdown={renderMarkdown} copyable={!derivedData.isTaskActive} />
 
               <div className={`p-3 min-w-0 overflow-hidden${wideOnly(embedded, 'lg:p-4')}`}>
                 <ThinkingLog
                   events={thinkingLog.thinkingLogWithTimestamps}
+                  overviewSummary={thinkingLog.extractedSummary}
                   todos={taskData.liveDetails.todos}
                   highlightedTodoId={highlightedTodoId}
                   streaming={derivedData.isTaskActive}

@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useContext, useId, useMemo, useState } from 'react';
 import { LiveEvent, TodoItem } from './types';
 import { renderMarkdown } from './renderMarkdown';
 import { Lightbulb, Wrench, Search, CheckCircle2, MessageSquare, ChevronRight } from 'lucide-react';
@@ -10,6 +10,7 @@ import {
   CheckpointLogEntry,
 } from './CheckpointLogEntry';
 import CopySummaryMarkdown from './CopySummaryMarkdown';
+import { OverviewSummaryCopyContext, isOverviewSummarySource } from './summaryCopy';
 import {
   prepareCheckpointEvents,
   type CheckpointOutcome,
@@ -51,6 +52,8 @@ interface ThinkingLogEvent extends LiveEvent {
 
 interface ThinkingLogProps {
   events: ThinkingLogEvent[];
+  /** The summary the overview above extracted. It copies it once the run finishes, so its source entry offers no second copy. */
+  overviewSummary?: string | null;
   todos?: TodoItem[];
   highlightedTodoId?: string | null;
   /** The run is still producing output: its newest reasoning stays open while it streams. */
@@ -153,6 +156,7 @@ interface TerminalLogEntryProps {
 }
 
 const TerminalLogEntry: React.FC<TerminalLogEntryProps> = ({ event, todoContext, isHighlighted }) => {
+  const overviewSummary = useContext(OverviewSummaryCopyContext);
   if (event.type === 'user_input') {
     return <UserMessageEntry event={event} />;
   }
@@ -205,8 +209,10 @@ const TerminalLogEntry: React.FC<TerminalLogEntryProps> = ({ event, todoContext,
               {renderMarkdown(displayContent)}
             </div>
           )}
-          {/* Only a finished run's non-empty closing message offers its Markdown source. */}
-          {event.final && !!displayContent?.trim() && <CopySummaryMarkdown markdown={displayContent} />}
+          {/* Only a finished run's non-empty closing message offers its Markdown source, unless the overview
+              above already offers the summary extracted from this very message. */}
+          {event.final && !!displayContent?.trim() && !isOverviewSummarySource(displayContent, overviewSummary)
+            && <CopySummaryMarkdown markdown={displayContent} />}
         </div>
       </div>
     </div>
@@ -328,6 +334,7 @@ const ThoughtGroup: React.FC<ThoughtGroupProps> = ({ title, events, isCompleted,
 
 const ThinkingLog: React.FC<ThinkingLogProps> = ({
   events,
+  overviewSummary = null,
   todos = [],
   highlightedTodoId,
   streaming = false,
@@ -423,19 +430,21 @@ const ThinkingLog: React.FC<ThinkingLogProps> = ({
       )}
 
       {/* Grouped Events - terminal style log feed */}
-      <div className="space-y-1 min-w-0">
-        {groupedEvents.map((group, index) => (
-          <ThoughtGroup
-            key={group.todoId || index}
-            title={group.title}
-            events={group.events}
-            isCompleted={group.isCompleted}
-            todoId={group.todoId}
-            isHighlighted={highlightedTodoId === group.todoId}
-            streamingTail={streaming && index === groupedEvents.length - 1}
-          />
-        ))}
-      </div>
+      <OverviewSummaryCopyContext.Provider value={overviewSummary}>
+        <div className="space-y-1 min-w-0">
+          {groupedEvents.map((group, index) => (
+            <ThoughtGroup
+              key={group.todoId || index}
+              title={group.title}
+              events={group.events}
+              isCompleted={group.isCompleted}
+              todoId={group.todoId}
+              isHighlighted={highlightedTodoId === group.todoId}
+              streamingTail={streaming && index === groupedEvents.length - 1}
+            />
+          ))}
+        </div>
+      </OverviewSummaryCopyContext.Provider>
 
     </div>
   );
