@@ -1,12 +1,7 @@
 /** Which machines of a provider-backed runner take new runs, and how much room they have (see `runnerProviderController.ts`). */
 import type { ProviderMachine } from './runnerProviderMachines.js';
 import { sameProviderSettings } from './runnerProviderFailures.js';
-import type { ProviderRunnerTarget } from './runnerProviderTypes.js';
-
-// The runner name can be reused for a different service. The machine's owner cannot.
-export function belongsToProvider(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
-    return machine.pluginId === target.config.plugin && machine.providerId === target.provider.id;
-}
+import { belongsToProvider, type ProviderRunnerTarget } from './runnerProviderTypes.js';
 
 /**
  * Whether a machine was started with the runner's current provider settings. One started before the administrator

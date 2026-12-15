@@ -49,17 +49,14 @@ import {
     type PluginRunnerTags, type ProviderRunnerConfig,
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
-import {
-    ProviderMachineStore, newMachineRunnerId,
-    type ProviderMachine, type ProviderMachineDestroyReason,
-} from './runnerProviderMachines.js';
+import { ProviderMachineStore, newMachineRunnerId, type ProviderMachine, type ProviderMachineDestroyReason } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
 import { ProviderCallFailures, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
-import { belongsToProvider, freeRoom, hasCurrentSettings, isCurrentMachine } from './runnerProviderPlacement.js';
+import { freeRoom, hasCurrentSettings, isCurrentMachine } from './runnerProviderPlacement.js';
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
+    TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
