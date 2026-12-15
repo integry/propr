@@ -23,20 +23,20 @@ interface RepositoryChipProps {
 const narrowWrap = 'max-sm:block max-sm:[overflow-wrap:anywhere]';
 
 /** `propr` for `integry/propr`: the owner is the same on almost every row, so it lives in the tooltip. */
-const shortRepositoryName = (repository: string): string => {
+const repositoryParts = (repository: string) => {
   const trimmed = repository.replace(/\/+$/, '');
   const slash = trimmed.lastIndexOf('/');
-  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  return { prefix: trimmed.slice(0, slash + 1), name: trimmed.slice(slash + 1) };
 };
 
 /** When two owners share a name, keep both slugs visible throughout the list. */
 export function RepositoryListScope({ repositories, children }: { repositories: string[]; children: React.ReactNode }) {
   const ambiguous = new Set<string>();
-  const first = new Map<string, string>();
+  const owners = new Map<string, string>();
   for (const repository of repositories) {
-    const name = shortRepositoryName(repository);
-    if (first.has(name) && first.get(name) !== repository) ambiguous.add(name);
-    first.set(name, repository);
+    const { name, prefix } = repositoryParts(repository.toLowerCase());
+    if (owners.has(name) && owners.get(name) !== prefix) ambiguous.add(name);
+    owners.set(name, prefix);
   }
   return <AmbiguousNames.Provider value={ambiguous}>{children}</AmbiguousNames.Provider>;
 }
@@ -47,13 +47,20 @@ const AmbiguousNames = React.createContext<ReadonlySet<string>>(new Set());
 type ListRepositoryProps = Pick<RepositoryChipProps, 'repository' | 'iconPath' | 'revision'> & { label?: React.ReactNode };
 
 export function ListRepository({ repository, label, iconPath, revision }: ListRepositoryProps) {
-  const name = shortRepositoryName(repository);
-  const showOwner = React.useContext(AmbiguousNames).has(name);
+  const { prefix, name } = repositoryParts(repository);
+  const showOwner = React.useContext(AmbiguousNames).has(name.toLowerCase());
   return (
     <span role="group" aria-label={repository} title={repository} data-testid="repository-chip"
       className="list-repository inline-flex min-w-0 max-w-full items-center gap-1.5 align-middle font-normal leading-5 text-slate-700">
       <RepositoryIcon repository={repository} iconPath={iconPath} revision={revision} className="h-3.5 w-3.5 shrink-0" fallback="none" />
-      <span data-testid="repository-chip-name" className="truncate">{showOwner ? repository : label ?? name}</span>
+      {showOwner ? (
+        <span data-testid="repository-chip-name" className="flex min-w-0 flex-wrap whitespace-normal [overflow-wrap:anywhere]">
+          <span>{prefix}</span>
+          <span>{name}</span>
+        </span>
+      ) : (
+        <span data-testid="repository-chip-name" className="truncate">{label ?? name}</span>
+      )}
     </span>
   );
 }
@@ -82,7 +89,7 @@ export const RepositoryChip: React.FC<RepositoryChipProps> = ({
   icon,
   stackOnNarrow = false,
 }) => {
-  const text = label ?? shortRepositoryName(repository);
+  const text = label ?? repositoryParts(repository).name;
   return (
   <span
     data-testid="repository-chip"

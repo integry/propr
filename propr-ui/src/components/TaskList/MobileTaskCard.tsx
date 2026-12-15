@@ -42,7 +42,7 @@ export const MobileTaskCard: React.FC<MobileTaskCardProps> = ({ row, prNumber, o
           <div data-testid="task-card-heading" className="flex min-h-5 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
             <span data-testid="task-card-entity" className="task-reference flex h-5 flex-none items-center"><TaskPrimaryChip task={task} prNumber={prNumber} /></span>
             {row.previewCount > 0 && <span className="flex h-5 flex-none items-center"><PreviewCountBadge count={row.previewCount} compact /></span>}
-            <span data-testid="task-card-repository" className="flex h-5 min-w-0 max-w-max grow items-center font-mono" style={{ minWidth: repositoryMin, flexBasis: repositoryMin }}>
+            <span data-testid="task-card-repository" className="flex min-h-5 min-w-0 max-w-max grow items-center font-mono" style={{ minWidth: repositoryMin, flexBasis: repositoryMin }}>
               <ListRepository repository={row.repository} label={row.repositoryName} />
             </span>
             <span data-testid="task-card-status" className="flex h-5 max-w-full items-center">{getStatusPill(getDisplayStatus(task), row.type)}</span>

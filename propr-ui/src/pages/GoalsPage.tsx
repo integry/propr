@@ -606,7 +606,7 @@ function GoalQueueRow({ goal, goalAgents }: { goal: Goal; goalAgents: Array<{ ty
   const agentLabel = formatAgentLabel(goal.agent, goalAgents);
   const modelName = getModelDisplayName(goal.requestedModel);
   return <li className="border-b border-hairline last:border-b-0 sm:last:[&>a]:rounded-b-xl">
-    <Link to={`/goals/${goal.id}`} className={`grid min-w-0 grid-cols-2 gap-x-4 gap-y-2.5 px-4 py-3 transition-colors hover:bg-teal-50/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${queueGridColumns} lg:h-16 lg:items-center lg:gap-x-4 lg:gap-y-0 lg:py-0`}>
+    <Link to={`/goals/${goal.id}`} className={`grid min-w-0 grid-cols-2 gap-x-4 gap-y-2.5 px-4 py-3 transition-colors hover:bg-teal-50/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${queueGridColumns} lg:h-16 lg:min-h-min lg:items-center lg:gap-x-4 lg:gap-y-0 lg:py-0`}>
       <div className="col-span-2 min-w-0 lg:col-span-1">
         <div className="flex min-w-0 items-center gap-2">
           <h3 className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-900 max-lg:line-clamp-2 max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]" title={goal.title}>{goal.title}</h3>
