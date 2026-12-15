@@ -426,7 +426,7 @@ export type {
 } from './agents/runtime/agentRuntimePackages.js';
 export * from './agents/runtime/agentRuntimePackageVerification.js';
 export { buildAgentExecutionCapabilities, describeAgentExecutionRuntime } from './agents/runtime/agentExecutionCapabilities.js';
-export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRunner, effectiveAgentRuntimeKind, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
+export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRunner, effectiveAgentRuntimeEnvironment, effectiveAgentRuntimeKind, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
     remoteAgentRuntimePackageInstall, type AgentRuntimeUsage } from './agents/runtime/agentRuntimePackageProfile.js';
 export { acceptRemoteAgentRuntimePackages, describeAgentRuntimePackageRuntimes, loadAcceptedRemoteAgentRuntimePackages, remoteAgentRuntimePackageTargets,
     warmRemoteAgentRuntimePackageIndexes, type AgentRuntimePackageRuntimeState, type RemoteRuntimePackageRecord,

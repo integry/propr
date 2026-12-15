@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, test } from 'node:test';
-import { closeConnection, setAgentRunnerDefinitions, shutdownQueue, type AgentConfig, type RemoteLoginRequest } from '@propr/core';
-import { NoLoginRuntimeError, createDefaultRemoteLoginResolver, runnerLoginBackend } from '../services/agentLoginRemote.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AgentConfig, RemoteLoginRequest } from '@propr/core';
 
-after(async () => { await shutdownQueue(); await closeConnection(); });
+const dataDir = mkdtempSync(join(tmpdir(), 'propr-runner-login-routing-'));
+process.env.DATA_DIR = dataDir;
+delete process.env.DB_FILENAME;
+const { closeConnection, publishWorkerAgentRuntime, runMigrations, setAgentRunnerDefinitions, shutdownQueue } = await import('@propr/core');
+const { NoLoginRuntimeError, createDefaultRemoteLoginResolver, runnerLoginBackend } = await import('../services/agentLoginRemote.js');
+
+after(async () => {
+  await shutdownQueue();
+  await closeConnection();
+  rmSync(dataDir, { recursive: true, force: true });
+});
 afterEach(() => setAgentRunnerDefinitions([]));
 
 type Built = { kind: string; environment: NodeJS.ProcessEnv; closed: boolean };
@@ -118,6 +130,29 @@ test('without local Docker the login runs on the first enabled enrolled or provi
   assert.deepEqual(started, [{ runner: 'flym2', image: 'propr/agent:bundle-1' }]);
   const onBox = await resolver.resolve(agent('box'));
   assert.equal(onBox?.runtime, 'remote');
+});
+
+test('logins without an explicit runtime follow the published worker default, after agent and API overrides', async () => {
+  await runMigrations();
+  setAgentRunnerDefinitions([
+    { id: 'worker-box', kind: 'remote', enabled: true, settings: {} },
+    { id: 'api-box', kind: 'remote', enabled: true, settings: {} },
+    { id: 'agent-box', kind: 'remote', enabled: true, settings: {} },
+  ]);
+  await publishWorkerAgentRuntime({ PROPR_AGENT_RUNTIME: 'worker-box' });
+
+  const inherit: AgentConfig = { id: 'inherited', type: 'opencode' } as AgentConfig;
+  const inherited = runnerResolver({});
+  const backend = await inherited.resolver.resolve(inherit);
+  assert.equal(backend?.label, 'runner worker-box');
+  assert.equal((await backend!.start(request)).location, 'runner worker-box');
+  assert.deepEqual(inherited.started, [{ runner: 'worker-box' }]);
+
+  const overridden = runnerResolver({ PROPR_AGENT_RUNTIME: 'docker, api-box' });
+  assert.equal((await overridden.resolver.resolve(inherit))?.label, 'runner api-box');
+  assert.equal((await overridden.resolver.resolve({ ...inherit, runtime: 'agent-box' }))?.label, 'runner agent-box');
+  await assert.rejects(inherited.resolver.resolve({ ...inherit, runtime: 'docker' }), NoLoginRuntimeError);
+  await assert.rejects(runnerResolver({ PROPR_AGENT_RUNTIME: 'docker' }).resolver.resolve(inherit), NoLoginRuntimeError);
 });
 
 test('without local Docker and without a runner that can host it, the login fails with what to do instead', async () => {

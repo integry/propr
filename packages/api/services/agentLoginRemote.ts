@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import {
   disabledAgentRunnerRefusal,
   effectiveAgentRunner,
+  effectiveAgentRuntimeEnvironment,
   redactSecrets,
   RemoteLoginCapacityError,
   FLY_MACHINES_AGENT_RUNTIME,
@@ -10,6 +11,8 @@ import {
   REMOTE_AGENT_RUNTIME,
   getAgentRunnerRuntime,
   resolveAgentRunnerList,
+  selectedAgentRunner,
+  selectedAgentRuntimeName,
   REMOTE_LOGIN_HOME,
   SPRITES_AGENT_RUNTIME,
   SpritesRuntime,
@@ -132,10 +135,12 @@ export function createDefaultRemoteLoginResolver(
   return {
     async resolve(agent) {
       if (dockerAvailable()) return undefined;
-      const runner = await effectiveAgentRunner(agent, environment);
+      // The preferred kind and eligible runner list must use the same default in split API/worker deployments.
+      const selection = await effectiveAgentRuntimeEnvironment(environment);
+      const runner = selectedAgentRunner(selectedAgentRuntimeName(agent, selection), environment);
       const runtime = runner.kind;
       if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) {
-        const onRunner = runnerLogin(agent, environment);
+        const onRunner = runnerLogin(agent, selection);
         if (onRunner) return onRunner;
         throw new NoLoginRuntimeError(`This instance has no local Docker to run the ${agent.type} login in, and the agent lists no runner that can run it `
           + '(an enrolled runner, a provider-backed runner, Sprites or Fly Machines). Add one to the agent, or use "Paste a key or token" instead.');
