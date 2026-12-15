@@ -52,13 +52,14 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   const [input, setInput] = useState('');
   const [requestError, setRequestError] = useState<string>();
   /** A login for this agent is open elsewhere: offer to take it over. */
-  const [openElsewhere, setOpenElsewhere] = useState(false);
+  const [takeoverToken, setTakeoverToken] = useState<string>();
+  const openElsewhere = Boolean(takeoverToken);
   const [takingOver, setTakingOver] = useState(false);
   const [sending, setSending] = useState(false);
   const sessionRef = useRef<AgentLoginSession | undefined>(undefined);
   const startPromiseRef = useRef<Promise<AgentLoginSession> | undefined>(undefined);
-  const startAgentIdRef = useRef<string | undefined>(undefined);
-  const cancelTimerRef = useRef<{ id: number; agentId: string } | undefined>(undefined);
+  const mountedRef = useRef(false);
+  const cancelTimerRef = useRef<number | undefined>(undefined);
   const cancelledSessionIdsRef = useRef(new Set<string>());
   const closingRef = useRef(false);
   const outputRef = useRef<HTMLDivElement>(null);
@@ -78,21 +79,28 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     : 'Use these for provider and login-method menus.';
 
   const takeOver = useCallback(async () => {
+    if (!takeoverToken || closingRef.current) return;
     setTakingOver(true);
+    // Register the replacement before awaiting it, so even a pending login is
+    // cancelled if this dialog closes or switches agents.
+    const request = startAgentLogin(agent.id, { ...loginOptions, takeoverToken });
+    startPromiseRef.current = request;
+    const current = () => mountedRef.current && !closingRef.current && startPromiseRef.current === request;
     try {
-      const next = await startAgentLogin(agent.id, { ...(loginOptions ?? {}), takeOver: true });
+      const next = await request;
+      if (!current()) return;
       sessionRef.current = next;
-      startPromiseRef.current = Promise.resolve(next);
       setSession(next);
-      setOpenElsewhere(false);
+      setTakeoverToken(undefined);
       setRequestError(undefined);
     } catch (error) {
-      setOpenElsewhere(error instanceof AgentLoginActiveError);
+      if (!current()) return;
+      setTakeoverToken(error instanceof AgentLoginActiveError ? error.takeoverToken : undefined);
       setRequestError((error as Error).message || 'Could not take the login over');
     } finally {
-      setTakingOver(false);
+      if (current()) setTakingOver(false);
     }
-  }, [agent.id, loginOptions]);
+  }, [agent.id, loginOptions, takeoverToken]);
 
   const close = useCallback(async () => {
     if (closingRef.current) return;
@@ -126,45 +134,33 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
 
   useEffect(() => {
     const cancelledSessionIds = cancelledSessionIdsRef.current;
-    if (cancelTimerRef.current?.agentId === agent.id) {
-      window.clearTimeout(cancelTimerRef.current.id);
-      cancelTimerRef.current = undefined;
-    }
-    const agentChanged = startAgentIdRef.current !== undefined
-      && startAgentIdRef.current !== agent.id;
-    if (agentChanged) {
-      startPromiseRef.current = undefined;
-      sessionRef.current = undefined;
-      setSession(undefined);
-      setInput('');
-      setRequestError(undefined);
-      closingRef.current = false;
-    }
-    startAgentIdRef.current = agent.id;
-
+    mountedRef.current = true;
+    if (cancelTimerRef.current !== undefined) window.clearTimeout(cancelTimerRef.current);
     let disposed = false;
     startPromiseRef.current ??= loginOptions ? startAgentLogin(agent.id, loginOptions) : startAgentLogin(agent.id);
     const startPromise = startPromiseRef.current;
     void startPromise
       .then(next => {
-        sessionRef.current = next;
-        if (!disposed) {
+        if (!disposed && !closingRef.current) {
+          sessionRef.current = next;
           setSession(next);
           setRequestError(undefined);
         }
       })
       .catch(error => {
         if (disposed) return;
-        setOpenElsewhere(error instanceof AgentLoginActiveError);
+        setTakeoverToken(error instanceof AgentLoginActiveError ? error.takeoverToken : undefined);
         setRequestError((error as Error).message || 'Could not start agent login');
       });
     return () => {
       disposed = true;
+      mountedRef.current = false;
+      const latestRequest = startPromiseRef.current ?? startPromise;
       // React StrictMode immediately re-runs effects in development. Deferring
       // cancellation lets that second setup clear this timer, while a real
       // dialog unmount still cleans up the remote session.
       const timerId = window.setTimeout(() => {
-        void startPromise
+        void latestRequest
           .then(current => {
             const latest = sessionRef.current;
             const alreadyFinished = latest?.id === current.id && !isActive(latest);
@@ -182,7 +178,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
           })
           .catch(() => undefined);
       }, 0);
-      cancelTimerRef.current = { id: timerId, agentId: agent.id };
+      cancelTimerRef.current = timerId;
     };
     // Options are chosen once, before this modal mounts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -367,7 +363,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose, onPiL
       />
     );
   }
-  return <AgentLoginSessionModal agent={agent} onClose={onClose} loginOptions={loginOptions} onPiLoginSucceeded={onPiLoginSucceeded} />;
+  return <AgentLoginSessionModal key={agent.id} agent={agent} onClose={onClose} loginOptions={loginOptions} onPiLoginSucceeded={onPiLoginSucceeded} />;
 };
 
 export default AgentLoginModal;

@@ -227,8 +227,6 @@ export interface RemoteLoginSessionHooks {
   finish(status: TerminalStatus, exitCode?: number, error?: string): void;
   /** Stores the login files; must store nothing once `signal` aborts. */
   collect(process: RemoteLoginProcess, signal: AbortSignal): Promise<number>;
-  /** Destroys the Sprite or Machine once attached. */
-  cleanup(): Promise<void>;
 }
 
 /**
@@ -269,7 +267,14 @@ export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Pro
   hooks.output(`Connected to ${remote.location}.\n`);
   remote.onOutput(chunk => hooks.processOutput(chunk));
   try {
-    const code = await remote.exited;
+    // A runtime may not emit an exit event after it has been closed. Cancellation
+    // must also wake the waiter so the manager can retire the session.
+    const cancelled = Promise.withResolvers<void>();
+    const onCancel = () => cancelled.resolve();
+    hooks.signal.addEventListener('abort', onCancel, { once: true });
+    const code = await Promise.race([remote.exited, cancelled.promise])
+      .finally(() => hooks.signal.removeEventListener('abort', onCancel));
+    if (code === undefined) return;
     if (hooks.terminal()) return;
     if (code !== 0) {
       hooks.finish('failed', code, `Agent login exited with code ${code}`);
@@ -295,7 +300,5 @@ export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Pro
       hooks.output(`${redactSecrets((error as Error).message)}\n`);
       hooks.finish('failed', undefined, 'Lost the connection to the remote login');
     }
-  } finally {
-    await hooks.cleanup();
   }
 }

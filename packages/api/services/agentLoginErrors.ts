@@ -2,19 +2,18 @@
 
 export class AgentLoginConflictError extends Error {
   readonly code = 'login_active';
-  /** When the open login started (ISO), so the dialog can say which one it is. */
-  readonly startedAt?: string;
-  constructor(startedAt?: string) {
-    super('A login for this agent is already open, in another window or tab. Take it over to cancel that one and start here.');
+  constructor(readonly startedAt: string, readonly takeoverToken?: string) {
+    super(takeoverToken
+      ? 'A login for this agent is already open, in another window or tab. Take it over to cancel that one and start here.'
+      : 'The previous login is still being cleaned up. Try again once cleanup finishes.');
     this.name = 'AgentLoginConflictError';
-    if (startedAt) this.startedAt = startedAt;
   }
 }
 
-/** Options of `AgentLoginSessionManager.start` besides the provider's login options. */
 export interface AgentLoginStartControl {
-  /** Cancel a login already open for the same credential directory, then start this one. */
+  /** Confirm the specific login presented by the conflict response, never a later one. */
   takeOver?: boolean;
+  takeoverToken?: string;
 }
 
 export class AgentLoginSessionNotFoundError extends Error {

@@ -58,6 +58,7 @@ describe('agent login API', () => {
       new Response(JSON.stringify({
         error: 'A login for this agent is already open, in another window or tab.',
         code: 'login_active',
+        takeoverToken: 'attempt-a',
         startedAt: '2026-12-15T00:00:00.000Z',
       }), {
         status: 409,
@@ -68,6 +69,7 @@ describe('agent login API', () => {
     const error = await startAgentLogin('codex-1').catch(caught => caught);
     expect(error).toBeInstanceOf(AgentLoginActiveError);
     expect(error.message).toBe('A login for this agent is already open, in another window or tab.');
+    expect(error.takeoverToken).toBe('attempt-a');
     expect(error.startedAt).toBe('2026-12-15T00:00:00.000Z');
   });
 
@@ -75,7 +77,7 @@ describe('agent login API', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ id: 'login-2' }), { status: 202, headers: { 'Content-Type': 'application/json' } }),
     );
-    await startAgentLogin('codex-1', { takeOver: true });
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ takeOver: true });
+    await startAgentLogin('codex-1', { takeoverToken: 'attempt-a' });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ takeOver: true, takeoverToken: 'attempt-a' });
   });
 });
