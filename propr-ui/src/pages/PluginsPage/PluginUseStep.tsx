@@ -30,7 +30,7 @@ function RunnerUse({ view, runners }: { view: PluginView; runners: PluginRunners
         </li>
         <li>
           Add that runner to an agent&apos;s runner list in <Link to={AGENTS_SETTINGS_PATH} className={linkClass}>Settings → AI models &amp; reasoning</Link>.
-          Runs of that agent then start on it.
+          ProPR can use an enabled runner when it is eligible, preferring runners earlier in the list.
         </li>
       </ol>
       <p data-testid="plugin-runner-use" role="status" className={use.done ? 'text-teal-800' : 'text-amber-800'}>{use.summary}</p>

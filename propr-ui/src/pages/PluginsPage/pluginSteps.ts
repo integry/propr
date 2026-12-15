@@ -65,14 +65,20 @@ function enableStep(view: PluginView): PluginStepStatus {
   return { key: 'enable', number: 4, title: 'Enable', done: enabled, summary };
 }
 
-/** The runners of this plugin and the enabled agents that list them, in one line. */
+/** Only enabled runners that an enabled agent lists can make this step done. */
 export function runnerUseSummary(runners: PluginRunners): { done: boolean; summary: string } {
   if (runners.error) return { done: false, summary: 'Which runners use it could not be read.' };
   if (!runners.runners) return { done: false, summary: 'Checking which runners use it…' };
-  const count = runners.runners.length;
-  if (!count) return { done: false, summary: 'No runner uses this plugin yet. Create one in Settings → Runners.' };
-  const agents = [...new Set(runners.runners.flatMap(runner => runner.usedBy))];
-  const what = `${plural(count, 'runner uses', 'runners use')} this plugin`;
+  const configured = runners.runners.length;
+  if (!configured) return { done: false, summary: 'No runner uses this plugin yet. Create one in Settings → Runners.' };
+  const enabled = runners.runners.filter(runner => runner.enabled);
+  const count = enabled.length;
+  if (!count) return { done: false, summary: configured === 1
+    ? 'The runner for this plugin is disabled. Enable it in Settings → Runners.'
+    : 'All runners for this plugin are disabled. Enable one in Settings → Runners.' };
+  const agents = [...new Set(enabled.flatMap(runner => runner.usedBy))];
+  const which = count < configured ? 'enabled ' : '';
+  const what = `${plural(count, `${which}runner uses`, `${which}runners use`)} this plugin`;
   return agents.length
     ? { done: true, summary: `${what}, listed by ${plural(agents.length, 'agent', 'agents')}: ${agents.join(', ')}.` }
     : { done: false, summary: `${what}, but no enabled agent lists ${count === 1 ? 'it' : 'them'} yet.` };

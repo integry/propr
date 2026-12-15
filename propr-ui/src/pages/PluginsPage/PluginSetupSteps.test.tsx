@@ -1,14 +1,15 @@
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getPlugin, getPluginWebhooks, setPluginConnection, type PluginView } from '../../api/pluginsApi';
+import { getPlugin, getPluginWebhooks, setPluginConnection, setPluginEnabled, uninstallPlugin, type PluginView } from '../../api/pluginsApi';
 import { getRunnersStatus } from '../../api/runnersApi';
 import { runnerFixture } from '../SettingsPage/runners/runnersFixtures.testUtils';
 import { exampleAt, renderPluginsPage, runnerPluginAt } from './pluginFixtures.testUtils';
+import { usePluginRunners } from './usePluginRunners';
 
 vi.mock('../../api/pluginsApi', async importOriginal => ({
   ...(await importOriginal<object>()),
   getPluginActivity: vi.fn().mockResolvedValue({ health: { state: 'healthy', consecutiveFailures: 0, pauseAfterFailures: 10, lastError: null, lastErrorAt: null, degradedAt: null, pausedAt: null }, deliveries: [] }),
-  getPlugin: vi.fn(), getPluginWebhooks: vi.fn(), setPluginConnection: vi.fn(),
+  getPlugin: vi.fn(), getPluginWebhooks: vi.fn(), setPluginConnection: vi.fn(), setPluginEnabled: vi.fn(), uninstallPlugin: vi.fn(),
 }));
 vi.mock('../../api/runnersApi', async importOriginal => ({ ...(await importOriginal<object>()), getRunnersStatus: vi.fn() }));
 vi.mock('../../api/proprApi', () => ({ getInstanceCatalog: vi.fn().mockResolvedValue({ agents: [], repositories: [{ name: 'acme/web' }] }) }));
@@ -25,9 +26,9 @@ const open = async (plugin: PluginView, name: RegExp) => {
   await screen.findByRole('heading', { level: 1, name });
 };
 const status = (runners: ReturnType<typeof runnerFixture>[]) => ({ asOf: '2026-12-15T10:00:00.000Z', runners, providerTypes: [], atLimitAlertSeconds: 300 });
-const cloudRunner = (id: string, usedBy: string[], plugin = 'cloud-machines') => runnerFixture({
+const cloudRunner = (id: string, usedBy: string[], plugin = 'cloud-machines', provider = 'machine') => runnerFixture({
   id, name: id, kind: 'plugin', connection: 'not_applicable', usedBy,
-  provider: { plugin, provider: 'machine', mode: 'ephemeral', maxMachines: 2, minWarm: 0, runsPerMachine: 1, idleSeconds: 0, joinTimeoutSeconds: 300, settings: {} },
+  provider: { plugin, provider, mode: 'ephemeral', maxMachines: 2, minWarm: 0, runsPerMachine: 1, idleSeconds: 0, joinTimeoutSeconds: 300, settings: {} },
 });
 
 describe('Plugin setup steps', () => {
@@ -99,7 +100,10 @@ describe('Plugin setup steps', () => {
   });
 
   it('asks for a runner of the plugin\'s type, linked to Settings → Runners, while no runner uses it', async () => {
-    vi.mocked(getRunnersStatus).mockResolvedValue(status([cloudRunner('other-pool', ['claude'], 'other-plugin')]));
+    vi.mocked(getRunnersStatus).mockResolvedValue(status([
+      cloudRunner('other-pool', ['claude'], 'other-plugin'),
+      cloudRunner('retired-pool', ['claude'], 'cloud-machines', 'retired-machine'),
+    ]));
     await open(runnerPluginAt('enabled'), /Cloud Machines/);
     const use = step('Use it');
     expect(use).toHaveAttribute('data-current', 'true');
@@ -111,6 +115,29 @@ describe('Plugin setup steps', () => {
     // Enabled and every earlier step done, but the plugin is not in use: the progress row still points at Use it.
     expect(progress()[4]).toHaveAttribute('aria-current', 'step');
     expect(screen.getByTestId('plugin-state')).toHaveTextContent('Enabled');
+  });
+
+  it('uses the current normalized provider IDs even when the manifest changes during a status read', async () => {
+    const plugin = runnerPluginAt('enabled');
+    let response: (value: ReturnType<typeof status>) => void = () => {};
+    vi.mocked(getRunnersStatus).mockImplementationOnce(() => new Promise(resolve => { response = resolve; }));
+    const { result, rerender } = renderHook(({ plugin }: { plugin: PluginView }) => usePluginRunners(plugin), { initialProps: { plugin } });
+    const manifest = plugin.manifest!;
+    const [oldProvider] = manifest.contributes.runnerProviders!;
+    const updated = { ...plugin, manifest: {
+      ...manifest, contributes: { ...manifest.contributes, runnerProviders: [{ ...oldProvider, id: 'renewed-machine' }] },
+    } };
+    rerender({ plugin: updated });
+    await act(async () => { response(status([
+      cloudRunner('retired-pool', ['claude']),
+      cloudRunner('current-pool', ['codex'], ' cloud-machines ', ' renewed-machine '),
+      cloudRunner('wrong-case', ['claude'], 'cloud-machines', 'Renewed-Machine'),
+      cloudRunner('other-plugin-pool', ['claude'], 'other-plugin', 'renewed-machine'),
+    ])); });
+    expect(result.current.runners?.map(runner => runner.id)).toEqual(['current-pool']);
+    rerender({ plugin });
+    expect(result.current.runners?.map(runner => runner.id)).toEqual(['retired-pool']);
+    expect(getRunnersStatus).toHaveBeenCalledTimes(1);
   });
 
   it('counts the runners of the plugin and says whether an enabled agent lists them', async () => {
@@ -130,6 +157,51 @@ describe('Plugin setup steps', () => {
   it('does not read the runners for a plugin without a runner type', async () => {
     await open(exampleAt('enabled'), /Example pack/);
     expect(getRunnersStatus).not.toHaveBeenCalled();
+  });
+
+  it('keeps Use it open until an enabled runner is listed by an enabled agent', async () => {
+    const disabled = { ...cloudRunner('disabled-pool', ['claude']), enabled: false, health: 'disabled' as const };
+    vi.mocked(getRunnersStatus).mockResolvedValueOnce(status([disabled]));
+    await open(runnerPluginAt('enabled'), /Cloud Machines/);
+    await waitFor(() => expect(screen.getByTestId('plugin-next-step')).toHaveTextContent('The runner for this plugin is disabled.'));
+    expect(progress()[4]).toHaveAttribute('aria-current', 'step');
+    expect(step('Use it')).toHaveAttribute('data-expanded', 'true');
+    expect(within(step('Use it')).getByTestId('plugin-runner')).toHaveTextContent('disabled-pool · disabled · listed by claude');
+
+    vi.mocked(getRunnersStatus).mockResolvedValueOnce(status([disabled, cloudRunner('enabled-pool', [])]));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(screen.getByTestId('plugin-next-step')).toHaveTextContent('1 enabled runner uses this plugin, but no enabled agent lists it yet.');
+    expect(progress()[4]).toHaveAttribute('aria-current', 'step');
+
+    vi.mocked(getRunnersStatus).mockResolvedValueOnce(status([disabled, cloudRunner('enabled-pool', ['codex'])]));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(step('Use it')).toHaveAttribute('data-done', 'true');
+    expect(screen.getByTestId('plugin-next-step')).toHaveTextContent('Set up. 1 enabled runner uses this plugin, listed by 1 agent: codex.');
+  });
+
+  it('retains disable and uninstall for an unavailable installed plugin without setup progress', async () => {
+    const removed = { ...exampleAt('enabled'), manifest: null, available: false, connections: [], contributions: undefined };
+    await open(removed, /example-pack/);
+    expect(screen.getByTestId('plugin-state')).toHaveTextContent('Degraded');
+    expect(screen.queryByTestId('plugin-next-step')).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Setup progress' })).toBeNull();
+    expect(screen.queryByTestId('plugin-step')).toBeNull();
+    const disable = screen.getByRole('button', { name: 'Disable plugin' });
+    vi.mocked(setPluginEnabled).mockResolvedValueOnce({ plugin: {
+      ...removed, state: 'installed', installation: { ...removed.installation!, enabled: false },
+    } });
+    await act(async () => { fireEvent.click(disable); });
+    expect(setPluginEnabled).toHaveBeenCalledWith('example-pack', false);
+    expect(screen.queryByRole('button', { name: 'Disable plugin' })).toBeNull();
+    expect(screen.queryByText(/in step 4/)).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /Turn the plugin on/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Uninstall…' }));
+    vi.mocked(uninstallPlugin).mockResolvedValueOnce({ plugin: { ...removed, state: 'available', installation: null } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Uninstall example-pack' })); });
+    expect(uninstallPlugin).toHaveBeenCalledWith('example-pack');
+    expect(screen.queryByRole('region', { name: 'Uninstall' })).toBeNull();
+    expect(screen.queryByText(/It can only be disabled or uninstalled|It can only be uninstalled/)).toBeNull();
   });
 
   it('hides Limit to repositories for a runner provider, and keeps it for a plugin whose contributions read it', async () => {
