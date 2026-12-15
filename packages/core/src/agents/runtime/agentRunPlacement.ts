@@ -117,18 +117,10 @@ async function extensionRefusalOf(runner: AgentRunnerDefinition, runtime: Provid
     return { error: new AgentRuntimeCapabilityError(`Agent runner "${runner.id}" applies Extension Library items differently from runner "${filter.runner}", which this run's items were prepared for`, runtime.kind, 'skills') };
 }
 
-/** Why `runtime` (runner `runner`) cannot run the spec, as the error the launch would throw; else the workspace transport it would use. */
-async function refusalOf(
-    runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime, request: AgentRunPlacementRequest, deps: AgentRunPlacementDeps,
-): Promise<{ error: Error } | { mode: WorkspaceTransportMode | 'none' }> {
-    const { config, spec } = request;
-    // e.g. a CLI version the runtime does not provide: refused, never run on another version.
-    const configRefusal = runtime.unsupportedAgentConfig?.(config, spec);
-    if (configRefusal) return { error: new AgentRuntimeCapabilityError(`Agent runtime "${runtime.kind}" cannot run ${spec.name}: ${configRefusal}`, runtime.kind, 'agent_config') };
-    if (spec.network.restriction || spec.network.policy?.mode === 'restricted') await runtime.refreshNetworkCapability?.();
-    const extensionRefusal = await extensionRefusalOf(runner, runtime, request, deps);
-    if (extensionRefusal) return extensionRefusal;
-    try { await deps.assertRuntimePackages(runtime, spec); } catch (error) { return { error: error as Error }; }
+/** The workspace transport `runtime` (runner `runner`) would use for the spec, or why it cannot use one. */
+function workspaceModeOf(
+    runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime, spec: AgentRunSpec, deps: AgentRunPlacementDeps,
+): { error: Error } | { mode: WorkspaceTransportMode | 'none' } {
     let mode: WorkspaceTransportMode | 'none';
     try {
         mode = spec.workspace.mode === 'none' ? 'none' : resolveWorkspaceTransportMode(spec, runtime.capabilities, deps.environment);
@@ -142,6 +134,24 @@ async function refusalOf(
     if (mode === 'clone' && spec.workspace.readOnly) {
         return { error: new AgentRuntimeCapabilityError(`Agent runner "${runner.id}" cannot run ${spec.name}: it needs a read-only workspace, which only a runner that bind-mounts the workspace (the instance's Docker runner) enforces`, runtime.kind, 'read_only_workspace') };
     }
+    return { mode };
+}
+
+/** Why `runtime` (runner `runner`) cannot run the spec, as the error the launch would throw; else the workspace transport it would use. */
+async function refusalOf(
+    runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime, request: AgentRunPlacementRequest, deps: AgentRunPlacementDeps,
+): Promise<{ error: Error } | { mode: WorkspaceTransportMode | 'none' }> {
+    const { config, spec } = request;
+    // e.g. a CLI version the runtime does not provide: refused, never run on another version.
+    const configRefusal = runtime.unsupportedAgentConfig?.(config, spec);
+    if (configRefusal) return { error: new AgentRuntimeCapabilityError(`Agent runtime "${runtime.kind}" cannot run ${spec.name}: ${configRefusal}`, runtime.kind, 'agent_config') };
+    if (spec.network.restriction || spec.network.policy?.mode === 'restricted') await runtime.refreshNetworkCapability?.();
+    const extensionRefusal = await extensionRefusalOf(runner, runtime, request, deps);
+    if (extensionRefusal) return extensionRefusal;
+    try { await deps.assertRuntimePackages(runtime, spec); } catch (error) { return { error: error as Error }; }
+    const workspace = workspaceModeOf(runner, runtime, spec, deps);
+    if ('error' in workspace) return workspace;
+    const { mode } = workspace;
     // Bind mounts, MCP grant, restricted network: as checked at launch, on the spec the transport would launch.
     const workspaceFree = mode === 'none' && !spec.workspace.kind;
     try { deps.assertSupports(runtime, mode === 'bind' || workspaceFree ? spec : transportedSpec(spec)); }
