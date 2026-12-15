@@ -170,7 +170,7 @@ export class RunnerStatusService {
         // An enrolled runner no definition drives yet (created through the admin API, pending enrolment): listed so it can be managed.
         for (const row of enrolled) {
             if (row.provider_plugin || named.has(row.id) || definitions.some(def => def.id === row.id)) continue;
-            definitions.push({ id: row.id, kind: row.kind === 'ephemeral' ? 'ephemeral' : 'remote', settings: {}, enabled: row.state !== 'revoked' });
+            definitions.push({ id: row.id, kind: 'remote', settings: {}, enabled: row.state !== 'revoked' });
         }
         return { definitions, enrolled };
     }
@@ -283,7 +283,7 @@ export class RunnerStatusService {
             // An enrolled runner without a definition yet: its definition is created on its first change.
             const enrolled = await this.deps.database('runners').where({ id }).first('id', 'kind', 'provider_plugin').catch(() => undefined) as { kind: string; provider_plugin: string | null } | undefined;
             if (!enrolled || enrolled.provider_plugin) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
-            list.push({ id, kind: enrolled.kind === 'ephemeral' ? 'ephemeral' : 'remote', settings: {}, enabled: true });
+            list.push({ id, kind: 'remote', settings: {}, enabled: true });
             index = list.length - 1;
         }
         return { list, index };
@@ -352,7 +352,7 @@ export class RunnerStatusService {
     async defineRemoteRunner(runner: Pick<RemoteRunner, 'id' | 'kind'>): Promise<void> {
         const list = await this.definitions();
         if (list.some(def => def.id === runner.id || (REMOTE_KINDS.has(def.kind) && enrolledRunnerIdOf(def) === runner.id))) return;
-        list.push({ id: runner.id, kind: runner.kind === 'ephemeral' ? 'ephemeral' : 'remote', settings: {}, enabled: true });
+        list.push({ id: runner.id, kind: 'remote', settings: {}, enabled: true });
         await this.saveDefinitions(list);
     }
 

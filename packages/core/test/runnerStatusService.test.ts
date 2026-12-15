@@ -12,6 +12,7 @@ import { forgetRunnerRun, recordRunnerLoadSample, resetRunnerLoad, runnerLoad, s
 import { runnerDependentsOf } from '../src/runners/runnerDependents.js';
 import { remoteRunnerRuntimeFor } from '../src/agents/runtime/remoteRunnerRuntime.js';
 import { formatSpillWait } from '../src/agents/runtime/agentRunnerRecord.js';
+import { registeredAgentRuntimes } from '../src/agents/runtime/registry.js';
 
 const NOW = Date.parse('2026-12-13T12:00:00Z');
 
@@ -253,6 +254,23 @@ test('a remote runner gets a definition once, and the connection test reports th
     assert.equal(result.detail, 'probe');
     await assert.rejects(h.service.testConnection('nope'), { code: 'RUNNER_NOT_FOUND' });
     assert.equal(enrolledRunnerIdOf({ id: 'a', settings: { PROPR_REMOTE_RUNNER_ID: 'b' } }), 'b');
+});
+
+test('an admin-added ephemeral runner is defined with a kind the runtime registry serves', async () => {
+    // Ephemerality lives on the enrolment row; the definition drives the same remote runtime.
+    // A definition of kind `ephemeral` would fail every launch with "unknown runtime kind".
+    const registered = new Set(registeredAgentRuntimes());
+    const h = await harness();
+    await h.service.defineRemoteRunner({ id: 'one-shot', kind: 'ephemeral' });
+    assert.deepEqual(h.stored, [{ id: 'one-shot', kind: 'remote', settings: {}, enabled: true }]);
+    assert.ok(registered.has(h.stored[0].kind));
+
+    const pending = await harness();
+    await pending.db('runners').insert({ id: 'pending-job', name: 'pending-job', kind: 'ephemeral', state: 'pending', created_at: new Date(NOW), updated_at: new Date(NOW) });
+    const listed = (await pending.service.listDefinitions()).definitions.find(def => def.id === 'pending-job');
+    assert.equal(listed?.kind, 'remote');
+    await pending.service.setLimit('pending-job', 1);
+    assert.equal(pending.stored.find(def => def.id === 'pending-job')?.kind, 'remote');
 });
 
 test('join instructions carry the token in the command and in the SSH form', () => {
