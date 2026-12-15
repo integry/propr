@@ -2,14 +2,14 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import knex, { type Knex } from 'knex';
 import {
-  parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput,
+  PluginDeliveryError, parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput,
 } from '@propr/shared';
 import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvider } from '../../plugins/testing/index.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
 import { up as handoffsMigration } from '../src/db/migrations/20261213100000_create_runner_bootstrap_handoffs.js';
 import { RunnerBootstrapHandoffs } from '../src/runners/runnerBootstrapHandoff.js';
 import { RunnerProviderController } from '../src/runners/providers/runnerProviderController.js';
-import { DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderTypes.js';
+import { DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderTypes.js';
 import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
 import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
 import { setAgentRunnerDefinitions } from '../src/agents/runtime/runtimeSelection.js';
@@ -50,7 +50,7 @@ async function invokeFake(fake: FakeRunnerProvider, handler: string, input: Plug
     const result = await fake.handlers[handler as keyof FakeRunnerProvider['handlers']](input, kit.ctx);
     return { outcome: 'succeeded', timedOut: false, durationMs: 1, error: null, logs: kit.logs, ...(result === undefined ? {} : { result: result as never }) };
   } catch (error) {
-    return { outcome: 'failed', timedOut: false, durationMs: 1, error: (error as Error).message, logs: kit.logs };
+    return { outcome: 'failed', timedOut: false, durationMs: 1, error: (error as Error).message, logs: kit.logs, ...((error as { permanent?: unknown }).permanent === true ? { permanent: true } : {}) };
   }
 }
 
@@ -693,6 +693,36 @@ test('a final failed provision retires immediately without waiting for another p
   assert.equal(done.destroyReason, 'provision_failed');
   assert.equal(done.provisionAttempts, PROVISION_MAX_ATTEMPTS);
   assert.deepEqual(h.retired, [machine.runnerId]);
+});
+
+test('a provision the service refuses is not retried, and the runner takes no runs until the cooldown ends or its settings change', async t => {
+  // Hetzner Cloud with no capacity for the server type in the location answers 412 `resource_unavailable`:
+  // the attempt used to be retried, and once the machine was given up a waiting run reserved a new one at
+  // once, so the same refused server was requested every minute or two for as long as runs waited.
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  const provision = h.fake.handlers.provision;
+  let calls = 0;
+  h.fake.handlers.provision = async () => { calls++; throw new PluginDeliveryError('Acme Cloud answered HTTP 412 (resource_unavailable)', { permanent: true }); };
+  await h.controller.tick();
+  assert.equal(calls, 1);
+  const [given] = await h.database('runner_provider_machines').select('state', 'destroy_reason', 'provision_attempts');
+  assert.deepEqual({ ...given }, { state: 'destroyed', destroy_reason: 'provision_failed', provision_attempts: 1 }, 'not retried');
+  // A run waiting on the runner fails with the reason (or moves down its agent's runner list).
+  await assert.rejects(h.controller.acquire('cloud', { pollMs: 10, signal: AbortSignal.timeout(2_000) }),
+    /its last machine could not be provisioned \(Acme Cloud answered HTTP 412 \(resource_unavailable\)\)/);
+  h.clock.now += 60_000;
+  await h.controller.tick();
+  assert.equal(calls, 1, 'no new machine during the cooldown');
+  // Changed settings (another server type or location) are tried at once.
+  h.definitions[0] = definition({ minWarm: 1, maxMachines: 1, 'provider.size': 'large' });
+  await h.controller.tick();
+  assert.equal(calls, 2);
+  // After the cooldown the runner is tried again, and a machine that starts clears the block.
+  h.fake.handlers.provision = provision;
+  h.clock.now += PROVIDER_FAILING_COOLDOWN_MS;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 1);
+  assert.equal(h.controller.availabilityOf('cloud').usable, true);
 });
 
 test('a waiter rechecks a disabled runner when a machine joins', async t => {
