@@ -1,7 +1,7 @@
 import {
   PluginDeliveryError,
   type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
-  type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
+  type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
 } from '@propr/shared';
 import { ProviderApiError, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
 
@@ -202,4 +202,50 @@ export async function listMachines(input: PluginRunnerListInput, ctx: PluginCont
       state: machineState(machine.state),
     })),
   };
+}
+
+/**
+ * Fly's published list prices, taken from https://fly.io/pricing.md on 2026-12-15 (also
+ * https://docs.fly.io/about/pricing). Machines bill by the second while running; a running Machine's
+ * root filesystem is not billed separately (only a stopped one's is). Prices are per month (730 hours)
+ * in Ashburn (iad): a preset per CPU count with its included memory, more memory at $6.00 per GB per
+ * month, and a region's price is the Ashburn price times its multiplier, applied to CPU and memory.
+ * Reservations and discounts are not applied. Fly answers no price through its API, so a change of
+ * Fly's prices needs this table updated; an operator rate (`propr runner rate`) replaces it.
+ */
+export const FLY_PRICES = {
+  source: 'https://fly.io/pricing.md',
+  takenOn: '2026-12-15',
+  hoursPerMonth: 730,
+  extraMemoryPerGbMonth: 6,
+  presets: {
+    shared: { includedMbPerCpu: 256, perMonth: { 1: 2.19, 2: 4.39, 4: 8.78, 6: 13.16, 8: 17.55 } as Record<number, number> },
+    performance: {
+      includedMbPerCpu: 2048,
+      perMonth: { 1: 33.0, 2: 66.0, 4: 132.01, 6: 198.01, 8: 264.01, 10: 330.01, 12: 396.02, 14: 462.02, 16: 528.02 } as Record<number, number>,
+    },
+  },
+  regionMultipliers: {
+    ewr: 1.0, iad: 1.0, ams: 1.038, arn: 1.038, yyz: 1.115, cdg: 1.135, lhr: 1.135, fra: 1.154, sjc: 1.192,
+    lax: 1.2, dfw: 1.25, ord: 1.25, sin: 1.269, syd: 1.269, jnb: 1.303, nrt: 1.308, gru: 1.615,
+  } as Record<string, number>,
+} as const;
+
+/**
+ * The hourly list price (USD) of a Machine of `size` (`<cpuKind>:<cpus>:<memoryMb>`, the provider's
+ * `machine.size` settings) in `region`; null for a guest Fly has no preset for, or a region the table
+ * does not list (or none: Fly then picks the region).
+ */
+export function machinePrice(input: PluginRunnerPriceInput): PluginRunnerPriceResult | null {
+  const [cpuKind, cpusText, memoryText, ...rest] = input.size.split(':');
+  if (rest.length || (cpuKind !== 'shared' && cpuKind !== 'performance')) return null;
+  const cpus = Number(cpusText);
+  const memoryMb = Number(memoryText);
+  const multiplier = input.region && Object.hasOwn(FLY_PRICES.regionMultipliers, input.region) ? FLY_PRICES.regionMultipliers[input.region] : undefined;
+  const preset = FLY_PRICES.presets[cpuKind];
+  const base = Object.hasOwn(preset.perMonth, cpus) ? preset.perMonth[cpus] : undefined;
+  if (multiplier === undefined || base === undefined || !Number.isInteger(memoryMb) || memoryMb <= 0) return null;
+  const extraGb = Math.max(0, memoryMb - cpus * preset.includedMbPerCpu) / 1024;
+  const perMonth = (base + extraGb * FLY_PRICES.extraMemoryPerGbMonth) * multiplier;
+  return { perHourUsd: Math.round(perMonth / FLY_PRICES.hoursPerMonth * 1e6) / 1e6 };
 }

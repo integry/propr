@@ -1,9 +1,10 @@
 import {
   definePluginHandler,
-  type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerProvisionInput,
+  type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerPriceInput, type PluginRunnerPriceResult,
+  type PluginRunnerProvisionInput,
   type PluginRunnerProvisionResult, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
 } from '@propr/shared';
-import { destroyMachine, listMachines, machineStatus, provisionMachine } from './fly.js';
+import { destroyMachine, listMachines, machinePrice, machineStatus, provisionMachine } from './fly.js';
 
 /**
  * Handlers of the Fly Machines runner provider (`contributes.runnerProviders`
@@ -15,8 +16,10 @@ import { destroyMachine, listMachines, machineStatus, provisionMachine } from '.
  * - `status`, `destroy`, `list`: the Machine's state, its destruction, and the
  *   Machines whose metadata names this plugin and this instance.
  *
- * No `price` handler: Fly publishes its compute rates on its pricing page,
- * but the Machines API returns none, and the plugin does not scrape the page.
+ * - `price`: the hourly list price of the Machine's guest (CPU kind, CPUs,
+ *   memory) in its region, from Fly's published prices built into the plugin
+ *   (`FLY_PRICES` in fly.ts, with their source and date): the Machines API
+ *   returns none. An operator rate (`propr runner rate`) replaces it.
  */
 export const provision = definePluginHandler<PluginRunnerProvisionInput, PluginRunnerProvisionResult>((input, ctx) => provisionMachine(input, ctx));
 
@@ -25,3 +28,5 @@ export const status = definePluginHandler<PluginRunnerStatusInput, PluginRunnerS
 export const destroy = definePluginHandler<PluginRunnerDestroyInput, void>((input, ctx) => destroyMachine(input, ctx));
 
 export const list = definePluginHandler<PluginRunnerListInput, PluginRunnerListResult>((input, ctx) => listMachines(input, ctx));
+
+export const price = definePluginHandler<PluginRunnerPriceInput, PluginRunnerPriceResult | null>(input => machinePrice(input));

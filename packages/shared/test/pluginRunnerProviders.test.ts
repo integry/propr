@@ -59,6 +59,16 @@ test('the manifest check refuses runner providers it cannot run safely', () => {
   assert.match(errors(manifest({ contributes: { runnerProviders: [unpriced] } })).join('\n'), /name the machine size setting/);
   const unknownSize = { ...provider(), machine: { size: 'missing' } };
   assert.match(errors(manifest({ contributes: { runnerProviders: [unknownSize] } })).join('\n'), /prices by setting missing, which it does not define/);
+  // A size of several settings: string and number settings, each named once; the region stays a string setting.
+  const sized = (size: string[], cpus: object = { type: 'number' as const, label: 'CPUs', integer: true }) => ({ ...provider(), settings: { ...provider().settings,
+    properties: { ...provider().settings.properties, cpus, debug: { type: 'boolean' as const, label: 'Debug' } } }, machine: { size, region: 'region' } });
+  assert.deepEqual(errors(manifest({ contributes: { runnerProviders: [sized(['size', 'cpus'])] } })), []);
+  assert.match(errors(manifest({ contributes: { runnerProviders: [sized(['size', 'debug'])] } })).join('\n'), /prices by setting debug, which is not a string or number setting/);
+  assert.match(errors(manifest({ contributes: { runnerProviders: [sized(['size', 'size'])] } })).join('\n'), /names setting size more than once in machine\.size/);
+  assert.match(errors(manifest({ contributes: { runnerProviders: [{ ...provider(), machine: { size: 'cpus' } }] } })).join('\n'), /does not define/);
+  const numberSize = { ...sized(['size']), machine: { size: 'cpus', region: 'region' } };
+  assert.match(errors(manifest({ contributes: { runnerProviders: [numberSize] } })).join('\n'), /prices by setting cpus, which is not a string setting/, 'a single size setting stays a string');
+  assert.ok(errors(manifest({ contributes: { runnerProviders: [sized([])] } })).length, 'an empty size list');
   const badMode = { ...provider(), mode: 'cluster' };
   assert.ok(errors(manifest({ contributes: { runnerProviders: [badMode as never] } })).length);
   const twice = { ...provider(), capabilities: { add: ['restricted-network' as const], remove: ['restricted-network' as const] } };

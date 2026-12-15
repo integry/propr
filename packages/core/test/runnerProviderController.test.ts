@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import knex, { type Knex } from 'knex';
 import {
-  PluginDeliveryError, parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput,
+  PluginDeliveryError, parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput, type PluginRunnerProvider,
 } from '@propr/shared';
 import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvider } from '../../plugins/testing/index.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
@@ -908,4 +908,16 @@ test('the price handler supplies the rate of runs on the provider runner', async
   assert.deepEqual(machine, { size: 'small', region: 'eu', provider: 'acme-cloud/vm' });
   assert.deepEqual(await source.fetchRate(machine!), { perHourUsd: 0.1 });
   assert.deepEqual(h.invocations.at(-1)?.input, { kind: 'runner_price', provider: 'vm', size: 'small', region: 'eu' });
+});
+
+test('a machine size of several settings is priced by their values joined in order, unset ones at their defaults', () => {
+  const provider = {
+    id: 'vm', handlers: { price: 'price' }, machine: { size: ['kind', 'cpus', 'memory'], region: 'region' },
+    settings: { type: 'object', properties: { kind: { type: 'string', default: 'shared' }, cpus: { type: 'number', default: 2 }, memory: { type: 'number' }, region: { type: 'string' } }, required: [] },
+  } as unknown as PluginRunnerProvider;
+  const source = runnerProviderPriceSource(async () => ({ outcome: 'succeeded', result: null }) as never, () => provider);
+  const runner = (settings: Record<string, unknown>) => ({ id: 'fly', kind: 'plugin', settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 1, ...settings } }) as never;
+  assert.deepEqual(source.machineOf(runner({ 'provider.memory': 4096, 'provider.region': 'fra' })), { size: 'shared:2:4096', region: 'fra', provider: 'acme-cloud/vm' });
+  assert.deepEqual(source.machineOf(runner({ 'provider.kind': 'performance', 'provider.cpus': 4, 'provider.memory': 8192 })), { size: 'performance:4:8192', provider: 'acme-cloud/vm' });
+  assert.equal(source.machineOf(runner({ 'provider.region': 'fra' })), null, 'memory has no value and no default');
 });
