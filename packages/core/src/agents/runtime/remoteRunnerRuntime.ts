@@ -82,6 +82,14 @@ export interface RemoteRunnerRuntimeOptions {
     loadPackages?: () => Promise<readonly string[]>;
     /** Keeps a probe outcome on the runner record; defaults to the runners table (best effort). */
     recordImageStatus?: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
+    /** Whether the runner is revoked, asked when its connection drops; defaults to its record in the runners table. */
+    runnerRevoked?: (runnerId: string) => Promise<boolean>;
+}
+
+/** Whether the enrolled runner `runnerId` is revoked, from its record. */
+async function runnerRevokedInDatabase(runnerId: string): Promise<boolean> {
+    const [{ db }, { RemoteRunnerService }] = await Promise.all([import('../../db/connection.js'), import('../../runners/remoteRunnerService.js')]);
+    return (await new RemoteRunnerService({ database: db }).getRunner(runnerId))?.state === 'revoked';
 }
 
 /**
@@ -193,6 +201,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     private readonly definitionId: string;
     private readonly loadPackages: () => Promise<readonly string[]>;
     private readonly recordImageStatus: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
+    private readonly runnerRevoked: (runnerId: string) => Promise<boolean>;
     /** Probe outcomes by image, with when they were taken. */
     private readonly probes = new Map<string, { at: number; hello: RemoteRunnerConnection['hello']; status: Promise<RemoteRunnerAgentImageStatus> }>();
 
@@ -226,6 +235,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             return loadAcceptedRemoteAgentRuntimePackages(definitionId);
         });
         this.recordImageStatus = options.recordImageStatus ?? recordRemoteRunnerAgentImageStatus;
+        this.runnerRevoked = options.runnerRevoked ?? runnerRevokedInDatabase;
         const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
         this.baseCapabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
@@ -350,7 +360,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         const forwardTarget = this.forwardTarget(spec, extension?.gatewayUrl);
         return startRemoteRun({
             kind: this.kind, runnerId: this.runnerId, connection: this.connection, leaseMs: this.graceMs, graceMs: this.graceMs,
-            timeline: this.timeline, records: this.records, ...(forwardTarget ? { forwardTarget } : {}),
+            timeline: this.timeline, records: this.records, runnerRevoked: this.runnerRevoked, ...(forwardTarget ? { forwardTarget } : {}),
             authorizeRunnerStart: this.authorizeRunnerStart, serviceEnforcesAllowlist: this.baseCapabilities.supportsRestrictedNetwork,
             agentImage: image => this.agentImage(image), loadPackages: this.loadPackages, probe: image => this.probeAgentImage(image),
             ...(extension ? { extension: { skillFiles: extension.skillFiles, secrets: extension.secrets, packageInstall: extension.packageInstall, beforeLaunch: () => extension.beforeLaunch() } } : {}),

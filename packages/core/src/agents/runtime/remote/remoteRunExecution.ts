@@ -64,6 +64,12 @@ export interface RemoteRunContext extends RemoteRunImageContext {
     serviceEnforcesAllowlist?: boolean;
     forwardTarget?: RunnerMcpForwardTarget;
     extension?: RemoteRunExtension & { beforeLaunch?: () => Promise<void> };
+    /**
+     * Whether the runner is revoked. Asked when the connection drops: a revocation closes
+     * the runner's session after marking it revoked, so its runs fail at once instead of
+     * waiting out the grace window for a reconnect that is always refused.
+     */
+    runnerRevoked?: (runnerId: string) => Promise<boolean>;
 }
 
 const UNKNOWN_RUN = /Unknown run/;
@@ -227,6 +233,16 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 timeline(lost, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'lost', since: at, graceMs });
                 fail(new RemoteRunnerTransportError(lost));
             }, Math.max(0, graceMs - (Date.now() - since)));
+            void (context.runnerRevoked?.(runnerId) ?? Promise.resolve(false)).catch(error => {
+                logger.debug({ runner: runnerId, run: runId, err: (error as Error).message }, 'Could not read whether the disconnected runner is revoked; waiting for its reconnect');
+                return false;
+            }).then(revoked => {
+                if (!revoked || exited || transportError) return;
+                clearTimeout(graceTimer);
+                const message = `Runner ${runnerId} was revoked; the run failed and the runner removes it.`;
+                timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'revoked', since: at, graceMs });
+                fail(new RemoteRunnerTransportError(message));
+            });
         },
         onReconnected(state, since, reaped) {
             clearTimeout(graceTimer);

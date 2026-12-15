@@ -55,6 +55,8 @@ interface Harness {
     packages: string[];
     /** Probe outcomes the runtime kept on the runner record. */
     imageStatuses: RemoteRunnerAgentImageStatus[];
+    /** The runner's record says it is revoked. */
+    revoked: boolean;
     drop(): void;
 }
 
@@ -72,11 +74,12 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
     const timeline: RemoteRunTimelineEvent[] = [];
     const sent: InstanceToRunnerMessage[] = [];
     const h: Harness = {
-        simulator, runner, timeline, sent, offline: false, packages: [], imageStatuses: [],
+        simulator, runner, timeline, sent, offline: false, packages: [], imageStatuses: [], revoked: false,
         runtime: new RemoteRunnerRuntime({
             authorizeRunnerStart: async (_id, _runId, disposable) => { assert.equal(disposable, ephemeral); },
             loadPackages: async () => h.packages,
             recordImageStatus: async (_runnerId, status) => { h.imageStatuses.push(status); },
+            runnerRevoked: async runnerId => { assert.equal(runnerId, 'laptop'); return h.revoked; },
             runnerId: 'laptop', graceMs, leaseMarginMs: 0, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
             environment: { ...process.env, PROPR_INTERNAL_API_URL: 'http://127.0.0.1:4000', ...environment },
             timeline: async (_taskId, _reason, entry) => { timeline.push(entry); },
@@ -658,6 +661,39 @@ test('past the grace window the run fails with a transport error, and its slot i
     assert.ok(Date.now() - droppedAt >= graceMs, 'not before the lease lapsed');
     await eventually(() => h.simulator.containers.size === 0, 5_000, 'the runner reaps the run');
     h.offline = false;
+});
+
+test('a run on a revoked runner fails as soon as the connection drops, without waiting out the grace window', async t => {
+    // Revocation marks the runner revoked, then closes its session: the worker sees only the
+    // dropped channel, and the runner's reconnects are refused from then on.
+    const graceMs = 60_000;
+    const h = await harness(t, { graceMs });
+    h.simulator.program = (container, docker) => docker.emit(container.name, 'stdout', 'started\n');
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    await eventually(async () => (await handle.inspect()).id !== undefined, 5_000, 'the run id');
+    h.revoked = true;
+    h.offline = true;
+    const droppedAt = Date.now();
+    h.drop();
+    await assert.rejects(handle.wait(), (error: unknown) => error instanceof RemoteRunnerTransportError && /Runner laptop was revoked/.test(error.message));
+    assert.ok(Date.now() - droppedAt < 5_000, 'the run failed at once, not after the grace window');
+    assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'revoked'), 'the revocation is on the timeline');
+    assert.ok(!h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'lost'));
+});
+
+test('a dropped connection whose revocation check fails waits for the reconnect as before', async t => {
+    const h = await harness(t, { graceMs: 60_000 });
+    h.simulator.program = (container, docker) => docker.emit(container.name, 'stdout', 'started\n');
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    await eventually(async () => (await handle.inspect()).id !== undefined, 5_000, 'the run id');
+    Object.defineProperty(h, 'revoked', { get() { throw new Error('database unavailable'); } });
+    h.drop();
+    await eventually(() => h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'reconnected'), 5_000, 'the reconnect');
+    assert.ok(!h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'revoked'));
+    for (const container of h.simulator.containers.values()) h.simulator.exit(container.name, 0);
+    assert.equal((await handle.wait()).exitCode, 0);
 });
 
 test('a cold image pull that outlasts the initial lease does not lose a connected run: the lease is renewed while the runner prepares it', async t => {

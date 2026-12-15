@@ -10,7 +10,7 @@ import logger from '../../../utils/logger.js';
 
 export type RemoteRunTimelineEvent =
     | { event: 'agent.runner.startup'; runner: string; run: string; step: string; status: 'started' | 'progress' | 'completed' | 'failed'; detail?: string }
-    | { event: 'agent.runner.connection'; runner: string; run: string; state: 'disconnected' | 'reconnected' | 'lost'; since?: string; graceMs?: number }
+    | { event: 'agent.runner.connection'; runner: string; run: string; state: 'disconnected' | 'reconnected' | 'lost' | 'revoked'; since?: string; graceMs?: number }
     | { event: 'agent.runner.emulation'; runner: string; run: string; image: string; architecture: string | null };
 
 /** Records one timeline entry for task `taskId`; failures are the recorder's to log, never the run's. */
