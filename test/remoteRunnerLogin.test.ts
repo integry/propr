@@ -104,7 +104,10 @@ test('retry removes only the original run before releasing its machine', async (
     const removed: string[] = [];
     let released = 0;
     (fake.connection as { request: unknown }).request = async (item: RunnerRequest) => {
-        if (item.op === 'remove' && removed.push(item.runId) === 1) throw new Error('Runner disconnected');
+        if (item.op === 'remove') {
+            if (removed.push(item.runId) === 1) throw new Error('Unknown runner operation');
+            return { removed: false }; // Already gone.
+        }
         return original(item as never);
     };
     const login = await startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE,

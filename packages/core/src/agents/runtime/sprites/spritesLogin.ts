@@ -11,7 +11,7 @@ import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesPr
 const SPRITE_LOGIN_PATH = `${REMOTE_LOGIN_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin`;
 const SU_EXEC = '/usr/local/bin/su-exec';
 
-type LoginPool = Pick<SpritePool, 'acquire' | 'discard'>;
+type LoginPool = Pick<SpritePool, 'acquire' | 'discard'> & Partial<Pick<SpritePool, 'recheckLoginRemoval'>>;
 
 /**
  * Runs the provider login CLI with a TTY on the dedicated temporary Sprite.
@@ -40,7 +40,7 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
     let closed: Promise<void> | undefined;
     const close = () => closed ??= pool.discard(sprite).catch(error => {
         logger.warn({ sprite: sprite.name, err: error }, 'Could not delete the Sprite used for an agent login');
-        throw new RemoteLoginCleanupError(() => pool.discard(sprite));
+        throw new RemoteLoginCleanupError(() => pool.recheckLoginRemoval?.(sprite) ?? pool.discard(sprite));
     });
     try {
         request.signal.throwIfAborted();

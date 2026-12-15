@@ -6,11 +6,22 @@ import {
     REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment, remoteLoginFileDirectories, remoteLoginFiles,
     RemoteLoginCapacityError, RemoteLoginCleanupError, shellQuote, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
-import type { MachineLaunch, MachinesApi } from './api.js';
-import { deleteFlyMachine, FlyMachineSlot } from './capacity.js';
+import { MachineCreateUnconfirmedError, MachineNotFoundAfterCreateError, type MachineLaunch, type MachinesApi } from './api.js';
+import { deleteFlyMachine, FlyMachineSlot, retainedMachineChecks } from './capacity.js';
 import type { FlyConfig } from './config.js';
 import { ownFlyLoginMachine, reclaimLeftoverFlyLoginMachines } from './flyLoginLeftovers.js';
 import { machineLimitRefusal } from './machineLimit.js';
+
+/** A lost reply can leave the login relay running even without a capacity cap.
+ * Match only this request's UUID and never dispatch a second create here. */
+function unconfirmedLogin(api: MachinesApi, app: string, name: string): RemoteLoginCleanupError {
+    const since = performance.now();
+    return new RemoteLoginCleanupError(async () => {
+        const id = await api.find(name);
+        if (id) return deleteFlyMachine(api, id, { app, run: 'agent-login' });
+        if (performance.now() - since < retainedMachineChecks.lostCreateWindowMs) throw new Error('Waiting for login Machine creation to settle');
+    });
+}
 
 /** Login Machines are named apart from agent (`propr-<uuid>`) and build (`propr-build-`) Machines. */
 export const FLY_LOGIN_PREFIX = 'propr-login-';
@@ -211,6 +222,9 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
     } catch (error) {
         disown?.();
         void slot.releaseUndeleted(id);
+        if (error instanceof MachineCreateUnconfirmedError || error instanceof MachineNotFoundAfterCreateError) {
+            throw unconfirmedLogin(api, config.app, name);
+        }
         throw error;
     }
     const machine = id;

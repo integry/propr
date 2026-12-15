@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
 import Redis from 'ioredis-mock';
 import { FLY_LOGIN_DIR, flyLoginRelayScript, parseFlyLoginPoll, startFlyLogin } from '../packages/core/src/agents/runtime/fly/flyLogin.js';
-import { MachinesHttpError, type MachineLaunch, type MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
+import { MachineCreateUnconfirmedError, MachineNotFoundAfterCreateError, MachinesHttpError, type MachineLaunch, type MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
 import type { FlyConfig } from '../packages/core/src/agents/runtime/fly/config.js';
 import { startSpriteLogin } from '../packages/core/src/agents/runtime/sprites/spritesLogin.js';
 import { FlyMachinesRuntime, flyLoginSupported } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
@@ -17,7 +17,7 @@ import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spr
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 import { SPRITES_AGENT_TYPES } from '../packages/core/src/agents/runtime/sprites/spritesCliVersions.js';
-import { RemoteLoginCapacityError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
+import { RemoteLoginCapacityError, RemoteLoginCleanupError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
 import { checkRemoteRuntimeReadiness } from '../packages/core/src/agents/runtime/remoteRuntimeReadiness.js';
 import { FlyImageResolutionError, parseImageReference, resolveFlyImage } from '../packages/core/src/agents/runtime/fly/imageResolution.js';
 import {
@@ -203,6 +203,23 @@ describe('Fly Machines interactive login', () => {
         assert.equal(refused.calls.created.length, 0);
     });
 
+    for (const Failure of [MachineCreateUnconfirmedError, MachineNotFoundAfterCreateError]) {
+        test('rechecks the exact launch after ' + Failure.name + ' without a capacity cap', async () => {
+            const { api, calls } = fakeMachines();
+            api.create = async launch => { calls.created.push(launch); throw new Failure('Unconfirmed'); };
+            const outcome = await startFlyLogin(api, flyConfig(), request()).catch(error => error);
+            assert.ok(outcome instanceof RemoteLoginCleanupError);
+            assert.equal(calls.created.length, 1);
+            const launch = calls.created[0].name;
+            api.find = async name => { assert.equal(name, launch); return undefined; };
+            await assert.rejects(outcome.retry(), /settle/);
+            api.find = async name => { assert.equal(name, launch); return 'late-machine'; };
+            await outcome.retry();
+            assert.deepEqual(calls.destroyed, ['late-machine']);
+            assert.equal(calls.created.length, 1);
+        });
+    }
+
     test('reports the organization machine limit (Free Plan) as a capacity error', async () => {
         const { api } = fakeMachines();
         api.create = async () => { throw new MachinesHttpError('POST', 422, 'machine limit reached'); };
@@ -265,6 +282,31 @@ describe('Sprites interactive login', () => {
         await assert.rejects(login.readFile('/etc/shadow'), /Invalid remote login path/);
         await login.close();
         assert.deepEqual(discarded, ['propr-abc-1']);
+    });
+
+    test('a shared Sprite that lost its lease is rechecked by name without a second deletion', async () => {
+        const { sprite } = fakeSprite();
+        const provider = new FakeSpriteOrganization();
+        await provider.createSprite(sprite.name);
+        let attempts = 0;
+        const pool = new SpritePool(provider, {
+            start() {},
+            deleteOwned: async () => { attempts++; throw new Error('Provider unavailable'); },
+            finish: async () => {},
+        } as unknown as SpriteInventory);
+        const login = await startSpriteLogin({
+            acquire: async () => ({ sprite }) as never,
+            discard: value => pool.discard(value),
+            recheckLoginRemoval: value => pool.recheckLoginRemoval(value),
+        }, request());
+        const outcome = await login.close().catch(error => error);
+        assert.ok(outcome instanceof RemoteLoginCleanupError);
+        await assert.rejects(outcome.retry(), /still being removed/);
+        assert.deepEqual(provider.deleted, []);
+        await provider.deleteSprite(sprite.name); // The shared inventory sweeper completes reclamation.
+        await outcome.retry();
+        assert.equal(attempts, 1);
+        assert.deepEqual(provider.deleted, [sprite.name]);
     });
 
     test('the first login after a Redis reset waits past the slot timeout and reaches the provider prompt', { timeout: 5000 }, async t => {

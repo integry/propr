@@ -93,11 +93,11 @@ export interface RunnerLoginContext {
 async function removeLogin(connection: RunnerLoginContext['connection'], runId: string, release: RunnerLoginContext['onClose']): Promise<void> {
     try {
         // Remove, not Stop, also cancels a registered run that has not finished starting.
-        await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal: AbortSignal.timeout(60_000) });
-    } catch (error) {
-        if (!/Unknown run/.test((error as Error).message)) {
-            throw new RemoteLoginCleanupError(() => removeLogin(connection, runId, release));
-        }
+        const result = await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal: AbortSignal.timeout(60_000) });
+        // The protocol reports false for an already absent run. A rejected request never confirms absence.
+        if (typeof result?.removed !== 'boolean') throw new Error('Missing removal acknowledgement');
+    } catch {
+        throw new RemoteLoginCleanupError(() => removeLogin(connection, runId, release));
     }
     await release?.();
 }
