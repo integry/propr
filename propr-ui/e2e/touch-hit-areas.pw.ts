@@ -232,6 +232,9 @@ test('a task in a landscape phone opens on a one-line header over 150px of timel
   const heading = (await page.getByTestId('task-timeline-heading').boundingBox())!;
   const logBar = (await page.locator('button[aria-controls="execution-event-log-content"]').boundingBox())!;
   expect(logBar.y - (heading.y + heading.height)).toBeGreaterThanOrEqual(150);
+  const overview = page.getByRole('region', { name: 'Selected run overview' });
+  await expect(page.getByTestId('task-result-pane').getByRole('region', { name: 'Selected run overview' })).toBeVisible();
+  expect((await overview.boundingBox())!.y).toBeGreaterThan(heading.y);
   await capture(page, 'touch-task-short-844x390');
   await context.close();
 });

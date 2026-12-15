@@ -9,7 +9,7 @@ import ThinkingLog from './ThinkingLog';
 import ExecutionEventLog from './ExecutionEventLog';
 import ResultOverview from './ResultOverview';
 import PromptModal from './PromptModal';
-import LogFilesModal from './LogFilesModal';
+import { useTaskRunLogs } from './useTaskRunLogs';
 import FollowupModal from './FollowupModal';
 import { ConsumptionGroup, MobileGitContext, MobilePeopleRuntime } from './ContextStrip';
 import ActionBar from './ActionBar';
@@ -18,7 +18,7 @@ import ProgressBar from './ProgressBar';
 import LeftPaneBody from './LeftPaneBody';
 import SectionLabelHeader from './SectionLabelHeader';
 import TaskVisualPreviews from './TaskVisualPreviews';
-import { useTaskData, usePromptData, useLogFilesData } from './hooks';
+import { useTaskData, usePromptData } from './hooks';
 import { useThinkingLog } from './useThinkingLog';
 import { getHistoryDerivedData } from './useHistoryData';
 import { getCleanDocumentTitle } from '../TaskList/utils.tsx';
@@ -152,6 +152,15 @@ const TimelineHeading: React.FC<{ runCount: number }> = ({ runCount }) => (
   </div>
 );
 
+function getFollowupActions(
+  props: Pick<React.ComponentProps<typeof ActionBar>, 'onFollowUp' | 'followupCommands'>,
+  merged: boolean | null | undefined,
+  hasTarget: boolean,
+) {
+  // A task without a GitHub thread (e.g. an automation run) has no follow-up target.
+  return merged === false && hasTarget ? props : {};
+}
+
 /** Pin timelines that fit; taller ones must scroll freely to keep every run reachable. */
 const observeTimeline = (node: HTMLDivElement | null) => {
   const scroller = node?.parentElement;
@@ -174,6 +183,10 @@ const observeTimeline = (node: HTMLDivElement | null) => {
   };
 };
 
+/** Short workspaces reserve their initial viewport for the timeline. */
+const placeResultOverview = (overview: React.ReactNode, short: boolean) =>
+  short ? [null, overview] : [overview, null];
+
 const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded = false, onDeleted, runs, revealHistory, onSelectRun, paneControls }) => {
   const params = useParams();
   const taskId = taskIdProp ?? params.taskId;
@@ -185,8 +198,7 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     ? { ...rawTaskData, taskInfo: { ...rawTaskData.taskInfo, commandMode: 'review' as const } }
     : rawTaskData, [rawTaskData, commandMode]);
   const promptData = usePromptData();
-  const logFilesData = useLogFilesData();
-  const thinkingLog = useThinkingLog(taskData.liveDetails, taskData.history);
+  const thinkingLog = useThinkingLog(taskData.liveDetails, taskData.history, true);
 
   const handleDeleteTask = useCallback(async () => {
     const deletedTaskId = taskId;
@@ -235,6 +247,10 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
 
   const derivedData = getHistoryDerivedData(taskData.history, taskData.taskInfo);
   const pullRequest = useTaskPullRequestScores(taskData.taskInfo, derivedData.prInfo, runs);
+  const runLogs = useTaskRunLogs({
+    taskId, taskInfo: taskData.taskInfo, history: taskData.history, runNumber: headerRun?.number,
+    logsPath: derivedData.historyItemWithPaths?.logsPath, closePrompt: promptData.closePrompt,
+  });
 
   const statusView = renderTaskDetailsStatus(taskData.loading, taskData.error, notFound);
 
@@ -273,14 +289,28 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     deletingTask: taskData.deletingTask,
     onStopExecution: taskData.handleStopExecution,
     // One viewer at a time: opening either closes the other and abandons its pending request.
-    onViewPrompt: (promptPath: string) => { logFilesData.closeLogFiles(); void promptData.fetchPrompt(promptPath); },
-    onViewLogs: (logsPath: string) => { promptData.closePrompt(); void logFilesData.fetchLogFilesData(logsPath); },
+    onViewPrompt: (promptPath: string) => { runLogs.close(); void promptData.fetchPrompt(promptPath); },
+    onViewLogs: runLogs.open,
+    hasRunDiagnostics: runLogs.hasDiagnostics,
     onDeleteTask: handleDeleteTask,
-    // A merged pull request takes no more follow-ups, so none are offered until the PR is known to be unmerged.
-    // A task with no issue or pull request (an automation run's) has no thread to comment on.
-    ...(pullRequest.merged !== false || !hasFollowupTarget(taskData.taskInfo, derivedData.prInfo) ? {} : { followupCommands: <LatestRunCommands runs={runs} taskId={taskId} />, onFollowUp: handleOpenFollowup }),
+    ...getFollowupActions({
+      followupCommands: <LatestRunCommands runs={runs} taskId={taskId} />, onFollowUp: handleOpenFollowup,
+    }, pullRequest.merged, hasFollowupTarget(taskData.taskInfo, derivedData.prInfo)),
     liveRun,
   };
+
+  const overview = (
+    <ResultOverview
+      extractedSummary={thinkingLog.extractedSummary}
+      renderMarkdown={renderMarkdown}
+      run={headerRun}
+      state={{ ...runState, commandMode: taskLabelMode(taskData.taskInfo) }}
+      warning={runLogs.warning}
+      className={wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:col-span-2')}
+    />
+  );
+
+  const [overviewBeforeTimeline, overviewInResults] = placeResultOverview(overview, shortWorkspace.short);
 
   return (
     // Too short for the workspace under the header, the task scrolls as one page (as on a phone) above the pinned log bar.
@@ -344,6 +374,7 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
           data-testid="task-workspace-scroll"
           className={`scrollbar-stealth flex flex-col min-w-0 sm:min-h-0 sm:flex-1 sm:overflow-y-auto sm:overscroll-contain ${SHORT_UNBOUNDED}${wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:grid [@container_task-workspace_(min-width:960px)]:grid-cols-[max(30%,576px)_minmax(0,1fr)]')}`}
         >
+          {overviewBeforeTimeline}
           {/* Keep 528px for step columns after pane padding, scrollbar and border. */}
           <div
             ref={observeTimeline} data-testid="task-timeline-scroll"
@@ -375,6 +406,8 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
 
           {/* RIGHT PANE: the run's deliverables first, then the trace of how it got there. */}
           <div data-testid="task-result-pane" className={`flex flex-col min-w-0 border-gray-200${wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:border-l')}`}>
+            {/* Keep the timeline within reach in landscape and other short windows. */}
+            {overviewInResults}
             <div
               data-testid="task-output-scroll"
               role="region"
@@ -388,7 +421,6 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
                 {...logHeaderProps}
                 className={`z-[1] flex ${PANE_HEADER_HEIGHT} flex-shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4 sm:sticky sm:top-0`}
               />
-              <ResultOverview extractedSummary={thinkingLog.extractedSummary} renderMarkdown={renderMarkdown} />
 
               <div className={`p-3 min-w-0 overflow-hidden${wideOnly(embedded, 'lg:p-4')}`}>
                 <ThinkingLog
@@ -397,7 +429,8 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
                   highlightedTodoId={highlightedTodoId}
                   streaming={derivedData.isTaskActive}
                   historyTruncated={taskData.liveDetails.historyTruncated}
-                  emptyMessage={getEmptyTraceMessage(derivedData.isTaskActive, derivedData.currentStatus, isAutomationReportTask(taskData.taskInfo))}
+                  disableSummaryInference
+                  emptyMessage={getEmptyTraceMessage(derivedData.isTaskActive, derivedData.currentStatus, isAutomationReportTask(taskData.taskInfo), Boolean(thinkingLog.extractedSummary))}
                 />
               </div>
             </div>
@@ -430,20 +463,7 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
         onClose={promptData.closePrompt}
       />
 
-      <LogFilesModal
-        logFiles={logFilesData.logFiles}
-        selectedLogFile={logFilesData.selectedLogFile}
-        loadingLogFile={logFilesData.loadingLogFile}
-        searchQuery={logFilesData.searchQuery}
-        searchMatches={logFilesData.searchMatches}
-        currentMatchIndex={logFilesData.currentMatchIndex}
-        onClose={logFilesData.closeLogFiles}
-        onSelectFile={logFilesData.fetchLogFile}
-        onSearchChange={logFilesData.setSearchQuery}
-        onPrevMatch={() => logFilesData.setCurrentMatchIndex((prev) => (prev - 1 + logFilesData.searchMatches.length) % logFilesData.searchMatches.length)}
-        onNextMatch={() => logFilesData.setCurrentMatchIndex((prev) => (prev + 1) % logFilesData.searchMatches.length)}
-        logContentRef={logFilesData.logContentRef}
-      />
+      {runLogs.modal}
 
       <FollowupModal
         isOpen={followupModalOpen}

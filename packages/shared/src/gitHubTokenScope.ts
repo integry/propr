@@ -15,4 +15,6 @@ export interface RecordedGitHubTokenScope extends GitHubTokenScope {
   recordedAt: string;
   /** Repositories omitted because the reader cannot see them or the view is bounded. */
   omittedRepositories: number;
+  /** Optional task-detail ordinal, meaningful only within one response. */
+  grantGroup?: number;
 }

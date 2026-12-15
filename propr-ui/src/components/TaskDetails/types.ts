@@ -241,6 +241,8 @@ export interface LiveEvent {
   result?: unknown;
   isError?: boolean;
   isSubagentSummary?: boolean;
+  internalReasoning?: boolean;
+  rawFallback?: boolean;
   /** Delivery state of a `user_input` event. */
   inputState?: 'pending' | 'delivered' | 'undeliverable';
   /** Number of files sent alongside a `user_input` message. */

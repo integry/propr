@@ -61,3 +61,58 @@ it.each(['sprites', 'fly-machines', 'docker'])('counts only execution starts aft
   ]} />);
   expect(within(steps).getByText('Retry Implementing Changes 2')).toBeVisible();
 });
+
+describe.each(['rail', 'branch'] as const)('%s timeline with GitHub grant receipts', variant => {
+  const grant = (state: string, second: number): HistoryItem => ({
+    state, timestamp: at(second), reason: 'Agent token: read-only, 214 granted repositories',
+    metadata: { event: 'github.token_scope' },
+  });
+
+  it.each([['fix', 'Analyzing Request'], ['review', 'Preparing Review']])('groups %s preparation without splitting elapsed time', (commandMode, label) => {
+    const history: HistoryItem[] = [
+      { state: 'processing', timestamp: at(1), metadata: { model: 'opus' } },
+      grant('processing', 16),
+      { state: 'processing', timestamp: at(20), metadata: { event: 'agent.runtime', agentRuntime: {
+        agentAlias: 'claude', agentType: 'claude', cliVersion: '2.1.332', image: 'agent',
+      } } },
+      grant('processing', 22),
+      { state: 'PROCESSING', timestamp: at(24) },
+      { state: 'claude_execution', timestamp: at(26), reason: 'Execution started' },
+      grant('claude_execution', 32),
+      grant('claude_execution', 37),
+      { state: 'completed', timestamp: at(43) },
+    ];
+    const original = structuredClone(history);
+    render(<TaskStatusTable history={history} commandMode={commandMode} variant={variant} />);
+    if (variant === 'branch') {
+      const steps = within(screen.getByRole('list', { name: 'Run steps' })).getAllByRole('listitem');
+      expect(steps).toHaveLength(3);
+      expect(steps[0]).toHaveTextContent(label);
+      fireEvent.click(within(steps[0]).getByRole('button', { name: new RegExp(label) }));
+    } else {
+      expect(screen.getAllByText(label)).toHaveLength(1);
+    }
+    expect(screen.getByTestId('agent-runtime-detail')).toHaveTextContent('claude · claude CLI 2.1.332');
+    expect(screen.getByText('25s')).toBeInTheDocument();
+    expect(screen.getByText('17s')).toBeInTheDocument();
+    expect(screen.queryByText(/Agent token/)).not.toBeInTheDocument();
+    expect(history).toEqual(original);
+  });
+
+  it('does not render a phantom phase while only grant metadata has arrived', () => {
+    const { container } = render(<TaskStatusTable history={[grant('processing', 1)]} variant={variant} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+});
+
+it('keeps processing attempts, capacity waits and changed models separate', () => {
+  render(<TaskStatusTable variant="branch" history={[
+    { state: 'processing', timestamp: at(1), metadata: { attemptNumber: 1 } },
+    { state: 'processing', timestamp: at(3), metadata: { attemptNumber: 2, model: 'opus' } },
+    { state: 'processing', timestamp: at(6), metadata: { attemptNumber: 2, model: 'sonnet' } },
+    { state: 'processing', timestamp: at(8), metadata: { attemptNumber: 2, agentCapacityDeferrals: 1 } },
+    { state: 'processing', timestamp: at(10), metadata: { attemptNumber: 2 } },
+  ]} />);
+  expect(screen.getAllByRole('listitem')).toHaveLength(5);
+  expect(screen.getByText('Waiting for Agent Capacity')).toBeInTheDocument();
+});

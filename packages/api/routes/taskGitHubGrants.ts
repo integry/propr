@@ -9,5 +9,5 @@ export async function addTaskGitHubGrants(db: Knex, req: Request, taskId: string
   const info = detail.taskInfo;
   const visible = req.authorization?.role === 'admin' && req.authorization.permissions.includes('instance.manage_settings')
     ? 'all' : [`${info.repoOwner}/${info.repoName}`];
-  info.githubGrants = await readGitHubTokenScopes(db, [taskId], visible);
+  info.githubGrants = await readGitHubTokenScopes(db, [taskId], visible, { includeGrantGroups: true });
 }
