@@ -185,6 +185,36 @@ export function pluginHttpsUrlSettingProblem(setting: { hosts?: readonly string[
   return `must be on ${setting.hosts.length === 1 ? setting.hosts[0] : `one of ${setting.hosts.join(', ')}`}, not ${host}`;
 }
 
+/**
+ * Why `value` cannot be stored for a `token` connection, or null; the message
+ * never repeats the value (a secret). One line of printable characters; a
+ * space only in a `raw` token (the whole header value, its own scheme
+ * included); one of `prefixes`, when declared; `<user>:<secret>` for `basic`;
+ * the secret URL rules with `secretUrl`. The UI checks as the token is typed,
+ * the server when it is set.
+ */
+export function pluginTokenProblem(connection: { label: string; authorization?: PluginTokenAuthorization; prefixes?: readonly string[]; secretUrl?: PluginSecretUrl }, value: string): string | null {
+  const label = connection.label;
+  if (!value) return `Enter the ${label}`;
+  if (value.length > 4096) return `The ${label} is longer than 4,096 characters`;
+  if (/[\r\n\t]/.test(value)) return `The ${label} must be on one line: remove the line breaks`;
+  if (/[^\x20-\x7e]/.test(value)) return `The ${label} contains a character that is not printable ASCII`;
+  if (value !== value.trim()) return `Remove the spaces before and after the ${label}`;
+  if (connection.secretUrl) {
+    const problem = pluginSecretUrlProblem(connection.secretUrl, value);
+    return problem && `${label}: ${problem}`;
+  }
+  if (value.includes(' ') && connection.authorization !== 'raw') return `The ${label} must not contain spaces`;
+  if (/ {2}/.test(value)) return `The ${label} contains two spaces in a row`;
+  if (connection.prefixes && !connection.prefixes.some(prefix => value.startsWith(prefix))) {
+    return `The ${label} must start with ${connection.prefixes.map(prefix => `"${prefix}"`).join(' or ')}: paste it whole, as printed`;
+  }
+  if (connection.authorization === 'basic' && !/^[^:]+:[^:].*$/.test(value)) {
+    return `${label}: enter the user name (the account email), a colon and the API token, such as name@example.com:<token>`;
+  }
+  return null;
+}
+
 /** How a `token` connection's credential is written in the `Authorization` header of `ctx.http` requests. */
 export const PLUGIN_TOKEN_AUTHORIZATIONS = ['bearer', 'raw', 'basic'] as const;
 export type PluginTokenAuthorization = typeof PLUGIN_TOKEN_AUTHORIZATIONS[number];
@@ -212,6 +242,13 @@ export const pluginConnectionSchema = z.discriminatedUnion('type', [
      * MCP servers using the connection always receive it as Bearer.
      */
     authorization: z.enum(PLUGIN_TOKEN_AUTHORIZATIONS).optional(),
+    /**
+     * The token must start with one of these (a service's fixed token
+     * prefix, `lin_api_`, or its own scheme, `FlyV1 ` with `raw`): checked as
+     * the token is entered and when it is set, so a mistyped or truncated
+     * token is refused at once instead of at the first request.
+     */
+    prefixes: z.array(z.string().min(1).max(40).regex(/^[\x21-\x7e]+(?: [\x21-\x7e]*)?$/, 'A prefix is printable characters, at most one space')).min(1).max(8).optional(),
   }),
   z.strictObject({ type: z.literal('signing_secret'), ...connectionBase }),
 ]);

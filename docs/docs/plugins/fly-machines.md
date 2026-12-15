@@ -51,7 +51,10 @@ adds no files, mounts or services.
 1. Create a dedicated Fly app for the runners, with no services or public IPs,
    and a deploy token for it (`fly tokens create deploy -a <app>`).
 2. Install **Fly Machines** on the Plugins page and approve
-   `runners.provision`; paste the token under **Connections**.
+   `runners.provision`; paste the token under **Connections** whole, as
+   printed, `FlyV1 ` included. ProPR sends it as the whole `Authorization`
+   header, as Fly expects, and refuses a token without that prefix as it is
+   entered.
 3. Create a runner of kind `plugin` with `"plugin": "fly-machines"`,
    `"provider": "machine"` and the settings below; enable the plugin.
 

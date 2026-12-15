@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { pluginTokenProblem, type PluginSecretUrl, type PluginTokenAuthorization } from '@propr/shared';
 import type { PluginConnectionView, PluginView } from '../../api/pluginsApi';
 import { ExtensionOAuthConnection } from '../SettingsPage/extensions/ExtensionOAuthConnection';
 import { ExternalLink, PluginStep } from './PluginBits';
@@ -18,12 +19,31 @@ export interface PluginConnectionActions {
 
 const TYPE_LABELS = { oauth: 'OAuth sign-in', token: 'API token', signing_secret: 'Signing secret' } as const;
 
+/** A connection as the manifest declares it, as far as checking its value goes. */
+type DeclaredConnection = { type: string; label: string; authorization?: PluginTokenAuthorization; secretUrl?: PluginSecretUrl; [key: string]: unknown };
+
+/** The token prefixes the manifest declares, if any. */
+const declaredPrefixes = (declared?: DeclaredConnection): string[] | undefined => {
+  const prefixes = declared?.prefixes;
+  return Array.isArray(prefixes) ? prefixes.filter((prefix): prefix is string => typeof prefix === 'string') : undefined;
+};
+
+/** Why the entered value would be refused (the server checks the same), or null. */
+function secretProblem(declared: DeclaredConnection | undefined, label: string, value: string): string | null {
+  if (declared?.type === 'token') return pluginTokenProblem({ label, authorization: declared.authorization, secretUrl: declared.secretUrl, prefixes: declaredPrefixes(declared) }, value);
+  if (/[\r\n\t]/.test(value)) return `The ${label} must be on one line: remove the line breaks`;
+  return value.includes(' ') ? `The ${label} must not contain spaces` : null;
+}
+
 /** A write-only secret: the field never shows a stored value, only whether one is set and by whom. */
-function SecretField({ connection, actions, locked, webhookHosts }: { connection: PluginConnectionView; actions: PluginConnectionActions; locked: boolean; webhookHosts?: string[] }) {
+function SecretField({ connection, declared, actions, locked, webhookHosts }: { connection: PluginConnectionView; declared?: DeclaredConnection; actions: PluginConnectionActions; locked: boolean; webhookHosts?: string[] }) {
   const [value, setValue] = useState('');
   const set = connection.state === 'connected';
   const fieldId = `plugin-secret-${connection.name}`;
-  const save = () => void actions.onSetSecret(connection.name, value.trim()).then(ok => { if (ok) setValue(''); });
+  // Pasted tokens often carry a trailing line break; anything else wrong is shown before saving.
+  const entered = value.trim();
+  const problem = entered ? secretProblem(declared, connection.label, entered) : null;
+  const save = () => void actions.onSetSecret(connection.name, entered).then(ok => { if (ok) setValue(''); });
   return (
     <div className="space-y-2">
       <p className="text-xs text-slate-600">
@@ -31,23 +51,30 @@ function SecretField({ connection, actions, locked, webhookHosts }: { connection
       </p>
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <label htmlFor={fieldId} className="min-w-0 flex-1 text-sm font-medium">{set ? `Replace ${connection.label}` : connection.label}
-          <input id={fieldId} type="password" autoComplete="off" spellCheck={false} className={inputClass} value={value}
-            aria-describedby={webhookHosts ? `${fieldId}-hosts` : undefined} placeholder={webhookHosts ? 'https://…' : undefined}
+          {/* A long token (a Fly deploy token is ~700 characters) must be visible whole to be checked: not a one-line password field. */}
+          <textarea id={fieldId} rows={3} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} data-1p-ignore data-lpignore="true"
+            className={`${inputClass} resize-y font-mono text-xs [overflow-wrap:anywhere]`} value={value}
+            aria-invalid={problem ? true : undefined}
+            aria-describedby={[webhookHosts ? `${fieldId}-hosts` : '', problem ? `${fieldId}-problem` : ''].filter(Boolean).join(' ') || undefined}
+            placeholder={webhookHosts ? 'https://…' : declaredPrefixes(declared)?.[0] ? `${declaredPrefixes(declared)![0]}…` : undefined}
             onChange={event => setValue(event.target.value)} />
         </label>
-        <button type="button" className={primaryButtonClass} disabled={actions.busy || !value.trim()} onClick={save}>{set ? 'Replace' : 'Save'}</button>
+        <button type="button" className={primaryButtonClass} disabled={actions.busy || !entered || Boolean(problem)} onClick={save}>{set ? 'Replace' : 'Save'}</button>
         {set && (
           <button type="button" className={dangerButtonClass} disabled={actions.busy || locked} onClick={() => void actions.onSetSecret(connection.name, null)}>Clear</button>
         )}
       </div>
+      {problem && <p id={`${fieldId}-problem`} role="alert" className="text-xs text-red-700">{problem}</p>}
       {webhookHosts && <p id={`${fieldId}-hosts`} className="text-xs text-slate-600 [overflow-wrap:anywhere]">Accepted only on {webhookHosts.join(', ')}.</p>}
       {set && locked && <p className="text-xs text-slate-600">Disable the plugin before clearing this required connection.</p>}
     </div>
   );
 }
 
-function ConnectionRow({ connection, help, helpUrl, actions, locked, webhookHosts, optional }: {
+function ConnectionRow({ connection, declared, help, helpUrl, actions, locked, webhookHosts, optional }: {
   connection: PluginConnectionView; help?: string; helpUrl: string | null; actions: PluginConnectionActions; locked: boolean;
+  /** The connection as the manifest declares it: how its token is checked before it is saved. */
+  declared?: DeclaredConnection;
   /** The plugin works without it: it does not keep the step to do or the badge from Enabled. */
   optional: boolean;
   /** The hosts a webhook URL connection (a token with `secretUrl`) accepts. */
@@ -64,7 +91,7 @@ function ConnectionRow({ connection, help, helpUrl, actions, locked, webhookHost
       {connection.type === 'oauth' ? (
         <ExtensionOAuthConnection name={connection.label} status={{ state: connection.state }} redirectUri={actions.redirectUri}
           busy={actions.oauthBusy(connection.name)} onConnect={() => actions.onConnect(connection.name)} onDisconnect={() => actions.onDisconnect(connection.name)} />
-      ) : <SecretField connection={connection} actions={actions} locked={locked} webhookHosts={webhookHosts} />}
+      ) : <SecretField connection={connection} declared={declared} actions={actions} locked={locked} webhookHosts={webhookHosts} />}
     </li>
   );
 }
@@ -85,7 +112,7 @@ export function PluginConnections({ view, actions }: { view: PluginView; actions
           {view.connections.map(connection => {
             const manifest = declared.find(c => c.name === connection.name);
             return (
-              <ConnectionRow key={connection.name} connection={connection} help={manifest?.help} helpUrl={safeHttpsUrl(manifest?.helpUrl)}
+              <ConnectionRow key={connection.name} connection={connection} declared={manifest} help={manifest?.help} helpUrl={safeHttpsUrl(manifest?.helpUrl)}
                 actions={actions} locked={Boolean(view.installation?.enabled && connection.required)} webhookHosts={manifest?.secretUrl?.hosts} optional={!needed.includes(connection)} />
             );
           })}

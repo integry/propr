@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import {
-  PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginSecretUrlProblem, missingRequiredPluginSettings, pluginIdSchema,
+  PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_CONNECTION_VALUE_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
   type PluginAuditAction, type PluginAuditEvent, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
@@ -260,17 +260,14 @@ export class PluginStore {
 
   /** Set (a string) or clear (`null`) a `token` or `signing_secret` connection. The value is sealed and never returned. */
   async setConnection(actor: string, id: unknown, name: unknown, value: unknown): Promise<PluginView> {
-    if (value !== null && (typeof value !== 'string' || !PLUGIN_SECRET_PATTERN.test(value))) throw new PluginError(400, 'A connection secret is 1 to 4096 printable characters without spaces');
+    if (value !== null && (typeof value !== 'string' || !PLUGIN_CONNECTION_VALUE_PATTERN.test(value))) throw new PluginError(400, 'A connection secret is 1 to 4096 printable characters on one line, with no space before or after it');
     return this.write(actor, id, async (trx, loaded, pluginId) => {
       const row = PluginStore.installed(loaded); const manifest = PluginStore.current(loaded);
       const connection = manifest.connections.find(c => c.name === name);
       if (!connection) throw new PluginError(404, 'Connection not found');
       if (connection.type === 'oauth') throw new PluginError(400, 'An OAuth connection is connected through its sign-in, not with a value');
-      const urlProblem = value !== null && connection.type === 'token' && connection.secretUrl ? pluginSecretUrlProblem(connection.secretUrl, value) : null;
-      if (urlProblem) throw new PluginError(400, `${connection.label}: ${urlProblem}`);
-      if (value !== null && connection.type === 'token' && connection.authorization === 'basic' && !/^[^:]+:[^:].*$/.test(value)) {
-        throw new PluginError(400, `${connection.label}: enter the user name (the account email), a colon and the API token, such as name@example.com:<token>`);
-      }
+      const problem = value === null ? null : connection.type === 'token' ? pluginTokenProblem(connection, value) : (value.includes(' ') ? `The ${connection.label} must not contain spaces` : null);
+      if (problem) throw new PluginError(400, problem);
       if (value === null) {
         if (row.enabled && requiredPluginConnections(manifest).includes(connection.name)) throw new PluginError(409, `Connection ${connection.name} is required while the plugin is enabled; disable it first`);
         await trx('plugin_secrets').where({ plugin_id: pluginId, connection_name: connection.name }).delete();

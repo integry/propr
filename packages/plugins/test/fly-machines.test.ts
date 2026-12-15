@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { PluginDeliveryError, parsePluginManifest, parsePluginRunnerListResult, parsePluginRunnerProvisionResult, type PluginJsonValue, type PluginManifest } from '@propr/shared';
+import { PluginDeliveryError, parsePluginManifest, pluginTokenProblem, parsePluginRunnerListResult, parsePluginRunnerProvisionResult, type PluginJsonValue, type PluginManifest } from '@propr/shared';
 import {
   TEST_BOOTSTRAP_CODE, TEST_ENROLMENT_TOKEN, TEST_INSTANCE_ID, TEST_INSTANCE_URL, createTestPluginContext,
   testRunnerDestroyInput, testRunnerListInput, testRunnerProvisionInput, testRunnerStatusInput,
@@ -135,4 +135,13 @@ test('a refused token is a permanent failure; an outage is retried', async () =>
   await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent && /HTTP 401/.test(e.message));
   respond(MACHINES, { status: 503, body: 'unavailable' });
   await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && !e.permanent);
+});
+
+test('the deploy token is pasted as printed, FlyV1 scheme included, and sent as the whole Authorization header', () => {
+  const token = manifest.connections.find(c => c.name === 'api-token');
+  assert.ok(token && token.type === 'token');
+  assert.equal(token.authorization, 'raw');
+  assert.deepEqual(token.prefixes, ['FlyV1 ']);
+  assert.equal(pluginTokenProblem(token, 'FlyV1 fm2_lJPE,fm2_lJPE'), null);
+  assert.match(pluginTokenProblem(token, 'fm2_lJPE,fm2_lJPE') ?? '', /must start with "FlyV1 "/);
 });

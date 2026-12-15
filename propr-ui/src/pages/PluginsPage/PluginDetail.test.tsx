@@ -71,7 +71,7 @@ describe('Plugin detail', () => {
     const token = within(connect).getAllByTestId('plugin-connection')[1];
     expect(within(token).getByRole('link', { name: 'How to get it' })).toHaveAttribute('href', 'https://example.com/docs/tokens');
     const field = within(token).getByLabelText('Example API token');
-    expect(field).toHaveAttribute('type', 'password');
+    expect(field.tagName).toBe('TEXTAREA');
     vi.mocked(setPluginConnection).mockResolvedValue({ plugin: exampleAt('connected') });
     fireEvent.change(field, { target: { value: 'tok_123' } });
     await act(async () => { fireEvent.click(within(token).getByRole('button', { name: 'Save' })); });

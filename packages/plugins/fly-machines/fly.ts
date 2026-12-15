@@ -7,8 +7,9 @@ import { ProviderApiError, providerRequest, record, settingText, type ProviderSe
 
 /**
  * The Fly Machines API (https://docs.fly.io/machines/api/), through
- * `ctx.http('api-token')`: ProPR sends the app's deploy token as a Bearer
- * token to `api.machines.dev` only.
+ * `ctx.http('api-token')`: ProPR sends the app's deploy token, stored as
+ * printed (`FlyV1 fm2_…`, its own scheme), as the whole `Authorization`
+ * header (`authorization: raw`) to `api.machines.dev` only.
  *
  * Each run gets a one-off Machine of the agent image in the runner's
  * dedicated app: no services (nothing public), `restart: no` and

@@ -10,6 +10,13 @@ import { pluginHttpsUrlSettingProblem, type PluginConnectionType, type PluginMan
 export const PLUGIN_API_BASE = '/api/instance/plugins/v1' as const;
 export const PLUGIN_REPOSITORY_LIMIT = 256;
 export const PLUGIN_SECRET_PATTERN = /^[\x21-\x7e]{1,4096}$/;
+/**
+ * A connection value as stored: 1 to 4,096 printable ASCII characters, single
+ * spaces inside allowed (a token with its own scheme, `FlyV1 fm2_…`), no
+ * leading or trailing space, tab or line break. Which connections may hold a
+ * space is `pluginTokenProblem`'s to say.
+ */
+export const PLUGIN_CONNECTION_VALUE_PATTERN = /^(?=[\x20-\x7e]{1,4096}$)[\x21-\x7e]+(?: [\x21-\x7e]+)*$/;
 export const PLUGIN_REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export type PluginSettingValue = string | number | boolean | string[] | Record<string, string>;

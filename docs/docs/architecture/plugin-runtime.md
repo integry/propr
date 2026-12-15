@@ -509,7 +509,18 @@ from such a value either.
 **Raw tokens.** A `token` connection declared with `"authorization": "raw"` is
 sent as the whole `Authorization` value instead of `Bearer <token>` (Linear's
 personal API keys need this). It is redacted from responses, logs and errors in
-the same spellings as a Bearer token.
+the same spellings as a Bearer token. A raw token may carry its own scheme,
+separated by a single space (a Fly deploy token is `FlyV1 fm2_…`); each part of
+16 characters or more is then redacted on its own as well. A token connection
+that is not raw never holds a space.
+
+**Token checks.** `pluginTokenProblem` checks a token value: one line of
+printable ASCII, at most 4,096 characters, no space before or after it, and,
+with `prefixes`, starting with one of them (`["FlyV1 "]`, `["lin_api_"]`). The
+plugin page runs it as the token is entered and keeps **Save** off until it
+passes; the plugin store runs it again when the token is set. The message
+never repeats the value. The field is a multi-line text box, not a password
+field, so a long token can be checked by eye before it is saved.
 
 **Basic credentials.** A `token` connection declared with
 `"authorization": "basic"` holds `<user>:<secret>` (the plugin store refuses a

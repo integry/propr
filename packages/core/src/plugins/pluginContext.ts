@@ -92,7 +92,8 @@ export const retainForRedaction = (text: string, limit: number): string => text.
 
 /** The raw spellings of a credential whose start a cut message could end with (`[spelling, any letter case]`). */
 function cutSpellings(secret: string): [string, boolean][] {
-  return [secret, `Bearer ${secret}`].flatMap(value => [
+  const parts = secret.includes(' ') ? secret.split(' ').filter(part => part.length >= 16) : [];
+  return [secret, `Bearer ${secret}`, ...parts].flatMap(value => [
     [value, false], [Buffer.from(value).toString('base64'), false], [Buffer.from(value).toString('base64url'), false],
     [encodeURIComponent(value), false], [Buffer.from(value).toString('hex'), true],
   ] as [string, boolean][]);
