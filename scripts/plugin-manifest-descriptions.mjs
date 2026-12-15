@@ -141,7 +141,7 @@ export const MANIFEST_FIELD_DESCRIPTIONS = {
   'contributes.runnerProviders[].capabilities': 'Runner capabilities the service changes.',
   'contributes.runnerProviders[].capabilities.add': 'Capabilities the service adds, such as `restricted-network` (the service enforces the run\'s network allowlist).',
   'contributes.runnerProviders[].capabilities.remove': 'Capabilities the service takes away: `restricted-network`, `runtime-packages`, `catalog-mcp`.',
-  'contributes.runnerProviders[].machine': 'The provider settings naming the machine a `price` call is asked about.',
-  'contributes.runnerProviders[].machine.size': 'The string setting holding the machine size.',
+  'contributes.runnerProviders[].machine': 'The provider settings naming the machine a `price` call is asked about: `size` (one string setting, or a list of up to 4 string or number settings joined with `:`) and `region`.',
+  'contributes.runnerProviders[].machine.size': 'The string setting holding the machine size, or a list of up to 4 string or number settings whose values are joined with `:` (unset ones at their defaults).',
   'contributes.runnerProviders[].machine.region': 'The string setting holding the region.',
 };
