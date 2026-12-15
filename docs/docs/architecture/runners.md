@@ -151,9 +151,6 @@ GitHub or the provider to execute one. The runner refuses:
 Variables go in through a private env file, so they never appear in a process
 list. Files (credentials, the prompt, skills, lock files) are uploaded into
 the stopped container before it starts. They are root-owned and read-only.
-The directories the upload creates below the agent home (`/home/node`, for
-example `.config/opencode` for an OpenCode credential store) belong to the
-agent user, so the agent can add its own files beside them.
 
 ### Transports
 

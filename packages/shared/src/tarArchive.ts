@@ -21,8 +21,6 @@ export interface TarFileEntry {
     gid?: number;
     /** Modification time in seconds since the epoch. */
     mtime?: number;
-    /** A directory entry (no data) rather than a regular file. */
-    directory?: boolean;
 }
 
 function tarString(header: Uint8Array, offset: number, length: number): string {
@@ -134,11 +132,9 @@ function normalizeTarPath(path: string): string {
 }
 
 /**
- * A ustar archive of regular files (and, where asked, directories) with the
- * given modes and owners. An extractor creates missing parents itself, owned by
- * the extracting user; a directory entry sets a parent's owner and mode, and
- * also replaces those of a directory that already exists, so callers add one
- * only for a directory they own.
+ * A ustar archive of regular files with the given modes and owners. Only file
+ * entries are written: an extractor creates missing parents itself, and an
+ * entry for an existing directory would replace that directory's owner and mode.
  */
 export function createTarArchive(entries: readonly TarFileEntry[]): Uint8Array {
     const blocks: Uint8Array[] = [];
@@ -150,11 +146,10 @@ export function createTarArchive(entries: readonly TarFileEntry[]): Uint8Array {
         writeOctal(header, 100, 8, entry.mode & 0o7777);
         writeOctal(header, 108, 8, entry.uid ?? 0);
         writeOctal(header, 116, 8, entry.gid ?? 0);
-        const size = entry.directory ? 0 : entry.data.length;
-        writeOctal(header, 124, 12, size);
+        writeOctal(header, 124, 12, entry.data.length);
         writeOctal(header, 136, 12, Math.floor(entry.mtime ?? 0));
         header.fill(0x20, 148, 156);
-        header[156] = entry.directory ? 0x35 : 0x30;
+        header[156] = 0x30;
         writeString(header, 257, 6, 'ustar');
         writeString(header, 263, 2, '00');
         writeString(header, 265, 32, entry.uid ? '' : 'root');
@@ -163,8 +158,8 @@ export function createTarArchive(entries: readonly TarFileEntry[]): Uint8Array {
         let checksum = 0;
         for (const byte of header) checksum += byte;
         writeString(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\0 `);
-        const padded = new Uint8Array(Math.ceil(size / TAR_BLOCK) * TAR_BLOCK);
-        if (!entry.directory) padded.set(entry.data);
+        const padded = new Uint8Array(Math.ceil(entry.data.length / TAR_BLOCK) * TAR_BLOCK);
+        padded.set(entry.data);
         blocks.push(header, padded);
         total += header.length + padded.length;
     }
