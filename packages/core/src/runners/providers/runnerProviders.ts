@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
-    PLUGIN_PROVIDER_AGENT_RUNTIME, PROVIDER_INSTANCE_URL_ENV, parsePluginRunnerPriceResult, parseProviderRunnerConfig,
+    PLUGIN_PROVIDER_AGENT_RUNTIME, PROVIDER_INSTANCE_URL_ENV, parsePluginRunnerPriceResult, parseProviderRunnerConfig, pluginMachineSizeKeys,
     type AgentRunnerDefinition, type PluginManifest, type PluginRunnerProvider,
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
@@ -244,9 +244,12 @@ export function runnerProviderPriceSource(invoke: RunnerProviderControllerDeps['
             if ('error' in parsed) return null;
             const declared = provider(parsed.config.plugin, parsed.config.provider);
             if (!declared?.handlers.price || !declared.machine) return null;
-            const size = parsed.config.settings[declared.machine.size];
-            const region = declared.machine.region ? parsed.config.settings[declared.machine.region] : undefined;
-            if (typeof size !== 'string' || !size) return null;
+            // A setting left unset prices at its declared default, the value the provider then uses.
+            const value = (key: string): unknown => parsed.config.settings[key] ?? declared.settings.properties[key]?.default;
+            const parts = pluginMachineSizeKeys(declared.machine.size).map(value);
+            if (!parts.every(part => (typeof part === 'string' && part) || (typeof part === 'number' && Number.isFinite(part)))) return null;
+            const size = parts.join(':');
+            const region = declared.machine.region ? value(declared.machine.region) : undefined;
             return { size, ...(typeof region === 'string' && region ? { region } : {}), provider: `${parsed.config.plugin}/${parsed.config.provider}` };
         },
         async fetchRate(machine): Promise<ComputeRate | null> {

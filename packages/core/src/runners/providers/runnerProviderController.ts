@@ -283,6 +283,7 @@ export class RunnerProviderController {
         const now = this.now();
         if (enrolled?.state === 'active' && enrolled.connected) {
             if (await this.store.transition(machine.provisioningId, ['starting'], { state: 'ready', joined_at: now, idle_since: now })) {
+                this.provisionBlocks.joined(machine.runner);
                 logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, joinMs: now - machine.requestedAt }, '[runner-providers] Machine joined');
                 announceMachine(machine, 'machine_ready', 'ready');
                 this.events.emit(`ready:${machine.runner}`);
@@ -292,7 +293,15 @@ export class RunnerProviderController {
         if (now - machine.requestedAt > target.config.joinTimeoutMs) { await this.destroy(machine, 'join_timeout'); return; }
         // The service's own view, at most once a minute per machine: a machine that failed to boot is not waited for.
         const status = await this.liveness.status(machine, target);
-        if (status && (status.state === 'failed' || status.state === 'gone')) await this.destroy(machine, 'failed', status.detail);
+        if (status && (status.state === 'failed' || status.state === 'gone')) {
+            // Stopped before its runner joined: counted, and the runner blocked after too many in a row (see
+            // `ProvisionBlocks.bootFailed`), before the destroy, which wakes the runs waiting for a machine.
+            const detail = status.detail ?? (status.state === 'gone' ? 'the machine is gone' : 'the machine failed');
+            const { count, blocked } = this.provisionBlocks.bootFailed(machine.runner, detail, machine.settings);
+            logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, count, detail }, '[runner-providers] Machine stopped before its runner joined');
+            if (blocked) this.availability.set(machine.runner, { usable: false, reason: blocked });
+            await this.destroy(machine, 'failed', status.detail);
+        }
     }
 
     /**

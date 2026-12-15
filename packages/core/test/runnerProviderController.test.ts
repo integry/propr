@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import knex, { type Knex } from 'knex';
 import {
-  PluginDeliveryError, parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput,
+  PluginDeliveryError, parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput, type PluginRunnerProvider,
 } from '@propr/shared';
 import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvider } from '../../plugins/testing/index.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
@@ -725,6 +725,72 @@ test('a provision the service refuses is not retried, and the runner takes no ru
   assert.equal(h.controller.availabilityOf('cloud').usable, true);
 });
 
+test('machines that stop before their runner joins are not replaced without end: after three in a row the runner is blocked with the reason', async t => {
+  // A Fly Machine whose image's entrypoint exits (an agent image without the runner mode) is gone within a second
+  // of starting. Each one used to be replaced at once while a run waited: a new billable machine every minute.
+  const h = await harness(t);
+  h.fake.handlers.status = async () => ({ state: 'failed', detail: 'Acme machine stopped (exit code 64)' });
+  let settled = false;
+  const waiting = h.controller.acquire('cloud', { pollMs: 10, signal: AbortSignal.timeout(10_000) }).finally(() => { settled = true; });
+  const rejected = assert.rejects(waiting,
+    /its last machine could not be provisioned \(3 machines in a row stopped before their runner joined; the last: Acme machine stopped \(exit code 64\)\)/);
+  // One status ask per machine a minute; stop before the cooldown (after which the runner is rightly tried again).
+  for (let minute = 0; minute < 4 && !settled; minute++) {
+    await h.controller.tick();
+    h.clock.now += 61_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  await rejected;
+  const rows = await h.database('runner_provider_machines').select('state', 'destroy_reason');
+  assert.equal(rows.length, PROVISION_MAX_ATTEMPTS, 'no machine after the third');
+  assert.ok(rows.every(row => row.state === 'destroyed' && row.destroy_reason === 'failed'));
+  assert.equal(h.controller.availabilityOf('cloud').usable, false);
+});
+
+test('a machine that joins clears the count of machines that stopped before joining', async t => {
+  const h = await harness(t);
+  const status = h.fake.handlers.status;
+  // Two machines stop at boot, then the image is fixed.
+  const stopped = new Set<string>();
+  h.fake.handlers.status = async (input, ctx) => {
+    if (stopped.size < PROVISION_MAX_ATTEMPTS - 1 || stopped.has(input.machineId)) { stopped.add(input.machineId); return { state: 'gone' }; }
+    return status(input, ctx);
+  };
+  const first = h.controller.acquire('cloud', { pollMs: 10, signal: AbortSignal.timeout(10_000) });
+  for (let minute = 0; minute < 4 && stopped.size < PROVISION_MAX_ATTEMPTS - 1; minute++) {
+    await h.controller.tick();
+    h.clock.now += 61_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  assert.equal(stopped.size, PROVISION_MAX_ATTEMPTS - 1);
+  await until(async () => (await h.controller.store.live()).some(m => m.state === 'starting' && m.machineId && !stopped.has(m.machineId)), 'a third machine');
+  await h.join();
+  const joined = await first;
+  await h.controller.release(joined.claimId);
+  assert.equal(h.controller.availabilityOf('cloud').usable, true);
+  // Retire the joined machine, so the next run needs a new one.
+  h.runners.set(joined.machine.runnerId!, { state: 'revoked', connected: false });
+  await h.controller.tick();
+  // The count started again: two more early stops do not block the runner.
+  stopped.clear();
+  h.fake.handlers.status = async (input, ctx) => {
+    if (stopped.size < PROVISION_MAX_ATTEMPTS - 1 || stopped.has(input.machineId)) { stopped.add(input.machineId); return { state: 'gone' }; }
+    return status(input, ctx);
+  };
+  const second = h.controller.acquire('cloud', { pollMs: 10, signal: AbortSignal.timeout(10_000) }).catch(error => error as Error);
+  for (let minute = 0; minute < 4 && stopped.size < PROVISION_MAX_ATTEMPTS - 1; minute++) {
+    await h.controller.tick();
+    h.clock.now += 61_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  assert.equal(stopped.size, PROVISION_MAX_ATTEMPTS - 1);
+  assert.equal(h.controller.availabilityOf('cloud').usable, true, 'two stops after a join do not block the runner');
+  await until(async () => (await h.controller.store.live()).some(m => m.state === 'starting' && m.machineId && !stopped.has(m.machineId)), 'a machine after two stops');
+  await h.join();
+  const placed = await second;
+  assert.ok(!(placed instanceof Error), String(placed));
+});
+
 test('a waiter rechecks a disabled runner when a machine joins', async t => {
   const h = await harness(t);
   const waiting = h.controller.acquire('cloud', { pollMs: 2_000, signal: AbortSignal.timeout(3_000) });
@@ -962,4 +1028,16 @@ test('a provision block is lifted by edited provider settings but not by the sam
   assert.equal(h.controller.availabilityOf('cloud').usable, true);
   assert.equal(h.fake.machines.size, 1);
   assert.equal([...h.fake.machines.values()][0].settings.size, 'medium');
+});
+
+test('a machine size of several settings is priced by their values joined in order, unset ones at their defaults', () => {
+  const provider = {
+    id: 'vm', handlers: { price: 'price' }, machine: { size: ['kind', 'cpus', 'memory'], region: 'region' },
+    settings: { type: 'object', properties: { kind: { type: 'string', default: 'shared' }, cpus: { type: 'number', default: 2 }, memory: { type: 'number' }, region: { type: 'string' } }, required: [] },
+  } as unknown as PluginRunnerProvider;
+  const source = runnerProviderPriceSource(async () => ({ outcome: 'succeeded', result: null }) as never, () => provider);
+  const runner = (settings: Record<string, unknown>) => ({ id: 'fly', kind: 'plugin', settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 1, ...settings } }) as never;
+  assert.deepEqual(source.machineOf(runner({ 'provider.memory': 4096, 'provider.region': 'fra' })), { size: 'shared:2:4096', region: 'fra', provider: 'acme-cloud/vm' });
+  assert.deepEqual(source.machineOf(runner({ 'provider.kind': 'performance', 'provider.cpus': 4, 'provider.memory': 8192 })), { size: 'performance:4:8192', provider: 'acme-cloud/vm' });
+  assert.equal(source.machineOf(runner({ 'provider.region': 'fra' })), null, 'memory has no value and no default');
 });

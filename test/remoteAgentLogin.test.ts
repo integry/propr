@@ -410,6 +410,9 @@ describe('pasted credentials', () => {
         assert.throws(() => applyPastedCredential('codex-auth-json', '[]', undefined), /JSON object/);
         assert.equal(removePastedCredential('codex-auth-json', Buffer.from(JSON.stringify(auth))), null);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{}}', undefined), /has no "type"/);
+        // Codex's auth.json pasted into an OpenCode agent says which agent it belongs to.
+        assert.throws(() => applyPastedCredential('opencode-auth-json', '{"OPENAI_API_KEY":null,"tokens":{"access_token":"a","refresh_token":"r"},"last_refresh":"2026-12-15T00:00:00Z"}', undefined),
+            /This is a Codex auth\.json \(~\/\.codex\/auth\.json\), not an OpenCode one\. Add a Codex agent/);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"api"}}', undefined), /has no credential/);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"oauth","expires":1}}', undefined), /has no credential/);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"custom","key":"k"}}', undefined), /unsupported type/);

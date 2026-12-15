@@ -72,7 +72,7 @@ const CredentialInput: React.FC<{
     <>
       <label className="sr-only" htmlFor={id}>{label}</label>
       <SecretInput id={id} label={label} value={value} onChange={onChange} placeholder={placeholder}
-        rows={multiline ? 4 : undefined} className={className} />
+        rows={multiline ? 6 : 2} readable className={className} />
     </>
   );
 };

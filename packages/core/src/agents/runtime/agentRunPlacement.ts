@@ -18,7 +18,7 @@
  */
 import { extensionLaunchForRun, extensionRuntimeFilterForRun, type ExtensionRuntimeFilter } from '../../extensions/extensionLaunchContext.js';
 import { resolveWorkspaceTransportMode, runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
-import type { AgentRunnerDefinition } from '@propr/shared';
+import { PLUGIN_PROVIDER_AGENT_RUNTIME, type AgentRunnerDefinition } from '@propr/shared';
 import type { AgentRunOptions } from './dockerRuntime.js';
 import { AgentRuntimeCapabilityError, extensionLaunchRefusal } from './extensionCapabilities.js';
 import type { AgentRunConfigSelection, AgentRunSpec, WorkspaceTransportMode } from './types.js';
@@ -118,6 +118,9 @@ async function extensionRefusalOf(runner: AgentRunnerDefinition, runtime: Provid
 }
 
 /** The workspace transport `runtime` (runner `runner`) would use for the spec, or why it cannot use one. */
+/** Runner kinds whose runs launch through the remote runner protocol, which carries a repository clone only. */
+const CLONE_ONLY_RUNNER_KINDS: ReadonlySet<string> = new Set(['remote', PLUGIN_PROVIDER_AGENT_RUNTIME]);
+
 function workspaceModeOf(
     runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime, spec: AgentRunSpec, deps: AgentRunPlacementDeps,
 ): { error: Error } | { mode: WorkspaceTransportMode | 'none' } {
@@ -133,6 +136,13 @@ function workspaceModeOf(
     // the run belongs on a runner that binds, not on a remote one that would start a machine for it.
     if (mode === 'clone' && spec.workspace.readOnly) {
         return { error: new AgentRuntimeCapabilityError(`Agent runner "${runner.id}" cannot run ${spec.name}: it needs a read-only workspace, which only a runner that bind-mounts the workspace (the instance's Docker runner) enforces`, runtime.kind, 'read_only_workspace') };
+    }
+    // An enrolled or provider-backed runner runs a writable repository clone only (its launch refuses
+    // anything else). A scratch analysis workspace (a review without the repository, for example) resolves
+    // to no transport on it and would otherwise be refused only after a machine was started for it.
+    if (mode !== 'clone' && CLONE_ONLY_RUNNER_KINDS.has(runner.kind)) {
+        const needs = spec.workspace.readOnly ? 'a read-only workspace' : 'an analysis workspace without a repository clone';
+        return { error: new AgentRuntimeCapabilityError(`Agent runner "${runner.id}" cannot run ${spec.name}: it needs ${needs}, which only a runner that bind-mounts the workspace (the instance's Docker runner) provides`, runtime.kind, 'read_only_workspace') };
     }
     return { mode };
 }
