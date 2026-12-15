@@ -136,6 +136,12 @@ async function refusalOf(
     if (mode !== 'none' && !runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) {
         return { error: new Error(`Agent runtime "${runtime.kind}" cannot run the "${mode}" workspace transport for ${spec.name}`) };
     }
+    // Reviews, plan generation and other analysis runs read a read-only workspace. Only a bind mount
+    // enforces that; a clone transport refuses it at launch (see CloneWorkspaceTransport.prepare), so
+    // the run belongs on a runner that binds, not on a remote one that would start a machine for it.
+    if (mode === 'clone' && spec.workspace.readOnly) {
+        return { error: new AgentRuntimeCapabilityError(`Agent runner "${runner.id}" cannot run ${spec.name}: it needs a read-only workspace, which only a runner that bind-mounts the workspace (the instance's Docker runner) enforces`, runtime.kind, 'read_only_workspace') };
+    }
     // Bind mounts, MCP grant, restricted network: as checked at launch, on the spec the transport would launch.
     const workspaceFree = mode === 'none' && !spec.workspace.kind;
     try { deps.assertSupports(runtime, mode === 'bind' || workspaceFree ? spec : transportedSpec(spec)); }

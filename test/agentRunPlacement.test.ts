@@ -95,12 +95,14 @@ test('the spill threshold defaults to 60 seconds, is configurable, and 0 spills 
 
 test('placement skips runners that cannot run the run and keeps the order of the rest', async () => {
     const restricted = { ...spec(), network: { ...spec().network, restriction: { source: 'instance policy', allow: [] } } } as unknown as Spec;
+    const readOnly = { ...spec(), workspace: { ...spec().workspace, readOnly: true } };
     const credential = { ...spec(), mounts: [...spec().mounts, { type: 'bind' as const, source: '/home/u/.claude', target: '/home/node/.claude', readOnly: true, purpose: 'credential' as const, order: 99 }] };
     const cases: Array<{ name: string; spec: Spec; skipped: Runtime; reason: RegExp; packages?: string[]; options?: Record<string, unknown>; extensions?: boolean }> = [
         { name: 'restricted network', spec: restricted, skipped: fake('open-only', { supportsRestrictedNetwork: false }), reason: /cannot enforce the restricted network policy/ },
         { name: 'CLI version', spec: spec(), skipped: fake('pinned', {}, { unsupportedAgentConfig: () => 'CLI 1.0 is not provided' }), reason: /CLI 1\.0 is not provided/ },
         { name: 'runtime packages', spec: spec(), skipped: fake('no-packages', { supportsRuntimePackages: false }), reason: /cannot install the configured runtime packages \(ripgrep\)/, packages: ['ripgrep'] },
         { name: 'bind mounts', spec: credential, skipped: fake('no-binds', { supportsBindMounts: false, workspaceTransports: ['clone'] }), reason: /cannot bind-mount the workspace or credentials/ },
+        { name: 'read-only workspace', spec: readOnly, skipped: fake('clone-only', { supportsBindMounts: false, workspaceTransports: ['clone'] }), reason: /needs a read-only workspace, which only a runner that bind-mounts the workspace/ },
         { name: 'extension classes', spec: spec(), skipped: fake('no-packages-mcp', { extensions: { skills: true, remoteMcp: true, packageMcp: false } }), reason: /package \(stdio\) MCP servers \("local-files"\)/, extensions: true },
     ];
     for (const item of cases) {
@@ -115,6 +117,19 @@ test('placement skips runners that cannot run the run and keeps the order of the
         assert.equal(placement.refusals[0].runner, 'first');
         assert.match(placement.refusals[0].reason, item.reason, item.name);
     }
+});
+
+test('a read-only run (a review or plan analysis) is never placed on a clone-only runner; alone it is refused before a machine is asked for', async () => {
+    const readOnly = { ...spec(), workspace: { ...spec().workspace, readOnly: true } };
+    const runtimes = { remote: fake('remote', { supportsBindMounts: false, workspaceTransports: ['clone'] }), docker: fake('docker') };
+    const placement = await planAgentRunPlacement({ listed: [runner('remote'), runner('docker')], config: null, spec: readOnly, options: {} }, deps(runtimes));
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['docker']);
+    await assert.rejects(planAgentRunPlacement({ listed: [runner('remote')], config: null, spec: readOnly, options: {} }, deps(runtimes)),
+        (error: Error & { capability?: string }) => error.name === 'AgentRuntimeCapabilityError' && error.capability === 'read_only_workspace'
+            && /Agent runner "remote" cannot run claude-issue-1-abc: it needs a read-only workspace/.test(error.message));
+    // A writable run still goes to the remote runner first.
+    const writable = await planAgentRunPlacement({ listed: [runner('remote'), runner('docker')], config: null, spec: spec(), options: {} }, deps(runtimes));
+    assert.deepEqual(writable.candidates.map(candidate => candidate.runner.id), ['remote', 'docker']);
 });
 
 test('a run every listed runner refuses fails with the reason of each runner; a lone runner keeps its own refusal', async () => {
