@@ -4,14 +4,15 @@ import { HistoryItem } from './types';
 import PushFailureDetails from './PushFailureDetails';
 import { NetworkEgressDetail, NetworkEgressIcon } from './NetworkEgressDetail';
 import { AgentRunnerDetail, AgentRuntimeDetail } from './AgentRuntimeDetail';
-import { foldAgentRuntimeEvent, isAgentRuntimeEvent } from './agentRuntime';
+import { isAgentRuntimeEvent } from './agentRuntime';
+import { coalescePipelineHistory } from './pipelineHistory';
 import { getReplacementEventLabel } from './timelineEventLabels';
 import { executionStarts } from './executionHistory';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import { isNetworkEgress, networkEgressLabel, networkEgressNeedsAttention } from './networkEgress';
 import { formatDateOnly, formatTimeOnly, formatRelativeTime } from './utils';
 import { RUN_DURATION_COLUMN, RUN_LEAD_INSET, RUN_TAG_COLUMN } from './runTimelineColumns';
-import { AUTOMATION_REPORT_MODE, extensionsEventLabel, reportStepLabel, resolvedNoExtensions } from './taskKind';
+import { AUTOMATION_REPORT_MODE, extensionsEventLabel, reportStepLabel } from './taskKind';
 import { Clock, Loader2, CheckCircle2, XCircle, CircleDot, Timer, GitPullRequest, Ban, CircleDollarSign, FileText } from 'lucide-react';
 
 interface TaskStatusTableProps {
@@ -298,37 +299,6 @@ const TaskTimelineItem: React.FC<{
   );
 };
 
-// Consecutive updates to a pipeline phase represent one lifecycle. Keep its
-// original start time and latest metadata. Execution entries can be distinct
-// retries, checkpoints, or pool attempts, so never collapse those by state.
-const coalescePipelineHistory = (history: HistoryItem[]): HistoryItem[] => {
-  const steps: HistoryItem[] = [];
-  for (const item of history.filter(entry => !resolvedNoExtensions(entry.metadata))) {
-    const previous = steps[steps.length - 1];
-    const folded = foldAgentRuntimeEvent(previous, item);
-    if (folded) {
-      steps[steps.length - 1] = folded;
-      continue;
-    }
-    const state = item.state?.toUpperCase();
-    // Metadata events (an auto-assignment, a replacement, a spend cap) are their own steps, never
-    // merged into the same-state step before them, so each keeps its own label and time.
-    if (previous && ['PENDING', 'PROCESSING', 'POST_PROCESSING'].includes(state ?? '') &&
-      previous.state?.toUpperCase() === state && !item.metadata?.event && !previous.metadata?.event &&
-      previous.metadata?.ultrafixCycle === item.metadata?.ultrafixCycle) {
-      steps[steps.length - 1] = {
-        ...previous, ...item,
-        state: previous.state,
-        timestamp: previous.timestamp ?? item.timestamp,
-        metadata: { ...previous.metadata, ...item.metadata },
-      };
-    } else {
-      steps.push(item);
-    }
-  }
-  return steps;
-};
-
 // Match the detail renderers, including salvage summaries that are already the label.
 const hasStepDetails = (metadata: HistoryItem['metadata']): boolean => !!(metadata?.terminalReason || metadata?.agentRuntime || metadata?.agentRunner ||
   (metadata?.event === 'network.egress' && metadata.networkEgress) || metadata?.pushFailure ||
@@ -439,7 +409,7 @@ const TaskStatusTable: React.FC<TaskStatusTableProps> = ({ history, compact = fa
     };
   }, [timelineHistory]);
 
-  if (!history || history.length === 0) return null;
+  if (timelineHistory.length === 0) return null;
 
   if (variant === 'branch') return <BranchSteps items={itemsWithDuration} history={timelineHistory} commandMode={commandMode} />;
 

@@ -66,7 +66,8 @@ export const describeFollowupTarget = (target: FollowupTarget): string =>
   `${target.kind === 'pull_request' ? 'PR' : 'Issue'} ${target.repository}#${target.number}`;
 
 /** What the trace says when a run recorded no steps, rather than leaving the column blank. */
-export const getEmptyTraceMessage = (isActive: boolean, status: string, automationReport = false) => {
+export const getEmptyTraceMessage = (isActive: boolean, status: string, automationReport = false, summaryLifted = false) => {
+  if (summaryLifted) return 'No earlier trace steps were recorded.';
   if (isActive) return 'Waiting for the agent’s first step…';
   // An automation report's agent steps are not streamed here; the report itself is on the automation's run page.
   if (automationReport) return 'This report’s agent steps were not recorded. The report is on the automation’s run page.';

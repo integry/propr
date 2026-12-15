@@ -6,6 +6,9 @@ import { logSearchText, splitLogMatches } from './logSearch';
 
 interface LogFilesModalProps {
   logFiles: LogFilesData | null;
+  showWithoutFiles?: boolean;
+  diagnostics?: React.ReactNode;
+  runNumber?: number;
   selectedLogFile: SelectedLogFileData | null;
   loadingLogFile: boolean;
   searchQuery: string;
@@ -31,6 +34,9 @@ interface LogFilesModalProps {
  */
 const LogFilesModal: React.FC<LogFilesModalProps> = ({
   logFiles,
+  showWithoutFiles,
+  diagnostics,
+  runNumber,
   selectedLogFile,
   loadingLogFile,
   searchQuery,
@@ -43,14 +49,16 @@ const LogFilesModal: React.FC<LogFilesModalProps> = ({
   onNextMatch,
   logContentRef
 }) => {
-  if (!logFiles) return null;
+  if (!logFiles && !showWithoutFiles) return null;
 
   return (
     <TaskDialog title="Log Files" closeLabel="Close log files" onClose={onClose} sizeClass="sm:h-[85vh] sm:max-w-5xl" testId="log-files-dialog">
+      {runNumber !== undefined && <p className="flex-none border-b border-slate-100 px-4 py-1.5 text-xs font-medium text-slate-600">Run {runNumber}</p>}
+      {diagnostics && <div className="max-h-[45%] flex-none overflow-y-auto border-b border-slate-200 px-3 py-2 sm:px-4 [@container(max-height:10rem)]:max-h-none">{diagnostics}</div>}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row group-data-[visual-viewport=clipped]:overflow-y-auto">
-        {logFiles.error ? (
+        {logFiles?.error ? (
           <div className="p-4 text-red-600">{logFiles.error}</div>
-        ) : logFiles.logFiles && logFiles.logFiles.length > 0 ? (
+        ) : logFiles?.logFiles && logFiles.logFiles.length > 0 ? (
           <>
             <FileList
               logFiles={logFiles.logFiles}
@@ -70,7 +78,7 @@ const LogFilesModal: React.FC<LogFilesModalProps> = ({
             />
           </>
         ) : (
-          <p className="p-4 text-gray-600 text-center">No log files found</p>
+          <p className="p-4 text-gray-600 text-center">{loadingLogFile ? 'Loading log files…' : 'No log files found'}</p>
         )}
       </div>
     </TaskDialog>

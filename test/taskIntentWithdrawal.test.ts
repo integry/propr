@@ -1846,3 +1846,40 @@ for (const child of ['none', 'pending', 'confirmed']) {
         assert.equal(tracker.labels.includes('AI-processing'), child !== 'confirmed');
     });
 }
+
+for (const path of ['direct', 'pickup', 'immediate', 'retained'] as const) {
+    test(`closure limits confirmed processing cleanup to the local trigger (${path})`, async () => {
+        tracker = { state: 'closed', labels: ['AI-processing', 'build-processing', 'AI-waiting'] };
+        if (path === 'direct') {
+            await updateWithdrawnIssueLabels(target, ['AI', 'build'], 'cancelled_issue_closed');
+        } else {
+            const job = addJob('confirmed', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing', 'build-processing'] }, 'active');
+            await manager.createTaskStateIfAbsent(job.id, { ...target, processingLabelPending: false });
+            if (path === 'pickup') {
+                assert.equal(await preventWithdrawnJob(job), 'cancelled_issue_closed');
+            } else {
+                await cancelWithdrawnIntent(target, 'cancelled_issue_closed', redis as never, { deferGitHubCleanup: path === 'retained' });
+                if (path === 'retained') {
+                    states.clear();
+                    jobs.length = 0;
+                    await reconcileTaskIntents(redis as never, ['acme/widgets']);
+                }
+            }
+        }
+        assert.ok(!tracker.labels.includes('AI-processing'));
+        assert.ok(!tracker.labels.includes('AI-waiting'));
+        assert.ok(tracker.labels.includes('AI-cancelled'));
+        assert.ok(tracker.labels.includes('build-processing'));
+        assert.ok(requests.every(r => r.params.name !== 'build-processing'));
+    });
+}
+
+test('closure releases both locally confirmed processing labels even when the event names only one', async () => {
+    tracker = { state: 'closed', labels: ['AI-processing', 'build-processing'] };
+    for (const triggeringLabel of ['AI', 'build']) {
+        await manager.createTaskStateIfAbsent(triggeringLabel, { ...target, triggeringLabel, processingLabelPending: false });
+    }
+    await cancelWithdrawnIntent(target, 'cancelled_issue_closed', redis as never);
+    assert.ok(!tracker.labels.includes('AI-processing'));
+    assert.ok(!tracker.labels.includes('build-processing'));
+});

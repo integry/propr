@@ -25,15 +25,33 @@ export async function recordGitHubTokenScope(scope: GitHubTokenScope,
     });
 }
 
+function grantShape(scope: GitHubTokenScope): string {
+    return JSON.stringify([
+        scope.kind, scope.authMode, scope.repositorySelection,
+        Object.keys(scope.permissions).sort().map(name => [name, scope.permissions[name]]),
+        [...scope.droppedOptionalPermissions].sort(),
+        [...scope.repositories].sort((a, b) => a.id - b.id).map(repo => [repo.id, repo.fullName]),
+    ]);
+}
+
 export async function readGitHubTokenScopes(database: Knex, taskIds: Array<string | null | undefined>,
-    visibleRepositories: readonly string[] | 'all', { limit = 20, maxRepositories = 100 } = {}): Promise<{ entries: RecordedGitHubTokenScope[]; hasMore: boolean }> {
+    visibleRepositories: readonly string[] | 'all', { limit = 20, maxRepositories = 100, includeGrantGroups = false } = {}): Promise<{ entries: RecordedGitHubTokenScope[]; hasMore: boolean }> {
     const ids = taskIds.filter((id): id is string => !!id);
     if (!ids.length) return { entries: [], hasMore: false };
     const rows = await database('run_github_token_scopes').whereIn('task_id', ids).orderBy('id', 'desc').limit(limit + 1).select('scope', 'recorded_at');
     const visible = visibleRepositories === 'all' ? null : new Set(visibleRepositories.map(name => name.toLowerCase()));
+    const groups = new Map<string, number>();
     return { entries: rows.slice(0, limit).map(row => {
         const scope = JSON.parse(row.scope) as GitHubTokenScope;
+        // Compare complete grants, but only expose a transient ordinal.
+        let grantGroup: number | undefined;
+        if (includeGrantGroups) {
+            const shape = grantShape(scope);
+            grantGroup = groups.get(shape) ?? groups.size + 1;
+            groups.set(shape, grantGroup);
+        }
         const repositories = scope.repositories.filter(repo => !visible || visible.has(repo.fullName.toLowerCase())).slice(0, maxRepositories);
-        return { ...scope, repositories, omittedRepositories: scope.repositories.length - repositories.length, recordedAt: row.recorded_at };
+        return { ...scope, repositories, omittedRepositories: scope.repositories.length - repositories.length, recordedAt: row.recorded_at,
+            ...(grantGroup === undefined ? {} : { grantGroup }) };
     }), hasMore: rows.length > limit };
 }

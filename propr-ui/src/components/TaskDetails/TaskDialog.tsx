@@ -5,7 +5,7 @@ import { inertOutside } from '../../utils/modalBackground';
 import { useLockTaskScroll } from './useLockTaskScroll';
 import { useVisualViewportFrame } from '../../hooks/useVisualViewportFrame';
 
-const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [href], [tabindex]:not([tabindex="-1"])';
 
 interface TaskDialogProps {
   title: string;
@@ -55,7 +55,14 @@ const TaskDialog: React.FC<TaskDialogProps> = ({ title, closeLabel, onClose, siz
         return;
       }
       if (event.key !== 'Tab') return;
-      const focusable = Array.from(paneRef.current.querySelectorAll<HTMLElement>(FOCUSABLE));
+      const focusable = Array.from(paneRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(element => {
+        // Native disclosures add a tab stop but their collapsed contents are not tabbable.
+        for (let ancestor = element.parentElement; ancestor && ancestor !== paneRef.current; ancestor = ancestor.parentElement) {
+          if (ancestor instanceof HTMLDetailsElement && !ancestor.open &&
+            !ancestor.querySelector(':scope > summary')?.contains(element)) return false;
+        }
+        return true;
+      });
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
       if (!first) { event.preventDefault(); paneRef.current.focus(); return; }

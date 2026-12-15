@@ -47,6 +47,55 @@ describe('ThinkingLog summary', () => {
     expect(screen.getByRole('button', { name: /3 analysis steps/ })).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('lifts the completed assistant closing message without promoting the prior action', () => {
+    const live = { events, todos: [], currentTask: null };
+    const { result } = renderHook(() => useThinkingLog(live, [{ state: 'COMPLETED' }], true));
+    expect(result.current.extractedSummary).toBe(events[3].content);
+    expect(result.current.thinkingLogWithTimestamps).toHaveLength(3);
+    render(<ThinkingLog events={result.current.thinkingLogWithTimestamps} disableSummaryInference />);
+    expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();
+    expect(live.events).toHaveLength(4);
+  });
+
+  it('preserves the action before an explicit heading and leaves the original hook behavior for other screens', () => {
+    const live = { events: [{ type: 'thought' as const, content: 'Applied the edits.\n## Summary of Changes\nDone.', timestamp: '2026-10-05T10:00:00Z' }], todos: [], currentTask: null };
+    const { result } = renderHook(() => ({
+      task: useThinkingLog(live, [{ state: 'COMPLETED' }], true),
+      other: useThinkingLog(live, [{ state: 'COMPLETED' }]),
+    }));
+    expect(result.current.task.extractedSummary).toBe('Done.');
+    expect(result.current.task.thinkingLogWithTimestamps[0].content).toBe('Applied the edits.');
+    expect(result.current.other.thinkingLogWithTimestamps[0].content).toBe(live.events[0].content);
+  });
+
+  it('keeps provider reasoning, fallback output and subagent summaries in the trace', () => {
+    const final = { type: 'thought' as const, content: 'The requested checks passed.' };
+    const diagnostics = [
+      { type: 'thought' as const, content: 'Later reasoning.', internalReasoning: true },
+      { type: 'thought' as const, content: '## Summary of Changes\nProvider fallback.', rawFallback: true },
+      { type: 'thought' as const, content: '## Summary of Changes\nSubagent report.', isSubagentSummary: true },
+    ];
+    const { result } = renderHook(() => ({
+      completed: useThinkingLog({ events: [final, ...diagnostics], todos: [], currentTask: null }, [{ state: 'COMPLETED' }], true),
+      onlyDiagnostics: useThinkingLog({ events: diagnostics, todos: [], currentTask: null }, [{ state: 'COMPLETED' }], true),
+    }));
+    expect(result.current.completed.extractedSummary).toBe(final.content);
+    expect(result.current.completed.thinkingLogWithTimestamps).toEqual(diagnostics);
+    expect(result.current.onlyDiagnostics.extractedSummary).toBeNull();
+    render(<ThinkingLog events={result.current.onlyDiagnostics.thinkingLogWithTimestamps} disableSummaryInference />);
+    expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();
+  });
+
+  it('keeps an unheaded progress message in the trace when a tool runs after it', () => {
+    const progress = { type: 'thought' as const, content: 'Checking the handlers now.' };
+    const tool = { type: 'tool_use' as const, toolName: 'Read' };
+    const { result } = renderHook(() => useThinkingLog({
+      events: [progress, tool], todos: [], currentTask: null,
+    }, [{ state: 'COMPLETED' }], true));
+    expect(result.current.extractedSummary).toBeNull();
+    expect(result.current.thinkingLogWithTimestamps).toEqual([progress]);
+  });
+
   it('names no summary while the run is still streaming', () => {
     render(<ThinkingLog events={events} streaming />);
     expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();

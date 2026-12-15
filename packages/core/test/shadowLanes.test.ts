@@ -6,7 +6,7 @@ import test, { type TestContext } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { createSharedOccurrenceJournal, observeSharedOccurrence, type SharedOccurrenceReceipt } from '../src/intake/sharedOccurrenceJournal.js';
 import {
-    bindShadowPR, createShadowLanes, recoverShadowPR, reserveShadowFollowup,
+    bindShadowPR, createShadowLanes, readShadowAttempt, recoverShadowPR, renewShadowLane, reserveShadowFollowup,
     reserveShadowLane, settleShadowLane, type ShadowReservation,
 } from '../src/intake/shadowLanes.js';
 import type { ShadowSnapshot } from '../src/intake/shadowOwnership.js';
@@ -285,4 +285,95 @@ test('a stale report for a retired peer cannot starve the next eligible successo
         peers: [...facts.peers, ...snapshot(head, 'C').peers],
     }, recovery);
     assert.equal(after?.instance, 'C');
+});
+
+test('concurrent heartbeats extend a live attempt once; a lost response can be read back after restart', async t => {
+    const { first, second, connect, observe } = await fixture(t);
+    const head = await observe('1');
+    const original = await reserveShadowLane(first, head, snapshot(head));
+    assert.ok(original);
+    const prior = { ...original, expires: original.expires - 30 };
+    await first('shadow_reservations').update({ expires: prior.expires });
+    const busy = { ...snapshot(head), state: 'busy' as const, owner: { instance: 'A', incarnation: 'boot-1' } };
+    const results = await Promise.all([first, second].map(db => renewShadowLane(db, prior, busy)));
+    const winners = results.filter(result => result !== null);
+    assert.equal(winners.length, 1);
+    const renewed = winners[0];
+    assert.ok(renewed.expires > prior.expires);
+    assert.deepEqual(renewed, { ...prior, expires: renewed.expires });
+    await first.destroy();
+    const restarted = connect();
+    assert.equal(await renewShadowLane(restarted, prior, busy), null);
+    assert.equal(await bindShadowPR(second, prior, pr), false);
+    assert.equal(await settleShadowLane(second, prior, complete), false);
+    assert.deepEqual(await readShadowAttempt(restarted, prior), renewed);
+    assert.equal(await bindShadowPR(second, renewed, pr), true);
+    assert.equal(await settleShadowLane(second, renewed, complete), true);
+    assert.equal(await readShadowAttempt(restarted, prior), null);
+    assert.equal(await renewShadowLane(second, renewed, busy), null);
+});
+
+test('missing evidence, a drain, a stale attempt or an ineligible owner cannot renew', async t => {
+    const { first, second, origin, head, next, both } = await followupFixture(t);
+    assert.ok(await bindShadowPR(first, origin, pr));
+    const attempt = await reserveShadowFollowup(second, head, both);
+    assert.ok(attempt);
+    const prior = { ...attempt, expires: attempt.expires - 30 };
+    await first('shadow_reservations').where({ epoch: prior.epoch }).update({ expires: prior.expires });
+    const busy: ShadowSnapshot = { ...both, state: 'busy', owner: { instance: 'B', incarnation: 'boot-1' } };
+    assert.equal(await renewShadowLane(first, prior, null), null);
+    for (const change of [
+        { state: 'draining' as const }, { owner: null }, { owner: { instance: 'A', incarnation: 'boot-1' } },
+        { head: next }, { pin: 'A' }, { writesReconciled: false }, { peers: [both.peers[0]] },
+        { peers: [{ ...both.peers[1], capabilities: [] }] },
+    ]) {
+        assert.equal(await renewShadowLane(second, prior, { ...busy, ...change }), null);
+    }
+    for (const change of [{ epoch: origin.epoch }, { nonce: origin.nonce }, { incarnation: 'boot-2' }, next]) {
+        assert.equal(await renewShadowLane(first, { ...prior, ...change }, busy), null);
+        assert.equal(await readShadowAttempt(first, { ...prior, ...change }), null);
+    }
+    assert.deepEqual(await readShadowAttempt(first, prior), prior);
+    await assert.rejects(first.transaction(async trx => {
+        assert.ok(await renewShadowLane(trx, prior, busy));
+        throw new Error('interrupted heartbeat');
+    }), /interrupted heartbeat/);
+    assert.deepEqual(await readShadowAttempt(second, prior), prior);
+    assert.ok(await renewShadowLane(second, prior, busy));
+});
+
+test('expiry fences heartbeat even before takeover and readback never follows a successor', async t => {
+    const { first, second, prior, facts } = await inFlight(t);
+    const busy = { ...facts, state: 'busy' as const };
+    assert.equal(await renewShadowLane(second, prior, busy), null);
+    assert.deepEqual(await readShadowAttempt(first, prior), prior);
+    const replacement = await recoverShadowPR(first, prior, facts, recovery);
+    assert.ok(replacement);
+    assert.equal(await renewShadowLane(second, prior, busy), null);
+    assert.equal(await readShadowAttempt(second, prior), null);
+    assert.deepEqual(await readShadowAttempt(second, replacement), replacement);
+});
+
+test('the SQLite clock bounds extensions and excludes the precise expiry second', async t => {
+    const { first, observe } = await fixture(t);
+    const head = await observe('1');
+    let now = 100;
+    const connection = await first.client.acquireConnection();
+    try {
+        connection.function('unixepoch', () => now);
+    } finally {
+        await first.client.releaseConnection(connection);
+    }
+    const original = await reserveShadowLane(first, head, snapshot(head));
+    assert.ok(original);
+    assert.equal(original.expires, 160);
+    const busy = { ...snapshot(head), state: 'busy' as const, owner: { instance: 'A', incarnation: 'boot-1' } };
+    assert.equal(await renewShadowLane(first, original, busy), null);
+    now = 159;
+    const renewed = await renewShadowLane(first, original, busy);
+    assert.ok(renewed);
+    assert.equal(renewed.expires, 219);
+    now = 219;
+    assert.equal(await renewShadowLane(first, renewed, busy), null);
+    assert.deepEqual(await readShadowAttempt(first, original), renewed);
 });

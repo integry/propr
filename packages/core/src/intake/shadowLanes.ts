@@ -4,6 +4,7 @@ import { compareShadowOwnership, type ShadowSnapshot } from './shadowOwnership.j
 import { sharedLane, type SharedOccurrence, type SharedOccurrenceReceipt } from './sharedOccurrenceJournal.js';
 
 const TABLE = 'shadow_reservations';
+const LEASE_SECONDS = 60;
 
 function validIdentity({ instance, incarnation }: { instance: string; incarnation: string }): boolean {
     // Limit synthetic identities to opaque tokens that round-trip through SQLite.
@@ -52,6 +53,39 @@ function exactActive(reservation: ShadowReservation) {
     return { nonce, epoch, sequence, lane, occurrence, instance, incarnation, expires, settled: false };
 }
 
+/**
+ * Offline heartbeat only. A matching busy snapshot is required, not just
+ * knowledge of a nonce. Reuse the eligibility comparison for this incumbent
+ * alone; never elect a different owner or revive an expired reservation.
+ */
+export async function renewShadowLane(
+    db: Knex, prior: ShadowReservation, snapshot: ShadowSnapshot | null,
+): Promise<ShadowReservation | null> {
+    const active = exactActive(prior);
+    if (!active || snapshot?.state !== 'busy' || snapshot.owner?.instance !== active.instance
+        || snapshot.owner.incarnation !== active.incarnation) return null;
+    if (compareShadowOwnership(active, { ...snapshot, state: 'idle' }).outcome !== 'candidate') return null;
+
+    // Compare the old deadline as well as the attempt identity. Concurrent
+    // heartbeats cannot stack minutes, even if a response was lost.
+    const [renewed] = await db<ShadowReservation>(TABLE).where(active)
+        .whereRaw('expires > unixepoch() AND expires < unixepoch() + ?', [LEASE_SECONDS])
+        .update({ expires: db.raw('unixepoch() + ?', [LEASE_SECONDS]) })
+        .returning(['sequence', 'lane', 'occurrence', 'instance', 'incarnation', 'nonce', 'epoch', 'expires']);
+    return renewed ?? null;
+}
+
+/** Read back a possibly lost heartbeat, including after expiry for recovery.
+ * This is not a renewal. All mutations still check the exact current row. */
+export async function readShadowAttempt(db: Knex, prior: ShadowReservation): Promise<ShadowReservation | null> {
+    const active = exactActive(prior);
+    if (!active) return null;
+    const { expires, ...identity } = active;
+    const current = await db<ShadowReservation>(TABLE).where(identity).where('expires', '>=', expires)
+        .first('sequence', 'lane', 'occurrence', 'instance', 'incarnation', 'nonce', 'epoch', 'expires');
+    return current ?? null;
+}
+
 /** Bind before releasing follow-ups. A prior admission makes provenance ambiguous. */
 export async function bindShadowPR(
     db: Knex, origin: ShadowReservation, target: Omit<SharedOccurrence, 'source'> & { issue: number },
@@ -91,7 +125,7 @@ export async function reserveShadowLane(
     // An unsettled reservation remains at the front even after expiry.
     const [row] = await db.raw<ShadowReservation[]>(`
         INSERT INTO shadow_reservations (sequence, lane, occurrence, instance, incarnation, nonce, expires)
-        SELECT sequence, lane, occurrence, ?, ?, ?, unixepoch() + 60
+        SELECT sequence, lane, occurrence, ?, ?, ?, unixepoch() + ${LEASE_SECONDS}
         FROM (
             SELECT j.sequence, j.lane, j.occurrence
             FROM shared_occurrences j
