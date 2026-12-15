@@ -5,6 +5,7 @@ import PushFailureDetails from './PushFailureDetails';
 import { NetworkEgressDetail, NetworkEgressIcon } from './NetworkEgressDetail';
 import { AgentRunnerDetail, AgentRuntimeDetail } from './AgentRuntimeDetail';
 import { isAgentRuntimeEvent } from './agentRuntime';
+import { isRemoteRunnerStep } from './agentRunner';
 import { coalescePipelineHistory } from './pipelineHistory';
 import { getReplacementEventLabel } from './timelineEventLabels';
 import { executionStarts } from './executionHistory';
@@ -74,6 +75,7 @@ const getEventLabel = (item: HistoryItem): string | null => {
   if (isAgentRuntimeEvent(item)) return 'Agent CLI';
   if (item.metadata?.event === 'review.digest') return item.metadata.description || 'Review Digest Prepared';
   if (item.metadata?.event === 'repository.validation') return item.reason || 'Repository Validation';
+  if (isRemoteRunnerStep(item)) return item.reason!;
   return extensionsEventLabel(item.metadata) ?? networkEgressLabel(item);
 };
 

@@ -26,6 +26,14 @@ export function foldAgentRunnerEvent(previous: HistoryItem | undefined, item: Hi
   return { ...previous, metadata: { ...previous.metadata, agentRunner: item.metadata!.agentRunner } };
 }
 
+/**
+ * A remote runner's own step (`agent.runner.startup`: connecting, image check, slot, clone;
+ * `agent.runner.connection`: disconnected, reconnected, revoked). Its reason names the runner
+ * and the step, so it is the step's label.
+ */
+export const isRemoteRunnerStep = (item: HistoryItem): boolean =>
+  /^agent\.runner\.(startup|connection)$/.test(item.metadata?.event ?? '') && Boolean(item.reason);
+
 /** `1m 30s` for a spill delay; `850ms` under a second. */
 export function formatSpillDelay(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '—';
@@ -56,7 +64,9 @@ export function describeAgentRunner(placement: AgentRunnerPlacement, includeRunn
 
 /**
  * The runner the task's latest run executed on: the newest placement event,
- * or the runner its compute usage names, whichever is newer.
+ * the runner its compute usage names, or the runner of its newest remote-runner
+ * step, whichever is newer. The steps name the runner while the run is going,
+ * and for a run that ended before it reported its usage (a revoked runner).
  */
 export function pickTaskRunner(history: HistoryItem[] | null | undefined): string | undefined {
   if (!history) return undefined;
@@ -64,7 +74,7 @@ export function pickTaskRunner(history: HistoryItem[] | null | undefined): strin
     const item = history[index];
     const placement = item?.metadata?.event === 'agent.runner' ? placementOf(item) : undefined;
     if (placement) return placement.runner;
-    const runner = item?.metadata?.computeUsage?.runner;
+    const runner = item?.metadata?.computeUsage?.runner ?? item?.metadata?.remoteRunner?.runner;
     if (typeof runner === 'string' && runner) return runner;
   }
   return undefined;

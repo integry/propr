@@ -40,6 +40,18 @@ describe('task runner', () => {
     expect(pickTaskRunner(null)).toBeUndefined();
   });
 
+  it('names the runner from its remote-runner steps while the run goes and when it failed before reporting usage', () => {
+    const step = (state: string, reason: string, runner: string): HistoryItem => ({
+      state: 'processing', timestamp: at(5), reason,
+      metadata: { event: 'agent.runner.connection', remoteRunner: { event: 'agent.runner.connection', runner, state } },
+    });
+    const revoked = step('revoked', 'Runner mac-box was revoked; the run failed and the runner removes it.', 'mac-box');
+    expect(pickTaskRunner([revoked, { state: 'failed', timestamp: at(9), reason: 'Task failed' }])).toBe('mac-box');
+    render(<TaskStatusTable history={[{ state: 'pending', timestamp: at(0) }, revoked, { state: 'failed', timestamp: at(9) }]} />);
+    expect(screen.getAllByText('Runner mac-box was revoked; the run failed and the runner removes it.').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Analyzing Request')).not.toBeInTheDocument();
+  });
+
   it('formats spills and the runner chip', () => {
     expect(formatSpillDelay(90_000)).toBe('1m 30s');
     expect(formatSpillDelay(60_000)).toBe('1m');
