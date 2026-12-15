@@ -24,6 +24,12 @@
  *   the service reports it failed or gone (or it stayed disconnected past the
  *   join timeout), or the runner definition was removed. A failed `destroy` is retried with backoff and surfaced to the
  *   operators, since a machine not destroyed keeps costing money.
+ * - Settings change: an administrator may replace a runner's settings
+ *   (`PUT /api/admin/runners/:id/settings`). The scaling limits apply at once
+ *   to every machine. A machine started with other provider settings (another
+ *   server type or location) takes no new runs: the runs on it finish, and it
+ *   is retired as soon as it holds none (it is never stopped mid-run). New
+ *   machines use the new settings. A provision block is lifted by the change.
  * - Orphans: a periodic `list` finds machines tagged with this instance that
  *   it no longer tracks and destroys them. A machine whose tags do not name
  *   this instance is never touched.
@@ -48,7 +54,7 @@ import {
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
-import { ProviderCallFailures, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
+import { ProviderCallFailures, ProvisionBlocks, clipError, sameProviderSettings } from './runnerProviderFailures.js';
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
@@ -61,6 +67,19 @@ interface Waiter { runner: string; signal?: AbortSignal }
 // The runner name can be reused for a different service. The machine's owner cannot.
 function belongsToProvider(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
     return machine.pluginId === target.config.plugin && machine.providerId === target.provider.id;
+}
+
+/**
+ * Whether a machine was started with the runner's current provider settings. One started before the administrator
+ * changed them (another server type or location) finishes its runs but takes no new ones, and is retired once free.
+ */
+function hasCurrentSettings(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
+    return sameProviderSettings(machine.settings, target.config.settings);
+}
+
+/** Machines of the runner's current service and settings: the ones that take new runs and count as warm. */
+function current(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
+    return belongsToProvider(machine, target) && hasCurrentSettings(machine, target);
 }
 
 export class RunnerProviderController {
@@ -143,10 +162,10 @@ export class RunnerProviderController {
                 const availability = await this.refreshAvailability(target);
                 if (!availability.usable) throw new ProviderRunnerUnavailableError(runner, availability.reason ?? 'its plugin is unavailable');
                 signal?.throwIfAborted();
-                // A configuration change can precede the next pass: only claim connected
-                // machines of the current service, even while the old service drains.
+                // A configuration change can precede the next pass: only claim connected machines of the
+                // current service and settings, even while the old service or settings drain.
                 const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs,
-                    async machine => belongsToProvider(machine, target) && runnerConnected(this.deps, machine));
+                    async machine => current(machine, target) && runnerConnected(this.deps, machine));
                 if (claimed) return { ...claimed, waitedMs: this.now() - started };
                 this.kick();
                 // Until a machine of the runner becomes ready, the poll interval passes or the signal aborts.
@@ -251,6 +270,7 @@ export class RunnerProviderController {
         if (machine.state === 'destroying') return;
         const enrolled = machine.runnerId ? await this.deps.machineRunner(machine.runnerId) : null;
         if (enrolled && (enrolled.state === 'revoked' || enrolled.state === 'missing')) await this.destroy(machine, 'revoked');
+        else if (!hasCurrentSettings(machine, target) && await this.retireOutdated(machine)) return;
         else if (machine.state === 'provisioning') await this.reconcileProvisioning(machine, target);
         else if (machine.state === 'starting') await this.reconcileStarting(machine, target, enrolled);
         else {
@@ -260,6 +280,17 @@ export class RunnerProviderController {
             if (lost === null) await this.reconcileReady(machine, target);
             else await this.destroy(machine, 'failed', lost);
         }
+    }
+
+    /**
+     * A machine started with provider settings the runner no longer has: retired now unless a run still holds it
+     * (it is then retired once its runs end) or a provision attempt is in flight (retired once the lease ends).
+     * Whether it was retired.
+     */
+    private async retireOutdated(machine: ProviderMachine): Promise<boolean> {
+        if (!await this.store.markDestroying(machine.provisioningId, 'settings_changed', this.lapseMs)) return false;
+        await this.destroyMarked(machine, 'settings_changed');
+        return true;
     }
 
     /** Not provisioned yet: retried when due, destroyed once the join timeout passed. */
@@ -305,7 +336,7 @@ export class RunnerProviderController {
         if (now - machine.idleSince < target.config.idleMs) return;
         // `minWarm` keeps host machines only: an ephemeral machine never used goes once idle.
         if (machine.mode === 'host') {
-            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying' && belongsToProvider(m, target));
+            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying' && current(m, target));
             if (live.length <= target.config.minWarm) return;
         }
         // A run may have claimed it since the reads above: only a machine still idle and unused, with no live claim, is destroyed.
@@ -317,7 +348,8 @@ export class RunnerProviderController {
     private async scale(target: ProviderRunnerTarget): Promise<void> {
         const runner = target.definition.id;
         if (!this.availabilityOf(runner).usable) return;
-        const live = (await this.store.live(runner)).filter(m => m.state !== 'destroying' && belongsToProvider(m, target));
+        // Machines with outdated settings hold their slots until retired, but take no new runs and are not warm.
+        const live = (await this.store.live(runner)).filter(m => m.state !== 'destroying' && current(m, target));
         const claims = await this.store.claimCounts(live.map(m => m.provisioningId), this.lapseMs);
         // Room on machines that are up, and on those still coming up.
         const room = live.reduce((sum, machine) => {
