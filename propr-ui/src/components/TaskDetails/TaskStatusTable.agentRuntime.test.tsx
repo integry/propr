@@ -73,7 +73,7 @@ describe.each(['rail', 'branch'] as const)('%s timeline with GitHub grant receip
       { state: 'processing', timestamp: at(1), metadata: { model: 'opus' } },
       grant('processing', 16),
       { state: 'processing', timestamp: at(20), metadata: { event: 'agent.runtime', agentRuntime: {
-        agentAlias: 'claude', agentType: 'claude', cliVersion: '2.1.332', image: 'agent',
+        agentAlias: 'claude', agentType: 'claude', cliVersion: '2.1.345', image: 'agent',
       } } },
       grant('processing', 22),
       { state: 'PROCESSING', timestamp: at(24) },
@@ -92,7 +92,7 @@ describe.each(['rail', 'branch'] as const)('%s timeline with GitHub grant receip
     } else {
       expect(screen.getAllByText(label)).toHaveLength(1);
     }
-    expect(screen.getByTestId('agent-runtime-detail')).toHaveTextContent('claude · claude CLI 2.1.332');
+    expect(screen.getByTestId('agent-runtime-detail')).toHaveTextContent('claude · claude CLI 2.1.345');
     expect(screen.getByText('25s')).toBeInTheDocument();
     expect(screen.getByText('17s')).toBeInTheDocument();
     expect(screen.queryByText(/Agent token/)).not.toBeInTheDocument();
