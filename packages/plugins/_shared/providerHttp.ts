@@ -58,7 +58,10 @@ export async function providerRequest<T>(ctx: PluginContext, service: ProviderSe
   }
   if ((status >= 200 && status < 300) || accept.includes(status)) return { status, body: body as T | null };
   const reason = codeOf(service.reason?.(body));
-  if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ?? 'the API token was refused; set a token with read and write access under Connections', { permanent: true });
+  // The service's own code (Hetzner: `forbidden` for a Read-only token) is kept, but never
+  // replaces the step that fixes it.
+  const refused = 'the API token was refused; set a token with read and write access under Connections';
+  if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ? `${reason}: ${refused}` : refused, { permanent: true });
   const transient = status >= 500 || status === 408 || status === 409 || status === 429;
   throw new ProviderApiError(service.name, status, reason, { permanent: !transient, retryAfterMs: parsePluginRetryAfter(retryAfter) });
 }

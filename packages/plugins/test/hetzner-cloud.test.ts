@@ -170,6 +170,10 @@ test('a refused token is a permanent failure that says what to fix', async () =>
   const { ctx, respond } = kit();
   respond(`${API}/servers`, { status: 401, json: { error: { code: 'unauthorized', message: 'unable to authenticate' } } });
   await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent && /HTTP 401/.test(e.message));
+  // A Read-only token: Hetzner answers 403 `forbidden`; the message keeps the code and says what to set.
+  respond(`${API}/servers`, { status: 403, json: { error: { code: 'forbidden', message: 'insufficient permissions' } } });
+  await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent
+    && /HTTP 403 \(forbidden: the API token was refused; set a token with read and write access under Connections\)/.test(e.message));
   respond(`${API}/servers`, { status: 503, json: { error: { code: 'unavailable' } } });
   await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && !e.permanent);
 });
