@@ -1,4 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import type { PluginView } from '../../api/pluginsApi';
 import { ArrowLeft } from 'lucide-react';
 import { PageHeading } from '../../components/ui/PageHeading';
 import { PluginConfigureStep } from './PluginConfigureStep';
@@ -9,7 +11,11 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginIcon, PluginStateBadge } from './PluginBits';
+import { ExternalLink, PluginIcon, pluginStepToggleId, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
+import { PluginProgress } from './PluginProgress';
+import { currentStep, pluginStepStatuses, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
+import { PluginUseStep } from './PluginUseStep';
+import { usePluginRunners, type PluginRunners } from './usePluginRunners';
 import { CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
@@ -20,11 +26,59 @@ const back = (
   </Link>
 );
 
-/** One plugin: its header (with Degraded or Paused delivery health), the four steps in a fixed order, what it added, its command settings, its activity and uninstall. */
+const focusStep = (number: number) => document.getElementById(pluginStepToggleId(number))?.focus();
+
+/**
+ * Which steps are expanded: by default only the first step still to do; a step the administrator opens or closes
+ * keeps that choice. When the current step moves on and focus was lost with the collapsed step, it moves to the new one.
+ */
+function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
+  const [chosen, setChosen] = useState<Partial<Record<PluginStepKey, boolean>>>({});
+  const steps = view ? pluginStepStatuses(view, runners) : [];
+  const current = currentStep(steps);
+  const expanded = (step: PluginStepStatus) => chosen[step.key] ?? step.key === current?.key;
+  const display = (step: PluginStepStatus): PluginStepDisplay => ({
+    ...step, expanded: expanded(step), current: step.key === current?.key,
+    onToggle: () => setChosen(values => ({ ...values, [step.key]: !expanded(step) })),
+  });
+  const open = useCallback((step: PluginStepStatus) => {
+    setChosen(values => ({ ...values, [step.key]: true }));
+    setTimeout(() => focusStep(step.number), 0);
+  }, []);
+  const currentNumber = current?.number ?? null;
+  const previous = useRef(currentNumber);
+  useEffect(() => {
+    if (previous.current === currentNumber) return;
+    previous.current = currentNumber;
+    const active = document.activeElement;
+    if (currentNumber !== null && (!active || active === document.body || active.closest('[hidden]'))) focusStep(currentNumber);
+  }, [currentNumber]);
+  const byKey = Object.fromEntries(steps.map(step => [step.key, display(step)])) as Record<PluginStepKey, PluginStepDisplay>;
+  return { steps, current, byKey, open };
+}
+
+/** The one-line state under the title: the next step to do and why, or that the plugin is set up. */
+function NextStep({ current, use }: { current: PluginStepStatus | null; use: PluginStepStatus | undefined }) {
+  return (
+    <p data-testid="plugin-next-step" className="text-sm text-slate-800 [overflow-wrap:anywhere]">
+      {current
+        ? <><span className="font-semibold">Next: {current.number}. {current.title}.</span> {current.summary}</>
+        : <><span className="font-semibold">Set up and in use.</span> {use?.summary}</>}
+    </p>
+  );
+}
+
+/**
+ * One plugin: its header (one state badge, with Degraded or Paused delivery health, and the next step to do), the setup
+ * progress, the five steps in a fixed order with only the current one expanded, what it added, its command settings,
+ * its activity and uninstall.
+ */
 export function PluginDetail({ id }: { id: string }) {
   const detail = usePluginDetail(id);
   const { view } = detail;
   const activity = usePluginActivity(id, Boolean(view?.installation));
+  const runners = usePluginRunners(view);
+  const { steps, current, byKey, open } = useStepDisplays(view, runners);
   if (!view) {
     return (
       <div className="space-y-4">
@@ -55,15 +109,18 @@ export function PluginDetail({ id }: { id: string }) {
           {!view.available && <p className="text-sm text-amber-800">This plugin is no longer in this ProPR version. It can only be disabled or uninstalled.</p>}
         </div>
       </header>
+      <NextStep current={current} use={steps.find(step => step.key === 'use')} />
+      <PluginProgress steps={steps} current={current} onOpen={open} />
       {detail.errors.general && <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-800 [overflow-wrap:anywhere]">{detail.errors.general}</p>}
       {detail.notice && <p role="status" className="text-sm text-teal-800">{detail.notice}</p>}
-      <PluginInstallStep view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
-      <PluginConnections view={view} actions={{
+      <PluginInstallStep step={byKey.install} view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
+      <PluginConnections step={byKey.connect} view={view} actions={{
         redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
         onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
       }} />
-      <PluginConfigureStep view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
-      <PluginEnableStep view={view} busy={detail.busy} onChange={detail.setEnabled} />
+      <PluginConfigureStep step={byKey.configure} view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
+      <PluginEnableStep step={byKey.enable} view={view} busy={detail.busy} onChange={detail.setEnabled} />
+      <PluginUseStep step={byKey.use} view={view} runners={runners} onShowWebhooks={() => { const connect = steps.find(step => step.key === 'connect'); if (connect) open(connect); }} />
       <PluginContributions view={view} />
       <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
       {view.installation && <PluginActivity activity={activity} />}

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { pluginTokenProblem, type PluginSecretUrl, type PluginTokenAuthorization } from '@propr/shared';
 import type { PluginConnectionView, PluginView } from '../../api/pluginsApi';
 import { ExtensionOAuthConnection } from '../SettingsPage/extensions/ExtensionOAuthConnection';
-import { ExternalLink, PluginStep } from './PluginBits';
+import { ExternalLink, PluginStep, type PluginStepDisplay } from './PluginBits';
 import { PluginWebhookUrls } from './PluginWebhookUrls';
 import { dangerButtonClass, formatWhen, inputClass, neededConnections, primaryButtonClass, safeHttpsUrl } from './pluginUi';
 
@@ -112,14 +112,13 @@ function ConnectionRow({ connection, declared, help, helpUrl, actions, locked, w
 }
 
 /** Connect: one row per connection with its state and the action its type needs, then the URL of each webhook the plugin receives. */
-export function PluginConnections({ view, actions }: { view: PluginView; actions: PluginConnectionActions }) {
+export function PluginConnections({ step, view, actions }: { step: PluginStepDisplay; view: PluginView; actions: PluginConnectionActions }) {
   const installed = Boolean(view.installation);
   const declared = view.manifest?.connections ?? [];
   // Optional connections left unset do not keep the step to do.
   const needed = neededConnections(view);
-  const done = installed && needed.every(c => c.state === 'connected');
   return (
-    <PluginStep number={2} title="Connect" done={done}>
+    <PluginStep step={step}>
       {!installed && <p className="text-slate-500">Install the plugin first.</p>}
       {installed && view.connections.length === 0 && <p>This plugin needs no connections.</p>}
       {installed && view.connections.length > 0 && (
