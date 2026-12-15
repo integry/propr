@@ -37,7 +37,8 @@ type RegisteredCapabilities = Pick<AgentRuntimeCapabilities, 'extensions' | 'sup
 type RuntimePackagesRuntime = { kind: string; capabilities: Pick<AgentRuntimeCapabilities, 'supportsRuntimePackages'> };
 
 const registrations = new Map<string, { factory: AgentRuntimeFactory; capabilities?: RegisteredCapabilities }>([
-    [DEFAULT_AGENT_RUNTIME, { factory: runner => new DockerRuntime(runtime => effectiveAdmissionRunnerRef(runner, runtime)), capabilities: DOCKER_RUNTIME_CAPABILITIES }],
+    [DEFAULT_AGENT_RUNTIME, { factory: runner => new DockerRuntime(runtime => effectiveAdmissionRunnerRef(runner, runtime), process.env, undefined, dockerRunnerSettings(runner)),
+        capabilities: DOCKER_RUNTIME_CAPABILITIES }],
     // Each runner installs its own accepted runtime package list (records by runner id; a built-in runner's id is its kind).
     [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner), remoteRuntimePackageSource(runner.id, FLY_MACHINES_AGENT_RUNTIME),
         { runner: { id: runner.id, operatorLimit: () => currentOperatorLimit(runner) } }), capabilities: FlyMachinesRuntime.capabilities }],
@@ -48,6 +49,12 @@ const registrations = new Map<string, { factory: AgentRuntimeFactory; capabiliti
     // A provider-backed runner: the parent of the runners its plugin's machines enrol (see `runners/providers`).
     [PLUGIN_PROVIDER_AGENT_RUNTIME, { factory: providerRunnerRuntimeFor, capabilities: RemoteRunnerRuntime.capabilities }],
 ]);
+/** A Docker runner's settings as Docker client environment; the built-in `docker` runner has none and uses the worker's. */
+function dockerRunnerSettings(runner: Pick<AgentRunnerDefinition, 'settings'>): Record<string, string> | undefined {
+    const entries = Object.entries(runner.settings ?? {});
+    return entries.length > 0 ? Object.fromEntries(entries.map(([key, value]) => [key, String(value)])) : undefined;
+}
+
 /** One runtime instance per runner id, with the definition it was built from. */
 const instances = new Map<string, { runtime: ProviderAgentRuntime; runner: AgentRunnerDefinition }>();
 

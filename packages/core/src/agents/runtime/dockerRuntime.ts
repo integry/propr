@@ -333,13 +333,22 @@ export class DockerRuntime implements AgentRuntime<AgentRunOptions, ExecutionRes
 
     private readonly runner?: AdmissionRunnerRef;
     private readonly probe: DockerCapacityProbe;
+    /** The runner's own Docker client settings (`DOCKER_HOST`, `DOCKER_CONTEXT`, ...), applied to every launch. */
+    private readonly clientSettings?: Readonly<Record<string, string>>;
 
     /**
      * `runner`: the runner this instance serves (recorded on its holders, with
      * the limit admission enforces); the built-in `docker` runner when absent.
      * A function receives this runtime, so the limit can read its `capacity()`.
      */
-    constructor(runner?: AdmissionRunnerRef | ((runtime: DockerRuntime) => AdmissionRunnerRef), environment: NodeJS.ProcessEnv = process.env, probe?: DockerCapacityProbe) {
+    constructor(runner?: AdmissionRunnerRef | ((runtime: DockerRuntime) => AdmissionRunnerRef), environment: NodeJS.ProcessEnv = process.env, probe?: DockerCapacityProbe,
+        clientSettings?: Readonly<Record<string, string>>) {
+        // An operator-defined Docker runner addresses its own daemon: its settings reach admission,
+        // the capacity probe and every launch's Docker client, not only the worker's environment.
+        if (clientSettings && Object.keys(clientSettings).length > 0) {
+            this.clientSettings = Object.freeze({ ...clientSettings });
+            environment = { ...environment, ...this.clientSettings };
+        }
         const hooks = dockerAdmissionHooks(admissionDocker(environment));
         this.admission = { boundary: 'launch', identity: hooks.identity, assertEmpty: hooks.assertEmpty, removeExecution: hooks.remove };
         this.probe = probe ?? new DockerCapacityProbe(environment);
@@ -356,6 +365,8 @@ export class DockerRuntime implements AgentRuntime<AgentRunOptions, ExecutionRes
     }
 
     start(spec: AgentRunSpec, options: AgentRunOptions = {}): AgentRunHandle<ExecutionResult> {
-        return new DockerRunHandle(spec, options, this.runner);
+        // The runner's settings win over the caller's: they name the daemon this runner was admitted on.
+        const launch = this.clientSettings ? { ...options, extraEnvVars: { ...options.extraEnvVars, ...this.clientSettings } } : options;
+        return new DockerRunHandle(spec, launch, this.runner);
     }
 }
