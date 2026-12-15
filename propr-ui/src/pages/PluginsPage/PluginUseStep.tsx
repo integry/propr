@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import type { PluginView } from '../../api/pluginsApi';
+import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
 import { PluginStep, type PluginStepDisplay } from './PluginBits';
 import { runnerUseSummary } from './pluginSteps';
 import { AGENTS_SETTINGS_PATH, buttonClass, commandTargets, EXTENSION_LIBRARY_PATH, mcpServersOf, RUNNERS_SETTINGS_PATH } from './pluginUi';
@@ -48,6 +48,42 @@ function RunnerUse({ view, runners }: { view: PluginView; runners: PluginRunners
   );
 }
 
+/** Commands, webhooks, ProPR events and automation templates: what starts the plugin's work. */
+function TriggeredUses({ manifest, onShowWebhooks }: { manifest: PluginManifestView; onShowWebhooks: () => void }) {
+  const { commands, webhooks, subscriptions, automationTemplates } = manifest.contributes;
+  return (
+    <>
+      {commands.length > 0 && (
+        <Part title="Commands">
+          <ul className="list-disc space-y-1 pl-5">
+            {commands.map(command => (
+              <li key={command.name} className="[overflow-wrap:anywhere]">
+                Comment <code className="font-mono font-semibold text-slate-900">/{command.name}</code> {commandTargets(command.where)}: {command.description}
+              </li>
+            ))}
+          </ul>
+        </Part>
+      )}
+      {webhooks.length > 0 && (
+        <Part title="Webhooks">
+          <p>Register each webhook URL at the service that sends it. The URLs are listed in step 2, Connect, next to the signing secret.</p>
+          <button type="button" className={buttonClass} onClick={onShowWebhooks}>Show webhook URLs</button>
+        </Part>
+      )}
+      {subscriptions.length > 0 && (
+        <Part title="ProPR events">
+          <p className="[overflow-wrap:anywhere]">It reacts to {subscriptions.join(', ')} on its own.</p>
+        </Part>
+      )}
+      {automationTemplates.length > 0 && (
+        <Part title="Automation templates">
+          <p>Start an automation from its templates in the <Link to="/automations" className={linkClass}>automation template catalog</Link>.</p>
+        </Part>
+      )}
+    </>
+  );
+}
+
 /**
  * Use it: what to do once the plugin is on, derived from its manifest's contributions. A runner type needs a runner
  * and an agent that lists it; MCP servers and skills apply by themselves; commands are typed in comments; webhooks need
@@ -79,33 +115,7 @@ export function PluginUseStep({ step, view, runners, onShowWebhooks }: {
             <Link to={EXTENSION_LIBRARY_PATH} className={linkClass}>Skills &amp; MCP servers</Link>.</p>
         </Part>
       )}
-      {commands.length > 0 && (
-        <Part title="Commands">
-          <ul className="list-disc space-y-1 pl-5">
-            {commands.map(command => (
-              <li key={command.name} className="[overflow-wrap:anywhere]">
-                Comment <code className="font-mono font-semibold text-slate-900">/{command.name}</code> {commandTargets(command.where)}: {command.description}
-              </li>
-            ))}
-          </ul>
-        </Part>
-      )}
-      {webhooks.length > 0 && (
-        <Part title="Webhooks">
-          <p>Register each webhook URL at the service that sends it. The URLs are listed in step 2, Connect, next to the signing secret.</p>
-          <button type="button" className={buttonClass} onClick={onShowWebhooks}>Show webhook URLs</button>
-        </Part>
-      )}
-      {subscriptions.length > 0 && (
-        <Part title="ProPR events">
-          <p className="[overflow-wrap:anywhere]">It reacts to {subscriptions.join(', ')} on its own.</p>
-        </Part>
-      )}
-      {automationTemplates.length > 0 && (
-        <Part title="Automation templates">
-          <p>Start an automation from its templates in the <Link to="/automations" className={linkClass}>automation template catalog</Link>.</p>
-        </Part>
-      )}
+      <TriggeredUses manifest={manifest} onShowWebhooks={onShowWebhooks} />
       {nothing && <p>It adds nothing to use yet.</p>}
     </PluginStep>
   );

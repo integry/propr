@@ -1,6 +1,7 @@
 import { Activity, BookOpen, ChevronDown, CircleCheck, CircleDashed, MessageSquare, Puzzle, Rocket, Ticket } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
+import { pluginStepToggleId } from './pluginSteps';
 import { BADGES, pluginBadge } from './pluginUi';
 
 const CATEGORY_ICONS = {
@@ -41,9 +42,6 @@ export interface PluginStepDisplay {
   current: boolean;
   onToggle: () => void;
 }
-
-/** The DOM id of a step's heading button, which the progress summary moves focus to. */
-export const pluginStepToggleId = (number: number) => `plugin-step-${number}-toggle`;
 
 /**
  * One step of the plugin detail: a numbered heading button with its Done / Next / To do state. Collapsed, it shows

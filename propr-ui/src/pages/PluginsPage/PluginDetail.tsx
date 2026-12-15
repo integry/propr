@@ -11,9 +11,9 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginIcon, pluginStepToggleId, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
+import { ExternalLink, PluginIcon, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
 import { PluginProgress } from './PluginProgress';
-import { currentStep, pluginStepStatuses, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
+import { currentStep, pluginStepStatuses, pluginStepToggleId, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
 import { PluginUseStep } from './PluginUseStep';
 import { usePluginRunners, type PluginRunners } from './usePluginRunners';
 import { CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
@@ -45,13 +45,16 @@ function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
     setChosen(values => ({ ...values, [step.key]: true }));
     setTimeout(() => focusStep(step.number), 0);
   }, []);
-  const currentNumber = current?.number ?? null;
+  // Undefined until the plugin is read: the first current step of a page load takes no focus.
+  const currentNumber = view ? current?.number ?? null : undefined;
   const previous = useRef(currentNumber);
   useEffect(() => {
     if (previous.current === currentNumber) return;
+    const first = previous.current === undefined;
     previous.current = currentNumber;
+    if (first) return;
     const active = document.activeElement;
-    if (currentNumber !== null && (!active || active === document.body || active.closest('[hidden]'))) focusStep(currentNumber);
+    if (typeof currentNumber === 'number' && (!active || active === document.body || active.closest('[hidden]'))) focusStep(currentNumber);
   }, [currentNumber]);
   const byKey = Object.fromEntries(steps.map(step => [step.key, display(step)])) as Record<PluginStepKey, PluginStepDisplay>;
   return { steps, current, byKey, open };
@@ -63,7 +66,7 @@ function NextStep({ current, use }: { current: PluginStepStatus | null; use: Plu
     <p data-testid="plugin-next-step" className="text-sm text-slate-800 [overflow-wrap:anywhere]">
       {current
         ? <><span className="font-semibold">Next: {current.number}. {current.title}.</span> {current.summary}</>
-        : <><span className="font-semibold">Set up and in use.</span> {use?.summary}</>}
+        : <><span className="font-semibold">Set up.</span> {use?.summary}</>}
     </p>
   );
 }

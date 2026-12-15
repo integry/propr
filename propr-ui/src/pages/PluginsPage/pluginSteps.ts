@@ -15,6 +15,9 @@ export interface PluginStepStatus {
   summary: string;
 }
 
+/** The DOM id of a step's heading button, which the progress summary moves focus to. */
+export const pluginStepToggleId = (number: number) => `plugin-step-${number}-toggle`;
+
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const list = (items: string[]) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`);
 
@@ -89,7 +92,7 @@ function readySummary(view: PluginView): string {
   return parts.length ? parts.join(' ') : 'Ready.';
 }
 
-function useStep(view: PluginView, runners: PluginRunners): PluginStepStatus {
+function inUseStep(view: PluginView, runners: PluginRunners): PluginStepStatus {
   const step = { key: 'use' as const, number: 5, title: 'Use it' };
   if (!view.installation?.enabled) return { ...step, done: false, summary: 'Turn the plugin on first.' };
   if (view.manifest?.contributes.runnerProviders?.length) return { ...step, ...runnerUseSummary(runners) };
@@ -98,7 +101,7 @@ function useStep(view: PluginView, runners: PluginRunners): PluginStepStatus {
 
 /** The five setup steps in order: Install → Connect → Configure → Enable → Use it. */
 export function pluginStepStatuses(view: PluginView, runners: PluginRunners): PluginStepStatus[] {
-  return [installStep(view), connectStep(view), configureStep(view), enableStep(view), useStep(view, runners)];
+  return [installStep(view), connectStep(view), configureStep(view), enableStep(view), inUseStep(view, runners)];
 }
 
 /** The first step still to do, or null once every step is done. */
