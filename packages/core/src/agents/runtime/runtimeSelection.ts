@@ -151,8 +151,12 @@ export function selectedAgentRuntimeKind(config?: Pick<AgentConfig, 'runtime'> |
 
 /**
  * Whether any enabled agent (or, with none, the instance default) lists a
- * Docker runner. When none does, the worker skips agent image preparation, image
- * liveness checks and Docker-only sweeps: a Sprites-only worker has no Docker.
+ * Docker runner: one that runs on the worker's Docker daemon (or the daemon its
+ * settings name). When none does, the worker skips agent image preparation,
+ * image liveness checks and Docker-only sweeps: a worker whose agents run on
+ * Sprites, Fly Machines, remote, ephemeral or provider-backed runners may have
+ * no Docker at all (a Fly-hosted instance). Those runners pull the agent image
+ * by digest on their own machines.
  */
 export function dockerAgentRuntimeInUse(
     configs: ReadonlyArray<Pick<AgentConfig, 'runtime' | 'enabled'>> = [],
@@ -161,5 +165,5 @@ export function dockerAgentRuntimeInUse(
     const enabled = configs.filter(config => config.enabled !== false);
     const selections = enabled.length > 0 ? enabled : [null];
     return selections.some(config => selectedAgentRuntimeNames(config, environment)
-        .some(id => ![SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME].includes(agentRunnerKind(id))));
+        .some(id => agentRunnerKind(id) === 'docker'));
 }

@@ -85,6 +85,19 @@ test('operator runners of a built-in kind report the kind and get their own inst
     setAgentRunnerDefinitions([]);
 });
 
+test('agents on remote, ephemeral or provider-backed runners need no Docker on the worker', () => {
+    // A Fly-hosted instance has no Docker: listing these runners must not start local image preparation,
+    // or the worker never reports agent readiness and intake skips every issue.
+    setAgentRunnerDefinitions([
+        runner('mac-box', 'remote'), runner('ci-job', 'ephemeral'), runner('hetzner', 'plugin'), runner('gpu-box', 'docker'),
+    ]);
+    assert.equal(dockerAgentRuntimeInUse([{ runtime: ['mac-box', 'ci-job', 'hetzner', 'sprites'] }], {}), false);
+    assert.equal(dockerAgentRuntimeInUse([{ runtime: ['mac-box', 'gpu-box'] }], {}), true);
+    assert.equal(dockerAgentRuntimeInUse([{ runtime: 'mac-box' }], { PROPR_AGENT_RUNTIME: 'docker' }), false);
+    assert.equal(dockerAgentRuntimeInUse([], { PROPR_AGENT_RUNTIME: 'mac-box,docker' }), true);
+    setAgentRunnerDefinitions([]);
+});
+
 test('a settings reload closes changed or removed runners and keeps unchanged ones; shutdown closes every instance', async () => {
     setAgentRunnerDefinitions([runner('keep', 'fake-kind', { A: 1 }), runner('change', 'fake-kind', { A: 1 }), runner('drop', 'fake-kind')]);
     const keep = getAgentRuntime({ runtime: 'keep' }, {}) as unknown as FakeRuntime;
