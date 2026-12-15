@@ -260,9 +260,13 @@ export class RemoteRunnerConnection {
     /** An abort stops an unsent request, or abandons its reply; it does not undo an operation on the runner. */
     async request<Op extends RunnerOperation>(
         request: RunnerRequestMap[Op]['request'],
-        { timeoutMs, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
+        { timeoutMs, signal, expectedChannel }: { timeoutMs?: number; signal?: AbortSignal; expectedChannel?: InstanceSideChannel } = {},
     ): Promise<RunnerRequestMap[Op]['result']> {
-        const channel = await (signal ? startupStep(signal, () => this.ensure()) : this.ensure());
+        // A request relying on this channel's negotiation must never reconnect and send on a different one.
+        const channel = expectedChannel ?? await (signal ? startupStep(signal, () => this.ensure()) : this.ensure());
+        if (expectedChannel && (channel !== this.channel || channel.closed)) {
+            throw new RemoteRunnerTransportError(`Runner ${this.runnerId} connection changed before ${request.op}`);
+        }
         const id = this.nextId++;
         const send = () => new Promise<RunnerRequestMap[Op]['result']>((resolve, reject) => {
             const pending: PendingRequest = { resolve: resolve as (value: unknown) => void, reject };

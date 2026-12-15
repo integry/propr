@@ -209,6 +209,71 @@ test('cancelling while a Start reply is pending removes and releases immediately
     assert.equal(closed, 1, 'a late Start reply does not reopen or clean up the session again');
 });
 
+test('replacing the negotiated channel during authorization refuses the login before Start', async t => {
+    const frames: string[][] = [];
+    const connection = new RemoteRunnerConnection({
+        runnerId: 'fixture',
+        channel: async () => {
+            const link = createInProcessRunnerChannelPair();
+            const ephemeral = frames.length === 0;
+            const operations: string[] = [];
+            frames.push(operations);
+            link.runner.onMessage(message => {
+                if (message.type !== 'request') return;
+                operations.push(message.request.op);
+                const result = message.request.op === 'capabilities' ? { interactiveStdin: true, transientInteractiveOutput: true } : {};
+                link.runner.send({ type: 'response', id: message.id, ok: true, result });
+            });
+            setImmediate(() => link.runner.send({ type: 'hello', protocolVersion: RUNNER_PROTOCOL_VERSION, runnerId: 'fixture', runs: [], reaped: [], ephemeral }));
+            return link.instance;
+        },
+    });
+    t.after(() => connection.close());
+    const original = await connection.ensure();
+    let closed = 0;
+    await assert.rejects(startRunnerLogin({
+        connection, runnerId: 'fixture', image: IMAGE,
+        authorize: async (_, ephemeral) => {
+            assert.equal(ephemeral, true);
+            connection.drop();
+            await connection.ensure();
+        },
+        onClose: async () => { closed++; },
+    }, { ...request(), command: ['fixture'] }), /connection changed/i);
+    assert.deepEqual(frames, [['capabilities'], []], 'the replacement receives neither Start nor cleanup for an unstarted run');
+    assert.equal(closed, 1);
+    await assert.rejects(connection.request<'capabilities'>({ op: 'capabilities' }, { expectedChannel: original }), /connection changed/i);
+    await connection.request<'capabilities'>({ op: 'capabilities' });
+    assert.deepEqual(frames, [['capabilities'], ['capabilities']], 'an ordinary request still uses the replacement');
+});
+
+test('cancellation during authorization releases the login without waiting for or acting on a late grant', async () => {
+    const fake = fakeConnection({ ephemeral: true });
+    const abort = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const grant = Promise.withResolvers<void>();
+    let closed = 0;
+    const pending = startRunnerLogin({
+        connection: fake.connection, runnerId: 'fixture', image: IMAGE,
+        authorize: async () => { entered.resolve(); await grant.promise; },
+        onClose: async () => { closed++; },
+    }, { ...request(abort.signal), command: ['fixture'] });
+    const refused = assert.rejects(pending, /fixture cancellation/);
+    await entered.promise;
+    abort.abort(new Error('fixture cancellation'));
+    const cancelledBeforeGrant = await Promise.race([
+        refused.then(() => true),
+        new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+    ]);
+    grant.resolve();
+    await refused;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(cancelledBeforeGrant, true);
+    assert.equal(closed, 1);
+    assert.equal(fake.listeners.size, 0);
+    assert.deepEqual(fake.requests.map(item => item.op), ['capabilities']);
+});
+
 test('a cancelled Start waiting for a handshake is not later sent on the shared runner connection', async t => {
     const link = createInProcessRunnerChannelPair();
     const available = Promise.withResolvers<InstanceSideChannel>();

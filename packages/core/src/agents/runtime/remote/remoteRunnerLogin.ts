@@ -17,7 +17,7 @@ import {
     type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { startupStep } from '../startupStep.js';
-import type { RemoteRunnerConnection } from './runnerConnection.js';
+import { RemoteRunnerTransportError, type RemoteRunnerConnection } from './runnerConnection.js';
 
 /** PATH of the agent user in the agent image. */
 export const RUNNER_LOGIN_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
@@ -92,8 +92,16 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
     const { connection, runnerId } = context;
     const leaseMs = context.leaseMs ?? RUNNER_LOGIN_LEASE_MS;
     const { signal } = request;
-    await startupStep(signal, () => connection.ensure());
-    const capabilities = await connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 30_000, signal });
+    const expectedChannel = await startupStep(signal, () => connection.ensure());
+    const hello = connection.hello;
+    const requireNegotiatedChannel = () => {
+        signal.throwIfAborted();
+        if (expectedChannel.closed || connection.hello !== hello) {
+            throw new RemoteRunnerTransportError(`Runner ${runnerId} connection changed during login startup. Retry the login.`);
+        }
+    };
+    const capabilities = await connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 30_000, signal, expectedChannel });
+    requireNegotiatedChannel();
     if (capabilities.interactiveStdin !== true || capabilities.transientInteractiveOutput !== true) {
         throw new RunnerLoginUnsupportedError(`Runner ${runnerId} cannot run a private interactive login: its \`propr runner\` is older than this instance. `
             + 'Update the runner (for a provider-backed runner, its agent image), or use "Paste a key or token" instead.');
@@ -170,11 +178,11 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
     });
 
     try {
-        await context.authorize(runId, connection.hello?.ephemeral === true);
+        await startupStep(signal, () => context.authorize(runId, hello?.ephemeral === true));
         signal.throwIfAborted();
         request.onProgress?.(`Starting the login on runner ${runnerId}…`);
         const spec = runnerLoginSpec(runId, context.image, request);
-        signal.throwIfAborted();
+        requireNegotiatedChannel();
         signal.addEventListener('abort', onAbort, { once: true });
         dispatched = true;
         // The lease starts when the runner receives Start, before an image pull or container creation.
@@ -187,7 +195,7 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         timers.renew.unref?.();
         await startupStep(signal, () => connection.request<'start'>({
             op: 'start', runId, spec, files: [], leaseMs, interactiveStdin: true,
-        }, { timeoutMs: START_TIMEOUT_MS, signal }));
+        }, { timeoutMs: START_TIMEOUT_MS, signal, expectedChannel }));
         signal.throwIfAborted();
         accepted = true;
     } catch (error) {
