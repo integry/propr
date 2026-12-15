@@ -1,5 +1,5 @@
 import type { AgentConfig } from '../types.js';
-import { type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
+import { PLUGIN_PROVIDER_AGENT_RUNTIME, type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
 import { RunnerProbeUnsupportedError } from '../../runners/runnerSessionFences.js';
 import { redactSecrets } from '../../utils/secretRedaction.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
@@ -19,7 +19,7 @@ import { isRemoteAgentType } from './remoteRunMounts.js';
  * busy task and login Sprites cannot block it.
  */
 export interface RemoteRuntimeReadiness {
-    runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME | 'remote';
+    runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME | 'remote' | typeof PLUGIN_PROVIDER_AGENT_RUNTIME;
     ready: boolean;
     /** Why the runtime cannot run this agent, when not ready. */
     error?: string;
@@ -189,6 +189,17 @@ async function remoteRunnerImageReadiness(id: string, image: string, environment
     };
 }
 
+/**
+ * A plugin provider runner (Hetzner Cloud, Fly Machines): its machines are started for runs and join as
+ * remote runners, so the instance needs no local agent image. Checking more would start a billable machine;
+ * the controller reports a provider that cannot provision on the runner itself.
+ */
+function providerRunnerReadiness(config: AgentConfig, runnerId: string): RemoteRuntimeReadiness {
+    const runtime = PLUGIN_PROVIDER_AGENT_RUNTIME;
+    if (!isRemoteAgentType(config.type)) return { runtime, ready: false, error: `Provider runners do not run ${config.type} agents.` };
+    return { runtime, ready: true, detail: `Provider runner ${runnerId}: a machine is started for its runs` };
+}
+
 /** Readiness for agents on Sprites, Fly Machines or a remote runner (`deps.runnerId`, default the kind); undefined for any other runtime (Docker keeps its image checks). */
 export async function checkRemoteRuntimeReadiness(
     config: AgentConfig, runtime: string, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {},
@@ -196,6 +207,7 @@ export async function checkRemoteRuntimeReadiness(
     if (runtime === SPRITES_AGENT_RUNTIME) return spritesReadiness(config, environment, deps);
     if (runtime === FLY_MACHINES_AGENT_RUNTIME) return flyReadiness(config, environment, deps);
     if (runtime === 'remote') return remoteRunnerReadiness(config, deps.runnerId ?? runtime, environment, deps);
+    if (runtime === PLUGIN_PROVIDER_AGENT_RUNTIME) return providerRunnerReadiness(config, deps.runnerId ?? runtime);
     return undefined;
 }
 

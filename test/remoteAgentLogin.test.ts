@@ -533,6 +533,11 @@ describe('remote runtime readiness', () => {
         assert.match(pinned?.error ?? '', /runs only claude CLI/);
     });
 
+    test('a plugin provider runner is ready without a local agent image: it never falls back to Docker checks', async () => {
+        const ready = await checkRemoteRuntimeReadiness(agent, 'plugin', {}, { runnerId: 'flym3' });
+        assert.deepEqual(ready, { runtime: 'plugin', ready: true, detail: 'Provider runner flym3: a machine is started for its runs' });
+    });
+
     test('Sprites: Antigravity, OpenCode, Pi and Vibe are ready on their pinned CLI versions', async () => {
         const pins = readSpritesCliPins();
         for (const [type, version] of [['antigravity', pins.ANTIGRAVITY_CLI_VERSION], ['opencode', pins.OPENCODE_CLI_VERSION], ['pi', pins.PI_CLI_VERSION], ['vibe', pins.VIBE_CLI_VERSION]] as const) {
