@@ -163,10 +163,18 @@ function openCodeSources(requests: readonly CredentialStoreRequest[]): Map<strin
     return sources;
 }
 
-export function assertOpenCodeLoginUnchanged(root: string, expected: Buffer | null): void {
+export function assertOpenCodeLoginUnchanged(root: string, expected: Buffer | null, expectedLegacyAuth?: Buffer | null): void {
     const current = readRegularFileInside(root, 'opencode.db', MAX_RETURNED_CREDENTIAL_BYTES);
     const matches = expected ? current && current !== 'oversized' && current.content.equals(expected) : !lstatInside(root, 'opencode.db');
     if (!matches || openCodeDatabaseInUse(root)) throw new CredentialBrokerError('OpenCode database changed or is in use. Close OpenCode and try again.');
+    if (expectedLegacyAuth === undefined) return;
+    if (expectedLegacyAuth === null) {
+        if (!lstatInside(root, 'auth.json')) return;
+    } else if (fs.realpathSync(root) === path.resolve(root)) {
+        const auth = readRegularFileInside(root, 'auth.json', MAX_RETURNED_CREDENTIAL_BYTES);
+        if (auth && auth !== 'oversized' && auth.content.equals(expectedLegacyAuth)) return;
+    }
+    throw new CredentialBrokerError('OpenCode legacy login changed before saving. Close OpenCode and try again.');
 }
 
 class StoreReader {
@@ -436,6 +444,16 @@ export class CredentialBroker {
         return 'written';
     }
 
+    private writeBackOpenCode(store: CredentialStoreBundle, file: ReturnedCredentialFile, current: BoundedFileRead | undefined,
+        lease: CredentialStoreLease): CredentialWriteBackOutcome | undefined {
+        if (store.provider !== 'opencode') return;
+        if (file.path === 'opencode.db') return this.refreshLogin(store, file, current, lease);
+        // A legacy run can finish after a managed login switched to 2.x.
+        // Recheck authority under the same lock used to install the new DB.
+        if (store.store === 'data' && ['auth.json', 'account.json'].includes(file.path)
+            && openCodeLoginSource(store.canonicalRoot) !== 'legacy') return 'kept-canonical';
+    }
+
     private writeBack(store: CredentialStoreBundle, file: ReturnedCredentialFile, lease: CredentialStoreLease): CredentialWriteBackOutcome {
         // Bounded like the store copy: the canonical file may have grown since the run started.
         const current = readRegularFileInside(store.canonicalRoot, file.path, this.options.maxBytes ?? DEFAULT_MAX_BYTES);
@@ -446,7 +464,8 @@ export class CredentialBroker {
         if (currentHash === sha256(file.content)) return 'unchanged';
         const received = store.files.find(candidate => candidate.path === file.path);
         const mode = current ? current.stat.mode & 0o777 : received?.mode ?? 0o600;
-        if (store.provider === 'opencode' && file.path === 'opencode.db') return this.refreshLogin(store, file, current, lease);
+        const openCode = this.writeBackOpenCode(store, file, current, lease);
+        if (openCode) return openCode;
         if (store.provider === 'pi') {
             if (operatorMutatedSince(store.operatorMutations, readOperatorMutations(store.canonicalRoot), file.path)) return 'kept-operator-change';
             const merged = current && received && mergePiCredentialRefreshes(received.content, file.content, current.content);

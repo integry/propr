@@ -47,3 +47,11 @@ export function largeLegacyLoginDatabase(): Buffer {
         empty: true, legacy: true, extraSql: 'CREATE TABLE history (body BLOB); INSERT INTO history VALUES (zeroblob(1200000))',
     });
 }
+
+
+/** Ordinary logout against an isolated synthetic OpenCode 2 snapshot. */
+export function clearFixtureLoginRows(file: string): void {
+    const db = new Database(file);
+    try { db.exec('DELETE FROM credential'); }
+    finally { db.close(); }
+}

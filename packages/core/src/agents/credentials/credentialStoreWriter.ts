@@ -29,6 +29,8 @@ export interface CredentialStoreWrite {
     content: Buffer | null;
     /** A login snapshot must not replace a database changed outside the store lock. Null requires a new file. */
     expectedOpenCodeDatabase?: Buffer | null;
+    /** A first OpenCode snapshot also fences the legacy auth.json it would supersede; null requires its absence. */
+    expectedOpenCodeLegacyAuth?: Buffer | null;
 }
 
 export interface CredentialStoreWriterOptions {
@@ -136,7 +138,9 @@ function publishWrite(canonical: string, write: CredentialStoreWrite, lease: Cre
     }
     fs.closeSync(fd);
     try {
-        if (write.expectedOpenCodeDatabase !== undefined) assertOpenCodeLoginUnchanged(canonical, write.expectedOpenCodeDatabase);
+        if (write.expectedOpenCodeDatabase !== undefined) {
+            assertOpenCodeLoginUnchanged(canonical, write.expectedOpenCodeDatabase, write.expectedOpenCodeLegacyAuth);
+        }
         // link is create-only. The lease removes the temporary name on release.
         if (write.expectedOpenCodeDatabase === null) fs.linkSync(temporary, target);
         else fs.renameSync(temporary, target);

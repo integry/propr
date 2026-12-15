@@ -218,7 +218,10 @@ export async function storeReturnedLoginFiles(
   if (agent.type === 'opencode' && files.length) {
     const root = storeRoot(stores, 'data');
     prepareStore(agent, root);
-    await writeCredentialStoreFiles(root, () => openCodeLoginWrites(root, files), { signal });
+    // resolveAgentCredentialStores has already checked that any managed path
+    // matches this agent's ID/provider and cannot use the shared data override.
+    const managed = isManagedAgentConfigPath(agent.configPath);
+    await writeCredentialStoreFiles(root, () => openCodeLoginWrites(root, files, { managed }), { signal });
     return 1;
   }
   let written = 0;

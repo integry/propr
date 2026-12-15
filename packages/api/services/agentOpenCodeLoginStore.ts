@@ -1,5 +1,7 @@
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
 import {
-  applyPastedCredential, isLegacyOpenCodeDatabase, mergeOpenCodeLogin, openCodeDatabaseInUse, readCredentialStoreFile,
+  applyPastedCredential, isLegacyOpenCodeDatabase, lstatInside, mergeOpenCodeLogin, openCodeDatabaseInUse, readCredentialStoreFile,
   type CredentialStoreWrite,
 } from '@propr/core';
 import type { ReturnedLoginFile } from './agentCredentialStore.js';
@@ -16,18 +18,38 @@ function legacyEntries(content: Buffer): Record<string, unknown> {
   return JSON.parse(validated.toString('utf8'));
 }
 
+/** Only a per-agent managed store may switch away from existing legacy login files. Nothing is deleted. */
+function managedLegacyAuth(root: string, managed: boolean): Buffer {
+  if (!managed) throw new Error(refusal);
+  try {
+    if (realpathSync(root) !== path.resolve(root)) throw new Error();
+    const content = existingLoginFile(root, 'auth.json');
+    if (!content) throw new Error();
+    const record = JSON.parse(content.toString('utf8'));
+    // A previous 1.x logout legitimately leaves an empty provider object.
+    if (!record || typeof record !== 'object' || Array.isArray(record) || Object.keys(record).length > 0) legacyEntries(content);
+    return content;
+  } catch { throw new Error(refusal); }
+}
+
 /** Under the data-store lock, publish only the login material authoritative for this OpenCode version. */
-export function openCodeLoginWrites(root: string, files: readonly ReturnedLoginFile[]): CredentialStoreWrite[] {
+export function openCodeLoginWrites(
+  root: string, files: readonly ReturnedLoginFile[], { managed }: { managed: boolean },
+): CredentialStoreWrite[] {
   const database = files.find(file => file.store === 'data' && file.path === 'opencode.db');
   if (openCodeDatabaseInUse(root)) throw new Error(refusal);
   const current = existingLoginFile(root, 'opencode.db');
-  const existing = existingLoginFile(root, 'auth.json');
 
   // A 2.x login is authoritative, even with no rows. Never fall back to stale auth.json.
   if (database && !isLegacyOpenCodeDatabase(database.content)) {
-    if (!current && existing?.length) throw new Error(refusal);
+    const legacy = !current && lstatInside(root, 'auth.json') ? managedLegacyAuth(root, managed) : null;
     const content = mergeOpenCodeLogin(database.content, current);
-    return [{ path: 'opencode.db', content, expectedOpenCodeDatabase: current ?? null }];
+    return [{
+      path: 'opencode.db', content, expectedOpenCodeDatabase: current ?? null,
+      // Creating the first 2.x snapshot supersedes auth.json for remote runs,
+      // not on disk. Refuse a concurrent legacy login/logout as well as a new DB.
+      ...(current ? {} : { expectedOpenCodeLegacyAuth: legacy }),
+    }];
   }
 
   // 1.x can produce a session database alongside auth.json. Keep session state out
@@ -35,6 +57,7 @@ export function openCodeLoginWrites(root: string, files: readonly ReturnedLoginF
   if (current && !isLegacyOpenCodeDatabase(current)) throw new Error(refusal);
   const auth = files.find(file => file.store === 'data' && file.path === 'auth.json')
     ?? files.find(file => file.store === 'config' && file.path === 'xdg-data/opencode/auth.json');
+  const existing = existingLoginFile(root, 'auth.json');
   let before;
   try { before = existing ? legacyEntries(existing) : {}; }
   catch { throw new Error(refusal); }
