@@ -48,9 +48,10 @@ test("tar reads the directory entries as directories with their owner, and the f
   try {
     writeFileSync(join(dir, "a.tar"), archive);
     const listing = execFileSync("tar", ["--numeric-owner", "-tvf", join(dir, "a.tar")], { encoding: "utf8" });
-    assert.match(listing, /^drwx------ 1000\/1000 +0 .* home\/node\/\.config\/opencode\/?$/m);
-    assert.match(listing, /^-r--r--r-- 0\/0 +2 .* home\/node\/\.config\/opencode\/auth\.json$/m);
-    assert.match(listing, /^-r--r--r-- 0\/0 +2 .* tmp\/propr-prompt$/m);
+    // GNU tar lists "mode uid/gid size …"; bsdtar (macOS) lists "mode links uid gid size …".
+    assert.match(listing, /^drwx------ +(?:\d+ +)?1000(?:\/| +)1000 +0 .* home\/node\/\.config\/opencode\/?$/m);
+    assert.match(listing, /^-r--r--r-- +(?:\d+ +)?0(?:\/| +)0 +2 .* home\/node\/\.config\/opencode\/auth\.json$/m);
+    assert.match(listing, /^-r--r--r-- +(?:\d+ +)?0(?:\/| +)0 +2 .* tmp\/propr-prompt$/m);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
