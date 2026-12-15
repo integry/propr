@@ -40,6 +40,8 @@ For virtual routing across several configured direct agents, see [Synthetic Pool
 
 When adding Claude, Codex, Antigravity, OpenCode, Grok, or Pi in the Web UI, choose **Log in to a new account**, **Paste a key or token** (Claude, Codex, Grok and OpenCode) or **Use existing config**. Pi also offers **API keys in env vars**. Direct login saves the agent first, starts its configured image, and writes credentials to a new directory owned by that agent. This makes it possible to attach several accounts from the same provider without sharing or overwriting their login state. The dialog displays authorization links and accepts confirmation codes or terminal-menu input. Vibe continues to use `MISTRAL_API_KEY` or a pre-populated config. A Pi login signs in to one provider at a time; see [Pi](#pi).
 
+To sign an existing agent in again, or into another account, choose **Log in** in the agent card's menu (⋯); **Edit agent** keeps the credential setup it was added with.
+
 ### Paste credentials instead of logging in
 
 **Paste a key or token** stores a credential in the agent's credential store without an interactive login. It works on every runtime (Docker, Sprites and Fly Machines), because each one is written to a file the provider's credential manifest declares:
@@ -57,10 +59,12 @@ Storing one Claude method removes the other, so a stale key never wins over a ne
 
 ### Interactive login without Docker
 
-When the agent runs on Sprites or Fly Machines and the instance has no local Docker daemon (for example an instance launched from the Fly dashboard), **Log in to &lt;agent&gt;** runs the provider's login CLI on that runtime instead of a local container:
+When the agent runs on Sprites, Fly Machines or a runner and the instance has no local Docker daemon (for example an instance launched from the Fly dashboard), **Log in to &lt;agent&gt;** runs the provider's login CLI on that runtime instead of a local container:
 
 - **Sprites:** the login takes a Sprite from the pool and runs the CLI with a TTY over the Sprites API. A new Sprite is provisioned first, which takes a few minutes.
 - **Fly Machines:** the login starts an ephemeral `propr-login-*` Machine from `PROPR_FLY_IMAGE` and drives the CLI through the Machines exec API. A `propr-login-*` Machine that no running ProPR process owns any more (the API restarted during a login or usage probe) is destroyed at startup and before the next login or probe, so it does not keep a `PROPR_FLY_MACHINES_MAX` slot.
+
+- **Runners:** when the agent lists an enrolled runner or a provider-backed runner (for example a Fly Machines or Hetzner Cloud plugin runner), the login runs on the first enabled one as a run of the agent image: the CLI runs as the agent user under `script`, which gives it a terminal, with no repository and no credential uploaded. A provider-backed runner first takes a machine, starting one when none has room (as long as for a run, about a minute and a half on Fly Machines); the machine is released when the login ends, so an ephemeral one is destroyed right after. The runner must be recent enough to keep a run's stdin open: an older one refuses the login and says to update it (for a provider-backed runner, its agent image). An agent that lists no runner able to host the login fails with that message instead of a Docker error, and **Paste a key or token** works on every runner.
 
 The dialog streams the output and accepts input as it does with Docker. When the CLI exits successfully, ProPR copies the login files the provider manifest declares (for example `.credentials.json` or `auth.json`) into the agent's credential store, then deletes the Sprite or destroys the Machine. Sprites reserve one temporary Sprite for logins beyond the task pool. Fly Machines logins share the `PROPR_FLY_MACHINES_MAX` limit with runs. A login waits up to 30 seconds for its slot. Sprites health checks use a read-only API request and can run while all Sprites are busy.
 
