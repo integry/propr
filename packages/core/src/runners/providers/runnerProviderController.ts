@@ -74,6 +74,8 @@ export class RunnerProviderController {
     private readonly availability = new Map<string, ProviderRunnerAvailability>();
     private readonly failures: ProviderCallFailures;
     private readonly provisionBlocks: ProvisionBlocks;
+    /** Consecutive machines of each runner that stopped before their runner joined (see `bootFailed`). */
+    private readonly bootFailures = new Map<string, number>();
     private lastList = 0;
     private readonly liveness: ProviderMachineLiveness;
     private ticking: Promise<void> | undefined;
@@ -274,6 +276,7 @@ export class RunnerProviderController {
         const now = this.now();
         if (enrolled?.state === 'active' && enrolled.connected) {
             if (await this.store.transition(machine.provisioningId, ['starting'], { state: 'ready', joined_at: now, idle_since: now })) {
+                this.bootFailures.delete(machine.runner);
                 logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, joinMs: now - machine.requestedAt }, '[runner-providers] Machine joined');
                 announceMachine(machine, 'machine_ready', 'ready');
                 this.events.emit(`ready:${machine.runner}`);
@@ -283,7 +286,28 @@ export class RunnerProviderController {
         if (now - machine.requestedAt > target.config.joinTimeoutMs) { await this.destroy(machine, 'join_timeout'); return; }
         // The service's own view, at most once a minute per machine: a machine that failed to boot is not waited for.
         const status = await this.liveness.status(machine, target);
-        if (status && (status.state === 'failed' || status.state === 'gone')) await this.destroy(machine, 'failed', status.detail);
+        if (status && (status.state === 'failed' || status.state === 'gone')) {
+            // Counted (and the runner blocked) before the destroy, which wakes the runs waiting for a machine.
+            this.bootFailed(machine, status.detail ?? (status.state === 'gone' ? 'the machine is gone' : 'the machine failed'));
+            await this.destroy(machine, 'failed', status.detail);
+        }
+    }
+
+    /**
+     * A machine stopped before its runner joined (an image whose entrypoint exits, a crash at boot). Each one used to
+     * be replaced at once for as long as a run waited, so a broken image started a billable machine every minute
+     * without end. After PROVISION_MAX_ATTEMPTS in a row the runner is blocked like a failed provisioning: the runs
+     * waiting on it fail (or move down their agent's runner list) with the reason, until the cooldown ends or its
+     * settings change. A machine that joins clears the count.
+     */
+    private bootFailed(machine: ProviderMachine, detail: string): void {
+        const count = (this.bootFailures.get(machine.runner) ?? 0) + 1;
+        this.bootFailures.set(machine.runner, count);
+        logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, count, detail }, '[runner-providers] Machine stopped before its runner joined');
+        if (count < PROVISION_MAX_ATTEMPTS) return;
+        this.bootFailures.delete(machine.runner);
+        const reason = `${count} machines in a row stopped before their runner joined; the last: ${detail}`;
+        this.availability.set(machine.runner, { usable: false, reason: this.provisionBlocks.block(machine.runner, reason, machine.settings) });
     }
 
     /**

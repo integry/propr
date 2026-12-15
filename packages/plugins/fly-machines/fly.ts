@@ -41,7 +41,16 @@ const service: ProviderService = {
   notConnected: 'Fly.io is not connected yet. Set a deploy token of the runner app under Connections.',
 };
 
-interface FlyMachine { id: string; name: string; state: string; metadata: Record<string, string> }
+interface FlyMachine { id: string; name: string; state: string; metadata: Record<string, string>; exitCode: number | null }
+
+/** The exit code of the Machine's latest `exit` event (its main process ended), or null. */
+function lastExitCode(events: unknown): number | null {
+  if (!Array.isArray(events)) return null;
+  const exits = events.map(record).filter(event => event?.type === 'exit')
+    .sort((a, b) => (typeof b?.timestamp === 'number' ? b.timestamp : 0) - (typeof a?.timestamp === 'number' ? a.timestamp : 0));
+  const code = record(record(exits[0]?.request)?.exit_event)?.exit_code;
+  return typeof code === 'number' && Number.isInteger(code) ? code : null;
+}
 
 const APP = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const REGION = /^[a-z]{3}$/;
@@ -52,7 +61,7 @@ const asMachine = (value: unknown): FlyMachine | null => {
   const machine = record(value);
   if (!machine || typeof machine.id !== 'string' || typeof machine.state !== 'string') return null;
   const metadata = Object.fromEntries(Object.entries(record(record(machine.config)?.metadata) ?? {}).filter((pair): pair is [string, string] => typeof pair[1] === 'string'));
-  return { id: machine.id, name: typeof machine.name === 'string' ? machine.name : '', state: machine.state, metadata };
+  return { id: machine.id, name: typeof machine.name === 'string' ? machine.name : '', state: machine.state, metadata, exitCode: lastExitCode(machine.events) };
 };
 
 /** A Machine's state as a runner machine's. `restart: no`: a stopped Machine never comes back. */
@@ -161,7 +170,8 @@ export async function machineStatus(input: PluginRunnerStatusInput, ctx: PluginC
   const { app } = machineSettings(input.settings);
   const machine = await machineById(ctx, app, input.machineId);
   if (!machine || !ownedBy(machine, input.provisioningId)) return { state: 'gone' };
-  return { state: machineState(machine.state), detail: `Fly Machine ${machine.state}` };
+  // A Machine whose main process exited before its runner joined (an image without the runner mode exits 64) says so.
+  return { state: machineState(machine.state), detail: `Fly Machine ${machine.state}${machine.exitCode === null ? '' : ` (its process exited with code ${machine.exitCode})`}` };
 }
 
 /** Destroy the Machine (force-stopping it); done when it is already gone. A Machine of another provisioning is never destroyed. */

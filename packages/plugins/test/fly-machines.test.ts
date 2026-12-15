@@ -90,6 +90,18 @@ test('provision refuses host mode, missing settings and an environment without t
   assert.deepEqual(requests, []);
 });
 
+test('status names the exit code of a Machine whose process exited, so a broken image is visible', async () => {
+  const { ctx, respond } = kit();
+  const machine = (fixture('machines-list') as Record<string, PluginJsonValue>[])[1];
+  respond(`${MACHINES}/e7843d1a2b3c4d`, { json: { ...machine, events: [
+    { type: 'start', status: 'started', timestamp: 1 },
+    { type: 'exit', status: 'stopped', timestamp: 3, request: { exit_event: { exit_code: 64, oom_killed: false } } },
+    { type: 'exit', status: 'stopped', timestamp: 2, request: { exit_event: { exit_code: 1 } } },
+  ] } });
+  assert.deepEqual(await handlers.status(testRunnerStatusInput({ machineId: 'e7843d1a2b3c4d', provisioningId: 'prv-00000000-0000-4000-8000-000000000002', settings: SETTINGS }), ctx),
+    { state: 'failed', detail: 'Fly Machine stopped (its process exited with code 64)' });
+});
+
 test('status maps the Machine state; another provisioning\'s Machine or a missing one is gone', async () => {
   const { ctx, respond } = kit();
   const machines = fixture('machines-list') as PluginJsonValue[];

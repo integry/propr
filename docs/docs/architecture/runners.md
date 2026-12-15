@@ -318,6 +318,15 @@ runs on the worker and does all the scaling:
 
   A failed `destroy` is retried with backoff and surfaced to operators, since
   a surviving machine keeps costing money.
+- **Machines that stop before joining.** A starting machine that the service
+  reports failed or gone (an image whose entrypoint exits, a crash at boot) is
+  destroyed and counted. After three in a row the runner is blocked like a
+  failed provisioning: the runs waiting on it fail, or move down their agent's
+  runner list, with "N machines in a row stopped before their runner joined;
+  the last: <detail>" (Fly Machines names the exit code). It is tried again after
+  the cooldown or once its settings change; a machine that joins clears the
+  count. Without this, a broken image started a new billable machine every
+  minute for as long as a run waited.
 - **Machines deleted outside ProPR.** `status` is asked at most once a minute
   per machine. A ready machine whose runner disconnected, and which the
   service reports gone, is dropped and replaced on demand.
