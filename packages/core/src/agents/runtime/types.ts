@@ -71,6 +71,11 @@ export interface AgentRunWorkspace {
     readOnly: boolean;
     /** Use `none` for commands without a checkout. Omit to let dispatch select the workspace transport. */
     mode?: WorkspaceTransportMode | 'none';
+    /**
+     * Set with `mode: 'bind'` when the caller reads files back from the workspace on the instance
+     * (see `withHostWorkspace`): what needs it, for the refusal on a runner that cannot bind-mount.
+     */
+    hostWorkspaceFor?: string;
     /** Set by the clone transport: what the run clones and where it returns the result. */
     clone?: AgentRunWorkspaceClone;
     /**
