@@ -102,11 +102,12 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
-// None declares `cliEffort`: agy 1.5.30 decides per model from the signed-in
+// None declares `cliEffort`: agy 1.5.31 decides per model from the signed-in
 // account's model list whether `--effort` is accepted, so it cannot be checked
 // offline. It rejects `--model gemini-3.8-flash --effort medium` with
 // "--effort is not supported for model", and accepts every base model without
-// `--effort`.
+// `--effort`. Without `--effort`, agy 1.5.31 runs a non-default model family at
+// that family's server-configured default effort (before 1.5.31: `medium`).
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.
   { id: 'antigravity-gemini-4-hydrogen', name: 'Antigravity Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen', shortAlias: 'hydrogen', githubLabel: 'llm-antigravity-hydrogen', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-hydrogen', minAgentVersion: '1.5.8' },
@@ -124,7 +125,7 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
 // Retired models the pinned Antigravity CLI no longer serves. Saved references
 // resolve through compatibility routes; metadata identifies historical runs.
 export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
-  // Discontinued; agy 1.5.30 rejects gemini-3.8-flash-* selections.
+  // Discontinued; agy 1.5.31 rejects gemini-3.8-flash-* selections.
   { id: 'antigravity-gemini-3.8-flash', name: 'Antigravity Gemini 3.8 Flash', shortName: 'Gemini 3.8 Flash', shortAlias: 'flash38', githubLabel: 'llm-antigravity-flash38', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.8-flash', minAgentVersion: '1.1.25' },
   { id: 'antigravity-gemini-4-argon', name: 'Antigravity Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-antigravity-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon', minAgentVersion: '1.4.0' },
   { id: 'antigravity-gemini-3.7-flash', name: 'Antigravity Gemini 3.7 Flash', shortName: 'Gemini 3.7 Flash', shortAlias: 'flash37', githubLabel: 'llm-antigravity-flash37', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.7-flash', minAgentVersion: '1.1.12' },
@@ -239,7 +240,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CLAUDE_MODELS.map(m => m.id),
     defaultAlias: 'claude',
     npmPackage: '@anthropic-ai/claude-code',
-    defaultCliVersion: '2.1.332'
+    defaultCliVersion: '2.1.345'
   },
   codex: {
     dockerImage: 'propr/agent:latest',
@@ -255,7 +256,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.5.30'
+    defaultCliVersion: '1.5.31'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',

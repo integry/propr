@@ -26,7 +26,7 @@ export const mcpClients: McpClientSetup[] = [
     instruction: 'Run this command in the terminal from the project where you want to use ProPR.',
     signIn: 'Open Claude Code, run /mcp, then select propr to sign in.',
     snippets: [{ label: 'Terminal', content: url => `claude mcp add --transport http propr ${shellArgument(url)}` }],
-    version: 'Claude Code 2.1.332',
+    version: 'Claude Code 2.1.345',
     docs: 'https://code.claude.com/docs/en/mcp',
   },
   {
