@@ -4,7 +4,7 @@
  * the cooldown runs out.
  */
 import type { PluginHandlerRun } from '@propr/shared';
-import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS } from './runnerProviderTypes.js';
+import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS } from './runnerProviderTypes.js';
 
 export const clipError = (text: string | null | undefined) => (text ? text.slice(0, 1000) : null);
 
@@ -39,6 +39,8 @@ export class ProviderCallFailures {
  */
 export class ProvisionBlocks {
     private readonly blocks = new Map<string, { until: number; reason: string; settings: string }>();
+    /** Consecutive machines of each runner that stopped before their runner joined (see `bootFailed`). */
+    private readonly bootFailures = new Map<string, number>();
 
     constructor(private readonly now: () => number) {}
 
@@ -51,6 +53,25 @@ export class ProvisionBlocks {
 
     clear(runner: string): void {
         this.blocks.delete(runner);
+    }
+
+    /**
+     * A machine stopped before its runner joined (an image whose entrypoint exits, a crash at boot). Each one used to
+     * be replaced at once for as long as a run waited, so a broken image started a billable machine every minute
+     * without end. After PROVISION_MAX_ATTEMPTS in a row the runner is blocked like a failed provisioning: the runs
+     * waiting on it fail (or move down their agent's runner list) with the reason, until the cooldown ends or its
+     * settings change. Returns the count, and the unavailability reason once the runner is blocked.
+     */
+    bootFailed(runner: string, detail: string, settings: unknown): { count: number; blocked: string | null } {
+        const count = (this.bootFailures.get(runner) ?? 0) + 1;
+        if (count < PROVISION_MAX_ATTEMPTS) { this.bootFailures.set(runner, count); return { count, blocked: null }; }
+        this.bootFailures.delete(runner);
+        return { count, blocked: this.block(runner, `${count} machines in a row stopped before their runner joined; the last: ${detail}`, settings) };
+    }
+
+    /** A machine of `runner` joined: its count of machines that stopped before joining starts over. */
+    joined(runner: string): void {
+        this.bootFailures.delete(runner);
     }
 
     /** Why `runner` takes no runs after a failed provisioning, or null (cooldown over, settings changed, never failed). */

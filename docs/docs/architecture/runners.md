@@ -323,7 +323,7 @@ runs on the worker and does all the scaling:
   destroyed and counted. After three in a row the runner is blocked like a
   failed provisioning: the runs waiting on it fail, or move down their agent's
   runner list, with "N machines in a row stopped before their runner joined;
-  the last: <detail>" (Fly Machines names the exit code). It is tried again after
+  the last: `<detail>`" (Fly Machines names the exit code). It is tried again after
   the cooldown or once its settings change; a machine that joins clears the
   count. Without this, a broken image started a new billable machine every
   minute for as long as a run waited.
