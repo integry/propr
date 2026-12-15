@@ -40,6 +40,7 @@ import {
   runnerImageExecution,
   type InstanceToRunnerMessage,
   type RunnerCapabilities,
+  type TarFileEntry,
   type RunnerCollectedFile,
   type RunnerForwardMessage,
   type RunnerReapedRun,
@@ -432,6 +433,35 @@ function validateUploadPath(file: RunnerUploadFile): string {
     throw new Error(`Uploaded file path is not a normalized file path: ${file.path}`);
   }
   return normalized;
+}
+
+/** The agent image's home and its owner: the user the entrypoints drop to (uid/gid 1000). */
+export const AGENT_IMAGE_HOME = "/home/node";
+export const AGENT_IMAGE_USER_ID = 1000;
+
+/**
+ * The archive a run's uploads are copied in with. Docker creates an upload's
+ * missing parents as root, so a credential store staged at
+ * `/home/node/.config/opencode` would be a root-owned directory the agent,
+ * running as node, cannot write in (OpenCode fails with EACCES creating its
+ * config). The directories below the agent home that lead to an upload are
+ * created owned by the agent user, so it can add its own files beside the
+ * uploaded ones; the home itself is the image's and is left as it is. The
+ * uploaded files stay root-owned and read-only.
+ */
+export function uploadArchiveEntries(
+  files: ReadonlyArray<{ path: string; data: Uint8Array; executable: boolean }>, mtime: number,
+): TarFileEntry[] {
+  const home = `${AGENT_IMAGE_HOME}/`;
+  const directories = new Set<string>();
+  const entries: TarFileEntry[] = files.map(({ path, data, executable }) => {
+    for (let dir = posix.dirname(path); dir.startsWith(home); dir = posix.dirname(dir)) directories.add(dir);
+    return { path, data, mode: executable ? 0o555 : 0o444, uid: 0, gid: 0, mtime };
+  });
+  const parents = [...directories].sort().map((path): TarFileEntry => ({
+    path, data: new Uint8Array(), mode: 0o700, uid: AGENT_IMAGE_USER_ID, gid: AGENT_IMAGE_USER_ID, mtime, directory: true,
+  }));
+  return [...parents, ...entries];
 }
 
 /**
@@ -1147,9 +1177,9 @@ export class ProprRunner {
       if (files.length > 0) {
         this.emit(run, { kind: "startup", step: "upload", status: "started", detail: `${files.length} file(s)` });
         const mtime = Math.floor(this.now() / 1000);
-        await this.backend.copyIn(container, createTarArchive(files.map(({ file, path }) => ({
-          path, data: Buffer.from(file.contentBase64, "base64"), mode: file.executable ? 0o555 : 0o444, uid: 0, gid: 0, mtime,
-        }))));
+        await this.backend.copyIn(container, createTarArchive(uploadArchiveEntries(files.map(({ file, path }) => ({
+          path, data: Buffer.from(file.contentBase64, "base64"), executable: !!file.executable,
+        })), mtime)));
         proceed();
         this.emit(run, { kind: "startup", step: "upload", status: "completed" });
       }
