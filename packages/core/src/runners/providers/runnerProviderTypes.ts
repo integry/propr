@@ -15,6 +15,11 @@ export interface ProviderRunnerTarget {
 }
 
 /** The provider-backed runners and their providers, and the definitions that do not resolve to one. */
+// The runner name can be reused for a different service. The machine's owner cannot.
+export function belongsToProvider(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
+    return machine.pluginId === target.config.plugin && machine.providerId === target.provider.id;
+}
+
 export interface ProviderRunnerTargets { targets: ProviderRunnerTarget[]; invalid: { definition: AgentRunnerDefinition; reason: string }[] }
 
 /** Resolve the runner definitions of kind `plugin` against the plugins' current manifests. */

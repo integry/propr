@@ -523,6 +523,9 @@ export const PLUGIN_RUNNER_PROVIDER_HANDLERS = ['provision', 'status', 'destroy'
 export type PluginRunnerProviderHandlerRole = typeof PLUGIN_RUNNER_PROVIDER_HANDLERS[number];
 /** Setting types a runner provider's settings may use: a runner's settings are flat scalars. */
 const PROVIDER_SETTING_TYPES: readonly PluginSetting['type'][] = ['string', 'number', 'boolean'];
+/** At most this many settings make up a priced machine size. */
+export const PLUGIN_MACHINE_SIZE_SETTINGS = 4;
+
 export const pluginRunnerProviderSchema = z.strictObject({
   id: keySchema,
   name: textSchema(80),
@@ -544,10 +547,22 @@ export const pluginRunnerProviderSchema = z.strictObject({
     add: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)).max(PLUGIN_RUNNER_CAPABILITIES.length).default([]),
     remove: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)).max(PLUGIN_RUNNER_CAPABILITIES.length).default([]),
   }).default({ add: [], remove: [] }),
-  /** The provider settings naming the machine size and region a `price` call is asked about. */
-  machine: z.strictObject({ size: settingKeySchema, region: settingKeySchema.optional() }).optional(),
+  /**
+   * The provider settings naming the machine size and region a `price` call is asked about. `size` is one
+   * string setting (a server type), or several string or number settings whose values are joined with `:`
+   * in this order (`["cpuKind", "cpus", "memoryMb"]` asks about `shared:2:4096`).
+   */
+  machine: z.strictObject({
+    size: z.union([settingKeySchema, z.array(settingKeySchema).min(1).max(PLUGIN_MACHINE_SIZE_SETTINGS)]),
+    region: settingKeySchema.optional(),
+  }).optional(),
 });
 export type PluginRunnerProvider = z.infer<typeof pluginRunnerProviderSchema>;
+
+/** The setting keys a runner provider's `machine.size` names, in order. */
+export function pluginMachineSizeKeys(size: string | readonly string[]): string[] {
+  return typeof size === 'string' ? [size] : [...size];
+}
 
 export const pluginContributesSchema = z.strictObject({
   mcpServers: z.array(pluginMcpServerSchema).max(PLUGIN_LIMITS.mcpServers).default([]),
@@ -810,10 +825,19 @@ function checkRunnerProviders(manifest: z.infer<typeof pluginManifestObjectSchem
     for (const [key, setting] of Object.entries(provider.settings.properties)) {
       if (!PROVIDER_SETTING_TYPES.includes(setting.type)) issue(`Setting ${key} of runner provider ${provider.id} is a ${setting.type}; runner settings are strings, numbers or booleans`, [...at, 'settings', 'properties', key, 'type']);
     }
-    for (const [role, key] of Object.entries(provider.machine ?? {})) {
+    const priced = provider.machine ? [
+      ...pluginMachineSizeKeys(provider.machine.size).map(key => ({ role: 'size', key, numbers: Array.isArray(provider.machine?.size) })),
+      ...(provider.machine.region ? [{ role: 'region', key: provider.machine.region, numbers: false }] : []),
+    ] : [];
+    for (const { role, key, numbers } of priced) {
       const setting = key && Object.hasOwn(provider.settings.properties, key) ? provider.settings.properties[key] : undefined;
       if (!setting) issue(`Runner provider ${provider.id} prices by setting ${key}, which it does not define`, [...at, 'machine', role]);
-      else if (setting.type !== 'string') issue(`Runner provider ${provider.id} prices by setting ${key}, which is not a string setting`, [...at, 'machine', role]);
+      else if (setting.type !== 'string' && !(numbers && setting.type === 'number')) {
+        issue(`Runner provider ${provider.id} prices by setting ${key}, which is not a string${numbers ? ' or number' : ''} setting`, [...at, 'machine', role]);
+      }
+    }
+    if (provider.machine && Array.isArray(provider.machine.size)) {
+      for (const key of duplicates(provider.machine.size)) issue(`Runner provider ${provider.id} names setting ${key} more than once in machine.size`, [...at, 'machine', 'size']);
     }
     if (provider.handlers.price && !provider.machine) issue(`Runner provider ${provider.id} has a price handler; name the machine size setting in machine.size`, [...at, 'machine']);
     for (const capability of duplicates([...provider.capabilities.add, ...provider.capabilities.remove])) issue(`Runner provider ${provider.id} lists capability ${capability} more than once`, [...at, 'capabilities']);

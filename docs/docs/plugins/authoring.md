@@ -462,7 +462,11 @@ Handlers keep the usual limits: 30 seconds and a 16 KiB result.
   next listed runner. Machines already running keep their runs.
 - **Price.** `price` is asked for the size and region the `machine` settings
   name, and its rate prices the runs on the provider's runners (cached and
-  refreshed daily, like other provider prices).
+  refreshed daily, like other provider prices). `machine.size` is one string
+  setting (a server type), or a list of string and number settings whose
+  values are joined with `:` in order: Fly Machines declares
+  `["cpuKind", "cpus", "memoryMb"]` and is asked about `shared:2:4096`. A
+  setting the runner leaves unset counts at its declared `default`.
 
 ### Secrets in a provider
 
@@ -919,7 +923,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.runnerProviders[].capabilities` | `object`; default `{"add":[],"remove":[]}` | Runner capabilities the service changes. |
 | `contributes.runnerProviders[].capabilities.add` | `string[]`; default `[]`; at most 3 entries; each one of `restricted-network`, `runtime-packages`, `catalog-mcp` | Capabilities the service adds, such as `restricted-network` (the service enforces the run's network allowlist). |
 | `contributes.runnerProviders[].capabilities.remove` | `string[]`; default `[]`; at most 3 entries; each one of `restricted-network`, `runtime-packages`, `catalog-mcp` | Capabilities the service takes away: `restricted-network`, `runtime-packages`, `catalog-mcp`. |
-| `contributes.runnerProviders[].machine` | `object` | The provider settings naming the machine a `price` call is asked about. |
+| `contributes.runnerProviders[].machine` | `object` | The provider settings naming the machine a `price` call is asked about: `size` (one string setting, or a list of up to 4 string or number settings joined with `:`) and `region`. |
 | `contributes.runnerProviders[].machine.size` | `string`; **required**; matches `^[A-Za-z][A-Za-z0-9_]{0,47}$` | The string setting holding the machine size. |
 | `contributes.runnerProviders[].machine.region` | `string`; matches `^[A-Za-z][A-Za-z0-9_]{0,47}$` | The string setting holding the region. |
 

@@ -132,6 +132,25 @@ test('a read-only run (a review or plan analysis) is never placed on a clone-onl
     assert.deepEqual(writable.candidates.map(candidate => candidate.runner.id), ['remote', 'docker']);
 });
 
+test('a scratch analysis run (a Codex review) is refused on a provider or enrolled runner before a machine is started', async () => {
+    // Live on #4098: `/review` by Codex on a Fly Machines runner started a Machine, then failed at launch
+    // ("Remote runner runs use the writable clone workspace transport"): its scratch workspace resolves to
+    // no transport on a runner without bind mounts, which placement let through.
+    const scratch = { ...spec(), workspace: { ...spec().workspace, kind: 'scratch' as const } } as Spec;
+    const cloneOnly = { supportsBindMounts: false, workspaceTransports: ['clone'] as const };
+    const runtimes = { flym3: fake('plugin', cloneOnly), box: fake('remote', cloneOnly), docker: fake('docker') };
+    const listed = (id: string, kind: string) => ({ runner: { id, kind, settings: {}, enabled: true } });
+    await assert.rejects(planAgentRunPlacement({ listed: [listed('flym3', 'plugin')], config: null, spec: scratch, options: {} }, deps(runtimes)),
+        (error: Error & { capability?: string }) => error.name === 'AgentRuntimeCapabilityError' && error.capability === 'read_only_workspace'
+            && /Agent runner "flym3" cannot run claude-issue-1-abc: it needs an analysis workspace without a repository clone/.test(error.message));
+    const placement = await planAgentRunPlacement({ listed: [listed('flym3', 'plugin'), listed('box', 'remote'), listed('docker', 'docker')], config: null, spec: scratch, options: {} }, deps(runtimes));
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['docker']);
+    assert.deepEqual(placement.refusals.map(refusal => refusal.runner), ['flym3', 'box']);
+    // A writable repository run still goes to the provider runner.
+    const writable = await planAgentRunPlacement({ listed: [listed('flym3', 'plugin')], config: null, spec: spec(), options: {} }, deps(runtimes));
+    assert.deepEqual(writable.candidates.map(candidate => [candidate.runner.id, candidate.mode]), [['flym3', 'clone']]);
+});
+
 test('a run every listed runner refuses fails with the reason of each runner; a lone runner keeps its own refusal', async () => {
     const runtimes = {
         sprites: fake('sprites', { supportsRuntimePackages: false }),

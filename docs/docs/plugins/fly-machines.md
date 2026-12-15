@@ -29,11 +29,31 @@ meets each:
   attempt's Machine.
 - A dedicated app with no services keeps the Machines private.
 
-Fly publishes its compute rates on its [pricing
-page](https://fly.io/docs/about/pricing/), but the Machines API returns none,
-so the provider has **no `price` handler** and runs on it are not priced. If
-API-backed pricing becomes mandatory, the fallback is ECS Fargate `RunTask`
-with the AWS Price List API, not a third plugin.
+## Price
+
+The Machines API returns no prices, so the plugin carries Fly's **published
+list prices** ([fly.io/pricing.md](https://fly.io/pricing.md), also on
+[Fly's pricing page](https://docs.fly.io/about/pricing)), as of 2026-12-15. A
+run's rate is the hourly price of the runner's guest in its region:
+
+- the preset for the CPU kind and CPU count (`shared-cpu-2x`, `performance-4x`,
+  …) at its Ashburn monthly price, which includes 256 MB (shared) or 2 GB
+  (performance) per CPU;
+- more memory at $6.00 per GB per month;
+- times the region's multiplier (1.000 in iad and ewr, 1.154 in fra, up to
+  1.615 in gru), over 730 hours a month.
+
+For example, `shared`, 2 CPUs, 4096 MB in `fra` is ($4.39 + 3.5 GB × $6.00) ×
+1.154 / 730 = **$0.040137 an hour**. A running Machine's root filesystem is not
+billed separately, and the run bills only while its Machine exists, which is
+how ProPR measures it.
+
+Reservations, discounts and plan credits are not applied, so this is an upper
+bound of what Fly charges. A runner without a region (Fly then picks one), a
+region the table does not list, or a CPU count Fly has no preset for is
+unpriced. Set the runner's own rate to replace the list price:
+`propr runner rate <id> --per-hour <usd>`. The table is updated with the
+plugin when Fly changes its prices.
 
 ## The Machine and its join credential
 
@@ -90,6 +110,6 @@ Besides the smoke-test checklist in the plugin's README, the runner acceptance
 run **A6** exercises this provider against a real account: a waiting run
 starts a machine, the run completes, the machine is destroyed after the idle
 time, the run's cost and its source are recorded, and a machine deleted outside
-ProPR is noticed. Fly Machines has no `price` handler, so the provider-priced-cost check records the fallback source instead. See
+ProPR is noticed. The run's cost shows source `provider_price`, from the list prices above. See
 [Runner acceptance](../operations/runner-acceptance.md#a5-and-a6-official-provider-plugins-against-a-real-account)
 for the commands and the recorded outcome.

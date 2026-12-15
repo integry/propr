@@ -25,15 +25,31 @@ const kit = () => createTestPluginContext({
 });
 const provisionInput = (overrides = {}) => testRunnerProvisionInput({ provider: provider.id, mode: 'ephemeral', settings: SETTINGS, ...overrides });
 
-test('the manifest declares an ephemeral provider over the Machines API host only, without a price handler', () => {
+test('the manifest declares an ephemeral provider over the Machines API host only, priced by its guest and region', () => {
   assert.equal(provider.mode, 'ephemeral');
   assert.deepEqual(manifest.outboundHosts, ['api.machines.dev']);
   assert.deepEqual(manifest.permissions, ['runners.provision']);
   assert.deepEqual(manifest.connections.map(c => [c.type, c.name]), [['token', 'api-token']]);
-  assert.equal(provider.handlers.price, undefined);
-  assert.equal(provider.machine, undefined);
+  assert.equal(provider.handlers.price, 'price');
+  assert.deepEqual(provider.machine, { size: ['cpuKind', 'cpus', 'memoryMb'], region: 'region' });
   for (const name of Object.values(provider.handlers)) assert.equal(typeof (handlers as Record<string, unknown>)[name], 'function', name);
-  assert.equal((handlers as Record<string, unknown>).price, undefined);
+});
+
+test('price is Fly\'s published list price of the guest in its region, without calling Fly', async () => {
+  const { ctx, requests } = kit();
+  const price = (size: string, region?: string) => handlers.price({ kind: 'runner_price', provider: provider.id, size, ...(region ? { region } : {}) }, ctx);
+  // shared-cpu-2x ($4.39 a month, 512 MB included) + 3.5 GB at $6.00, times Frankfurt's 1.154, over 730 hours.
+  assert.deepEqual(await price('shared:2:4096', 'fra'), { perHourUsd: 0.040137 });
+  // performance-1x in Ashburn: $33.00 a month, 2 GB included.
+  assert.deepEqual(await price('performance:1:2048', 'iad'), { perHourUsd: 0.045205 });
+  // Memory below the preset's included amount is not discounted.
+  assert.deepEqual(await price('performance:2:1024', 'iad'), { perHourUsd: Math.round(66 / 730 * 1e6) / 1e6 });
+  assert.equal(await price('shared:2:4096'), null, 'no region: Fly picks one, so the price is unknown');
+  assert.equal(await price('shared:2:4096', 'xyz'), null, 'a region the table does not list');
+  assert.equal(await price('shared:3:4096', 'fra'), null, 'no shared-cpu-3x preset');
+  assert.equal(await price('gpu:1:4096', 'fra'), null);
+  assert.equal(await price('cx32', 'fra'), null);
+  assert.deepEqual(requests, []);
 });
 
 test('provision starts the agent image as a one-off, private Machine with the join environment and tagged metadata', async () => {
@@ -88,6 +104,18 @@ test('provision refuses host mode, missing settings and an environment without t
   await assert.rejects(handlers.provision(provisionInput({ settings: { ...SETTINGS, memoryMb: 1000 } }), ctx), /multiple of 256/);
   await assert.rejects(handlers.provision(provisionInput({ environment: { PROPR_RUNNER_URL: TEST_INSTANCE_URL, PROPR_RUNNER_TOKEN: TEST_ENROLMENT_TOKEN } }), ctx), /ephemeral/);
   assert.deepEqual(requests, []);
+});
+
+test('status names the exit code of a Machine whose process exited, so a broken image is visible', async () => {
+  const { ctx, respond } = kit();
+  const machine = (fixture('machines-list') as Record<string, PluginJsonValue>[])[1];
+  respond(`${MACHINES}/e7843d1a2b3c4d`, { json: { ...machine, events: [
+    { type: 'start', status: 'started', timestamp: 1 },
+    { type: 'exit', status: 'stopped', timestamp: 3, request: { exit_event: { exit_code: 64, oom_killed: false } } },
+    { type: 'exit', status: 'stopped', timestamp: 2, request: { exit_event: { exit_code: 1 } } },
+  ] } });
+  assert.deepEqual(await handlers.status(testRunnerStatusInput({ machineId: 'e7843d1a2b3c4d', provisioningId: 'prv-00000000-0000-4000-8000-000000000002', settings: SETTINGS }), ctx),
+    { state: 'failed', detail: 'Fly Machine stopped (its process exited with code 64)' });
 });
 
 test('status maps the Machine state; another provisioning\'s Machine or a missing one is gone', async () => {

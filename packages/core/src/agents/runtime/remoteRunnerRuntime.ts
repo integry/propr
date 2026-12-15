@@ -86,10 +86,20 @@ export interface RemoteRunnerRuntimeOptions {
     runnerRevoked?: (runnerId: string) => Promise<boolean>;
 }
 
-/** Whether the enrolled runner `runnerId` is revoked, from its record. */
-async function runnerRevokedInDatabase(runnerId: string): Promise<boolean> {
+/**
+ * Whether the enrolled runner `runnerId` is fenced: revoked, or its record deleted. Deleting an enrolled runner
+ * revokes it first (`RemoteRunnerService.deleteRunner`), and the runner of an ephemeral provider machine is deleted
+ * as soon as its run ends and the machine goes. Without the deleted case every such run waited out its lease (about
+ * 3.5 minutes) after it had ended, because the machine it ran on could no longer confirm its execution gone.
+ */
+export async function runnerFenced(runnerId: string, lookup: (id: string) => Promise<{ state: string } | null> = runnerRecord): Promise<boolean> {
+    const runner = await lookup(runnerId);
+    return !runner || runner.state === 'revoked';
+}
+
+async function runnerRecord(runnerId: string): Promise<{ state: string } | null> {
     const [{ db }, { RemoteRunnerService }] = await Promise.all([import('../../db/connection.js'), import('../../runners/remoteRunnerService.js')]);
-    return (await new RemoteRunnerService({ database: db }).getRunner(runnerId))?.state === 'revoked';
+    return new RemoteRunnerService({ database: db }).getRunner(runnerId);
 }
 
 /**
@@ -235,7 +245,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             return loadAcceptedRemoteAgentRuntimePackages(definitionId);
         });
         this.recordImageStatus = options.recordImageStatus ?? recordRemoteRunnerAgentImageStatus;
-        this.runnerRevoked = options.runnerRevoked ?? runnerRevokedInDatabase;
+        this.runnerRevoked = options.runnerRevoked ?? (id => runnerFenced(id));
         const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
         this.baseCapabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
@@ -395,10 +405,10 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             return;
         } catch (error) {
             if (!record) throw error;
-            // A revoked runner gets no run again, and revocation fenced its holders: waiting for
-            // the lease to lapse would only hold the failed task open for the grace window.
+            // A revoked (or deleted, so revoked first) runner gets no run again, and revocation fenced its holders:
+            // waiting for the lease to lapse would only hold the task open for the grace window.
             if (await this.runnerRevoked(this.runnerId).catch(() => false)) {
-                logger.info({ runner: this.runnerId, run: handle }, 'Remote runner revoked; its run slot is released without waiting for the lease');
+                logger.info({ runner: this.runnerId, run: handle }, 'Remote runner revoked or removed; its run slot is released without waiting for the lease');
                 this.records.delete(handle);
                 return;
             }

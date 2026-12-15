@@ -198,7 +198,7 @@ with the cost (`costSource`) on the task page, in `propr stats cost` and in
 | Source | Set by |
 | --- | --- |
 | `runner_rate` | `propr runner rate <id> --per-hour 0.12`, or `--monthly 80` for an owned machine (billed while idle, so its idle cost is reported too), or **Set rate**. |
-| `provider_price` | The provider plugin's price handler, with no operator rate set. Hetzner Cloud prices from its API, converted at the plugin's **USD per EUR** setting. Fly Machines publishes no prices, so it falls through to the next source. |
+| `provider_price` | The provider plugin's price handler, with no operator rate set. Hetzner Cloud prices from its API, converted at the plugin's **USD per EUR** setting. Fly Machines prices from Fly's published list prices built into the plugin (no reservations or discounts); a runner without a region is unpriced and falls through to the next source. |
 | `rate_table` | `PROPR_COMPUTE_RATES`, keyed by runner id, then by kind. For example `{"build-box":{"perHourUsd":0.05},"remote":{"perHourUsd":0.03}}`. |
 | none | No rate is known. The run is shown unpriced; ProPR never guesses. |
 
