@@ -1,7 +1,7 @@
 /** Types, limits and errors of the runner provider controller (see `runnerProviderController.ts`). */
 import type { EventEmitter } from 'node:events';
 import type { Knex } from 'knex';
-import { PLUGIN_HANDLER_TIMEOUT_MS, runnerBootstrapUrl } from '@propr/shared';
+import { PLUGIN_HANDLER_TIMEOUT_MS, PLUGIN_PROVIDER_AGENT_RUNTIME, parseProviderRunnerConfig, runnerBootstrapUrl } from '@propr/shared';
 import type { AgentRunnerDefinition, PluginHandlerInput, PluginHandlerRun, PluginManifest, PluginRunnerBootstrap, PluginRunnerProvider, ProviderRunnerConfig } from '@propr/shared';
 import type { ProviderMachine } from './runnerProviderMachines.js';
 
@@ -12,6 +12,23 @@ export interface ProviderRunnerTarget {
     provider: PluginRunnerProvider;
     /** Runs one machine holds: one on an ephemeral provider. */
     runsPerMachine: number;
+}
+
+/** The provider-backed runners and their providers, and the definitions that do not resolve to one. */
+export interface ProviderRunnerTargets { targets: ProviderRunnerTarget[]; invalid: { definition: AgentRunnerDefinition; reason: string }[] }
+
+/** Resolve the runner definitions of kind `plugin` against the plugins' current manifests. */
+export async function resolveProviderTargets(deps: Pick<RunnerProviderControllerDeps, 'definitions' | 'manifest'>): Promise<ProviderRunnerTargets> {
+    const result: ProviderRunnerTargets = { targets: [], invalid: [] };
+    for (const definition of deps.definitions().filter(d => d.kind === PLUGIN_PROVIDER_AGENT_RUNTIME)) {
+        const parsed = parseProviderRunnerConfig(definition.settings);
+        if ('error' in parsed) { result.invalid.push({ definition, reason: parsed.error }); continue; }
+        const manifest = await deps.manifest(parsed.config.plugin).catch(() => undefined);
+        const provider = manifest?.contributes.runnerProviders.find(p => p.id === parsed.config.provider);
+        if (!provider) { result.invalid.push({ definition, reason: `plugin ${parsed.config.plugin} has no runner provider ${parsed.config.provider}` }); continue; }
+        result.targets.push({ definition, config: parsed.config, provider, runsPerMachine: provider.mode === 'ephemeral' ? 1 : parsed.config.runsPerMachine });
+    }
+    return result;
 }
 
 /** Whether a provider-backed runner may take new runs now, and why not. */

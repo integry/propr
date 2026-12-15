@@ -31,3 +31,36 @@ export class ProviderCallFailures {
         return `its provider calls are failing (${failing.lastError})`;
     }
 }
+
+/**
+ * Runners whose last machine could not be provisioned (a refusal, or every retry failed), until when, and with
+ * which settings. Without this a waiting run reserved a new machine as soon as the failed one was destroyed, and an
+ * unavailable server type was tried again every minute or two for as long as runs waited.
+ */
+export class ProvisionBlocks {
+    private readonly blocks = new Map<string, { until: number; reason: string; settings: string }>();
+
+    constructor(private readonly now: () => number) {}
+
+    /** No new machine for `runner` until the cooldown passes or its settings change. Returns the unavailability reason. */
+    block(runner: string, error: string, settings: unknown): string {
+        const reason = clipError(error) ?? 'provision failed';
+        this.blocks.set(runner, { until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: JSON.stringify(settings) });
+        return `its last machine could not be provisioned (${reason})`;
+    }
+
+    clear(runner: string): void {
+        this.blocks.delete(runner);
+    }
+
+    /** Why `runner` takes no runs after a failed provisioning, or null (cooldown over, settings changed, never failed). */
+    reason(runner: string, settings: unknown): string | null {
+        const block = this.blocks.get(runner);
+        if (!block) return null;
+        if (this.now() >= block.until || block.settings !== JSON.stringify(settings)) {
+            this.blocks.delete(runner);
+            return null;
+        }
+        return `its last machine could not be provisioned (${block.reason}); it is tried again after ${new Date(block.until).toISOString()} or once its settings change`;
+    }
+}

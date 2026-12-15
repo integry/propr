@@ -37,9 +37,9 @@
  */
 import { EventEmitter } from 'node:events';
 import {
-    PLUGIN_PROVIDER_AGENT_RUNTIME, PROVIDER_INSTANCE_URL_ENV, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
-    parsePluginRunnerListResult, parsePluginRunnerProvisionResult, parseProviderRunnerConfig, providerMachinesMax,
-    type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginRunnerListedMachine,
+    PROVIDER_INSTANCE_URL_ENV, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
+    parsePluginRunnerListResult, parsePluginRunnerProvisionResult, providerMachinesMax,
+    type PluginHandlerInput, type PluginHandlerRun, type PluginRunnerListedMachine,
     type PluginRunnerTags, type ProviderRunnerConfig,
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
@@ -48,11 +48,11 @@ import {
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
-import { ProviderCallFailures, clipError } from './runnerProviderFailures.js';
+import { ProviderCallFailures, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs,
+    DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
+    TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
@@ -73,12 +73,7 @@ export class RunnerProviderController {
     private readonly waiters = new Set<Waiter>();
     private readonly availability = new Map<string, ProviderRunnerAvailability>();
     private readonly failures: ProviderCallFailures;
-    /**
-     * Runners whose last machine could not be provisioned (a refusal, or every retry failed), until when, and
-     * with which settings. Without this a waiting run reserved a new machine as soon as the failed one was
-     * destroyed, and an unavailable server type was tried again every minute or two for as long as runs waited.
-     */
-    private readonly provisionBlocks = new Map<string, { until: number; reason: string; settings: string }>();
+    private readonly provisionBlocks: ProvisionBlocks;
     private lastList = 0;
     private readonly liveness: ProviderMachineLiveness;
     private ticking: Promise<void> | undefined;
@@ -93,6 +88,7 @@ export class RunnerProviderController {
         this.store = new ProviderMachineStore(deps.database, this.now);
         this.events.setMaxListeners(0);
         this.failures = new ProviderCallFailures(this.now);
+        this.provisionBlocks = new ProvisionBlocks(this.now);
         this.liveness = new ProviderMachineLiveness(this.now, (target, handler, input) => this.call(target, handler, input));
     }
 
@@ -122,18 +118,8 @@ export class RunnerProviderController {
     }
 
     /** The provider-backed runners and their providers, as the definitions and manifests are now. */
-    async targets(): Promise<{ targets: ProviderRunnerTarget[]; invalid: { definition: AgentRunnerDefinition; reason: string }[] }> {
-        const targets: ProviderRunnerTarget[] = [];
-        const invalid: { definition: AgentRunnerDefinition; reason: string }[] = [];
-        for (const definition of this.deps.definitions().filter(d => d.kind === PLUGIN_PROVIDER_AGENT_RUNTIME)) {
-            const parsed = parseProviderRunnerConfig(definition.settings);
-            if ('error' in parsed) { invalid.push({ definition, reason: parsed.error }); continue; }
-            const manifest = await this.deps.manifest(parsed.config.plugin).catch(() => undefined);
-            const provider = manifest?.contributes.runnerProviders.find(p => p.id === parsed.config.provider);
-            if (!provider) { invalid.push({ definition, reason: `plugin ${parsed.config.plugin} has no runner provider ${parsed.config.provider}` }); continue; }
-            targets.push({ definition, config: parsed.config, provider, runsPerMachine: provider.mode === 'ephemeral' ? 1 : parsed.config.runsPerMachine });
-        }
-        return { targets, invalid };
+    targets(): Promise<ProviderRunnerTargets> {
+        return resolveProviderTargets(this.deps);
     }
 
     /**
@@ -246,23 +232,12 @@ export class RunnerProviderController {
             availability = await this.deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message }));
             const failing = availability.usable ? this.failures.failingReason(plugin) : null;
             if (failing) availability = { usable: false, reason: failing };
-            const blocked = availability.usable ? this.provisionBlock(target) : null;
+            const blocked = availability.usable ? this.provisionBlocks.reason(target.definition.id, target.config.settings) : null;
             if (blocked) availability = { usable: false, reason: blocked };
             if (availability.usable && !this.deps.instanceUrl) availability = { usable: false, reason: `no instance URL for machines to join (${PROVIDER_INSTANCE_URL_ENV})` };
         }
         this.availability.set(target.definition.id, availability);
         return availability;
-    }
-
-    /** Why `target` takes no runs after a failed provisioning, or null (cooldown over, settings changed, never failed). */
-    private provisionBlock(target: ProviderRunnerTarget): string | null {
-        const block = this.provisionBlocks.get(target.definition.id);
-        if (!block) return null;
-        if (this.now() >= block.until || block.settings !== JSON.stringify(target.config.settings)) {
-            this.provisionBlocks.delete(target.definition.id);
-            return null;
-        }
-        return `its last machine could not be provisioned (${block.reason}); it is tried again after ${new Date(block.until).toISOString()} or once its settings change`;
     }
 
     private async call(target: Pick<ProviderRunnerTarget, 'config'>, handler: string, input: PluginHandlerInput, secrets?: readonly string[]): Promise<PluginHandlerRun> {
@@ -419,7 +394,7 @@ export class RunnerProviderController {
         if (await this.store.transition(machine.provisioningId, ['provisioning'], { state: 'starting', machine_id: machineId, last_error: null, next_attempt_at: null })) {
             logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId }, '[runner-providers] Machine provisioned; waiting for its runner to join');
             announceMachine(machine, 'machine_starting', 'starting', machineId);
-            this.provisionBlocks.delete(machine.runner);
+            this.provisionBlocks.clear(machine.runner);
             if (runnerId) await this.deps.recordMachineId?.(runnerId, machineId).catch(() => undefined);
         }
     }
@@ -434,10 +409,9 @@ export class RunnerProviderController {
         if (updated && retryAt === null) {
             // No new machine for this runner until the cooldown passes or its settings change: the runs waiting on it
             // fail (or move down their agent's runner list) with this reason instead of waiting on endless attempts.
-            this.provisionBlocks.set(machine.runner, { until: now + PROVIDER_FAILING_COOLDOWN_MS, reason: clipError(error) ?? 'provision failed', settings: JSON.stringify(machine.settings) });
-            this.availability.set(machine.runner, { usable: false, reason: `its last machine could not be provisioned (${clipError(error)})` });
+            this.availability.set(machine.runner, { usable: false, reason: this.provisionBlocks.block(machine.runner, error, machine.settings) });
+            await this.destroyMarked(machine, 'provision_failed', error);
         }
-        if (updated && retryAt === null) await this.destroyMarked(machine, 'provision_failed', error);
     }
 
     /** Adopt the machine `list` reports for this provisioning id (an earlier attempt's lost result). */
