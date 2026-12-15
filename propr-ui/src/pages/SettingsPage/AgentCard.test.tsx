@@ -118,6 +118,29 @@ describe('AgentCard', () => {
     expect(screen.getByRole('button', { name: 'Log in' })).toBeInTheDocument();
   });
 
+  it('shows the Claude reset time in UTC instead of Unix seconds', () => {
+    const error = 'Claude usage limit reached. Limit resets at timestamp 1797436800.';
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error } });
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Claude usage limit reached. Resets Dec 16 at 16:00 UTC.');
+    expect(alert).not.toHaveTextContent(/timestamp|1797436800/);
+  });
+
+  it('keeps the correct day and seconds across UTC midnight', () => {
+    const error = 'Claude usage limit reached. Limit resets at timestamp 1797465605.';
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error } });
+    expect(screen.getByRole('alert')).toHaveTextContent('Resets Dec 17 at 00:00:05 UTC.');
+  });
+
+  it.each([
+    'Claude usage limit reached. Limit resets at timestamp unknown.',
+    'Claude usage limit reached. Limit resets at timestamp 1797436800000.',
+    'HTTP 429. Try again in 15 minutes.',
+  ])('preserves other rate-limit messages: %s', error => {
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error } });
+    expect(screen.getByRole('alert')).toHaveTextContent(error);
+  });
+
   it('opens provider usage for rate limits without offering login in the alert or menu', async () => {
     vi.mocked(getAgentTankUsage).mockResolvedValue({ enabled: true, agents: {
       antigravity: { name: 'antigravity', usage: { models: [{ model: 'Gemini Flash', percentUsed: 100, resetsIn: '2h' }] } },

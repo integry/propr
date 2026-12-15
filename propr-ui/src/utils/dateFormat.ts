@@ -41,6 +41,15 @@ export function formatShortDate(value: DateInput, options: { timeZone?: string }
   return date ? dateFormatter({ month: 'short', day: 'numeric', ...options }).format(date) : '';
 }
 
+/** A precise reset deadline, e.g. `Dec 16 at 16:00 UTC`. Keep nonzero seconds. */
+export function formatResetDeadline(value: DateInput): string {
+  const date = parseDate(value);
+  if (!date) return '';
+  const day = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date);
+  const time = date.toISOString().slice(11, date.getUTCSeconds() ? 19 : 16);
+  return `${day} at ${time} UTC`;
+}
+
 /** `Nov` — a month alone, for chart axes that label the month once. */
 export function formatMonth(value: DateInput, options: { timeZone?: string } = {}): string {
   const date = parseDate(value);

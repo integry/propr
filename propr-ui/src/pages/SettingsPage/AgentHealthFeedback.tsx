@@ -3,6 +3,7 @@ import { ChartNoAxesColumn, LogIn } from 'lucide-react';
 import { isAgentLoginSupported } from '@propr/shared';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
 import type { AgentConfig } from '../../api/proprApi';
+import { formatResetDeadline } from '../../utils/dateFormat';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import type { AgentHealthState } from './useAgentHealth';
 import AgentQuotaUsage from './AgentQuotaUsage';
@@ -22,6 +23,11 @@ function authRequiredTitle({ credentials, error }: AgentHealthResult): string {
 
 function credentialMessage(health: AgentHealthResult): string {
   const { credentials, model, error } = health;
+  // Claude's health probe embeds Unix seconds in its error rather than a separate field.
+  if (health.errorCode === 'rate_limit' && error) {
+    const reset = /^Claude usage limit reached\. Limit resets at timestamp ([1-9]\d{9})\.$/.exec(error);
+    if (reset) return `Claude usage limit reached. Resets ${formatResetDeadline(Number(reset[1]) * 1000)}.`;
+  }
   if (credentials?.reason === 'different_provider_configured' && credentials.provider && model) {
     const available = Object.entries(credentials.providerStatuses ?? {})
       .filter(([, status]) => status === 'ready')
