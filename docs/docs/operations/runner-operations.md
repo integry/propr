@@ -167,6 +167,49 @@ A provider plugin starts machines on demand and destroys them when idle.
 Machines reach the instance at `PROPR_RUNNER_INSTANCE_URL`, or `API_PUBLIC_URL`
 when that is unset.
 
+## Change a provider runner's settings
+
+A provider runner's settings can be changed in place. The runner keeps its id,
+so the agents that list it need no change. In **Settings > Runners**, open the
+runner and choose **Edit settings**: the dialog has the same fields as adding
+it, filled with the current values. Or use the CLI, naming only what changes:
+
+```bash
+propr runner set cloud --setting serverType=cx52
+propr runner set cloud --setting location=hel1 --max-machines 6 --idle-seconds 1800
+propr runner set cloud --unset image
+```
+
+The CLI keeps every setting you do not name. The API route
+(`PUT /api/admin/runners/<id>/settings`) replaces them all: scaling limits it
+does not send take their defaults, and provider settings it does not send are
+cleared. The settings are checked as when the runner was added. The plugin and
+provider cannot be changed; add a new runner for another provider. The run
+limit and rate keep their own commands (`propr runner limit`,
+`propr runner rate`). Each change is written to the instance audit log as
+`runner_settings_changed`.
+
+What happens to the machines:
+
+- **Scaling limits** (`maxMachines`, `minWarm`, `runsPerMachine`,
+  `idleSeconds`, `joinTimeoutSeconds`) apply to every machine on the worker's
+  next pass. Lowering `maxMachines` below the machines running destroys none of
+  them: no new machine starts until enough are destroyed, and idle ones go the
+  usual way after `idleSeconds`.
+- **Provider settings** (for example the server type or location): runs
+  already on a machine finish there. A machine started with the old settings
+  takes no new runs and is destroyed as soon as it holds none, without waiting
+  for `idleSeconds` and even under `minWarm`. New machines use the new
+  settings. The Runners page and `propr runner list` mark such a machine as
+  having old settings until it is gone.
+- **A runner blocked by a failed provision** ("its last machine could not be
+  provisioned", for example a server type the location has no capacity for) is
+  tried again at once with new provider settings, instead of after the
+  cooldown.
+
+Built-in runners and remote runners have no settings to edit; set their limit
+or rate instead.
+
 ## Scaling limits
 
 The built-in `docker`, `sprites` and `fly-machines` entries are read-only.
