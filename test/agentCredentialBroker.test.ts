@@ -513,7 +513,7 @@ test('a small personal database is not a login snapshot or a write-back target',
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-personal-locks') } });
     const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
     assert.deepEqual(bundle.stores[0].files, []);
-    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
+    assert.deepEqual(bundle.stores[0].outputs, []);
     await broker.commit(bundle, [{ storeId: 'opencode-data', path: 'opencode.db', content: loginDatabase('other'), mtimeMs: Date.now() }]);
     assert.deepEqual(fs.readFileSync(path.join(root, 'opencode.db')), original);
 });
@@ -523,12 +523,47 @@ test('a large OpenCode database (a user\'s own, with sessions) is left out of th
     const root = makeStore({ 'opencode.db': big, 'auth.json': 'opencode-v1' });
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-big-locks') } });
     const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
-    assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['auth.json']);
+    assert.deepEqual(bundle.stores[0].files, []);
     assert.deepEqual(bundle.stores[0].skipped, [{ path: 'opencode.db', reason: 'oversized' }]);
     // Not a run output either, so a run's database never replaces it.
-    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
+    assert.deepEqual(bundle.stores[0].outputs, []);
     await broker.commit(bundle, [{ storeId: 'opencode-data', path: 'opencode.db', content: Buffer.from('run'), mtimeMs: Date.now() + 5_000 }]);
     assert.equal(fs.readFileSync(path.join(root, 'opencode.db'), 'utf8'), big);
+});
+
+test('OpenCode never stages leftover legacy logins or write-back paths for an authoritative or unknown database', async () => {
+    const { mergeOpenCodeLogin } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
+    const managed = mergeOpenCodeLogin(loginDatabase());
+    const config = makeStore({ 'xdg-data/opencode/auth.json': '{}', 'xdg-data/opencode/account.json': '{}', 'opencode.json': '{}' });
+    const data = makeStore({ 'auth.json': '{"old":{"type":"api","key":"fixture"}}', 'account.json': '{}' });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-source-locks') } });
+    const requests = [
+        { id: 'config', provider: 'opencode', store: 'config', canonicalRoot: config },
+        { id: 'data', provider: 'opencode', store: 'data', canonicalRoot: data },
+    ] as const;
+    const target = path.join(data, 'opencode.db');
+    for (const [db, expected] of [
+        [loginDatabase('old', { empty: true }), []],
+        [Buffer.from('unrecognized'), []],
+        [loginDatabase('personal'), []],
+        [managed, ['opencode.db']],
+    ] as const) {
+        fs.writeFileSync(target, db);
+        for (const order of [requests, [...requests].reverse()]) {
+            const bundle = broker.materialize(order);
+            const staged = bundle.stores.find(store => store.id === 'data')!;
+            const fallback = bundle.stores.find(store => store.id === 'config')!;
+            assert.deepEqual(staged.files.map(file => file.path), expected);
+            assert.deepEqual(staged.outputs, expected);
+            assert.deepEqual(fallback.files.map(file => file.path), ['opencode.json']);
+            assert.deepEqual(fallback.outputs, []);
+        }
+    }
+    fs.writeFileSync(target + '-wal', 'synthetic');
+    assert.deepEqual(broker.materialize(requests).stores.flatMap(store => store.outputs), []);
+    fs.unlinkSync(target + '-wal');
+    fs.writeFileSync(target, loginDatabase('legacy', { legacy: true, empty: true }));
+    assert.deepEqual(broker.materialize(requests).stores[1].files.map(file => file.path), ['auth.json', 'account.json']);
 });
 
 test('every provider manifest declares at least one refreshable or secret credential source', () => {

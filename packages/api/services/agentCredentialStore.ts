@@ -10,7 +10,6 @@ import {
 import {
   AGENT_DEFAULTS,
   applyPastedCredential,
-  canStageOpenCodeLogin,
   claudeLoginFingerprint,
   CredentialBrokerError,
   describePastedCredentials,
@@ -18,6 +17,7 @@ import {
   getStoredPiProviders,
   isLoginCredentialEntry,
   loadSettings,
+  openCodeLoginSource,
   PastedCredentialError,
   providerCredentialManifest,
   readAgentAuthFailure,
@@ -81,14 +81,17 @@ function storeRoot(stores: AgentCredentialStores, store: CredentialStoreKind): s
  * absent. Mutations must use {@link strictRead}, or a failed read would be
  * merged as an empty document and overwrite the existing file.
  */
-function reader(stores: AgentCredentialStores, onError?: () => void, remote = false) {
+function reader(stores: AgentCredentialStores, onError?: () => void, remoteOpenCode = false) {
+  const source = remoteOpenCode && stores.data ? openCodeLoginSource(stores.data) : undefined;
+  const allowFallback = source === 'legacy' && openCodeLoginSource(stores.config, 'xdg-data/opencode/') === 'legacy';
   return (store: CredentialStoreKind, relative: string): Buffer | undefined => {
     const root = store === 'data' ? stores.data : stores.config;
     if (!root) return undefined;
     try {
-      const content = readCredentialStoreFile(root, relative);
-      if (remote && relative === 'opencode.db' && content && !canStageOpenCodeLogin(root, content)) return undefined;
-      return content;
+      if (source && relative === 'opencode.db') return typeof source === 'string' ? undefined : source.content;
+      if (source && store === 'data' && source !== 'legacy') return undefined;
+      if (source && relative.startsWith('xdg-data/opencode/') && !allowFallback) return undefined;
+      return readCredentialStoreFile(root, relative);
     } catch {
       onError?.();
       return undefined;
@@ -344,7 +347,7 @@ export async function readStoredAgentAuth(
   try {
     // Vibe resolves its config directory as its run does (VIBE_CONFIG_PATH, no managed login path).
     const stores = agent.type === 'vibe' ? vibeExecutionStores(agent) : resolveAgentCredentialStores(agent);
-    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; }, options.remote);
+    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; }, !!options.remote && agent.type === 'opencode');
     if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return AUTH_READY;
     const login = await storedLoginStatus(agent, read, now, options);
     if (login === 'ready') return AUTH_READY;

@@ -267,6 +267,29 @@ describe('OpenCode 2 login storage', () => {
   });
 
   const legacyAuth = { store: 'data' as const, path: 'auth.json', content: Buffer.from('{"new":{"type":"api","key":"fixture"}}') };
+  test('a 2.x logout never reactivates leftover 1.x credentials in remote health', async () => {
+    const opencode = agent('opencode');
+    const { config, data } = resolveAgentCredentialStores(opencode);
+    const target = path.join(data!, 'opencode.db');
+    await storeReturnedLoginFiles(opencode, [agentDb(loginDatabase())]);
+    const fallback = path.join(config, 'xdg-data/opencode');
+    fs.mkdirSync(fallback, { recursive: true });
+    for (const root of [fallback, data!]) {
+      fs.writeFileSync(path.join(root, 'auth.json'), legacyAuth.content);
+      fs.writeFileSync(path.join(root, 'account.json'), '{}');
+    }
+    assert.equal(await remoteCredentialProblem(opencode), undefined);
+    fs.writeFileSync(target + '-wal', 'synthetic');
+    assert.match((await remoteCredentialProblem(opencode)) ?? '', /No credentials/);
+    fs.unlinkSync(target + '-wal');
+    for (const db of [loginDatabase('old', { empty: true }), loginDatabase('external'), Buffer.from('not a database')]) {
+      fs.writeFileSync(target, db);
+      assert.match((await remoteCredentialProblem(opencode)) ?? '', /No credentials/);
+    }
+    fs.writeFileSync(target, loginDatabase('legacy', { legacy: true, empty: true }));
+    assert.equal(await remoteCredentialProblem(opencode), undefined);
+  });
+
   test('1.x returns its auth.json alongside an unrelated SQLite database and preserves existing providers', async () => {
     const opencode = agent('opencode');
     const root = resolveAgentCredentialStores(opencode).data!;
