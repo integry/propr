@@ -183,6 +183,8 @@ export interface PluginManifestContractField {
    * as in `items.maxLength`. Where variants of a union disagree, the loosest limit any of them allows.
    */
   bounds?: Record<string, number>;
+  /** Full input schema when a field needs compatibility checks beyond the summary above. */
+  schema?: JsonSchema;
 }
 export interface PluginContract {
   manifestVersion: number;
@@ -378,13 +380,46 @@ function recordedLimits(bounds: Record<string, number> = {}): Limits {
   return limits;
 }
 
+const RUNNER_MACHINE_SIZE = 'contributes.runnerProviders[].machine.size';
+
+// The old snapshot summarized this as a required string, omitting its pattern.
+// Pin the historical schema separately from the live schema to prove the old
+// scalar branch is unchanged. The only approved addition is this bounded list.
+const LEGACY_MACHINE_SIZE = { type: 'string', required: true };
+const LEGACY_MACHINE_SIZE_KEY = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,47}$' };
+const MACHINE_SIZE_WITH_LIST: PluginManifestContractField = {
+  type: 'string | string[]', required: true, bounds: { minItems: 1, maxItems: 4 },
+  schema: {
+    anyOf: [LEGACY_MACHINE_SIZE_KEY, { type: 'array', minItems: 1, maxItems: 4, items: LEGACY_MACHINE_SIZE_KEY }],
+  },
+};
+
+/** Compare JSON data independently of object key order, without discarding any schema keyword. */
+function canonicalJson(input: unknown): string | undefined {
+  return JSON.stringify(input, (_key, value: unknown) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, (value as Record<string, unknown>)[key]]))
+      : value);
+}
+
+function matchesMachineSizeListAddition(path: string, previous: PluginManifestContractField, current: PluginManifestContractField): boolean {
+  return path === RUNNER_MACHINE_SIZE &&
+    canonicalJson(previous) === canonicalJson(LEGACY_MACHINE_SIZE) &&
+    canonicalJson(current) === canonicalJson(MACHINE_SIZE_WITH_LIST);
+}
+
 /** The current plugin interface; `manifestSchema` is the manifest's JSON Schema (`pluginManifestJsonSchema()`). */
 export function buildPluginContract(manifestSchema: JsonSchema = pluginManifestJsonSchema()): PluginContract {
   const manifest: Record<string, PluginManifestContractField> = {};
   for (const { path, node, required } of walkPluginManifestSchema(manifestSchema)) {
     const values = enumOf(node);
     const bounds = boundsOf(node);
-    manifest[path] = { type: jsonSchemaTypeName(node), required, ...(values ? { enum: [...values] } : {}), ...(bounds ? { bounds } : {}) };
+    manifest[path] = {
+      type: jsonSchemaTypeName(node), required,
+      ...(values ? { enum: [...values] } : {}), ...(bounds ? { bounds } : {}),
+      // This union's scalar regex and list item restrictions are not in the flattened summary.
+      ...(path === RUNNER_MACHINE_SIZE ? { schema: structuredClone(node) } : {}),
+    };
   }
   const payloads = Object.fromEntries(Object.entries(PLUGIN_EVENT_PAYLOAD_FIELDS).map(([name, fields]) => [name, { ...fields }]));
   return {
@@ -527,6 +562,11 @@ function compareManifest(previous: PluginContract, current: PluginContract, supp
   for (const [path, field] of Object.entries(previous.manifest)) {
     const now = current.manifest[path];
     if (!now) { result.breaking.push(`manifest: field ${path} was removed ${bump}`); continue; }
+    if (matchesMachineSizeListAddition(path, field, now)) {
+      result.additions.push(`manifest: field ${path} now also accepts string[]`);
+      continue;
+    }
+    const before = result.breaking.length;
     if (now.type !== field.type) result.breaking.push(`manifest: field ${path} changed type from ${field.type} to ${now.type} ${bump}`);
     if (now.required && !field.required) result.breaking.push(`manifest: field ${path} became required ${bump}`);
     // An unrestricted field (or list item) that gains an enum rejects every value outside it; dropping an enum is compatible.
@@ -534,6 +574,12 @@ function compareManifest(previous: PluginContract, current: PluginContract, supp
     for (const value of field.enum ?? []) if (now.enum && !now.enum.includes(value)) result.breaking.push(`manifest: field ${path} no longer accepts ${JSON.stringify(value)} ${bump}`);
     for (const value of now.enum ?? []) if (field.enum && !field.enum.includes(value)) result.additions.push(`manifest: field ${path} accepts ${JSON.stringify(value)}`);
     compareLimits(path, field, now, bump, result);
+    // Once recorded, fail closed on any other change to this full schema that
+    // the flattened checks did not diagnose, including patterns and item enums.
+    if (path === RUNNER_MACHINE_SIZE && result.breaking.length === before &&
+        canonicalJson(field.schema) !== canonicalJson(now.schema)) {
+      result.breaking.push(`manifest: field ${path} changed its input schema ${bump}`);
+    }
   }
   for (const [path, field] of Object.entries(current.manifest)) {
     if (previous.manifest[path]) continue;

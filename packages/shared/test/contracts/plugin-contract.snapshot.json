@@ -207,6 +207,16 @@
         "basic"
       ]
     },
+    "connections[]{type=token}.prefixes": {
+      "type": "string[]",
+      "required": false,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 8,
+        "items.minLength": 1,
+        "items.maxLength": 40
+      }
+    },
     "connections[]{type=signing_secret}.type": {
       "type": "\"signing_secret\"",
       "required": true
@@ -1280,8 +1290,29 @@
       "required": false
     },
     "contributes.runnerProviders[].machine.size": {
-      "type": "string",
-      "required": true
+      "type": "string | string[]",
+      "required": true,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 4
+      },
+      "schema": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+          },
+          {
+            "minItems": 1,
+            "maxItems": 4,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+            }
+          }
+        ]
+      }
     },
     "contributes.runnerProviders[].machine.region": {
       "type": "string",
