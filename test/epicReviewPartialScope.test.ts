@@ -62,7 +62,7 @@ describe('partial epic review scope', () => {
         assert.match(scope.rules, /only as an S# suggestion, and only when the merged code already contradicts what the plan says that issue needs/);
         const prompt = promptFor(epic);
         assert.ok(prompt.includes('**EPIC REVIEW SCOPE (which plan issues this review judges):**'));
-        assert.ok(prompt.includes('the first line of the Overall Evaluation must be exactly `Partial epic review: 3 of 5 issues merged`'));
+        assert.ok(prompt.includes('the first line under the `## Overall Evaluation` heading must be exactly `Partial epic review: 3 of 5 issues merged` (keep the heading itself above it)'));
         assert.equal(partialEpicReviewLine(epic), 'Partial epic review: 3 of 5 issues merged');
     });
 
@@ -129,7 +129,7 @@ describe('partial epic review scope', () => {
         const result = buildReviewPromptWithinBudget(options, ceiling);
         assert.ok(result.estimatedTokens <= ceiling);
         assert.ok(result.prompt.includes(scope.rules), 'the partial statement, scoping rule and repeat-review rule are kept whole');
-        assert.ok(result.prompt.includes('the first line of the Overall Evaluation must be exactly `Partial epic review: 134 of 400 issues merged`'));
+        assert.ok(result.prompt.includes('the first line under the `## Overall Evaluation` heading must be exactly `Partial epic review: 134 of 400 issues merged` (keep the heading itself above it)'));
         assert.ok(result.truncatedSections.includes('epic review scope issue lists'));
         assert.ok(result.prompt.includes('Merged issues (134; judge only these): #1, #4, #7'), 'the lists are compacted to issue numbers');
         assert.ok(result.prompt.includes('Issues merged since the previous review of this epic pull request (head `abcdef012345`): #4, #7'));

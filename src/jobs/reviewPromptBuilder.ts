@@ -310,7 +310,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
         ? `\n**EPIC REVIEW SCOPE (which plan issues this review judges):**\n${epicScopeText}\n`
         : '';
     const partialEvaluationLine = epicReview && epicPartialLine
-        ? `\nThis is a partial epic review: the first line of the Overall Evaluation must be exactly \`${epicPartialLine}\`. Judge only the merged plan issues, as the epic review scope above states.\n`
+        ? `\nThis is a partial epic review: the first line under the \`## Overall Evaluation\` heading must be exactly \`${epicPartialLine}\` (keep the heading itself above it). Judge only the merged plan issues, as the epic review scope above states.\n`
         : '';
     const epicCarriedFindingsSection = epicReview && epicCarriedFindings
         ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`

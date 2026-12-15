@@ -273,13 +273,36 @@ function prepareReviewBody(body: string): string {
 }
 
 /**
+ * Restore a dropped `## Overall Evaluation` heading in a reviewer response.
+ * Models sometimes open with the evaluation prose (for example the
+ * `Partial epic review: N of M issues merged` line a partial epic review must
+ * start with) and leave out the heading above it. When the response has no
+ * level-two heading before `## Actionable Findings`, no Overall Evaluation
+ * heading anywhere, and prose before the first heading, that prose is the
+ * evaluation, so the heading is put back instead of discarding the review.
+ * Any other shape is returned unchanged and validated as before.
+ */
+export function restoreMissingOverallHeading(body: string): string {
+    if (/^##[ \t]+Overall Evaluation[ \t]*$/im.test(body)) return body;
+    const firstHeading = /^##[ \t]+(.+?)[ \t]*$/m.exec(body);
+    if (!firstHeading || firstHeading[1] !== MACHINE_SECTION_HEADINGS[1]) return body;
+    const preamble = body.slice(0, firstHeading.index).trim();
+    if (!preamble || /^#[ \t]/m.test(preamble)) return body;
+    return `## ${MACHINE_SECTION_HEADINGS[0]}\n\n${preamble}\n\n${body.slice(firstHeading.index)}`;
+}
+
+function prepareMachineReviewBody(body: string): string {
+    return restoreMissingOverallHeading(prepareReviewBody(body));
+}
+
+/**
  * Parse either the private reviewer contract or the normalized public comment
  * contract. The private form is checked first for backwards compatibility.
  */
 export function parseStructuredReview(body: string): StructuredReviewResult {
     if (ERROR_REVIEW_MARKER_RE.test(body)) return invalidReview();
     const cleaned = prepareReviewBody(body);
-    const machineResult = parseContract(cleaned, MACHINE_CONTRACT);
+    const machineResult = parseContract(restoreMissingOverallHeading(cleaned), MACHINE_CONTRACT);
     return machineResult.status !== 'invalid'
         ? machineResult
         : parseContract(cleaned, PUBLIC_CONTRACT);
@@ -381,7 +404,7 @@ export function analyzePublishableReview(
     const rejected = (rejection: ReviewRejection): PublishableReviewAnalysis =>
         ({ publishable: null, rejection, degradedSuggestions: diagnostics.degradedSuggestions });
     if (ERROR_REVIEW_MARKER_RE.test(body)) return rejected({ section: 'review', rule: 'response is an error review' });
-    const cleaned = prepareReviewBody(body);
+    const cleaned = prepareMachineReviewBody(body);
     const parsed = parseContract(cleaned, MACHINE_CONTRACT, diagnostics);
     if (parsed.status === 'invalid') {
         return rejected(diagnostics.rejection ?? { section: 'review', rule: 'response does not follow the review contract' });
