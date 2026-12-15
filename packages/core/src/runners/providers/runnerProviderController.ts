@@ -208,9 +208,7 @@ export class RunnerProviderController {
             if (!belongsToProvider(machine, target)) {
                 // Let any run or in-flight provision finish, but never retry, inspect or place
                 // this machine through the replacement service.
-                if (machine.state !== 'destroying' && await this.store.markDestroying(machine.provisioningId, 'runner_removed', this.lapseMs)) {
-                    await this.destroyMarked(machine, 'runner_removed');
-                }
+                if (machine.state !== 'destroying') await this.retire(machine, 'runner_removed');
                 continue;
             }
             await this.reconcile(machine, target);
@@ -250,7 +248,7 @@ export class RunnerProviderController {
         if (machine.state === 'destroying') return;
         const enrolled = machine.runnerId ? await this.deps.machineRunner(machine.runnerId) : null;
         if (enrolled && (enrolled.state === 'revoked' || enrolled.state === 'missing')) await this.destroy(machine, 'revoked');
-        else if (!hasCurrentSettings(machine, target) && await this.retireOutdated(machine)) return;
+        else if (!hasCurrentSettings(machine, target) && await this.retire(machine, 'settings_changed')) return;
         else if (machine.state === 'provisioning') await this.reconcileProvisioning(machine, target);
         else if (machine.state === 'starting') await this.reconcileStarting(machine, target, enrolled);
         else {
@@ -263,13 +261,13 @@ export class RunnerProviderController {
     }
 
     /**
-     * A machine started with provider settings the runner no longer has: retired now unless a run still holds it
-     * (it is then retired once its runs end) or a provision attempt is in flight (retired once the lease ends).
-     * Whether it was retired.
+     * A machine of a replaced service, or started with provider settings the runner no longer has: retired now unless
+     * a run still holds it (it is then retired once its runs end) or a provision attempt is in flight (retired once
+     * the lease ends). Whether it was retired.
      */
-    private async retireOutdated(machine: ProviderMachine): Promise<boolean> {
-        if (!await this.store.markDestroying(machine.provisioningId, 'settings_changed', this.lapseMs)) return false;
-        await this.destroyMarked(machine, 'settings_changed');
+    private async retire(machine: ProviderMachine, reason: 'runner_removed' | 'settings_changed'): Promise<boolean> {
+        if (!await this.store.markDestroying(machine.provisioningId, reason, this.lapseMs)) return false;
+        await this.destroyMarked(machine, reason);
         return true;
     }
 
@@ -407,9 +405,8 @@ export class RunnerProviderController {
 
     /** A provision attempt failed: retried later, unless the provider refused it (`permanent`) or it was the last attempt. */
     private async provisionFailed(machine: ProviderMachine, attempt: number, error: string, permanent = false): Promise<void> {
-        const now = this.now();
         logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, attempt, permanent, error }, '[runner-providers] Provision failed');
-        const retryAt = permanent || attempt >= PROVISION_MAX_ATTEMPTS ? null : now + providerRetryDelayMs(attempt);
+        const retryAt = permanent || attempt >= PROVISION_MAX_ATTEMPTS ? null : this.now() + providerRetryDelayMs(attempt);
         const updated = await this.store.failProvisionAttempt(machine.provisioningId, attempt, clipError(error), retryAt);
         if (updated) announceProvisionFailure(this.deps.database, machine, { attempt, retrying: retryAt !== null, error: clipError(error) });
         if (updated && retryAt === null) {
@@ -447,8 +444,7 @@ export class RunnerProviderController {
     async destroy(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<void> {
         if (machine.state === 'destroyed') return;
         if (machine.state !== 'destroying') {
-            if (!await this.store.markDestroying(machine.provisioningId, reason)) return;
-            await this.destroyMarked(machine, reason, detail);
+            if (await this.store.markDestroying(machine.provisioningId, reason)) await this.destroyMarked(machine, reason, detail);
             return;
         }
         const current = await this.store.get(machine.provisioningId);
