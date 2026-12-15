@@ -752,6 +752,37 @@ test("stop signals the run and reports its exit code; inspect reflects it", asyn
   assert.ok(h.instance.runEvents("run-1").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 143));
 });
 
+test("an interactive stdin stays open for write-stdin until the instance ends it (an agent login)", async (t) => {
+  const h = await harness(t);
+  const typed: string[] = [];
+  h.simulator.program = (container, simulator) => {
+    container.input!.on("data", (chunk: Buffer) => {
+      typed.push(chunk.toString("utf8"));
+      simulator.emit(container.name, "stdout", `echo ${chunk.toString("utf8")}`);
+    });
+    container.input!.on("end", () => simulator.exit(container.name, 0));
+  };
+  assert.equal((await h.instance.request<"capabilities">({ op: "capabilities" })).interactiveStdin, true);
+  await h.instance.request<"start">({ op: "start", runId: "login-1", spec: cloneSpec({ stdin: true }), files: [], interactiveStdin: true });
+  assert.deepEqual(await h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", dataBase64: Buffer.from("1\n").toString("base64") }), { written: 2 });
+  await h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", dataBase64: Buffer.from("code-123\n").toString("base64") });
+  await h.instance.waitFor(() => typed.join("") === "1\ncode-123\n", 3000, "stdin");
+  await h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", end: true });
+  await h.instance.waitFor(() => h.instance.runEvents("login-1").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 0), 3000, "exit");
+  const output = h.instance.runEvents("login-1").flatMap(event => event.kind === "output" ? [Buffer.from(event.dataBase64, "base64").toString("utf8")] : []).join("");
+  assert.equal(output, "echo 1\necho code-123\n");
+  await assert.rejects(h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", dataBase64: "eA==" }), /no open stdin/);
+});
+
+test("write-stdin is refused for a run without an interactive stdin, and interactiveStdin needs spec.stdin", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "login-2", spec: cloneSpec(), files: [], interactiveStdin: true }), /does not keep stdin open/);
+  await h.instance.request<"start">({ op: "start", runId: "run-3", spec: cloneSpec({ stdin: true }), files: [], stdinBase64: "eA==" });
+  await assert.rejects(h.instance.request<"write-stdin">({ op: "write-stdin", runId: "run-3", dataBase64: "eA==" }), /no open stdin/);
+  await assert.rejects(h.instance.request<"write-stdin">({ op: "write-stdin", runId: "missing", dataBase64: "eA==" }), /Unknown run/);
+});
+
 test("a missing image is pulled at start with its progress as startup steps", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;

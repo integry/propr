@@ -53,13 +53,15 @@ import {
   type RunnerToInstanceMessage,
   type RunnerUploadFile,
 } from "@propr/shared";
-import { normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
+import { INTERACTIVE_STDIN, normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
 import { ForwardRelay, forwardSidecarCommand } from "./forwardSidecar.js";
 import { RunSpool } from "./spool.js";
 import { RunnerRuntimeImages, ensureAgentImage, probeAgentImage } from "./runtimeImages.js";
 
 export const DEFAULT_RUNNER_SAMPLE_INTERVAL_MS = 15_000;
 const DEFAULT_LEASE_CHECK_MS = 1_000;
+/** One `write-stdin` carries keystrokes or a pasted code, never a file. */
+const MAX_STDIN_WRITE_BYTES = 64 * 1024;
 const REAP_STOP_TIMEOUT_SECONDS = 10;
 /** Bytes the channel may hold unsent before forwards stop reading what their runs send (resumed once it drains). */
 export const FORWARD_CHANNEL_BUFFER_BYTES = 1024 * 1024;
@@ -971,6 +973,7 @@ export class ProprRunner {
         }
         return this.startRun(request);
       case "renew-lease": return Promise.resolve(this.renewLease(request.runId, request.leaseMs));
+      case "write-stdin": return this.writeStdin(request);
       case "stop": return this.stopRun(request.runId, request.signal ?? "SIGTERM", request.timeoutMs ?? 10_000);
       case "inspect": return this.inspectRun(request.runId);
       case "collect": return this.collect(request);
@@ -999,6 +1002,7 @@ export class ProprRunner {
       workspaceTransports: ["clone", "none"],
       restrictedNetwork: this.enforcesRestrictedNetwork,
       ...(this.backend.createProcess ? { limit: 1 as const } : {}),
+      interactiveStdin: true,
     };
     if (image) {
       // The agent image is pulled, run and built for linux/amd64 only: before it is present that platform decides.
@@ -1056,6 +1060,8 @@ export class ProprRunner {
       }
     }
     if (request.stdinBase64 !== undefined && !spec.stdin) throw new Error(`Run ${runId} sends stdin but its spec does not keep stdin open`);
+    if (request.interactiveStdin && !spec.stdin) throw new Error(`Run ${runId} asks for an interactive stdin but its spec does not keep stdin open`);
+    if (request.interactiveStdin && request.stdinBase64 !== undefined) throw new Error(`Run ${runId} sends stdin and asks for an interactive stdin; choose one`);
 
     const dir = join(this.runsDir, runId);
     this.removeRunDir(dir);
@@ -1154,7 +1160,7 @@ export class ProprRunner {
         this.emit(run, { kind: "startup", step: "upload", status: "completed" });
       }
       this.emit(run, { kind: "startup", step: "start", status: "started" });
-      const stdin = request.stdinBase64 === undefined ? undefined : Buffer.from(request.stdinBase64, "base64");
+      const stdin = request.interactiveStdin ? INTERACTIVE_STDIN : request.stdinBase64 === undefined ? undefined : Buffer.from(request.stdinBase64, "base64");
       run.attachment = await this.backend.start(container, this.outputHandlers(run), stdin);
       proceed();
       run.state = "running";
@@ -1390,6 +1396,23 @@ export class ProprRunner {
         run.sentOffset = record.end;
       }
     }
+  }
+
+  /**
+   * Writes to the open stdin of a run started with `interactiveStdin` (an agent login). The stdin
+   * belongs to the attachment the run was started with: after a reattach it is gone, and so is the login.
+   */
+  private async writeStdin(request: RunnerRequestMap["write-stdin"]["request"]): Promise<RunnerRequestMap["write-stdin"]["result"]> {
+    const run = this.requireRun(request.runId);
+    const input = run.attachment?.input;
+    if (!input || input.destroyed || input.writableEnded) throw new Error(`Run ${request.runId} has no open stdin`);
+    const data = request.dataBase64 ? Buffer.from(request.dataBase64, "base64") : Buffer.alloc(0);
+    if (data.length > MAX_STDIN_WRITE_BYTES) throw new Error(`A stdin write holds at most ${MAX_STDIN_WRITE_BYTES} bytes`);
+    if (data.length > 0) {
+      await new Promise<void>((resolve, reject) => input.write(data, error => (error ? reject(error) : resolve())));
+    }
+    if (request.end) input.end();
+    return { written: data.length };
   }
 
   private renewLease(runId: string, leaseMs?: number): RunnerRequestMap["renew-lease"]["result"] {
