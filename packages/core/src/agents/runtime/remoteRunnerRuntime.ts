@@ -36,6 +36,7 @@ import logger from '../../utils/logger.js';
 import { dockerCapacityFromResources } from './dockerCapacity.js';
 import type { AgentRunOptions } from './dockerRuntime.js';
 import { extensionLaunchRefusal } from './extensionCapabilities.js';
+import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import { unsupportedRemoteRunnerMount } from './remote/remoteRunLaunch.js';
 import { startRemoteRun, type RemoteExecutionRecord } from './remote/remoteRunExecution.js';
@@ -375,6 +376,21 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             agentImage: image => this.agentImage(image), loadPackages: this.loadPackages, probe: image => this.probeAgentImage(image),
             ...(extension ? { extension: { skillFiles: extension.skillFiles, secrets: extension.secrets, packageInstall: extension.packageInstall, beforeLaunch: () => extension.beforeLaunch() } } : {}),
         }, spec, options);
+    }
+
+    /**
+     * An interactive agent login as a run on this runner (see `remote/remoteRunnerLogin.ts`): for an
+     * instance without a local Docker daemon. `image` is the agent's image, used when the runner's
+     * settings name no agent image by digest.
+     */
+    async startLogin(request: RemoteLoginRequest, options: { image?: string; location?: string; onClose?: () => Promise<void> } = {}): Promise<RemoteLoginProcess> {
+        if (this.closing) throw new Error(`The runtime of runner ${this.runnerId} is closed`);
+        const { startRunnerLogin } = await import('./remote/remoteRunnerLogin.js');
+        return startRunnerLogin({
+            connection: this.connection, runnerId: this.runnerId, image: this.agentImage(options.image),
+            authorize: (runId, ephemeral) => this.authorizeRunnerStart(this.runnerId, runId, ephemeral),
+            ...(options.location ? { location: options.location } : {}), ...(options.onClose ? { onClose: options.onClose } : {}),
+        }, request);
     }
 
     /** Removes a run on the runner and resolves once the runner confirms it gone (or reports it does not hold it). */

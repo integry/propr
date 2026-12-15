@@ -6,6 +6,10 @@ import {
   RemoteLoginCapacityError,
   FLY_MACHINES_AGENT_RUNTIME,
   FlyMachinesRuntime,
+  PLUGIN_PROVIDER_AGENT_RUNTIME,
+  REMOTE_AGENT_RUNTIME,
+  getAgentRunnerRuntime,
+  resolveAgentRunnerList,
   REMOTE_LOGIN_HOME,
   SPRITES_AGENT_RUNTIME,
   SpritesRuntime,
@@ -22,8 +26,54 @@ import { loginCredentialPaths, storeReturnedLoginFiles, type ReturnedLoginFile }
  * run the login container in (a Fly-launched instance, for example).
  */
 export interface RemoteLoginBackend {
-  runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME;
+  runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME | typeof REMOTE_AGENT_RUNTIME | typeof PLUGIN_PROVIDER_AGENT_RUNTIME;
+  /** Where the login runs, for the terminal ("Fly Machines", "runner flym2"). */
+  label?: string;
   start(request: RemoteLoginRequest): Promise<RemoteLoginProcess>;
+}
+
+/** A runner runtime that can run a login as a run (an enrolled runner, or a provider-backed runner's machine). */
+interface RunnerLoginRuntime {
+  startLogin(request: RemoteLoginRequest, options?: { image?: string }): Promise<RemoteLoginProcess>;
+}
+
+/** No runtime of the agent can run an interactive login here: no local Docker, and no runner that can. */
+export class NoLoginRuntimeError extends Error {
+  readonly name = 'NoLoginRuntimeError';
+}
+
+const RUNNER_LOGIN_KINDS: ReadonlySet<string> = new Set([REMOTE_AGENT_RUNTIME, PLUGIN_PROVIDER_AGENT_RUNTIME]);
+
+/** The runtime of runner `id` when it can run a login; tests substitute it. */
+export type RunnerLoginRuntimeLookup = (id: string) => RunnerLoginRuntime | undefined;
+
+const defaultRunnerLoginRuntime: RunnerLoginRuntimeLookup = id => {
+  const runtime = getAgentRunnerRuntime(id) as Partial<RunnerLoginRuntime> | undefined;
+  return runtime && typeof runtime.startLogin === 'function' ? runtime as RunnerLoginRuntime : undefined;
+};
+
+/**
+ * The first runner the agent lists that can host a login as a run: enabled, and an enrolled
+ * runner or a provider-backed runner. Undefined when the agent lists none.
+ */
+export function runnerLoginBackend(
+  agent: AgentConfig, environment: NodeJS.ProcessEnv, lookup: RunnerLoginRuntimeLookup = defaultRunnerLoginRuntime,
+  list: typeof resolveAgentRunnerList = resolveAgentRunnerList,
+): RemoteLoginBackend | undefined {
+  let listed: ReturnType<typeof resolveAgentRunnerList>;
+  try { listed = list(agent, environment); } catch { return undefined; }
+  const entry = listed.find(item => !item.refusal && RUNNER_LOGIN_KINDS.has(item.runner.kind));
+  if (!entry) return undefined;
+  const { id, kind } = entry.runner;
+  return {
+    runtime: kind as RemoteLoginBackend['runtime'],
+    label: `runner ${id}`,
+    start: async request => {
+      const runtime = lookup(id);
+      if (!runtime) throw new Error(`Agent runner "${id}" cannot run a login in this process`);
+      return runtime.startLogin(request, { image: agent.dockerImage || undefined });
+    },
+  };
 }
 
 export type RemoteLoginResolver = (agent: AgentConfig) => Promise<RemoteLoginBackend | undefined>;
@@ -41,10 +91,12 @@ type RemoteLoginRuntime = SpritesRuntime | FlyMachinesRuntime;
 
 export interface RemoteLoginResolverOptions {
   /** Builds a runner's login runtime from the runner's own environment (tests substitute fakes). */
-  createRuntime?: (kind: RemoteLoginBackend['runtime'], environment: NodeJS.ProcessEnv) => RemoteLoginRuntime;
+  createRuntime?: (kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME, environment: NodeJS.ProcessEnv) => RemoteLoginRuntime;
+  /** The login on one of the agent's runners, when it lists one that can run it. */
+  runnerLogin?: (agent: AgentConfig, environment: NodeJS.ProcessEnv) => RemoteLoginBackend | undefined;
 }
 
-const createRemoteLoginRuntime = (kind: RemoteLoginBackend['runtime'], environment: NodeJS.ProcessEnv): RemoteLoginRuntime =>
+const createRemoteLoginRuntime = (kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME, environment: NodeJS.ProcessEnv): RemoteLoginRuntime =>
   kind === SPRITES_AGENT_RUNTIME ? new SpritesRuntime(undefined, environment) : new FlyMachinesRuntime(undefined, environment);
 
 const closeRemoteLoginRuntime = (runtime: RemoteLoginRuntime): Promise<void> =>
@@ -64,12 +116,12 @@ const closeRemoteLoginRuntime = (runtime: RemoteLoginRuntime): Promise<void> =>
 export function createDefaultRemoteLoginResolver(
   environment: NodeJS.ProcessEnv = process.env,
   dockerAvailable: () => boolean = () => localDockerAvailable(environment),
-  { createRuntime = createRemoteLoginRuntime }: RemoteLoginResolverOptions = {},
+  { createRuntime = createRemoteLoginRuntime, runnerLogin = runnerLoginBackend }: RemoteLoginResolverOptions = {},
 ): { resolve: RemoteLoginResolver; close(): Promise<void> } {
   const runtimes = new Map<string, { definitionKey: string; runtime: RemoteLoginRuntime }>();
   // Superseded runtimes may still carry a login in progress; they close with the resolver.
   const superseded: RemoteLoginRuntime[] = [];
-  const runtimeFor = (runner: Awaited<ReturnType<typeof effectiveAgentRunner>>, kind: RemoteLoginBackend['runtime']): RemoteLoginRuntime => {
+  const runtimeFor = (runner: Awaited<ReturnType<typeof effectiveAgentRunner>>, kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME): RemoteLoginRuntime => {
     const cached = runtimes.get(runner.id);
     if (cached?.definitionKey === runner.definitionKey) return cached.runtime;
     if (cached) superseded.push(cached.runtime);
@@ -82,7 +134,12 @@ export function createDefaultRemoteLoginResolver(
       if (dockerAvailable()) return undefined;
       const runner = await effectiveAgentRunner(agent, environment);
       const runtime = runner.kind;
-      if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) return undefined;
+      if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) {
+        const onRunner = runnerLogin(agent, environment);
+        if (onRunner) return onRunner;
+        throw new NoLoginRuntimeError(`This instance has no local Docker to run the ${agent.type} login in, and the agent lists no runner that can run it `
+          + '(an enrolled runner, a provider-backed runner, Sprites or Fly Machines). Add one to the agent, or use "Paste a key or token" instead.');
+      }
       const refusal = disabledAgentRunnerRefusal(runner);
       if (refusal) throw new Error(refusal);
       // Resolved when the login starts, so a definition changed since `resolve` is not used stale.
@@ -178,7 +235,7 @@ export interface RemoteLoginSessionHooks {
  */
 export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Promise<void> {
   const { agent, descriptor, backend } = hooks;
-  const runtimeLabel = backend.runtime === SPRITES_AGENT_RUNTIME ? 'Sprites' : 'Fly Machines';
+  const runtimeLabel = backend.label ?? (backend.runtime === SPRITES_AGENT_RUNTIME ? 'Sprites' : 'Fly Machines');
   hooks.output(`No local Docker daemon: running the ${agent.type} login on ${runtimeLabel}.\n`);
   let remote: RemoteLoginProcess;
   try {

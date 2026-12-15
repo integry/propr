@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { RunnerRequest, RunnerRunEvent } from '../packages/shared/src/index.ts';
+import type { RunnerRunListener } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
+import {
+    RunnerLoginUnsupportedError, runnerLoginScript, runnerLoginSpec, startRunnerLogin, type RunnerLoginContext,
+} from '../packages/core/src/agents/runtime/remote/remoteRunnerLogin.ts';
+
+const IMAGE = `registry.example/propr-agent@sha256:${'a'.repeat(64)}`;
+
+function fakeConnection(options: { interactiveStdin?: boolean; ephemeral?: boolean; files?: Record<string, string> } = {}) {
+    const requests: RunnerRequest[] = [];
+    const listeners = new Map<string, RunnerRunListener>();
+    let offset = 0;
+    const connection = {
+        hello: { type: 'hello', protocolVersion: 2, runnerId: 'pm-1', runs: [], reaped: [], ...(options.ephemeral ? { ephemeral: true } : {}) },
+        ensure: async () => ({}) as never,
+        register: (runId: string, listener: RunnerRunListener) => { listeners.set(runId, listener); },
+        unregister: (runId: string) => { listeners.delete(runId); },
+        request: async (request: RunnerRequest) => {
+            requests.push(request);
+            switch (request.op) {
+                case 'capabilities': return { interactiveStdin: options.interactiveStdin ?? true };
+                case 'start': return { runId: request.runId, container: 'c', leaseExpiresAt: Date.now() + 60_000 };
+                case 'write-stdin': return { written: Buffer.from(request.dataBase64 ?? '', 'base64').length };
+                case 'collect': return { files: (request.files ?? []).map(path => ({ path, contentBase64: options.files?.[path] ? Buffer.from(options.files[path]).toString('base64') : null })) };
+                case 'remove': return { removed: true };
+                case 'stop': return { exitCode: 143 };
+                default: return {};
+            }
+        },
+    };
+    const emit = (runId: string, event: RunnerRunEvent) => { listeners.get(runId)!.onEvent(event, offset, ++offset); };
+    return { connection: connection as unknown as RunnerLoginContext['connection'], requests, listeners, emit };
+}
+
+const request = (signal = new AbortController().signal) => ({
+    agentType: 'opencode' as const, command: ['/bin/sh', '-c', 'opencode auth login'], environment: { OPENCODE_X: '1' },
+    directories: ['/home/node/.config/opencode', '/home/node/.local/share/opencode'], signal,
+});
+
+test('the login runs as the agent user under script, with only the login environment and no uploads', () => {
+    const spec = runnerLoginSpec('login-1', IMAGE, request());
+    assert.equal(spec.user, 'node');
+    assert.equal(spec.entrypoint, '/bin/sh');
+    assert.equal(spec.stdin, true);
+    assert.deepEqual(spec.workspace, { mode: 'none' });
+    assert.deepEqual(spec.mounts, []);
+    assert.deepEqual(spec.env, []);
+    const script = runnerLoginScript(request());
+    assert.match(script, /mkdir -p -m 700 '\/home\/node\/\.config\/opencode' '\/home\/node\/\.local\/share\/opencode'/);
+    assert.match(script, /exec script -qfec '.*stty cols 1000 rows 40.*env.*-i.*OPENCODE_X=1.*HOME=\/home\/node.*opencode auth login/s);
+    assert.throws(() => runnerLoginScript({ ...request(), directories: ['/etc/x'] }), /Invalid remote login path/);
+});
+
+test('a login streams output, forwards input, reads the login files back and removes the run', async () => {
+    const fake = fakeConnection({ ephemeral: true, files: { '/home/node/.local/share/opencode/auth.json': '{"openai":{}}' } });
+    const authorized: Array<[string, boolean]> = [];
+    let closed = 0;
+    const progress: string[] = [];
+    const login = await startRunnerLogin({
+        connection: fake.connection, runnerId: 'pm-1', image: IMAGE, location: 'runner flym2 (machine runner pm-1)',
+        authorize: async (runId, ephemeral) => { authorized.push([runId, ephemeral]); },
+        onClose: async () => { closed++; },
+    }, { ...request(), onProgress: line => progress.push(line) });
+    const start = fake.requests.find(item => item.op === 'start');
+    assert.ok(start && start.op === 'start');
+    assert.equal(start.interactiveStdin, true);
+    assert.deepEqual(start.files, []);
+    assert.deepEqual(authorized, [[start.runId, true]], 'an ephemeral runner records its one run');
+    assert.equal(login.location, 'runner flym2 (machine runner pm-1)');
+    assert.ok(progress.some(line => line.includes('Starting the login on runner pm-1')));
+
+    // Output that arrives before the session listens is kept for it.
+    fake.emit(start.runId, { kind: 'output', stream: 'stdout', streamOffset: 0, dataBase64: Buffer.from('Select provider\n').toString('base64') });
+    const seen: string[] = [];
+    login.onOutput(chunk => seen.push(chunk));
+    fake.emit(start.runId, { kind: 'output', stream: 'stdout', streamOffset: 16, dataBase64: Buffer.from('Paste the code: ').toString('base64') });
+    assert.equal(seen.join(''), 'Select provider\nPaste the code: ');
+
+    await login.write('abc\r');
+    const write = fake.requests.find(item => item.op === 'write-stdin');
+    assert.ok(write && write.op === 'write-stdin');
+    assert.equal(Buffer.from(write.dataBase64!, 'base64').toString(), 'abc\r');
+
+    fake.emit(start.runId, { kind: 'lifecycle', state: 'exited', exitCode: 0 });
+    assert.equal(await login.exited, 0);
+    assert.equal((await login.readFile('/home/node/.local/share/opencode/auth.json'))?.toString(), '{"openai":{}}');
+    assert.equal(await login.readFile('/home/node/.config/opencode/missing.json'), undefined);
+    await assert.rejects(login.readFile('/etc/passwd'), /Invalid remote login path/);
+
+    await login.close();
+    await login.close();
+    assert.equal(fake.requests.filter(item => item.op === 'remove').length, 1);
+    assert.equal(closed, 1, 'the machine is released once');
+    assert.equal(fake.listeners.size, 0);
+});
+
+test('a runner without interactive stdin refuses the login before anything starts, saying how to fix it', async () => {
+    const fake = fakeConnection({ interactiveStdin: false });
+    await assert.rejects(startRunnerLogin({ connection: fake.connection, runnerId: 'old', image: IMAGE, authorize: async () => {} }, request()),
+        (error: Error) => error instanceof RunnerLoginUnsupportedError && /Update the runner/.test(error.message) && /Paste a key or token/.test(error.message));
+    assert.ok(!fake.requests.some(item => item.op === 'start'));
+});
+
+test('a refused start removes the run and releases the machine; cancelling stops a started login', async () => {
+    const fake = fakeConnection();
+    const original = fake.connection.request.bind(fake.connection);
+    let closed = 0;
+    (fake.connection as { request: unknown }).request = async (item: RunnerRequest) => {
+        if (item.op === 'start') throw new Error('Image is not present');
+        return original(item as never);
+    };
+    await assert.rejects(startRunnerLogin({ connection: fake.connection, runnerId: 'r', image: IMAGE, authorize: async () => {}, onClose: async () => { closed++; } }, request()), /not present/);
+    assert.equal(closed, 1);
+
+    const next = fakeConnection();
+    const abort = new AbortController();
+    const login = await startRunnerLogin({ connection: next.connection, runnerId: 'r', image: IMAGE, authorize: async () => {} }, request(abort.signal));
+    abort.abort();
+    assert.ok(next.requests.some(item => item.op === 'stop'));
+    await login.close();
+    await assert.rejects(login.exited, /closed/);
+});

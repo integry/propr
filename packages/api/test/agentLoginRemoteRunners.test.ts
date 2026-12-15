@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, test } from 'node:test';
 import { closeConnection, setAgentRunnerDefinitions, shutdownQueue, type AgentConfig, type RemoteLoginRequest } from '@propr/core';
-import { createDefaultRemoteLoginResolver } from '../services/agentLoginRemote.js';
+import { NoLoginRuntimeError, createDefaultRemoteLoginResolver, runnerLoginBackend } from '../services/agentLoginRemote.js';
 
 after(async () => { await shutdownQueue(); await closeConnection(); });
 afterEach(() => setAgentRunnerDefinitions([]));
@@ -86,4 +86,48 @@ test('a disabled runner refuses the login, also when disabled after the backend 
   await assert.rejects(backend!.start(request), /Agent runner "sprites-a" is disabled/);
   assert.equal(built.length, 0, 'no login runtime is built for a disabled runner');
   await resolver.close();
+});
+
+/** A resolver whose runner logins go to fake runner runtimes that record what they were asked. */
+function runnerResolver(environment: NodeJS.ProcessEnv) {
+  const started: Array<{ runner: string; image?: string }> = [];
+  const lookup = (id: string) => ({
+    startLogin: async (_request: RemoteLoginRequest, options?: { image?: string }) => {
+      started.push({ runner: id, ...(options?.image ? { image: options.image } : {}) });
+      return { location: `runner ${id}` } as never;
+    },
+  });
+  const resolver = createDefaultRemoteLoginResolver(environment, () => false, {
+    runnerLogin: (agentConfig, runnerEnvironment) => runnerLoginBackend(agentConfig, runnerEnvironment, lookup),
+  });
+  return { started, resolver };
+}
+
+test('without local Docker the login runs on the first enabled enrolled or provider-backed runner the agent lists', async () => {
+  setAgentRunnerDefinitions([
+    { id: 'old-box', kind: 'remote', enabled: false, settings: {} },
+    { id: 'flym2', kind: 'plugin', enabled: true, settings: {} },
+    { id: 'box', kind: 'remote', enabled: true, settings: {} },
+  ]);
+  const { started, resolver } = runnerResolver(apiEnvironment);
+  const listed = { id: 'agent-o', type: 'opencode', runtime: ['old-box', 'flym2', 'box'], dockerImage: 'propr/agent:bundle-1' } as unknown as AgentConfig;
+  const backend = await resolver.resolve(listed);
+  assert.equal(backend?.runtime, 'plugin');
+  assert.equal(backend?.label, 'runner flym2');
+  assert.equal((await backend!.start(request)).location, 'runner flym2');
+  assert.deepEqual(started, [{ runner: 'flym2', image: 'propr/agent:bundle-1' }]);
+  const onBox = await resolver.resolve(agent('box'));
+  assert.equal(onBox?.runtime, 'remote');
+});
+
+test('without local Docker and without a runner that can host it, the login fails with what to do instead', async () => {
+  const { resolver } = runnerResolver(apiEnvironment);
+  await assert.rejects(resolver.resolve(agent('docker')), (error: Error) =>
+    error instanceof NoLoginRuntimeError && /no local Docker/.test(error.message) && /Paste a key or token/.test(error.message) && !/docker\.sock/.test(error.message));
+});
+
+test('with local Docker the login keeps running in a local container, even for an agent on a runner', async () => {
+  setAgentRunnerDefinitions([{ id: 'box', kind: 'remote', enabled: true, settings: {} }]);
+  const resolver = createDefaultRemoteLoginResolver(apiEnvironment, () => true);
+  assert.equal(await resolver.resolve(agent('box')), undefined);
 });

@@ -1,0 +1,182 @@
+/**
+ * An interactive agent login run on an enrolled `propr runner` (a remote
+ * runner, or the runner of a provider-backed runner's machine), for an
+ * instance with no local Docker daemon.
+ *
+ * The login is an ordinary run on the runner with an open stdin (`start` with
+ * `interactiveStdin`, then `write-stdin`): the provider CLI runs as the agent
+ * user under `script`, which gives it a PTY on a runner that has none to
+ * offer, and the PTY's output streams back as the run's stdout. Once the CLI
+ * exits, the login files are read back with `collect` and the run is removed.
+ * Nothing is uploaded: the run carries no repository and no credential.
+ */
+import { randomUUID } from 'node:crypto';
+import type { RunnerRunEvent, RunnerRunSpec } from '@propr/shared';
+import {
+    REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS, assertRemoteLoginPath, remoteLoginEnvironment, shellQuote,
+    type RemoteLoginProcess, type RemoteLoginRequest,
+} from '../remoteLogin.js';
+import type { RemoteRunnerConnection } from './runnerConnection.js';
+
+/** PATH of the agent user in the agent image. */
+export const RUNNER_LOGIN_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+/** Lease of a login run; renewed while the session lasts, so a lost instance leaves no login behind for long. */
+export const RUNNER_LOGIN_LEASE_MS = 3 * 60_000;
+/** How long a login may take before it is stopped (a person reads a URL and pastes a code back). */
+export const RUNNER_LOGIN_LIMIT_MS = 20 * 60_000;
+/** A `start` may pull the agent image first. */
+const START_TIMEOUT_MS = 30 * 60_000;
+
+/** The runner cannot keep a run's stdin open (built before interactive logins). */
+export class RunnerLoginUnsupportedError extends Error {
+    readonly name = 'RunnerLoginUnsupportedError';
+}
+
+/**
+ * The run's shell: create the login directories, then run the CLI under `script` (a PTY sized
+ * wide enough that a sign-in URL is never wrapped), with only the login environment.
+ */
+export function runnerLoginScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories'>): string {
+    const directories = request.directories.map(assertRemoteLoginPath);
+    const cli = ['env', '-i', ...remoteLoginEnvironment(request, RUNNER_LOGIN_PATH), ...request.command].map(shellQuote).join(' ');
+    const login = `stty cols ${REMOTE_LOGIN_COLUMNS} rows ${REMOTE_LOGIN_ROWS} 2>/dev/null; exec ${cli}`;
+    return [
+        'umask 077',
+        ...(directories.length ? [`mkdir -p -m 700 ${directories.map(shellQuote).join(' ')}`] : []),
+        `cd ${REMOTE_LOGIN_HOME}`,
+        `exec script -qfec ${shellQuote(login)} /dev/null`,
+    ].join('\n');
+}
+
+/** The run spec of a login: the agent image as the agent user, no workspace, no uploads, the open network. */
+export function runnerLoginSpec(runId: string, image: string, request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories'>): RunnerRunSpec {
+    return {
+        profile: { image },
+        name: runId,
+        entrypoint: '/bin/sh',
+        args: ['-c', runnerLoginScript(request)],
+        stdin: true,
+        workdir: REMOTE_LOGIN_HOME,
+        user: 'node',
+        workspace: { mode: 'none' },
+        env: [],
+        mounts: [],
+        envFiles: [],
+        network: { mode: 'bridge', name: 'bridge', policy: { mode: 'open' } },
+        security: { noNewPrivileges: true, securityOpts: [], capAdd: [], capDrop: [], readOnlyRootFilesystem: false },
+        labels: { 'propr.agent-login': 'true' },
+    };
+}
+
+export interface RunnerLoginContext {
+    connection: Pick<RemoteRunnerConnection, 'ensure' | 'request' | 'register' | 'unregister' | 'hello'>;
+    runnerId: string;
+    /** The agent image by digest the runner runs. */
+    image: string;
+    /** Records the start on the runner (an ephemeral runner takes exactly one run). */
+    authorize(runId: string, ephemeral: boolean): Promise<void>;
+    /** Where the login runs, for the terminal ("runner flym2 (machine runner pm-…)"). */
+    location?: string;
+    /** Called once the login run is removed (a provider-backed runner releases its machine). */
+    onClose?: () => Promise<void>;
+    leaseMs?: number;
+    limitMs?: number;
+}
+
+/** Starts `request` as a run on the runner and returns it as a login process. */
+export async function startRunnerLogin(context: RunnerLoginContext, request: RemoteLoginRequest): Promise<RemoteLoginProcess> {
+    const { connection, runnerId } = context;
+    const leaseMs = context.leaseMs ?? RUNNER_LOGIN_LEASE_MS;
+    request.signal.throwIfAborted();
+    await connection.ensure();
+    const capabilities = await connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 30_000 });
+    if (capabilities.interactiveStdin !== true) {
+        throw new RunnerLoginUnsupportedError(`Runner ${runnerId} cannot run an interactive login: its \`propr runner\` is older than this instance. `
+            + 'Update the runner (for a provider-backed runner, its agent image), or use "Paste a key or token" instead.');
+    }
+    const runId = `login-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+
+    const pending: string[] = [];
+    let listener: ((chunk: string) => void) | undefined;
+    const output = (chunk: string) => { if (listener) listener(chunk); else pending.push(chunk); };
+    let settle!: { resolve: (code: number) => void; reject: (error: Error) => void };
+    const exited = new Promise<number>((resolve, reject) => { settle = { resolve, reject }; });
+    exited.catch(() => undefined);
+    let done = false;
+    const finish = (code: number | Error) => {
+        if (done) return;
+        done = true;
+        if (code instanceof Error) settle.reject(code); else settle.resolve(code);
+    };
+    const decoder = new TextDecoder();
+    connection.register(runId, {
+        received: 0,
+        onEvent(event: RunnerRunEvent) {
+            if (event.kind === 'output') output(decoder.decode(Buffer.from(event.dataBase64, 'base64'), { stream: true }));
+            else if (event.kind === 'lifecycle' && event.state === 'exited') finish(event.exitCode ?? 1);
+            else if (event.kind === 'lifecycle' && event.state === 'removed') finish(new Error(`The login run on runner ${runnerId} was removed (${event.reason ?? 'removed'})`));
+            else if (event.kind === 'startup' && event.step === 'pull' && event.status === 'started') request.onProgress?.(`Pulling the agent image on runner ${runnerId}…`);
+        },
+        onReconnected(state) {
+            if (!state) finish(new Error(`Runner ${runnerId} no longer has the login run`));
+        },
+        onReaped() { finish(new Error(`Runner ${runnerId} stopped the login: its lease lapsed`)); },
+    });
+
+    let closed: Promise<void> | undefined;
+    let renew: NodeJS.Timeout | undefined;
+    let limit: NodeJS.Timeout | undefined;
+    const stop = () => {
+        if (done) return;
+        void connection.request<'stop'>({ op: 'stop', runId, signal: 'SIGTERM', timeoutMs: 5_000 }, { timeoutMs: 60_000 }).catch(() => undefined);
+    };
+    const close = () => closed ??= (async () => {
+        clearInterval(renew);
+        clearTimeout(limit);
+        request.signal.removeEventListener('abort', stop);
+        await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 }).catch(() => undefined);
+        connection.unregister(runId);
+        finish(new Error('The login was closed'));
+        await context.onClose?.();
+    })();
+
+    try {
+        await context.authorize(runId, connection.hello?.ephemeral === true);
+        request.signal.throwIfAborted();
+        request.onProgress?.(`Starting the login on runner ${runnerId}…`);
+        await connection.request<'start'>({
+            op: 'start', runId, spec: runnerLoginSpec(runId, context.image, request), files: [], leaseMs, interactiveStdin: true,
+        }, { timeoutMs: START_TIMEOUT_MS });
+    } catch (error) {
+        await close();
+        throw error;
+    }
+    renew = setInterval(() => {
+        void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).catch(() => undefined);
+    }, Math.max(1_000, Math.floor(leaseMs / 3)));
+    renew.unref?.();
+    limit = setTimeout(stop, context.limitMs ?? RUNNER_LOGIN_LIMIT_MS);
+    limit.unref?.();
+    request.signal.addEventListener('abort', stop, { once: true });
+
+    return {
+        location: context.location ?? `runner ${runnerId}`,
+        onOutput(next) {
+            listener = next;
+            for (const chunk of pending.splice(0)) next(chunk);
+        },
+        async write(input) {
+            if (done) throw new Error('The login has ended');
+            await connection.request<'write-stdin'>({ op: 'write-stdin', runId, dataBase64: Buffer.from(input).toString('base64') }, { timeoutMs: 30_000 });
+        },
+        exited,
+        kill: stop,
+        async readFile(absolutePath) {
+            const path = assertRemoteLoginPath(absolutePath);
+            const { files } = await connection.request<'collect'>({ op: 'collect', runId, files: [path] }, { timeoutMs: 120_000 });
+            const file = files.find(item => item.path === path);
+            return file?.contentBase64 ? Buffer.from(file.contentBase64, 'base64') : undefined;
+        },
+        close,
+    };
+}
