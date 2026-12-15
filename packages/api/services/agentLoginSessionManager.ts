@@ -94,10 +94,20 @@ export interface AgentLoginSessionManagerDeps {
 }
 
 export class AgentLoginConflictError extends Error {
-  constructor() {
-    super('A login is already active for this agent credential directory');
+  readonly code = 'login_active';
+  /** When the open login started (ISO), so the dialog can say which one it is. */
+  readonly startedAt?: string;
+  constructor(startedAt?: string) {
+    super('A login for this agent is already open, in another window or tab. Take it over to cancel that one and start here.');
     this.name = 'AgentLoginConflictError';
+    if (startedAt) this.startedAt = startedAt;
   }
+}
+
+/** Options of {@link AgentLoginSessionManager.start} besides the provider's login options. */
+export interface AgentLoginStartControl {
+  /** Cancel a login already open for the same credential directory, then start this one. */
+  takeOver?: boolean;
 }
 
 export class AgentLoginSessionNotFoundError extends Error {
@@ -164,10 +174,19 @@ export class AgentLoginSessionManager {
     return removeOrphanedAgentLoginContainers(this.runDocker, this.scope);
   }
 
-  async start(agent: AgentConfig, owner: string, options: AgentLoginOptions = {}): Promise<AgentLoginSessionSnapshot> {
+  async start(agent: AgentConfig, owner: string, options: AgentLoginOptions = {}, control: AgentLoginStartControl = {}): Promise<AgentLoginSessionSnapshot> {
     const { descriptor, loginOptions } = resolveAgentLoginDescriptor(agent, options);
     const credentialPath = resolveAgentLoginConfigPath(agent);
-    if (this.activeCredentialPaths.has(credentialPath)) throw new AgentLoginConflictError();
+    if (this.activeCredentialPaths.has(credentialPath)) {
+      const open = [...this.sessions.values()].find(item => item.credentialPath === credentialPath && !isTerminal(item.status));
+      if (!control.takeOver || !open) throw new AgentLoginConflictError(open?.createdAt);
+      // An administrator chose to take the open login over (it may be another administrator's).
+      this.appendOutput(open, 'Taken over by a new login.\n');
+      this.finish(open, 'cancelled', undefined, 'Taken over by a new login');
+      this.stopProcess(open);
+      await this.cleanupContainer(open);
+      if (this.activeCredentialPaths.has(credentialPath)) throw new AgentLoginConflictError(open.createdAt);
+    }
 
     const id = this.id();
     const containerName = `propr-agent-login-${id.replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 48)}`;

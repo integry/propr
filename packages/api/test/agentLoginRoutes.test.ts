@@ -8,6 +8,7 @@ import type { FlatRequest } from '../requestTypes.js';
 import { closeConnection, shutdownQueue } from '@propr/core';
 import {
   AGENT_LOGIN_DESCRIPTORS,
+  OPENCODE_LOGIN_COMPACT_ENV,
   getManagedAgentConfigPath,
 } from '@propr/shared';
 import { createAgentLoginRoutes } from '../routes/agentLoginRoutes.js';
@@ -259,6 +260,19 @@ describe('agent login session manager', () => {
     assert.equal(run('1.14.0'), 'auth login:choice');
   });
 
+  test('OpenCode 2 compacts its login database only when a remote login asks it to', t => {
+    const command = AGENT_LOGIN_DESCRIPTORS.opencode.command;
+    const local = runOpenCodeLoginFixture(t, command);
+    assert.equal(local('opencode v2.5.1'), 'auth login --standalone:choice');
+    const remote = runOpenCodeLoginFixture(t, command, { [OPENCODE_LOGIN_COMPACT_ENV]: '1' });
+    assert.equal(remote('opencode v2.5.1'),
+      'auth login --standalone:choice | python3 -I -B /opt/propr/opencode-credentials.py compact /home/node/.local/share/opencode/opencode.db');
+    // 1.x keeps its login in auth.json, and a failed login is not compacted.
+    assert.equal(remote('1.14.0'), 'auth login:choice');
+    assert.throws(() => remote('opencode v2.5.1', { LOGIN_EXIT: '3' }), (error: { status?: number; stdout?: string }) =>
+      error.status === 3 && error.stdout === 'auth login --standalone:choice');
+  });
+
   test('sizes the OpenCode container PTY and forwards raw-mode Enter', async () => {
     const child = fakeChild();
     const dockerCalls: string[][] = [];
@@ -283,8 +297,32 @@ describe('agent login session manager', () => {
 
     await assert.rejects(
       manager.start(agent({ id: 'codex-2', alias: 'codex-2' }), 'owner'),
-      AgentLoginConflictError,
+      (error: unknown) => error instanceof AgentLoginConflictError && /already open/.test(error.message) && Boolean(error.startedAt),
     );
+  });
+
+  test('takes over a login open elsewhere: the open one is cancelled and a new one starts', async () => {
+    const children = [fakeChild(), fakeChild()];
+    let killed = 0;
+    children[0].kill = () => { killed++; return true; };
+    let next = 0;
+    const ids = ['first', 'second'];
+    const manager = new AgentLoginSessionManager({
+      id: () => ids[next],
+      runDocker: async () => ({ stdout: '', stderr: '' }),
+      spawnDocker: () => children[next++],
+      sessionTimeoutMs: 60_000,
+      sessionRetentionMs: 60_000,
+    });
+    managers.push(manager);
+    await manager.start(agent(), 'alice');
+    const second = await manager.start(agent(), 'bob', {}, { takeOver: true });
+    assert.equal(second.id, 'second');
+    assert.equal(second.status, 'running');
+    const first = manager.get('first', 'alice');
+    assert.equal(first.status, 'cancelled');
+    assert.equal(first.error, 'Taken over by a new login');
+    assert.equal(killed, 1);
   });
 
   test('pulls a missing agent image before creating the login container', async () => {

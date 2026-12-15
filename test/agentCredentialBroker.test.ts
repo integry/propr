@@ -470,7 +470,7 @@ test('transport-neutral API: a runtime without host mounts exchanges file lists'
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'remote-locks') } });
     const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
     assert.deepEqual(bundle.stores[0].files.map(file => file.path).sort(), ['account.json', 'auth.json']);
-    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
+    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json', 'opencode.db']);
     const results = await broker.commit(bundle, [
         { storeId: 'opencode-data', path: 'auth.json', content: Buffer.from('opencode-v2'), mtimeMs: Date.now() + 5_000 },
         { storeId: 'opencode-data', path: 'account.json', content: Buffer.from('acct'), mtimeMs: Date.now() },
@@ -480,6 +480,31 @@ test('transport-neutral API: a runtime without host mounts exchanges file lists'
     assert.deepEqual(results.map(result => [result.path, result.outcome]).sort(), [['account.json', 'unchanged'], ['auth.json', 'written']]);
     assert.equal(fs.readFileSync(path.join(root, 'auth.json'), 'utf8'), 'opencode-v2');
     assert.equal(fs.readFileSync(path.join(root, 'storage/x'), 'utf8'), 'state');
+});
+
+test('an OpenCode 2 login database reaches the run and its refresh is written back', async () => {
+    const root = makeStore({ 'opencode.db': 'compact-login-v1', 'storage/x': 'state' });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-locks') } });
+    const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
+    assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['opencode.db']);
+    const results = await broker.commit(bundle, [
+        { storeId: 'opencode-data', path: 'opencode.db', content: Buffer.from('compact-login-v2'), mtimeMs: Date.now() + 5_000 },
+    ]);
+    assert.deepEqual(results.map(result => [result.path, result.outcome]), [['opencode.db', 'written']]);
+    assert.equal(fs.readFileSync(path.join(root, 'opencode.db'), 'utf8'), 'compact-login-v2');
+});
+
+test('a large OpenCode database (a user\'s own, with sessions) is left out of the run instead of failing it', async () => {
+    const big = 'x'.repeat(1024 * 1024 + 1);
+    const root = makeStore({ 'opencode.db': big, 'auth.json': 'opencode-v1' });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-big-locks') } });
+    const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
+    assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['auth.json']);
+    assert.deepEqual(bundle.stores[0].skipped, [{ path: 'opencode.db', reason: 'oversized' }]);
+    // Not a run output either, so a run's database never replaces it.
+    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
+    await broker.commit(bundle, [{ storeId: 'opencode-data', path: 'opencode.db', content: Buffer.from('run'), mtimeMs: Date.now() + 5_000 }]);
+    assert.equal(fs.readFileSync(path.join(root, 'opencode.db'), 'utf8'), big);
 });
 
 test('every provider manifest declares at least one refreshable or secret credential source', () => {

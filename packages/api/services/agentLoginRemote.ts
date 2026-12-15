@@ -20,7 +20,7 @@ import {
   type RemoteLoginProcess,
   type RemoteLoginRequest,
 } from '@propr/core';
-import { getAgentLoginDescriptor, type AgentLoginDescriptor } from '@propr/shared';
+import { OPENCODE_LOGIN_COMPACT_ENV, getAgentLoginDescriptor, type AgentLoginDescriptor } from '@propr/shared';
 import { loginCredentialPaths, storeReturnedLoginFiles, type ReturnedLoginFile } from './agentCredentialStore.js';
 
 /**
@@ -247,7 +247,8 @@ export async function runRemoteLoginSession(hooks: RemoteLoginSessionHooks): Pro
     remote = await backend.start({
       agentType: agent.type,
       command: descriptor.command,
-      environment: descriptor.environment,
+      // A remote login's home is disposable: OpenCode 2's login database is compacted to fit a login file.
+      environment: agent.type === 'opencode' ? { ...descriptor.environment, [OPENCODE_LOGIN_COMPACT_ENV]: '1' } : descriptor.environment,
       directories: remoteLoginDirectories(agent, descriptor),
       signal: hooks.signal,
       onProgress: message => hooks.output(`${message}\n`),

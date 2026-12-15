@@ -3,13 +3,15 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentLoginModal from './AgentLoginModal';
 import {
+  AgentLoginActiveError,
   cancelAgentLogin,
   getAgentLogin,
   sendAgentLoginInput,
   startAgentLogin,
 } from '../../api/agentLoginApi';
 
-vi.mock('../../api/agentLoginApi', () => ({
+vi.mock('../../api/agentLoginApi', async importOriginal => ({
+  AgentLoginActiveError: (await importOriginal<typeof import('../../api/agentLoginApi')>()).AgentLoginActiveError,
   startAgentLogin: vi.fn(),
   getAgentLogin: vi.fn(),
   sendAgentLoginInput: vi.fn(),
@@ -65,6 +67,22 @@ describe('AgentLoginModal', () => {
     await waitFor(() => {
       expect(sendAgentLoginInput).toHaveBeenCalledWith(agent.id, runningSession.id, 'ABCD-1234\n');
     });
+  });
+
+  it('offers to take over a login open elsewhere instead of only failing', async () => {
+    vi.mocked(startAgentLogin)
+      .mockRejectedValueOnce(new AgentLoginActiveError('A login for this agent is already open, in another window or tab.'))
+      .mockResolvedValueOnce(runningSession);
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+
+    expect(await screen.findByText(/already open, in another window or tab/)).toBeInTheDocument();
+    expect(screen.getByText('This login is open elsewhere.')).toBeInTheDocument();
+    expect(screen.queryByText(/container/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Take over' }));
+
+    expect(await screen.findByRole('link', { name: 'https://example.test/device' })).toBeInTheDocument();
+    expect(startAgentLogin).toHaveBeenLastCalledWith(agent.id, { takeOver: true });
+    expect(screen.queryByRole('button', { name: 'Take over' })).not.toBeInTheDocument();
   });
 
   it('keeps the status badge on one line when the subtitle is long', async () => {

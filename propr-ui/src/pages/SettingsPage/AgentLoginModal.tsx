@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentConfig } from '../../api/proprApi';
 import {
+  AgentLoginActiveError,
   cancelAgentLogin,
   getAgentLogin,
   sendAgentLoginInput,
@@ -88,6 +89,9 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   const status = (session && LOGIN_STATUS[session.status]) || STARTING_STATUS;
   const [input, setInput] = useState('');
   const [requestError, setRequestError] = useState<string>();
+  /** A login for this agent is open elsewhere: offer to take it over. */
+  const [openElsewhere, setOpenElsewhere] = useState(false);
+  const [takingOver, setTakingOver] = useState(false);
   const [sending, setSending] = useState(false);
   const sessionRef = useRef<AgentLoginSession | undefined>(undefined);
   const startPromiseRef = useRef<Promise<AgentLoginSession> | undefined>(undefined);
@@ -108,6 +112,23 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     && output.lastIndexOf('Select login method:') > output.lastIndexOf('https://')
     ? 'Google OAuth is selected by default. Click the Enter button to continue.'
     : 'Use these for provider and login-method menus.';
+
+  const takeOver = useCallback(async () => {
+    setTakingOver(true);
+    try {
+      const next = await startAgentLogin(agent.id, { ...(loginOptions ?? {}), takeOver: true });
+      sessionRef.current = next;
+      startPromiseRef.current = Promise.resolve(next);
+      setSession(next);
+      setOpenElsewhere(false);
+      setRequestError(undefined);
+    } catch (error) {
+      setOpenElsewhere(error instanceof AgentLoginActiveError);
+      setRequestError((error as Error).message || 'Could not take the login over');
+    } finally {
+      setTakingOver(false);
+    }
+  }, [agent.id, loginOptions]);
 
   const close = useCallback(async () => {
     if (closingRef.current) return;
@@ -169,7 +190,9 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
         }
       })
       .catch(error => {
-        if (!disposed) setRequestError((error as Error).message || 'Could not start agent login');
+        if (disposed) return;
+        setOpenElsewhere(error instanceof AgentLoginActiveError);
+        setRequestError((error as Error).message || 'Could not start agent login');
       });
     return () => {
       disposed = true;
@@ -337,11 +360,25 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
             className="min-h-52 flex-1 overflow-auto rounded-md bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200"
           >
             <pre className="whitespace-pre-wrap break-words font-inherit">
-              {output ? <LinkifiedOutput output={output} /> : 'Starting login container…'}
+              {output ? <LinkifiedOutput output={output} /> : openElsewhere && !session ? 'This login is open elsewhere.' : 'Starting the login…'}
             </pre>
           </div>
 
-          {loginError && (
+          {loginError && openElsewhere && !session && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" role="alert">
+              <span>{loginError}</span>
+              <button
+                type="button"
+                onClick={() => { void takeOver(); }}
+                disabled={takingOver}
+                className="rounded-md border border-amber-300 bg-white px-3 py-1 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+              >
+                {takingOver ? 'Taking over…' : 'Take over'}
+              </button>
+            </div>
+          )}
+
+          {loginError && !(openElsewhere && !session) && (
             <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
               {loginError}
             </div>

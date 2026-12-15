@@ -195,6 +195,35 @@ describe('OpenCode interactive login on Fly Machines', () => {
   });
 });
 
+describe('OpenCode 2 interactive login on Fly Machines', () => {
+  test('compacts the login database on the Machine and stores it as the data-store login', async () => {
+    const opencode = agent('opencode');
+    // OpenCode 2 writes no auth.json: the login is a row of opencode.db (compacted by the login command).
+    const database = 'SQLite format 3\u0000compact credential store';
+    const { api, calls } = fakeMachines({ '/home/node/.local/share/opencode/opencode.db': database });
+    const runtime = new FlyMachinesRuntime(api, {
+      PROPR_FLY_API_TOKEN: 'fly-token-value', PROPR_FLY_APP: `opencode2-login-${Date.now()}`, PROPR_FLY_IMAGE: 'registry.fly.io/agents:bundle',
+    });
+    const manager = new AgentLoginSessionManager({
+      resolveRemoteLogin: async () => ({ runtime: 'fly-machines', start: request => runtime.startLogin(request) }),
+      runDocker: async () => { throw new Error('Docker must not be used for a remote login'); },
+      id: () => 'fly-opencode2',
+    });
+    try {
+      await manager.start(opencode, 'alice');
+      await until(manager, 'fly-opencode2', session => session.status !== 'starting' && session.output.includes('Select provider'));
+      // Only a remote login (a disposable home) asks the login command to compact the database.
+      assert.match(calls.created[0], /PROPR_OPENCODE_LOGIN_COMPACT=1/);
+      manager.write('fly-opencode2', 'alice', '\r');
+      const done = await until(manager, 'fly-opencode2', session => session.status !== 'running');
+      assert.equal(done.status, 'succeeded', done.error);
+      assert.equal(fs.readFileSync(path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db'), 'utf8'), database);
+    } finally {
+      await manager.close();
+    }
+  });
+});
+
 function fakeLoginContainer(): ChildProcessWithoutNullStreams {
   return Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true,

@@ -46,7 +46,7 @@ export interface CredentialFile {
     refresh: boolean;
 }
 
-export type CredentialSkipReason = 'symlink' | 'not-regular' | 'api-key-env';
+export type CredentialSkipReason = 'symlink' | 'not-regular' | 'api-key-env' | 'oversized';
 
 export interface CredentialStoreBundle {
     id: string;
@@ -211,17 +211,21 @@ class StoreReader {
 
     constructor(private readonly root: string, private readonly limits: { maxFiles: number; maxBytes: number }) {}
 
-    readEntry(relative: string, type: 'file' | 'directory', refresh: boolean): void {
+    /** Reads one manifest entry; false when a file was left out for exceeding its own `maxBytes`. */
+    readEntry(relative: string, type: 'file' | 'directory', refresh: boolean, maxBytes?: number): boolean {
         const stat = lstatInside(this.root, relative);
-        if (!stat) return;
-        if (stat === 'symlink') { this.skipped.push({ path: relative, reason: 'symlink' }); return; }
+        if (!stat) return true;
+        if (stat === 'symlink') { this.skipped.push({ path: relative, reason: 'symlink' }); return true; }
         if (type === 'file') {
-            if (!stat.isFile()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return; }
+            if (!stat.isFile()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return true; }
+            // An entry with its own bound is left out past it instead of failing the whole store.
+            if (maxBytes !== undefined && stat.size > maxBytes) { this.skipped.push({ path: relative, reason: 'oversized' }); return false; }
             this.addFile(relative, stat, refresh);
-            return;
+            return true;
         }
-        if (!stat.isDirectory()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return; }
+        if (!stat.isDirectory()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return true; }
         this.walk(relative);
+        return true;
     }
 
     private walk(relative: string): void {
@@ -377,8 +381,9 @@ export class CredentialBroker {
         for (const entry of manifest.entries) {
             const refresh = entry.type === 'file' && entry.refresh === true;
             if (apiKeyRun && isLoginCredentialEntry(entry)) { reader.skip(entry.path, 'api-key-env'); continue; }
-            reader.readEntry(entry.path, entry.type, refresh);
-            if (refresh && !request.readOnly) outputs.push(entry.path);
+            const oversized = !reader.readEntry(entry.path, entry.type, refresh, entry.type === 'file' ? entry.maxBytes : undefined);
+            // A file left out for its size is not a run output: an empty baseline would let the run's copy replace it.
+            if (refresh && !request.readOnly && !oversized) outputs.push(entry.path);
         }
         const { files, directories, skipped } = reader.result();
         // The login a Claude run starts with, so its failure is noted against it (see claudeRunLogin.ts).

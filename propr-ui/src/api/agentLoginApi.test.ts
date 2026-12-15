@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AgentLoginActiveError,
   cancelAgentLogin,
   getAgentLogin,
   sendAgentLoginInput,
@@ -55,15 +56,26 @@ describe('agent login API', () => {
   it('surfaces a safe backend conflict message', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({
-        error: 'A login is already active for this agent credential directory',
+        error: 'A login for this agent is already open, in another window or tab.',
+        code: 'login_active',
+        startedAt: '2026-12-15T00:00:00.000Z',
       }), {
         status: 409,
         headers: { 'Content-Type': 'application/json' },
       }),
     );
 
-    await expect(startAgentLogin('codex-1')).rejects.toThrow(
-      'A login is already active for this agent credential directory',
+    const error = await startAgentLogin('codex-1').catch(caught => caught);
+    expect(error).toBeInstanceOf(AgentLoginActiveError);
+    expect(error.message).toBe('A login for this agent is already open, in another window or tab.');
+    expect(error.startedAt).toBe('2026-12-15T00:00:00.000Z');
+  });
+
+  it('asks the backend to take an open login over', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ id: 'login-2' }), { status: 202, headers: { 'Content-Type': 'application/json' } }),
     );
+    await startAgentLogin('codex-1', { takeOver: true });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ takeOver: true });
   });
 });
