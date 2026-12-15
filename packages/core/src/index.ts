@@ -442,7 +442,7 @@ export * from './agents/runtime/runnerComputeCost.js';
 export { ComputeUsageAccumulator, parseCgroupReport, parseDockerSize, parseDockerStatsLine, type ComputeUsageSample } from './agents/runtime/computeUsageSampler.js';
 export { COMPUTE_USAGE_SAMPLE_MS_ENV, DEFAULT_COMPUTE_USAGE_SAMPLE_MS, DockerComputeUsageSampler, resolveComputeUsageSampleMs } from './agents/runtime/dockerComputeUsage.js';
 export * from './agents/credentials/broker.js';
-export { mergeOpenCodeLogin } from './agents/credentials/openCodeLoginDatabase.js';
+export { isLegacyOpenCodeDatabase, mergeOpenCodeLogin } from './agents/credentials/openCodeLoginDatabase.js';
 export * from './agents/credentials/providerManifests.js';
 export {
     applyPastedCredential, describePastedCredentials, MAX_PASTED_CREDENTIAL_BYTES, PastedCredentialError, removePastedCredential, storedLoginPresent,

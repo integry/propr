@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
+import { oauthRefreshFields } from './piCredentialRefresh.js';
 import { OPENCODE_LOGIN_DATABASE_MAX_BYTES } from './providerManifests.js';
 
 /**
@@ -62,7 +62,11 @@ function validRow(row: Row): boolean {
         && typeof row.value === 'string' && !!openCodeEntrySecret(JSON.parse(row.value));
 }
 
-function readRows(input: Buffer, owned: boolean): Row[] | undefined {
+function hasLegacySchema(names: string[]): boolean {
+    return names.includes('session') && (!names.includes('credential') || names.includes('data_migration'));
+}
+
+function inspect(input: Buffer, owned: boolean): Row[] | 'legacy' | undefined {
     if (!input.length || input.length > OPENCODE_LOGIN_DATABASE_MAX_BYTES) return;
     let db: Sqlite | undefined;
     try {
@@ -72,7 +76,13 @@ function readRows(input: Buffer, owned: boolean): Row[] | undefined {
         if (check.quick_check !== 'ok') return;
         const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").all() as { name: string; sql: string }[];
         const names = tables.map(row => row.name);
-        if (!names.includes('credential') || !(names.includes('session_v2') || names.includes('machine'))) return;
+        if (!(names.includes('session_v2') || names.includes('machine'))) {
+            // 1.19.x also creates a credential table, but it uses auth.json.
+            // Never guess legacy when a 2.x schema is empty, partial or unreadable.
+            if (!owned && hasLegacySchema(names)) return 'legacy';
+            return;
+        }
+        if (!names.includes('credential')) return;
         if (owned) {
             const tag = db.prepare('PRAGMA application_id').get() as { application_id: number };
             if (tag.application_id !== applicationId || tables.length !== schema.length || tables.some((row, i) => row.sql !== schema[i])) return;
@@ -99,14 +109,23 @@ function snapshot(rows: Row[]): Buffer {
     } finally { db.close(); }
 }
 
+export function isLegacyOpenCodeDatabase(input: Buffer): boolean {
+    return inspect(input, false) === 'legacy';
+}
+
+function readRows(input: Buffer, owned: boolean): Row[] | undefined {
+    const rows = inspect(input, owned);
+    return Array.isArray(rows) ? rows : undefined;
+}
+
 export function openCodeLoginPresent(input?: Buffer): boolean {
     return !!input && !!readRows(input, false)?.some(row => row.active !== 0);
 }
 
 /** Apply a fresh interactive login to an empty store or an existing ProPR login snapshot, never a user database. */
 export function mergeOpenCodeLogin(incoming: Buffer, current?: Buffer): Buffer {
-    const rows = readRows(incoming, false);
-    if (!rows?.some(row => row.active !== 0)) throw new Error('OpenCode returned no usable login. Complete provider sign-in and try again.');
+    const rows = readRows(incoming, false)?.filter(row => row.active !== 0);
+    if (!rows?.length) throw new Error('OpenCode returned no usable login. Complete provider sign-in and try again.');
     const previous = current ? readRows(current, true) : [];
     if (!previous) throw new Error('Existing OpenCode database left unchanged. Sign in locally with opencode auth login, or use a new managed agent.');
     const providers = new Set(rows.map(row => row.integration_id));
@@ -116,7 +135,7 @@ export function mergeOpenCodeLogin(incoming: Buffer, current?: Buffer): Buffer {
 }
 
 export function isManagedOpenCodeLogin(input: Buffer): boolean {
-    return !!readRows(input, true)?.length;
+    return !!readRows(input, true)?.some(row => row.active !== 0);
 }
 
 /** A run may rotate tokens of an existing login, not replace accounts or return a database wholesale. */
@@ -127,13 +146,11 @@ export function refreshOpenCodeLogin(current: Buffer, returned: Buffer): Buffer 
     let changed = false;
     for (const row of rows) {
         const next = updates.find(candidate => candidate.id === row.id && candidate.integration_id === row.integration_id);
-        if (!next || next.value === row.value) continue;
-        // The script and Pi use the same OAuth refresh policy. Keep all other row values local.
-        const auth = (value: string) => Buffer.from(JSON.stringify({ entry: JSON.parse(value) }));
-        const previous = auth(row.value);
-        const merged = mergePiCredentialRefreshes(previous, auth(next.value), previous);
-        if (!merged) continue;
-        row.value = JSON.stringify(JSON.parse(merged.toString('utf8')).entry);
+        if (!next || next.active === 0 || row.active === 0 || next.value === row.value) continue;
+        const seeded = JSON.parse(row.value);
+        const fields = oauthRefreshFields(seeded, JSON.parse(next.value), Date.now(), 'opencode');
+        if (!fields) continue;
+        row.value = JSON.stringify({ ...seeded, ...fields });
         row.time_updated = Math.max(row.time_updated, next.time_updated);
         changed = true;
     }

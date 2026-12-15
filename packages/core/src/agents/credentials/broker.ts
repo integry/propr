@@ -208,6 +208,10 @@ export function openCodeDatabaseInUse(root: string): boolean {
     return ['-wal', '-shm', '-journal'].some(suffix => !!lstatInside(root, 'opencode.db' + suffix));
 }
 
+export function canStageOpenCodeLogin(root: string, content: Buffer): boolean {
+    return !openCodeDatabaseInUse(root) && isManagedOpenCodeLogin(content);
+}
+
 export function assertOpenCodeLoginUnchanged(root: string, expected: Buffer | null): void {
     const current = readRegularFileInside(root, 'opencode.db', MAX_RETURNED_CREDENTIAL_BYTES);
     const matches = expected ? current && current !== 'oversized' && current.content.equals(expected) : !lstatInside(root, 'opencode.db');
@@ -228,7 +232,7 @@ class StoreReader {
         const content = readRegularFileInside(this.root, file, MAX_RETURNED_CREDENTIAL_BYTES);
         if (!content) return false;
         if (content === 'oversized') { this.skip(file, 'oversized'); return false; }
-        if (openCodeDatabaseInUse(this.root) || !isManagedOpenCodeLogin(content.content)) {
+        if (!canStageOpenCodeLogin(this.root, content.content)) {
             this.skip(file, 'unmanaged-database');
             return false;
         }

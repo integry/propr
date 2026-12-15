@@ -488,9 +488,12 @@ test('an OpenCode 2 login database reaches the run and its refresh is written ba
     const token = (version: number) => JSON.stringify({
         type: 'oauth', access: 'fixture-access-' + version, refresh: 'fixture-refresh-' + version, expires: Date.now() + version * 60_000,
     });
-    const original = mergeOpenCodeLogin(loginDatabase('example', { value: token(1) }));
+    const seeded = { ...JSON.parse(token(1)), scope: 'keep', scopes: ['read'], accountId: 'original', extra: 'local' };
+    const original = mergeOpenCodeLogin(loginDatabase('example', { value: JSON.stringify(seeded) }));
     const refresh = token(2);
-    const returned = mergeOpenCodeLogin(loginDatabase('example', { value: refresh }));
+    const returned = mergeOpenCodeLogin(loginDatabase('example', { value: JSON.stringify({
+        ...JSON.parse(refresh), scope: 'different', scopes: ['additional'], accountId: 'updated', extra: 'remote',
+    }) }));
     const root = makeStore({ 'opencode.db': original, 'storage/x': 'state' });
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-locks') } });
     const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
@@ -500,7 +503,8 @@ test('an OpenCode 2 login database reaches the run and its refresh is written ba
     ]);
     assert.deepEqual(results.map(result => [result.path, result.outcome]), [['opencode.db', 'written']]);
     const saved = fs.readFileSync(path.join(root, 'opencode.db'));
-    assert.deepEqual(readLoginDatabase(saved, 'SELECT value FROM credential'), [{ value: refresh }]);
+    const [row] = readLoginDatabase(saved, 'SELECT value FROM credential') as Array<{ value: string }>;
+    assert.deepEqual(JSON.parse(row.value), { ...seeded, ...JSON.parse(refresh), accountId: 'updated' });
 });
 
 test('a small personal database is not a login snapshot or a write-back target', async () => {

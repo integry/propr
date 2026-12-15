@@ -10,6 +10,7 @@ import {
 import {
   AGENT_DEFAULTS,
   applyPastedCredential,
+  canStageOpenCodeLogin,
   claudeLoginFingerprint,
   CredentialBrokerError,
   describePastedCredentials,
@@ -17,8 +18,6 @@ import {
   getStoredPiProviders,
   isLoginCredentialEntry,
   loadSettings,
-  mergeOpenCodeLogin,
-  openCodeDatabaseInUse,
   PastedCredentialError,
   providerCredentialManifest,
   readAgentAuthFailure,
@@ -36,6 +35,7 @@ import {
   type CredentialStoreKind,
   type CredentialStoreWrite,
 } from '@propr/core';
+import { openCodeLoginWrites } from './agentOpenCodeLoginStore.js';
 import { AgentLoginInputError, resolveAgentLoginConfigPath, resolveOpenCodeDataPath } from './agentLoginDocker.js';
 
 /**
@@ -81,12 +81,15 @@ function storeRoot(stores: AgentCredentialStores, store: CredentialStoreKind): s
  * absent. Mutations must use {@link strictRead}, or a failed read would be
  * merged as an empty document and overwrite the existing file.
  */
-function reader(stores: AgentCredentialStores, onError?: () => void) {
+function reader(stores: AgentCredentialStores, onError?: () => void, remote = false) {
   return (store: CredentialStoreKind, relative: string): Buffer | undefined => {
     const root = store === 'data' ? stores.data : stores.config;
     if (!root) return undefined;
-    try { return readCredentialStoreFile(root, relative); }
-    catch {
+    try {
+      const content = readCredentialStoreFile(root, relative);
+      if (remote && relative === 'opencode.db' && content && !canStageOpenCodeLogin(root, content)) return undefined;
+      return content;
+    } catch {
       onError?.();
       return undefined;
     }
@@ -190,20 +193,6 @@ export function loginCredentialPaths(agent: AgentConfig): { store: CredentialSto
     .map(entry => ({ store, path: entry.path })));
 }
 
-/** Called under the store lease. Do not copy raw remote SQLite state into a user's directory. */
-function openCodeLoginWrites(root: string, writes: readonly ReturnedLoginFile[]): CredentialStoreWrite[] {
-  const database = writes.find(file => file.path === 'opencode.db');
-  if (!database) return [...writes];
-  const refusal = 'Existing OpenCode store left unchanged. Sign in locally with opencode auth login, or use a new managed agent.';
-  let current;
-  try { current = readCredentialStoreFile(root, 'opencode.db'); }
-  catch { throw new AgentCredentialInputError(refusal); }
-  if (openCodeDatabaseInUse(root) || (!current && strictRead(root, 'auth.json')?.length)) throw new AgentCredentialInputError(refusal);
-  // A 2.x login is authoritative. Never also replace independent auth.json or account.json files.
-  const content = mergeOpenCodeLogin(database.content, current);
-  return [{ path: 'opencode.db', content, expectedOpenCodeDatabase: current ?? null }];
-}
-
 /**
  * Store the files an interactive login on a remote runtime produced. Paths
  * outside the manifest's login files are refused. `signal` (the login
@@ -223,19 +212,21 @@ export async function storeReturnedLoginFiles(
   for (const file of files) {
     if (!allowed.has(`${file.store}:${file.path}`)) throw new AgentCredentialInputError(`Unexpected login file ${file.path}`);
   }
-  const database = agent.type === 'opencode' && files.find(file => file.store === 'data' && file.path === 'opencode.db');
-  const loginFiles = database ? [database] : files;
+  if (agent.type === 'opencode' && files.length) {
+    const root = storeRoot(stores, 'data');
+    prepareStore(agent, root);
+    await writeCredentialStoreFiles(root, () => openCodeLoginWrites(root, files), { signal });
+    return 1;
+  }
   let written = 0;
   for (const store of ['config', 'data'] as const) {
-    const writes = loginFiles.filter(file => file.store === store);
+    const writes = files.filter(file => file.store === store);
     if (writes.length === 0) continue;
     const root = storeRoot(stores, store);
     prepareStore(agent, root);
     const loginWrites: CredentialStoreWrite[] = writes.map(file => ({ path: file.path, content: file.content }));
     try {
-      await writeCredentialStoreFiles(root, () => database
-        ? openCodeLoginWrites(root, writes)
-        : [...loginWrites, ...pastedAuthenticationCleanup(agent, store, root)], { signal });
+      await writeCredentialStoreFiles(root, () => [...loginWrites, ...pastedAuthenticationCleanup(agent, store, root)], { signal });
     } catch (error) {
       if (error instanceof PastedCredentialError) throw new AgentCredentialInputError(error.message);
       throw error;
@@ -338,12 +329,12 @@ async function storedLoginStatus(
 export async function remoteCredentialProblem(
   agent: AgentConfig, options: RemoteCredentialProblemOptions = {},
 ): Promise<string | undefined> {
-  const auth = await readStoredAgentAuth(agent, options);
+  const auth = await readStoredAgentAuth(agent, { ...options, remote: true });
   return auth.status === 'ready' ? undefined : auth.problem;
 }
 
 export async function readStoredAgentAuth(
-  agent: AgentConfig, options: RemoteCredentialProblemOptions = {}, now = Date.now(),
+  agent: AgentConfig, options: RemoteCredentialProblemOptions & { remote?: boolean } = {}, now = Date.now(),
 ): Promise<StoredAgentAuth> {
   const pasted = supportsPastedAgentCredentials(agent.type);
   if (!pasted && loginCredentialPaths(agent).length === 0) return AUTH_READY;
@@ -353,7 +344,7 @@ export async function readStoredAgentAuth(
   try {
     // Vibe resolves its config directory as its run does (VIBE_CONFIG_PATH, no managed login path).
     const stores = agent.type === 'vibe' ? vibeExecutionStores(agent) : resolveAgentCredentialStores(agent);
-    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; });
+    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; }, options.remote);
     if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return AUTH_READY;
     const login = await storedLoginStatus(agent, read, now, options);
     if (login === 'ready') return AUTH_READY;

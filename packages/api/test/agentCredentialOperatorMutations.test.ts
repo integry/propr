@@ -12,7 +12,7 @@ import {
 import { loginDatabase, readLoginDatabase } from '../../../test/fixtures/openCodeLogin.js';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import {
-  clearAgentPastedCredential, readAgentCredentialStatus, resolveAgentCredentialStores, setAgentPastedCredential, storeReturnedLoginFiles,
+  clearAgentPastedCredential, readAgentCredentialStatus, remoteCredentialProblem, resolveAgentCredentialStores, setAgentPastedCredential, storeReturnedLoginFiles,
 } from '../services/agentCredentialStore.js';
 import { AgentLoginSessionManager, type AgentLoginSessionSnapshot } from '../services/agentLoginSessionManager.js';
 
@@ -239,6 +239,56 @@ describe('OpenCode 2 login storage', () => {
     const saved = fs.readFileSync(path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db'));
     assert.deepEqual(readLoginDatabase(saved, 'SELECT integration_id FROM credential ORDER BY integration_id'),
       [{ integration_id: 'first' }, { integration_id: 'second' }]);
+  });
+
+  test('inactive entries in a new login do not replace another active provider', async () => {
+    const opencode = agent('opencode');
+    await storeReturnedLoginFiles(opencode, [agentDb(loginDatabase('first'))]);
+    const incoming = loginDatabase('second', {
+      extraSql: "INSERT INTO credential SELECT 'inactive', 'first', label, value, NULL, NULL, 0, 1000, 1000 FROM credential",
+    });
+    await storeReturnedLoginFiles(opencode, [agentDb(incoming)]);
+    const saved = fs.readFileSync(path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db'));
+    assert.deepEqual(readLoginDatabase(saved, 'SELECT id FROM credential ORDER BY id'), [{ id: 'row-first' }, { id: 'row-second' }]);
+  });
+
+  test('paid remote health requires the same credential snapshot that the broker can stage', async () => {
+    const opencode = agent('opencode');
+    const root = resolveAgentCredentialStores(opencode).data!;
+    const target = path.join(root, 'opencode.db');
+    await storeReturnedLoginFiles(opencode, [agentDb(loginDatabase())]);
+    assert.equal(await remoteCredentialProblem(opencode), undefined);
+    fs.writeFileSync(target + '-journal', 'synthetic');
+    assert.match((await remoteCredentialProblem(opencode)) ?? '', /No credentials/);
+    fs.unlinkSync(target + '-journal');
+    fs.writeFileSync(target, loginDatabase());
+    assert.equal(readAgentCredentialStatus(opencode).loginPresent, true, 'local OpenCode can use an ordinary database');
+    assert.match((await remoteCredentialProblem(opencode)) ?? '', /No credentials/);
+  });
+
+  const legacyAuth = { store: 'data' as const, path: 'auth.json', content: Buffer.from('{"new":{"type":"api","key":"fixture"}}') };
+  test('1.x returns its auth.json alongside an unrelated SQLite database and preserves existing providers', async () => {
+    const opencode = agent('opencode');
+    const root = resolveAgentCredentialStores(opencode).data!;
+    const legacy = agentDb(loginDatabase('old', { legacy: true, empty: true }));
+    await setAgentPastedCredential(opencode, 'opencode-auth-json', '{"existing":{"type":"api","key":"example"}}');
+    assert.equal(await storeReturnedLoginFiles(opencode, [legacy, legacyAuth]), 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'auth.json'), 'utf8')), {
+      existing: { type: 'api', key: 'example' }, new: { type: 'api', key: 'fixture' },
+    });
+    assert.equal(fs.existsSync(path.join(root, 'opencode.db')), false);
+    assert.equal(await remoteCredentialProblem(opencode), undefined);
+  });
+
+  test('no fallback to stale auth.json for a damaged or logged-out 2.x result', async () => {
+    const opencode = agent('opencode');
+    const root = resolveAgentCredentialStores(opencode).data!;
+    for (const invalid of [Buffer.alloc(0), Buffer.from('invalid'), loginDatabase('a', { empty: true })]) {
+      await assert.rejects(storeReturnedLoginFiles(opencode, [agentDb(invalid), legacyAuth]), /no usable login/);
+    }
+    await assert.rejects(storeReturnedLoginFiles(opencode, [{ ...legacyAuth, content: Buffer.from('{}') }]), /no usable login/);
+    assert.equal(fs.existsSync(path.join(root, 'auth.json')), false);
+    assert.equal(fs.existsSync(path.join(root, 'opencode.db')), false);
   });
 
   test('an existing user database is left byte-for-byte unchanged, including auxiliary files', async () => {

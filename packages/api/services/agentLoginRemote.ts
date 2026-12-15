@@ -207,7 +207,7 @@ export async function collectRemoteLoginFiles(
   for (const location of remoteLoginFileLocations(agent, descriptor)) {
     signal?.throwIfAborted();
     const content = await process.readFile(location.remotePath);
-    if (content && content.length > 0) files.push({ store: location.store, path: location.path, content });
+    if (content && (content.length > 0 || location.path === 'opencode.db')) files.push({ store: location.store, path: location.path, content });
   }
   signal?.throwIfAborted();
   if (files.length === 0) return 0;
