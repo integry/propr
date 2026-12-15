@@ -66,6 +66,12 @@ export function attachRunnerSockets(server: HttpServer, options: RunnerSocketOpt
 
   const acceptRunner = (socket: WebSocket) => {
     const stream = createWebSocketStream(socket);
+    // ws only ends the stream's readable side when the WebSocket closes; it emits
+    // 'close' once something destroys it. Without this the SSH session, and every
+    // protocol channel a worker holds on it, outlives a runner that went away:
+    // after the runner process restarts, requests on the old channel are never
+    // answered (runs hang, the runner's capacity is never read).
+    socket.once('close', () => stream.destroy());
     options.hub.acceptSocket(stream, {
       close: (code, reason) => {
         if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close(code, reason.slice(0, 120));

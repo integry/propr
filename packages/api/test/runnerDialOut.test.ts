@@ -330,6 +330,47 @@ describe('dial-out runner transport', () => {
         await running;
     });
 
+    test('when the runner process restarts, its old session and the channels on it close, and the new session serves the instance', async () => {
+        const api = await startApi();
+        const joined = await enrolledRunner(api);
+        const start = () => {
+            let connector: DialOutConnector | undefined;
+            const running = runDialOutRunner({
+                config: joined.config, key: joined.key, stateDir: dialOutStateDir(configDir, joined.config),
+                spoolCapBytes: 1024 * 1024, graceMs: 60_000, backend: new DockerSimulator(), log: () => undefined,
+                handleSignals: false, dialOut: FAST_DIAL, onConnector: created => { connector = created; },
+                sampleIntervalMs: 0, leaseCheckMs: 20,
+            });
+            return { running, stop: async () => { connector?.stop(); await running; } };
+        };
+        const first = start();
+        let second: ReturnType<typeof start> | undefined;
+        try {
+            await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the first session');
+            const before = await api.hub.openChannel('laptop');
+            let beforeClosed = false;
+            before.onClose(() => { beforeClosed = true; });
+            await new TestInstance(before).hello;
+
+            // The process goes away; ws ends only the readable side of the socket's stream, so
+            // without destroying it the SSH session and this channel stayed open, and a worker
+            // kept sending requests no runner would ever answer.
+            await first.stop();
+            await eventually(() => beforeClosed, 5_000, 'the channel on the ended session to close');
+            await eventually(() => !api.hub.hasSession('laptop'), 5_000, 'the ended session to leave the hub');
+
+            second = start();
+            await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the new session');
+            const after = await api.hub.openChannel('laptop');
+            await new TestInstance(after).hello;
+            assert.equal(after.closed, false);
+            after.close();
+        } finally {
+            await first.stop();
+            await second?.stop();
+        }
+    });
+
     test('a newer protocol connection closes the older one at its worker', async () => {
         const api = await startApi();
         const joined = await enrolledRunner(api);
