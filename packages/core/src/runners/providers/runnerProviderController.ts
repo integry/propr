@@ -54,7 +54,8 @@ import {
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
-import { ProviderCallFailures, ProvisionBlocks, clipError, sameProviderSettings } from './runnerProviderFailures.js';
+import { ProviderCallFailures, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
+import { belongsToProvider, freeRoom, hasCurrentSettings, isCurrentMachine } from './runnerProviderPlacement.js';
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
@@ -63,24 +64,6 @@ import {
 } from './runnerProviderTypes.js';
 
 interface Waiter { runner: string; signal?: AbortSignal }
-
-// The runner name can be reused for a different service. The machine's owner cannot.
-function belongsToProvider(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
-    return machine.pluginId === target.config.plugin && machine.providerId === target.provider.id;
-}
-
-/**
- * Whether a machine was started with the runner's current provider settings. One started before the administrator
- * changed them (another server type or location) finishes its runs but takes no new ones, and is retired once free.
- */
-function hasCurrentSettings(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
-    return sameProviderSettings(machine.settings, target.config.settings);
-}
-
-/** Machines of the runner's current service and settings: the ones that take new runs and count as warm. */
-function current(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
-    return belongsToProvider(machine, target) && hasCurrentSettings(machine, target);
-}
 
 export class RunnerProviderController {
     readonly store: ProviderMachineStore;
@@ -165,7 +148,7 @@ export class RunnerProviderController {
                 // A configuration change can precede the next pass: only claim connected machines of the
                 // current service and settings, even while the old service or settings drain.
                 const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs,
-                    async machine => current(machine, target) && runnerConnected(this.deps, machine));
+                    async machine => isCurrentMachine(machine, target) && runnerConnected(this.deps, machine));
                 if (claimed) return { ...claimed, waitedMs: this.now() - started };
                 this.kick();
                 // Until a machine of the runner becomes ready, the poll interval passes or the signal aborts.
@@ -336,7 +319,7 @@ export class RunnerProviderController {
         if (now - machine.idleSince < target.config.idleMs) return;
         // `minWarm` keeps host machines only: an ephemeral machine never used goes once idle.
         if (machine.mode === 'host') {
-            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying' && current(m, target));
+            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying' && isCurrentMachine(m, target));
             if (live.length <= target.config.minWarm) return;
         }
         // A run may have claimed it since the reads above: only a machine still idle and unused, with no live claim, is destroyed.
@@ -349,15 +332,9 @@ export class RunnerProviderController {
         const runner = target.definition.id;
         if (!this.availabilityOf(runner).usable) return;
         // Machines with outdated settings hold their slots until retired, but take no new runs and are not warm.
-        const live = (await this.store.live(runner)).filter(m => m.state !== 'destroying' && current(m, target));
+        const live = (await this.store.live(runner)).filter(m => m.state !== 'destroying' && isCurrentMachine(m, target));
         const claims = await this.store.claimCounts(live.map(m => m.provisioningId), this.lapseMs);
-        // Room on machines that are up, and on those still coming up.
-        const room = live.reduce((sum, machine) => {
-            // A ready machine whose runner is disconnected takes no runs: a replacement is started instead.
-            if (machine.state === 'ready' && this.liveness.disconnected(machine.provisioningId)) return sum;
-            if (machine.state === 'ready') return sum + (machine.mode === 'ephemeral' ? (machine.runId ? 0 : 1) : Math.max(0, target.runsPerMachine - (claims.get(machine.provisioningId) ?? 0)));
-            return sum + target.runsPerMachine;
-        }, 0);
+        const room = freeRoom(live, target, claims, id => this.liveness.disconnected(id));
         const shortfall = Math.max(0, this.waiting(runner) - room);
         const wanted = Math.max(Math.ceil(shortfall / target.runsPerMachine), target.provider.mode === 'host' ? target.config.minWarm - live.length : 0);
         for (let i = 0; i < wanted; i++) {
