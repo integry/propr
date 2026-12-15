@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, mock, test } from 'node:test';
+import { loginDatabase, readLoginDatabase } from './fixtures/openCodeLogin.js';
 
 type Call = { command: string; args: string[]; options: Record<string, any> };
 const calls: Call[] = [];
@@ -42,7 +43,7 @@ delete process.env.PROPR_MANAGED_LOGS;
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 let storeCounter = 0;
-function makeStore(files: Record<string, string>, modes: Record<string, number> = {}): string {
+function makeStore(files: Record<string, string | Buffer>, modes: Record<string, number> = {}): string {
     const root = path.join(scratch, `store-${storeCounter++}`);
     for (const [relative, content] of Object.entries(files)) {
         const target = path.join(root, relative);
@@ -470,7 +471,7 @@ test('transport-neutral API: a runtime without host mounts exchanges file lists'
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'remote-locks') } });
     const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
     assert.deepEqual(bundle.stores[0].files.map(file => file.path).sort(), ['account.json', 'auth.json']);
-    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json', 'opencode.db']);
+    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
     const results = await broker.commit(bundle, [
         { storeId: 'opencode-data', path: 'auth.json', content: Buffer.from('opencode-v2'), mtimeMs: Date.now() + 5_000 },
         { storeId: 'opencode-data', path: 'account.json', content: Buffer.from('acct'), mtimeMs: Date.now() },
@@ -483,15 +484,34 @@ test('transport-neutral API: a runtime without host mounts exchanges file lists'
 });
 
 test('an OpenCode 2 login database reaches the run and its refresh is written back', async () => {
-    const root = makeStore({ 'opencode.db': 'compact-login-v1', 'storage/x': 'state' });
+    const { mergeOpenCodeLogin } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
+    const token = (version: number) => JSON.stringify({
+        type: 'oauth', access: 'fixture-access-' + version, refresh: 'fixture-refresh-' + version, expires: Date.now() + version * 60_000,
+    });
+    const original = mergeOpenCodeLogin(loginDatabase('example', { value: token(1) }));
+    const refresh = token(2);
+    const returned = mergeOpenCodeLogin(loginDatabase('example', { value: refresh }));
+    const root = makeStore({ 'opencode.db': original, 'storage/x': 'state' });
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-locks') } });
     const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
     assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['opencode.db']);
     const results = await broker.commit(bundle, [
-        { storeId: 'opencode-data', path: 'opencode.db', content: Buffer.from('compact-login-v2'), mtimeMs: Date.now() + 5_000 },
+        { storeId: 'opencode-data', path: 'opencode.db', content: returned, mtimeMs: Date.now() + 5_000 },
     ]);
     assert.deepEqual(results.map(result => [result.path, result.outcome]), [['opencode.db', 'written']]);
-    assert.equal(fs.readFileSync(path.join(root, 'opencode.db'), 'utf8'), 'compact-login-v2');
+    const saved = fs.readFileSync(path.join(root, 'opencode.db'));
+    assert.deepEqual(readLoginDatabase(saved, 'SELECT value FROM credential'), [{ value: refresh }]);
+});
+
+test('a small personal database is not a login snapshot or a write-back target', async () => {
+    const original = loginDatabase('example', { extraSql: "INSERT INTO session_v2 VALUES ('history')" });
+    const root = makeStore({ 'opencode.db': original });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-personal-locks') } });
+    const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
+    assert.deepEqual(bundle.stores[0].files, []);
+    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
+    await broker.commit(bundle, [{ storeId: 'opencode-data', path: 'opencode.db', content: loginDatabase('other'), mtimeMs: Date.now() }]);
+    assert.deepEqual(fs.readFileSync(path.join(root, 'opencode.db')), original);
 });
 
 test('a large OpenCode database (a user\'s own, with sessions) is left out of the run instead of failing it', async () => {

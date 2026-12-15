@@ -6,6 +6,7 @@ import {
     type PastedAgentCredentialStatus,
 } from '@propr/shared';
 import type { AgentType } from '../types.js';
+import { OPENCODE_CREDENTIAL_FIELDS, openCodeEntrySecret, openCodeLoginPresent } from './openCodeLoginDatabase.js';
 import { isLoginCredentialEntry, providerCredentialManifest, type CredentialStoreKind } from './providerManifests.js';
 
 /**
@@ -100,28 +101,6 @@ function validateCodexAuth(auth: JsonObject): void {
     if (!hasKey && !hasTokens) {
         throw new PastedCredentialError('auth.json has neither an OPENAI_API_KEY nor ChatGPT login tokens. Copy ~/.codex/auth.json after `codex login`.');
     }
-}
-
-/**
- * The fields that hold the credential of each OpenCode authentication type
- * (`opencode auth login` writes `api` keys, `oauth` tokens and `wellknown`
- * key/token pairs). An entry is usable when one of them is a non-empty string.
- */
-const OPENCODE_CREDENTIAL_FIELDS: Record<string, readonly string[]> = {
-    api: ['key'],
-    oauth: ['refresh', 'access'],
-    wellknown: ['key', 'token'],
-};
-
-/** The credential an OpenCode auth.json entry holds, or undefined when it holds none of its type's credential fields. */
-function openCodeEntrySecret(entry: unknown): string | undefined {
-    if (!isObject(entry) || typeof entry.type !== 'string') return undefined;
-    const fields = Object.hasOwn(OPENCODE_CREDENTIAL_FIELDS, entry.type) ? OPENCODE_CREDENTIAL_FIELDS[entry.type] : [];
-    for (const field of fields) {
-        const value = entry[field];
-        if (typeof value === 'string' && value.trim()) return value;
-    }
-    return undefined;
 }
 
 function validateOpenCodeAuth(auth: JsonObject): void {
@@ -295,5 +274,9 @@ export function storedLoginPresent(provider: AgentType, read: CredentialFileRead
     const pastedPaths = new Set(pastedAgentCredentialDefinitions(provider).map(definition => `${definition.store}:${definition.path}`));
     return (['config', 'data'] as const).some(store => (providerCredentialManifest(provider, store)?.entries ?? [])
         .filter(entry => isLoginCredentialEntry(entry) && !pastedPaths.has(`${store}:${entry.path}`))
-        .some(entry => (read(store, entry.path)?.length ?? 0) > 0));
+        .some(entry => {
+            const content = read(store, entry.path);
+            if (provider === 'opencode' && entry.path === 'opencode.db') return openCodeLoginPresent(content);
+            return !!content?.length;
+        }));
 }

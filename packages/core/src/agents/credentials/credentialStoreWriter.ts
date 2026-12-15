@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CredentialBrokerError, lstatInside, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from './broker.js';
+import { assertOpenCodeLoginUnchanged, CredentialBrokerError, lstatInside, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from './broker.js';
 import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
@@ -27,6 +27,8 @@ export interface CredentialStoreWrite {
     path: string;
     /** New content; `null` removes the file. */
     content: Buffer | null;
+    /** A login snapshot must not replace a database changed outside the store lock. Null requires a new file. */
+    expectedOpenCodeDatabase?: Buffer | null;
 }
 
 export interface CredentialStoreWriterOptions {
@@ -133,7 +135,12 @@ function publishWrite(canonical: string, write: CredentialStoreWrite, lease: Cre
         throw error;
     }
     fs.closeSync(fd);
-    try { fs.renameSync(temporary, target); }
+    try {
+        if (write.expectedOpenCodeDatabase !== undefined) assertOpenCodeLoginUnchanged(canonical, write.expectedOpenCodeDatabase);
+        // link is create-only. The lease removes the temporary name on release.
+        if (write.expectedOpenCodeDatabase === null) fs.linkSync(temporary, target);
+        else fs.renameSync(temporary, target);
+    }
     catch (error) {
         fs.rmSync(temporary, { force: true });
         throw error;

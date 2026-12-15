@@ -17,6 +17,8 @@ import {
   getStoredPiProviders,
   isLoginCredentialEntry,
   loadSettings,
+  mergeOpenCodeLogin,
+  openCodeDatabaseInUse,
   PastedCredentialError,
   providerCredentialManifest,
   readAgentAuthFailure,
@@ -188,6 +190,20 @@ export function loginCredentialPaths(agent: AgentConfig): { store: CredentialSto
     .map(entry => ({ store, path: entry.path })));
 }
 
+/** Called under the store lease. Do not copy raw remote SQLite state into a user's directory. */
+function openCodeLoginWrites(root: string, writes: readonly ReturnedLoginFile[]): CredentialStoreWrite[] {
+  const database = writes.find(file => file.path === 'opencode.db');
+  if (!database) return [...writes];
+  const refusal = 'Existing OpenCode store left unchanged. Sign in locally with opencode auth login, or use a new managed agent.';
+  let current;
+  try { current = readCredentialStoreFile(root, 'opencode.db'); }
+  catch { throw new AgentCredentialInputError(refusal); }
+  if (openCodeDatabaseInUse(root) || (!current && strictRead(root, 'auth.json')?.length)) throw new AgentCredentialInputError(refusal);
+  // A 2.x login is authoritative. Never also replace independent auth.json or account.json files.
+  const content = mergeOpenCodeLogin(database.content, current);
+  return [{ path: 'opencode.db', content, expectedOpenCodeDatabase: current ?? null }];
+}
+
 /**
  * Store the files an interactive login on a remote runtime produced. Paths
  * outside the manifest's login files are refused. `signal` (the login
@@ -204,18 +220,22 @@ export async function storeReturnedLoginFiles(
 ): Promise<number> {
   const allowed = new Set(loginCredentialPaths(agent).map(entry => `${entry.store}:${entry.path}`));
   const stores = resolveAgentCredentialStores(agent);
+  for (const file of files) {
+    if (!allowed.has(`${file.store}:${file.path}`)) throw new AgentCredentialInputError(`Unexpected login file ${file.path}`);
+  }
+  const database = agent.type === 'opencode' && files.find(file => file.store === 'data' && file.path === 'opencode.db');
+  const loginFiles = database ? [database] : files;
   let written = 0;
   for (const store of ['config', 'data'] as const) {
-    const writes = files.filter(file => file.store === store);
+    const writes = loginFiles.filter(file => file.store === store);
     if (writes.length === 0) continue;
-    for (const file of writes) {
-      if (!allowed.has(`${store}:${file.path}`)) throw new AgentCredentialInputError(`Unexpected login file ${file.path}`);
-    }
     const root = storeRoot(stores, store);
     prepareStore(agent, root);
     const loginWrites: CredentialStoreWrite[] = writes.map(file => ({ path: file.path, content: file.content }));
     try {
-      await writeCredentialStoreFiles(root, () => [...loginWrites, ...pastedAuthenticationCleanup(agent, store, root)], { signal });
+      await writeCredentialStoreFiles(root, () => database
+        ? openCodeLoginWrites(root, writes)
+        : [...loginWrites, ...pastedAuthenticationCleanup(agent, store, root)], { signal });
     } catch (error) {
       if (error instanceof PastedCredentialError) throw new AgentCredentialInputError(error.message);
       throw error;

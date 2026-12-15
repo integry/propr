@@ -9,9 +9,10 @@ import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import {
   closeConnection, CredentialBroker, credentialRunRoot, FlyMachinesRuntime, shutdownQueue, withCredentialStoreLock, type AgentConfig,
 } from '@propr/core';
+import { loginDatabase, readLoginDatabase } from '../../../test/fixtures/openCodeLogin.js';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import {
-  clearAgentPastedCredential, readAgentCredentialStatus, resolveAgentCredentialStores, setAgentPastedCredential,
+  clearAgentPastedCredential, readAgentCredentialStatus, resolveAgentCredentialStores, setAgentPastedCredential, storeReturnedLoginFiles,
 } from '../services/agentCredentialStore.js';
 import { AgentLoginSessionManager, type AgentLoginSessionSnapshot } from '../services/agentLoginSessionManager.js';
 
@@ -122,10 +123,10 @@ describe('operator credential changes while a run is active', () => {
 
 type MachinesApi = NonNullable<ConstructorParameters<typeof FlyMachinesRuntime>[0]>;
 
-const b64 = (value: string) => Buffer.from(value).toString('base64');
+const b64 = (value: string | Buffer) => Buffer.from(value).toString('base64');
 
 /** A Machines API whose login Machine prompts, takes one input, exits 0 and serves `files`. */
-function fakeMachines(files: Record<string, string>) {
+function fakeMachines(files: Record<string, string | Buffer>) {
   const calls = { created: [] as string[], destroyed: [] as string[] };
   let exited = false;
   let prompted = false;
@@ -199,7 +200,7 @@ describe('OpenCode 2 interactive login on Fly Machines', () => {
   test('compacts the login database on the Machine and stores it as the data-store login', async () => {
     const opencode = agent('opencode');
     // OpenCode 2 writes no auth.json: the login is a row of opencode.db (compacted by the login command).
-    const database = 'SQLite format 3\u0000compact credential store';
+    const database = loginDatabase('example', { extraSql: 'CREATE TABLE local_only (id TEXT)' });
     const { api, calls } = fakeMachines({ '/home/node/.local/share/opencode/opencode.db': database });
     const runtime = new FlyMachinesRuntime(api, {
       PROPR_FLY_API_TOKEN: 'fly-token-value', PROPR_FLY_APP: `opencode2-login-${Date.now()}`, PROPR_FLY_IMAGE: 'registry.fly.io/agents:bundle',
@@ -217,9 +218,63 @@ describe('OpenCode 2 interactive login on Fly Machines', () => {
       manager.write('fly-opencode2', 'alice', '\r');
       const done = await until(manager, 'fly-opencode2', session => session.status !== 'running');
       assert.equal(done.status, 'succeeded', done.error);
-      assert.equal(fs.readFileSync(path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db'), 'utf8'), database);
+      const saved = fs.readFileSync(path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db'));
+      assert.deepEqual(readLoginDatabase(saved, 'SELECT integration_id FROM credential'), [{ integration_id: 'example' }]);
+      assert.deepEqual(readLoginDatabase(saved, "SELECT name FROM sqlite_master WHERE name='local_only'"), []);
+      assert.equal(readAgentCredentialStatus(opencode).loginPresent, true);
     } finally {
       await manager.close();
+    }
+  });
+});
+
+describe('OpenCode 2 login storage', () => {
+  const agentDb = (content: Buffer) => ({ store: 'data' as const, path: 'opencode.db', content });
+
+  test('later provider logins preserve all unrelated providers in the managed snapshot', async () => {
+    const opencode = agent('opencode');
+    for (const provider of ['first', 'second', 'first']) {
+      assert.equal(await storeReturnedLoginFiles(opencode, [agentDb(loginDatabase(provider))]), 1);
+    }
+    const saved = fs.readFileSync(path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db'));
+    assert.deepEqual(readLoginDatabase(saved, 'SELECT integration_id FROM credential ORDER BY integration_id'),
+      [{ integration_id: 'first' }, { integration_id: 'second' }]);
+  });
+
+  test('an existing user database is left byte-for-byte unchanged, including auxiliary files', async () => {
+    const opencode = agent('opencode');
+    const root = resolveAgentCredentialStores(opencode).data!;
+    fs.mkdirSync(root, { recursive: true });
+    const target = path.join(root, 'opencode.db');
+    const original = loginDatabase('other', { extraSql: "INSERT INTO session_v2 VALUES ('history')" });
+    fs.writeFileSync(target, original);
+    await assert.rejects(storeReturnedLoginFiles(opencode, [
+      { store: 'data', path: 'account.json', content: Buffer.from('{}') },
+      agentDb(loginDatabase()),
+    ]), /left unchanged.*opencode auth login/);
+    assert.deepEqual(fs.readFileSync(target), original);
+    assert.equal(fs.existsSync(path.join(root, 'account.json')), false);
+  });
+
+  test('an active SQLite journal blocks replacement of a managed snapshot', async () => {
+    const opencode = agent('opencode');
+    const target = path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db');
+    await storeReturnedLoginFiles(opencode, [agentDb(loginDatabase('first'))]);
+    const original = fs.readFileSync(target);
+    fs.writeFileSync(target + '-wal', 'synthetic journal');
+    await assert.rejects(storeReturnedLoginFiles(opencode, [agentDb(loginDatabase('second'))]), /left unchanged/);
+    assert.deepEqual(fs.readFileSync(target), original);
+  });
+
+  test('empty, invalid, and credential-free databases neither persist nor count as a login', async () => {
+    const opencode = agent('opencode');
+    const target = path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db');
+    for (const content of [Buffer.from('not a database'), loginDatabase('example', { empty: true }), loginDatabase('example', { value: '{}' })]) {
+      await assert.rejects(storeReturnedLoginFiles(opencode, [agentDb(content)]), /no usable login/);
+      assert.equal(fs.existsSync(target), false);
+      fs.writeFileSync(target, content);
+      assert.equal(readAgentCredentialStatus(opencode).loginPresent, false);
+      fs.unlinkSync(target);
     }
   });
 });
