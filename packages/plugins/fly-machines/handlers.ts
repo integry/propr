@@ -29,4 +29,4 @@ export const destroy = definePluginHandler<PluginRunnerDestroyInput, void>((inpu
 
 export const list = definePluginHandler<PluginRunnerListInput, PluginRunnerListResult>((input, ctx) => listMachines(input, ctx));
 
-export const price = definePluginHandler<PluginRunnerPriceInput, PluginRunnerPriceResult | null>(input => machinePrice(input));
+export const price = definePluginHandler<PluginRunnerPriceInput, PluginRunnerPriceResult | null>(async input => machinePrice(input));
