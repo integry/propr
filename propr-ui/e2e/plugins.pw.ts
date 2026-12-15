@@ -221,3 +221,31 @@ test('uses available catalog width and stacks complete plugin cards on phones', 
   await expect(cards.first().getByTestId('plugin-state')).toHaveText('Needs connection');
   await capture(page, 'plugins-catalog-narrow');
 });
+
+test('keyboard focus stays on Enable when the last plugin setup step collapses', async ({ page }) => {
+  const state: State = {
+    installed: true, enabled: false, token: true, oauth: true, repositories: null,
+    refuseUninstall: false, settings: { ...DEFAULTS },
+  };
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installFixture(page, state);
+  await page.goto('/plugins/example-pack');
+
+  const enable = step(page, 'Enable');
+  const toggle = enable.getByRole('button', { name: /^4\. Enable/ });
+  const control = enable.getByRole('checkbox', { name: /Turn the plugin on/ });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await control.focus();
+  await expect(control).toBeFocused();
+  await page.keyboard.press('Space');
+
+  await expect(page.getByTestId('plugin-next-step')).toHaveText(/^Set up\./);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused({ timeout: 1_000 });
+
+  // Keyboard users can reopen the step immediately instead of restarting at the page top.
+  await page.keyboard.press('Enter');
+  await expect(control).toBeChecked();
+  await page.keyboard.press('Tab');
+  await expect(control).toBeFocused();
+});

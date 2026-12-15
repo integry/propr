@@ -30,7 +30,8 @@ const focusStep = (number: number) => document.getElementById(pluginStepToggleId
 
 /**
  * Which steps are expanded: by default only the first step still to do; a step the administrator opens or closes
- * keeps that choice. When the current step moves on and focus was lost with the collapsed step, it moves to the new one.
+ * keeps that choice. When a step collapses and takes focus with it, move focus to the next step or keep it on
+ * the completed step's heading if setup is finished.
  */
 function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
   const [chosen, setChosen] = useState<Partial<Record<PluginStepKey, boolean>>>({});
@@ -45,16 +46,35 @@ function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
     setChosen(values => ({ ...values, [step.key]: true }));
     setTimeout(() => focusStep(step.number), 0);
   }, []);
+  // The pending mutation can disable the focused control before collapsing its panel, leaving body focused by the time the effect runs.
+  const lastFocusedPanel = useRef<string | null>(null);
+  useEffect(() => {
+    const rememberPanel = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLElement) || event.target === document.body) return;
+      lastFocusedPanel.current = event.target.closest('[id^="plugin-step-"][id$="-body"]')?.id ?? null;
+    };
+    document.addEventListener('focusin', rememberPanel);
+    return () => document.removeEventListener('focusin', rememberPanel);
+  }, []);
   // Undefined until the plugin is read: the first current step of a page load takes no focus.
   const currentNumber = view ? current?.number ?? null : undefined;
   const previous = useRef(currentNumber);
   useEffect(() => {
-    if (previous.current === currentNumber) return;
-    const first = previous.current === undefined;
+    const previousNumber = previous.current;
+    if (previousNumber === currentNumber) return;
     previous.current = currentNumber;
-    if (first) return;
+    if (previousNumber === undefined) return;
     const active = document.activeElement;
-    if (typeof currentNumber === 'number' && (!active || active === document.body || active.closest('[hidden]'))) focusStep(currentNumber);
+    if (active && active !== document.body && !active.closest('[hidden]')) return;
+    if (typeof currentNumber === 'number') {
+      focusStep(currentNumber);
+      return;
+    }
+    if (currentNumber !== null || typeof previousNumber !== 'number') return;
+    const completed = document.getElementById(pluginStepToggleId(previousNumber));
+    const panelId = completed?.getAttribute('aria-controls');
+    // Do not move focus on a background completion, or away from a step the administrator chose to leave open.
+    if (panelId && lastFocusedPanel.current === panelId && document.getElementById(panelId)?.hidden) completed?.focus();
   }, [currentNumber]);
   const byKey = Object.fromEntries(steps.map(step => [step.key, display(step)])) as Record<PluginStepKey, PluginStepDisplay>;
   return { steps, current, byKey, open };

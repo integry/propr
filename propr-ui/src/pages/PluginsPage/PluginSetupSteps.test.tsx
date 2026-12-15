@@ -86,6 +86,34 @@ describe('Plugin setup steps', () => {
     expect(toggle('Enable')).toHaveFocus();
   });
 
+  it('returns lost focus to the finished Enable toggle when there is no next step', async () => {
+    await open(exampleAt('connected'), /Example pack/);
+    const control = within(step('Enable')).getByRole('checkbox', { name: /Turn the plugin on/ });
+    control.focus();
+    expect(control).toHaveFocus();
+    vi.mocked(setPluginEnabled).mockResolvedValueOnce({ plugin: exampleAt('enabled') });
+
+    await act(async () => { fireEvent.click(control); control.blur(); });
+    expect(screen.getByTestId('plugin-next-step')).toHaveTextContent(/^Set up\./);
+    expect(toggle('Enable')).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle('Enable')).toHaveFocus();
+  });
+
+  it('keeps focus outside the wizard when a pending Enable action finishes', async () => {
+    await open(exampleAt('connected'), /Example pack/);
+    let resolveEnable: (value: { plugin: PluginView }) => void = () => {};
+    vi.mocked(setPluginEnabled).mockImplementationOnce(() => new Promise(resolve => { resolveEnable = resolve; }));
+    const control = within(step('Enable')).getByRole('checkbox', { name: /Turn the plugin on/ });
+    control.focus();
+    fireEvent.click(control);
+
+    const back = screen.getByRole('link', { name: 'All plugins' });
+    back.focus();
+    await act(async () => { resolveEnable({ plugin: exampleAt('enabled') }); });
+    expect(toggle('Enable')).toHaveAttribute('aria-expanded', 'false');
+    expect(back).toHaveFocus();
+  });
+
   it('shows Enabled once: in the header badge, not again in the Enable step', async () => {
     await open(exampleAt('enabled'), /Example pack/);
     // Every step is done, so every step starts collapsed.
