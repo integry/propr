@@ -1,4 +1,4 @@
-import { PlanImportInputError, PlannerTextSourceError } from './planningErrors.js';
+import { PlanImportInputError, PlannerTextSourceError, PlanRunRefusedError } from './planningErrors.js';
 
 const RESTRICTED_PLANNER_FAILURE = 'Plan generation failed. Detailed diagnostics are available in server logs.';
 const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> = [
@@ -10,13 +10,23 @@ const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> 
 
 /**
  * The failure summary a plan's generation trace (and anything shown to its owner) may carry: the
- * message of an import input error, else a class of failure, never the raw error (it can name
- * paths, hosts or credentials). The details stay in the server logs.
+ * message of an import input error or of a run no listed runner could run (it names the runners
+ * and why, so the operator can list one that can), else a class of failure, never the raw error
+ * (it can name paths, hosts or credentials). The details stay in the server logs.
  */
 export function getSafePlannerFailureMessage(error: unknown): string {
   if (error instanceof PlanImportInputError || error instanceof PlannerTextSourceError) return error.message;
+  const refused = refusalOf(error);
+  if (refused) return refused.message;
   const detail = error instanceof Error ? error.message.trim() : '';
   if (!detail) return RESTRICTED_PLANNER_FAILURE;
   return SAFE_PLANNER_FAILURE_CLASSES.find(({ pattern }) => pattern.test(detail))?.summary
     ?? RESTRICTED_PLANNER_FAILURE;
+}
+
+/** The run refusal in `error` or its causes, by name as well: a duplicated module's class is a different one. */
+function refusalOf(error: unknown, depth = 0): Error | undefined {
+  if (!(error instanceof Error) || depth > 5) return undefined;
+  if (error instanceof PlanRunRefusedError || error.name === 'PlanRunRefusedError') return error;
+  return refusalOf((error as { cause?: unknown }).cause, depth + 1);
 }

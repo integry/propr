@@ -618,4 +618,26 @@ describe('file-based plan generation', () => {
     }), /Plan generation did not produce a valid plan: task 1 \(tasks\/001\.json\) has no non-empty "body"/);
     assert.equal(runLightweightLLMAnalysis.mock.callCount(), 1, 'an invalid plan is not regenerated as a reply');
   });
+
+  test('the plan agent runs with its workspace bind-mounted on the instance; a run no listed runner can take fails with its reason, not a reply fallback', async () => {
+    // Live on #4098: Codex listing only a Fly Machines provider runner reached the clone transport, which
+    // can never return plan.md or the task files, and the owner saw only "Detailed diagnostics are in server logs".
+    const { applyHostWorkspaceRequirement } = await import('../packages/core/src/agents/runtime/hostWorkspaceRequirement.js');
+    const { getSafePlannerFailureMessage } = await import('../packages/core/src/services/planning/plannerFailureMessage.js');
+    const spec = { workspace: { hostPath: '/w', containerPath: '/w', readOnly: false } } as never;
+    const seen: unknown[] = [];
+    const refusal = 'Agent runner "flym4" cannot run codex-issue-0-abc: it needs a workspace bind-mounted on the instance (plan generation), which only the instance\'s Docker runner provides';
+    const refused = fakeAgent(() => { seen.push(applyHostWorkspaceRequirement(spec)); }, { success: false, error: refusal, errorCode: 'AGENT_RUNTIME_CAPABILITY_UNSUPPORTED' });
+    const failure = await callLLMForPlan({
+      ...baseOptions, runId: 'run-refused', fullContext: 'Generate a plan', worktreePath: '/tmp/worktree', tokenLimit: 100_000,
+      repairModel: 'codex:gpt', granularity: 'balanced', routingSession: refused.session as never,
+    }).then(() => undefined, (error: Error) => error);
+    assert.equal((failure as Error)?.name, 'PlanRunRefusedError');
+    assert.equal(getSafePlannerFailureMessage(failure), `Plan generation could not run: ${refusal}`);
+    assert.equal(runLightweightLLMAnalysis.mock.callCount(), 0, 'a refused run is not retried as a reply');
+    assert.deepEqual((seen[0] as { workspace: unknown }).workspace, { hostPath: '/w', containerPath: '/w', readOnly: false, mode: 'bind', hostWorkspaceFor: 'plan generation' });
+    // Outside the plan agent nothing changes, and other failures stay hidden.
+    assert.equal(applyHostWorkspaceRequirement(spec), spec);
+    assert.equal(getSafePlannerFailureMessage(new Error('/srv/secret path exploded')), 'Plan generation failed. Detailed diagnostics are available in server logs.');
+  });
 });
