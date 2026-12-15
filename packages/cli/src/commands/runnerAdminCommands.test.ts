@@ -10,7 +10,7 @@ import { createRunnerCommand } from "./runnerCommands.js";
 import {
   RUNNER_LIST_HEADERS, addRunnerAdminCommands, buildProviderRunnerRequest, buildRunnerRate, coerceSettingValue, formatRunnerRow, formatRunnerTable,
   buildProviderSettingsRequest, parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke,
-  runRunnerSet, runRunnerToken,
+  runRunnerSet, runRunnerToken, type RunnerSetOptions,
 } from "./runnerAdminCommands.js";
 
 const NOW = Date.parse("2026-12-13T12:00:00.000Z");
@@ -296,14 +296,15 @@ test("runner set --unset clears a provider setting; the same settings change not
 });
 
 test("runner set refuses built-in, remote and unknown runners and an empty change before sending anything", async () => {
-  for (const [id, options, message] of [
+  const cases: Array<[string, RunnerSetOptions, RegExp]> = [
     ["docker", { maxMachines: "2" }, /Runner docker is built in and configured from the environment/],
     ["mac-mini", { maxMachines: "2" }, /Runner mac-mini is a remote runner: only a provider-backed runner has settings to edit\. Use 'propr runner limit' or 'propr runner rate'/],
     ["hetzner", {}, /give at least one setting to change/],
     ["hetzner", { maxMachines: "0" }, /--max-machines must be an integer of at least 1/],
     ["hetzner", { setting: ["novalue"] }, /--setting must be key=value/],
     ["nope", { maxMachines: "2" }, /No runner nope\. Run 'propr runner list'/],
-  ] as const) {
+  ];
+  for (const [id, options, message] of cases) {
     const result = await capture(() => runRunnerSet(id, options, deps()));
     assert.equal(result.code, 1, id);
     assert.match(result.err[0], message, id);
