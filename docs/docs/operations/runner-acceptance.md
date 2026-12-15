@@ -263,8 +263,8 @@ propr runner list --json | jq '.runners[] | select(.id=="flyrun") | .machines'
    console, and the Runners page shows it destroyed.
 4. **Provider price.** On Hetzner Cloud, the run's compute cost shows source
    `provider_price`, at the server type's hourly price converted at USD per
-   EUR. Fly Machines has no price handler, so its run shows `rate_table` with a
-   `PROPR_COMPUTE_RATES` entry, or none. Record which.
+   EUR. On Fly Machines, it shows `provider_price` at Fly's list price of the
+   guest in its region (see the plugin page). Record both rates.
 5. **Deleted outside ProPR.** While a machine is ready, delete it in the
    provider's console (`hcloud server delete …` or `fly machine destroy --force …`).
    Within a few minutes the Runners page drops it. The next waiting run starts

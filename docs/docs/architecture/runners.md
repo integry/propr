@@ -347,8 +347,9 @@ in `costSource`:
 
 1. `runtime`: the runtime reported its own cost.
 2. `runner_rate`: the operator's rate on the definition (`propr runner rate`).
-3. `provider_price`: the provider plugin's `price` handler. Hetzner Cloud has
-   one; Fly Machines does not, because Fly's API publishes no prices.
+3. `provider_price`: the provider plugin's `price` handler. Hetzner Cloud
+   prices from its API; Fly Machines from Fly's published list prices built
+   into the plugin (its API returns none).
 4. `rate_table`: `PROPR_COMPUTE_RATES`, by runner id and then by kind.
 
 If none applies, the run is unpriced (`null`); ProPR never guesses a price.
