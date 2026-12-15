@@ -25,6 +25,7 @@ import {
     type RunnerToInstanceMessage,
 } from '@propr/shared';
 import logger from '../../../utils/logger.js';
+import { startupStep } from '../startupStep.js';
 
 type HelloMessage = Extract<RunnerToInstanceMessage, { type: 'hello' }>;
 
@@ -256,11 +257,14 @@ export class RemoteRunnerConnection {
         this.reconnectTimer.unref?.();
     }
 
-    /** Sends a request and settles with its response; rejects with a transport error when the channel drops first. */
-    async request<Op extends RunnerOperation>(request: RunnerRequestMap[Op]['request'], { timeoutMs }: { timeoutMs?: number } = {}): Promise<RunnerRequestMap[Op]['result']> {
-        const channel = await this.ensure();
+    /** An abort stops an unsent request, or abandons its reply; it does not undo an operation on the runner. */
+    async request<Op extends RunnerOperation>(
+        request: RunnerRequestMap[Op]['request'],
+        { timeoutMs, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
+    ): Promise<RunnerRequestMap[Op]['result']> {
+        const channel = await (signal ? startupStep(signal, () => this.ensure()) : this.ensure());
         const id = this.nextId++;
-        return new Promise((resolve, reject) => {
+        const send = () => new Promise<RunnerRequestMap[Op]['result']>((resolve, reject) => {
             const pending: PendingRequest = { resolve: resolve as (value: unknown) => void, reject };
             if (timeoutMs) {
                 pending.timer = setTimeout(() => {
@@ -272,6 +276,13 @@ export class RemoteRunnerConnection {
             this.pending.set(id, pending);
             channel.send({ type: 'request', id, request });
         });
+        try {
+            return await (signal ? startupStep(signal, send) : send());
+        } finally {
+            // Responses and transport errors normally clear this. An aborted or unsendable request cannot receive one.
+            clearTimeout(this.pending.get(id)?.timer);
+            this.pending.delete(id);
+        }
     }
 
     /** Registers a run before its start request, so none of its events is missed. */

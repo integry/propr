@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { RunnerRequest, RunnerRunEvent } from '../packages/shared/src/index.ts';
-import type { RunnerRunListener } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
+import { createInProcessRunnerChannelPair, RUNNER_PROTOCOL_VERSION, type InstanceSideChannel, type RunnerRequest, type RunnerRunEvent } from '../packages/shared/src/index.ts';
+import { RemoteRunnerConnection, type RunnerRunListener } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
 import {
     RunnerLoginUnsupportedError, runnerLoginScript, runnerLoginSpec, startRunnerLogin, type RunnerLoginContext,
 } from '../packages/core/src/agents/runtime/remote/remoteRunnerLogin.ts';
@@ -121,4 +121,84 @@ test('a refused start removes the run and releases the machine; cancelling stops
     assert.ok(next.requests.some(item => item.op === 'stop'));
     await login.close();
     await assert.rejects(login.exited, /closed/);
+});
+
+function delayedStart() {
+    const fake = fakeConnection();
+    const started = Promise.withResolvers<Extract<RunnerRequest, { op: 'start' }>>();
+    const reply = Promise.withResolvers<{ runId: string; container: string; leaseExpiresAt: number }>();
+    const delegate = fake.connection.request.bind(fake.connection);
+    (fake.connection as { request: unknown }).request = async (item: RunnerRequest) => {
+        if (item.op !== 'start') return delegate(item as never);
+        fake.requests.push(item);
+        started.resolve(item);
+        return reply.promise;
+    };
+    return { ...fake, started: started.promise, accept(runId: string) { reply.resolve({ runId, container: 'fixture', leaseExpiresAt: Date.now() + 3000 }); } };
+}
+
+test('the startup lease is renewed before the slow Start reply, and stops renewing on close', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 0 });
+    const fake = delayedStart();
+    let closed = 0;
+    const pending = startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE, leaseMs: 3000,
+        authorize: async () => {}, onClose: async () => { closed++; } }, request());
+    const start = await fake.started;
+    for (let second = 0; second < 4; second++) {
+        t.mock.timers.tick(1000);
+        await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(Date.now(), 4000, 'longer than the initial lease');
+    assert.deepEqual(fake.requests.filter(item => item.op === 'renew-lease'), Array.from({ length: 4 }, () =>
+        ({ op: 'renew-lease', runId: start.runId, leaseMs: 3000 })));
+    fake.accept(start.runId);
+    const login = await pending;
+    await Promise.all([login.close(), login.close()]);
+    t.mock.timers.tick(6000);
+    assert.equal(fake.requests.filter(item => item.op === 'renew-lease').length, 4);
+    assert.equal(fake.requests.filter(item => item.op === 'remove').length, 1);
+    assert.equal(closed, 1);
+});
+
+test('cancelling while a Start reply is pending removes and releases immediately, even if the reply arrives later', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const fake = delayedStart();
+    const abort = new AbortController();
+    let closed = 0;
+    const pending = startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE, leaseMs: 3000,
+        authorize: async () => {}, onClose: async () => { closed++; } }, request(abort.signal));
+    const refused = assert.rejects(pending, /fixture cancellation/);
+    const start = await fake.started;
+    abort.abort(new Error('fixture cancellation'));
+    await refused;
+    assert.deepEqual(fake.requests, fake.requests.slice(0, 2).concat({ op: 'remove', runId: start.runId }));
+    assert.equal(fake.listeners.size, 0);
+    assert.equal(closed, 1);
+    fake.accept(start.runId);
+    t.mock.timers.tick(6000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(fake.requests.map(item => item.op), ['capabilities', 'start', 'remove']);
+    assert.equal(closed, 1, 'a late Start reply does not reopen or clean up the session again');
+});
+
+test('a cancelled Start waiting for a handshake is not later sent on the shared runner connection', async t => {
+    const link = createInProcessRunnerChannelPair();
+    const available = Promise.withResolvers<InstanceSideChannel>();
+    const connection = new RemoteRunnerConnection({ runnerId: 'fixture', channel: () => available.promise });
+    t.after(() => connection.close());
+    const frames: RunnerRequest[] = [];
+    link.runner.onMessage(message => { if (message.type === 'request') frames.push(message.request); });
+    const abort = new AbortController();
+    const waiting = connection.request<'start'>({
+        op: 'start', runId: 'login-fixture', spec: runnerLoginSpec('login-fixture', IMAGE, request()),
+        files: [], interactiveStdin: true,
+    }, { signal: abort.signal });
+    abort.abort(new Error('fixture cancellation'));
+    await assert.rejects(waiting, /fixture cancellation/);
+    available.resolve(link.instance);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    link.runner.send({ type: 'hello', protocolVersion: RUNNER_PROTOCOL_VERSION, runnerId: 'fixture', runs: [], reaped: [] });
+    await connection.ensure();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(frames, [], 'a login cancelled before transport readiness has no late side effect');
 });

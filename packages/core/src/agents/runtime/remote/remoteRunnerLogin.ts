@@ -16,6 +16,7 @@ import {
     REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS, assertRemoteLoginPath, remoteLoginEnvironment, shellQuote,
     type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
+import { startupStep } from '../startupStep.js';
 import type { RemoteRunnerConnection } from './runnerConnection.js';
 
 /** PATH of the agent user in the agent image. */
@@ -87,9 +88,9 @@ export interface RunnerLoginContext {
 export async function startRunnerLogin(context: RunnerLoginContext, request: RemoteLoginRequest): Promise<RemoteLoginProcess> {
     const { connection, runnerId } = context;
     const leaseMs = context.leaseMs ?? RUNNER_LOGIN_LEASE_MS;
-    request.signal.throwIfAborted();
-    await connection.ensure();
-    const capabilities = await connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 30_000 });
+    const { signal } = request;
+    await startupStep(signal, () => connection.ensure());
+    const capabilities = await connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 30_000, signal });
     if (capabilities.interactiveStdin !== true) {
         throw new RunnerLoginUnsupportedError(`Runner ${runnerId} cannot run an interactive login: its \`propr runner\` is older than this instance. `
             + 'Update the runner (for a provider-backed runner, its agent image), or use "Paste a key or token" instead.');
@@ -124,41 +125,64 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
     });
 
     let closed: Promise<void> | undefined;
+    let dispatched = false;
+    let accepted = false;
+    let stopping = false;
+    let renewing = false;
+    const renewal = new AbortController();
     const timers: { renew?: NodeJS.Timeout; limit?: NodeJS.Timeout } = {};
     const stop = () => {
-        if (done) return;
-        void connection.request<'stop'>({ op: 'stop', runId, signal: 'SIGTERM', timeoutMs: 5_000 }, { timeoutMs: 60_000 }).catch(() => undefined);
+        if (done || closed || stopping) return;
+        stopping = true;
+        void connection.request<'stop'>({ op: 'stop', runId, signal: 'SIGTERM', timeoutMs: 5_000 }, { timeoutMs: 60_000 })
+            .catch(() => { stopping = false; });
     };
-    const close = () => closed ??= (async () => {
+    const onAbort = () => {
+        if (accepted) stop();
+        else void close().catch(() => undefined);
+    };
+    const close = () => closed ??= Promise.resolve().then(async () => {
         clearInterval(timers.renew);
         clearTimeout(timers.limit);
-        request.signal.removeEventListener('abort', stop);
-        await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 }).catch(() => undefined);
+        renewal.abort();
+        signal.removeEventListener('abort', onAbort);
+        if (dispatched) {
+            // Remove, not Stop, cancels a registered run that has not finished starting.
+            const cleanup = AbortSignal.timeout(60_000);
+            await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal: cleanup }).catch(() => undefined);
+        }
         connection.unregister(runId);
         finish(new Error('The login was closed'));
         await context.onClose?.();
-    })();
+    });
 
     try {
         await context.authorize(runId, connection.hello?.ephemeral === true);
-        request.signal.throwIfAborted();
+        signal.throwIfAborted();
         request.onProgress?.(`Starting the login on runner ${runnerId}…`);
-        await connection.request<'start'>({
-            op: 'start', runId, spec: runnerLoginSpec(runId, context.image, request), files: [], leaseMs, interactiveStdin: true,
-        }, { timeoutMs: START_TIMEOUT_MS });
+        const spec = runnerLoginSpec(runId, context.image, request);
+        signal.throwIfAborted();
+        signal.addEventListener('abort', onAbort, { once: true });
+        dispatched = true;
+        // The lease starts when the runner receives Start, before an image pull or container creation.
+        timers.renew = setInterval(() => {
+            if (closed || renewing) return;
+            renewing = true;
+            void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000, signal: renewal.signal }).catch(() => undefined)
+                .finally(() => { renewing = false; });
+        }, Math.max(25, Math.floor(leaseMs / 3)));
+        timers.renew.unref?.();
+        await startupStep(signal, () => connection.request<'start'>({
+            op: 'start', runId, spec, files: [], leaseMs, interactiveStdin: true,
+        }, { timeoutMs: START_TIMEOUT_MS, signal }));
+        signal.throwIfAborted();
+        accepted = true;
     } catch (error) {
         await close();
         throw error;
     }
-    const renew = setInterval(() => {
-        void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).catch(() => undefined);
-    }, Math.max(1_000, Math.floor(leaseMs / 3)));
-    renew.unref?.();
-    const limit = setTimeout(stop, context.limitMs ?? RUNNER_LOGIN_LIMIT_MS);
-    limit.unref?.();
-    timers.renew = renew;
-    timers.limit = limit;
-    request.signal.addEventListener('abort', stop, { once: true });
+    timers.limit = setTimeout(stop, context.limitMs ?? RUNNER_LOGIN_LIMIT_MS);
+    timers.limit.unref?.();
 
     return {
         location: context.location ?? `runner ${runnerId}`,
