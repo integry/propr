@@ -383,7 +383,8 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     /**
      * Before a settled run's slot is reused: the runner confirms the run
      * removed, or, while it cannot be reached, the run's lease lapses (the
-     * runner removes a run whose lease lapsed on its own).
+     * runner removes a run whose lease lapsed on its own), unless the runner
+     * was revoked.
      */
     async confirmExecutionGone(handle: string): Promise<void> {
         const record = this.records.get(handle);
@@ -394,6 +395,13 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             return;
         } catch (error) {
             if (!record) throw error;
+            // A revoked runner gets no run again, and revocation fenced its holders: waiting for
+            // the lease to lapse would only hold the failed task open for the grace window.
+            if (await this.runnerRevoked(this.runnerId).catch(() => false)) {
+                logger.info({ runner: this.runnerId, run: handle }, 'Remote runner revoked; its run slot is released without waiting for the lease');
+                this.records.delete(handle);
+                return;
+            }
             const wait = record.leaseExpiresAt + this.leaseMarginMs - Date.now();
             logger.warn({ runner: this.runnerId, run: handle, waitMs: Math.max(0, wait), error: (error as Error).message },
                 'Remote runner unreachable; the run slot is released once the run lease lapses');

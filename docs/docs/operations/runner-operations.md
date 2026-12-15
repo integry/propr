@@ -217,8 +217,8 @@ Revocation is immediate:
 - The runner's state becomes `revoked`, and its session is closed in whichever
   API process holds it.
 - Every admission holder on the runner is fenced. A run in flight fails on the
-  instance, and its slot is released once the runner removes the run or its
-  lease lapses.
+  instance at once, with the revocation on its task timeline, and its slot is
+  released. The runner itself removes the run once its lease lapses.
 - The runner's reconnects are refused (close code 4403). The process keeps
   supervising its runs until their leases lapse and they are removed, then
   exits with code 78, or 0 under launchd. Its service manager does not restart

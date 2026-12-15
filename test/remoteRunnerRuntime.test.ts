@@ -680,6 +680,9 @@ test('a run on a revoked runner fails as soon as the connection drops, without w
     assert.ok(Date.now() - droppedAt < 5_000, 'the run failed at once, not after the grace window');
     assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'revoked'), 'the revocation is on the timeline');
     assert.ok(!h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'lost'));
+    // The slot is released at once too: the task is not held open for the runner's lease.
+    await h.runtime.admission.confirmExecutionGone!(await runIdOf(handle));
+    assert.ok(Date.now() - droppedAt < 5_000, 'the slot was released without waiting for the lease');
 });
 
 test('a dropped connection whose revocation check fails waits for the reconnect as before', async t => {
