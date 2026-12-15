@@ -2,7 +2,7 @@ import type { Knex } from 'knex';
 import {
   PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_CONNECTION_VALUE_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
-  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
+  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { DURABLE_ADMIN_REQUIRED } from '../extensions/extensionErrors.js';
@@ -14,6 +14,7 @@ import { discardOAuthConnectionsOf, oauthConnectionStates } from '../extensions/
 import { PluginContributions, oauthServersOf, pluginContributionViews, type PluginOAuthClient } from './pluginContributions.js';
 import { pluginTemplateIds } from './pluginTemplates.js';
 import { pluginSettingHostProblems } from './pluginSettingHosts.js';
+import { checkPluginConnection, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
@@ -140,10 +141,12 @@ export class PluginStore {
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;
     const snapshot = library ?? (await this.library.head()).snapshot;
     const ids = templateIds ?? pluginTemplateIds(await this.manifests());
+    const checks = row ? await storedConnectionChecks(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionCheckState>();
     const connections = [];
     for (const status of base.connections) {
       const servers = status.type === 'oauth' && row ? oauthServersOf(manifest, pluginId, snapshot, status.name) : [];
-      if (!servers.length) { connections.push(status); continue; }
+      const check = checks.get(status.name);
+      if (!servers.length) { connections.push(check ? { ...status, check } : status); continue; }
       const states = Object.values(await oauthConnectionStates(this.database, snapshot.instanceId, servers));
       const state: PluginConnectionState = states.every(s => s === 'connected') ? 'connected' : states.includes('needs_sign_in') ? 'needs_sign_in' : 'not_connected';
       connections.push({ ...status, state });
@@ -258,9 +261,22 @@ export class PluginStore {
     });
   }
 
-  /** Set (a string) or clear (`null`) a `token` or `signing_secret` connection. The value is sealed and never returned. */
-  async setConnection(actor: string, id: unknown, name: unknown, value: unknown): Promise<PluginView> {
+  /**
+   * Set (a string) or clear (`null`) a `token` or `signing_secret` connection. The value is sealed and never returned.
+   *
+   * A `token` whose manifest entry names a `check` handler is first verified
+   * against the service with the new value (`checkPluginConnection`): when
+   * the service clearly rejects it (the check says `refused`, typically HTTP
+   * 401 or 403) nothing is stored and the save is refused with the check's
+   * reason; when the check cannot tell (the service is unreachable, the
+   * check timed out or there is nothing to check against yet) the value is
+   * stored and the connection shows the check as `unverified` with its
+   * reason. The outcome is recorded in the `set_connection` audit event.
+   */
+  // eslint-disable-next-line max-params -- the actor, plugin, connection, value and check run options are explicit inputs
+  async setConnection(actor: string, id: unknown, name: unknown, value: unknown, checkOptions: PluginConnectionCheckOptions = {}): Promise<PluginView> {
     if (value !== null && (typeof value !== 'string' || !PLUGIN_CONNECTION_VALUE_PATTERN.test(value))) throw new PluginError(400, 'A connection secret is 1 to 4096 printable characters on one line, with no space before or after it');
+    const check = value === null ? null : await this.checkConnection(actor, id, name, value, checkOptions);
     return this.write(actor, id, async (trx, loaded, pluginId) => {
       const row = PluginStore.installed(loaded); const manifest = PluginStore.current(loaded);
       const connection = manifest.connections.find(c => c.name === name);
@@ -278,8 +294,33 @@ export class PluginStore {
       await trx('plugin_secrets').insert({ plugin_id: pluginId, connection_name: connection.name, sealed, set_by: actor, set_at: this.now() })
         .onConflict(['plugin_id', 'connection_name']).merge();
       await trx('plugin_installations').where({ plugin_id: pluginId }).update(this.touched(actor, loaded));
-      return { action: 'set_connection', detail: { connection: connection.name, type: connection.type } };
+      // A refused check never reaches here; its reason never holds the value (the check's run redacts it).
+      const checked = check && check.status !== 'refused' ? { check: { status: check.status, ...(check.reason ? { reason: check.reason } : {}) } } : {};
+      return { action: 'set_connection', detail: { connection: connection.name, type: connection.type, ...checked } };
     });
+  }
+
+  /**
+   * Verify a new token value with the connection's `check` handler before the
+   * write: outside the write transaction, as it waits on the service, and only
+   * for an administrator. Null when there is nothing to check (no such token
+   * connection, no check declared, or a value the write refuses anyway).
+   * Throws the refusal when the service rejected the value.
+   */
+  // eslint-disable-next-line max-params -- the actor, plugin, connection, value and run options are explicit inputs
+  private async checkConnection(actor: string, id: unknown, name: unknown, value: string, options: PluginConnectionCheckOptions): Promise<PluginConnectionCheckOutcome | null> {
+    const pluginId = PluginStore.pluginId(id);
+    const manifest = (await this.manifests()).find(m => m.id === pluginId);
+    const connection = manifest?.connections.find(c => c.name === name);
+    if (!manifest || connection?.type !== 'token' || !connection.check || pluginTokenProblem(connection, value)) return null;
+    await this.authorize(actor);
+    const row = await this.database('plugin_installations').where({ plugin_id: pluginId }).first() as PluginInstallationRow | undefined;
+    if (!row) return null;
+    const target = { pluginId, manifest, record: installationRecord(row) };
+    const check = await checkPluginConnection(this.database, target, connection.name, value, (plugin, other) => this.connectionSecret(plugin, other),
+      { catalog: this.catalog, environment: this.environment, ...options });
+    if (check?.status === 'refused') throw new PluginError(400, `The ${connection.label} was not saved: ${check.reason}`);
+    return check;
   }
 
   /**

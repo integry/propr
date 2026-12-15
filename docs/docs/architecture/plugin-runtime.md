@@ -89,6 +89,35 @@ so every `ctx.propr` call is refused. Nothing is recorded as a delivery. A faile
 run is a 409 carrying the redacted error; a result that is not
 `{ options: [{ value, label }] }` is a 502.
 
+`checkPluginConnection` (`packages/core/src/plugins/pluginConnectionCheck.ts`)
+calls it with `PluginConnectionCheckInput`
+(`{ kind: 'connection_check', connection, runners }`) when an administrator
+saves a `token` connection whose manifest entry names a `check` handler
+(`PluginStore.setConnection`, before its write transaction, as it waits on the
+service). The new value is not stored yet: the run's `connectionSecret` returns
+it for that connection (the others read their stored secrets), and it is also a
+secret input of the run, so it is redacted from the logs, error and result and
+refused by `ctx.state`. Like a setting options run it passes `allowDisabled` and
+grants no permission, and it is held to `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`
+(10 s) instead of the usual 30 s, as the save waits for it. `runners` lists the
+plugin's configured runners (`{ runner, provider, settings }`, read from the
+stored runner definitions) for a runner provider whose credential is scoped to
+something a runner setting names (a Fly deploy token belongs to one app);
+it is empty for other plugins.
+
+The outcome decides the save:
+
+| Check result | Save |
+| --- | --- |
+| `{ status: 'verified' }` | Stored; the connection shows Verified. |
+| `{ status: 'refused', reason }` | Refused (400) with `The <label> was not saved: <reason>`; nothing is stored. A check returns it only when the service clearly rejects the credential (HTTP 401 or 403). |
+| `{ status: 'unverified', reason }`, a failed run, a timeout or an unreadable result | Stored, and the connection shows "Saved, not verified" with the reason: a network blip never blocks saving. |
+
+The outcome (never the value) is recorded in the `set_connection` audit event
+as `check: { status, reason? }`; the connection's view (`PluginConnectionStatus.check`)
+reads it from the newest `set_connection` event of that connection, so it stays
+visible after a reload. A token saved before its plugin declared a check has none.
+
 ## Event dispatcher
 
 `PluginDispatcher` delivers [journal events](./repository-event-journal.md) to

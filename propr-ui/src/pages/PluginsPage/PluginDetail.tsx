@@ -61,6 +61,7 @@ export function PluginDetail({ id }: { id: string }) {
       <PluginConnections view={view} actions={{
         redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
         onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
+        secretError: name => (detail.secretError?.name === name ? detail.secretError.message : undefined),
       }} />
       <PluginConfigureStep view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
       <PluginEnableStep view={view} busy={detail.busy} onChange={detail.setEnabled} />

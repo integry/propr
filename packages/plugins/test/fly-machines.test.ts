@@ -145,3 +145,52 @@ test('the deploy token is pasted as printed, FlyV1 scheme included, and sent as 
   assert.equal(pluginTokenProblem(token, 'FlyV1 fm2_lJPE,fm2_lJPE'), null);
   assert.match(pluginTokenProblem(token, 'fm2_lJPE,fm2_lJPE') ?? '', /must start with "FlyV1 "/);
 });
+
+const checkInput = (apps: string[]) => ({
+  kind: 'connection_check' as const, connection: 'api-token',
+  runners: apps.map((app, index) => ({ runner: `fly-${index}`, provider: provider.id, settings: { ...SETTINGS, app } })),
+});
+
+test('the deploy token declares a connection check that lists this plugin\'s Machines in each runner\'s app', async () => {
+  const [connection] = manifest.connections;
+  assert.equal(connection.type === 'token' && connection.check, 'checkConnection');
+  const { ctx, requests, respond } = kit();
+  respond(`${MACHINES}?`, { json: [] });
+  respond('https://api.machines.dev/v1/apps/second-app/machines?', { json: [] });
+  // Duplicates and invalid app names are dropped; at most three apps are asked.
+  const result = await handlers.checkConnection(checkInput(['propr-runners', 'propr-runners', 'Not An App', 'second-app']), ctx);
+  assert.deepEqual(result, { status: 'verified', reason: 'The token can read the Machines of propr-runners, second-app.' });
+  assert.deepEqual(requests.map(r => [r.init.method ?? 'GET', r.url, r.connection]), [
+    ['GET', `${MACHINES}?metadata.propr-plugin=fly-machines`, 'api-token'],
+    ['GET', 'https://api.machines.dev/v1/apps/second-app/machines?metadata.propr-plugin=fly-machines', 'api-token'],
+  ]);
+  const many = kit();
+  many.respond('https://api.machines.dev/', { json: [] });
+  await handlers.checkConnection(checkInput(['app-a1', 'app-b2', 'app-c3', 'app-d4']), many.ctx);
+  assert.equal(many.requests.length, 3);
+});
+
+test('without a runner the deploy token is saved unverified, with no request: it belongs to an app no runner names yet', async () => {
+  const { ctx, requests } = kit();
+  const result = await handlers.checkConnection(checkInput([]), ctx);
+  assert.equal(result.status, 'unverified');
+  assert.match(result.status === 'unverified' ? result.reason : '', /no Fly Machine runner names its app yet\. It is checked when the first run starts a Machine/);
+  assert.equal(requests.length, 0);
+});
+
+test('the connection check refuses a token Fly rejects and leaves a missing app or an unreachable service unverified', async () => {
+  const { ctx, respond } = kit();
+  respond(`${MACHINES}?`, { status: 401, json: { error: 'unauthorized' } });
+  assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), ctx), {
+    status: 'refused',
+    reason: 'Fly.io refused the deploy token for app propr-runners (HTTP 401). Create one with fly tokens create deploy -a propr-runners and paste it whole, FlyV1 included.',
+  });
+  respond(`${MACHINES}?`, { status: 403, json: {} });
+  assert.equal((await handlers.checkConnection(checkInput(['propr-runners']), ctx)).status, 'refused');
+  respond(`${MACHINES}?`, { status: 404, json: { error: 'app not found' } });
+  assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), ctx), {
+    status: 'unverified', reason: 'Fly.io has no app propr-runners that this token can see: check the runner\'s Fly app',
+  });
+  const unreachable = kit();
+  assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), unreachable.ctx), { status: 'unverified', reason: 'propr-runners: Fly Machines could not be reached: http_failed' });
+});

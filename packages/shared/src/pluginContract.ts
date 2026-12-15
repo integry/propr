@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { PLUGIN_MANIFEST_VERSION, pluginManifestSchema } from './plugins.js';
 import * as pluginSdk from './pluginSdk.js';
 import type {
-  PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginStateStore, PluginWebhookInput,
+  PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginConnectionCheckInput, PluginStateStore, PluginWebhookInput,
   PluginRunnerDestroyInput, PluginRunnerListInput, PluginRunnerPriceInput, PluginRunnerProvisionInput, PluginRunnerStatusInput,
 } from './pluginSdk.js';
 import {
@@ -126,6 +126,7 @@ export const PLUGIN_SDK_INPUT_FIELDS = {
   command: ['kind', 'command', 'args', 'repository', 'number', 'target', 'actor', 'commentId', 'deliveryId', 'attempt'],
   invoke: ['kind', 'payload'],
   setting_options: ['kind', 'setting'],
+  connection_check: ['kind', 'connection', 'runners'],
   runner_provision: ['kind', 'provider', 'mode', 'provisioningId', 'runner', 'settings', 'enrolmentToken', 'instanceUrl', 'environment', 'tags', 'attempt', 'bootstrap?'],
   runner_status: ['kind', 'provider', 'provisioningId', 'machineId', 'settings'],
   runner_destroy: ['kind', 'provider', 'provisioningId', 'machineId', 'settings', 'attempt'],
@@ -147,6 +148,7 @@ assertExact<Exact<FieldKey<PluginWebhookInput>, typeof PLUGIN_SDK_INPUT_FIELDS.w
 assertExact<Exact<FieldKey<PluginCommandInput>, typeof PLUGIN_SDK_INPUT_FIELDS.command[number]>>();
 assertExact<Exact<FieldKey<PluginInvokeInput>, typeof PLUGIN_SDK_INPUT_FIELDS.invoke[number]>>();
 assertExact<Exact<FieldKey<PluginSettingOptionsInput>, typeof PLUGIN_SDK_INPUT_FIELDS.setting_options[number]>>();
+assertExact<Exact<FieldKey<PluginConnectionCheckInput>, typeof PLUGIN_SDK_INPUT_FIELDS.connection_check[number]>>();
 assertExact<Exact<FieldKey<PluginRunnerProvisionInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_provision[number]>>();
 assertExact<Exact<FieldKey<PluginRunnerStatusInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_status[number]>>();
 assertExact<Exact<FieldKey<PluginRunnerDestroyInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_destroy[number]>>();

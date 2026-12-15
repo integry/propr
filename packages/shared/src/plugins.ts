@@ -249,6 +249,13 @@ export const pluginConnectionSchema = z.discriminatedUnion('type', [
      * token is refused at once instead of at the first request.
      */
     prefixes: z.array(z.string().min(1).max(40).regex(/^[\x21-\x7e]+(?: [\x21-\x7e]*)?$/, 'A prefix is printable characters, at most one space')).min(1).max(8).optional(),
+    /**
+     * An exported handler of the plugin that verifies a new token against the
+     * service when an administrator saves it (`PluginConnectionCheckInput`):
+     * a token the service rejects is refused with the handler's reason; one
+     * it cannot check (the service is unreachable) is saved with a warning.
+     */
+    check: z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/, 'Use the name of an exported handler function').optional(),
   }),
   z.strictObject({ type: z.literal('signing_secret'), ...connectionBase }),
 ]);

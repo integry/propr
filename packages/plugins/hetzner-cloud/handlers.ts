@@ -2,9 +2,9 @@ import {
   definePluginHandler,
   type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerPriceInput, type PluginRunnerPriceResult,
   type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
-  type PluginSettingOptions, type PluginSettingOptionsInput,
+  type PluginConnectionCheckInput, type PluginConnectionCheckResult, type PluginSettingOptions, type PluginSettingOptionsInput,
 } from '@propr/shared';
-import { destroyServer, listServers, locationChoices, provisionServer, serverPrice, serverStatus, serverTypeChoices } from './hetzner.js';
+import { checkApiToken, destroyServer, listServers, locationChoices, provisionServer, serverPrice, serverStatus, serverTypeChoices } from './hetzner.js';
 
 /**
  * Handlers of the Hetzner Cloud runner provider (`contributes.runnerProviders`
@@ -19,6 +19,7 @@ import { destroyServer, listServers, locationChoices, provisionServer, serverPri
  *   prices the API returns with server types.
  * - `locationOptions`, `serverTypeOptions`: the choices of the runner's
  *   Location and Server type settings.
+ * - `checkConnection`: the API token's `check`, run when it is saved.
  */
 export const provision = definePluginHandler<PluginRunnerProvisionInput, PluginRunnerProvisionResult>((input, ctx) => provisionServer(input, ctx));
 
@@ -33,3 +34,5 @@ export const price = definePluginHandler<PluginRunnerPriceInput, PluginRunnerPri
 export const locationOptions = definePluginHandler<PluginSettingOptionsInput, PluginSettingOptions>(async (_input, ctx) => ({ options: await locationChoices(ctx) }));
 
 export const serverTypeOptions = definePluginHandler<PluginSettingOptionsInput, PluginSettingOptions>(async (_input, ctx) => ({ options: await serverTypeChoices(ctx) }));
+
+export const checkConnection = definePluginHandler<PluginConnectionCheckInput, PluginConnectionCheckResult>((_input, ctx) => checkApiToken(ctx));
