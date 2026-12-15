@@ -95,6 +95,19 @@ export function ephemeralPackageInstall(packages: readonly string[]): string {
 /** The agent user owns what it must write; a store under root (Pi's source) stays root's, as its Docker bind is read by the root entrypoint. */
 const ownerOf = (target: string) => (target === '/root' || target.startsWith('/root/') ? '0:0' : 'node:node');
 
+/** The agent user's home in the agent image. */
+const AGENT_HOME = '/home/node';
+
+/**
+ * The folders between the agent home and `directory` (exclusive of both), shallowest
+ * first: a store at /home/node/.config/opencode also needs /home/node/.config.
+ */
+function agentHomeParents(directory: string): string[] {
+    const parents: string[] = [];
+    for (let parent = path.posix.dirname(directory); parent.startsWith(`${AGENT_HOME}/`); parent = path.posix.dirname(parent)) parents.unshift(parent);
+    return parents;
+}
+
 interface StagedInstall { stage: string; target: string; mode: number; owner: string }
 
 function resolveEnvironment(spec: AgentRunSpec, options: AgentRunOptions): Map<string, string> {
@@ -345,8 +358,20 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
  */
 function preparationScript({ directories, installs, packageServers }: { directories: Map<string, string>; installs: StagedInstall[]; packageServers: boolean }): string {
     const lines = ['propr_runner_prepare() {', '    umask 077 || return 1'];
+    // `mkdir -p` would create a missing parent below the agent home as root with mode 0700
+    // (the umask): the agent, as node, could then not reach its own store inside it
+    // (OpenCode failed with EACCES on /home/node/.config/opencode). Such a parent is created
+    // on its own and given the agent user; one that exists in the image is left as it is.
+    const created = new Set<string>();
     // Parents first.
     for (const [directory, owner] of [...directories].sort(([a], [b]) => a.split('/').length - b.split('/').length || a.localeCompare(b))) {
+        if (owner === 'node:node') {
+            for (const parent of agentHomeParents(directory)) {
+                if (directories.has(parent) || created.has(parent)) continue;
+                created.add(parent);
+                lines.push(`    [ -d ${quote(parent)} ] || { mkdir ${quote(parent)} && chown node:node ${quote(parent)} && chmod 0700 ${quote(parent)}; } || return 1`);
+            }
+        }
         lines.push(`    mkdir -p ${quote(directory)} && chown ${owner} ${quote(directory)} && chmod 0700 ${quote(directory)} || return 1`);
     }
     for (const install of installs) {

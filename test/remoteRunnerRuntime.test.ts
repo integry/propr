@@ -421,6 +421,48 @@ test('credentials are uploaded per run and refreshed files are written back thro
     await handle.release!();
 });
 
+test("an OpenCode store's missing parent below the agent home is created for the agent user, not root", async t => {
+    // OpenCode's stores sit one folder deeper than Claude's (/home/node/.config/opencode,
+    // /home/node/.local/share/opencode-source). `mkdir -p` as root (umask 077) left the
+    // parent root-owned and 0700, and every OpenCode run on a remote runner failed with
+    // "EACCES: permission denied, mkdir '/home/node/.config/opencode'".
+    const h = await harness(t);
+    const config = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-opencode-config-'));
+    const data = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-opencode-data-'));
+    t.after(() => { fs.rmSync(config, { recursive: true, force: true }); fs.rmSync(data, { recursive: true, force: true }); });
+    let script = '';
+    h.simulator.program = (container, docker) => {
+        script = container.command[1];
+        docker.exit(container.name, 0);
+    };
+    const opencode = cloneSpec({
+        profile: { ...cloneSpec().profile, agentType: 'opencode' },
+        mounts: [
+            { type: 'bind', source: config, target: '/home/node/.config/opencode', readOnly: false, purpose: 'credential', order: 2, credentialStore: { provider: 'opencode', store: 'config', perRun: true } },
+            { type: 'bind', source: data, target: '/home/node/.local/share/opencode-source', readOnly: false, purpose: 'data', order: 3, credentialStore: { provider: 'opencode', store: 'data', perRun: true } },
+        ],
+    });
+    const handle = h.runtime.start(opencode, { taskId: 'task-1' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    await handle.release!();
+
+    const prepared = runPreamble(t, script);
+    assert.equal(prepared.status, 0);
+    const calls = prepared.calls;
+    const at = (call: string) => { const index = calls.indexOf(call); assert.ok(index >= 0, `${call} in ${calls.join(' | ')}`); return index; };
+    for (const parent of ['/home/node/.config', '/home/node/.local', '/home/node/.local/share']) {
+        assert.ok(at(`mkdir ${parent}`) < at(`chown node:node ${parent}`));
+        at(`chmod 0700 ${parent}`);
+    }
+    // Parents before the stores inside them; the home itself is the image's and is never changed.
+    assert.ok(at('chown node:node /home/node/.config') < at('mkdir -p /home/node/.config/opencode'));
+    assert.ok(at('chown node:node /home/node/.local/share') < at('mkdir -p /home/node/.local/share/opencode-source'));
+    assert.ok(!calls.some(call => / \/home\/node$/.test(call)), 'the agent home is left as it is');
+    // A parent that already exists is left as it is.
+    const existing = runPreamble(t, script.replace("[ -d '/home/node/.config' ]", 'true'));
+    assert.ok(!existing.calls.includes('chown node:node /home/node/.config'));
+});
+
 test('ProPR MCP in a restricted run reaches the internal API through the forward on the runner connection', async t => {
     const api = http.createServer((request, response) => {
         response.setHeader('Content-Type', 'text/plain; charset=utf-8');
