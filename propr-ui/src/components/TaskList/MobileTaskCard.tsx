@@ -5,7 +5,7 @@ import {
   TaskScore, TaskTitleLink, TaskUpdated,
 } from './TaskRows';
 import { AssigneeList } from '../AssigneeList';
-import { RepositoryChip } from '../ui/RepositoryChip';
+import { ListRepository } from '../ui/RepositoryChip';
 import { rowContainsTask, SELECTED_ROW_CLASSES, type TaskRowView } from './rowModel';
 
 interface MobileTaskCardProps {
@@ -43,7 +43,7 @@ export const MobileTaskCard: React.FC<MobileTaskCardProps> = ({ row, prNumber, o
             <span data-testid="task-card-entity" className="task-reference flex h-5 flex-none items-center"><TaskPrimaryChip task={task} prNumber={prNumber} /></span>
             {row.previewCount > 0 && <span className="flex h-5 flex-none items-center"><PreviewCountBadge count={row.previewCount} compact /></span>}
             <span data-testid="task-card-repository" className="flex h-5 min-w-0 max-w-max grow items-center font-mono" style={{ minWidth: repositoryMin, flexBasis: repositoryMin }}>
-              <RepositoryChip repository={row.repository} label={row.repositoryName} className="task-repo-name min-w-0" />
+              <ListRepository repository={row.repository} label={row.repositoryName} />
             </span>
             <span data-testid="task-card-status" className="flex h-5 max-w-full items-center">{getStatusPill(getDisplayStatus(task), row.type)}</span>
             <span data-testid="task-card-age" className="ml-auto flex-none whitespace-nowrap tabular-nums">

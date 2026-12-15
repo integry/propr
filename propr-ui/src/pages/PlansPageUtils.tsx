@@ -1,6 +1,6 @@
 import { formatRelativeTime as formatSharedRelativeTime } from '../utils/dateFormat';
 import { Fragment } from 'react';
-import { Loader2 } from 'lucide-react';
+import { ListStatus, type ListStatusKind } from '../components/ui/ListStatus';
 import { IssueSummary } from '../api/proprApi';
 
 /**
@@ -37,36 +37,25 @@ export const parseApiTimestamp = (value: string | null | undefined): Date | null
 export const formatRelativeTime = (dateString: string | null | undefined, now: number = Date.now()): string =>
   formatSharedRelativeTime(parseApiTimestamp(dateString), now);
 
-// "Success is Quiet": the same pill architecture as the Task list. Review-stage
-// states share one neutral slate pill; color marks active work, merges and failures.
-type PlanStatusTone = 'draft' | 'active' | 'review' | 'merged' | 'failed';
-
-const getStatusTone = (status: string): PlanStatusTone => {
+function planStatusKind(status: string): ListStatusKind {
   switch (status) {
     case 'draft':
-      return 'draft';
+    case 'merged':
+    case 'failed':
+    case 'paused':
+    case 'cancelled':
+    case 'completed':
+      return status;
     case 'executing':
     case 'generating':
     case 'refining':
-      return 'active';
-    case 'merged':
-      return 'merged';
-    case 'failed':
-      return 'failed';
+      return 'running';
+    case 'review':
+      return 'attention';
     default:
-      return 'review';
+      return 'neutral';
   }
-};
-
-const STATUS_PILL_CLASSES: Record<PlanStatusTone, string> = {
-  draft: 'bg-slate-100 text-slate-600 border border-slate-200',
-  active: 'bg-teal-50 text-teal-700 border border-teal-200',
-  review: 'bg-slate-100 text-slate-700 border border-slate-200',
-  merged: 'bg-purple-50 text-purple-700 border border-purple-200',
-  failed: 'bg-red-50 text-red-700 border border-red-200',
-};
-
-export const getStatusBadge = (status: string): string => STATUS_PILL_CLASSES[getStatusTone(status)];
+}
 
 export const getStatusLabel = (status: string): string => {
   switch (status) {
@@ -92,22 +81,6 @@ export const getStatusLabel = (status: string): string => {
       return 'Failed';
     default:
       return status.charAt(0).toUpperCase() + status.slice(1);
-  }
-};
-
-// Pill marker: hollow dot for drafts, spinner for active work, filled dot otherwise.
-export const getStatusIcon = (status: string): React.ReactNode => {
-  switch (getStatusTone(status)) {
-    case 'draft':
-      return <span className="w-1.5 h-1.5 rounded-full border border-slate-400" aria-hidden="true" />;
-    case 'active':
-      return <Loader2 size={11} className="text-teal-600 animate-spin" aria-hidden="true" />;
-    case 'merged':
-      return <span className="w-1.5 h-1.5 rounded-full bg-purple-500" aria-hidden="true" />;
-    case 'failed':
-      return <span className="w-1.5 h-1.5 rounded-full bg-red-500" aria-hidden="true" />;
-    default:
-      return <span className="w-1.5 h-1.5 rounded-full bg-slate-400" aria-hidden="true" />;
   }
 };
 
@@ -184,11 +157,7 @@ export const renderStatusStrip = (
     <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
       {/* Issue summary - grouped tightly */}
       {renderIssueSummary(summary)}
-      {/* Status badge, a bordered pill set apart by the gap alone: a separator dot would dangle at the end of a wrapped line */}
-      <span className={`px-2 py-0.5 inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium rounded-full ${getStatusBadge(effectiveStatus)}`}>
-        {getStatusIcon(effectiveStatus)}
-        {getStatusLabel(effectiveStatus)}
-      </span>
+      <ListStatus kind={planStatusKind(effectiveStatus)} label={getStatusLabel(effectiveStatus)} />
     </div>
   );
 };

@@ -3,6 +3,7 @@ import { IssueSpendBadge } from './PlanSpendLine';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { ExternalLink, GitPullRequest, MessageSquare, Gauge, Play, Loader2, Eye, ChevronDown, StickyNote } from 'lucide-react';
+import { ListStatus, type ListStatusKind } from '../ui/ListStatus';
 import { PlanIssue, PlanIssueStatus, STATUS_CONFIG, AgentModelPair } from '../../api/planIssuesApi';
 import { AgentOverrideChip, type AgentOverrideChipProps } from './AgentOverrideChip';
 import { getAttachmentUrl } from '../../api/proprApi';
@@ -130,25 +131,23 @@ export const UltrafixSettingsControls: React.FC<UltrafixSettingsControlsProps> =
  * A queued, skipped or blocked issue is still pending on the server; the execution queue decides
  * which it is. Queued tells the user it will start on its own; Skipped that the queue passed it by.
  */
-const QUEUE_STATUS_CONFIG: Record<RowQueueStatus, (typeof STATUS_CONFIG)[PlanIssueStatus]> = {
-  queued: { ...STATUS_CONFIG.pending, label: 'Queued', bgColor: 'bg-slate-50', dotColor: 'bg-slate-400' },
-  skipped: { ...STATUS_CONFIG.pending, label: 'Skipped', color: 'text-slate-500', bgColor: 'bg-white', borderColor: 'border-dashed border-slate-300', dotColor: 'bg-slate-300' },
-  blocked: { ...STATUS_CONFIG.pending, label: 'Blocked', color: 'text-amber-800', bgColor: 'bg-amber-50', borderColor: 'border-amber-200', dotColor: 'bg-amber-500' },
+const issueKinds: Record<PlanIssueStatus, ListStatusKind> = {
+  pending: 'pending',
+  processing: 'running',
+  refinement_processing: 'running',
+  under_review: 'attention',
+  in_refinement: 'attention',
+  merged: 'merged',
+  closed: 'neutral',
 };
 
 export const StatusBadge: React.FC<{ status: PlanIssueStatus; queued?: boolean; queueStatus?: RowQueueStatus | null }> = ({ status, queued = false, queueStatus }) => {
-  const rowQueueStatus = queueStatus ?? (queued ? 'queued' : null);
-  const config = rowQueueStatus && status === 'pending' ? QUEUE_STATUS_CONFIG[rowQueueStatus] : STATUS_CONFIG[status];
-
-  return (
-    <span data-testid="plan-issue-status" className={`inline-flex items-center gap-1.5 whitespace-nowrap px-1.5 py-0.5 text-xs font-medium rounded border ${config.color} ${config.bgColor} ${config.borderColor}`}>
-      <span className="relative flex h-1.5 w-1.5">
-        {config.isActive && <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${config.dotColor} opacity-60`} />}
-        <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${config.dotColor}`} />
-      </span>
-      {config.label}
-    </span>
-  );
+  const queue = queueStatus ?? (queued ? 'queued' : null);
+  if (status === 'pending' && queue) {
+    const kind = queue === 'blocked' ? 'attention' : queue === 'queued' ? 'pending' : 'neutral';
+    return <ListStatus data-testid="plan-issue-status" kind={kind} label={queue[0].toUpperCase() + queue.slice(1)} />;
+  }
+  return <ListStatus data-testid="plan-issue-status" kind={issueKinds[status]} label={STATUS_CONFIG[status].label} />;
 };
 
 export interface ImplementButtonProps { implementing: boolean; disabled?: boolean; hasAgent: boolean; isFirstPending: boolean; pressed?: boolean; label?: string; onClick: () => void; }

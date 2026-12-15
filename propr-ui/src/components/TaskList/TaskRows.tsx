@@ -10,7 +10,7 @@ import { WorkTypeBadge } from '../Dashboard/sectionPrimitives';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import { RunTrack } from './RunTrack';
 import { ScoreBadge } from './ScoreBadge';
-import { RepositoryChip } from '../ui/RepositoryChip';
+import { ListRepository } from '../ui/RepositoryChip';
 import { AssigneeStack } from '../AssigneeList';
 import {
   buildTaskRuns, describeRun, ledgerSummary, LOW_SCORE, pluralize, RUN_TRACK_LIMIT, rowContainsTask,
@@ -131,7 +131,7 @@ export const TaskTitleLink: React.FC<{
  */
 export const TaskRepository: React.FC<{ row: TaskRowView }> = ({ row }) => (
   <span data-testid="task-repository" className="block min-w-0 leading-4">
-    <RepositoryChip repository={row.repository} label={row.repositoryName} className="task-repo-name" />
+    <ListRepository repository={row.repository} label={row.repositoryName} />
   </span>
 );
 

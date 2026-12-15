@@ -31,7 +31,8 @@ import VisualPreviewGallery from '../components/VisualPreviewGallery';
 import { RepositorySelector, type RepoOption } from '../components/RepositorySelector';
 import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
-import { RepositoryChip } from '../components/ui/RepositoryChip';
+import { ListStatus } from '../components/ui/ListStatus';
+import { ListRepository, RepositoryChip, RepositoryListScope } from '../components/ui/RepositoryChip';
 import { CreatorMarker } from '../components/CreatorMarker';
 import { ListSkeleton } from '../components/ui/Skeleton';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
@@ -185,20 +186,18 @@ const capabilityAgentLabel = (agent: GoalCapability, agents: GoalCapability[]) =
   agents.map(candidate => ({ type: candidate.agentType, alias: candidate.agentAlias })),
 );
 
-// Every status badge carries the same geometry: one icon, then the label. Success is quiet,
-// so only active work, pauses and failures spend colour.
+// The goal console keeps its existing header badges. Queue rows use ListStatus.
 const goalStateBadges: Record<string, { Icon: typeof CheckCircle2; color: string; spin?: boolean }> = {
   draft: { Icon: FileText, color: 'bg-slate-100 text-slate-700' },
   running: { Icon: LoaderCircle, color: 'bg-blue-100 text-blue-800', spin: true },
   cancelling: { Icon: LoaderCircle, color: 'bg-amber-100 text-amber-800', spin: true },
   paused: { Icon: CirclePause, color: 'bg-amber-100 text-amber-800' },
-  completed: { Icon: CheckCircle2, color: 'bg-slate-100 text-slate-600' },
   failed: { Icon: AlertTriangle, color: 'bg-red-100 text-red-800' },
   cancelled: { Icon: CircleSlash, color: 'bg-red-100 text-red-800' },
 };
 
 /** The one state a goal reads as: a settled result first, then the state it is being driven to. */
-const goalLifecycleState = (goal: Goal): string => goal.resultState
+const goalLifecycleState = (goal: Goal) => goal.resultState
   || (goal.desiredState === 'cancelled' ? 'cancelling' : goal.desiredState);
 
 // The status filter mirrors the Tasks and Plans dropdowns: one option per state a row can show,
@@ -242,9 +241,9 @@ const emptyQueueReason = (search: string, status: string, repository: string): s
   return `No goals in ${repository}`;
 };
 
-function GoalState({ goal, quietCompleted = false }: { goal: Goal; quietCompleted?: boolean }) {
+function GoalDetailState({ goal }: { goal: Goal }) {
   const state = goalLifecycleState(goal);
-  if (quietCompleted && state === 'completed') {
+  if (state === 'completed') {
     return <span className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-500">
       <CheckCircle2 className="h-4 w-4" />
       Completed
@@ -625,11 +624,11 @@ function GoalQueueRow({ goal, goalAgents }: { goal: Goal; goalAgents: Array<{ ty
       </div>
       <div className="min-w-0">
         <span className="sr-only lg:hidden">Repository</span>
-        <RepositoryChip repository={goal.repository} />
+        <ListRepository repository={goal.repository} />
       </div>
       <div className="min-w-0">
         <span className="sr-only lg:hidden">Status</span>
-        <GoalState goal={goal} />
+        <ListStatus kind={goalLifecycleState(goal)} />
         <GoalNeedsYouBadge attention={goal.attention} />
         {/* One neutral sub-status line: the running task and its step count never push the row taller. */}
         {(activity || (unsettled && goal.liveSummary.todos.length > 0)) && <span className="mt-1 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-slate-500">
@@ -795,7 +794,11 @@ function GoalList() {
               <span data-testid="goal-queue-column-active-time" className="hidden text-right xl:block">Active time</span>
               <span className="text-right">Output</span>
             </div>
-            <ul aria-label="Goal work queue">{visibleGoals.map(goal => <GoalQueueRow key={goal.id} goal={goal} goalAgents={goalAgents} />)}</ul>
+            <RepositoryListScope repositories={goals.map(goal => goal.repository)}>
+              <ul className="repository-list" aria-label="Goal work queue">
+                {visibleGoals.map(goal => <GoalQueueRow key={goal.id} goal={goal} goalAgents={goalAgents} />)}
+              </ul>
+            </RepositoryListScope>
           </div>}
     </section>
     <CreateGoalDialog isOpen={isCreating} onClose={closeCreator} onCreated={goal => navigate(`/goals/${goal.id}`)} />
@@ -989,7 +992,7 @@ function GoalDetails({ goalId }: { goalId: string }) {
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <PageHeading className="[overflow-wrap:anywhere]">{goal.title}</PageHeading>
-          <GoalState goal={goal} quietCompleted />
+          <GoalDetailState goal={goal} />
           {correctionsNote && <span className="text-xs text-slate-500">{correctionsNote}</span>}
         </div>
         <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">

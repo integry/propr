@@ -224,7 +224,8 @@ describe('task ledger rows', () => {
     // The cell holds the shared repository chip: short name, full slug in its tooltip.
     const chip = within(repo).getByTestId('repository-chip');
     expect(chip).toHaveAttribute('title', 'integry/desktop-workspaces');
-    expect(chip).toHaveClass('font-mono');
+    expect(chip).toHaveClass('list-repository');
+    expect(chip).toHaveAccessibleName('integry/desktop-workspaces');
   });
 
   it('ignores historical critique scores in rows and earlier runs', () => {

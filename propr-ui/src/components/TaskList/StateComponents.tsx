@@ -3,6 +3,7 @@ import type { TaskGroup } from './types';
 import { TaskQueueRow } from './TaskRows';
 import { MobileTaskCard } from './MobileTaskCard';
 import { buildTaskRow, TASK_QUEUE_COLUMNS, type TaskColumn } from './rowModel';
+import { RepositoryListScope } from '../ui/RepositoryChip';
 import { ListSkeleton } from '../ui/Skeleton';
 import { SystemAlert } from '../ui/SystemAlert';
 import './task-queue.css';
@@ -80,7 +81,7 @@ export const TaskTableContent: React.FC<TaskTableContentProps> = ({
   const visible = TASK_QUEUE_COLUMNS.filter(column => column === 'Task / PR' || column === 'Status' || columns.includes(column));
   const grid = { '--task-grid': visible.map(column => columnWidth[column]).join(' ') } as React.CSSProperties;
 
-  return (
+  const ledger = (
     <div className="task-ledger">
       {/* Card View (phones and narrow panes) */}
       <div className="task-queue task-ledger-cards bg-white pt-1 sm:rounded-lg sm:border sm:border-slate-200">
@@ -131,4 +132,5 @@ export const TaskTableContent: React.FC<TaskTableContentProps> = ({
       </div>
     </div>
   );
+  return <RepositoryListScope repositories={rows.map(({ row }) => row.repository)}>{ledger}</RepositoryListScope>;
 };

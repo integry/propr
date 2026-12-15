@@ -10,6 +10,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { ListRepository } from '../components/ui/RepositoryChip';
 import { ReferenceChip } from '../components/TaskList/ReferenceChips';
 import { ListSkeleton } from '../components/ui/Skeleton';
 import { triageTaskId } from './Inbox/triageVerdict';
@@ -175,12 +176,10 @@ const StatusMark: React.FC<{ status: NotificationStatus; unread: boolean }> = ({
 /** "integry/propr" in full on desktop; phones drop the owner rather than truncate the name. */
 const RepositoryName: React.FC<{ repository: string; compact: boolean }> = ({ repository, compact }) => {
   const { owner, name } = repositoryParts(repository);
-  return (
-    <span className="min-w-0 truncate" title={repository}>
-      {!compact && owner && <span className="hidden text-slate-500 sm:inline">{owner}</span>}
-      {name}
-    </span>
-  );
+  return <ListRepository repository={repository} label={<>
+    {!compact && owner && <span className="hidden sm:inline">{owner}</span>}
+    {name}
+  </>} />;
 };
 
 /*

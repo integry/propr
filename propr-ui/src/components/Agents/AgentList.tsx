@@ -9,7 +9,7 @@ import { useDecoratedRepoOptions } from '../../hooks/useDecoratedRepoOptions';
 import { useListSearchParams } from '../TaskList/hooks';
 import { ListSkeleton } from '../ui/Skeleton';
 import { CodeChip } from '../ui/CodeChip';
-import { RepositoryChip } from '../ui/RepositoryChip';
+import { ListRepository, RepositoryListScope } from '../ui/RepositoryChip';
 import { CreatorMarker } from '../CreatorMarker';
 import {
   AUTONOMY_BADGE_CLASSES,
@@ -162,7 +162,7 @@ const AgentRow: React.FC<{ definition: AutomationDefinitionRecord; lastRunState?
         </div>
         <div className={`col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-slate-500 ${fullWidth ? 'md:col-span-1 md:col-start-1 md:row-start-2' : ''}`}>
           {definition.repositories.slice(0, MAX_REPO_CHIPS).map(repository => (
-            <RepositoryChip key={repository} repository={repository} />
+            <ListRepository key={repository} repository={repository} />
           ))}
           {extraRepos > 0 && <span>+{extraRepos}</span>}
           <CodeChip>{runnerLabel(definition, agents)}</CodeChip>
@@ -287,20 +287,22 @@ export const AgentList: React.FC<AgentListProps> = ({
                 <span className="text-right">Last run</span>
               </div>
             )}
-            <ul aria-label="Automations">
-              {visible.map(definition => (
-                <AgentRow
-                  key={definition.id}
-                  definition={definition}
-                  lastRunState={lastRunStates[definition.id]}
-                  selected={definition.id === selectedId}
-                  now={now}
-                  agents={agents}
-                  listQuery={listQuery}
-                  fullWidth={fullWidth}
-                />
-              ))}
-            </ul>
+            <RepositoryListScope repositories={definitions.flatMap(definition => definition.repositories)}>
+              <ul className="repository-list" aria-label="Automations">
+                {visible.map(definition => (
+                  <AgentRow
+                    key={definition.id}
+                    definition={definition}
+                    lastRunState={lastRunStates[definition.id]}
+                    selected={definition.id === selectedId}
+                    now={now}
+                    agents={agents}
+                    listQuery={listQuery}
+                    fullWidth={fullWidth}
+                  />
+                ))}
+              </ul>
+            </RepositoryListScope>
           </div>
         )}
       </div>
