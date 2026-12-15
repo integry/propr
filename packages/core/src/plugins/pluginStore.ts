@@ -5,6 +5,7 @@ import {
   type PluginAuditAction, type PluginAuditEvent, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
+import { DURABLE_ADMIN_REQUIRED } from '../extensions/extensionErrors.js';
 import { sealExtensionSecrets, unsealExtensionSecrets } from '../extensions/privateSecrets.js';
 import { officialPluginCatalog, type PluginCatalogSource } from './pluginCatalog.js';
 import { ExtensionError, ExtensionLibraryStore } from '../extensions/extensionProfileStore.js';
@@ -63,7 +64,7 @@ export class PluginStore {
 
   async authorize(actor: string, database: Knex = this.database): Promise<void> {
     // Durable, uncached instance authority; no session or repository fallback.
-    if (!/^[1-9][0-9]*$/.test(actor) || !(await database('instance_members').where({ github_user_id: actor, role: 'admin' }).first('github_user_id'))) throw new PluginError(403, 'Current durable instance administrator access is required');
+    if (!/^[1-9][0-9]*$/.test(actor) || !(await database('instance_members').where({ github_user_id: actor, role: 'admin' }).first('github_user_id'))) throw new PluginError(403, DURABLE_ADMIN_REQUIRED);
   }
   private async instanceId(database: Knex): Promise<string> {
     const row = await database('extension_instance_identity').where({ id: 1 }).first('instance_id');
