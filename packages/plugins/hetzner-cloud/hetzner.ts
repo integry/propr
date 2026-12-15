@@ -195,14 +195,26 @@ export async function listServers(input: PluginRunnerListInput, ctx: PluginConte
   };
 }
 
-/** The hourly price of a server type in a location, from the API's prices (EUR, without VAT), in USD at the plugin's rate. */
+/** The net hourly price (EUR) of the primary IPv4 every server gets (`enable_ipv4`) in a location; 0 when the API lists none. */
+async function primaryIpv4Price(region: string | undefined, ctx: PluginContext): Promise<number> {
+  const { body } = await providerRequest<{ pricing?: { primary_ips?: { type?: unknown; prices?: PriceEntry[] }[] } }>(ctx, service, `${API}/pricing`);
+  const ipv4 = body?.pricing?.primary_ips?.find(entry => entry.type === 'ipv4');
+  const net = Number(ipv4?.prices?.find(entry => !region || entry.location === region)?.price_hourly?.net);
+  return Number.isFinite(net) && net > 0 ? net : 0;
+}
+
+/**
+ * The hourly price of a server in a location, from the API's prices (EUR, without VAT), in USD at the plugin's
+ * rate: the server type, plus the primary IPv4 Hetzner bills apart from it for as long as the server has it.
+ */
 export async function serverPrice(input: PluginRunnerPriceInput, ctx: PluginContext): Promise<PluginRunnerPriceResult | null> {
   if (!SLUG.test(input.size)) return null;
   const { body } = await providerRequest<{ server_types?: HetznerServerType[] }>(ctx, service, `${API}/server_types?name=${encodeURIComponent(input.size)}`);
   const type = body?.server_types?.find(entry => entry.name === input.size);
   const price = type?.prices?.find(entry => !input.region || entry.location === input.region);
-  const net = Number(price?.price_hourly?.net);
-  if (!Number.isFinite(net) || net < 0) return null;
+  const serverNet = Number(price?.price_hourly?.net);
+  if (!Number.isFinite(serverNet) || serverNet < 0) return null;
+  const net = serverNet + await primaryIpv4Price(input.region, ctx);
   const rate = typeof ctx.settings.usdPerEur === 'number' && ctx.settings.usdPerEur > 0 ? ctx.settings.usdPerEur : DEFAULT_USD_PER_EUR;
   return { perHourUsd: Math.round(net * rate * 1e6) / 1e6 };
 }

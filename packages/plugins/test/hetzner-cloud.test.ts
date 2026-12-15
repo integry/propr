@@ -156,14 +156,23 @@ test('list selects by this plugin and instance and returns only those servers, w
   ]);
 });
 
-test('price reads the hourly price of the server type in the location from the API, converted at the plugin rate', async () => {
+test('price reads the hourly price of the server type and its primary IPv4 in the location from the API, converted at the plugin rate', async () => {
   const { ctx, requests, respond } = kit({ usdPerEur: 1.2 });
   respond(`${API}/server_types?name=cx32`, { json: fixture('server-types') });
   respond(`${API}/server_types?name=cx99`, { json: { server_types: [] } });
-  assert.deepEqual(await handlers.price(testRunnerPriceInput({ size: 'cx32', region: 'hel1' }), ctx), { perHourUsd: 0.0144 });
-  assert.deepEqual(await handlers.price(testRunnerPriceInput({ size: 'cx32', region: 'fsn1' }), ctx), { perHourUsd: 0.0132 });
+  respond(`${API}/pricing`, { json: fixture('pricing') });
+  // Server type (hel1 0.0120, fsn1 0.0110) + IPv4 0.0008, at 1.2 USD per EUR.
+  assert.deepEqual(await handlers.price(testRunnerPriceInput({ size: 'cx32', region: 'hel1' }), ctx), { perHourUsd: 0.01536 });
+  assert.deepEqual(await handlers.price(testRunnerPriceInput({ size: 'cx32', region: 'fsn1' }), ctx), { perHourUsd: 0.01416 });
   assert.equal(await handlers.price(testRunnerPriceInput({ size: 'cx99', region: 'fsn1' }), ctx), null);
   assert.ok(requests.every(r => new URL(r.url).hostname === 'api.hetzner.cloud'));
+});
+
+test('price is the server type alone in a location the API lists no IPv4 price for', async () => {
+  const { ctx, respond } = kit({ usdPerEur: 1.2 });
+  respond(`${API}/server_types?name=cx32`, { json: fixture('server-types') });
+  respond(`${API}/pricing`, { json: { pricing: { primary_ips: [{ type: 'ipv4', prices: [{ location: 'hel1', price_hourly: { net: '0.0008', gross: '0.00095' } }] }] } } });
+  assert.deepEqual(await handlers.price(testRunnerPriceInput({ size: 'cx32', region: 'fsn1' }), ctx), { perHourUsd: 0.0132 });
 });
 
 test('a refused token is a permanent failure that says what to fix', async () => {

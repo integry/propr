@@ -87,8 +87,9 @@ or deleting a server.
 ## Price
 
 `price` reads the server type's net hourly price in the runner's location from
-the API (euros, without VAT) and converts it at the plugin's **USD per EUR**
-rate.
+the API, adds the net hourly price of the primary IPv4 each server gets (billed
+by Hetzner apart from the server, from `GET /v1/pricing`), and converts the sum
+(euros, without VAT) at the plugin's **USD per EUR** rate.
 
 ## Outbound hosts
 
