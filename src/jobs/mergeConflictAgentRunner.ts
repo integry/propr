@@ -167,7 +167,7 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
             model: resolvedModel,
             githubToken,
             branchName: headBranch,
-            onSessionId: createSessionIdCallbackForPR(taskId, { pullRequestNumber, repoOwner, repoName }, { llm: resolvedModel, stateManager, correlatedLogger, redisClient }),
+            onSessionId: createSessionIdCallbackForPR(taskId, { pullRequestNumber, repoOwner, repoName }, { llm: resolvedModel, agentType: agent.config.type, stateManager, correlatedLogger, redisClient }),
             onContainerId: createContainerIdCallbackForPR(taskId, stateManager),
             taskId,
             prNumber: pullRequestNumber,

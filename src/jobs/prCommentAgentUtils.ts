@@ -367,7 +367,7 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
             model: modelToUse,
             githubToken,
             branchName,
-            onSessionId: createSessionIdCallbackForPR(taskId, { pullRequestNumber, repoOwner, repoName }, { llm: modelToUse, stateManager, correlatedLogger, redisClient }),
+            onSessionId: createSessionIdCallbackForPR(taskId, { pullRequestNumber, repoOwner, repoName }, { llm: modelToUse, agentType: executionAgent.config.type, stateManager, correlatedLogger, redisClient }),
             onContainerId: async (containerId: string, containerName: string) => {
                 await createContainerIdCallbackForPR(taskId, stateManager)(containerId, containerName);
                 await params.onContainerInfo?.(containerId, containerName);
