@@ -23,9 +23,11 @@ import {
   type RemoteLoginBackend,
   type RemoteLoginResolver,
 } from './agentLoginRemote.js';
+import { AgentLoginConflictError, AgentLoginSessionNotFoundError, type AgentLoginStartControl } from './agentLoginErrors.js';
 import { AgentLoginTerminal, limitTerminalOutput, sanitizeTerminalChunk, type TerminalSanitizerState } from './agentLoginTerminal.js';
 
 export { AgentLoginInputError } from './agentLoginDocker.js';
+export { AgentLoginConflictError, AgentLoginSessionNotFoundError, type AgentLoginStartControl } from './agentLoginErrors.js';
 
 const DEFAULT_SESSION_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_SESSION_RETENTION_MS = 5 * 60 * 1000;
@@ -91,30 +93,6 @@ export interface AgentLoginSessionManagerDeps {
   dockerAvailable?: () => boolean;
   /** Copies the login files from the remote runtime into the agent's store; returns how many were stored. */
   collectRemoteLogin?: (agent: AgentConfig, process: RemoteLoginProcess, signal: AbortSignal) => Promise<number>;
-}
-
-export class AgentLoginConflictError extends Error {
-  readonly code = 'login_active';
-  /** When the open login started (ISO), so the dialog can say which one it is. */
-  readonly startedAt?: string;
-  constructor(startedAt?: string) {
-    super('A login for this agent is already open, in another window or tab. Take it over to cancel that one and start here.');
-    this.name = 'AgentLoginConflictError';
-    if (startedAt) this.startedAt = startedAt;
-  }
-}
-
-/** Options of {@link AgentLoginSessionManager.start} besides the provider's login options. */
-export interface AgentLoginStartControl {
-  /** Cancel a login already open for the same credential directory, then start this one. */
-  takeOver?: boolean;
-}
-
-export class AgentLoginSessionNotFoundError extends Error {
-  constructor() {
-    super('Agent login session not found');
-    this.name = 'AgentLoginSessionNotFoundError';
-  }
 }
 
 function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
