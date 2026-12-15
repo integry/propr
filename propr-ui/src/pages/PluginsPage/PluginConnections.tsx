@@ -35,6 +35,21 @@ function secretProblem(declared: DeclaredConnection | undefined, label: string, 
   return value.includes(' ') ? `The ${label} must not contain spaces` : null;
 }
 
+/** Whether a secret is stored, by whom and when. */
+function storedNote(connection: PluginConnectionView): string {
+  if (connection.state !== 'connected') return 'Not set.';
+  const by = connection.setBy ? ` by administrator ${connection.setBy}` : '';
+  const at = connection.setAt !== undefined ? ` · ${formatWhen(connection.setAt)}` : '';
+  return `Stored${by}${at}. ProPR never shows it again.`;
+}
+
+/** What the empty field shows: the shape of a URL, or the token's first declared prefix. */
+function secretPlaceholder(declared: DeclaredConnection | undefined, webhookHosts?: string[]): string | undefined {
+  if (webhookHosts) return 'https://…';
+  const prefix = declaredPrefixes(declared)?.[0];
+  return prefix ? `${prefix}…` : undefined;
+}
+
 /** A write-only secret: the field never shows a stored value, only whether one is set and by whom. */
 function SecretField({ connection, declared, actions, locked, webhookHosts }: { connection: PluginConnectionView; declared?: DeclaredConnection; actions: PluginConnectionActions; locked: boolean; webhookHosts?: string[] }) {
   const [value, setValue] = useState('');
@@ -47,7 +62,7 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
   return (
     <div className="space-y-2">
       <p className="text-xs text-slate-600">
-        {set ? `Stored${connection.setBy ? ` by administrator ${connection.setBy}` : ''}${connection.setAt !== undefined ? ` · ${formatWhen(connection.setAt)}` : ''}. ProPR never shows it again.` : 'Not set.'}
+        {storedNote(connection)}
       </p>
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <label htmlFor={fieldId} className="min-w-0 flex-1 text-sm font-medium">{set ? `Replace ${connection.label}` : connection.label}
@@ -56,7 +71,7 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
             className={`${inputClass} resize-y font-mono text-xs [overflow-wrap:anywhere]`} value={value}
             aria-invalid={problem ? true : undefined}
             aria-describedby={[webhookHosts ? `${fieldId}-hosts` : '', problem ? `${fieldId}-problem` : ''].filter(Boolean).join(' ') || undefined}
-            placeholder={webhookHosts ? 'https://…' : declaredPrefixes(declared)?.[0] ? `${declaredPrefixes(declared)![0]}…` : undefined}
+            placeholder={secretPlaceholder(declared, webhookHosts)}
             onChange={event => setValue(event.target.value)} />
         </label>
         <button type="button" className={primaryButtonClass} disabled={actions.busy || !entered || Boolean(problem)} onClick={save}>{set ? 'Replace' : 'Save'}</button>

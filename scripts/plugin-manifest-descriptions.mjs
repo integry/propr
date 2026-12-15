@@ -35,6 +35,7 @@ export const MANIFEST_FIELD_DESCRIPTIONS = {
   'connections[]{type=token}.secretUrl.hosts': 'Hosts the URL must be on: host names, or `*.` and a name for any name under it.',
   'connections[]{type=token}.secretUrl.pathPrefixes': 'Paths the URL must start with, such as `/services/`.',
   'connections[]{type=token}.authorization': 'How `ctx.http` sends the token: `bearer` (`Authorization: Bearer <token>`, the default), `raw` (`Authorization: <token>`) or `basic` (the token is entered as `<user>:<secret>`). MCP servers always receive it as Bearer.',
+  'connections[]{type=token}.prefixes': 'Text the token must start with, such as `lin_api_`, or its own scheme with `raw`, such as `FlyV1 `: a mistyped or truncated token is refused as it is entered and when it is set.',
   settings: 'The settings form, as a JSON Schema subset. Values are validated on save and passed to handlers as `ctx.settings`.',
   'settings.type': 'Always `object`.',
   'settings.properties': 'The settings by key.',

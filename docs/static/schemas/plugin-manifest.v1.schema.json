@@ -212,6 +212,17 @@
                   "raw",
                   "basic"
                 ]
+              },
+              "prefixes": {
+                "minItems": 1,
+                "maxItems": 8,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40,
+                  "pattern": "^[\\x21-\\x7e]+(?: [\\x21-\\x7e]*)?$"
+                }
               }
             },
             "required": [
