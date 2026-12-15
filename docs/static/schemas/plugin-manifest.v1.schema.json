@@ -1541,8 +1541,21 @@
                 "type": "object",
                 "properties": {
                   "size": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+                      },
+                      {
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+                        }
+                      }
+                    ]
                   },
                   "region": {
                     "type": "string",
