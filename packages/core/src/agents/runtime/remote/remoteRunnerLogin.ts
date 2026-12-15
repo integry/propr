@@ -124,15 +124,14 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
     });
 
     let closed: Promise<void> | undefined;
-    let renew: NodeJS.Timeout | undefined;
-    let limit: NodeJS.Timeout | undefined;
+    const timers: { renew?: NodeJS.Timeout; limit?: NodeJS.Timeout } = {};
     const stop = () => {
         if (done) return;
         void connection.request<'stop'>({ op: 'stop', runId, signal: 'SIGTERM', timeoutMs: 5_000 }, { timeoutMs: 60_000 }).catch(() => undefined);
     };
     const close = () => closed ??= (async () => {
-        clearInterval(renew);
-        clearTimeout(limit);
+        clearInterval(timers.renew);
+        clearTimeout(timers.limit);
         request.signal.removeEventListener('abort', stop);
         await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 }).catch(() => undefined);
         connection.unregister(runId);
@@ -151,12 +150,14 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         await close();
         throw error;
     }
-    renew = setInterval(() => {
+    const renew = setInterval(() => {
         void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).catch(() => undefined);
     }, Math.max(1_000, Math.floor(leaseMs / 3)));
     renew.unref?.();
-    limit = setTimeout(stop, context.limitMs ?? RUNNER_LOGIN_LIMIT_MS);
+    const limit = setTimeout(stop, context.limitMs ?? RUNNER_LOGIN_LIMIT_MS);
     limit.unref?.();
+    timers.renew = renew;
+    timers.limit = limit;
     request.signal.addEventListener('abort', stop, { once: true });
 
     return {
