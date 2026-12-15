@@ -6,9 +6,10 @@ import { RelativeTime } from '../../../components/ui/RelativeTime';
 import { formatCount } from '../../../utils/dateFormat';
 import {
   revokeRunner, rotateRunnerEnrolmentToken, setRunnerEnabled, setRunnerLimit, setRunnerRate, testRunnerConnection,
-  type RotateRunnerEnrolmentTokenResponse, type RunnerConnectionTestResult, type RunnerStatus,
+  type RotateRunnerEnrolmentTokenResponse, type RunnerConnectionTestResult, type RunnerProviderType, type RunnerStatus,
 } from '../../../api/runnersApi';
 import { RunnerJoinDialog } from './RunnerDialogs';
+import { EditProviderSettingsAction } from './EditProviderRunnerDialog';
 import {
   BUILT_IN_REFUSAL, CONNECTION_CLASSES, CONNECTION_LABELS, HEALTH_CLASSES, HEALTH_LABELS, MACHINE_STATE_CLASSES, RATE_FIELDS,
   describeRate, describeWaitReasons, formatAge, formatLimit, formatLoad, formatMachineCost, formatPlatform, formatRunnerRate,
@@ -72,7 +73,13 @@ function MachinesTable({ runner }: { runner: RunnerStatus }) {
                   {machine.machineId ?? machine.provisioningId}
                   {machine.lastError && <span className="ml-1 font-sans text-red-700">· {machine.lastError}</span>}
                 </td>
-                <td className={`py-1 pr-2 ${MACHINE_STATE_CLASSES[machine.state]}`}>{machine.state}</td>
+                <td className={`py-1 pr-2 ${MACHINE_STATE_CLASSES[machine.state]}`}>
+                  {machine.state}
+                  {machine.outdated && (
+                    <span className="ml-1 text-amber-700" data-testid="runner-machine-outdated"
+                      title="Started with provider settings this runner no longer has: it takes no new runs and is retired once its runs end">· old settings, retiring</span>
+                  )}
+                </td>
                 <td className="py-1 pr-2 font-mono text-slate-600">{formatAge(machine.ageSeconds)}</td>
                 <td className="py-1 text-right font-mono text-slate-700">{formatMachineCost(machine.costUsd)}</td>
               </tr>
@@ -244,7 +251,7 @@ function revokeTitle(id: string, machine: string): string {
 }
 
 /** The runner's details and actions, in the inspector tint under its row. */
-function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged: (runner: RunnerStatus | null) => void }) {
+function RunnerDetails({ runner, providerTypes, onChanged }: { runner: RunnerStatus; providerTypes: RunnerProviderType[]; onChanged: (runner: RunnerStatus | null) => void }) {
   const [busy, setBusy] = useState<'enable' | 'test' | 'revoke' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<RunnerConnectionTestResult | null>(null);
@@ -278,6 +285,7 @@ function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged:
           onClick={() => setEditing(current => (current === 'limit' ? null : 'limit'))}>Set limit</button>
         <button type="button" className={neutralSmall} disabled={runner.builtIn} title={builtInTitle} aria-pressed={editing === 'rate'}
           onClick={() => setEditing(current => (current === 'rate' ? null : 'rate'))}>Set rate</button>
+        <EditProviderSettingsAction runner={runner} providerTypes={providerTypes} onChanged={onChanged} />
         <button type="button" className={neutralSmall} disabled={runner.builtIn || busy !== null} title={builtInTitle}
           onClick={() => void run('enable', () => setRunnerEnabled(runner.id, !runner.enabled), result => onChanged(result.runner))}>
           {busy === 'enable' && <Loader2 className="mr-1 inline h-3 w-3 animate-spin" aria-hidden="true" />}{runner.enabled ? 'Disable' : 'Enable'}
@@ -310,8 +318,10 @@ function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged:
  * One runner as a two-line row: what it is and where it stands, then its
  * live counts, limit, rate and load. Expanding it opens its details and actions.
  */
-export function RunnerRow({ runner, expanded, onToggle, onChanged }: {
+export function RunnerRow({ runner, providerTypes = [], expanded, onToggle, onChanged }: {
   runner: RunnerStatus;
+  /** The provider types of installed plugins: editing a provider runner's settings uses its type's fields. */
+  providerTypes?: RunnerProviderType[];
   expanded: boolean;
   onToggle: () => void;
   onChanged: (runner: RunnerStatus | null) => void;
@@ -366,7 +376,7 @@ export function RunnerRow({ runner, expanded, onToggle, onChanged }: {
         </div>
       </div>
       <div id={detailsId} hidden={!expanded}>
-        {expanded && <RunnerDetails runner={runner} onChanged={onChanged} />}
+        {expanded && <RunnerDetails runner={runner} providerTypes={providerTypes} onChanged={onChanged} />}
       </div>
     </li>
   );
