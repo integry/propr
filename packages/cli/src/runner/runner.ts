@@ -55,7 +55,8 @@ import {
 } from "@propr/shared";
 import { INTERACTIVE_STDIN, normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
 import { ForwardRelay, forwardSidecarCommand } from "./forwardSidecar.js";
-import { RunSpool } from "./spool.js";
+import { RunSpool, type RunEventBuffer } from "./spool.js";
+import { TransientRunSpool } from "./transientSpool.js";
 import { RunnerRuntimeImages, ensureAgentImage, probeAgentImage } from "./runtimeImages.js";
 
 export const DEFAULT_RUNNER_SAMPLE_INTERVAL_MS = 15_000;
@@ -121,6 +122,8 @@ interface PersistedRun {
   state: "created" | "running" | "exited";
   exitCode: number | null;
   streamOffsets: Record<RunnerStream, number>;
+  /** An interactive session is never adopted after its stdin and transient transcript are gone. */
+  interactiveStdin?: true;
   resultDir?: string;
   /** The image the run's container was created from (a derived runtime image is kept while a run uses it). */
   image?: string;
@@ -130,7 +133,7 @@ interface PersistedRun {
 
 interface ActiveRun extends PersistedRun {
   dir: string;
-  spool: RunSpool;
+  spool: RunEventBuffer;
   /** Offset after the last event sent on the current connection. */
   sentOffset: number;
   attachment?: BackendAttachment;
@@ -499,7 +502,7 @@ function callerLabels(labels: Record<string, string> | undefined): Record<string
  * moved into an env file so no credential appears in a process list on the
  * runner host. There is no argv fallback for variables.
  */
-export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels: Record<string, string>, envFile: string, socketMount?: string): string[] {
+export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels: Record<string, string>, envFile: string, socketMount?: string, interactive = false): string[] {
   if (spec.network.policy?.mode === "restricted") {
     const clone = spec.workspace.clone;
     if (!socketMount || !clone) throw new Error("Missing restricted network proxy");
@@ -531,7 +534,7 @@ export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels:
     options.splice(rmAt, 1);
   }
   // The agent image exists for linux/amd64 only: an arm64 engine runs it under emulation, never another manifest.
-  return ["--platform", RUNNER_AGENT_IMAGE_PLATFORM, ...options, ...(socketMount ? ["-v", socketMount] : []), "--env-file", envFile, ...rendered.slice(imageAt)];
+  return ["--platform", RUNNER_AGENT_IMAGE_PLATFORM, ...(interactive ? ["--log-driver=none"] : []), ...options, ...(socketMount ? ["-v", socketMount] : []), "--env-file", envFile, ...rendered.slice(imageAt)];
 }
 
 /** Env-file content for a spec's variables in their effective order; refuses a name or value an env file cannot carry. */
@@ -742,6 +745,12 @@ export class ProprRunner {
         // A failed reap stays owed: the lease check retries it, and recovery goes on with the other containers.
         this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: persisted?.leaseExpiresAt ?? 0, whileDown: true });
         await this.reapPending(container.name);
+        continue;
+      }
+      if (persisted.interactiveStdin) {
+        // After a runner restart there is no stdin attachment or transcript to resume. Never reopen a disk spool.
+        await this.removeOrRetry(container.name);
+        this.removeRunDir(dir);
         continue;
       }
       try {
@@ -1003,6 +1012,7 @@ export class ProprRunner {
       restrictedNetwork: this.enforcesRestrictedNetwork,
       ...(this.backend.createProcess ? { limit: 1 as const } : {}),
       interactiveStdin: true,
+      transientInteractiveOutput: true,
     };
     if (image) {
       // The agent image is pulled, run and built for linux/amd64 only: before it is present that platform decides.
@@ -1024,7 +1034,7 @@ export class ProprRunner {
     return run;
   }
 
-  private newRun(persisted: PersistedRun, dir: string, spool: RunSpool, containerOwned: boolean): ActiveRun {
+  private newRun(persisted: PersistedRun, dir: string, spool: RunEventBuffer, containerOwned: boolean): ActiveRun {
     let markExited!: () => void;
     const exited = new Promise<void>((resolve) => { markExited = resolve; });
     const run: ActiveRun = {
@@ -1083,8 +1093,9 @@ export class ProprRunner {
     const run = this.newRun({
       runId, container, leaseExpiresAt: this.now() + leaseMs, state: "created", exitCode: null,
       streamOffsets: { stdout: 0, stderr: 0 }, image: spec.profile.image,
+      ...(request.interactiveStdin ? { interactiveStdin: true } : {}),
       ...(spec.workspace.mode === "clone" && spec.workspace.clone ? { resultDir: spec.workspace.clone.resultDir } : {}),
-    }, dir, RunSpool.create(join(dir, "spool"), this.spoolOptions()), false);
+    }, dir, request.interactiveStdin ? new TransientRunSpool() : RunSpool.create(join(dir, "spool"), this.spoolOptions()), false);
     this.runs.set(runId, run);
     this.persist(run);
 
@@ -1138,7 +1149,7 @@ export class ProprRunner {
         if (!this.backend.createProcess) writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
         const created = this.backend.createProcess
           ? this.backend.createProcess(container, labels, spec)
-          : this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount));
+          : this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount, run.interactiveStdin));
         await created.catch(() => { createFailed = true; });
         await created;
         run.containerOwned = true;
@@ -1959,7 +1970,8 @@ export class ProprRunner {
     if (!this.active(run)) return;
     const persisted: PersistedRun = {
       runId: run.runId, container: run.container, leaseExpiresAt: run.leaseExpiresAt, state: run.state,
-      exitCode: run.exitCode, streamOffsets: run.streamOffsets, ...(run.resultDir ? { resultDir: run.resultDir } : {}),
+      exitCode: run.exitCode, streamOffsets: run.streamOffsets,
+      ...(run.interactiveStdin ? { interactiveStdin: true } : {}), ...(run.resultDir ? { resultDir: run.resultDir } : {}),
       ...(run.image ? { image: run.image } : {}),
       ...(run.egressProxy ? { egressProxy: { ...run.egressProxy, ...(run.egress ? { stats: run.egress.stats() } : {}) } } : {}),
     };

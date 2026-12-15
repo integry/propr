@@ -27,6 +27,9 @@ export const RUNNER_LOGIN_LEASE_MS = 3 * 60_000;
 export const RUNNER_LOGIN_LIMIT_MS = 20 * 60_000;
 /** A `start` may pull the agent image first. */
 const START_TIMEOUT_MS = 30 * 60_000;
+/** Limit terminal text received before the owner's session can attach. */
+export const MAX_PREATTACH_LOGIN_CHARS = 64 * 1024;
+const TERMINAL_TRUNCATED = '[Earlier login output was dropped.]\n';
 
 /** The runner cannot keep a run's stdin open (built before interactive logins). */
 export class RunnerLoginUnsupportedError extends Error {
@@ -45,7 +48,7 @@ export function runnerLoginScript(request: Pick<RemoteLoginRequest, 'command' | 
         'umask 077',
         ...(directories.length ? [`mkdir -p -m 700 ${directories.map(shellQuote).join(' ')}`] : []),
         `cd ${REMOTE_LOGIN_HOME}`,
-        `exec script -qfec ${shellQuote(login)} /dev/null`,
+        `exec script --echo=never -qfec ${shellQuote(login)} /dev/null`,
     ].join('\n');
 }
 
@@ -91,15 +94,23 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
     const { signal } = request;
     await startupStep(signal, () => connection.ensure());
     const capabilities = await connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 30_000, signal });
-    if (capabilities.interactiveStdin !== true) {
-        throw new RunnerLoginUnsupportedError(`Runner ${runnerId} cannot run an interactive login: its \`propr runner\` is older than this instance. `
+    if (capabilities.interactiveStdin !== true || capabilities.transientInteractiveOutput !== true) {
+        throw new RunnerLoginUnsupportedError(`Runner ${runnerId} cannot run a private interactive login: its \`propr runner\` is older than this instance. `
             + 'Update the runner (for a provider-backed runner, its agent image), or use "Paste a key or token" instead.');
     }
     const runId = `login-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
 
-    const pending: string[] = [];
+    let closed: Promise<void> | undefined;
+    let pending = '';
+    let truncated = false;
     let listener: ((chunk: string) => void) | undefined;
-    const output = (chunk: string) => { if (listener) listener(chunk); else pending.push(chunk); };
+    const output = (chunk: string) => {
+        if (closed) return;
+        if (listener) { listener(chunk); return; }
+        const text = pending + chunk;
+        truncated ||= text.length > MAX_PREATTACH_LOGIN_CHARS;
+        pending = text.slice(-MAX_PREATTACH_LOGIN_CHARS);
+    };
     let settle!: { resolve: (code: number) => void; reject: (error: Error) => void };
     const exited = new Promise<number>((resolve, reject) => { settle = { resolve, reject }; });
     exited.catch(() => undefined);
@@ -114,6 +125,7 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         received: 0,
         onEvent(event: RunnerRunEvent) {
             if (event.kind === 'output') output(decoder.decode(Buffer.from(event.dataBase64, 'base64'), { stream: true }));
+            else if (event.kind === 'truncated') output(decoder.decode() + TERMINAL_TRUNCATED);
             else if (event.kind === 'lifecycle' && event.state === 'exited') finish(event.exitCode ?? 1);
             else if (event.kind === 'lifecycle' && event.state === 'removed') finish(new Error(`The login run on runner ${runnerId} was removed (${event.reason ?? 'removed'})`));
             else if (event.kind === 'startup' && event.step === 'pull' && event.status === 'started') request.onProgress?.(`Pulling the agent image on runner ${runnerId}…`);
@@ -124,7 +136,6 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         onReaped() { finish(new Error(`Runner ${runnerId} stopped the login: its lease lapsed`)); },
     });
 
-    let closed: Promise<void> | undefined;
     let dispatched = false;
     let accepted = false;
     let stopping = false;
@@ -146,6 +157,8 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         clearTimeout(timers.limit);
         renewal.abort();
         signal.removeEventListener('abort', onAbort);
+        pending = '';
+        listener = undefined;
         if (dispatched) {
             // Remove, not Stop, cancels a registered run that has not finished starting.
             const cleanup = AbortSignal.timeout(60_000);
@@ -188,7 +201,11 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         location: context.location ?? `runner ${runnerId}`,
         onOutput(next) {
             listener = next;
-            for (const chunk of pending.splice(0)) next(chunk);
+            const text = pending;
+            pending = '';
+            if (truncated) next(TERMINAL_TRUNCATED);
+            truncated = false;
+            if (text) next(text);
         },
         async write(input) {
             if (done) throw new Error('The login has ended');

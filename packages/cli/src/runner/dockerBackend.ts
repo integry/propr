@@ -97,17 +97,16 @@ export function dockerAttachmentSpawner(command = "docker"): DockerAttachSpawner
 
 function spawnAttachedClient(command: string, args: string[], handlers: BackendOutputHandlers, stdin?: BackendStdin): DockerClientAttachment {
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const interactive = stdin === INTERACTIVE_STDIN;
   let stderrTail = "";
   child.stdout.on("data", (chunk: Buffer) => handlers.onStdout(chunk));
   child.stderr.on("data", (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-CLIENT_STDERR_TAIL_BYTES);
+    // A login's transcript is for the session owner, not a generic startup error.
+    if (!interactive) stderrTail = (stderrTail + chunk.toString("utf8")).slice(-CLIENT_STDERR_TAIL_BYTES);
     handlers.onStderr(chunk);
   });
   child.stdin.on("error", () => undefined);
-  const interactive = stdin === INTERACTIVE_STDIN;
-  if (interactive) { /* kept open: the run's stdin, written through `input` */ }
-  else if (stdin) child.stdin.end(Buffer.from(stdin));
-  else child.stdin.end();
+  if (!interactive) child.stdin.end(stdin === undefined ? undefined : Buffer.from(stdin));
   const outcome = new Promise<{ code: number | null; error?: string; stderrTail: string }>((resolve) => {
     child.on("close", (code) => resolve({ code, stderrTail }));
     child.on("error", (error) => resolve({ code: null, error: error.message, stderrTail }));

@@ -3,12 +3,12 @@ import { test } from 'node:test';
 import { createInProcessRunnerChannelPair, RUNNER_PROTOCOL_VERSION, type InstanceSideChannel, type RunnerRequest, type RunnerRunEvent } from '../packages/shared/src/index.ts';
 import { RemoteRunnerConnection, type RunnerRunListener } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
 import {
-    RunnerLoginUnsupportedError, runnerLoginScript, runnerLoginSpec, startRunnerLogin, type RunnerLoginContext,
+    MAX_PREATTACH_LOGIN_CHARS, RunnerLoginUnsupportedError, runnerLoginScript, runnerLoginSpec, startRunnerLogin, type RunnerLoginContext,
 } from '../packages/core/src/agents/runtime/remote/remoteRunnerLogin.ts';
 
 const IMAGE = `registry.example/propr-agent@sha256:${'a'.repeat(64)}`;
 
-function fakeConnection(options: { interactiveStdin?: boolean; ephemeral?: boolean; files?: Record<string, string> } = {}) {
+function fakeConnection(options: { interactiveStdin?: boolean; transientInteractiveOutput?: boolean; ephemeral?: boolean; files?: Record<string, string> } = {}) {
     const requests: RunnerRequest[] = [];
     const listeners = new Map<string, RunnerRunListener>();
     let offset = 0;
@@ -20,7 +20,7 @@ function fakeConnection(options: { interactiveStdin?: boolean; ephemeral?: boole
         request: async (request: RunnerRequest) => {
             requests.push(request);
             switch (request.op) {
-                case 'capabilities': return { interactiveStdin: options.interactiveStdin ?? true };
+                case 'capabilities': return { interactiveStdin: options.interactiveStdin ?? true, transientInteractiveOutput: options.transientInteractiveOutput ?? true };
                 case 'start': return { runId: request.runId, container: 'c', leaseExpiresAt: Date.now() + 60_000 };
                 case 'write-stdin': return { written: Buffer.from(request.dataBase64 ?? '', 'base64').length };
                 case 'collect': return { files: (request.files ?? []).map(path => ({ path, contentBase64: options.files?.[path] ? Buffer.from(options.files[path]).toString('base64') : null })) };
@@ -49,7 +49,7 @@ test('the login runs as the agent user under script, with only the login environ
     assert.deepEqual(spec.env, []);
     const script = runnerLoginScript(request());
     assert.match(script, /mkdir -p -m 700 '\/home\/node\/\.config\/opencode' '\/home\/node\/\.local\/share\/opencode'/);
-    assert.match(script, /exec script -qfec '.*stty cols 1000 rows 40.*env.*-i.*OPENCODE_X=1.*HOME=\/home\/node.*opencode auth login/s);
+    assert.match(script, /exec script --echo=never -qfec '.*stty cols 1000 rows 40.*env.*-i.*OPENCODE_X=1.*HOME=\/home\/node.*opencode auth login/s);
     assert.throws(() => runnerLoginScript({ ...request(), directories: ['/etc/x'] }), /Invalid remote login path/);
 });
 
@@ -101,6 +101,34 @@ test('a runner without interactive stdin refuses the login before anything start
     await assert.rejects(startRunnerLogin({ connection: fake.connection, runnerId: 'old', image: IMAGE, authorize: async () => {} }, request()),
         (error: Error) => error instanceof RunnerLoginUnsupportedError && /Update the runner/.test(error.message) && /Paste a key or token/.test(error.message));
     assert.ok(!fake.requests.some(item => item.op === 'start'));
+});
+
+test('an older interactive runner without transient output is refused before it starts a login', async () => {
+    const fake = fakeConnection({ interactiveStdin: true, transientInteractiveOutput: false });
+    await assert.rejects(startRunnerLogin({ connection: fake.connection, runnerId: 'old', image: IMAGE, authorize: async () => {} }, request()),
+        (error: Error) => error instanceof RunnerLoginUnsupportedError && /private interactive login/.test(error.message));
+    assert.deepEqual(fake.requests.map(item => item.op), ['capabilities']);
+});
+
+test('the owner attaches to a bounded terminal buffer, with a clear truncation notice', async () => {
+    const fake = fakeConnection();
+    const login = await startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE, authorize: async () => {} }, request());
+    try {
+        const start = fake.requests.find(item => item.op === 'start');
+        assert.ok(start && start.op === 'start');
+        const early = `early fixture prompt ${'x'.repeat(MAX_PREATTACH_LOGIN_CHARS)}`;
+        const recent = 'recent fixture prompt';
+        fake.emit(start.runId, { kind: 'output', stream: 'stdout', streamOffset: 0, dataBase64: Buffer.from(early).toString('base64') });
+        fake.emit(start.runId, { kind: 'output', stream: 'stdout', streamOffset: early.length, dataBase64: Buffer.from(recent).toString('base64') });
+        const seen: string[] = [];
+        login.onOutput(chunk => seen.push(chunk));
+        assert.deepEqual(seen, ['[Earlier login output was dropped.]\n', (early + recent).slice(-MAX_PREATTACH_LOGIN_CHARS)]);
+        fake.emit(start.runId, { kind: 'output', stream: 'stdout', streamOffset: early.length + recent.length,
+            dataBase64: Buffer.from('later fixture feedback').toString('base64') });
+        assert.equal(seen.at(-1), 'later fixture feedback');
+        fake.emit(start.runId, { kind: 'truncated', droppedBytes: 120 });
+        assert.equal(seen.at(-1), '[Earlier login output was dropped.]\n');
+    } finally { await login.close(); }
 });
 
 test('a refused start removes the run and releases the machine; cancelling stops a started login', async () => {

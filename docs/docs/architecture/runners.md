@@ -136,10 +136,14 @@ Operations: `capabilities`, `prepare-image`, `probe-image`,
 
 **Interactive stdin.** A `start` with `interactiveStdin` keeps the run's stdin
 open; `write-stdin` writes to it (at most 64 KiB per call) or ends it. Runners
-report it as the `interactiveStdin` capability; it needs no protocol version
-change, and the instance refuses a login on a runner that lacks it. The stdin
-belongs to the run's first attachment, so it is gone after a reattach. Agent
-logins on an instance without Docker use it (see
+report the `interactiveStdin` and `transientInteractiveOutput` capabilities.
+Interactive output uses a small memory-only buffer and disables Docker
+container logging; normal runs still use the durable event spool. The
+instance refuses a login if either capability is missing. Input belongs to
+the first attachment, so restart the login if the attachment is lost. After
+a runner process restarts, it removes interrupted interactive sessions
+rather than adopting them. Agent logins run this way on instances without
+Docker (see
 [Interactive login without Docker](../features/agents-and-models.md#interactive-login-without-docker)).
 
 **Versions.** The current protocol is **v2**: `probe-image` and

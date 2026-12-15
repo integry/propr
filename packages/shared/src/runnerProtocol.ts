@@ -181,6 +181,8 @@ export interface RunnerCapabilities {
      * (`write-stdin`): an interactive agent login runs this way. Absent on runners built before it.
      */
     interactiveStdin?: boolean;
+    /** Interactive output is buffered only in memory and excluded from container logging. */
+    transientInteractiveOutput?: boolean;
 }
 
 /**
