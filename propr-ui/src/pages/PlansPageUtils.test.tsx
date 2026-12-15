@@ -1,5 +1,6 @@
+import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { getIssueSummaryTokens, getRepositoryShortName, getStatusBadge, getStatusLabel, hasMultipleRepositoryOwners, toSingleLinePlainText } from './PlansPageUtils';
+import { getIssueSummaryTokens, getRepositoryShortName, renderStatusStrip, getStatusLabel, hasMultipleRepositoryOwners, toSingleLinePlainText } from './PlansPageUtils';
 
 describe('toSingleLinePlainText', () => {
   it('strips markdown headings and line breaks from prompt-derived titles', () => {
@@ -14,15 +15,16 @@ describe('toSingleLinePlainText', () => {
   });
 });
 
-describe('getStatusBadge', () => {
-  it('uses the Task list pill palette: neutral review states, teal for active work, purple merges, red failures', () => {
-    for (const status of ['review', 'pr_created', 'executed', 'approved']) {
-      expect(getStatusBadge(status)).toBe('bg-slate-100 text-slate-700 border border-slate-200');
-    }
-    expect(getStatusBadge('draft')).toBe('bg-slate-100 text-slate-600 border border-slate-200');
-    expect(getStatusBadge('generating')).toBe('bg-teal-50 text-teal-700 border border-teal-200');
-    expect(getStatusBadge('merged')).toBe('bg-purple-50 text-purple-700 border border-purple-200');
-    expect(getStatusBadge('failed')).toBe('bg-red-50 text-red-700 border border-red-200');
+describe('plan list status', () => {
+  it.each([
+    ['review', 'In Review', 'text-amber-800'],
+    ['draft', 'Draft', 'text-slate-600'],
+    ['generating', 'Generating', 'text-blue-700'],
+    ['merged', 'Merged', 'text-teal-700'],
+    ['failed', 'Failed', 'text-red-700'],
+  ])('renders %s with its workflow label and lifecycle tone', (status, label, tone) => {
+    render(renderStatusStrip(null, status));
+    expect(screen.getByTitle(label)).toHaveClass(tone, 'text-xs', 'font-medium');
   });
 
   it('labels the review stage plainly', () => {

@@ -2,6 +2,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { getStatusPill } from '../components/TaskList/utils.tsx';
+import { TaskRepository } from '../components/TaskList/TaskRows';
+import { buildTaskRow } from '../components/TaskList/rowModel';
 import GoalsPageView from './GoalsPage';
 import * as goalsApi from '../api/goals';
 import { getInstanceCatalog, getTaskLiveDetails } from '../api/proprApi';
@@ -203,7 +206,7 @@ describe('GoalsPage', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
 
     await act(async () => { refresh.resolve({ goals: [{ ...goal, desiredState: 'paused' }] }); });
-    expect(await screen.findByText('Paused')).toBeInTheDocument();
+    expect(await screen.findByTitle('Paused')).toBeInTheDocument();
   });
 
   it('draws the goal console as a skeleton until its first read lands', async () => {
@@ -261,7 +264,7 @@ describe('GoalsPage', () => {
     });
 
     await waitFor(() => expect(goalsApi.listGoals).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText('Paused')).toBeInTheDocument();
+    expect(await screen.findByTitle('Paused')).toBeInTheDocument();
     expect(goalsApi.listGoals).toHaveBeenCalledTimes(2);
   });
 
@@ -679,7 +682,7 @@ describe('GoalsPage', () => {
     expect(screen.getByText(goal.title)).toHaveClass('truncate');
     expect(screen.getByText(goal.objective)).toHaveClass('truncate');
     expect(screen.getByTitle('acme/web')).toHaveTextContent(/^web$/);
-    expect(screen.getByText('web')).toHaveClass('font-mono');
+    expect(screen.getByText('web')).toHaveClass('truncate');
     expect(screen.getByText('Codex')).toHaveClass('sr-only');
     expect(screen.getByText('GPT-5.6 Sol')).toBeInTheDocument();
   });
@@ -713,26 +716,41 @@ describe('GoalsPage', () => {
     });
     render(<MemoryRouter initialEntries={['/goals']}><Routes><Route path="/goals" element={<GoalsPage />} /></Routes></MemoryRouter>);
 
-    await screen.findByText('running');
+    const queue = within(await screen.findByRole('list', { name: 'Goal work queue' }));
     states.forEach(({ label }) => {
-      const badge = screen.getByText(label);
-      expect(badge).toHaveClass('inline-flex', 'items-center', 'gap-1.5', 'rounded-full', 'px-2', 'py-0.5', 'text-xs');
-      expect(badge.querySelector('svg')).not.toBeNull();
+      const badge = queue.getByTitle(label[0].toUpperCase() + label.slice(1));
+      expect(badge).toHaveClass('inline-flex', 'items-center', 'gap-1.5', 'text-xs', 'font-medium');
+      expect(badge.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+      if (['completed', 'failed', 'cancelled'].includes(label)) {
+        const task = render(getStatusPill(label));
+        expect(badge.isEqualNode(task.container.firstChild)).toBe(true);
+      }
     });
+    expect(queue.getByTitle('Paused')).toHaveClass('text-amber-800');
+    expect(queue.getByTitle('Cancelling').querySelector('svg')).toHaveClass('motion-safe:animate-spin');
   });
 
-  it('shows the repository as a hugging monospace chip with no repeated GitHub fallback mark', async () => {
-    vi.mocked(goalsApi.listGoals).mockResolvedValue({ goals: [goal] });
+  it('uses the Tasks repository label and keeps a long slug accessible', async () => {
+    const repoName = 'customer-analytics-dashboard-integration-and-reporting-service';
+    const repository = `acme/${repoName}`;
+    vi.mocked(goalsApi.listGoals).mockResolvedValue({ goals: [{ ...goal, repository }] });
     render(<MemoryRouter initialEntries={['/goals']}><Routes><Route path="/goals" element={<GoalsPage />} /></Routes></MemoryRouter>);
 
     const chip = await screen.findByTestId('repository-chip');
-    expect(chip).toHaveClass('inline-flex', 'font-mono', 'bg-slate-100', 'border', 'border-slate-200', 'rounded-sm');
-    expect(chip).not.toHaveClass('block', 'w-full');
-    // The short name, with the owner kept in the tooltip.
-    expect(chip).toHaveTextContent(/^web$/);
-    expect(chip).toHaveAttribute('title', 'acme/web');
-    // Repositories without their own icon leave the slug alone instead of repeating the GitHub logo.
-    expect(within(chip).queryByTestId('repository-icon-fallback')).not.toBeInTheDocument();
+    expect(chip).toHaveAccessibleName(repository);
+    expect(chip).toHaveAttribute('title', repository);
+    expect(within(chip).getByText(repoName)).toHaveClass('truncate');
+    const row = buildTaskRow({ key: 'example', repoOwner: 'acme', repoName, tasks: [{ id: 'one', repository, status: 'completed', createdAt: '2026-01-01' }] });
+    const task = render(<TaskRepository row={row} />);
+    expect(chip.isEqualNode(within(task.container).getByTestId('repository-chip'))).toBe(true);
+  });
+
+  it('shows both owners when goal repositories would have identical short labels', async () => {
+    vi.mocked(goalsApi.listGoals).mockResolvedValue({ goals: [goal, { ...goal, id: 'fork', repository: 'other/web' }] });
+    render(<MemoryRouter initialEntries={['/goals']}><Routes><Route path="/goals" element={<GoalsPage />} /></Routes></MemoryRouter>);
+    const queue = within(await screen.findByRole('list', { name: 'Goal work queue' }));
+    expect(queue.getByTitle('acme/web')).toHaveTextContent('acme/web');
+    expect(queue.getByTitle('other/web')).toHaveTextContent('other/web');
   });
 
   it('holds one uniform row height with a single neutral sub-status line', async () => {
@@ -766,7 +784,7 @@ describe('GoalsPage', () => {
     expect(within(objective.parentElement as HTMLElement).getByText('GPT-5.6 Sol')).toBeInTheDocument();
   });
 
-  it('keeps completed rows quiet, gray and free of a repeated activity column', async () => {
+  it('keeps completed rows free of a repeated activity column', async () => {
     vi.mocked(goalsApi.listGoals).mockResolvedValue({ goals: [{
       ...goal,
       desiredState: 'running' as const,
@@ -775,9 +793,7 @@ describe('GoalsPage', () => {
     }] });
     render(<MemoryRouter initialEntries={['/goals']}><Routes><Route path="/goals" element={<GoalsPage />} /></Routes></MemoryRouter>);
 
-    const completed = await screen.findByText('completed');
-    expect(completed).toHaveClass('bg-slate-100', 'text-slate-600');
-    expect(completed).not.toHaveClass('bg-green-100');
+    expect(await screen.findByTitle('Completed')).toHaveClass('text-emerald-700');
     // A settled goal has no live activity or open checklist to report.
     expect(screen.queryByText('Implement API')).not.toBeInTheDocument();
     expect(screen.queryByText('1/1 steps')).not.toBeInTheDocument();
