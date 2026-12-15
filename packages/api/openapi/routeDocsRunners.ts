@@ -313,7 +313,7 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
       200: { description: 'The runner, and whether anything changed.', schema: ProviderRunnerSettingsResult },
       400: { description: 'Invalid settings (`INVALID_RUNNER_SETTINGS`), or an attempt to change the plugin or provider.' },
       404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
-      409: { description: 'A built-in runner (`RUNNER_BUILT_IN`), a runner that is not provider-backed (`RUNNER_NOT_PROVIDER_BACKED`), or its provider plugin is not installed (`UNKNOWN_RUNNER_PROVIDER`).' },
+      409: { description: 'A built-in runner (`RUNNER_BUILT_IN`), a runner that is not provider-backed (`RUNNER_NOT_PROVIDER_BACKED`), its provider plugin is not installed (`UNKNOWN_RUNNER_PROVIDER`), or the settings changed during the request (`RUNNER_SETTINGS_CONFLICT`; reload and retry).' },
     },
   },
   'POST /api/admin/runners/:runnerId/enable': {

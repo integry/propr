@@ -53,7 +53,12 @@ async function harness(overrides: Partial<RunnerStatusDeps> = {}, stored: AgentR
     const deps: RunnerStatusDeps = {
         database: db, environment: {}, now: () => clock.now,
         readDefinitions: async () => state.stored.map(runner => ({ ...runner, settings: { ...runner.settings } })),
-        saveDefinitions: async runners => { state.stored = runners; return runners; },
+        mutateDefinitions: async edit => {
+            const draft = structuredClone(state.stored);
+            const result = edit(draft);
+            if (result.changed) state.stored = draft;
+            return result;
+        },
         readAgents: async () => [{ alias: 'claude-prod', enabled: true, runtime: ['gpu-box', 'docker'] }, { alias: 'off', enabled: false, runtime: 'cloud' }],
         readAdmission: async () => ({ runners: [] }),
         inferLimit: async runner => ({ limit: runner.id === 'gpu-box' ? 4 : null, source: 'test' }),
@@ -368,4 +373,85 @@ test('dependents are the enabled agents listing a runner; a spill wait reads in 
     assert.equal(formatSpillWait(45_000), '45s');
     assert.equal(formatSpillWait(90_000), '1m 30s');
     assert.equal(formatSpillWait(2 * 3600_000 + 5 * 60_000), '2h 5m');
+});
+
+test('changing provider settings does not overwrite an overlapping unrelated limit edit', async () => {
+    let entered!: () => void;
+    let proceed!: () => void;
+    const pluginEntered = new Promise<void>(resolve => { entered = resolve; });
+    const resumePlugin = new Promise<void>(resolve => { proceed = resolve; });
+    const h = await harness({
+        pluginManifests: async () => { entered(); await resumePlugin; return [manifest()]; },
+    }, [
+        { id: 'cloud', kind: 'plugin', enabled: true, settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, 'provider.size': 'small' } },
+        { id: 'gpu-box', kind: 'remote', enabled: true, limit: 2, settings: {} },
+    ]);
+    const update = h.service.setProviderSettings('cloud', { maxMachines: 2, settings: { size: 'large' } });
+    await pluginEntered;
+    await h.service.setLimit('gpu-box', 4);
+    assert.equal(h.stored.find(x => x.id === 'gpu-box')?.limit, 4);
+    proceed();
+    await update;
+    assert.equal(h.stored.find(x => x.id === 'cloud')?.settings['provider.size'], 'large');
+    assert.equal(h.stored.find(x => x.id === 'gpu-box')?.limit, 4);
+});
+
+test('transaction preserves another writer’s limit and refuses removed or changed provider settings', async t => {
+    const { mutateAgentRunnerDefinitions } = await import('../src/agents/runtime/agentRunnerStore.js');
+    const { db: defaultDb } = await import('../src/db/connection.js');
+    t.after(() => defaultDb.destroy());
+    const configDb = await database();
+    await configDb.schema.createTable('system_configs', table => {
+        table.string('key').primary(); table.json('value').notNullable();
+        table.timestamp('created_at').notNullable(); table.timestamp('updated_at').notNullable();
+    });
+    const demo: AgentRunnerDefinition = { id: 'cloud', kind: 'plugin', enabled: true, settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, 'provider.size': 'small' } };
+    const readDefinitions = async (): Promise<AgentRunnerDefinition[]> => {
+        const row = await configDb('system_configs').where({ key: 'agent_runners' }).first('value');
+        return row ? JSON.parse(row.value) : [];
+    };
+    const mutateDefinitions: NonNullable<RunnerStatusDeps['mutateDefinitions']> = edit => mutateAgentRunnerDefinitions(configDb, edit);
+    const second = await harness({ readDefinitions, mutateDefinitions });
+    for (const result of ['limit', 'same', 'removed', 'changed'] as const) {
+        await mutateDefinitions(rows => {
+            rows.splice(0, rows.length, demo, { id: 'gpu-box', kind: 'remote', enabled: true, limit: 2, settings: {} });
+            return { value: null, changed: true };
+        });
+        let entered!: () => void;
+        let proceed!: () => void;
+        const pluginEntered = new Promise<void>(resolve => { entered = resolve; });
+        const resumePlugin = new Promise<void>(resolve => { proceed = resolve; });
+        const first = await harness({
+            readDefinitions, mutateDefinitions,
+            pluginManifests: async () => { entered(); await resumePlugin; return [manifest()]; },
+        });
+        const edit = { maxMachines: 2, settings: { size: 'large' } };
+        const pending = first.service.setProviderSettings('cloud', edit);
+        const wanted = result === 'removed' ? assert.rejects(pending, { code: 'RUNNER_NOT_FOUND' })
+            : result === 'changed' ? assert.rejects(pending, { code: 'RUNNER_SETTINGS_CONFLICT' }) : pending;
+        await Promise.race([pluginEntered, pending.then(() => { throw new Error('settings edit unexpectedly completed before manifest read'); })]);
+        try {
+            if (result === 'limit') {
+                await second.service.setLimit('gpu-box', 4);
+                await second.service.setLimit('cloud', 5);
+            } else if (result === 'removed') {
+                await mutateDefinitions(rows => { rows.splice(0, 1); return { value: null, changed: true }; });
+            } else {
+                await second.service.setProviderSettings('cloud', result === 'same' ? edit : { ...edit, settings: { size: 'medium' } });
+            }
+        } finally { proceed(); }
+        const completed = await wanted;
+        const rows = await readDefinitions();
+        if (result === 'limit') {
+            assert.equal(rows.find(r => r.id === 'gpu-box')?.limit, 4);
+            assert.equal(rows.find(r => r.id === 'cloud')?.limit, 5);
+            assert.equal(rows.find(r => r.id === 'cloud')?.settings['provider.size'], 'large');
+        } else if (result === 'removed') {
+            assert.equal(rows.some(r => r.id === 'cloud'), false);
+        } else if (result === 'changed') {
+            assert.equal(rows.find(r => r.id === 'cloud')?.settings['provider.size'], 'medium');
+        } else {
+            assert.equal(completed?.changed, false);
+        }
+    }
 });

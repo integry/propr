@@ -1421,7 +1421,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: A built-in runner (`RUNNER_BUILT_IN`), a runner that is not provider-backed (`RUNNER_NOT_PROVIDER_BACKED`), or its provider plugin is not installed (`UNKNOWN_RUNNER_PROVIDER`).
+          description: A built-in runner (`RUNNER_BUILT_IN`), a runner that is not provider-backed (`RUNNER_NOT_PROVIDER_BACKED`), its provider plugin is not installed (`UNKNOWN_RUNNER_PROVIDER`), or the settings changed during the request (`RUNNER_SETTINGS_CONFLICT`; reload and retry).
           content:
             application/json:
               schema:

@@ -1,4 +1,5 @@
 import { AGENT_RUNNERS_CONFIG_KEY, parseAgentRunnerDefinitions, type AgentRunnerDefinition } from '@propr/shared';
+import type { Knex } from 'knex';
 import logger from '../../utils/logger.js';
 import { setAgentRunnerDefinitions } from './runtimeSelection.js';
 
@@ -37,4 +38,29 @@ export async function saveAgentRunnerDefinitions(value: unknown): Promise<AgentR
     const { saveConfig } = await import('../../config/configStore.js');
     if (!await saveConfig(AGENT_RUNNERS_CONFIG_KEY, runners)) throw new Error('Could not save agent runner definitions');
     return runners;
+}
+
+/** One transactional edit of the runner list. The first write reserves SQLite's writer; other DBs lock the config row. */
+export async function mutateAgentRunnerDefinitions<T>(
+    database: Knex,
+    edit: (runners: AgentRunnerDefinition[]) => { value: T; changed: boolean },
+): Promise<{ value: T; changed: boolean }> {
+    const { getConfigWithClient, saveConfig } = await import('../../config/configStore.js');
+    return database.transaction(async trx => {
+        await trx('system_configs').insert({
+            key: AGENT_RUNNERS_CONFIG_KEY, value: '[]', created_at: trx.fn.now(), updated_at: trx.fn.now(),
+        }).onConflict('key').ignore();
+        if (trx.client.config.client !== 'better-sqlite3' && trx.client.config.client !== 'sqlite3') {
+            await trx('system_configs').where({ key: AGENT_RUNNERS_CONFIG_KEY }).forUpdate().first('key');
+        }
+        const { runners, errors } = parseAgentRunnerDefinitions(await getConfigWithClient<unknown>(AGENT_RUNNERS_CONFIG_KEY, [], trx, true));
+        if (errors.length > 0) throw new Error(`Invalid agent runner definitions: ${errors.join('; ')}`);
+        const result = edit(runners);
+        if (result.changed) {
+            const checked = parseAgentRunnerDefinitions(runners);
+            if (checked.errors.length > 0) throw new Error(`Invalid agent runner definitions: ${checked.errors.join('; ')}`);
+            await saveConfig(AGENT_RUNNERS_CONFIG_KEY, checked.runners, trx);
+        }
+        return result;
+    });
 }
