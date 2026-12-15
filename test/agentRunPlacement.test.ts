@@ -151,6 +151,18 @@ test('a scratch analysis run (a Codex review) is refused on a provider or enroll
     assert.deepEqual(writable.candidates.map(candidate => [candidate.runner.id, candidate.mode]), [['flym3', 'clone']]);
 });
 
+test('a run that needs its workspace bind-mounted on the instance (plan generation) is refused on clone-only runners and spills to Docker', async () => {
+    const hostSpec = { ...spec(), workspace: { ...spec().workspace, mode: 'bind' as const, hostWorkspaceFor: 'plan generation' } } as Spec;
+    const cloneOnly = { supportsBindMounts: false, workspaceTransports: ['clone'] as const };
+    const runtimes = { flym4: fake('plugin', cloneOnly), docker: fake('docker') };
+    const listed = (id: string, kind: string) => ({ runner: { id, kind, settings: {}, enabled: true } });
+    await assert.rejects(planAgentRunPlacement({ listed: [listed('flym4', 'plugin')], config: null, spec: hostSpec, options: {} }, deps(runtimes)),
+        (error: Error & { capability?: string; code?: string }) => error.name === 'AgentRuntimeCapabilityError' && error.code === 'AGENT_RUNTIME_CAPABILITY_UNSUPPORTED'
+            && error.message === `Agent runner "flym4" cannot run claude-issue-1-abc: it needs a workspace bind-mounted on the instance (plan generation), which only the instance's Docker runner provides`);
+    const placement = await planAgentRunPlacement({ listed: [listed('flym4', 'plugin'), listed('docker', 'docker')], config: null, spec: hostSpec, options: {} }, deps(runtimes));
+    assert.deepEqual(placement.candidates.map(candidate => [candidate.runner.id, candidate.mode]), [['docker', 'bind']]);
+});
+
 test('a run every listed runner refuses fails with the reason of each runner; a lone runner keeps its own refusal', async () => {
     const runtimes = {
         sprites: fake('sprites', { supportsRuntimePackages: false }),

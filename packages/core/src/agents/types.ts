@@ -435,6 +435,11 @@ export interface AgentExecutionResult {
     rawOutput?: string;
     exitCode?: number | null;
     error?: string;
+    /**
+     * The failure's error code where it has one, e.g. `AGENT_RUNTIME_CAPABILITY_UNSUPPORTED` for a run
+     * refused before launch (no listed runner can run it), whose message is meant for the operator.
+     */
+    errorCode?: string;
     /** Why an otherwise publishable implementation run stopped before completion. */
     terminationReason?: AgentTerminationReason;
     /**
