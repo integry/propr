@@ -178,6 +178,20 @@ test('without a runner the deploy token is saved unverified, with no request: it
   assert.equal(requests.length, 0);
 });
 
+test('a refusal with two configured apps identifies the denied app without advising a token that cannot cover both', async () => {
+  const { ctx, respond, requests } = kit();
+  respond(`${MACHINES}?`, { json: [] });
+  respond('https://api.machines.dev/v1/apps/previous-app/machines?', { status: 403, json: { error: 'private-provider-detail' } });
+  const result = await handlers.checkConnection(checkInput(['propr-runners', 'previous-app']), ctx);
+  assert.equal(result.status, 'refused');
+  assert.match(result.reason ?? '', /app previous-app \(HTTP 403\)\. One deploy token covers one Fly app\./);
+  assert.match(result.reason ?? '', /Settings > Runners\. Keep access to old apps until their runner machines are cleaned up\./);
+  assert.doesNotMatch(result.reason ?? '', /fly tokens create|private-provider-detail/);
+  assert.deepEqual(requests.map(r => [r.init.method ?? 'GET', new URL(r.url).pathname]), [
+    ['GET', '/v1/apps/propr-runners/machines'], ['GET', '/v1/apps/previous-app/machines'],
+  ]);
+});
+
 test('the connection check refuses a token Fly rejects and leaves a missing app or an unreachable service unverified', async () => {
   const { ctx, respond } = kit();
   respond(`${MACHINES}?`, { status: 401, json: { error: 'unauthorized' } });

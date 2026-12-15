@@ -83,7 +83,7 @@ test('setting a checked token answers with the check: refused with the reason, o
   await store.install('1', 'hetzner-cloud');
   const refused = await put(TOKEN);
   assert.equal(refused.status, 400);
-  assert.match(String(refused.body.error), /^The Hetzner Cloud API token was not saved: Hetzner Cloud refused the API token \(HTTP 401, unauthorized\)/);
+  assert.match(String(refused.body.error), /^The Hetzner Cloud API token was not saved\. Any previously saved token was left unchanged\. Hetzner Cloud refused the API token \(HTTP 401, unauthorized\)/);
   assert.equal(requests.length, 1, 'the route ran the check with its own handler options');
   assert.equal(requests[0].headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(await store.connectionSecret('hetzner-cloud', 'api-token'), null, 'nothing stored');

@@ -319,7 +319,9 @@ export class PluginStore {
     const target = { pluginId, manifest, record: installationRecord(row) };
     const check = await checkPluginConnection(this.database, target, connection.name, value, (plugin, other) => this.connectionSecret(plugin, other),
       { catalog: this.catalog, environment: this.environment, ...options });
-    if (check?.status === 'refused') throw new PluginError(400, `The ${connection.label} was not saved: ${check.reason}`);
+    if (check?.status === 'refused') {
+      throw new PluginError(400, `The ${connection.label} was not saved. Any previously saved token was left unchanged. ${check.reason}`);
+    }
     return check;
   }
 

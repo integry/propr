@@ -213,8 +213,11 @@ export async function checkDeployToken(input: PluginConnectionCheckInput, ctx: P
   }
   const unverified: string[] = [];
   for (const app of apps) {
+    const guidance = apps.length === 1
+      ? `Create one with fly tokens create deploy -a ${app} and paste it whole, FlyV1 included.`
+      : 'One deploy token covers one Fly app. Check the configured apps in Settings > Runners. Keep access to old apps until their runner machines are cleaned up.';
     const result = await checkProviderToken(ctx, service, `${appUrl(app)}?metadata.propr-plugin=${PLUGIN_LABEL}`, (status, code) =>
-      `Fly.io refused the deploy token for app ${app} (HTTP ${status}${code ? `, ${code}` : ''}). Create one with fly tokens create deploy -a ${app} and paste it whole, FlyV1 included.`);
+      `Fly.io refused the deploy token for app ${app} (HTTP ${status}${code ? `, ${code}` : ''}). ${guidance}`);
     if (result.status === 'refused') return result;
     if (result.status === 'unverified') unverified.push(/HTTP 404/.test(result.reason) ? `Fly.io has no app ${app} that this token can see: check the runner's Fly app` : `${app}: ${result.reason}`);
   }

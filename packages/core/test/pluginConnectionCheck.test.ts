@@ -80,7 +80,7 @@ test('a token the service rejects (401 or 403) is refused with the reason, and t
   await assert.rejects(f.store.setConnection('1', 'hetzner-cloud', 'api-token', HETZNER_TOKEN, f.check), (error: unknown) => {
     assert.ok(error instanceof PluginError);
     assert.equal(error.status, 400);
-    assert.equal(error.message, 'The Hetzner Cloud API token was not saved: Hetzner Cloud refused the API token (HTTP 401, unauthorized). Create a Read & Write API token in the project (Security, API tokens) and paste it whole.');
+    assert.equal(error.message, 'The Hetzner Cloud API token was not saved. Any previously saved token was left unchanged. Hetzner Cloud refused the API token (HTTP 401, unauthorized). Create a Read & Write API token in the project (Security, API tokens) and paste it whole.');
     assert.doesNotMatch(error.message, /sentinel/);
     return true;
   });
@@ -134,7 +134,7 @@ test('the Fly deploy token is checked against each runner\'s app, and saved unve
 
   answer = { status: 401, body: { error: 'unauthorized' } };
   await assert.rejects(f.store.setConnection('1', 'fly-machines', 'api-token', `${FLY_TOKEN}x`, { ...f.check, runners }),
-    /The Fly\.io deploy token was not saved: Fly\.io refused the deploy token for app propr-runners \(HTTP 401\)\. Create one with fly tokens create deploy -a propr-runners/);
+    /The Fly\.io deploy token was not saved\. Any previously saved token was left unchanged\. Fly\.io refused the deploy token for app propr-runners \(HTTP 401\)\. Create one with fly tokens create deploy -a propr-runners/);
   assert.equal(await f.store.connectionSecret('fly-machines', 'api-token'), FLY_TOKEN);
   assert.doesNotMatch(await auditText(f), /flycheck-sentinel|fm2_/);
 });
