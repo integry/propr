@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, mock, test } from 'node:test';
-import { loginDatabase, readLoginDatabase } from './fixtures/openCodeLogin.js';
+import { largeLegacyLoginDatabase, loginDatabase, openHistoryInWal, readLoginDatabase } from './fixtures/openCodeLogin.js';
 
 type Call = { command: string; args: string[]; options: Record<string, any> };
 const calls: Call[] = [];
@@ -518,17 +518,54 @@ test('a small personal database is not a login snapshot or a write-back target',
     assert.deepEqual(fs.readFileSync(path.join(root, 'opencode.db')), original);
 });
 
-test('a large OpenCode database (a user\'s own, with sessions) is left out of the run instead of failing it', async () => {
-    const big = 'x'.repeat(1024 * 1024 + 1);
-    const root = makeStore({ 'opencode.db': big, 'auth.json': 'opencode-v1' });
+test('large OpenCode 1.x history never travels with its login files', async () => {
+    const big = largeLegacyLoginDatabase();
+    assert.ok(big.length > 1024 * 1024);
+    const root = makeStore({ 'opencode.db': big, 'auth.json': '{"example":{"type":"api","key":"fixture"}}', 'account.json': '{}' });
+    const target = path.join(root, 'opencode.db');
+    const requests = [{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }] as const;
     const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-big-locks') } });
-    const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
-    assert.deepEqual(bundle.stores[0].files, []);
+    const names = ['account.json', 'auth.json', 'opencode.db'];
+    assert.deepEqual(fs.readdirSync(root).sort(), names);
+    const bundle = broker.materialize(requests);
+    assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['auth.json', 'account.json']);
+    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
     assert.deepEqual(bundle.stores[0].skipped, [{ path: 'opencode.db', reason: 'oversized' }]);
-    // Not a run output either, so a run's database never replaces it.
-    assert.deepEqual(bundle.stores[0].outputs, []);
-    await broker.commit(bundle, [{ storeId: 'opencode-data', path: 'opencode.db', content: Buffer.from('run'), mtimeMs: Date.now() + 5_000 }]);
-    assert.equal(fs.readFileSync(path.join(root, 'opencode.db'), 'utf8'), big);
+    // The classification does not create journals or touch history.
+    assert.deepEqual(fs.readdirSync(root).sort(), names);
+    assert.deepEqual(fs.readFileSync(target), big);
+
+    const close = openHistoryInWal(target);
+    try {
+        assert.ok(fs.existsSync(target + '-wal') && fs.existsSync(target + '-shm'));
+        const before = fs.readFileSync(target + '-wal');
+        const live = broker.materialize(requests);
+        assert.deepEqual(live.stores[0].files.map(file => file.path), ['auth.json', 'account.json']);
+        assert.deepEqual(live.stores[0].outputs, ['auth.json', 'account.json']);
+        assert.deepEqual(fs.readFileSync(target + '-wal'), before, 'inspection does not write or checkpoint the WAL');
+    } finally { close(); }
+    const closed = fs.readFileSync(target);
+    assert.deepEqual(fs.readdirSync(root).sort(), names);
+    assert.deepEqual(broker.materialize(requests).stores[0].outputs, ['auth.json', 'account.json']);
+    assert.deepEqual(fs.readdirSync(root).sort(), names, 'reading an idle WAL-mode database does not create sidecars');
+    assert.deepEqual(fs.readFileSync(target), closed);
+});
+
+test('open OpenCode 1.x history also leaves the config-tree fallback login available', () => {
+    const root = makeStore({
+        'opencode.json': '{}',
+        'xdg-data/opencode/opencode.db': loginDatabase('legacy', { legacy: true, empty: true }),
+        'xdg-data/opencode/auth.json': '{"example":{"type":"api","key":"fixture"}}',
+        'xdg-data/opencode/account.json': '{}',
+    });
+    const close = openHistoryInWal(path.join(root, 'xdg-data/opencode/opencode.db'));
+    try {
+        const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-config-legacy-locks') } });
+        const bundle = broker.materialize([{ id: 'opencode-config', provider: 'opencode', store: 'config', canonicalRoot: root }]);
+        const logins = ['xdg-data/opencode/auth.json', 'xdg-data/opencode/account.json'];
+        assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['opencode.json', ...logins]);
+        assert.deepEqual(bundle.stores[0].outputs, logins);
+    } finally { close(); }
 });
 
 test('OpenCode never stages leftover legacy logins or write-back paths for an authoritative or unknown database', async () => {

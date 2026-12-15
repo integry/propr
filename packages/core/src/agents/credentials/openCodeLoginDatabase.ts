@@ -1,4 +1,9 @@
+import type { Stats } from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { lstatInside } from './credentialStoreReads.js';
 import { oauthRefreshFields } from './piCredentialRefresh.js';
 import { OPENCODE_LOGIN_DATABASE_MAX_BYTES } from './providerManifests.js';
 
@@ -62,8 +67,68 @@ function validRow(row: Row): boolean {
         && typeof row.value === 'string' && !!openCodeEntrySecret(JSON.parse(row.value));
 }
 
-function hasLegacySchema(names: string[]): boolean {
-    return names.includes('session') && (!names.includes('credential') || names.includes('data_migration'));
+function hasOpenCode2Marker(names: readonly string[]): boolean {
+    return names.includes('session_v2') || names.includes('machine');
+}
+
+function hasLegacySchema(names: readonly string[]): boolean {
+    // Older builds precede data_migration; require their session schema, not
+    // just a table called session in some database we do not recognize.
+    return !hasOpenCode2Marker(names) && names.includes('session')
+        && (names.includes('data_migration') || (!names.includes('credential') && names.includes('message') && names.includes('part')));
+}
+
+const sidecars = ['', '-wal', '-shm', '-journal'] as const;
+
+function loginDatabaseFiles(root: string, relative: string): (Stats | undefined)[] | undefined {
+    const files: (Stats | undefined)[] = [];
+    for (const suffix of sidecars) {
+        const stat = lstatInside(root, relative + suffix);
+        if (stat === 'symlink' || (stat && !stat.isFile())) return;
+        files.push(stat);
+    }
+    return files;
+}
+
+function sameDatabaseFiles(before: (Stats | undefined)[], after: (Stats | undefined)[]): boolean {
+    return before.every((stat, index) => {
+        const current = after[index];
+        if (!stat || !current) return stat === current;
+        if (stat.dev !== current.dev || stat.ino !== current.ino || stat.size !== current.size) return false;
+        // A read transaction can update shared-memory read marks. Actual
+        // committed schema content lives in the database and WAL, not SHM.
+        return sidecars[index] === '-shm' || (stat.mtimeMs === current.mtimeMs && stat.ctimeMs === current.ctimeMs);
+    });
+}
+
+/**
+ * Classify a local history database by metadata only. The size limit still
+ * applies to credential contents; a session database is never copied.
+ */
+export function isLegacyOpenCodeStoreFile(root: string, relative: string): boolean {
+    let db: DatabaseSync | undefined;
+    try {
+        const before = loginDatabaseFiles(root, relative);
+        if (!before?.[0]) return false;
+        const [, wal, shm, journal] = before;
+        // A live WAL must be read with its existing shared index. Opening a
+        // partial pair could either miss current schema or create a sidecar.
+        if (Boolean(wal) !== Boolean(shm)) return false;
+        const uri = pathToFileURL(path.resolve(root, relative));
+        uri.search = wal || journal ? 'mode=ro' : 'mode=ro&immutable=1';
+        // Unlike the native buffer reader, node:sqlite accepts file URI flags.
+        const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+        db = new DatabaseSync(uri.href, { readOnly: true });
+        db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA busy_timeout=0');
+        const tables = db.prepare(`SELECT name FROM sqlite_schema WHERE type='table'
+            AND name IN ('session','data_migration','message','part','credential','session_v2','machine')`).all();
+        if (!hasLegacySchema(tables.map(row => String(row.name)))) return false;
+        const after = loginDatabaseFiles(root, relative);
+        // Keep the result only if the database and journal set stayed put. In
+        // particular, a newly opened WAL invalidates an immutable read.
+        return !!after && sameDatabaseFiles(before, after);
+    } catch { return false; }
+    finally { db?.close(); }
 }
 
 function inspect(input: Buffer, owned: boolean): Row[] | 'legacy' | undefined {
@@ -76,7 +141,7 @@ function inspect(input: Buffer, owned: boolean): Row[] | 'legacy' | undefined {
         if (check.quick_check !== 'ok') return;
         const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").all() as { name: string; sql: string }[];
         const names = tables.map(row => row.name);
-        if (!(names.includes('session_v2') || names.includes('machine'))) {
+        if (!hasOpenCode2Marker(names)) {
             // 1.19.x also creates a credential table, but it uses auth.json.
             // Never guess legacy when a 2.x schema is empty, partial or unreadable.
             if (!owned && hasLegacySchema(names)) return 'legacy';

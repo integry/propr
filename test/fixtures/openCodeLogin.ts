@@ -28,3 +28,22 @@ export function readLoginDatabase(input: Buffer, query: string): unknown[] {
     const db = new Database(input);
     try { return db.prepare(query).all(); } finally { db.close(); }
 }
+
+
+/** Hold a normal writer connection so the WAL and its shared index remain available. */
+export function openHistoryInWal(file: string): () => void {
+    const db = new Database(file);
+    try {
+        db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS fixture_history (id INTEGER); INSERT INTO fixture_history VALUES (1)');
+        return () => db.close();
+    } catch (error) {
+        db.close();
+        throw error;
+    }
+}
+
+export function largeLegacyLoginDatabase(): Buffer {
+    return loginDatabase('example', {
+        empty: true, legacy: true, extraSql: 'CREATE TABLE history (body BLOB); INSERT INTO history VALUES (zeroblob(1200000))',
+    });
+}

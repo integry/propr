@@ -6,7 +6,7 @@ import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
 import { noteStagedClaudeLogin } from './claudeRunLogin.js';
-import { isLegacyOpenCodeDatabase, isManagedOpenCodeLogin, refreshOpenCodeLogin } from './openCodeLoginDatabase.js';
+import { isLegacyOpenCodeDatabase, isLegacyOpenCodeStoreFile, isManagedOpenCodeLogin, refreshOpenCodeLogin } from './openCodeLoginDatabase.js';
 import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
 import { parseDotenv } from './dotenv.js';
 import { operatorMutatedSince, readOperatorMutations, type OperatorMutationState } from './operatorMutations.js';
@@ -135,11 +135,14 @@ type LoginSource = 'legacy' | 'unmanaged-database' | 'oversized' | BoundedFileRe
  * reading *any* login files, and stage only the database bytes we inspected. */
 export function openCodeLoginSource(root: string, prefix: '' | 'xdg-data/opencode/' = ''): LoginSource {
     const file = prefix + 'opencode.db';
-    if (openCodeDatabaseInUse(root, prefix)) return 'unmanaged-database';
-    if (!lstatInside(root, file)) return 'legacy';
+    const inUse = () => openCodeDatabaseInUse(root, prefix);
+    const legacy = () => isLegacyOpenCodeStoreFile(root, file);
+    if (inUse()) return legacy() ? 'legacy' : 'unmanaged-database';
+    if (!lstatInside(root, file)) return inUse() ? 'unmanaged-database' : 'legacy';
     const db = readRegularFileInside(root, file, MAX_RETURNED_CREDENTIAL_BYTES);
-    if (db === 'oversized') return 'oversized';
-    if (!db || openCodeDatabaseInUse(root, prefix)) return 'unmanaged-database';
+    if (db === 'oversized') return legacy() ? 'legacy' : 'oversized';
+    if (inUse()) return legacy() ? 'legacy' : 'unmanaged-database';
+    if (!db) return 'unmanaged-database';
     if (isLegacyOpenCodeDatabase(db.content)) return 'legacy';
     return isManagedOpenCodeLogin(db.content) ? db : 'unmanaged-database';
 }
@@ -177,6 +180,10 @@ class StoreReader {
     readOpenCodeLogin(source: LoginSource): boolean {
         if (typeof source === 'string') {
             if (source !== 'legacy') this.skip('opencode.db', source);
+            else {
+                const stat = lstatInside(this.root, 'opencode.db');
+                if (stat && stat !== 'symlink' && stat.size > MAX_RETURNED_CREDENTIAL_BYTES) this.skip('opencode.db', 'oversized');
+            }
             return false;
         }
         this.addReadFile('opencode.db', source, true);

@@ -9,7 +9,7 @@ import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import {
   closeConnection, CredentialBroker, credentialRunRoot, FlyMachinesRuntime, shutdownQueue, withCredentialStoreLock, type AgentConfig,
 } from '@propr/core';
-import { loginDatabase, readLoginDatabase } from '../../../test/fixtures/openCodeLogin.js';
+import { largeLegacyLoginDatabase, loginDatabase, openHistoryInWal, readLoginDatabase } from '../../../test/fixtures/openCodeLogin.js';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import {
   clearAgentPastedCredential, readAgentCredentialStatus, remoteCredentialProblem, resolveAgentCredentialStores, setAgentPastedCredential, storeReturnedLoginFiles,
@@ -288,6 +288,16 @@ describe('OpenCode 2 login storage', () => {
     }
     fs.writeFileSync(target, loginDatabase('legacy', { legacy: true, empty: true }));
     assert.equal(await remoteCredentialProblem(opencode), undefined);
+  });
+
+  test('remote 1.x health is ready with large or open OpenCode session history', async () => {
+    const opencode = agent('opencode');
+    assert.equal(await storeReturnedLoginFiles(opencode, [legacyAuth]), 1);
+    const target = path.join(resolveAgentCredentialStores(opencode).data!, 'opencode.db');
+    fs.writeFileSync(target, largeLegacyLoginDatabase());
+    assert.equal(await remoteCredentialProblem(opencode), undefined);
+    const close = openHistoryInWal(target);
+    try { assert.equal(await remoteCredentialProblem(opencode), undefined); } finally { close(); }
   });
 
   test('1.x returns its auth.json alongside an unrelated SQLite database and preserves existing providers', async () => {
