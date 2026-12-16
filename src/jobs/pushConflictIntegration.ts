@@ -4,8 +4,8 @@ import { createHooklessGit, performConflictResolution } from '@propr/core';
 import type { WorkerStateManager, WorktreeInfo } from '@propr/core';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
 import { createAgentConflictResolver, defaultMergeAgentIsDot } from './mergeConflictAgentRunner.js';
-import { DotMergeAlreadyPublishedError, DotMergePublicationRefusedError } from './dotMergePublicationError.js';
-import type { PullRequestPublication } from './prPublication.js';
+import { DotMergeAlreadyPublishedError, DotMergePublicationRefusedError, DotMergePublicationStoppedError } from './dotMergePublicationError.js';
+import type { PullRequestPublication, PublishGuard } from './prPublication.js';
 
 export { isRebaseConflictPushError } from './prGitOperations.js';
 
@@ -22,11 +22,12 @@ export interface PushConflictIntegrationOptions {
     correlatedLogger: Logger;
     redisClient: Redis;
     /**
-     * Records the merge commit as the durable committed checkpoint before it is
-     * pushed, so a worker that dies after the push is not held later as
-     * recorded_commit_mismatch against the original commit.
+     * Records the merge commit for recovery. Dot records it only after the
+     * exact pinned push: ordinary recovery cannot publish an unpushed Dot merge.
      */
     checkpointCommit?: (commitHash: string) => Promise<void>;
+    /** Read-only handoff check immediately before a Dot follow-up sends. */
+    beforePinnedPush?: PublishGuard;
 }
 
 /**
@@ -51,7 +52,7 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
     try { dot = await defaultMergeAgentIsDot(correlatedLogger); }
     catch { /* Unknown selection keeps the ordinary failure path. */ }
     const fail = (error: unknown): never => {
-        if (error instanceof DotMergeAlreadyPublishedError) throw error;
+        if (error instanceof DotMergePublicationStoppedError) throw error;
         if (dot) throw new DotMergePublicationRefusedError();
         throw error;
     };
@@ -107,7 +108,7 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         push: async ({ worktreePath: path, headSha }) => {
             if (dot) {
                 if (!pinnedDestination) throw new DotMergePublicationRefusedError();
-                const pushed = await publication.pushPinnedDotMerge(path, pinnedDestination, headSha);
+                const pushed = await publication.pushPinnedDotMerge(path, pinnedDestination, headSha, options.beforePinnedPush);
                 try { await options.checkpointCommit?.(headSha); }
                 catch (error) { throw new DotMergeAlreadyPublishedError(error); }
                 return pushed;

@@ -6,11 +6,15 @@ import path from 'node:path';
 import os from 'node:os';
 import knex from 'knex';
 import * as hooklessGit from '../packages/core/src/git/hooklessGit.js';
+import { up as createHandoffTable } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
+import { up as addHandoffRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-push-conflict-'));
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
 process.env.PUSH_RESCUE_BUNDLE_DIR = path.join(root, 'bundles');
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await createHandoffTable(db);
+await addHandoffRuntime(db);
 await mock.module('../packages/core/src/db/connection.js', {
     namedExports: {
         db, closeConnection: async () => undefined, runMigrations: async () => undefined,
@@ -77,6 +81,9 @@ await mock.module('../src/jobs/prGitOperations.js', {
 });
 const { PullRequestPublication, DotMergePublicationRefusedError } = await import('../src/jobs/prPublication.js');
 const { integrateRemoteAndPush, isRebaseConflictPushError } = await import('../src/jobs/pushConflictIntegration.js');
+const { assertFollowupHandoffOwnsPublication, FollowupHandoffOwnershipLostError } = await import('../src/jobs/prCommentHandoffOwnership.js');
+const { markExecutionHandoffCommitted, writerOwnedWorktree } = await import('../src/jobs/prCommentHandoffIntegration.js');
+const { advanceFollowupHandoff, loadFollowupHandoff, recordFollowupHandoff, PR_FOLLOWUP_HANDOFFS_TABLE } = await import('../src/jobs/followupHandoffStore.js');
 const { getPushFailure, pushBranch, pushPinnedMergeHead } = await import('@propr/core');
 
 const BRANCH = 'feature';
@@ -193,7 +200,7 @@ test('a clean non-Dot integration keeps ordinary checkpointing without an agent'
     const fx = await movedBranch(false);
     dot = false;
     events.length = resolverCalls.length = 0;
-    const result = await integrateRemoteAndPush(options(fx), fx.wt);
+    const result = await integrateRemoteAndPush({ ...options(fx), beforePinnedPush: async () => assert.fail('Non-Dot cannot call the pinned guard') }, fx.wt);
     const head = git(fx.origin, 'rev-parse', BRANCH);
     assert.deepEqual(result, { commitHash: head });
     assert.deepEqual(resolverCalls, []);
@@ -212,8 +219,8 @@ test('a refused Dot conflict push leaves the merge for rescue without a normal p
         ...publicationFor(fx.origin),
         isOriginalSameRepository: true,
         originalHeadSha: git(fx.wt, 'rev-parse', 'HEAD^'),
-        pushPinnedDotMerge: async (...args: string[]) => {
-            pinned.push(args);
+        pushPinnedDotMerge: async (worktreePath: string, remoteHead: string, mergeHead: string) => {
+            pinned.push([worktreePath, remoteHead, mergeHead]);
             throw new Error('remote moved again');
         },
     };
@@ -353,3 +360,90 @@ test('a status failure after a clean Dot merge recovers locally without publishi
     assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
     assert.equal(git(fx.origin, 'for-each-ref', 'refs/propr/rescue'), '');
 });
+
+
+for (const mode of ['owned', 'durable-changed', 'redis-changed', 'durable-unavailable', 'redis-unavailable'] as const) {
+    test(`Dot follow-up checks live authority immediately before Git sends (${mode})`, async t => {
+        const fx = await movedBranch(false);
+        dot = true;
+        t.after(() => { dot = false; });
+        initialPushes = 0;
+        // Real Git/auth/lease code, with every remote confined to this bare fixture.
+        git(fx.wt, 'config', '--local', `url.${fx.origin}.insteadOf`, 'https://github.com/acme/widgets.git');
+        const lockToken = 'fixture-original-worker';
+        const ref = { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 70 + serial };
+        const lockKey = `lock:pr:acme:widgets:${ref.pullRequestNumber}`;
+        const earlier = await recordFollowupHandoff({
+            ref, taskId: `task-${mode}`, sourceTaskIds: [],
+            target: { ...ref, branchName: BRANCH, isFork: false },
+            worktreePath: fx.wt, localRepoPath: fx.dir, claimedComments: [], jobData: ref, llm: null,
+            lockKey, lockToken, binding: { headSha: fx.original, headRef: BRANCH, baseRef: 'main' },
+        });
+        assert.ok(earlier);
+        const checkpoint = await advanceFollowupHandoff({}, earlier, { phase: 'committed', commit_hash: fx.followup });
+        assert.ok(checkpoint);
+        const state = { followupHandoff: checkpoint, followupHandoffOwnershipLost: false, worktreeInfo: { worktreePath: fx.wt } };
+        let auths = 0, guards = 0, redisReads = 0, checkpoints = 0;
+        const publication = new PullRequestPublication(
+            { auth: async () => {
+                if (++auths === 2 && mode === 'durable-changed') {
+                    // Same task redelivery, preserving the original Redis token at our read.
+                    assert.ok(await advanceFollowupHandoff({}, checkpoint, { lock_token: 'fixture-redelivery-owner' }));
+                }
+                return { token: 'fixture' };
+            } } as never,
+            ref, { head: { ref: BRANCH, sha: fx.original, repo: { full_name: 'acme/widgets' } }, base: { ref: 'main' }, title: 'Fixture', body: null, user: { login: 'test' } },
+        );
+        let observedError: unknown;
+        const beforePinnedPush = async () => {
+            guards++;
+            assert.equal(auths, 2, 'the guard runs only after final push authentication');
+            assert.notEqual(git(fx.wt, 'rev-parse', 'HEAD'), fx.followup, 'the local merge exists');
+            assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote, 'Git has not sent the merge');
+            const saved = await loadFollowupHandoff({}, checkpoint);
+            assert.equal(saved?.generation, checkpoint.generation + (mode === 'durable-changed' ? 1 : 0));
+            assert.equal(saved?.commit_hash, fx.followup, 'the unpushed merge has not become a recovery checkpoint');
+            // Exercise a failed durable lookup without replacing the production reader.
+            if (mode === 'durable-unavailable') {
+                await db.schema.renameTable(PR_FOLLOWUP_HANDOFFS_TABLE, 'hidden_handoffs');
+                t.after(async () => { await db.schema.renameTable('hidden_handoffs', PR_FOLLOWUP_HANDOFFS_TABLE); });
+            }
+            try {
+                await assertFollowupHandoffOwnsPublication(state, { get: async key => {
+                    assert.equal(key, lockKey);
+                    redisReads++;
+                    if (mode === 'redis-unavailable') throw new Error('fixture Redis unavailable');
+                    return mode === 'redis-changed' ? 'fixture-successor' : lockToken;
+                } }, lockKey, lockToken);
+            } catch (error) { observedError = error; throw error; }
+        };
+        const params = { ...options(fx), publication, beforePinnedPush, checkpointCommit: async (sha: string) => {
+            checkpoints++;
+            assert.equal(git(fx.origin, 'rev-parse', BRANCH), sha);
+            await markExecutionHandoffCommitted(state, sha);
+        } };
+        const publish = publication.push(fx.wt, undefined, {
+            salvage: { taskId: ref.pullRequestNumber.toString(), onEvent: () => assert.fail('no salvage on guard failure or success') },
+            integrateConflicts: pathname => integrateRemoteAndPush(params, pathname),
+        });
+        if (mode === 'owned') {
+            assert.equal((await publish).commitHash, git(fx.origin, 'rev-parse', BRANCH));
+            assert.notEqual(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
+            assert.equal(state.followupHandoffOwnershipLost, false);
+            assert.equal((await loadFollowupHandoff({}, checkpoint))?.commit_hash, git(fx.origin, 'rev-parse', BRANCH));
+        } else {
+            await assert.rejects(publish, error => error instanceof FollowupHandoffOwnershipLostError && error === observedError);
+            assert.equal(state.followupHandoff, null);
+            assert.equal(writerOwnedWorktree(state), undefined, 'outer cleanup cannot take the checkout');
+            assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
+            assert.equal(await fs.pathExists(path.join(root, 'bundles', 'acme', 'widgets', `${ref.pullRequestNumber}.bundle`)), false);
+        }
+        assert.equal(checkpoints, mode === 'owned' ? 1 : 0);
+        assert.equal(redisReads, mode === 'durable-changed' || mode === 'durable-unavailable' ? 0 : 1);
+        assert.equal(initialPushes, 1);
+        assert.equal(auths, 2);
+        assert.equal(guards, 1);
+        assert.equal(git(fx.wt, 'symbolic-ref', '--short', 'HEAD'), BRANCH);
+        assert.equal(git(fx.origin, 'for-each-ref', 'refs/propr/rescue'), '');
+    });
+}

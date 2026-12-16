@@ -4,7 +4,15 @@ export class DotMergePublicationRefusedError extends Error {
 }
 
 
+/** This failure belongs to the owning job, not to the push salvage ladder. */
+export class DotMergePublicationStoppedError extends Error {}
+
 /** The remote accepted the merge. A later failure must bypass every salvage rung. */
-export class DotMergeAlreadyPublishedError extends Error {
+export class DotMergeAlreadyPublishedError extends DotMergePublicationStoppedError {
     constructor(cause: unknown) { super('Dot merge was published before recording its checkpoint.', { cause }); }
+}
+
+/** The pre-send guard could not prove ownership; do not touch the retained worktree. */
+export class DotMergeOwnershipUnverifiedError extends DotMergePublicationStoppedError {
+    constructor(cause: unknown) { super('Dot merge was not sent because publication ownership could not be verified.', { cause }); }
 }

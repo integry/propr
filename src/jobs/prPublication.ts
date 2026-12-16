@@ -2,7 +2,8 @@ import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
-import { DotMergeAlreadyPublishedError, DotMergePublicationRefusedError } from './dotMergePublicationError.js';
+import { DotMergeOwnershipUnverifiedError, DotMergePublicationRefusedError, DotMergePublicationStoppedError } from './dotMergePublicationError.js';
+import { FollowupHandoffOwnershipLostError } from './prCommentHandoffOwnership.js';
 import { isGeneratedContinuationBranch, resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
     announceContinuation, continuationStatus, continuationTarget, ensurePRContinuation, findPRContinuation,
@@ -234,17 +235,20 @@ export class PullRequestPublication {
     }
 
     /** Never retries a stale Dot merge or publishes it to a continuation. */
-    async pushPinnedDotMerge(worktreePath: string, expectedRemoteHead: string, mergeHead: string) {
+    async pushPinnedDotMerge(worktreePath: string, expectedRemoteHead: string, mergeHead: string, beforePush?: PublishGuard) {
         if (!this.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
         const target = this.target;
         try {
             const { token } = await this.octokit.auth({ type: 'installation' }) as { token: string };
             const { pushPinnedMergeHead } = await import('@propr/core');
             return await pushPinnedMergeHead(worktreePath, target.branchName, {
-                expectedRemoteHead, mergeHead, authToken: token,
+                expectedRemoteHead, mergeHead, authToken: token, beforePush,
                 repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
             });
-        } catch { throw new DotMergePublicationRefusedError(); }
+        } catch (error) {
+            if (error instanceof FollowupHandoffOwnershipLostError) throw new DotMergeOwnershipUnverifiedError(error);
+            throw new DotMergePublicationRefusedError();
+        }
     }
 
     /** With `salvage`, a failed final push runs the salvage ladder (credential refresh,
@@ -267,7 +271,7 @@ export class PullRequestPublication {
                 const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
                 if (integrated) return integrated;
             } catch (integrationError) {
-                if (integrationError instanceof DotMergeAlreadyPublishedError) throw integrationError.cause;
+                if (integrationError instanceof DotMergePublicationStoppedError) throw integrationError.cause;
                 if (!(integrationError instanceof DotMergePublicationRefusedError)) throw integrationError;
                 failure = integrationError;
             }
@@ -306,7 +310,7 @@ export class PullRequestPublication {
             const result = await integrate(worktreePath);
             return result ? { rebased: false, commitHash: result.commitHash } : null;
         } catch (integrationError) {
-            if (integrationError instanceof DotMergeAlreadyPublishedError || integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
+            if (integrationError instanceof DotMergePublicationStoppedError || integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
             logger.warn({ worktreePath, error: (integrationError as Error).message }, 'Integrating the moved PR branch failed; falling back to push salvage');
             return null;
         }

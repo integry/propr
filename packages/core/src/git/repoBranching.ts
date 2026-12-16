@@ -309,6 +309,8 @@ export interface PinnedMergePushOptions {
     repoUrl?: string;
     authToken?: string;
     remote?: string;
+    /** Optional caller ownership check after local validation and auth, before Git sends. */
+    beforePush?: () => Promise<void>;
 }
 
 /**
@@ -323,7 +325,7 @@ export async function pushPinnedMergeHead(
     branchName: string,
     options: PinnedMergePushOptions,
 ): Promise<PushBranchResult> {
-    const { expectedRemoteHead, mergeHead, repoUrl, authToken, remote = 'origin' } = options;
+    const { expectedRemoteHead, mergeHead, repoUrl, authToken, remote = 'origin', beforePush } = options;
     const commit = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
     if (!commit.test(expectedRemoteHead) || !commit.test(mergeHead) || mergeHead === expectedRemoteHead) {
         throw new Error('Invalid pinned merge publication.');
@@ -342,8 +344,10 @@ export async function pushPinnedMergeHead(
     }
     if (repoUrl && authToken) await setupAuthenticatedRemote(git, repoUrl, authToken);
     else await configureGitRemoteAuthentication(git, authToken, remote);
-    // Compare under the remote's receive-pack transaction, not with a separate
-    // ls-remote request. The source is an immutable SHA, not a local ref.
+    // Caller authority and the remote lease protect different things; the
+    // authority read is not atomic with the remote receive-pack transaction.
+    if (beforePush) await beforePush();
+    // Compare under receive-pack, using an immutable source SHA, not a local ref.
     await git.raw(['push', '--no-follow-tags', `--force-with-lease=${ref}:${expectedRemoteHead}`, '--', remote, `${mergeHead}:${ref}`]);
     return { rebased: false, commitHash: mergeHead };
 }

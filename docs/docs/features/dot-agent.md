@@ -94,3 +94,6 @@ accepted text, validates and creates its normal two-parent merge commit.
 A moved or deleted PR head, or a fork adopted into a continuation branch,
 cannot receive a Dot merge. Publication requires an ordinary fast-forward
 from the exact reviewed parent and refuses the update if the branch changed.
+Before sending a Dot follow-up merge, ProPR also checks the active handoff and
+PR processing lease. Ownership can still change between that check and
+Git's send; the exact branch check guards the ref, not the processing lease.
