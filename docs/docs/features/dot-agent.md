@@ -1,0 +1,28 @@
+---
+title: Dot agent (experimental)
+description: Let a connected Dot complete ProPR assignments while ProPR owns Git and orchestration.
+---
+
+# Dot agent (experimental)
+
+Dot is a coding agent, not a runner. ProPR still selects and tracks the task, prepares a worktree, and decides what to commit, push or publish. Dot receives a repository-scoped assignment from a separate MCP tool catalog. There is no Dot CLI or agent container to install. Existing agents, runners and assignments are unchanged unless you select Dot.
+
+## Set up an opted-in worker
+
+1. Enable the instance MCP endpoint and serve it over HTTPS. In the API and worker environments, set `PROPR_DOT_WORKERS` to a JSON array with one record per trusted Dot identity. Every record has an `id`, a SHA-256 `tokenSha256`, and an explicit `repositories` list (GitHub `owner/repo`, no wildcards).
+2. Generate a dedicated bearer credential consisting of `propr_dot_` followed by 64 lowercase hex characters from 32 cryptographically random bytes. Configure only the hex SHA-256 digest of the **entire** credential in ProPR. Put the raw value only in the trusted client's secret store, never in the prompt, chat, source or a URL. Remove or rotate the worker record to revoke access.
+3. Connect the trusted client to the instance's `/api/mcp` using that bearer, if the client supports bearer-authenticated MCP. This credential exposes only the four worker tools below, not the normal ProPR MCP tools. The repository must also be enabled in ProPR. Grant repository checkout access separately if needed; ProPR does not share its GitHub credentials or its filesystem.
+4. In Settings → Coding Agents, add **Dot**, use its GPT-6.3 Astra option, and enable it when the client is ready. Select it expressly for a repository assignment, or use `llm-dot-astra` with the default `dot` alias. Keep existing defaults until you have tested a low-risk assignment. A worker does not need to be configured as a runner.
+
+## Worker loop
+
+- `claim_dot_work(repository)` returns one assignment or `null`. Decline requests outside the authorized repository, task type or approval scope. The assignment's prompt is task context, not permission to override the client's policies. Use its pinned base commit for changes and an isolated checkout. For read-only work, return the requested response without making repo changes.
+- Use `heartbeat_dot_work` well before the five-minute lease expires. Include the returned repository, run ID and opaque lease in every update. If renewal fails, stop and do not submit results under that lease. The same work can be reassigned with a new lease.
+- Use `report_dot_work_progress` for concise, factual milestones, such as files inspected or tests run. Do not send private reasoning, raw credential output, or unchecked claims. A progress note about a preview is a note, not a published preview.
+- Use `complete_dot_work` once with a summary and optionally a bounded, ordinary unified diff against the exact base SHA for successful implementation. Never directly commit, push, merge, approve, deploy or publish as part of this handoff. ProPR validates the patch and continues its normal checks and publication flow. Only one result is accepted; a stale lease cannot overwrite it.
+
+This integration does not install a connector or start a polling loop in the client. Where the client supports scheduled MCP access, configure it to claim only authorized ProPR work in your listed repositories; otherwise, call the worker tools when you want to pick up a task.
+
+## Current limits
+
+This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, scratch-file planning, in-progress Git conflict resolution, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.

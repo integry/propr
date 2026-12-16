@@ -13,7 +13,8 @@ import type { ReasoningLevel } from "@propr/shared";
 /**
  * Agent type identifier.
  */
-export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe" | "pi" | "grok";
+export type { AgentType } from "@propr/shared";
+import type { AgentType } from "@propr/shared";
 
 export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe", "pi", "grok"] as const;
 

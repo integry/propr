@@ -168,8 +168,26 @@ export class AgentRegistry {
                 return;
             }
 
-            const bundleImage = await this.ensureUnifiedAgentImage(configs, prepareImages);
-            if (!bundleImage) {
+            const local = configs.filter(config => config.type !== 'dot');
+            const localEnabled = local.some(config => config.enabled);
+            const bundleImage = localEnabled ? await this.ensureUnifiedAgentImage(local, prepareImages) : '';
+            if (!localEnabled) {
+                this.unifiedBaseImage.track(undefined, undefined);
+                this.markUnifiedAgentImageReady('');
+            }
+            if (bundleImage === null) {
+                for (const [id, agent] of this.agents) {
+                    if (agent.config.type !== 'dot') continue;
+                    this.agents.delete(id);
+                    this.agentsByAlias.delete(agent.config.alias);
+                }
+                for (const config of configs.filter(config => config.type === 'dot' && config.enabled)) {
+                    if (this.agentsByAlias.has(config.alias)) continue;
+                    const agent = this.createAgentFromConfig(config);
+                    this.agents.set(config.id, agent);
+                    this.agentsByAlias.set(config.alias, agent);
+                }
+                await this.syntheticAgents.register();
                 await this.captureRuntimePackageStateVersion();
                 this.initialized = true;
                 logger.warn(
@@ -203,9 +221,9 @@ export class AgentRegistry {
                         continue;
                     }
 
-                    config.dockerImage = bundleImage;
-
-                    const agent = instrumentAgentRuntimeEvents(this.createAgentFromConfig(config));
+                    if (config.type !== 'dot') config.dockerImage = bundleImage;
+                    const agent = this.createAgentFromConfig(config);
+                    if (config.type !== 'dot') instrumentAgentRuntimeEvents(agent);
                     this.agents.set(config.id, agent);
                     this.agentsByAlias.set(config.alias, agent);
 

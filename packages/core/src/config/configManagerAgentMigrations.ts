@@ -24,7 +24,8 @@ const DEFAULT_CLI_VERSIONS: Record<AgentConfig['type'], string> = {
     opencode: AGENT_DEFAULT_VERSIONS.opencode,
     vibe: AGENT_DEFAULT_VERSIONS.vibe,
     grok: AGENT_DEFAULT_VERSIONS.grok,
-    pi: AGENT_DEFAULT_VERSIONS.pi
+    pi: AGENT_DEFAULT_VERSIONS.pi,
+    dot: ''
 };
 
 const CURRENT_DEFAULT_MODELS: Partial<Record<AgentConfig['type'], string[]>> = {
@@ -381,6 +382,7 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
  * Migrates agent configurations to include CLI version fields and new models.
  */
 export function migrateAgentConfig(agent: AgentConfig): boolean {
+    if (agent.type === 'dot') return false;
     let migrated = false;
     migrated = migrateCliVersion(agent) || migrated;
     migrated = applyDefaultAgentFields(agent) || migrated;

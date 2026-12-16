@@ -1,10 +1,10 @@
 import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
-import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
+import { checkStoredPiCredentials, effectiveAgentBaseImage, readDotWorkerConfig, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
 // Codex login accounts may not offer API-only nano models, so prefer Luna.
-const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
+const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi' | 'dot'>, string[]> = {
   claude: ['claude-haiku-5-5', 'claude-haiku-4-5-20251001', ...AGENT_MODELS.claude.map(model => model.id).filter(id => id.includes('sonnet'))],
   grok: ['grok-4.7'],
   codex: ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.3-codex-spark', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-nano', 'gpt-5-mini', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol'],
@@ -15,7 +15,7 @@ const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
 
 export function agentHealthModel(config: AgentConfig): string | undefined {
   // Pi checks credentials for one provider without invoking a model.
-  if (config.type === 'pi') return config.defaultModel || config.supportedModels[0];
+  if (config.type === 'pi' || config.type === 'dot') return config.defaultModel || config.supportedModels[0];
   const current = (id: string) => config.type === 'antigravity'
     ? getAntigravityCompatibilityRoute(id)?.model ?? id
     : id;
@@ -187,6 +187,11 @@ export function createAgentHealthCheck(dependencies: {
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
     if (!config.enabled) return { agentId, status: 'disabled' };
+    if (config.type === 'dot') {
+      return readDotWorkerConfig().length > 0
+        ? { agentId, status: 'ready', detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
+        : { agentId, status: 'error', errorCode: 'runtime_unavailable', error: 'Configure a trusted Dot worker to execute assignments.' };
+    }
     const remote = await remoteCheck(config, fresh);
     if (remote) return currentRemoteResult(config, fresh, remote);
     const key = JSON.stringify(config);

@@ -108,7 +108,7 @@ export async function migrateAgentConfigs(): Promise<boolean> {
 
         const bundleImage = generateAgentBundleImageTag(getAgentCliVersionMatrix(agents), computeContentHash());
         for (const agent of agents) {
-            if (agent.dockerImage !== bundleImage) {
+            if (agent.type !== 'dot' && agent.dockerImage !== bundleImage) {
                 agent.dockerImage = bundleImage;
                 migrated = true;
             }

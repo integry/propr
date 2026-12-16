@@ -66,6 +66,10 @@ export function createAgentVersionRoutes(deps: Partial<AgentVersionRouteDeps> = 
                 return;
             }
 
+            if (validation.agentType === 'dot') {
+                res.status(400).json({ error: 'Dot does not use a local agent CLI' });
+                return;
+            }
             const versions = await versionService.getAvailableVersions(validation.agentType);
             res.json(versions);
         } catch (error) {
@@ -97,6 +101,10 @@ export function createAgentVersionRoutes(deps: Partial<AgentVersionRouteDeps> = 
             }
 
             const agentType = agent.type as AgentType;
+            if (agentType === 'dot') {
+                res.status(400).json({ error: 'Dot does not use a local agent CLI' });
+                return;
+            }
 
             // Resolve the CLI version
             const effectiveVersionType: CliVersionType = cliVersionType || agent.cliVersionType || 'default';
@@ -250,6 +258,10 @@ export function createAgentVersionRoutes(deps: Partial<AgentVersionRouteDeps> = 
             }
 
             const type = validation.agentType;
+            if (type === 'dot') {
+                res.status(400).json({ error: 'Dot does not use a local agent CLI' });
+                return;
+            }
             const effectiveVersionType = (versionType as CliVersionType) || 'default';
             if (!isValidCliVersionType(effectiveVersionType)) {
                 res.status(400).json({ error: `Invalid version type: ${effectiveVersionType}` });
