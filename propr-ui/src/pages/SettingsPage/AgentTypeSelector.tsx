@@ -1,5 +1,6 @@
 import { runtimeLabel, agentRuntimeLabel, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
 import { RuntimeBetaBadge, RuntimeCapabilityNote } from '../../components/AgentExecutionRuntime';
+import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import React from 'react';
 import {
   AGENT_DISPLAY_ORDER,
@@ -49,7 +50,8 @@ const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange, 
               : 'text-gray-600 hover:text-gray-900'
           }`}
         >
-          {type === 'opencode' ? 'OpenCode' : type === 'antigravity' ? 'Antigravity' : type}
+          {type === 'dot' ? <span className="inline-flex items-center gap-1"><ProviderLogo provider="dot" className="size-4" />Dot</span>
+            : type === 'opencode' ? 'OpenCode' : type === 'antigravity' ? 'Antigravity' : type}
         </button>
       ))}
     </div>

@@ -10,6 +10,7 @@ import {
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';
+import { DotSubagentFields } from './DotSubagentFields';
 import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPastedCredentials';
 import AgentEnabledToggle from './AgentEnabledToggle';
 import MistralApiKeyField from './MistralApiKeyField';
@@ -31,6 +32,7 @@ import {
   envVarsAfterTypeChange, getPiDiscoveryFormState, isPiModelReady, resolveDefaultModel, savedDefaultChoice, updatePiApiKey,
 } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
+import { runtimeFormState } from './agentEditorRuntime';
 
 interface AgentConfigModalProps {
   agent: AgentConfig | null;
@@ -41,21 +43,6 @@ interface AgentConfigModalProps {
   modelsOnly?: boolean;
   refreshPiModels?: boolean;
   onStoredCredentialRemoved?: (agentId: string) => void;
-}
-
-function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, formData: AgentFormData, agent: AgentConfig | null) {
-  const runtimeName = formData.runtime || runtimeData?.defaultRuntime;
-  const runtime = runtimeData?.runtimes.find(item => item.runtime === runtimeName);
-  const typeUnsupported = formData.type !== 'dot' && !!runtime && !runtime.agentTypes.includes(formData.type);
-  const savedRuntime = runtimeData?.agents.find(item => item.id === agent?.id && item.runtime === runtimeName);
-  const pinnedVersion = agent?.type === formData.type ? savedRuntime?.pinnedCliVersion : undefined;
-  const cliRestriction = runtime?.cliVersion === 'pinned'
-    ? 'Sprites uses the pinned CLI version'
-    : runtime?.cliVersion === 'image' ? 'Fly Machines uses the CLI version in its agent image' : undefined;
-  const savedCliSelection = agent && agent.type === formData.type
-    && agent.cliVersionType === formData.cliVersionType && agent.cliVersion === formData.cliVersion;
-  const refusal = savedCliSelection ? savedRuntime?.cliVersionRefusal || undefined : undefined;
-  return { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal };
 }
 
 const getCliVersionType = (agent: AgentFormData): CliVersionType => agent.cliVersionType || 'default';
@@ -106,7 +93,6 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const runtimeData = formData.type === 'dot' ? undefined : instanceRuntimeData;
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
-  // The default the user picked from the radios (or the saved one), forgotten once it is unchecked; defaults the form picks itself may be replaced.
   const [explicitDefaultModel, setExplicitDefaultModel] = useState(() => savedDefaultChoice(agent));
   const pi = formData.type === 'pi';
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
@@ -171,9 +157,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => ({
       ...prev,
       type: newType,
+      dotSubagentDefaults: undefined,
       enabled: newType === 'dot' ? false : prev.enabled,
       runtime: newType === 'dot' ? undefined : prev.runtime,
-      // Update alias to new default if it was the previous default alias (for new agents)
       alias: prev.alias === prevDefaults.defaultAlias ? defaults.defaultAlias : prev.alias,
       dockerImage: defaults.dockerImage, // Docker image is predefined and not editable
       configPath: newType === 'dot' ? '' : (
@@ -186,9 +172,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           : prev.configPath,
       supportedModels: newType === 'pi' ? [] : defaults.defaultModels,
       defaultModel: newType === 'pi' ? undefined : defaults.defaultModels[0],
-      // The previous type's provider keys have no field in the new type.
       envVars: envVarsAfterTypeChange(prev.type, prev),
-      // Reset version to default when changing agent type
       cliVersionType: 'default',
       cliVersion: undefined,
       cliVersionResolved: defaults.defaultCliVersion
@@ -220,7 +204,6 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => ({
       ...prev,
       cliVersion: version,
-      // The resolved version will be set by the backend
       cliVersionResolved: undefined
     }));
   };
@@ -331,7 +314,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
-            {formData.type === 'dot' ? <p className="text-xs text-gray-600">Dot uses an external MCP worker. A stock Dot agent is available automatically after an administrator connects a worker for an enabled repository.</p> : <CliVersionSelector
+            {formData.type === 'dot'
+              ? <DotSubagentFields value={formData.dotSubagentDefaults} error={errors.dotSubagentModel}
+                onChange={dotSubagentDefaults => {
+                  setFormData(prev => ({ ...prev, dotSubagentDefaults }));
+                  setErrors(prev => ({ ...prev, dotSubagentModel: '' }));
+                }} />
+              : <CliVersionSelector
               agentType={formData.type}
               restriction={cliRestriction}
               pinnedVersion={pinnedVersion}
@@ -352,7 +341,6 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               />
             )}
 
-            {/* Alias */}
             <div>
               <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
                 ID / Alias

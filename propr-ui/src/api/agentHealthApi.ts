@@ -6,6 +6,8 @@ export interface AgentHealthResult {
   model?: string;
   error?: string;
   errorCode?: 'auth_required' | 'rate_limit' | 'unknown' | 'preparation_failed' | 'runtime_unavailable';
+  /** Configuration evidence for Dot only; configured does not mean a client is connected. */
+  dotSetupStatus?: 'worker_not_configured' | 'repository_not_configured' | 'configured' | 'unavailable';
   /** Remote agent runtime (`sprites`, `fly-machines`) the check reported on; absent for Docker. */
   runtime?: string;
   /** What a remote run uses, e.g. "Sprites, claude CLI 2.1.330". */

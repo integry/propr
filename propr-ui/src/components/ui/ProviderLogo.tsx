@@ -3,11 +3,29 @@ import { Bot } from 'lucide-react';
 
 interface ProviderLogoProps {
   provider?: string;
+  modelId?: string;
   className?: string;
 }
 
-export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, className = "w-4 h-4" }) => {
+function DotLogo({ className }: { className: string }) {
+  return (
+    <svg data-testid="dot-provider-logo" className={className} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="M7.4 19.8a5.6 5.6 0 0 1-3.1-10.3 4.5 4.5 0 0 1 4.9-4A4.4 4.4 0 0 1 16 6.7a4.8 4.8 0 0 1 4.7 4.3 4.6 4.6 0 0 1-2.8 8.6c-3.2.7-6.7.7-10.5.2Z" fill="#cbc6dc" stroke="#9691a9" strokeWidth=".8" />
+      <path d="M5.2 14.8c1.8 3.8 11.6 4.5 15.4 1.6-.6 2-1.6 2.8-3.8 3.1-3.7.5-6.7.4-9.6-.3-1.4-.3-2.6-1.7-2-4.4Z" fill="#a8a2bb" opacity=".48" />
+      <path d="M5.5 10.1a5.2 5.2 0 0 1 4.4-3c1-.9 2.8-1.1 3.9-.3" fill="none" stroke="#f5f2fb" strokeWidth="1.25" strokeLinecap="round" />
+      <ellipse cx="9.3" cy="12.25" rx="1.08" ry="1.55" fill="#3c354f" />
+      <ellipse cx="14.8" cy="12.25" rx="1.08" ry="1.55" fill="#3c354f" />
+    </svg>
+  );
+}
+
+function usesDotLogo(provider: string, modelId?: string) {
+  return /^dot(?:-|$)/.test(provider) || modelId?.toLowerCase().startsWith('dot-');
+}
+
+export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, modelId, className = "w-4 h-4" }) => {
   const normalized = provider?.toLowerCase() || '';
+  if (usesDotLogo(normalized, modelId)) return <DotLogo className={className} />;
 
   if (/^grok(?:-|$)/.test(normalized)) {
     // Grok Icon

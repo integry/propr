@@ -41,7 +41,7 @@ const MultiDropdownItem: React.FC<MultiDropdownItemProps> = ({ pair, isSelected,
       checked={isSelected}
       onChange={() => onToggle(pair)}
     />
-    <ProviderLogo provider={pair.agent_alias} className="w-3.5 h-3.5" />
+    <ProviderLogo provider={pair.agent_alias} modelId={pair.model_name} className="w-3.5 h-3.5" />
     <span className="text-sm text-gray-700 truncate">
       {pair.displayName}
     </span>
@@ -59,7 +59,7 @@ const SelectedModelsChips: React.FC<SelectedModelsChipsProps> = ({ selectedModel
         key={`${m.agent_alias}-${m.model_name}`}
         className="inline-flex max-w-full min-w-0 items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-xs text-indigo-700"
       >
-        <ProviderLogo provider={m.agent_alias} className="h-2.5 w-2.5 flex-shrink-0" />
+        <ProviderLogo provider={m.agent_alias} modelId={m.model_name} className="h-2.5 w-2.5 flex-shrink-0" />
         <span className="truncate">{getModelDisplayName(m.model_name)}</span>
       </span>
     ))}

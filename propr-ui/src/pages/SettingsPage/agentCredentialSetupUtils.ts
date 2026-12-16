@@ -1,3 +1,4 @@
+import { normalizeDotSubagentDefaults, validateDotSubagentModel } from './dotSubagentDefaults';
 import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
@@ -59,6 +60,7 @@ export function validateAgentFormData(
     errors.alias = 'This alias is already in use';
   }
   if (formData.type !== 'dot' && !formData.configPath) errors.configPath = 'Config path is required';
+  Object.assign(errors, validateDotSubagentModel(formData));
   if (!allowEmptyModels && formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
   return errors;
 }
@@ -84,6 +86,7 @@ export function buildAgentConfig(formData: AgentFormData): AgentConfig {
   return {
     ...formData,
     id: formData.id || crypto.randomUUID(),
+    dotSubagentDefaults: normalizeDotSubagentDefaults(formData),
     modelCustomLabels: Object.keys(modelCustomLabels).length > 0 ? modelCustomLabels : undefined,
     modelReasoningLevels: Object.keys(modelReasoningLevels).length > 0 ? modelReasoningLevels : undefined,
     envVars: Object.keys(envVars).length > 0 ? envVars : undefined,

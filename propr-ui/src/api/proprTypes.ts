@@ -205,6 +205,11 @@ export interface DeleteTaskResponse {
   currentState?: string;
 }
 
+export interface DotSubagentDefaults {
+  model?: string;
+  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+}
+
 export interface AgentConfig {
   id: string;
   type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi' | 'dot';
@@ -219,6 +224,8 @@ export interface AgentConfig {
   envVars?: Record<string, string>;
   modelCustomLabels?: Record<string, string>;
   modelReasoningLevels?: Record<string, ReasoningLevel>;
+  /** Optional instructions for Dot subagents; does not change the primary model. */
+  dotSubagentDefaults?: DotSubagentDefaults;
   cliVersionType?: CliVersionType;
   cliVersion?: string;
   cliVersionResolved?: string;

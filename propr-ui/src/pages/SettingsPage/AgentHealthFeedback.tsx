@@ -8,6 +8,7 @@ import { getModelDisplayName } from '../../utils/modelDisplay';
 import type { AgentHealthState } from './useAgentHealth';
 import AgentQuotaUsage from './AgentQuotaUsage';
 import InlineCodeText from './InlineCodeText';
+import { DotSetupNotice } from './DotSetupGuide';
 import { piProviderLabel } from './piAgentFieldsUtils';
 
 const NOT_SIGNED_IN = /No (?:credentials are|login is) stored|\bnot (?:logged|signed) in\b/i;
@@ -56,6 +57,9 @@ export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck,
     </div>
   );
   if (health.status !== 'error') return null;
+  if (agent.type === 'dot' && health.errorCode === 'runtime_unavailable') {
+    return <DotSetupNotice status={health.dotSetupStatus} onRecheck={onRecheck} readOnly={readOnly} />;
+  }
   const rateLimited = health.errorCode === 'rate_limit';
   const title = health.errorCode === 'preparation_failed' ? 'Agent image preparation failed'
     : health.errorCode === 'runtime_unavailable' ? 'Agent runtime unavailable' : rateLimited ? 'Rate limit exceeded'
