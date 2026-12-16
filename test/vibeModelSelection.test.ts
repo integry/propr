@@ -2,10 +2,12 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import pino from 'pino';
 import { resolveReviewAssignments } from '../src/jobs/reviewModelResolution.js';
+import { routeReviewAssignments } from '../src/jobs/prReviewRunner.js';
+import { SyntheticRoutingService } from '../packages/core/src/services/syntheticRoutingService.js';
 import { AgentRegistry } from '../packages/core/src/agents/AgentRegistry.js';
 import { resolveLlmLabel, resolveReviewModels, ReviewModelResolutionError } from '../packages/core/src/config/modelLabelResolution.js';
 import { findMatchingModel, getModelShortName, getAgentTypeFromModel } from '../packages/core/src/config/modelAliases.js';
-import { buildAgentModelLlmLabel, AGENT_DEFAULTS, agentSupportsSavedModel } from '@propr/shared';
+import { buildAgentModelLlmLabel, AGENT_DEFAULTS, agentSupportsSavedModel, VIBE_MODELS } from '@propr/shared';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.js';
 
@@ -148,4 +150,71 @@ test('persisted hashed GLM 5.2 labels pin the original Vibe account and its sele
     const dynamic = buildAgentModelLlmLabel(other.type, other.alias, { ...retired, githubLabel: `llm-opencode~${retired.id}` }).slice(4);
     assert.match(dynamic, /~.+-vtedgx$/);
     assert.deepEqual(await resolveLlmLabel(dynamic), { agentAlias: other.alias, model: retired.id });
+});
+
+test('hashed catalog labels route to the account that generated them, not an exact short-alias neighbor', async (t) => {
+    const owner: AgentConfig = {
+        id: 'vibe-account', alias: 'mistral-research-and-editing-work-account-prod', type: 'vibe', enabled: true,
+        dockerImage: 'propr/agent:latest', configPath: '/srv/vibe',
+        supportedModels: AGENT_DEFAULTS.vibe.defaultModels, defaultModel: 'mistral-medium-3.5',
+    };
+    const catalog = VIBE_MODELS.filter(model => owner.supportedModels.includes(model.id));
+    const labelFor = (account: AgentConfig, model: typeof catalog[number]) =>
+        buildAgentModelLlmLabel(account.type, account.alias, model).slice(4);
+    const short = { ...owner, id: 'short', alias: '' };
+    const ambiguous = { ...owner, id: 'second', alias: owner.alias.replace('prod', 'staging'), enabled: false };
+    const configs = [short, owner];
+    const registry = AgentRegistry.getInstance();
+    const available = () => configs.filter(config => config.enabled).map(config => ({ config }));
+    t.mock.method(registry, 'ensureInitialized', async () => {});
+    t.mock.method(registry, 'getAllAgents', available);
+    t.mock.method(registry, 'getAllConfigs', async () => configs);
+    t.mock.method(registry, 'getDefaultAgent', () => ({ config: short }));
+    t.mock.method(registry, 'getAgentByAlias', (alias: string) => available().find(agent => agent.config.alias === alias));
+    const router = new SyntheticRoutingService({
+        getDirectAgent: alias => registry.getAgentByAlias(alias),
+        loadSyntheticConfigs: async () => [],
+        aliasCapacity: async () => true,
+    });
+    t.mock.method(registry, 'beginRoutingSession', (options: Parameters<AgentRegistry['beginRoutingSession']>[0]) => router.begin(options));
+    const log = pino({ level: 'silent' });
+    const check = async (label: string, agentAlias: string, model: string) => {
+        assert.deepEqual(await resolveLlmLabel(label), { agentAlias, model });
+        const worker = await resolveReviewAssignments([label], undefined, log);
+        assert.deepEqual(worker, [{ agentAlias, model, label }]);
+        const [physical] = await routeReviewAssignments(registry, worker, 1, log);
+        if (physical.status !== 'routed') assert.fail(`Expected a routed assignment for ${label}`);
+        assert.equal(physical.assignment.physicalAgentAlias, agentAlias);
+        assert.equal(physical.assignment.physicalModel, model);
+    };
+    const reject = async (label: string) => {
+        await assert.rejects(resolveLlmLabel(label), ReviewModelResolutionError);
+        await assert.rejects(resolveReviewModels([label]), ReviewModelResolutionError);
+        await assert.rejects(resolveReviewAssignments([label], undefined, log), /None of the explicitly requested review models/);
+    };
+
+    for (const model of catalog) {
+        const label = labelFor(owner, model);
+        assert.match(label, /~.+-[a-z0-9]+$/);
+        short.alias = label.split('~')[0];
+        assert.notEqual(label, labelFor(short, model));
+        assert.equal(label, labelFor(ambiguous, model));
+        await check(label, owner.alias, model.id);
+        await check(label.toUpperCase(), owner.alias, model.id);
+        await check(labelFor(short, model), short.alias, model.id);
+        owner.enabled = false;
+        await reject(label);
+        owner.enabled = true;
+        owner.supportedModels = owner.supportedModels.filter(id => id !== model.id);
+        await reject(label);
+        owner.supportedModels = AGENT_DEFAULTS.vibe.defaultModels;
+        configs.push(ambiguous);
+        await reject(label);
+        ambiguous.enabled = true;
+        await reject(label);
+        ambiguous.enabled = false;
+        configs.splice(1);
+        await reject(label);
+        configs.push(owner);
+    }
 });

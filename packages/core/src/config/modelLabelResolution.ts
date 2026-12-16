@@ -4,7 +4,7 @@ import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { buildAgentModelLlmLabel, currentVibeModel, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { buildAgentModelLlmLabel, currentVibeModel, VIBE_MODELS, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
@@ -159,31 +159,39 @@ function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }
     return null;
 }
 
-const RETIRED_VIBE_MODEL = { id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52' };
-const RETIRED_VIBE_HASH_SUFFIX = `-${shortHash(RETIRED_VIBE_MODEL.id)}`;
+const VIBE_HASH_LABEL_MODELS = [
+    ...VIBE_MODELS,
+    { id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52' },
+].map(model => ({ ...model, hash: shortHash(model.id) }));
 
-async function resolveRetiredVibeLabel(label: string, registry: AgentRegistry): Promise<LlmLabelResolution> {
-    // A truncated alias may itself be another account. Only aliases whose
-    // historical static label overflowed could have produced this hash.
+async function resolveHashedVibeLabel(
+    label: string,
+    registry: AgentRegistry,
+    catalog: typeof VIBE_HASH_LABEL_MODELS,
+): Promise<LlmLabelResolution> {
+    // A truncated alias may itself be another account. Only accounts whose
+    // generated label matches the full token can own this hash.
     const token = `llm-${label.toLowerCase()}`;
-    const ownsLabel = ({ type, alias }: AgentConfig) =>
-        type === 'vibe' && buildAgentModelLlmLabel(type, alias, RETIRED_VIBE_MODEL).toLowerCase() === token;
+    const matches = (configs: AgentConfig[]) => configs.flatMap(config =>
+        config.type !== 'vibe' ? [] : catalog
+            .filter(model => buildAgentModelLlmLabel(config.type, config.alias, model).toLowerCase() === token)
+            .map(model => ({ config, model: currentVibeModel(model.id) })));
     const agents = registry.getAllAgents();
-    const live = agents.filter(({ config }) => ownsLabel(config));
+    const live = matches(agents.map(agent => agent.config));
     // The live registry omits disabled accounts, which still count for ambiguity.
-    const owners = (await registry.getAllConfigs()).filter(ownsLabel);
+    const owners = matches(await registry.getAllConfigs());
     if (!owners.length && !live.length) {
         // A model hash isn't provider-specific. Preserve valid non-Vibe routes,
-        // but never send an unresolved token to the default account.
+        // but never send an unresolved token to a shortened Vibe account or the default.
         const other = resolveExplicitAgentModelLabel(label, agents.filter(a => a.config.enabled && a.config.type !== 'vibe'), false);
         if (other) return other;
     }
-    const model = currentVibeModel(RETIRED_VIBE_MODEL.id);
     if (owners.length !== 1 || live.length !== 1) throw new ReviewModelResolutionError([label]);
-    const { config } = live[0];
+    const [{ config, model }] = live;
     const [owner] = owners;
-    if (owner.id !== config.id || owner.alias !== config.alias || !owner.enabled || !config.enabled
-        || !owner.supportedModels.includes(model) || !config.supportedModels.includes(model)) {
+    if (owner.model !== model || owner.config.id !== config.id || owner.config.alias !== config.alias
+        || !owner.config.enabled || !config.enabled || !antigravitySupportedModel(owner.config, model)
+        || !antigravitySupportedModel(config, model)) {
         throw new ReviewModelResolutionError([label]);
     }
     return { agentAlias: config.alias, model };
@@ -369,8 +377,10 @@ async function resolveLlmLabel(label: string, options: {
         return match ?? { agentAlias, model: '' };
     }
 
-    if (label.includes('~') && label.toLowerCase().endsWith(RETIRED_VIBE_HASH_SUFFIX)) {
-        return resolveRetiredVibeLabel(label, registry);
+    if (label.includes('~')) {
+        const hash = label.slice(label.lastIndexOf('-') + 1).toLowerCase();
+        const catalog = VIBE_HASH_LABEL_MODELS.filter(model => model.hash === hash);
+        if (catalog.length > 0) return resolveHashedVibeLabel(label, registry, catalog);
     }
     const resolved = resolveRegistryLabel(label, registry, options.requireModelMatch, options.requireSelectedVibeModel);
     if (options.requireSelectedVibeModel && isUnavailableVibeModel(resolved, registry)) {
