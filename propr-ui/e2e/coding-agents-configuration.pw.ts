@@ -344,7 +344,7 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
           ...(agentId === 'codex-config' && !codexReady
             ? { status: 'error', errorCode: 'auth_required', error: 'Your login session has expired. Please log in again.' }
             : agentId === 'antigravity-config'
-              ? { status: 'error', errorCode: 'rate_limit', error: 'Provider rate limit reached. Try again later.' }
+              ? { status: 'error', errorCode: 'rate_limit', error: 'Analysis failed: error: Individual quota reached. Resets in 93h37m0s.\nAGY_ERROR: {"error_id":"internal"}' }
               : { status: 'ready' }),
         } });
       }
@@ -361,7 +361,7 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     const rateLimitedCard = agentCard(configuration, 'antigravity');
     await expect(codexCard.getByRole('alert')).toContainText('Your login session has expired.');
     await expect(codexCard.getByRole('alert')).toContainText('Authentication expired');
-    await expect(rateLimitedCard.getByRole('alert')).toContainText('Rate limit exceeded');
+    await expect(rateLimitedCard.getByRole('alert').locator('p')).toHaveText(['Rate limit exceeded', 'Antigravity quota resets in 93h 37m.']);
     await expectHeaderRails(configuration);
     await expect(codexCard.getByRole('button', { name: 'Log in', exact: true })).toBeVisible();
     await expect(claudeCard.locator('.coding-agent-header').getByText('Ready', { exact: true })).toBeVisible();

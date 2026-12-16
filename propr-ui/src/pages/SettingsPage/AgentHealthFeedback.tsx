@@ -21,10 +21,62 @@ function authRequiredTitle({ credentials, error }: AgentHealthResult): string {
   return NOT_SIGNED_IN.test(error ?? '') ? 'Not signed in' : 'Authentication expired';
 }
 
-function credentialMessage(health: AgentHealthResult): string {
+const AGY_ERROR_MARKER = /(?:^|\s)AGY_ERROR(?::\s*|\s+|$)/;
+const RATE_LIMIT_PREFIX = /^(?:Analysis failed:\s*)?(?:error:\s*)?/i;
+const GENERIC_RATE_LIMIT = /^(?:analysis failed|rate limit exceeded|resource_exhausted(?: \(code 429\))?|http 429)[.!]?$/i;
+const RETRY_GUIDANCE = /(?:^|[.!?]\s+)((?:try again (?:in|after|at)|retry (?:in|after|at)|(?:antigravity quota )?resets (?:in|after|at))\s+(?:[^.!?\n]|\.(?=\d))+[.!?]?)/i;
+
+function safeAntigravityMessage(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 1000) return '';
+  // Only surface readable prose, not nested envelopes or operational IDs.
+  if (/[{}[\]\u0000-\u0008\u000b-\u001f\u007f]|\bAGY_ERROR\b|\berror[_ -]?id\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(value)) return '';
+  return value.trim().replace(RATE_LIMIT_PREFIX, '');
+}
+
+function antigravityDiagnosticMessage(payload: string): string {
+  const text = payload.trim();
+  if (text.length > 8192) return '';
+  if (!text.startsWith('{')) return safeAntigravityMessage(text);
+  try {
+    const envelope: unknown = JSON.parse(text);
+    return envelope && typeof envelope === 'object' && 'short_error' in envelope
+      ? safeAntigravityMessage(envelope.short_error) : '';
+  } catch {
+    return '';
+  }
+}
+
+function simplifyAntigravityQuota(message: string): string {
+  return message.replace(
+    /^(?:RESOURCE_EXHAUSTED \(code 429\): )?Individual quota reached\.(?: Please upgrade your subscription to increase your limits\.)? Resets in ((?:\d+[dhms]){1,4})\./,
+    (_sentence, compact: string) => {
+      const units = compact.match(/\d+[dhms]/g) ?? [];
+      const duration = units.filter(unit => Number.parseInt(unit, 10) > 0).join(' ') || '0s';
+      return `Antigravity quota resets in ${duration}.`;
+    },
+  );
+}
+
+// The CLI can send both a human message and a diagnostic envelope. Keep the
+// primary message and any retry guidance it lacks, but never render the envelope.
+function antigravityRateLimit(error: string): string {
+  const marker = AGY_ERROR_MARKER.exec(error);
+  const primary = simplifyAntigravityQuota(safeAntigravityMessage(marker ? error.slice(0, marker.index) : error));
+  const diagnostic = marker
+    ? simplifyAntigravityQuota(antigravityDiagnosticMessage(error.slice(marker.index + marker[0].length)))
+    : '';
+  if (!primary || (diagnostic && GENERIC_RATE_LIMIT.test(primary))) {
+    return diagnostic || 'Antigravity rate limit reached.';
+  }
+  const retry = RETRY_GUIDANCE.exec(diagnostic)?.[1];
+  return retry && !RETRY_GUIDANCE.test(primary) ? `${primary} ${retry}` : primary;
+}
+
+function credentialMessage(health: AgentHealthResult, type: AgentConfig['type']): string {
   const { credentials, model, error } = health;
-  // Claude's health probe embeds Unix seconds in its error rather than a separate field.
   if (health.errorCode === 'rate_limit' && error) {
+    if (type === 'antigravity') return antigravityRateLimit(error);
+    // Claude's health probe embeds Unix seconds rather than a separate field.
     const reset = /^Claude usage limit reached\. Limit resets at timestamp ([1-9]\d{9})\.$/.exec(error);
     if (reset) return `Claude usage limit reached. Resets ${formatResetDeadline(Number(reset[1]) * 1000)}.`;
   }
@@ -65,7 +117,7 @@ export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck,
       <div className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
         <div role="alert" className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
           <p className="font-medium">{title}</p>
-          <p className="mt-1"><InlineCodeText text={credentialMessage(health)} /></p>
+          <p className="mt-1"><InlineCodeText text={credentialMessage(health, agent.type)} /></p>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           {rateLimited && (
