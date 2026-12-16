@@ -118,9 +118,9 @@ async function addVerifiedWorktree(
  * Brings a reused local branch onto its start point (the pull request head)
  * without losing commits. A branch behind is fast-forwarded. With `refuseLocalOnlyCommits`
  * (a follow-up on a pull request branch), a branch carrying commits the start
- * point lacks, unpushed or diverged, is refused with an error naming it and
- * nothing changes: continuing would publish them with the next push and
- * resetting past them would discard them without anyone deciding (#3687).
+ * point lacks is refused unless its exact tip appears in the remote-tracking
+ * reflog. This protects unpushed work (#3687) while allowing follow-ups
+ * after the PR author rewrites published history.
  * Paths that know an attempt is over restart the branch explicitly first
  * (restartBranchFromRemoteHead). Otherwise a branch ahead keeps its unpushed
  * commits, and a diverged branch (the remote was rebased or force-pushed) is
@@ -147,6 +147,10 @@ async function realignDivergedLocalBranch(
     if (refuseLocalOnlyCommits) {
         const localOnly = Number((await git.raw(['rev-list', '--count', localCommit, '--not', target])).trim());
         if (localOnly !== 0) {
+            const reflog = await git.raw(['reflog', 'show', '--format=%H', `refs/remotes/origin/${branchName}`]).catch(() => '');
+            if (reflog.trim().split('\n').includes(localCommit)) {
+                return await restartLocalBranch(git, branchName, { from: local, to: target, reason: `replace former origin/${branchName} tip` }) ? target : local;
+            }
             throw new Error(`Local branch '${branchName}' has ${localOnly} commit(s) that are not on ${startLabel} (local tip ${local}); `
                 + `refusing to reuse or reset it so that work is not discarded or published. Nothing was changed: push, back up or delete refs/heads/${branchName} in the clone, then retry`);
         }
@@ -407,17 +411,12 @@ export async function releaseLostAttemptBranch(owner: string, repoName: string, 
     return await releaseBranchFromLostAttemptWorktree(branchName, holder) ? holder : null;
 }
 
-async function handleImproperWorktree(_worktreePath: string, _branchName: string, error: Error): Promise<void> {
-    throw error;
-}
-
 async function handleWorktreeCreationError(git: SimpleGit, branchName: string, error: Error): Promise<void> {
     logger.error({ branchName, error: error.message }, 'Failed to create worktree from remote branch');
 
     try {
         const remoteBranches = await git.branch(['-r']);
-        const remoteBranchExists = remoteBranches.all.includes(`origin/${branchName}`);
-        if (!remoteBranchExists) {
+        if (!remoteBranches.all.includes(`origin/${branchName}`)) {
             throw new Error(`Cannot create worktree: branch '${branchName}' not found on remote`);
         } else {
             throw new Error(`Cannot create worktree: ${error.message}`);
@@ -484,7 +483,7 @@ async function createWorktreeFromRemote(git: SimpleGit, worktreePath: string, br
         if ((error as Error).message && (error as Error).message.includes('is already used by worktree')) {
             await handleWorktreeConflict();
         } else if ((error as Error).message && (error as Error).message.includes('.git is a directory')) {
-            await handleImproperWorktree(worktreePath, branchName, error as Error);
+            throw error;
         } else {
             await handleWorktreeCreationError(git, branchName, error as Error);
         }

@@ -114,6 +114,21 @@ test('a stale local branch with unpushed commits fails the run with a message na
     assert.doesNotMatch(await git.raw(['worktree', 'list', '--porcelain']), new RegExp(`branch refs/heads/${BRANCH}`));
 });
 
+test('a follow-up restarts a former remote tip after a force-push and preserves the old tip', async () => {
+    const published = await commitIn(author, authorDir, 'tracked', 'published');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin');
+    await staleLocalBranch();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    const result = await followup('rewritten');
+    assert.equal(await head(result.worktreePath), rewritten);
+    assert.equal(await branchTip(), rewritten);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), published);
+});
+
 test('a stale branch diverged from a force-pushed remote fails the run naming the branch instead of being reset', async () => {
     await staleLocalBranch();
     const scratch = path.join(root, `scratch-${serial}`);
