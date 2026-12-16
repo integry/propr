@@ -7,10 +7,8 @@ import type { Sprite, SpritesClient } from '@fly/sprites';
 import { readSpritesCliPins, spriteSetupUploads, type SpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
-import {
-    createSpriteQueue, provisionedPackages, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
-    type Slot, type SpriteQueueObserver,
-} from './spritesSlot.js';
+import { createSpriteQueue, provisionedPackages, slotPoolKey, SpritePoolCapacityError, spritePoolKey,
+    type Slot, type SpriteQueueObserver } from './spritesSlot.js';
 import { packageServersDigest, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { startupStep } from '../startupStep.js';
 import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIndex.js';
@@ -47,7 +45,7 @@ export class SpritePool {
      * Background replacements, each for the package server set of the Sprite it replaces and the
      * runtime package list current when it started, with their pool key.
      */
-    private readonly replacements: Array<{ work: Promise<Slot>; version: SpriteVersion; packagesDigest: string; key: string }> = [];
+    private readonly replacements = new Set<{ work: Promise<Slot>; version: SpriteVersion; packagesDigest: string; key: string }>();
     private get closed() { return this.shutdown.signal.aborted; }
     constructor(private readonly client: SpriteClient, private readonly inventory?: SpriteInventory,
         private readonly loadPackages: SpritePackageSource = async () => [], private readonly loadVersion = client.loadVersion ?? loadSpriteVersion) {
@@ -208,9 +206,7 @@ export class SpritePool {
         const [slot] = this.idle.splice(index, 1);
         logger.info({ sprite: slot.sprite.name, packagesDigest: slot.packagesDigest, packageServersDigest: slot.packageServersDigest, wanted: key },
             'Sprite pool at its cap; deleting the least recently used idle Sprite built for other packages');
-        await this.discard(slot.sprite).catch(() => {
-            logger.warn({ sprite: slot.sprite.name }, 'Could not delete an idle Sprite built for other packages');
-        });
+        await this.discardStale(slot);
         return true;
     }
 
@@ -266,11 +262,9 @@ export class SpritePool {
             let queueMs = queue.elapsedMs();
             const replacement = slot || login ? undefined : this.takeReplacement(version, packagesDigest, key);
             if (replacement) {
+                // A failed speculative replacement gets a fresh provisioning attempt unless cancelled.
                 try { slot = await this.claim(replacement, signal); }
-                catch {
-                    signal.throwIfAborted();
-                    // A speculative replacement failed. Give this run its own provisioning attempt.
-                }
+                catch { signal.throwIfAborted(); }
             }
             if (!slot) {
                 const provisioned = await tryProvision(version, key);
@@ -298,20 +292,20 @@ export class SpritePool {
      * deleted once they finish, best effort; those for another server set stay for the runs that need them.
      */
     private takeReplacement(version: SpriteVersion, packagesDigest: string, key: string): Promise<Slot> | undefined {
-        for (const entry of this.replacements.filter(replacement => replacement.version !== version || replacement.packagesDigest !== packagesDigest)) {
-            this.replacements.splice(this.replacements.indexOf(entry), 1);
+        for (const entry of this.replacements) {
+            if (entry.version === version && entry.packagesDigest === packagesDigest) continue;
+            this.replacements.delete(entry);
             logger.info({ packagesDigest: entry.packagesDigest }, 'Sprite version or runtime packages changed; dropping a replacement Sprite provisioned with the old list');
             void entry.work.then(slot => this.discardStale(slot), () => {});
         }
-        const index = this.replacements.findIndex(replacement => replacement.key === key);
-        return index < 0 ? undefined : this.replacements.splice(index, 1)[0].work;
+        const match = [...this.replacements].find(entry => entry.key === key);
+        if (match) this.replacements.delete(match);
+        return match?.work;
     }
 
     /** Deletes a Sprite provisioned with another package list; a failed delete is logged, not the run's failure. */
     private async discardStale(slot: Slot) {
-        await this.discard(slot.sprite).catch(() => {
-            logger.warn({ sprite: slot.sprite.name }, 'Could not retire a Sprite provisioned with other runtime packages');
-        });
+        await this.discard(slot.sprite).catch(() => logger.warn({ sprite: slot.sprite.name }, 'Could not retire a Sprite with a different pool key'));
     }
 
     /** Takes idle Sprites with another package set out of the pool (never handed to a run) and deletes them in the background. */
@@ -320,10 +314,7 @@ export class SpritePool {
         if (stale.length === 0) return;
         this.idle = this.idle.filter(slot => slot.version === version && slot.packagesDigest === packagesDigest);
         logger.info({ sprites: stale.map(slot => slot.sprite.name) }, 'Sprite version or runtime packages changed; retiring warm Sprites');
-        for (const slot of stale) {
-            const retiring: Promise<void> = this.discardStale(slot).finally(() => this.releases.delete(retiring));
-            this.releases.add(retiring);
-        }
+        for (const slot of stale) this.trackRelease(this.discardStale(slot));
     }
 
     private async claim(work: Promise<Slot>, signal: AbortSignal) {
@@ -368,22 +359,17 @@ export class SpritePool {
         const work = this.provisionForPool(name, version, packages, servers);
         const packagesDigest = agentRuntimePackagesDigest(packages);
         const entry = { work, version, packagesDigest, key: spritePoolKey(version, packagesDigest, packageServersDigest(servers?.servers)) };
-        this.replacements.push(entry);
-        const unclaimed = () => {
-            const index = this.replacements.indexOf(entry);
-            if (index < 0) return false;
-            this.replacements.splice(index, 1);
-            return true;
-        };
-        void work.then(slot => unclaimed() ? this.recycleClean(slot) : undefined, () => {
-            if (unclaimed() && !this.closed) logger.warn('Failed to replace discarded Sprite');
+        this.replacements.add(entry);
+        void work.then(slot => this.replacements.delete(entry) ? this.recycleClean(slot) : undefined, () => {
+            if (this.replacements.delete(entry) && !this.closed) logger.warn('Failed to replace discarded Sprite');
         }).catch(() => {});
     }
 
     releaseInBackground(slot: Slot): void {
-        const release = this.release(slot).catch(() => {
-            logger.warn({ sprite: slot.sprite.name }, 'Failed to release unused Sprite');
-        });
+        this.trackRelease(this.release(slot).catch(() => logger.warn({ sprite: slot.sprite.name }, 'Failed to release unused Sprite')));
+    }
+
+    private trackRelease(release: Promise<void>) {
         this.releases.add(release);
         void release.then(() => this.releases.delete(release));
     }
