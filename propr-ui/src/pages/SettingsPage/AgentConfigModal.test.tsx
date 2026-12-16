@@ -1,6 +1,7 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import AgentConfigModal from './AgentConfigModal';
+import CliVersionSelector from './CliVersionSelector';
 import { AGENT_DEFAULTS, AGENT_MODELS } from '../../config/modelDefinitions';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import { buildSelectableModels } from './modelSelectionHelpers';
@@ -57,12 +58,12 @@ describe('AgentConfigModal', () => {
     expect(screen.getByLabelText('ID / Alias')).toHaveValue(AGENT_DEFAULTS.opencode.defaultAlias);
     expect(screen.queryByLabelText('Config path')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Log in to a new account' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText(AGENT_DEFAULTS.opencode.defaultCliVersion)).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: `Default (${AGENT_DEFAULTS.opencode.defaultCliVersion})` })).toBeInTheDocument();
 
     const defaultOpenCodeModel = AGENT_MODELS.opencode[0];
     expect(screen.getByText(defaultOpenCodeModel.name)).toBeInTheDocument();
     expect(screen.queryByText(defaultOpenCodeModel.id)).not.toBeInTheDocument();
-    expect(screen.getByText(defaultOpenCodeModel.githubLabel)).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(defaultOpenCodeModel.githubLabel)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Add Agent & Log In' }));
 
@@ -78,6 +79,60 @@ describe('AgentConfigModal', () => {
       cliVersionResolved: AGENT_DEFAULTS.opencode.defaultCliVersion,
     }));
     expect(saveOptions).toEqual({ loginAfterSave: true });
+    expect(screen.queryByText(/agent-credentials\//)).not.toBeInTheDocument();
+  });
+
+  it('names the model controls, resets a custom trigger, and keeps the generated label', () => {
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
+    const table = screen.getByRole('table', { name: 'Supported models' });
+    expect(within(table).getAllByRole('columnheader').map(header => header.textContent)).toEqual([
+      'Use', 'Default', 'Model', 'GitHub trigger', 'Reasoning',
+    ]);
+    const model = AGENT_MODELS.claude[0];
+    const field = within(table).getByRole('textbox', { name: `Custom label for ${model.name}` });
+    fireEvent.change(field, { target: { value: 'custom-opus' } });
+    expect(field).toHaveValue('custom-opus');
+    fireEvent.click(within(table).getByRole('button', { name: `Reset GitHub label for ${model.name}` }));
+    expect(field).toHaveValue('');
+    expect(field).toHaveAttribute('placeholder', model.githubLabel);
+    const reveal = within(table).getByRole('button', { name: `Generated GitHub trigger for ${model.name}` });
+    expect(reveal).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(reveal);
+    expect(reveal).toHaveAttribute('aria-expanded', 'true');
+    expect(within(table).getByText(model.githubLabel)).toBeVisible();
+    fireEvent.click(reveal);
+    expect(within(table).queryByText(model.githubLabel)).not.toBeInTheDocument();
+  });
+
+  it('only shows an override input after choosing another CLI version mode', () => {
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
+    const cliMode = screen.getByRole('combobox', { name: 'CLI Version' });
+    expect(cliMode).toHaveValue('default');
+    expect(screen.queryByRole('textbox', { name: 'Custom CLI version' })).not.toBeInTheDocument();
+    fireEvent.change(cliMode, { target: { value: 'custom' } });
+    expect(screen.getByRole('textbox', { name: 'Custom CLI version' })).toBeVisible();
+  });
+
+  it('discloses a restricted CLI override and only resets it on explicit request', () => {
+    const onVersionTypeChange = vi.fn();
+    const props = {
+      agentType: 'claude' as const,
+      restriction: 'Sprites uses the pinned CLI version',
+      pinnedVersion: '2.1.195',
+      versionData: null,
+      versionLoading: false,
+      onVersionTypeChange,
+      onVersionChange: vi.fn(),
+    };
+    const { rerender } = render(<CliVersionSelector {...props} cliVersionType="specific" cliVersion="2.1.77" />);
+    expect(screen.getByRole('combobox', { name: 'CLI Version' })).toBeDisabled();
+    expect(screen.getByText('2.1.77')).toBeVisible();
+    expect(onVersionTypeChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Use runtime default' }));
+    expect(onVersionTypeChange).toHaveBeenCalledWith('default');
+    rerender(<CliVersionSelector {...props} cliVersionType="default" />);
+    expect(screen.queryByRole('button', { name: 'Use runtime default' })).not.toBeInTheDocument();
+    expect(screen.queryByText('2.1.77')).not.toBeInTheDocument();
   });
 
   it('allows a new agent to reuse an existing config directory instead of logging in', () => {
@@ -128,11 +183,11 @@ describe('AgentConfigModal', () => {
 
     expect(await screen.findByText('Opencode OpenAI GPT-5.5')).toBeInTheDocument();
     expect(screen.queryByText('opencode-openai/gpt-5.5')).not.toBeInTheDocument();
-    expect(screen.getByText('llm-opencode~opencode-openai/gpt-5.5')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('llm-opencode~opencode-openai/gpt-5.5')).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('ID / Alias'), { target: { value: 'opencode2' } });
 
-    expect(screen.getByText('llm-opencode2~opencode-openai/gpt-5.5')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('llm-opencode2~opencode-openai/gpt-5.5')).toBeInTheDocument();
   });
 
   it('uses the agent alias in long model labels', () => {
@@ -156,12 +211,12 @@ describe('AgentConfigModal', () => {
       />
     );
 
-    expect(screen.getByText(`llm-codex2-${model.githubLabel.slice('llm-codex-'.length)}`)).toBeInTheDocument();
-    expect(screen.queryByText(model.githubLabel)).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText(`llm-codex2-${model.githubLabel.slice('llm-codex-'.length)}`)).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(model.githubLabel)).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('ID / Alias'), { target: { value: 'codex3' } });
 
-    expect(screen.getByText(`llm-codex3-${model.githubLabel.slice('llm-codex-'.length)}`)).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(`llm-codex3-${model.githubLabel.slice('llm-codex-'.length)}`)).toBeInTheDocument();
   });
 
   it('shows OpenCode models already saved on an agent even when they are not static defaults', async () => {
@@ -185,6 +240,67 @@ describe('AgentConfigModal', () => {
 
     expect(await screen.findByText('Opencode OpenAI GPT-5.5')).toBeInTheDocument();
     expect(screen.queryByText('opencode-openai/gpt-5.5')).not.toBeInTheDocument();
+  });
+
+  it('shows a saved default outside the catalog and supported models so it can be enabled', () => {
+    const onSave = vi.fn();
+    const legacy = 'historical-codex-variant';
+    render(<AgentConfigModal agent={{
+      id: 'legacy-codex', type: 'codex', alias: 'codex', enabled: true,
+      dockerImage: AGENT_DEFAULTS.codex.dockerImage, configPath: AGENT_DEFAULTS.codex.configPath,
+      supportedModels: [AGENT_MODELS.codex[0].id], defaultModel: legacy,
+    }} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const table = screen.getByRole('table', { name: 'Supported models' });
+    const row = within(table).getByRole('rowheader', { name: /Historical Codex Variant/i }).closest('tr')!;
+    const radio = within(row).getByRole('radio');
+    expect(radio).toBeChecked();
+    expect(radio).toBeDisabled();
+    fireEvent.click(within(row).getByRole('checkbox'));
+    expect(radio).toBeEnabled();
+    fireEvent.click(radio);
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultModel: legacy, supportedModels: [AGENT_MODELS.codex[0].id, legacy] }),
+      { loginAfterSave: false },
+    );
+  });
+
+  it('uses the visible legacy inventory for Select all without silently replacing the saved default', () => {
+    const onSave = vi.fn();
+    const legacy = 'historical-codex-variant';
+    render(<AgentConfigModal agent={{
+      id: 'legacy-codex', type: 'codex', alias: 'codex', enabled: true,
+      dockerImage: AGENT_DEFAULTS.codex.dockerImage, configPath: AGENT_DEFAULTS.codex.configPath,
+      supportedModels: [AGENT_MODELS.codex[0].id], defaultModel: legacy,
+    }} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const table = screen.getByRole('table', { name: 'Supported models' });
+    const row = () => within(table).getByRole('rowheader', { name: /Historical Codex Variant/i }).closest('tr')!;
+    const radio = () => within(row()).getByRole('radio');
+    const selectAll = () => fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    selectAll();
+    expect(within(row()).getByRole('checkbox')).toBeChecked();
+    expect(radio()).toBeChecked();
+    save();
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({ defaultModel: legacy, supportedModels: expect.arrayContaining([legacy]) }),
+      { loginAfterSave: false },
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deselect all' }));
+    expect(within(table).getAllByRole('checkbox').every(input => !(input as HTMLInputElement).checked)).toBe(true);
+    expect(radio()).toBeDisabled();
+    expect(radio()).not.toBeChecked();
+    onSave.mockClear();
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText('At least one model is required')).toBeVisible();
+
+    selectAll();
+    expect(within(row()).getByRole('checkbox')).toBeChecked();
+    expect(radio()).not.toBeChecked();
+    expect(within(table).getByRole('radio', { name: `Set ${AGENT_MODELS.codex[0].name} as default` })).toBeChecked();
   });
 
   it('saves a model-specific reasoning level for Codex agents', () => {
@@ -212,7 +328,7 @@ describe('AgentConfigModal', () => {
     const reasoningSelect = screen.getByRole('combobox', {
       name: `Reasoning level for ${model.name}`,
     });
-    expect(reasoningSelect).toHaveDisplayValue('System default');
+    expect(reasoningSelect).toHaveDisplayValue('Use configured effort');
 
     fireEvent.change(reasoningSelect, { target: { value: 'xhigh' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
