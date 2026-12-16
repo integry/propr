@@ -35,7 +35,7 @@ function patchPaths(cwd: string, patch: string): string[] {
         const segments = name.split('/');
         if (segments.some(part => !part || part === '.' || part === '..' || /[\\:]/.test(part) || [...part].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) ||
             segments.some(part => part.toLowerCase() === '.git' || /^\.env(?:$|\.(?!example$))/i.test(part)) ||
-            /^\.github\/(?:workflows|actions)(?:\/|$)/i.test(name) || /^\.gitmodules$/i.test(name)) {
+            /^\.github\/(?:workflows|actions)(?:\/|$)/i.test(name) || /^\.(?:gitmodules$|propr(?:\/|$))/i.test(name)) {
             throw new Error('Dot returned a patch outside the permitted worktree paths.');
         }
         let current = cwd;

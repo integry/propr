@@ -51,6 +51,14 @@ test('rejects protected paths and symlink modes without a partial apply', t => {
     assert.equal(readFileSync(join(dir, '.env'), 'utf8'), 'first\n');
 });
 
+test('does not allow adding ProPR control files', t => {
+    const { dir, sha, cleanup } = setup('notes.md');
+    t.after(cleanup);
+    const patch = ['diff --git a/.propr/setup.sh b/.propr/setup.sh', 'new file mode 100644',
+        '--- /dev/null', '+++ b/.propr/setup.sh', '@@ -0,0 +1 @@', '+# Test fixture', ''].join('\n');
+    assert.throws(() => applyDotWorktreePatch(dir, sha, patch), /safely apply/);
+});
+
 test('rejects malformed, oversized and duplicate worker configuration', () => {
     const worker = { id: 'dot-1', tokenSha256: 'a'.repeat(64), repositories: ['Org/Repo'] };
     assert.deepEqual(readDotWorkerConfig(JSON.stringify([worker])), [{ ...worker, repositories: ['org/repo'] }]);
