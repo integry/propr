@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -72,6 +72,8 @@ export interface State {
   settings?: Record<string, unknown>; upgrade?: boolean;
   /** The example plugin also contributes a runner provider (and asks for runners.provision). */
   runnerProvider?: boolean;
+  /** What `GET /api/admin/runners/status` lists (runners of every kind). */
+  runners?: unknown[];
   activity?: { health: Health; deliveries: Delivery[] };
 }
 
@@ -222,6 +224,7 @@ export async function installFixture(page: Page, state: State): Promise<void> {
     const mutated = pluginMutation(state, pathname.slice(`${BASE}/example-pack`.length), body);
     if (mutated) return mutated.error ? route.fulfill({ status: mutated.status, json: { error: mutated.error } }) : reply();
     if (pathname === '/api/instance/extensions/v1') return route.fulfill({ json: extensionLibrary(state) });
+    if (pathname === '/api/admin/runners/status') return route.fulfill({ json: { asOf: new Date(NOW).toISOString(), runners: state.runners ?? [], providerTypes: [], atLimitAlertSeconds: 300 } });
     const responses: Record<string, unknown> = {
       '/api/auth/demo-mode': { demoMode: false },
       '/api/auth/user': {
@@ -247,4 +250,12 @@ export async function capture(page: Page, name: string, focus?: ReturnType<Page[
 }
 
 export const step = (page: Page, title: string) => page.getByRole('region', { name: new RegExp(`^\\d\\. ${title}`) });
+/** Opens a step (only the first step still to do starts expanded); the choice holds until the page reloads. */
+export async function openStep(page: Page, title: string) {
+  const region = step(page, title);
+  const toggle = region.getByRole('heading', { level: 2 }).getByRole('button');
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  return region;
+}
 export const badge = (page: Page) => page.getByRole('heading', { level: 1 }).getByTestId('plugin-state');

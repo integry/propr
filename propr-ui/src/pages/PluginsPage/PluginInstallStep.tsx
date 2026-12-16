@@ -3,14 +3,15 @@ import type { PluginView } from '../../api/pluginsApi';
 import { PermissionList, SecretAcknowledgements } from './PluginAcknowledgements';
 import { acknowledged, type Acknowledgement } from './pluginApprovalUi';
 import { PluginApproval } from './PluginApproval';
-import { PluginStep } from './PluginBits';
+import { PluginStep, type PluginStepDisplay } from './PluginBits';
 import { describePluginContributions, formatWhen, packageSecretServers, primaryButtonClass } from './pluginUi';
 
 /**
  * Install: what the plugin adds in plain words, the permissions it asks for
  * and, for package servers with secret variables, the required acknowledgement.
  */
-export function PluginInstallStep({ view, busy, onInstall, onApprove }: {
+export function PluginInstallStep({ step, view, busy, onInstall, onApprove }: {
+  step: PluginStepDisplay;
   view: PluginView; busy: boolean;
   onInstall: (acknowledged: string[]) => void;
   onApprove: (acknowledged: string[]) => void;
@@ -20,7 +21,7 @@ export function PluginInstallStep({ view, busy, onInstall, onApprove }: {
   const secrets: Acknowledgement[] = manifest ? packageSecretServers(manifest).map(server => ({ server: server.name, package: server.package, version: server.version, secretEnv: server.secretEnv.map(s => s.name) })) : [];
   const { ready, servers } = acknowledged(secrets, checked);
   return (
-    <PluginStep number={1} title="Install" done={Boolean(installation) && !view.needsApproval}>
+    <PluginStep step={step}>
       {manifest && (
         <>
           <p className="font-medium text-slate-900">What it adds</p>

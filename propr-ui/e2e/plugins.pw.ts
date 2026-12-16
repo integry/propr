@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { REFUSAL, DEFAULTS, installFixture, capture, step, badge, type State } from './plugins.fixture';
+import { REFUSAL, DEFAULTS, installFixture, capture, openStep, step, badge, type State } from './plugins.fixture';
 
 /**
  * The Plugins page end to end against a stateful plugin API fixture: the
@@ -26,26 +26,30 @@ test('installs, connects, configures, enables, shows the managed items, disables
   await page.getByRole('link', { name: 'Example pack: open' }).click();
 
   const install = step(page, 'Install');
-  await expect(install.getByRole('button', { name: 'Install' })).toBeDisabled();
+  await expect(install.getByRole('button', { name: 'Install', exact: true })).toBeDisabled();
   await expect(install.getByTestId('plugin-secret-acknowledgement')).toContainText('FIXTURE_TOKEN');
   await capture(page, 'plugins-install-step-desktop', install.getByText('Permissions it asks for'));
   await install.getByRole('checkbox', { name: /propr-fixture-mcp@1\.0\.0/ }).check();
-  await install.getByRole('button', { name: 'Install' }).click();
+  await install.getByRole('button', { name: 'Install', exact: true }).click();
   await expect(badge(page)).toHaveText('Needs connection');
 
-  const enable = step(page, 'Enable');
-  await expect(enable.getByRole('checkbox', { name: /Enabled/ })).toBeDisabled();
+  // Installed: Install collapses to its summary and Connect, the next step, is expanded and highlighted.
+  await expect(step(page, 'Install')).toHaveAttribute('data-expanded', 'false');
+  await expect(step(page, 'Connect')).toHaveAttribute('data-current', 'true');
+  await expect(page.getByRole('navigation', { name: 'Setup progress' }).getByRole('button', { name: '2. Connect: next' })).toHaveAttribute('aria-current', 'step');
+  const enable = await openStep(page, 'Enable');
+  await expect(enable.getByRole('checkbox', { name: /Turn the plugin on/ })).toBeDisabled();
   await expect(enable.getByRole('status')).toContainText('Connection Example API token (example-token) is not set');
   await capture(page, 'plugins-connect-and-enable-blocked-desktop', step(page, 'Connect'));
 
-  const token = step(page, 'Connect').getByTestId('plugin-connection').nth(1);
+  const token = (await openStep(page, 'Connect')).getByTestId('plugin-connection').nth(1);
   await token.getByLabel('Example API token').fill('tok_preview_value');
   await token.getByRole('button', { name: 'Save' }).click();
   await expect(token).toContainText('Stored by administrator 1042');
   await expect(token.getByLabel('Replace Example API token')).toHaveValue('');
 
   // Configure: the form is generated from the manifest's settings schema and starts from the installed defaults.
-  const configure = step(page, 'Configure');
+  const configure = await openStep(page, 'Configure');
   const settings = configure.getByRole('form', { name: 'Plugin settings' });
   await expect(settings.getByLabel('Greeting')).toHaveValue('hello');
   await expect(settings.getByLabel('Verbosity')).toHaveValue('normal');
@@ -58,7 +62,7 @@ test('installs, connects, configures, enables, shows the managed items, disables
   await expect(page.getByRole('status').filter({ hasText: 'Settings saved.' })).toBeVisible();
   // Untouched settings keep their saved values, including the empty default list.
   expect(state.settings).toEqual({ greeting: 'hello', maxItems: 10, includeDrafts: false, labels: [] });
-  await expect(enable.getByRole('checkbox', { name: /Enabled/ })).toBeDisabled();
+  await expect(enable.getByRole('checkbox', { name: /Turn the plugin on/ })).toBeDisabled();
   await expect(enable.getByRole('status')).toContainText('Required setting Verbosity (verbosity) is missing');
   await expect(configure.getByRole('status').first()).toHaveText('Set Verbosity to enable the plugin.');
 
@@ -97,11 +101,12 @@ test('installs, connects, configures, enables, shows the managed items, disables
   await settingsForm().getByLabel('Channel per repository: repository 1').fill('integry/propr');
   await settingsForm().getByLabel('Channel per repository: value for repository 1').fill('#propr');
   await settingsForm().getByRole('button', { name: 'Save settings' }).click();
-  await expect(enable.getByRole('checkbox', { name: /Enabled/ })).toBeEnabled();
+  await expect(enable.getByRole('checkbox', { name: /Turn the plugin on/ })).toBeEnabled();
   expect(state.settings).toEqual({ greeting: 'hello', verbosity: 'detailed', maxItems: 20, includeDrafts: true, labels: [' bug ', 'first\nsecond'], channels: { 'integry/propr': '#propr' } });
 
   // The saved values round-trip through a fresh read.
   await page.reload();
+  await openStep(page, 'Configure');
   await expect(settingsForm().getByLabel('Verbosity')).toHaveValue('detailed');
   await expect(settingsForm().getByLabel('Maximum items')).toHaveValue('20');
   await expect(settingsForm().getByLabel('Include draft pull requests')).toHaveValue('true');
@@ -115,7 +120,7 @@ test('installs, connects, configures, enables, shows the managed items, disables
   await expect(page.getByTestId('plugin-repository-limit')).toHaveText('Limited to integry/propr.');
   expect(state.repositories).toEqual(['integry/propr']);
 
-  await step(page, 'Enable').getByRole('checkbox', { name: /Enabled/ }).check();
+  await (await openStep(page, 'Enable')).getByRole('checkbox', { name: /Turn the plugin on/ }).check();
   await expect(badge(page)).toHaveText('Degraded'); // the OAuth account is still to sign in
   await expect(page.getByTestId('plugin-contributions')).toContainText('MCP server example-remote · Active');
   state.oauth = true;
@@ -147,7 +152,7 @@ test('installs, connects, configures, enables, shows the managed items, disables
   await local.getByRole('link', { name: 'From plugin: Example pack' }).click();
   await expect(badge(page)).toHaveText('Enabled');
 
-  await step(page, 'Enable').getByRole('checkbox', { name: /Enabled/ }).uncheck();
+  await (await openStep(page, 'Enable')).getByRole('checkbox', { name: /Turn the plugin on/ }).uncheck();
   await expect(badge(page)).toHaveText('Off');
 
   await page.getByRole('button', { name: 'Uninstall…' }).click();
@@ -188,7 +193,13 @@ test('keeps the plugin steps usable on a phone', async ({ page }) => {
   await expect(badge(page)).toHaveText('Needs connection');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(0);
+  // The five-step progress row fits the phone width in one row.
+  const progress = page.getByRole('navigation', { name: 'Setup progress' }).getByRole('button');
+  await expect(progress).toHaveCount(5);
+  const tops = await progress.evaluateAll(buttons => buttons.map(button => Math.round(button.getBoundingClientRect().top)));
+  expect(new Set(tops).size).toBe(1);
   await capture(page, 'plugins-detail-phone');
+  await openStep(page, 'Enable');
   await capture(page, 'plugins-enable-blocked-phone', step(page, 'Enable'));
 });
 
@@ -209,4 +220,32 @@ test('uses available catalog width and stacks complete plugin cards on phones', 
   }
   await expect(cards.first().getByTestId('plugin-state')).toHaveText('Needs connection');
   await capture(page, 'plugins-catalog-narrow');
+});
+
+test('keyboard focus stays on Enable when the last plugin setup step collapses', async ({ page }) => {
+  const state: State = {
+    installed: true, enabled: false, token: true, oauth: true, repositories: null,
+    refuseUninstall: false, settings: { ...DEFAULTS },
+  };
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installFixture(page, state);
+  await page.goto('/plugins/example-pack');
+
+  const enable = step(page, 'Enable');
+  const toggle = enable.getByRole('button', { name: /^4\. Enable/ });
+  const control = enable.getByRole('checkbox', { name: /Turn the plugin on/ });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await control.focus();
+  await expect(control).toBeFocused();
+  await page.keyboard.press('Space');
+
+  await expect(page.getByTestId('plugin-next-step')).toHaveText(/^Set up\./);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused({ timeout: 1_000 });
+
+  // Keyboard users can reopen the step immediately instead of restarting at the page top.
+  await page.keyboard.press('Enter');
+  await expect(control).toBeChecked();
+  await page.keyboard.press('Tab');
+  await expect(control).toBeFocused();
 });
