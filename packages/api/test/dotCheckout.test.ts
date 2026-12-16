@@ -14,6 +14,7 @@ import { closeConnection, DotAgentQueue, DotCheckoutStore, makeDotCheckoutTar } 
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as addSubagentDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { createDotCheckoutHandler } from '../mcp/dotCheckout.js';
 
 after(closeConnection);
@@ -53,6 +54,7 @@ test('streamed checkout is exact, private, scoped to an execute lease, and revoc
   await up(db);
   await addPlanWorkspace(db);
   await addMergeSnapshot(db);
+  await addSubagentDefaults(db);
   const queue = new DotAgentQueue(db);
   const signal = AbortSignal.timeout(10_000);
   assert.equal(await store.publish(pin, worktree, signal), true);

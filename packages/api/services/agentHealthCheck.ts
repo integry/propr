@@ -1,5 +1,5 @@
-import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
-import { checkStoredPiCredentials, effectiveAgentBaseImage, hasConfiguredDotWorkerRepository, redactSecrets } from '@propr/core';
+import type { Agent, AgentConfig, AgentCredentialCheckResult, DotWorkerSetupStatus, RemoteRuntimeReadiness } from '@propr/core';
+import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
@@ -32,6 +32,8 @@ export interface AgentHealthResult {
   model?: string;
   error?: string;
   errorCode?: 'auth_required' | 'rate_limit' | 'unknown' | 'preparation_failed' | 'runtime_unavailable';
+  /** Registration prerequisites only; `configured` does not mean a worker is connected. */
+  dotSetupStatus?: DotWorkerSetupStatus;
   /** The remote runtime the agent runs on (`sprites`, `fly-machines`); absent for Docker. */
   runtime?: string;
   /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
@@ -52,6 +54,18 @@ export interface AgentHealthCredentials {
   /** Provider-reported reason code, e.g. `credentials_not_configured`. */
   reason?: string;
   providerStatuses?: AgentCredentialCheckResult['providerStatuses'];
+}
+
+function dotHealthResult(agentId: string, dotSetupStatus: DotWorkerSetupStatus): AgentHealthResult {
+  if (dotSetupStatus === 'configured') {
+    return { agentId, dotSetupStatus, status: 'ready', detail: 'Dot worker registration is configured. ProPR has not verified a live worker connection.' };
+  }
+  const descriptions = {
+    worker_not_configured: 'Register a trusted Dot worker in PROPR_DOT_WORKERS on the API and worker, then connect a client that supports bearer-authenticated MCP.',
+    repository_not_configured: 'Enable a repository in ProPR that is also listed in the trusted Dot worker registration.',
+    unavailable: 'Could not check the repository configuration for Dot. Check the ProPR instance and try again.',
+  };
+  return { agentId, dotSetupStatus, status: 'error', errorCode: 'runtime_unavailable', error: descriptions[dotSetupStatus] };
 }
 
 function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealthCredentials {
@@ -90,6 +104,7 @@ function credentialCheckResult(agentId: string, model: string, credentials: Agen
 
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
+  readDotWorkerSetupStatus?: () => Promise<DotWorkerSetupStatus>;
   createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
   imageExists?: (image: string) => Promise<boolean>;
   prepareImage?: (image: string) => Promise<void>;
@@ -188,9 +203,8 @@ export function createAgentHealthCheck(dependencies: {
     if (!config) return undefined;
     if (!config.enabled) return { agentId, status: 'disabled' };
     if (config.type === 'dot') {
-      return await hasConfiguredDotWorkerRepository()
-        ? { agentId, status: 'ready', detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
-        : { agentId, status: 'error', errorCode: 'runtime_unavailable', error: 'Configure a trusted Dot worker for an enabled monitored repository.' };
+      const setup = await (dependencies.readDotWorkerSetupStatus ?? (await import('@propr/core')).getDotWorkerSetupStatus)();
+      return dotHealthResult(agentId, setup);
     }
     return checkLocalOrRemote(agentId, config, fresh);
   }

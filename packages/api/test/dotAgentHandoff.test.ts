@@ -14,6 +14,7 @@ import { assertSupportedDotPolicy, DotAgent } from '../../core/src/agents/impl/D
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as addSubagentDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { performConflictResolution } from '../../core/src/git/conflictResolution.js';
 import { captureDotMergeSnapshot, bindDotMergeCarrier } from '../../core/src/agents/dot/dotMergeSnapshot.js';
 
@@ -25,6 +26,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   await up(a);
   await addPlanWorkspace(a);
   await addMergeSnapshot(a);
+  await addSubagentDefaults(a);
   git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
   writeFileSync(join(temp, 'notes.txt'), 'Before\n');
   git('add', 'notes.txt'); git('commit', '-qm', 'Fixture');
@@ -34,10 +36,11 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const queue = new DotAgentQueue(a);
   const repository = 'owner/notes';
   const model = 'dot-gpt-6.3-astra';
+  const dotSubagentDefaults = { model: 'fixture-child-model', reasoningEffort: 'high' } as const;
   let stopped = false;
   let restrictPlanner: boolean | 'unknown' = false;
   const agent = new DotAgent({ id: 'dot-id', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',
-    supportedModels: [model], defaultModel: model },
+    supportedModels: [model], defaultModel: model, dotSubagentDefaults },
   { queue, workerConfigured: repo => repo === repository, now: Date.now, wait: signal => sleep(10, undefined, { signal }),
     assertPolicy: path => assertSupportedDotPolicy(path, async () => {
       if (restrictPlanner === 'unknown') throw new Error('Instance network policy unavailable.');
@@ -70,9 +73,9 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
     assert.ok(!json.error && !json.result.isError, data);
     return JSON.parse(json.result.content[0].text);
   };
-  const claim = async (includePlanning = false, includeMergeConflicts = false) => {
+  const claim = async (includePlanning = false, includeMergeConflicts = false, includeSubagentDefaults = true) => {
     for (let attempt = 0; attempt < 300; attempt += 1) {
-      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts });
+      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts, ...(includeSubagentDefaults && { includeSubagentDefaults }) });
       if (assignment) return assignment;
       await sleep(10);
     }
@@ -83,6 +86,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
     prompt: 'Update the first line.', githubToken: 'test-never-forwarded', taskId: 'task-22' });
   const work = await claim();
   assert.equal(work.baseSha, head);
+  assert.deepEqual(work.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(work.model, 'gpt-6.3-astra');
   assert.equal(work.taskId, 'task-22');
   assert.equal(work.issueNumber, 42);
@@ -101,6 +105,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Retry.' } })).accepted, false);
   const analyzing = agent.analyze('Review the PR diff.', { repository, taskId: 'task-23', prNumber: 15, executionType: 'pr-review', repositoryRevision: head, timeoutMs: 3000 });
   const readOnly = await claim();
+  assert.deepEqual(readOnly.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(readOnly.kind, 'analyze');
   assert.equal(readOnly.prNumber, 15);
   assert.equal(readOnly.baseSha, head);
@@ -112,7 +117,8 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const pending = agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
     prompt: 'Check the first line.', githubToken: 'test-never-forwarded', taskId: 'task-24' });
   const rejected = assert.rejects(pending, ExecutionAbortedError);
-  const cancellable = await claim();
+  const cancellable = await claim(false, false, false);
+  assert.equal('dotSubagentDefaults' in cancellable, false, 'legacy worker sees the previous assignment shape');
   stopped = true;
   await rejected;
   const cancelledLease = { repository, id: cancellable.id, lease: cancellable.lease };
@@ -126,6 +132,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
     taskId: 'draft-1', dotPlanInput: { kind: 'generate' },
   });
   const scratch = await claim(true);
+  assert.deepEqual(scratch.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(scratch.kind, 'plan');
   assert.equal(scratch.baseSha, undefined);
   assert.deepEqual(scratch.planWorkspace.files.map((file: { path: string }) => file.path), ['validate-plan.mjs']);
@@ -224,6 +231,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
 
   const mergeResult = merge();
   const assignment = await claim(false, true);
+  assert.deepEqual(assignment.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(assignment.kind, 'merge');
   assert.equal(assignment.prNumber, 15);
   assert.equal(assignment.mergeSnapshot.previousHeadSha, original);

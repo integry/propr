@@ -1,5 +1,6 @@
 import { applyDotMergeResolutions } from '../dot/dotMergeApply.js';
 import { randomUUID } from 'node:crypto';
+import { normalizeDotSubagentDefaults } from '@propr/shared';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -84,7 +85,7 @@ function configured(repository: string): boolean {
     return readDotWorkerConfig().some(worker => worker.repositories.includes(repository));
 }
 
-type WorkRequest = Omit<DotAgentWork, 'model' | 'id' | 'expiresAt'>;
+type WorkRequest = Omit<DotAgentWork, 'model' | 'id' | 'expiresAt' | 'dotSubagentDefaults'>;
 
 export class DotAgent implements Agent {
     readonly goalCapable = false;
@@ -127,6 +128,7 @@ export class DotAgent implements Agent {
         if (!this.config.enabled || !this.dependencies.workerConfigured(request.repository)) {
             throw new Error('No Dot worker is configured for this repository.');
         }
+        const dotSubagentDefaults = normalizeDotSubagentDefaults(this.config.dotSubagentDefaults);
         const id = randomUUID();
         const signal = getExecutionOwnershipContext()?.signal;
         const expiresAt = this.dependencies.now() + Math.min(MAX_TIMEOUT_MS, Math.max(1000, timeout));
@@ -137,7 +139,9 @@ export class DotAgent implements Agent {
         try {
             await this.stageCheckout(request, { id, expiresAt }, checkoutPath, signal);
             await stop.check();
-            await this.dependencies.queue.enqueue({ ...request, model: model.replace(/^dot-/, ''), id, expiresAt });
+            await this.dependencies.queue.enqueue({
+                ...request, model: model.replace(/^dot-/, ''), id, expiresAt, ...(dotSubagentDefaults && { dotSubagentDefaults }),
+            });
             enqueued = true;
             while (this.dependencies.now() < expiresAt) {
                 await stop.check();

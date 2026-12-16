@@ -7,6 +7,7 @@ import {
   isAgentLoginSupported,
   isReasoningLevel,
   normalizePiModelId,
+  normalizeDotSubagentDefaults,
 } from '@propr/shared';
 
 const ALIAS_REGEX = /^[a-z0-9-]+$/;
@@ -79,7 +80,7 @@ function validateAgentBaseFields(agent: AgentConfig, normalizedAlias: string): s
   if (!agent.supportedModels.every(model => typeof model === 'string' && model.trim().length > 0)) {
     return `Agent '${agent.id}' has invalid 'supportedModels'. Each supported model must be a non-empty string`;
   }
-  return agent.type === 'dot' ? validateDotAgent(agent) : null;
+  return agent.type === 'dot' ? validateDotAgent(agent) : validateNoDotSubagentDefaults(agent);
 }
 
 function validateLocalAgentPath(agent: AgentConfig): string | null {
@@ -104,10 +105,16 @@ function validateLocalAgentPath(agent: AgentConfig): string | null {
   return null;
 }
 
+function validateNoDotSubagentDefaults(agent: AgentConfig): string | null {
+  return agent.dotSubagentDefaults === undefined ? null : 'Only Dot agents accept dotSubagentDefaults.';
+}
+
 function validateDotAgent(agent: AgentConfig): string | null {
   if ((agent.runtime || agent.configPath || agent.dockerImage || agent.cliVersion || agent.cliVersionType || agent.cliVersionResolved || Object.keys(agent.envVars || {}).length)) return 'Dot does not support a runner, CLI, or local credentials';
   if (agent.configPath !== undefined && typeof agent.configPath !== 'string') return 'Dot does not accept a credential path';
   if ((agent.supportedModels.length !== 1 || agent.supportedModels[0] !== DOT_MODEL_ID || (agent.defaultModel && agent.defaultModel !== agent.supportedModels[0]))) return 'Dot requires its GPT-6.3 Astra model';
+  try { normalizeDotSubagentDefaults(agent.dotSubagentDefaults); }
+  catch (error) { return (error as Error).message; }
   return null;
 }
 

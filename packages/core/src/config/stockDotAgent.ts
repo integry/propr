@@ -1,7 +1,8 @@
-import { DOT_MODEL_ID } from '@propr/shared';
+import { DOT_MODEL_ID, normalizeDotSubagentDefaults, type DotSubagentDefaults } from '@propr/shared';
 import { readDotWorkerConfig, type DotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
 import type { AgentConfig } from './configManagerAgents.js';
 
+export const STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY = 'stock_dot_subagent_defaults';
 export const STOCK_DOT_AGENT_ID = '5244c1cc-c74c-5f9e-81d0-ad76ba8e2794';
 
 // The registry sees the objects returned by loadAgents directly. Provenance
@@ -38,7 +39,26 @@ export function omitUnmodifiedStockDotAgent(
     return agents.filter(agent => !(isStockDotAgent(agent) && agent.enabled && agent.alias === previous.alias
         && agent.defaultModel === DOT_MODEL_ID && agent.supportedModels.length === 1
         && agent.supportedModels[0] === DOT_MODEL_ID && !Object.keys(agent.modelCustomLabels ?? {}).length
-        && !Object.keys(agent.modelReasoningLevels ?? {}).length));
+        && !Object.keys(agent.modelReasoningLevels ?? {}).length && !agent.dotSubagentDefaults));
+}
+
+/** Save preferences without materializing a generated identity or changing the implicit local default. */
+export function planStockDotAgentSave(
+    agents: AgentConfig[],
+    previousAgents: AgentConfig[],
+    isReferenced?: (alias: string) => boolean,
+): { agents: AgentConfig[]; stockDefaults?: DotSubagentDefaults | null } {
+    if (!previousAgents.some(isProjectedStockDotAgent)) return { agents };
+    const stock = agents.find(isStockDotAgent);
+    if (stock) {
+        const projectedShape = agents.map(agent => agent === stock ? { ...agent, dotSubagentDefaults: undefined } : agent);
+        const persisted = omitUnmodifiedStockDotAgent(projectedShape, previousAgents, isReferenced);
+        if (!persisted.some(isStockDotAgent)) {
+            return { agents: persisted, stockDefaults: normalizeDotSubagentDefaults(stock.dotSubagentDefaults) ?? null };
+        }
+    }
+    // An override creates an explicit row; don't resurrect the old preferences on a later projection.
+    return { agents, stockDefaults: null };
 }
 
 export function hasDotWorkerRepository(
@@ -54,6 +74,7 @@ export function projectStockDotAgent(
     agents: AgentConfig[],
     repositories: readonly { name: string; enabled: boolean }[],
     workers: readonly DotWorkerConfig[] = readDotWorkerConfig(),
+    storedDefaults?: unknown,
 ): AgentConfig[] {
     if (agents.some(agent => agent.type === 'dot' || agent.id === STOCK_DOT_AGENT_ID)
         || !hasDotWorkerRepository(repositories, workers)) return agents;
@@ -61,6 +82,12 @@ export function projectStockDotAgent(
         id: STOCK_DOT_AGENT_ID, type: 'dot', alias: stockAlias(agents), enabled: true, configPath: '', dockerImage: '',
         supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID,
     };
+    try {
+        const defaults = normalizeDotSubagentDefaults(storedDefaults ?? undefined);
+        if (defaults) stock.dotSubagentDefaults = defaults;
+    } catch {
+        // A malformed preference never confers eligibility or prevents the agent from loading.
+    }
     projectedStockAgents.add(stock);
     return [...agents, stock];
 }

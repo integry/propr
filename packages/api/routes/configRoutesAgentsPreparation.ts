@@ -7,6 +7,7 @@ import {
   resolveVersion,
 } from '@propr/core';
 import type { AgentConfig, AgentType, CliVersionType } from '@propr/core';
+import { normalizeDotSubagentDefaults } from '@propr/shared';
 import { normalizeAgentsConfig, validateAgentsConfig } from './configHelpers.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 
@@ -98,6 +99,9 @@ export async function prepareAgentsUpdate(
     const processedAgent = { ...agent };
     const agentType = agent.type as AgentType;
     if (agent.type === 'dot') {
+      const defaults = normalizeDotSubagentDefaults(agent.dotSubagentDefaults);
+      if (defaults) processedAgent.dotSubagentDefaults = defaults;
+      else delete processedAgent.dotSubagentDefaults;
       processedAgents.push(processedAgent);
       continue;
     }

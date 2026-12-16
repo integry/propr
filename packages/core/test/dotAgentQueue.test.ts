@@ -9,6 +9,7 @@ import { createDotPlanSnapshot } from '../src/services/taskPlanning/dotPlanWorks
 import { down, up } from '../src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlanWorkspace } from '../src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMergeSnapshot } from '../src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as addSubagentDefaults } from '../src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 
 const NOW = 1_798_000_000_000;
 const MINUTE = 60_000;
@@ -29,6 +30,7 @@ async function fixture(t: TestContext) {
     await up(coordinatorDb);
     await addPlanWorkspace(coordinatorDb);
     await addMergeSnapshot(coordinatorDb);
+    await addSubagentDefaults(coordinatorDb);
     let time = NOW;
     const advance = (delta: number) => { time += delta; };
     const coax = new DotAgentQueue(coordinatorDb, () => time);
@@ -68,6 +70,27 @@ test('durable cross-connection claim is atomic, scoped and oldest first', async 
     assert.notEqual(row.lease_hash, selected.lease);
     assert.equal(JSON.stringify(await coax.read(older.id)).includes(selected.lease), false);
     assert.equal((await worker.claim('example/widgets-other', 'dot-c'))?.id, 'other');
+});
+
+test('optional subagent defaults are bounded, immutable, and retained across coordinator/worker connections', async t => {
+    const { coordinatorDb, coax, worker, make } = await fixture(t);
+    const prefs = { model: 'future-worker-model.2', reasoningEffort: 'xhigh' } as const;
+    const work = make('configured', { dotSubagentDefaults: prefs });
+    await coax.enqueue(work);
+    await coax.enqueue({ ...work, dotSubagentDefaults: { reasoningEffort: 'xhigh', model: ' future-worker-model.2 ' } });
+    await assert.rejects(coax.enqueue({ ...work, dotSubagentDefaults: { ...prefs, reasoningEffort: 'low' } }), /already in use/);
+    const claim = await worker.claim(REPO, 'test-worker');
+    assert.deepEqual(claim?.dotSubagentDefaults, prefs);
+    assert.equal(claim?.model, work.model);
+    assert.deepEqual((await coax.read(work.id))?.dotSubagentDefaults, prefs);
+
+    const legacy = make('legacy');
+    await coax.enqueue(legacy);
+    await coax.enqueue({ ...legacy, dotSubagentDefaults: {} });
+    const old = await worker.claim(REPO, 'old-worker');
+    assert.ok(old && !('dotSubagentDefaults' in old));
+    await assert.rejects(coax.enqueue(make('bad', { dotSubagentDefaults: { model: 'https://not-a-model.invalid' } })), /lowercase model identifier/);
+    assert.equal(await coordinatorDb('dot_agent_work').where({ id: 'bad' }).first(), undefined);
 });
 
 test('an expired lease cannot operate; same holder reclaims with a new fence', async t => {
@@ -159,7 +182,7 @@ test('read-only work and unpinned execution cannot submit patches; cancel fences
 
 test('new work scrubs old payloads while retaining status and provenance', async t => {
     const { coax, worker, advance, make, coordinatorDb } = await fixture(t);
-    await coax.enqueue(make('finished', { prNumber: 12 }));
+    await coax.enqueue(make('finished', { prNumber: 12, dotSubagentDefaults: { reasoningEffort: 'high' } }));
     const work = await worker.claim(REPO, 'dot');
     assert.ok(work);
     await worker.progress(REPO, 'dot', work.id, work.lease, { stage: 'reporting', message: 'Synthetic progress' });
@@ -169,6 +192,7 @@ test('new work scrubs old payloads while retaining status and provenance', async
     await coax.enqueue(make('later'));
     const after = await coax.read('finished');
     assert.equal(after?.prompt, '');
+    assert.equal(after?.dotSubagentDefaults, undefined);
     assert.equal(after?.result, null);
     assert.equal(after?.resultStatus, 'succeeded');
     assert.equal(after?.payloadPurged, true);

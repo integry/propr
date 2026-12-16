@@ -3,13 +3,14 @@ import {
     normalizeAgentTankMode,
     type AgentTankMode,
     type AgentType,
+    type DotSubagentDefaults,
     type ReasoningLevel
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
-import { hasDotWorkerRepository, projectStockDotAgent } from './stockDotAgent.js';
+import { hasDotWorkerRepository, projectStockDotAgent, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './stockDotAgent.js';
 import { readDotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
 import type { RepoToMonitor } from './configManager.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
@@ -41,6 +42,7 @@ export interface AgentConfig {
     /** Built-in models already offered to this account, independent of its selections. */
     offeredCatalogModels?: string[];
     defaultModel?: string;
+    dotSubagentDefaults?: DotSubagentDefaults;
     envVars?: Record<string, string>;
     modelCustomLabels?: Record<string, string>;
     /** Per-model reasoning levels. Values override the system setting for this agent/model. */
@@ -72,19 +74,29 @@ export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConf
     const workers = readDotWorkerConfig();
     if (workers.length === 0 || agents.some(agent => agent.type === 'dot')) return agents;
     const repos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
-    return projectStockDotAgent(agents, Array.isArray(repos) ? repos : [], workers);
+    if (!Array.isArray(repos) || !hasDotWorkerRepository(repos, workers)) return agents;
+    const stockDefaults = await getConfig<unknown>(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, null, options);
+    return projectStockDotAgent(agents, repos, workers, stockDefaults);
+}
+
+export type DotWorkerSetupStatus = 'configured' | 'worker_not_configured' | 'repository_not_configured' | 'unavailable';
+
+/** Registration and repository setup, never a live connection or a provider check. */
+export async function getDotWorkerSetupStatus(): Promise<DotWorkerSetupStatus> {
+    const workers = readDotWorkerConfig();
+    if (workers.length === 0) return 'worker_not_configured';
+    try {
+        const repos = await getConfigStrict<RepoToMonitor[]>('repos_to_monitor', []);
+        if (!Array.isArray(repos)) return 'unavailable';
+        return hasDotWorkerRepository(repos, workers) ? 'configured' : 'repository_not_configured';
+    } catch {
+        return 'unavailable';
+    }
 }
 
 /** Instance readiness needs a worker authorized for at least one monitored repository. */
 export async function hasConfiguredDotWorkerRepository(): Promise<boolean> {
-    const workers = readDotWorkerConfig();
-    if (workers.length === 0) return false;
-    try {
-        const repositories = await getConfigStrict<RepoToMonitor[]>('repos_to_monitor', []);
-        return Array.isArray(repositories) && hasDotWorkerRepository(repositories, workers);
-    } catch {
-        return false;
-    }
+    return await getDotWorkerSetupStatus() === 'configured';
 }
 
 /**

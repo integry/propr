@@ -3,7 +3,7 @@ import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
 import type { AgentRunComputeUsage } from './runtime/computeUsage.js';
-import type { AgentType as SharedAgentType, DotPlanOutputPayload, ReasoningLevel } from '@propr/shared';
+import type { AgentType as SharedAgentType, DotPlanOutputPayload, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
 import type { DotPlanInput } from '../services/taskPlanning/dotPlanWorkspace.js';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 
@@ -28,6 +28,8 @@ export interface AgentConfig {
     // Model configuration
     supportedModels: string[]; // List of models this agent supports
     defaultModel?: string;     // Default model if none specified
+    /** Optional advisory child-model defaults for a Dot agent, not its root model. */
+    dotSubagentDefaults?: DotSubagentDefaults;
 
     // Environment variables to inject into container
     envVars?: Record<string, string>;

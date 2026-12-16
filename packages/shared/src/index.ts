@@ -742,3 +742,8 @@ export {
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
     type DotMergeFile, type DotMergeOutputPayload,
 } from './dotAgentProtocol.js';
+
+export {
+    DOT_SUBAGENT_REASONING_EFFORTS, isDotSubagentModelId, normalizeDotSubagentDefaults,
+    type DotSubagentDefaults, type DotSubagentReasoningEffort,
+} from './dotSubagentDefaults.js';

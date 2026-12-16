@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DOT_MODEL_ID, findSyntheticReferencesToDirectAgent, type SyntheticAgentConfig } from '@propr/shared';
-import { hasDotWorkerRepository, isProjectedStockDotAgent, isStockDotAgent, omitUnmodifiedStockDotAgent, projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
+import { hasDotWorkerRepository, isProjectedStockDotAgent, isStockDotAgent, omitUnmodifiedStockDotAgent, planStockDotAgentSave, projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
 import { readDotWorkerConfig } from '../packages/core/src/agents/dot/dotWorkerConfig.js';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.js';
 
@@ -43,7 +43,8 @@ test('does not expose stock Dot outside an enabled repository allowed by valid w
 test('does not save a generated entry on unrelated edits, but keeps admin overrides', () => {
     const [dot] = projectStockDotAgent([], repos, workers);
     assert.deepEqual(omitUnmodifiedStockDotAgent([agent(), dot], [dot]), [agent()]);
-    for (const override of [{ enabled: false }, { alias: 'my-dot' }, { modelCustomLabels: { [DOT_MODEL_ID]: 'custom-label' } }]) {
+    for (const override of [{ enabled: false }, { alias: 'my-dot' }, { modelCustomLabels: { [DOT_MODEL_ID]: 'custom-label' } },
+    { dotSubagentDefaults: { reasoningEffort: 'xhigh' as const } }]) {
         const updated = { ...dot, ...override };
         assert.deepEqual(omitUnmodifiedStockDotAgent([updated], [dot]), [updated]);
     }
@@ -87,4 +88,25 @@ test('pins an explicitly selected default or pool member only if its projected a
     assert.equal(hasDotWorkerRepository(repos, workers), true);
     assert.equal(hasDotWorkerRepository(repos, []), false);
     assert.equal(hasDotWorkerRepository([{ name: 'Acme/Other', enabled: true }], workers), false);
+});
+
+
+test('preferences never turn saved identity into trusted stock or create repository eligibility', () => {
+    const defaults = { model: 'fixture-v1', reasoningEffort: 'medium' as const };
+    const previous = projectStockDotAgent([], repos, workers);
+    const stock = { ...previous[0], dotSubagentDefaults: defaults };
+    assert.deepEqual(planStockDotAgentSave([stock], previous), { agents: [], stockDefaults: defaults });
+    const projectedAfterSave = projectStockDotAgent([], repos, workers, defaults);
+    assert.ok(projectedAfterSave.every(isProjectedStockDotAgent));
+    assert.deepEqual(projectedAfterSave[0].dotSubagentDefaults, defaults);
+    assert.deepEqual(projectStockDotAgent([], [], workers, defaults), []);
+    assert.deepEqual(projectStockDotAgent([], repos, [], defaults), []);
+    assert.ok(!('dotSubagentDefaults' in projectStockDotAgent([], repos, workers, { model: 'sk-invalid' })[0]));
+    assert.deepEqual(planStockDotAgentSave([stock], [stock]), { agents: [stock] });
+    const disabled = { ...stock, enabled: false };
+    assert.deepEqual(planStockDotAgentSave([disabled], previous), { agents: [disabled], stockDefaults: null });
+    const collided = projectStockDotAgent([agent({ alias: 'dot' })], repos, workers);
+    const stillReferenced = { ...collided[1], dotSubagentDefaults: defaults };
+    assert.deepEqual(planStockDotAgentSave([stillReferenced], collided, alias => alias === 'dot-2'),
+        { agents: [stillReferenced], stockDefaults: null });
 });

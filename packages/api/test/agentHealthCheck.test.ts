@@ -45,6 +45,25 @@ test('does not execute disabled, missing, or unconfigured agents', async () => {
   assert.equal(executions, 0);
 });
 
+test('Dot health distinguishes setup states without implying remote liveness or sending a probe', async () => {
+  for (const [setup, status, guidance] of [
+    ['worker_not_configured', 'error', 'PROPR_DOT_WORKERS'],
+    ['repository_not_configured', 'error', 'Enable a repository'],
+    ['unavailable', 'error', 'Could not check'],
+    ['configured', 'ready', 'has not verified a live worker connection'],
+  ] as const) {
+    const check = createAgentHealthCheck({
+      loadAgents: async () => [{ ...config, type: 'dot', supportedModels: ['dot-gpt-6.3-astra'] }],
+      readDotWorkerSetupStatus: async () => setup,
+      createAgent: () => { throw new Error('Dot setup must not execute a probe'); },
+    });
+    const result = await check(config.id, true);
+    assert.equal(result?.dotSetupStatus, setup);
+    assert.equal(result?.status, status);
+    assert.ok((result?.error || result?.detail || '').includes(guidance), JSON.stringify(result));
+  }
+});
+
 test('shares concurrent probes and passes a bounded lightweight analysis without repository access', async () => {
   let finish!: (result: AnalysisResult) => void;
   let calls = 0;

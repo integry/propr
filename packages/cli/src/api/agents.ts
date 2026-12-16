@@ -8,7 +8,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ApiClient, createApiClient } from "./index.js";
-import type { ReasoningLevel } from "@propr/shared";
+import type { DotSubagentDefaults, ReasoningLevel } from "@propr/shared";
 
 /**
  * Agent type identifier.
@@ -64,6 +64,9 @@ export interface AgentConfig {
    * Default model if none specified.
    */
   defaultModel?: string;
+
+  /** Optional advisory subagent defaults for Dot; not its root model. */
+  dotSubagentDefaults?: DotSubagentDefaults;
 
   /**
    * Environment variables to inject into container. API responses return each

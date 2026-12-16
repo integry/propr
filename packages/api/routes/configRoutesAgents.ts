@@ -1,6 +1,6 @@
 import { assertConfigRevision } from './configRevision.js';
 import { Request, Response } from 'express';
-import { db, isStockDotAgent, logger, omitUnmodifiedStockDotAgent } from '@propr/core';
+import { db, isStockDotAgent, logger, planStockDotAgentSave, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from '@propr/core';
 import * as configManager from '@propr/core';
 import { AgentRegistry } from '@propr/core';
 import type { AgentConfig } from '@propr/core';
@@ -111,7 +111,11 @@ async function persistAgentConfigurationAtomically({
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
     const transaction = trx;
-    await configManager.saveConfig('agents', omitUnmodifiedStockDotAgent(agents, previousAgents, isAliasReferenced), transaction);
+    const persisted = planStockDotAgentSave(agents, previousAgents, isAliasReferenced);
+    await configManager.saveConfig('agents', persisted.agents, transaction);
+    if (persisted.stockDefaults !== undefined) {
+      await configManager.saveConfig(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, persisted.stockDefaults, transaction);
+    }
     if (settingsWereUpdated) {
       await configManager.saveConfig('settings', mergedSettings, transaction);
     }
@@ -218,6 +222,7 @@ async function resolveAgentUpdateDefaults(
   configStore: AgentConfigStore,
   processedAgents: AgentConfig[],
   syntheticAgents: SyntheticAgentConfig[],
+  previousAgents: AgentConfig[],
 ): Promise<ApplyAgentsUpdateResult | {
   currentDefault: string | undefined;
   newDefault: string | undefined;
@@ -231,7 +236,10 @@ async function resolveAgentUpdateDefaults(
     processedAgents,
   );
   if (defaultError) return { status: 409, body: { error: defaultError } };
-  const newDefault = resolveUpdatedDefaultAgent(processedAgents, syntheticAgents, currentDefault);
+  // The no-config Claude agent is registered at runtime, not in the Settings rows.
+  const preservesImplicitDefault = currentDefault === 'default' && previousAgents.length === 1
+    && planStockDotAgentSave(processedAgents, previousAgents).agents.length === 0;
+  const newDefault = preservesImplicitDefault ? currentDefault : resolveUpdatedDefaultAgent(processedAgents, syntheticAgents, currentDefault);
   return { currentDefault, newDefault, defaultChanged: newDefault !== currentDefault };
 }
 
@@ -279,7 +287,7 @@ export async function applyAgentsUpdate({
   const syntheticAgents = await loadSyntheticAgents(configStore);
   const integrityError = validateDirectAgentUpdateIntegrity(previousAgents, processedAgents, syntheticAgents);
   if (integrityError) return integrityError;
-  const defaults = await resolveAgentUpdateDefaults(configStore, processedAgents, syntheticAgents);
+  const defaults = await resolveAgentUpdateDefaults(configStore, processedAgents, syntheticAgents, previousAgents);
   if ('status' in defaults) return defaults;
   const { currentDefault, newDefault, defaultChanged } = defaults;
 

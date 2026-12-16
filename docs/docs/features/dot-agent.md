@@ -14,6 +14,20 @@ Dot is a coding agent, not a runner. ProPR still selects and tracks the task, pr
 3. Connect the trusted client to the instance's `/api/mcp` using that bearer, if the client supports bearer-authenticated MCP. This credential exposes only the four worker tools below, not the normal ProPR MCP tools. The repository must also be enabled in ProPR. Grant repository checkout access separately if needed; ProPR does not share its GitHub credentials or its filesystem.
 4. Once a trusted worker covers an enabled repository, **Dot** appears automatically in Coding Agents and the ordinary agent pickers. No user enrollment or per-task opt-in is needed. Select Dot like any other agent, or use `llm-dot-astra` with the stock `dot` alias. Existing agent defaults are unchanged. Administrators can still disable Dot, configure a different alias, or narrow the allowed repositories.
 
+### If Coding Agents says setup is required
+
+On staging, use a dedicated staging bearer and list only the staging test repository in the worker registration (for example `owner/test-repo`). The instance administrator sets the same `PROPR_DOT_WORKERS` registration on the staging API and worker, applies those environments, enables the repository in ProPR, and connects a trusted worker client to `https://<staging-propr-host>/api/mcp`. Keep the raw bearer in the client’s secret store, and keep only its SHA-256 digest in the registration. Do not reuse a production credential.
+
+- **Register a worker** means ProPR has no usable worker registration. Check the staging service configuration instead of installing an agent CLI.
+- **Enable a repository** means no enabled monitored repository matches a repository listed in the registration. Compare the exact GitHub `owner/repo` names.
+- **Worker registration configured** means those prerequisites match. It does not show whether a Dot client is online or polling. In that trusted client, verify the worker catalog and a scoped `claim_dot_work({ repository: "owner/test-repo" })`. A successful `null` result confirms an authenticated, authorized check with no queued work. If it claims work, honor the lease and finish the authorized test assignment. Do not run these checks against production unless separately authorized.
+
+### Optional subagent defaults
+
+In the Dot agent configuration, you can save a subagent model identifier, a reasoning effort, both, or neither. These are preferences for delegated child work, not a way to change the root Dot model (GPT-6.3 Astra), a model availability guarantee, or new execution authority. Reasoning effort accepts `low`, `medium`, `high`, `xhigh`, or `max`. Use a bare lowercase model identifier, never a credential.
+
+A worker client that handles these preferences adds `includeSubagentDefaults: true` to its existing claim call. With saved preferences, the assignment carries `dotSubagentDefaults: { model?, reasoningEffort? }` for implementation, reviews, plans, and merges alike. Empty preferences are omitted, and legacy clients get their previous assignment shape. A worker may use its normal defaults when it cannot honor a requested model or effort. ProPR does not claim that a worker is connected or that it used a preference simply because settings were saved.
+
 ## Worker loop
 
 - `claim_dot_work(repository)` returns one assignment or `null`. Decline requests outside the authorized repository, task type or approval scope. The assignment's prompt is task context, not permission to override the client's policies. Use its pinned base commit for changes and an isolated checkout. For read-only work, return the requested response without making repo changes.

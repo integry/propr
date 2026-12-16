@@ -3,7 +3,7 @@ import { selectedRepository } from './repositoryBranch.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, AGENT_DEFAULTS, AGENT_TYPES, AgentRegistry } from '@propr/core';
-import { AGENT_TANK_MODES, getManagedAgentConfigPath, isAgentLoginSupported, syntheticAgentConfigSchema, REASONING_LEVELS } from '@propr/shared';
+import { AGENT_TANK_MODES, DOT_SUBAGENT_REASONING_EFFORTS, getManagedAgentConfigPath, isAgentLoginSupported, syntheticAgentConfigSchema, REASONING_LEVELS } from '@propr/shared';
 import type { createConfigRoutes } from '../routes/configRoutes.js';
 import { configRevision } from '../routes/configRevision.js';
 import { loadAgentCliVersionStates } from '../routes/configRoutesAgents.js';
@@ -20,6 +20,8 @@ const agentPatch = {
   supportedModels: z.array(configurationId).min(1).max(100).optional(), defaultModel: configurationId.optional(),
   modelCustomLabels: z.record(configurationId, z.string().max(100)).optional(),
   modelReasoningLevels: z.record(configurationId, z.enum(REASONING_LEVELS)).optional(),
+  dotSubagentDefaults: z.object({ model: z.string().max(64).optional(), reasoningEffort: z.enum(DOT_SUBAGENT_REASONING_EFFORTS).optional() })
+    .strict().optional().describe('Dot only. Advisory preferences for subagents, not the root Dot model. Send {} to clear. Never include a credential.'),
   cliVersionType: z.enum(['default', 'tag', 'specific']).optional(), cliVersion: z.string().regex(/^[a-zA-Z0-9.+_-]{1,100}$/).optional(),
 };
 const safeAgent = (agent: Awaited<ReturnType<typeof loadAgents>>[number]) => Object.fromEntries(

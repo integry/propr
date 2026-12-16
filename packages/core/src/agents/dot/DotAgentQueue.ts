@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
     DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
+    normalizeDotSubagentDefaults, type DotSubagentDefaults,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
 } from '@propr/shared';
 import type { DotMergeSnapshot } from './dotMergeSnapshot.js';
@@ -29,6 +30,7 @@ export interface DotAgentWork {
     responseFormat?: 'text' | 'json';
     prompt: string;
     model: string;
+    dotSubagentDefaults?: DotSubagentDefaults;
     expiresAt: number;
 }
 
@@ -58,6 +60,7 @@ interface WorkRow {
     base_sha: string | null;
     plan_workspace_json: string | null;
     merge_snapshot_json: string | null;
+    subagent_defaults_json: string | null;
     task_id: string | null;
     issue_number: number | null;
     pr_number: number | null;
@@ -194,7 +197,9 @@ function leaseDigest(lease: string): string {
 }
 
 function toWork(row: WorkRow): DotAgentWork {
+    const dotSubagentDefaults = row.subagent_defaults_json == null ? undefined : normalizeDotSubagentDefaults(JSON.parse(row.subagent_defaults_json));
     return {
+        ...(dotSubagentDefaults && { dotSubagentDefaults }),
         id: row.id, repository: row.repository, kind: row.kind,
         ...(row.merge_snapshot_json != null ? { mergeSnapshot: JSON.parse(row.merge_snapshot_json) as DotMergeSnapshot } : {}),
         ...(row.plan_workspace_json != null ? { planWorkspace: JSON.parse(row.plan_workspace_json) as DotPlanSnapshot } : {}),
@@ -215,6 +220,7 @@ export class DotAgentQueue {
 
     async enqueue(work: DotAgentWork): Promise<void> {
         const repository = checkWork(work);
+        const dotSubagentDefaults = normalizeDotSubagentDefaults(work.dotSubagentDefaults);
         const now = this.now();
         if (work.expiresAt <= now) throw new TypeError('Dot work deadline is already past');
         const payload = {
@@ -227,11 +233,15 @@ export class DotAgentQueue {
         // Keep v1 idempotency digests unchanged when there is no plan payload.
         const plan_workspace_json = planWorkspace ? JSON.stringify(planWorkspace) : null;
         const merge_snapshot_json = work.mergeSnapshot ? JSON.stringify(work.mergeSnapshot) : null;
-        const identity = planWorkspace ? { ...payload, plan_workspace_json } : merge_snapshot_json ? { ...payload, merge_snapshot_json } : payload;
+        const subagent_defaults_json = dotSubagentDefaults ? JSON.stringify(dotSubagentDefaults) : null;
+        const identity = {
+            ...payload, ...(plan_workspace_json && { plan_workspace_json }), ...(merge_snapshot_json && { merge_snapshot_json }),
+            ...(subagent_defaults_json && { subagent_defaults_json }),
+        };
         const work_digest = createHash('sha256')
             .update(JSON.stringify(identity)).digest('hex');
         await this.purgeOldPayloads(now);
-        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, plan_workspace_json, merge_snapshot_json, work_digest, enqueued_at: now })
+        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest, enqueued_at: now })
             .onConflict('id').ignore().returning('id');
         if (written.length > 0) return;
         const existing = await this.db<WorkRow>(TABLE).where({ id: work.id }).first('work_digest');
@@ -335,7 +345,8 @@ export class DotAgentQueue {
                 .orWhere(q => q.whereIn('state', ['pending', 'leased']).where('work_expires_at', '<=', cutoff));
         }).limit(PURGE_LIMIT);
         await this.db<WorkRow>(TABLE).whereIn('id', old).update({
-            prompt: '', plan_workspace_json: null, merge_snapshot_json: null, progress_json: '[]', result_json: null, payload_purged_at: now,
+            prompt: '', plan_workspace_json: null, merge_snapshot_json: null, subagent_defaults_json: null,
+            progress_json: '[]', result_json: null, payload_purged_at: now,
             lease_holder: null, lease_hash: null, lease_expires_at: null,
         });
     }

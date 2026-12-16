@@ -36,6 +36,13 @@ export function authenticateDotWorker(bearer: string, raw?: string): Worker | un
   return readDotWorkerConfig(raw).find(worker => timingSafeEqual(digest, Buffer.from(worker.tokenSha256, 'hex')));
 }
 
+function assignmentForWorker(assignment: Awaited<ReturnType<Queue['claim']>>, includeSubagentDefaults?: boolean) {
+  if (!assignment?.dotSubagentDefaults || includeSubagentDefaults) return assignment;
+  const legacy = { ...assignment };
+  delete legacy.dotSubagentDefaults;
+  return legacy;
+}
+
 function failure(message: string) {
   return { isError: true as const, content: [{ type: 'text' as const, text: message }] };
 }
@@ -53,9 +60,12 @@ export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (r
   }
   server.registerTool('claim_dot_work', {
     description: 'Claim one queued ProPR assignment from the given repository. Opt in via includePlanning for planWorkspace/planResult or includeMergeConflicts for mergeSnapshot/mergeResult. Null means no work.',
-    inputSchema: z.object({ repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional() }).strict(),
-  }, ({ repository: repo, includePlanning, includeMergeConflicts }) => invoke(repo, async () => ({
-    assignment: await queue.claim(repo, worker.id, includePlanning, includeMergeConflicts),
+    inputSchema: z.object({
+      repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional(),
+      includeSubagentDefaults: z.boolean().optional().describe('Set only if this client handles advisory subagent model and reasoning preferences. The root assignment model is unchanged.'),
+    }).strict(),
+  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults }) => invoke(repo, async () => ({
+    assignment: assignmentForWorker(await queue.claim(repo, worker.id, includePlanning, includeMergeConflicts), includeSubagentDefaults),
   })));
   server.registerTool('heartbeat_dot_work', {
     description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
