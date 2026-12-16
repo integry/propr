@@ -58,7 +58,8 @@ const defaultRunnerLoginRuntime: RunnerLoginRuntimeLookup = id => {
 
 /**
  * The first runner the agent lists that can host a login as a run: enabled, and an enrolled
- * runner or a provider-backed runner. Undefined when the agent lists none.
+ * runner or a provider-backed runner. Undefined when the agent lists none; when every such
+ * runner refuses now, `NoLoginRuntimeError` with their reasons.
  */
 export function runnerLoginBackend(
   agent: AgentConfig, environment: NodeJS.ProcessEnv, lookup: RunnerLoginRuntimeLookup = defaultRunnerLoginRuntime,
@@ -66,8 +67,18 @@ export function runnerLoginBackend(
 ): RemoteLoginBackend | undefined {
   let listed: ReturnType<typeof resolveAgentRunnerList>;
   try { listed = list(agent, environment); } catch { return undefined; }
-  const entry = listed.find(item => !item.refusal && RUNNER_LOGIN_KINDS.has(item.runner.kind));
-  if (!entry) return undefined;
+  const candidates = listed.filter(item => RUNNER_LOGIN_KINDS.has(item.runner.kind));
+  const entry = candidates.find(item => !item.refusal);
+  if (!entry) {
+    // Runners that could host the login but refuse it now (disabled, or a provider plugin that is failing):
+    // their reasons say what to fix, where "lists no runner" would send the user looking for a runner to add.
+    const refusals = candidates.flatMap(item => (item.refusal ? [item.refusal] : []));
+    if (refusals.length) {
+      throw new NoLoginRuntimeError(`This instance has no local Docker to run the ${agent.type} login in, and no runner the agent lists can run it now: `
+        + `${refusals.join('; ')}. Try again once the runner is available, or use "Paste a key or token" instead.`);
+    }
+    return undefined;
+  }
   const { id, kind } = entry.runner;
   return {
     runtime: kind as RemoteLoginBackend['runtime'],

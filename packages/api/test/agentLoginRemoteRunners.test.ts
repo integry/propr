@@ -161,6 +161,20 @@ test('without local Docker and without a runner that can host it, the login fail
     error instanceof NoLoginRuntimeError && /no local Docker/.test(error.message) && /Paste a key or token/.test(error.message) && !/docker\.sock/.test(error.message));
 });
 
+test('when every runner that could host the login refuses it, the error gives their reasons instead of "lists no runner"', async () => {
+  setAgentRunnerDefinitions([
+    { id: 'old-box', kind: 'remote', enabled: false, settings: {} },
+    { id: 'sprites-a', kind: 'sprites', enabled: true, settings: { PROPR_SPRITES_TOKEN: 'token-a' } },
+  ]);
+  const { started, resolver } = runnerResolver(apiEnvironment);
+  const listed = { id: 'agent-r', type: 'opencode', runtime: ['old-box'] } as unknown as AgentConfig;
+  await assert.rejects(resolver.resolve(listed), (error: Error) =>
+    error instanceof NoLoginRuntimeError
+    && /no runner the agent lists can run it now: Agent runner "old-box" \(set by agent configuration\) is disabled\./.test(error.message)
+    && /Paste a key or token/.test(error.message) && !/lists no runner/.test(error.message));
+  assert.deepEqual(started, []);
+});
+
 test('with local Docker the login keeps running in a local container, even for an agent on a runner', async () => {
   setAgentRunnerDefinitions([{ id: 'box', kind: 'remote', enabled: true, settings: {} }]);
   const resolver = createDefaultRemoteLoginResolver(apiEnvironment, () => true);
