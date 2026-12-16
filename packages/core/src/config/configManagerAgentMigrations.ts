@@ -372,6 +372,12 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
     return true;
 }
 
+function hasOfferedVibeSuccessor(agent: AgentConfig): boolean {
+    return agent.type === 'vibe' &&
+        Array.isArray(agent.offeredCatalogModels) &&
+        agent.offeredCatalogModels.includes(AGENT_DEFAULTS.vibe.defaultModels[0]);
+}
+
 /**
  * Migrates agent configurations to include CLI version fields and new models.
  */
@@ -380,9 +386,7 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     migrated = migrateCliVersion(agent) || migrated;
     migrated = applyDefaultAgentFields(agent) || migrated;
     // Capture history before the catalog migrator records this release’s offers.
-    const previouslyOfferedVibeSuccessor = agent.type === 'vibe' &&
-        Array.isArray(agent.offeredCatalogModels) &&
-        agent.offeredCatalogModels.includes(AGENT_DEFAULTS.vibe.defaultModels[0]);
+    const previouslyOfferedVibeSuccessor = hasOfferedVibeSuccessor(agent);
     const currentDefaultModels = CURRENT_DEFAULT_MODELS[agent.type];
     if (agent.type !== 'opencode' && currentDefaultModels) {
         migrated = offerNewCatalogModels(agent, currentDefaultModels) || migrated;

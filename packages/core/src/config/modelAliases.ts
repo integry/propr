@@ -432,22 +432,10 @@ function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = f
 
     if (exactOnly) return null;
 
-    // Try partial match (model ID contains the short name)
-    for (const model of config.supportedModels) {
-        if (model.toLowerCase().includes(lowerShort)) {
-            return model;
-        }
-    }
-
-    // Try partial match against shortAlias
-    for (const model of config.supportedModels) {
-        const modelInfo = MODEL_INFO_MAP[model];
-        if (modelInfo && modelInfo.shortAlias.toLowerCase().includes(lowerShort)) {
-            return model;
-        }
-    }
-
-    return null;
+    // Partial model IDs take precedence over partial short aliases.
+    return config.supportedModels.find(model => model.toLowerCase().includes(lowerShort))
+        ?? config.supportedModels.find(model => MODEL_INFO_MAP[model]?.shortAlias.toLowerCase().includes(lowerShort))
+        ?? null;
 }
 
 export {

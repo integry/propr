@@ -23,14 +23,10 @@ import { AGENT_DEFAULT_VERSIONS } from '../version/types.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
 import { resolveAgentTerminationReason } from '../termination.js';
-import {
-    REPOSITORY_SCOUT_PREFIXED_MCP_TOOLS,
-} from './utils/repositoryScoutMcpServer.js';
+import { REPOSITORY_SCOUT_PREFIXED_MCP_TOOLS } from './utils/repositoryScoutMcpServer.js';
 import { buildVibeDockerEnvVars, vibeStdioSecretEnv } from './utils/vibeDockerEnvironment.js';
 
-export { UsageLimitError };
-export { parseVibeConversationLog, parseVibeOutput } from './utils/vibeOutputParser.js';
-export { getMistralApiKeyFromSettings, readLatestVibeSessionTokenUsage } from './utils/vibeAgentHelpers.js';
+export { UsageLimitError, parseVibeConversationLog, parseVibeOutput, getMistralApiKeyFromSettings, readLatestVibeSessionTokenUsage };
 
 const DEFAULT_VIBE_MAX_TURNS = 1000;
 const CONTAINER_CONFIG_PATH = '/home/node/.vibe';
@@ -72,7 +68,11 @@ export class VibeAgent implements Agent {
         this.timeoutMs = parseInt(process.env.VIBE_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
     }
 
-     
+    private resolveModel(model?: string): string | undefined {
+        const requestedModel = model || this.config.defaultModel;
+        return requestedModel && currentVibeModel(requestedModel);
+    }
+
     /** The capability map decides whether library items reach this runtime; skipped ones are recorded. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
         return executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
@@ -82,8 +82,7 @@ export class VibeAgent implements Agent {
         assertToolPolicySupported(options);
         const { worktreePath, issueRef, prompt: customPrompt, model, isRetry = false, retryReason, onSessionId, onContainerId, taskId, prNumber, metadata, toolPolicy } = options;
         const startTime = Date.now();
-        const requestedModel = model || this.config.defaultModel;
-        const effectiveModel = requestedModel && currentVibeModel(requestedModel);
+        const effectiveModel = this.resolveModel(model);
         const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
 
         logger.info({ issueNumber: issueRef.number, repository, worktreePath, dockerImage: this.config.dockerImage, agentAlias: this.config.alias, isRetry, retryReason }, isRetry ? 'Starting Vibe agent execution (RETRY)...' : 'Starting Vibe agent execution...');
@@ -209,8 +208,7 @@ export class VibeAgent implements Agent {
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
         const { context, model, taskId, taskNumber, prNumber, executionType, correlationId, repository, metadata, timeoutMs, responseFormat = 'text', suppressLlmLog, readOnlyWorkspacePath, allowReadOnlyCommands = false } = options || {};
         const startTime = Date.now();
-        const requestedModel = model || this.config.defaultModel;
-        const effectiveModel = requestedModel && currentVibeModel(requestedModel);
+        const effectiveModel = this.resolveModel(model);
         if (!effectiveModel) throw new NoDefaultModelConfiguredError();
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands, readOnlyWorkspacePath);
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
@@ -227,10 +225,7 @@ export class VibeAgent implements Agent {
             const mistralApiKey = await this.getMistralApiKey();
             const repositoryInspection = !!readOnlyWorkspacePath && allowReadOnlyCommands;
             const gitAccess = await prepareAnalysisGitAccess(options, analysisWorkspace, this.config);
-            envFilePath = writeVibeSecretEnvFile({
-                mistralApiKey,
-                githubToken: gitAccess.githubToken,
-            });
+            envFilePath = writeVibeSecretEnvFile({ mistralApiKey, githubToken: gitAccess.githubToken });
             runtimeHomePath = prepareRuntimeHome(taskId);
             const runSpec = this.buildRunSpec({
                 worktreePath: analysisWorkspace,
