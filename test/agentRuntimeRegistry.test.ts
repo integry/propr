@@ -579,7 +579,11 @@ test('a read-only run dispatched under PROPR_WORKSPACE_TRANSPORT=clone is refuse
     const previous = process.env.PROPR_WORKSPACE_TRANSPORT;
     process.env.PROPR_WORKSPACE_TRANSPORT = 'clone';
     try {
-        await assert.rejects(runAgent({ runtime: 'clone-capable' }, readOnly, {}), /"clone-capable" cannot run claude-issue-1-abc: it needs a read-only workspace/);
+        await assert.rejects(runAgent({ runtime: 'clone-capable' }, readOnly, {}), {
+            name: 'AgentRuntimeCapabilityError',
+            capability: 'read_only_workspace',
+            message: /"clone-capable" cannot run claude-issue-1-abc: it needs a read-only workspace, which only a runner that bind-mounts the workspace/,
+        });
         assert.equal(started.length, 0);
     } finally {
         if (previous === undefined) delete process.env.PROPR_WORKSPACE_TRANSPORT; else process.env.PROPR_WORKSPACE_TRANSPORT = previous;
