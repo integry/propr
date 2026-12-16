@@ -24,7 +24,7 @@ function authRequiredTitle({ credentials, error }: AgentHealthResult): string {
 const AGY_ERROR_MARKER = /(?:^|\s)AGY_ERROR(?::\s*|\s+|$)/;
 const RATE_LIMIT_PREFIX = /^(?:Analysis failed:\s*)?(?:error:\s*)?/i;
 const GENERIC_RATE_LIMIT = /^(?:analysis failed|rate limit exceeded|resource_exhausted(?: \(code 429\))?|http 429)[.!]?$/i;
-const RETRY_GUIDANCE = /(?:^|[.!?]\s+)((?:try again (?:in|after|at)|retry (?:in|after|at)|(?:antigravity quota )?resets (?:in|after|at))\s+(?:[^.!?\n]|\.(?=\d))+[.!?]?)/i;
+const RETRY_GUIDANCE = /(?:^|[.!?]\s+)((?:please )?(?:(?:try again|retry) (?:in|after|at)|(?:antigravity quota )?resets (?:in|after|at))\s+(?:[^.!?\n]|\.(?=\d))+[.!?]?)/i;
 
 function safeAntigravityMessage(value: unknown): string {
   if (typeof value !== 'string' || value.length > 1000) return '';
@@ -38,7 +38,16 @@ function antigravityDiagnosticMessage(payload: string): string {
   if (text.length > 8192) return '';
   if (!text.startsWith('{')) return safeAntigravityMessage(text);
   try {
-    const envelope: unknown = JSON.parse(text);
+    let envelope: unknown;
+    try {
+      envelope = JSON.parse(text);
+    } catch {
+      // Health checks clip errors at 2,000 characters. Recover only a complete
+      // top-level short_error by validating the JSON prefix through its value.
+      const field = /"short_error"\s*:\s*"(?:[^"\\]|\\.)*"\s*(?=,|$)/.exec(text);
+      if (!field) return '';
+      envelope = JSON.parse(text.slice(0, field.index + field[0].length) + '}');
+    }
     return envelope && typeof envelope === 'object' && 'short_error' in envelope
       ? safeAntigravityMessage(envelope.short_error) : '';
   } catch {
