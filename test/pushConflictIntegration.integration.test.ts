@@ -64,7 +64,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', [
 
 let serial = 0;
 /** The follow-up's worktree has its own commit; meanwhile someone pushed a conflicting commit to the PR branch. */
-async function movedBranch(conflict = true) {
+async function movedBranch(conflict = true, branch = BRANCH) {
     const dir = path.join(root, `fx-${serial++}`);
     await fs.ensureDir(dir);
     git(dir, 'init', '--bare', '--initial-branch=main', 'origin.git');
@@ -73,13 +73,13 @@ async function movedBranch(conflict = true) {
     await fs.writeFile(path.join(wt, 'doc.md'), 'intro\n');
     git(wt, 'add', '.');
     git(wt, 'commit', '-m', 'base');
-    git(wt, 'branch', '-M', BRANCH);
-    git(wt, 'push', '-u', 'origin', BRANCH);
+    git(wt, 'branch', '-M', branch);
+    git(wt, 'push', '-u', 'origin', branch);
     const original = git(wt, 'rev-parse', 'HEAD');
-    git(dir, 'clone', '-b', BRANCH, 'origin.git', 'other');
+    git(dir, 'clone', '-b', branch, 'origin.git', 'other');
     await fs.writeFile(path.join(dir, 'other', 'doc.md'), 'intro\nfrom another push\n');
     git(path.join(dir, 'other'), 'commit', '-am', 'pushed meanwhile');
-    git(path.join(dir, 'other'), 'push', 'origin', BRANCH);
+    git(path.join(dir, 'other'), 'push', 'origin', branch);
     await fs.writeFile(path.join(wt, conflict ? 'doc.md' : 'followup.md'), 'intro\nfrom the follow-up\n');
     git(wt, 'add', '.');
     git(wt, 'commit', '-m', 'follow-up work');
@@ -167,10 +167,9 @@ test('S23: another remote push after integration leaves the checkpointed merge f
     assert.notEqual(git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`), head);
 });
 
-test('a clean Dot-ineligible integration keeps ordinary checkpointing without an agent', async t => {
+test('a clean non-Dot integration keeps ordinary checkpointing without an agent', async () => {
     const fx = await movedBranch(false);
-    dot = true;
-    t.after(() => { dot = false; });
+    dot = false;
     events.length = resolverCalls.length = 0;
     const result = await integrateRemoteAndPush(options(fx), fx.wt);
     const head = git(fx.origin, 'rev-parse', BRANCH);
@@ -189,6 +188,7 @@ test('a refused Dot conflict push leaves the merge for rescue without a normal p
     const pinned: string[][] = [];
     const publication = {
         ...publicationFor(fx.origin),
+        isOriginalSameRepository: true,
         originalHeadSha: git(fx.wt, 'rev-parse', 'HEAD^'),
         pushPinnedDotMerge: async (...args: string[]) => {
             pinned.push(args);
@@ -253,4 +253,25 @@ test('checkpoint ownership loss after a successful Dot push leaves publication a
     assert.equal(await fs.pathExists(path.join(root, 'bundles', 'acme', 'widgets', 'no-longer-owned.bundle')), false);
     assert.equal(git(fx.wt, 'symbolic-ref', '--short', 'HEAD'), BRANCH);
     assert.equal(git(fx.wt, 'rev-parse', 'HEAD'), git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`));
+});
+
+
+test('a clean but ineligible Dot integration does not publish even before continuation mapping exists', async t => {
+    const branch = 'propr/continuation-pr-6';
+    const fx = await movedBranch(false, branch);
+    dot = true;
+    t.after(() => { dot = false; });
+    events.length = constructions = 0;
+    const publication = new PullRequestPublication(
+        { auth: () => assert.fail('ineligible continuation must not publish') } as never,
+        { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7 },
+        { head: { ref: branch, sha: fx.original, repo: { full_name: 'acme/widgets' } }, base: { ref: 'main' }, title: 'Fixture', body: null, user: { login: 'test' } },
+    );
+    assert.equal(publication.continuation, undefined);
+    assert.equal(publication.isOriginalSameRepository, false);
+    await assert.rejects(integrateRemoteAndPush({ ...options(fx), publication }, fx.wt), DotMergePublicationRefusedError);
+    assert.deepEqual(events, []);
+    assert.equal(constructions, 0);
+    assert.equal(git(fx.origin, 'rev-parse', branch), fx.remote);
+    assert.equal(git(fx.wt, 'rev-parse', 'HEAD'), fx.followup);
 });

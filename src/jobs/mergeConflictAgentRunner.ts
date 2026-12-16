@@ -2,7 +2,6 @@ import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 import {
     AgentRegistry,
-    NoDefaultModelConfiguredError,
     TaskStates,
     createLogFiles,
     db,
@@ -23,7 +22,7 @@ import {
     buildMergeConflictComment,
     buildMergeConflictCommitMessage,
 } from './mergeConflictHelpers.js';
-import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
+import { resolveDefaultAgentAndModel, resolveDefaultAgentSelection } from './prCommentAgentUtils.js';
 import type { GitHubToken } from './githubTypes.js';
 import { buildMergeNotificationRecap } from './notificationRecap.js';
 
@@ -149,12 +148,10 @@ async function selectDefaultMergeAgent(correlatedLogger: Logger) {
 
 /** Clean Git merges need only the publication policy, not an agent resolver. */
 export async function defaultMergeAgentIsDot(correlatedLogger: Logger): Promise<boolean> {
-    try {
-        return (await selectDefaultMergeAgent(correlatedLogger)).agent.config.type === 'dot';
-    } catch (error) {
-        if (error instanceof NoDefaultModelConfiguredError) return false;
-        throw error;
-    }
+    const registry = AgentRegistry.getInstance();
+    await registry.ensureInitialized();
+    const selection = await resolveDefaultAgentSelection(registry, correlatedLogger);
+    return selection?.agent.config.type === 'dot';
 }
 
 /**

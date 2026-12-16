@@ -68,12 +68,13 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
                     correlatedLogger, redisClient: options.redisClient,
                 });
                 dot = resolver.dot;
-            } else if (publication.isOriginalSameRepository) {
+            } else {
                 // Only resolve publication policy; never construct or run a resolver for a clean merge.
                 try { dot = await defaultMergeAgentIsDot(correlatedLogger); }
                 catch { throw new DotMergePublicationRefusedError(); }
             }
             if (!dot) return;
+            if (!publication.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
             // Refuse to reintroduce the original PR head if it was withdrawn.
             const original = publication.originalHeadSha;
             const mergeBase = await git.raw(['--no-replace-objects', 'merge-base', original, context.baseCommit]);
