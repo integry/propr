@@ -14,8 +14,9 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { closeConnection as closeApiDatabase, DotAgentQueue } from '@propr/core';
 import { closeConnection as closeAgentDatabase } from '../../core/src/db/connection.js';
 import { ExecutionAbortedError } from '../../core/src/claude/docker/dockerExecutionOwnership.js';
-import { DotAgent } from '../../core/src/agents/impl/DotAgent.js';
+import { assertSupportedDotPolicy, DotAgent } from '../../core/src/agents/impl/DotAgent.js';
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { buildDotWorkerServer } from '../mcp/dotWorker.js';
 
 test('ProPR agent and MCP worker hand off a patch and a read-only review using the real queue', async t => {
@@ -25,6 +26,7 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
   const b = storage();
   const git = (...args: string[]) => execFileSync('git', args, { cwd: temp, encoding: 'utf8' });
   await up(a);
+  await addPlanWorkspace(a);
   git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
   writeFileSync(join(temp, 'notes.txt'), 'Before\n');
   git('add', 'notes.txt'); git('commit', '-qm', 'Fixture');
@@ -35,9 +37,14 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
   const repository = 'owner/notes';
   const model = 'dot-gpt-6.3-astra';
   let stopped = false;
+  let restrictPlanner: boolean | 'unknown' = false;
   const agent = new DotAgent({ id: 'dot-id', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',
     supportedModels: [model], defaultModel: model },
   { queue, workerConfigured: repo => repo === repository, now: Date.now, wait: signal => sleep(10, undefined, { signal }),
+    assertPolicy: path => assertSupportedDotPolicy(path, async () => {
+      if (restrictPlanner === 'unknown') throw new Error('Instance network policy unavailable.');
+      return { mode: restrictPlanner ? 'restricted' : 'open', enforced: restrictPlanner, allow: [], ignoreRepositoryAllow: false };
+    }),
     stopCheck: () => ({ check: async () => { if (stopped) throw new ExecutionAbortedError(); }, close: async () => undefined }) });
   const app = express();
   app.post('/api/mcp', express.json(), async (req, res) => {
@@ -65,9 +72,9 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
     assert.ok(!json.error && !json.result.isError, data);
     return JSON.parse(json.result.content[0].text);
   };
-  const claim = async () => {
+  const claim = async (includePlanning = false) => {
     for (let attempt = 0; attempt < 30; attempt += 1) {
-      const { assignment } = await call('claim_dot_work', { repository });
+      const { assignment } = await call('claim_dot_work', { repository, includePlanning });
       if (assignment) return assignment;
       await sleep(10);
     }
@@ -114,4 +121,43 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
   assert.equal((await call('complete_dot_work', { ...cancelledLease, result: { status: 'succeeded', summary: 'Too late.', patch } })).accepted, false);
   assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Before\n');
   assert.equal(git('rev-parse', 'HEAD').trim(), head);
+  stopped = false;
+  const planning = agent.executeTask({
+    worktreePath: join(temp, 'must-not-be-opened'), issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 0 },
+    prompt: 'Return the numbered plan files.', githubToken: 'plan-credential-never-forwarded',
+    taskId: 'draft-1', dotPlanInput: { kind: 'generate' },
+  });
+  const scratch = await claim(true);
+  assert.equal(scratch.kind, 'plan');
+  assert.equal(scratch.baseSha, undefined);
+  assert.deepEqual(scratch.planWorkspace.files.map((file: { path: string }) => file.path), ['validate-plan.mjs']);
+  assert.ok(!JSON.stringify(scratch).includes('plan-credential-never-forwarded'));
+  assert.ok(!JSON.stringify(scratch).includes(temp));
+  const planFiles = [{ path: 'tasks/001.json', text: JSON.stringify({ title: 'Update label', body: 'Keep it clear', implementation: 'Rename label' }) }];
+  const planResult = { inputDigest: scratch.planWorkspace.inputDigest, files: planFiles };
+  const planLease = { repository, id: scratch.id, lease: scratch.lease };
+  assert.equal((await call('complete_dot_work', { ...planLease, result: { status: 'succeeded', summary: 'Plan ready', planResult } })).accepted, true);
+  assert.deepEqual((await planning).dotPlanResult, planResult);
+  const forbidden = await agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 0 },
+    prompt: 'Import this source.', githubToken: '', repositoryAccess: 'none', dotPlanInput: { kind: 'import', source: 'Test source' } });
+  assert.equal(forbidden.success, false);
+  assert.match(forbidden.error || '', /restricted execution modes/);
+  const knownSecret = 'test-secret-present-in-original';
+  const secretInPlan = await agent.executeTask({
+    worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 0 },
+    prompt: 'Repair the plan.', githubToken: knownSecret, dotPlanInput: { kind: 'repair', original: knownSecret },
+  });
+  assert.equal(secretInPlan.success, false);
+  assert.match(secretInPlan.error || '', /worker credential/);
+  assert.ok(!secretInPlan.error?.includes(knownSecret));
+  for (const policy of [true, 'unknown'] as const) {
+    restrictPlanner = policy;
+    const restricted = await agent.executeTask({
+      worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 0 },
+      prompt: 'Return the numbered plan files.', githubToken: '', dotPlanInput: { kind: 'generate' },
+    });
+    assert.equal(restricted.success, false);
+    assert.match(restricted.error || '', policy === true ? /cannot enforce/ : /policy unavailable/);
+  }
+  assert.equal((await call('claim_dot_work', { repository, includePlanning: true })).assignment, null);
 });

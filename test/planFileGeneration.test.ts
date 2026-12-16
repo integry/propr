@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { after, beforeEach, describe, mock, test } from 'node:test';
-import type { Agent, AnalyzeOptions } from '../packages/core/src/agents/types.js';
+import type { Agent, AgentTaskOptions, AnalyzeOptions } from '../packages/core/src/agents/types.js';
 import type { SyntheticRoutingSession as RoutingSession } from '../packages/core/src/services/syntheticRoutingService.js';
 
 const workspaceRoot = mkdtempSync(path.join(tmpdir(), 'propr-plan-workspaces-'));
@@ -68,6 +68,7 @@ await mock.module('../packages/core/src/utils/tokenCalculation.js', {
 });
 const { SyntheticRoutingSession, SyntheticRoutingService, SyntheticPoolExhaustedError } = await import('../packages/core/src/services/syntheticRoutingService.js');
 
+const { createDotPlanSnapshot } = await import('../packages/core/src/services/taskPlanning/dotPlanWorkspace.js');
 const { PLAN_VALIDATOR_SCRIPT, validatePlanTaskFiles, validatePlanText } = await import('../packages/core/src/services/taskPlanning/planValidation.js');
 const { runPlanFileAgent, PlanFileAgentUnavailableError } = await import('../packages/core/src/services/taskPlanning/planFileAgent.js');
 const { buildPlanFilePrompt, resolvePlanGenerationMode, tryGeneratePlanWithFiles } = await import('../packages/core/src/services/taskPlanning/planFileGeneration.js');
@@ -76,7 +77,7 @@ const { callLLMForPlan } = await import('../packages/core/src/services/taskPlann
 const task = (title: string) => ({ title, body: `Why ${title} matters`, implementation: `~~~diff\n+ ${title}\n~~~` });
 const json = (value: unknown) => JSON.stringify(value, null, 2);
 
-type TaskOptions = { worktreePath: string; prompt: string; model?: string; taskId?: string; maxTurns?: number; metadata?: Record<string, unknown> };
+type TaskOptions = { dotPlanInput?: AgentTaskOptions['dotPlanInput']; worktreePath: string; prompt: string; model?: string; taskId?: string; maxTurns?: number; metadata?: Record<string, unknown> };
 /** A routing session whose agent writes files into the workspace it is given. */
 function fakeAgent(write: (workspace: string, options: TaskOptions) => void | Promise<void>, result: Record<string, unknown> = { success: true }) {
   const calls: TaskOptions[] = [];
@@ -618,4 +619,37 @@ describe('file-based plan generation', () => {
     }), /Plan generation did not produce a valid plan: task 1 \(tasks\/001\.json\) has no non-empty "body"/);
     assert.equal(runLightweightLLMAnalysis.mock.callCount(), 1, 'an invalid plan is not regenerated as a reply');
   });
+});
+
+test('actual file planner validates returned Dot plan data without staging it in the local workspace', async () => {
+  const finalize: Record<string, unknown> = { success: true };
+  const agent = fakeAgent((workspace, options) => {
+    assert.deepEqual(options.dotPlanInput, { kind: 'generate' });
+    const snapshot = createDotPlanSnapshot(options.dotPlanInput!, options.prompt);
+    finalize.dotPlanResult = { inputDigest: snapshot.inputDigest, files: [{ path: 'tasks/001.json', text: json(task('Returned by Dot')) }] };
+    assert.deepEqual(readdirSync(path.join(workspace, 'tasks')), []);
+  }, finalize);
+  const plan = await runPlanFileAgent({
+    ...baseOptions, purpose: 'generation', prompt: 'Plan it', taskFiles: true,
+    executionType: 'plan-generation', routingSession: agent.session as never,
+  });
+  assert.deepEqual(plan, [task('Returned by Dot')]);
+  assert.deepEqual(readdirSync(workspaceRoot), []);
+});
+
+test('rejects Dot repair that alters original plan values, without accepting local files as a fallback', async () => {
+  const original = json([task('Original')]);
+  const finalize: Record<string, unknown> = { success: true };
+  const agent = fakeAgent((workspace, options) => {
+    assert.equal(options.dotPlanInput?.kind, 'repair');
+    const snapshot = createDotPlanSnapshot(options.dotPlanInput!, options.prompt);
+    finalize.dotPlanResult = { inputDigest: snapshot.inputDigest, files: [{ path: 'plan.json', text: json([task('Changed')]) }] };
+    assert.equal(readFileSync(path.join(workspace, 'plan.json'), 'utf8'), original);
+  }, finalize);
+  await assert.rejects(runPlanFileAgent({
+    ...baseOptions, purpose: 'repair', prompt: 'Repair syntax only', original,
+    files: { 'plan.json': original, 'original.txt': original }, executionType: 'plan-generation',
+    routingSession: agent.session as never,
+  }), error => error instanceof PlanningFailedError && !(error instanceof PlanFileAgentUnavailableError) && /validation/.test(error.message));
+  assert.deepEqual(readdirSync(workspaceRoot), []);
 });

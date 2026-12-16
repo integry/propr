@@ -2,7 +2,8 @@ import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
 import type { AgentRunComputeUsage } from './runtime/computeUsage.js';
-import type { AgentType as SharedAgentType, ReasoningLevel } from '@propr/shared';
+import type { AgentType as SharedAgentType, DotPlanOutputPayload, ReasoningLevel } from '@propr/shared';
+import type { DotPlanInput } from '../services/taskPlanning/dotPlanWorkspace.js';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 
 export { AGENT_TYPES } from '@propr/shared';
@@ -99,6 +100,8 @@ export interface AgentExtensionRequest {
 }
 
 export interface AgentTaskOptions {
+    /** Worker-generated plan scratch inputs. Only the Dot adapter consumes this; not a tool/issue argument. */
+    dotPlanInput?: DotPlanInput;
     /**
      * Resolve instance extension library items for this run at launch: items
      * that apply automatically (when `autoApply`) plus the explicitly added
@@ -379,6 +382,8 @@ export interface AnalyzeOptions {
 }
 
 export interface AgentExecutionResult {
+    /** Untrusted Dot plan files; only the internal planner may validate and accept them. */
+    dotPlanResult?: DotPlanOutputPayload;
     /** Container-observed workflow validation report, independent of agent prose. */
     repositoryValidation?: string;
     /** Structured per-command outcome the `repositoryValidation` report is rendered from. */

@@ -3,9 +3,12 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getActiveRunCostGuard } from '../../budget/runCostGuard.js';
+import { loadInstanceNetworkPolicy } from '../../config/configManagerAgentNetwork.js';
 import { db } from '../../db/connection.js';
 import { closeAbortRedis, createAbortRedis, plannerAbortSignalKeyForTask, readTaskStopRequest } from '../../claude/docker/dockerAbortController.js';
 import { resolveAgentRunNetworkPolicy } from '../../network/egressExecution.js';
+import type { InstanceNetworkPolicy } from '../../network/networkPolicy.js';
+import { createDotPlanSnapshot, type DotPlanInput } from '../../services/taskPlanning/dotPlanWorkspace.js';
 import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js';
 import { ExecutionAbortedError, getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
 import { DotAgentQueue, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
@@ -36,13 +39,32 @@ function createDotStopCheck(taskId?: string): DotStopCheck {
     };
 }
 
-async function assertSupportedDotPolicy(worktreePath?: string): Promise<void> {
+async function requiresRestrictedDotNetwork(readInstancePolicy: () => Promise<InstanceNetworkPolicy>): Promise<boolean> {
+    if (await resolveAgentRunNetworkPolicy()) return true;
+    // Planner Studio can run inside the API, which lacks the worker's unscoped resolver.
+    // Read strictly on each dispatch: an unreadable policy must never mean open networking.
+    const instance = await readInstancePolicy();
+    return instance.mode === 'restricted' && instance.enforced;
+}
+
+export async function assertSupportedDotPolicy(
+    worktreePath?: string,
+    readInstancePolicy: () => Promise<InstanceNetworkPolicy> = loadInstanceNetworkPolicy,
+): Promise<void> {
     const workflow = repositoryWorkflowExecution.getStore()?.workflow.config;
-    if (getActiveRunCostGuard()?.cap || await resolveAgentRunNetworkPolicy() || workflow?.validation?.length || workflow?.hooks ||
+    if (getActiveRunCostGuard()?.cap || await requiresRestrictedDotNetwork(readInstancePolicy) || workflow?.validation?.length || workflow?.hooks ||
         workflow?.limits?.max_cost_usd != null ||
         (worktreePath && existsSync(join(worktreePath, '.propr', 'setup.sh')))) {
         throw new Error('Dot cannot enforce this repository’s execution policy. Use a configured local agent for this task.');
     }
+}
+
+function snapshotPlanForDot(input: DotPlanInput, prompt: string, credential: string) {
+    if (input.kind === 'import') throw new Error('Dot does not support isolated plan imports.');
+    if (credential && (prompt.includes(credential) || (input.kind === 'repair' && input.original.includes(credential)))) {
+        throw new Error('The plan includes a worker credential and cannot be sent to Dot.');
+    }
+    return createDotPlanSnapshot(input, prompt);
 }
 
 interface DotAgentDependencies {
@@ -124,10 +146,23 @@ export class DotAgent implements Agent {
                 throw new Error('Dot does not support native goals or these restricted execution modes.');
             }
             await this.dependencies.assertPolicy?.(worktreePath);
+            const joinedPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
+            if (options.dotPlanInput) {
+                const planWorkspace = snapshotPlanForDot(options.dotPlanInput, joinedPrompt, options.githubToken);
+                const run = await this.dispatch({ repository, kind: 'plan', taskId, prompt: joinedPrompt, planWorkspace }, model, stop);
+                await stop.check();
+                const result = run.result!;
+                const success = result.status === 'succeeded' && !!result.planResult;
+                return {
+                    success, modifiedFiles: [], logs: run.progress.map(step => `${step.stage}: ${step.message}`).join('\n'),
+                    summary: result.summary, modelUsed: model, executionTimeMs: elapsed(),
+                    ...(success ? { dotPlanResult: result.planResult } : { error: 'The Dot worker did not complete the plan.' }),
+                };
+            }
             assertCleanDotWorktree(worktreePath);
             const baseSha = worktreeRevision(worktreePath);
             const run = await this.dispatch({
-                repository, kind: 'execute', baseSha, prompt: systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt,
+                repository, kind: 'execute', baseSha, prompt: joinedPrompt,
                 taskId, issueNumber: issueRef.number > 0 ? issueRef.number : undefined, prNumber,
             }, model, stop);
             const result = run.result!;

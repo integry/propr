@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import knex from 'knex';
 import { DotAgentQueue, type DotAgentWork } from '../src/agents/dot/DotAgentQueue.js';
+import { createDotPlanSnapshot } from '../src/services/taskPlanning/dotPlanWorkspace.js';
 import { down, up } from '../src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as addPlanWorkspace } from '../src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 
 const NOW = 1_798_000_000_000;
 const MINUTE = 60_000;
@@ -24,6 +26,7 @@ async function fixture(t: TestContext) {
         await rm(dir, { recursive: true, force: true });
     });
     await up(coordinatorDb);
+    await addPlanWorkspace(coordinatorDb);
     let time = NOW;
     const advance = (delta: number) => { time += delta; };
     const coax = new DotAgentQueue(coordinatorDb, () => time);
@@ -178,4 +181,32 @@ test('new work scrubs old payloads while retaining status and provenance', async
     assert.equal((await coax.read('later'))?.payloadPurged, false);
     await down(coordinatorDb);
     assert.equal(await coordinatorDb.schema.hasTable('dot_agent_work'), false);
+});
+
+test('plan work is opt-in and its result is fenced to the assigned scratch digest', async t => {
+    const { coax, worker, advance, make } = await fixture(t);
+    const planWorkspace = createDotPlanSnapshot({ kind: 'generate' }, 'Update the widget label');
+    const planResult = { inputDigest: planWorkspace.inputDigest, files: [{ path: 'tasks/001.json', text: '{}' }] };
+    await coax.enqueue(make('plan', { kind: 'plan', baseSha: undefined, planWorkspace }));
+    await coax.enqueue(make('ordinary'));
+    const ordinary = await worker.claim(REPO, 'legacy');
+    assert.equal(ordinary?.id, 'ordinary');
+    assert.equal(await worker.complete(REPO, 'legacy', ordinary.id, ordinary.lease, { status: 'succeeded', summary: 'Ordinary task done.' }), true);
+    assert.equal(await worker.claim(REPO, 'legacy'), null);
+    const first = await worker.claim(REPO, 'planner', true);
+    assert.ok(first);
+    assert.deepEqual(first.planWorkspace, planWorkspace);
+    assert.equal(first.baseSha, undefined);
+    const outcome = { status: 'succeeded' as const, summary: 'Plan ready.', planResult };
+    assert.equal(await worker.complete(REPO, 'planner', first.id, first.lease, { ...outcome, planResult: undefined }), false);
+    assert.equal(await worker.complete(REPO, 'planner', first.id, first.lease, { ...outcome, planResult: { ...planResult, inputDigest: 'a'.repeat(64) } }), false);
+    advance(5 * MINUTE);
+    const replacement = await worker.claim(REPO, 'planner', true);
+    assert.equal(replacement?.id, first.id);
+    assert.equal(await worker.complete(REPO, 'planner', first.id, first.lease, outcome), false);
+    assert.equal(await worker.complete(REPO, 'planner', replacement.id, replacement.lease, outcome), true);
+    assert.deepEqual((await coax.read(first.id))?.result, outcome);
+    advance(DAY + 1);
+    await coax.enqueue(make('fresh'));
+    assert.equal((await coax.read(first.id))?.planWorkspace, undefined);
 });

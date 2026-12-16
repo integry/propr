@@ -25,4 +25,19 @@ This integration does not install a connector or start a polling loop in the cli
 
 ## Current limits
 
-This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, scratch-file planning, in-progress Git conflict resolution, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Use a local agent for repositories with managed validation commands, hooks, setup scripts, cost caps or restricted networking; the Dot worker cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
+This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, in-progress Git conflict resolution, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Use a local agent for repositories with managed validation commands, hooks, setup scripts, cost caps or restricted networking; the Dot worker cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
+
+## File-based planning
+
+A worker that implements file-based planning opts in with
+`claim_dot_work({ repository, includePlanning: true })`. A `plan` assignment has
+no Git revision and must not edit a checkout. Work from exactly the files in
+`planWorkspace.files`. For generation, return only consecutively numbered
+`tasks/001.json`, `tasks/002.json`, and so on. For syntax repair or document
+salvage, return only `plan.json`; do not change inputs or relax the validator.
+
+Complete with `result.planResult: { inputDigest, files }` using the assigned digest of the prompt and scratch inputs. The plan input and output are each limited to 256 KiB of JSON and a plan
+can have at most 200 task files. Do not send a patch for planning. ProPR re-runs
+its own validator on the exact returned data and any original text; the worker's
+test claim does not replace that check. Existing workers do not receive plan
+assignments until they opt in. Isolated plan imports are not yet supported.

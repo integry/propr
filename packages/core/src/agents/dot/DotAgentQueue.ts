@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
-import { DOT_AGENT_PROMPT_MAX_BYTES } from '@propr/shared';
+import {
+    DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
+} from '@propr/shared';
+import type { DotPlanSnapshot } from '../../services/taskPlanning/dotPlanWorkspace.js';
 
 const TABLE = 'dot_agent_work';
 const LEASE_MS = 5 * 60_000;
@@ -14,7 +17,8 @@ export const DOT_AGENT_PROGRESS_STAGES = ['inspecting', 'editing', 'testing', 'p
 export interface DotAgentWork {
     id: string;
     repository: string;
-    kind: 'execute' | 'analyze';
+    kind: 'execute' | 'analyze' | 'plan';
+    planWorkspace?: DotPlanSnapshot;
     baseSha?: string;
     taskId?: string;
     issueNumber?: number;
@@ -39,6 +43,7 @@ export interface DotAgentResult {
     status: 'succeeded' | 'failed';
     summary: string;
     patch?: string;
+    planResult?: DotPlanOutputPayload;
 }
 
 type State = 'pending' | 'leased' | 'completed' | 'cancelled';
@@ -47,6 +52,7 @@ interface WorkRow {
     repository: string;
     kind: DotAgentWork['kind'];
     base_sha: string | null;
+    plan_workspace_json: string | null;
     task_id: string | null;
     issue_number: number | null;
     pr_number: number | null;
@@ -109,12 +115,22 @@ function checkWork(work: DotAgentWork): string {
         if (number !== undefined && (!Number.isSafeInteger(number) || number < 1)) throw new TypeError('Invalid Dot work reference');
     }
     if (!Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1 ||
-        (work.kind !== 'execute' && work.kind !== 'analyze') ||
+        !['execute', 'analyze', 'plan'].includes(work.kind) ||
+        ((work.kind === 'plan') !== (work.planWorkspace !== undefined)) ||
+        (work.kind === 'plan' && [work.baseSha, work.issueNumber, work.prNumber, work.responseFormat].some(value => value !== undefined)) ||
+        (work.planWorkspace && !validPlanEnvelope(work.planWorkspace, 3)) ||
         (work.responseFormat !== undefined && work.responseFormat !== 'text' && work.responseFormat !== 'json') ||
         (work.baseSha !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(work.baseSha))) {
         throw new TypeError('Invalid Dot work request');
     }
     return repository;
+}
+
+function validPlanEnvelope(value: DotPlanOutputPayload, maxFiles: number): boolean {
+    return !!value && typeof value === 'object' && typeof value.inputDigest === 'string' &&
+        /^[a-f0-9]{64}$/.test(value.inputDigest) && Array.isArray(value.files) && value.files.length <= maxFiles &&
+        value.files.every(file => file != null && typeof file.path === 'string' && typeof file.text === 'string' && file.path.length <= 64 && file.text.length <= DOT_AGENT_PLAN_MAX_BYTES) &&
+        Buffer.byteLength(JSON.stringify(value)) <= DOT_AGENT_PLAN_MAX_BYTES;
 }
 
 function checkResult(result: DotAgentResult): DotAgentResult {
@@ -124,7 +140,16 @@ function checkResult(result: DotAgentResult): DotAgentResult {
         checkText(result.patch, 'patch', 128 * 1024);
         if (result.status !== 'succeeded') throw new TypeError('Failed Dot work cannot return a patch');
     }
-    return { status: result.status, summary: result.summary, ...(result.patch !== undefined ? { patch: result.patch } : {}) };
+    const planResult = result.planResult;
+    if (planResult !== undefined) {
+        if (result.status !== 'succeeded' || result.patch !== undefined || !validPlanEnvelope(planResult, DOT_AGENT_PLAN_MAX_FILES)) {
+            throw new TypeError('Invalid Dot plan result envelope');
+        }
+    }
+    return {
+        status: result.status, summary: result.summary, ...(result.patch !== undefined ? { patch: result.patch } : {}),
+        ...(planResult !== undefined ? { planResult: { inputDigest: planResult.inputDigest, files: planResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
+    };
 }
 
 function leaseDigest(lease: string): string {
@@ -135,6 +160,7 @@ function leaseDigest(lease: string): string {
 function toWork(row: WorkRow): DotAgentWork {
     return {
         id: row.id, repository: row.repository, kind: row.kind,
+        ...(row.plan_workspace_json != null ? { planWorkspace: JSON.parse(row.plan_workspace_json) as DotPlanSnapshot } : {}),
         ...(row.base_sha != null ? { baseSha: row.base_sha } : {}),
         ...(row.task_id != null ? { taskId: row.task_id } : {}),
         ...(row.issue_number != null ? { issueNumber: row.issue_number } : {}),
@@ -160,16 +186,20 @@ export class DotAgentQueue {
             pr_number: work.prNumber ?? null, response_format: work.responseFormat ?? null,
             prompt: work.prompt, model: work.model, work_expires_at: work.expiresAt,
         };
-        const work_digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+        const planWorkspace = work.planWorkspace;
+        // Keep v1 idempotency digests unchanged when there is no plan payload.
+        const plan_workspace_json = planWorkspace ? JSON.stringify(planWorkspace) : null;
+        const work_digest = createHash('sha256')
+            .update(JSON.stringify(planWorkspace ? { ...payload, plan_workspace_json } : payload)).digest('hex');
         await this.purgeOldPayloads(now);
-        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, work_digest, enqueued_at: now })
+        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, plan_workspace_json, work_digest, enqueued_at: now })
             .onConflict('id').ignore().returning('id');
         if (written.length > 0) return;
         const existing = await this.db<WorkRow>(TABLE).where({ id: work.id }).first('work_digest');
         if (!existing || existing.work_digest !== work_digest) throw new Error('Dot work id is already in use');
     }
 
-    async claim(repository: string, holder: string): Promise<DotAgentClaim | null> {
+    async claim(repository: string, holder: string, includePlanning = false): Promise<DotAgentClaim | null> {
         checkHolder(holder);
         const scope = repositoryKey(repository);
         const now = this.now();
@@ -178,6 +208,7 @@ export class DotAgentQueue {
             .where('work_expires_at', '>', now).andWhere(q => {
                 q.where('state', 'pending').orWhere(q => q.where('state', 'leased').where('lease_expires_at', '<=', now));
             }).orderBy('enqueued_at', 'asc').orderBy('id', 'asc').limit(1);
+        if (!includePlanning) candidate.whereNot('kind', 'plan');
         // Keep the search and update in one SQLite statement. Reclaiming
         // changes the token even if the same authenticated Dot is polling.
         const [row] = await this.db<WorkRow>(TABLE).where('id', candidate).update({
@@ -214,6 +245,9 @@ export class DotAgentQueue {
         const now = this.now();
         const query = this.fenced(repository, holder, { id, lease }, now);
         if (outcome.patch !== undefined) query.where('kind', 'execute').whereNotNull('base_sha');
+        if (outcome.planResult) {
+            query.where('kind', 'plan').whereRaw("json_extract(plan_workspace_json, '$.inputDigest') = ?", [outcome.planResult.inputDigest]);
+        } else if (outcome.status === 'succeeded') query.whereNot('kind', 'plan');
         const updated = await query.update({
             state: 'completed', result_json: JSON.stringify(outcome), result_status: outcome.status, settled_at: now,
             lease_holder: null, lease_hash: null, lease_expires_at: null,
@@ -251,7 +285,7 @@ export class DotAgentQueue {
                 .orWhere(q => q.whereIn('state', ['pending', 'leased']).where('work_expires_at', '<=', cutoff));
         }).limit(PURGE_LIMIT);
         await this.db<WorkRow>(TABLE).whereIn('id', old).update({
-            prompt: '', progress_json: '[]', result_json: null, payload_purged_at: now,
+            prompt: '', plan_workspace_json: null, progress_json: '[]', result_json: null, payload_purged_at: now,
             lease_holder: null, lease_hash: null, lease_expires_at: null,
         });
     }
