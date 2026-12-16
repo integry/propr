@@ -8,6 +8,7 @@ import knex from 'knex';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-push-conflict-'));
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
+process.env.PUSH_RESCUE_BUNDLE_DIR = path.join(root, 'bundles');
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await mock.module('../packages/core/src/db/connection.js', {
     namedExports: {
@@ -17,26 +18,44 @@ await mock.module('../packages/core/src/db/connection.js', {
 });
 after(async () => { await db.destroy(); await fs.remove(root); });
 
-// The agent is the only stub: it resolves (or fails to resolve) the conflicted file in place.
+// The resolver stub resolves (or refuses) conflicts without invoking an agent.
 let dot = false;
 let agentResolution: (worktreePath: string, files: string[]) => Promise<void> = async () => undefined;
 const resolverCalls: string[][] = [];
+let constructions = 0;
 await mock.module('../src/jobs/mergeConflictAgentRunner.js', {
     namedExports: {
-        createAgentConflictResolver: async () => ({
-            dot, prepareConflicts: () => undefined,
-            resolvedModel: 'test-model',
-            resolveConflicts: async ({ worktreePath, conflictedFiles }: { worktreePath: string; conflictedFiles: string[] }) => {
-                resolverCalls.push(conflictedFiles);
-                await agentResolution(worktreePath, conflictedFiles);
-                return { success: true, model: 'test-model' };
-            },
-        }),
+        defaultMergeAgentIsDot: async () => dot,
+        createAgentConflictResolver: async () => {
+            constructions++;
+            return {
+                dot, prepareConflicts: () => undefined,
+                resolvedModel: 'test-model',
+                resolveConflicts: async ({ worktreePath, conflictedFiles }: { worktreePath: string; conflictedFiles: string[] }) => {
+                    resolverCalls.push(conflictedFiles);
+                    await agentResolution(worktreePath, conflictedFiles);
+                    return { success: true, model: 'test-model' };
+                },
+            };
+        },
     },
 });
 
+// The initial push in the publication harness must not contact GitHub.
+const gitOperations = await import('../src/jobs/prGitOperations.js');
+let initialPushes = 0;
+await mock.module('../src/jobs/prGitOperations.js', {
+    namedExports: {
+        ...gitOperations,
+        pushPullRequestHeadBranch: async () => {
+            initialPushes++;
+            throw new Error('automatic rebase failed: CONFLICT');
+        },
+    },
+});
+const { PullRequestPublication, DotMergePublicationRefusedError } = await import('../src/jobs/prPublication.js');
 const { integrateRemoteAndPush, isRebaseConflictPushError } = await import('../src/jobs/pushConflictIntegration.js');
-const { pushBranch } = await import('@propr/core');
+const { pushBranch, pushPinnedMergeHead } = await import('@propr/core');
 
 const BRANCH = 'feature';
 const git = (cwd: string, ...args: string[]) => execFileSync('git', [
@@ -56,6 +75,7 @@ async function movedBranch(conflict = true) {
     git(wt, 'commit', '-m', 'base');
     git(wt, 'branch', '-M', BRANCH);
     git(wt, 'push', '-u', 'origin', BRANCH);
+    const original = git(wt, 'rev-parse', 'HEAD');
     git(dir, 'clone', '-b', BRANCH, 'origin.git', 'other');
     await fs.writeFile(path.join(dir, 'other', 'doc.md'), 'intro\nfrom another push\n');
     git(path.join(dir, 'other'), 'commit', '-am', 'pushed meanwhile');
@@ -63,7 +83,7 @@ async function movedBranch(conflict = true) {
     await fs.writeFile(path.join(wt, conflict ? 'doc.md' : 'followup.md'), 'intro\nfrom the follow-up\n');
     git(wt, 'add', '.');
     git(wt, 'commit', '-m', 'follow-up work');
-    return { dir, wt, origin: path.join(dir, 'origin.git'), followup: git(wt, 'rev-parse', 'HEAD'), remote: git(path.join(dir, 'other'), 'rev-parse', 'HEAD') };
+    return { original, dir, wt, origin: path.join(dir, 'origin.git'), followup: git(wt, 'rev-parse', 'HEAD'), remote: git(path.join(dir, 'other'), 'rev-parse', 'HEAD') };
 }
 
 /** Order of the durable checkpoint and the push, as the worker would see them. */
@@ -147,7 +167,7 @@ test('S23: another remote push after integration leaves the checkpointed merge f
     assert.notEqual(git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`), head);
 });
 
-test('a clean integration with Dot as default checkpoints and pushes without an agent', async t => {
+test('a clean Dot-ineligible integration keeps ordinary checkpointing without an agent', async t => {
     const fx = await movedBranch(false);
     dot = true;
     t.after(() => { dot = false; });
@@ -181,4 +201,56 @@ test('a refused Dot conflict push leaves the merge for rescue without a normal p
     assert.deepEqual(pinned, [[fx.wt, fx.remote, head]]);
     assert.deepEqual(events, []);
     assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
+});
+
+test('a clean same-repository integration with Dot selected uses the pin without running an agent', async t => {
+    const fx = await movedBranch(false);
+    dot = true;
+    t.after(() => { dot = false; });
+    resolverCalls.length = constructions = 0;
+    const params = options(fx);
+    params.publication = {
+        target: { branchName: BRANCH, isFork: false },
+        originalHeadSha: fx.original,
+        isOriginalSameRepository: true,
+        push: async () => assert.fail('Only the pinned publication path may publish'),
+        pushPinnedDotMerge: async (wt: string, pin: string, head: string) => {
+            assert.equal(pin, fx.remote);
+            return pushPinnedMergeHead(wt, BRANCH, { expectedRemoteHead: pin, mergeHead: head });
+        },
+    } as never;
+    const result = await integrateRemoteAndPush(params, fx.wt);
+    assert.deepEqual(resolverCalls, []);
+    assert.equal(constructions, 0);
+    const head = git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`);
+    assert.equal(result?.commitHash, head);
+    assert.deepEqual(git(fx.origin, 'rev-list', '--parents', '-1', head).split(' '), [head, fx.followup, fx.remote]);
+});
+
+test('checkpoint ownership loss after a successful Dot push leaves publication and worktree alone', async t => {
+    const fx = await movedBranch(false);
+    dot = true;
+    t.after(() => { dot = false; });
+    const lost = new Error('Fixture handoff ownership lost');
+    let auths = 0;
+    initialPushes = 0;
+    const publication = new PullRequestPublication(
+        { auth: async () => { assert.equal(++auths, 1); return { token: 'fixture' }; } } as never,
+        { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7 },
+        { head: { ref: BRANCH, sha: fx.original, repo: { full_name: 'acme/widgets' } }, base: { ref: 'main' }, title: 'Fixture', body: null, user: { login: 'test' } },
+    );
+    publication.pushPinnedDotMerge = async (wt, pin, head) => pushPinnedMergeHead(wt, BRANCH, { expectedRemoteHead: pin, mergeHead: head });
+    const params = { ...options(fx), publication, checkpointCommit: async (sha: string) => {
+        assert.equal(git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`), sha, 'checkpoint happens after pinned publication');
+        throw lost;
+    } };
+    await assert.rejects(publication.push(fx.wt, undefined, {
+        salvage: { taskId: 'no-longer-owned', onEvent: () => assert.fail('Salvage must not run') },
+        integrateConflicts: path => integrateRemoteAndPush(params, path),
+    }), error => error === lost);
+    assert.equal(initialPushes, 1);
+    assert.equal(auths, 1);
+    assert.equal(await fs.pathExists(path.join(root, 'bundles', 'acme', 'widgets', 'no-longer-owned.bundle')), false);
+    assert.equal(git(fx.wt, 'symbolic-ref', '--short', 'HEAD'), BRANCH);
+    assert.equal(git(fx.wt, 'rev-parse', 'HEAD'), git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`));
 });

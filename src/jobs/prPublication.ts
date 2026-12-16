@@ -2,7 +2,7 @@ import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
-import { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
+import { DotMergeAlreadyPublishedError, DotMergePublicationRefusedError } from './dotMergePublicationError.js';
 import { isGeneratedContinuationBranch, resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
     announceContinuation, continuationStatus, continuationTarget, ensurePRContinuation, findPRContinuation,
@@ -233,7 +233,7 @@ export class PullRequestPublication {
         await savePublicationCheckpoint(this.continuation!, bundle, completion ? JSON.stringify(completion) : undefined);
     }
 
-    /** Never retries a stale Dot merge through the normal continuation or salvage paths. */
+    /** Never retries a stale Dot merge or publishes it to a continuation. */
     async pushPinnedDotMerge(worktreePath: string, expectedRemoteHead: string, mergeHead: string) {
         if (!this.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
         const target = this.target;
@@ -262,10 +262,16 @@ export class PullRequestPublication {
         try {
             return await this.pushOnce(worktreePath, completion, options);
         } catch (error) {
-            const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
-            const refused = integrated instanceof DotMergePublicationRefusedError;
-            if (integrated && !refused) return integrated;
-            if (!options.salvage) throw refused ? integrated : error;
+            let failure = error;
+            try {
+                const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
+                if (integrated) return integrated;
+            } catch (integrationError) {
+                if (integrationError instanceof DotMergeAlreadyPublishedError) throw integrationError.cause;
+                if (!(integrationError instanceof DotMergePublicationRefusedError)) throw integrationError;
+                failure = integrationError;
+            }
+            if (!options.salvage) throw failure;
             const target = this.target;
             return salvageFailedPush({
                 taskId: options.salvage.taskId,
@@ -273,7 +279,8 @@ export class PullRequestPublication {
                 repoName: target.repoName,
                 branchName: target.branchName,
                 worktreePath,
-                error,
+                error: failure,
+                localOnly: failure instanceof DotMergePublicationRefusedError,
                 onEvent: options.salvage.onEvent,
                 operations: createWorktreePushSalvageOperations({
                     worktreePath,
@@ -282,11 +289,7 @@ export class PullRequestPublication {
                     repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
                     refreshToken: async () => (await this.octokit.auth({ type: 'installation', refresh: true }) as { token: string }).token,
                     // pushOnce reads the installation token again and gets the refreshed one.
-                    retryPush: async () => {
-                        // HEAD may contain a refused Dot merge. Only rescue destinations are safe.
-                        if (refused) throw integrated;
-                        return this.pushOnce(worktreePath, completion, options);
-                    },
+                    retryPush: () => this.pushOnce(worktreePath, completion, options),
                 }),
             });
         }
@@ -303,7 +306,7 @@ export class PullRequestPublication {
             const result = await integrate(worktreePath);
             return result ? { rebased: false, commitHash: result.commitHash } : null;
         } catch (integrationError) {
-            if (integrationError instanceof DotMergePublicationRefusedError) return integrationError;
+            if (integrationError instanceof DotMergeAlreadyPublishedError || integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
             logger.warn({ worktreePath, error: (integrationError as Error).message }, 'Integrating the moved PR branch failed; falling back to push salvage');
             return null;
         }

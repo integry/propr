@@ -2,6 +2,7 @@ import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 import {
     AgentRegistry,
+    NoDefaultModelConfiguredError,
     TaskStates,
     createLogFiles,
     db,
@@ -137,6 +138,25 @@ export interface AgentConflictResolverOptions {
     redisClient: Redis;
 }
 
+async function selectDefaultMergeAgent(correlatedLogger: Logger) {
+    const registry = AgentRegistry.getInstance();
+    await registry.ensureInitialized();
+    const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
+    const agent = registry.getAgentByAlias(resolvedAlias);
+    if (!agent) throw new Error(`Agent not found for alias: ${resolvedAlias}`);
+    return { agent, resolvedAlias, resolvedModel };
+}
+
+/** Clean Git merges need only the publication policy, not an agent resolver. */
+export async function defaultMergeAgentIsDot(correlatedLogger: Logger): Promise<boolean> {
+    try {
+        return (await selectDefaultMergeAgent(correlatedLogger)).agent.config.type === 'dot';
+    } catch (error) {
+        if (error instanceof NoDefaultModelConfiguredError) return false;
+        throw error;
+    }
+}
+
 /**
  * The default agent as a conflict resolver: it edits the conflicted files in
  * place and verifies no markers remain. performConflictResolution owns the
@@ -150,11 +170,7 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
 }> {
     const { worktreeInfo, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch, githubToken,
         stateManager, taskId, correlationId, correlatedLogger, redisClient } = options;
-    const registry = AgentRegistry.getInstance();
-    await registry.ensureInitialized();
-    const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
-    const agent = registry.getAgentByAlias(resolvedAlias);
-    if (!agent) throw new Error(`Agent not found for alias: ${resolvedAlias}`);
+    const { agent, resolvedAlias, resolvedModel } = await selectDefaultMergeAgent(correlatedLogger);
 
     const dot = agent.config.type === 'dot';
     if (dot && !options.dotSameRepository) throw new DotMergePublicationRefusedError();

@@ -30,7 +30,10 @@ await mock.module('../packages/core/src/git/conflictResolution.js', {
     },
 });
 await mock.module('../src/jobs/mergeConflictAgentRunner.js', {
-    namedExports: { createAgentConflictResolver: async () => assert.fail('clean merges need no resolver') },
+    namedExports: {
+        createAgentConflictResolver: async () => assert.fail('clean merges need no resolver'),
+        defaultMergeAgentIsDot: async () => assert.fail('an ineligible target needs no Dot policy lookup'),
+    },
 });
 const { integrateRemoteAndPush } = await import('../src/jobs/pushConflictIntegration.js');
 
