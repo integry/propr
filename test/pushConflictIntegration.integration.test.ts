@@ -18,11 +18,13 @@ await mock.module('../packages/core/src/db/connection.js', {
 after(async () => { await db.destroy(); await fs.remove(root); });
 
 // The agent is the only stub: it resolves (or fails to resolve) the conflicted file in place.
+let dot = false;
 let agentResolution: (worktreePath: string, files: string[]) => Promise<void> = async () => undefined;
 const resolverCalls: string[][] = [];
 await mock.module('../src/jobs/mergeConflictAgentRunner.js', {
     namedExports: {
         createAgentConflictResolver: async () => ({
+            dot, prepareConflicts: () => undefined,
             resolvedModel: 'test-model',
             resolveConflicts: async ({ worktreePath, conflictedFiles }: { worktreePath: string; conflictedFiles: string[] }) => {
                 resolverCalls.push(conflictedFiles);
@@ -43,7 +45,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', [
 
 let serial = 0;
 /** The follow-up's worktree has its own commit; meanwhile someone pushed a conflicting commit to the PR branch. */
-async function movedBranch() {
+async function movedBranch(conflict = true) {
     const dir = path.join(root, `fx-${serial++}`);
     await fs.ensureDir(dir);
     git(dir, 'init', '--bare', '--initial-branch=main', 'origin.git');
@@ -58,8 +60,9 @@ async function movedBranch() {
     await fs.writeFile(path.join(dir, 'other', 'doc.md'), 'intro\nfrom another push\n');
     git(path.join(dir, 'other'), 'commit', '-am', 'pushed meanwhile');
     git(path.join(dir, 'other'), 'push', 'origin', BRANCH);
-    await fs.writeFile(path.join(wt, 'doc.md'), 'intro\nfrom the follow-up\n');
-    git(wt, 'commit', '-am', 'follow-up work');
+    await fs.writeFile(path.join(wt, conflict ? 'doc.md' : 'followup.md'), 'intro\nfrom the follow-up\n');
+    git(wt, 'add', '.');
+    git(wt, 'commit', '-m', 'follow-up work');
     return { dir, wt, origin: path.join(dir, 'origin.git'), followup: git(wt, 'rev-parse', 'HEAD'), remote: git(path.join(dir, 'other'), 'rev-parse', 'HEAD') };
 }
 
@@ -142,4 +145,40 @@ test('S23: another remote push after integration leaves the checkpointed merge f
     assert.deepEqual(git(fx.wt, 'rev-list', '--parents', '-n', '1', head).split(' ').slice(1).sort(), [fx.followup, fx.remote].sort());
     assert.equal(git(fx.wt, 'status', '--porcelain'), '', 'the completed merge stays available to salvage');
     assert.notEqual(git(fx.origin, 'rev-parse', `refs/heads/${BRANCH}`), head);
+});
+
+test('a clean integration with Dot as default checkpoints and pushes without an agent', async t => {
+    const fx = await movedBranch(false);
+    dot = true;
+    t.after(() => { dot = false; });
+    events.length = resolverCalls.length = 0;
+    const result = await integrateRemoteAndPush(options(fx), fx.wt);
+    const head = git(fx.origin, 'rev-parse', BRANCH);
+    assert.deepEqual(result, { commitHash: head });
+    assert.deepEqual(resolverCalls, []);
+    assert.deepEqual(events, [{ step: 'checkpoint', sha: head }, { step: 'push', sha: head }]);
+    assert.deepEqual(git(fx.origin, 'rev-list', '--parents', '-1', head).split(' '), [head, fx.followup, fx.remote]);
+});
+
+test('a refused Dot conflict push leaves the merge for rescue without a normal push or checkpoint', async t => {
+    const fx = await movedBranch();
+    dot = true;
+    t.after(() => { dot = false; });
+    events.length = 0;
+    agentResolution = async wt => fs.writeFile(path.join(wt, 'doc.md'), 'resolved\n');
+    const pinned: string[][] = [];
+    const publication = {
+        ...publicationFor(fx.origin),
+        originalHeadSha: git(fx.wt, 'rev-parse', 'HEAD^'),
+        pushPinnedDotMerge: async (...args: string[]) => {
+            pinned.push(args);
+            throw new Error('remote moved again');
+        },
+    };
+    const { DotMergePublicationRefusedError } = await import('../src/jobs/prPublication.js');
+    await assert.rejects(integrateRemoteAndPush({ ...options(fx), publication: publication as never }, fx.wt), DotMergePublicationRefusedError);
+    const head = git(fx.wt, 'rev-parse', 'HEAD');
+    assert.deepEqual(pinned, [[fx.wt, fx.remote, head]]);
+    assert.deepEqual(events, []);
+    assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
 });

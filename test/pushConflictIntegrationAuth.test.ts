@@ -1,6 +1,7 @@
 import { test, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import knex from 'knex';
+import * as hooklessGit from '../packages/core/src/git/hooklessGit.js';
 
 // Importing @propr/core opens its database connection; an in-memory one keeps the process from hanging.
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
@@ -14,7 +15,10 @@ after(async () => { await db.destroy(); });
 
 // S16: the integration merge fetches the moved branch with the installation
 // token, like the merge-conflict job, instead of relying on the worktree's
-// remote URL. Only the merge driver and the agent resolver are stubbed.
+// remote URL.
+await mock.module('../packages/core/src/git/hooklessGit.js', {
+    namedExports: { ...hooklessGit, createHooklessGit: () => ({ revparse: async () => 'before' }) },
+});
 const resolutions: Array<Record<string, unknown>> = [];
 await mock.module('../packages/core/src/git/conflictResolution.js', {
     namedExports: {
@@ -26,7 +30,7 @@ await mock.module('../packages/core/src/git/conflictResolution.js', {
     },
 });
 await mock.module('../src/jobs/mergeConflictAgentRunner.js', {
-    namedExports: { createAgentConflictResolver: async () => ({ resolvedModel: 'm', resolveConflicts: async () => ({ success: true }) }) },
+    namedExports: { createAgentConflictResolver: async () => assert.fail('clean merges need no resolver') },
 });
 const { integrateRemoteAndPush } = await import('../src/jobs/pushConflictIntegration.js');
 
@@ -42,6 +46,7 @@ test('the integration merge fetches the moved PR branch with the installation to
     assert.deepEqual(result, { commitHash: 'merged' });
     assert.equal(resolutions.length, 1);
     assert.deepEqual(resolutions[0].merge, { authToken: 'installation-token' });
+    assert.equal(resolutions[0].expectedHeadSha, 'before');
     assert.equal(resolutions[0].baseBranch, 'feature');
-    assert.equal(tokens, 1, 'one token serves both the resolver and the fetch');
+    assert.equal(tokens, 1, 'one token for the fetch');
 });

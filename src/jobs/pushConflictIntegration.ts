@@ -46,14 +46,9 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
     const remoteBranch = `origin/${branchName}`;
     correlatedLogger.info({ pullRequestNumber, branchName }, 'Push conflicted with commits pushed while the follow-up ran; merging them in and resolving conflicts with the agent');
     const githubToken = await options.getGithubToken();
-    const { resolveConflicts, prepareConflicts, dot } = await createAgentConflictResolver({
-        dotSameRepository: publication.isOriginalSameRepository, worktreeInfo: options.worktreeInfo, pullRequestNumber, repoOwner: options.repoOwner, repoName: options.repoName,
-        baseBranch: remoteBranch, headBranch: branchName, githubToken,
-        stateManager: options.stateManager, taskId: options.taskId, correlationId: options.correlationId,
-        correlatedLogger, redisClient: options.redisClient,
-    });
-    const git = dot ? createHooklessGit(worktreePath) : undefined;
-    const expectedHeadSha = git ? (await git.revparse(['HEAD'])).trim() : undefined;
+    const git = createHooklessGit(worktreePath);
+    const expectedHeadSha = (await git.revparse(['HEAD'])).trim();
+    let resolver: Awaited<ReturnType<typeof createAgentConflictResolver>> | undefined;
     let pinnedDestination: string | undefined;
     const outcome = await performConflictResolution({
         worktreePath,
@@ -63,15 +58,27 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         branchName,
         // The fetch of the moved branch runs with the installation token, like the merge-conflict job's.
         merge: { authToken: githubToken },
-        onMerged: git ? async context => {
+        onMerged: async context => {
+            // A clean merge needs no agent, even when the target is ineligible for Dot.
+            if (!context.conflictedFiles.length) return;
+            resolver = await createAgentConflictResolver({
+                dotSameRepository: publication.isOriginalSameRepository, worktreeInfo: options.worktreeInfo, pullRequestNumber,
+                repoOwner: options.repoOwner, repoName: options.repoName, baseBranch: remoteBranch, headBranch: branchName, githubToken,
+                stateManager: options.stateManager, taskId: options.taskId, correlationId: options.correlationId,
+                correlatedLogger, redisClient: options.redisClient,
+            });
+            if (!resolver.dot) return;
             // Refuse to reintroduce the original PR head if it was withdrawn.
             const original = publication.originalHeadSha;
             const mergeBase = await git.raw(['--no-replace-objects', 'merge-base', original, context.baseCommit]);
-            if (mergeBase.trim() !== original || context.conflictedFiles.length === 0) throw new DotMergePublicationRefusedError();
+            if (mergeBase.trim() !== original) throw new DotMergePublicationRefusedError();
             pinnedDestination = context.baseCommit;
-            prepareConflicts(context);
-        } : undefined,
-        resolveConflicts,
+            resolver.prepareConflicts(context);
+        },
+        resolveConflicts: context => {
+            if (!resolver) throw new Error('Missing resolver for push conflicts');
+            return resolver.resolveConflicts(context);
+        },
         author: AI_COMMIT_AUTHOR,
         commitMessage: ({ conflictedFiles }) => [
             `Merge ${remoteBranch} into ${branchName}`,
@@ -81,7 +88,7 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         ].join('\n'),
         // A rebase would replay the commits and drop the merge that proves the remote was incorporated.
         push: async ({ worktreePath: path, headSha }) => {
-            if (dot) {
+            if (resolver?.dot) {
                 if (!pinnedDestination) throw new DotMergePublicationRefusedError();
                 const pushed = await publication.pushPinnedDotMerge(path, pinnedDestination, headSha);
                 await options.checkpointCommit?.(headSha);
@@ -91,10 +98,10 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
             return publication.push(path, undefined, { rebaseOnNonFastForward: false });
         },
     }).catch(error => {
-        if (dot) throw new DotMergePublicationRefusedError();
+        if (resolver?.dot) throw new DotMergePublicationRefusedError();
         throw error;
     });
-    if (dot && outcome.status !== 'resolved') throw new DotMergePublicationRefusedError();
+    if (outcome.status === 'head_moved' || (resolver?.dot && outcome.status !== 'resolved')) throw new DotMergePublicationRefusedError();
     if (outcome.status === 'resolved' || outcome.status === 'clean') {
         correlatedLogger.info({ pullRequestNumber, branchName, commitHash: outcome.headSha, conflictedFiles: outcome.conflictedFiles },
             'Integrated the moved PR branch and pushed the follow-up');

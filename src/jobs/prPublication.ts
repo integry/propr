@@ -263,8 +263,9 @@ export class PullRequestPublication {
             return await this.pushOnce(worktreePath, completion, options);
         } catch (error) {
             const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
-            if (integrated) return integrated;
-            if (!options.salvage) throw error;
+            const refused = integrated instanceof DotMergePublicationRefusedError;
+            if (integrated && !refused) return integrated;
+            if (!options.salvage) throw refused ? integrated : error;
             const target = this.target;
             return salvageFailedPush({
                 taskId: options.salvage.taskId,
@@ -281,7 +282,11 @@ export class PullRequestPublication {
                     repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
                     refreshToken: async () => (await this.octokit.auth({ type: 'installation', refresh: true }) as { token: string }).token,
                     // pushOnce reads the installation token again and gets the refreshed one.
-                    retryPush: () => this.pushOnce(worktreePath, completion, options),
+                    retryPush: async () => {
+                        // HEAD may contain a refused Dot merge. Only rescue destinations are safe.
+                        if (refused) throw integrated;
+                        return this.pushOnce(worktreePath, completion, options);
+                    },
                 }),
             });
         }
@@ -298,7 +303,7 @@ export class PullRequestPublication {
             const result = await integrate(worktreePath);
             return result ? { rebased: false, commitHash: result.commitHash } : null;
         } catch (integrationError) {
-            if (integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
+            if (integrationError instanceof DotMergePublicationRefusedError) return integrationError;
             logger.warn({ worktreePath, error: (integrationError as Error).message }, 'Integrating the moved PR branch failed; falling back to push salvage');
             return null;
         }

@@ -735,3 +735,28 @@ test('other push failures, and conflicts the integrator cannot resolve, keep the
     await assert.rejects(publication.push(prepared.worktreeInfo.worktreePath, undefined, { integrateConflicts }), /automatic rebase failed/);
     assert.equal(integrations, 1);
 });
+
+test('a Dot refusal preserves HEAD on a rescue ref even when a normal retry would succeed', async () => {
+    const { DotMergePublicationRefusedError } = await import('../src/jobs/prPublication.js');
+    const publication = new PullRequestPublication({ auth: async () => ({ token }) } as never, ref, {
+        ...source, head: { ref: 'release', sha: baseSha, repo: { full_name: 'upstream/project' } },
+    });
+    const wt = path.join(root, 'dot-rescue');
+    git(root, 'clone', '-b', 'release', repoPath('upstream'), wt);
+    const head = await implement(wt);
+    finalPushError = rebaseConflict();
+    await assert.rejects(publication.push(wt, undefined, {
+        salvage: { taskId: 'dot-rescue' },
+        integrateConflicts: async () => {
+            finalPushError = undefined;
+            throw new DotMergePublicationRefusedError();
+        },
+    }), error => {
+        assert.ok(error instanceof pushSalvageExports.PushFailedError);
+        assert.equal(error.pushFailure.rung, 'rescue_ref');
+        assert.equal(git(repoPath('upstream'), 'rev-parse', error.pushFailure.rescueRef!), head);
+        return true;
+    });
+    assert.equal(calls.filter(call => call.operation === 'forkPush').length, 1);
+    assert.equal(git(repoPath('upstream'), 'rev-parse', 'release'), baseSha);
+});
