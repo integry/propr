@@ -1,5 +1,6 @@
 /* eslint-disable max-lines */
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import { after, afterEach, test, type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Request, Response as ExpressResponse } from 'express';
 import type { Agent, AgentConfig } from '@propr/core';
+import { symbols } from 'pino';
 import type { RedisClientType } from 'redis';
 import {
   PROPR_API_COMPATIBILITY,
@@ -724,6 +726,16 @@ test('/api/status serves stale measurements while one bounded refresh runs', asy
   assert.equal((refreshed.body().agents as Array<{ status: string }>)[0]?.status, 'disconnected');
 });
 
+async function enableStatusTimers(t: TestContext): Promise<void> {
+  configureStatusEnv();
+  // Pino unrefs its worker only after the startup flush. Mocking setTimeout
+  // during that flush can discard its retry on reset and keep the suite alive.
+  const { createCorrelatedLogger } = await import('@propr/core');
+  const stream = Reflect.get(createCorrelatedLogger('status-test'), symbols.streamSym);
+  if (stream.ready === false) await once(stream, 'ready');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+}
+
 // Drain the route's promise chain between ticks without depending on runner speed.
 async function assertStatusTimeout<T>(t: TestContext, request: Promise<T>, timeoutMs: number): Promise<T> {
   const pending = Symbol('pending');
@@ -736,8 +748,7 @@ async function assertStatusTimeout<T>(t: TestContext, request: Promise<T>, timeo
 }
 
 test('/api/status stops serving a stale measurement at the hard freshness bound', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  configureStatusEnv();
+  await enableStatusTimers(t);
   let currentTime = 1_000;
   let healthChecks = 0;
   const config = createAgentConfig();
@@ -929,8 +940,7 @@ test('/api/status runs independent config, health, indexing, and warning work co
 });
 
 test('/api/status does not initialize the execution registry and bounds failing probes', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  configureStatusEnv();
+  await enableStatusTimers(t);
   let registryInitializations = 0;
   const config = createAgentConfig();
   const routes = await createRoutes({
@@ -955,8 +965,7 @@ test('/api/status does not initialize the execution registry and bounds failing 
 });
 
 test('/api/status bounds an unavailable configuration read and reports unknown applicability', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  configureStatusEnv();
+  await enableStatusTimers(t);
   const routes = await createRoutes({
     redisClient: createRedisClient() as never,
     loadAgents: async () => new Promise<AgentConfig[]>(() => undefined),
@@ -1496,7 +1505,7 @@ test('/api/status maps indexing queue states', async () => {
 });
 
 test('/api/status preserves confirmed indexing failures when outcome metadata stalls', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await enableStatusTimers(t);
   for (const stalled of ['failed', 'completed'] as const) {
     const lookup = Promise.withResolvers<void>();
     const request = readStatus({
