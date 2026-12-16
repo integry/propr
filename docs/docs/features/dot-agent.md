@@ -23,6 +23,36 @@ Dot is a coding agent, not a runner. ProPR still selects and tracks the task, pr
 
 This integration does not install a connector or start a polling loop in the client. Where the client supports scheduled MCP access, configure it to claim only authorized ProPR work in your listed repositories; otherwise, call the worker tools when you want to pick up a task.
 
+## Exact checkout for implementation
+
+For an execute assignment, the Dot client may use its own authorized Git
+checkout at the stated commit. If that is not available, ProPR stages a
+private pointer to its existing task checkout automatically. No model or end
+user needs to copy a token or opt in per task.
+
+The worker client can download the pinned tree outside the model conversation
+with an empty `POST /api/mcp/dot/checkout/{id}` on the **same origin** as its
+configured MCP endpoint. Use its normal Dot worker `Authorization` header
+and set `X-ProPR-Dot-Repository` and `X-ProPR-Dot-Lease` from the assignment. Do
+not put a lease or bearer in a URL, prompt, or log. A successful response is
+an uncompressed tar stream with `X-ProPR-Dot-Commit` equal to the exact
+assignment commit (verify that before using it). Unpack only into a new,
+isolated directory. Record patches against the unmodified snapshot, not
+against a newer revision.
+
+The endpoint exports tracked file bytes from the assigned repository's pinned
+Git objects only. It never includes a Git credential, untracked files, Git
+metadata or history; ProPR can serve it without making a GitHub request.
+It does not grant access to dependency repositories. The worker's separate
+repository authorization still applies. The implementation path returns
+unavailable if the worktree changed, the worker lost its lease, the project
+was disabled, or the tree is unsupported (for example symlinks, submodules,
+credential-like paths, or more than 32 MiB/12,000 tracked files). In that
+case use the client's existing authorized checkout rather than broadening
+server permissions. This side channel requires a client that can download a
+binary response using its configured worker credential; it is not an extra
+model-callable MCP tool.
+
 ## Current limits
 
 This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Use a local agent for repositories with managed validation commands, hooks, setup scripts, cost caps or restricted networking; the Dot worker cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.

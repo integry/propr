@@ -259,6 +259,14 @@ export class DotAgentQueue {
         return row ? { ...toWork(row), lease, leaseExpiresAt: row.lease_expires_at! } : null;
     }
 
+    /** Exact checkout authorization, excluding analyses and every other worker lane. */
+    async checkoutPin(repository: string, holder: string, id: string, lease: string):
+        Promise<{ id: string; repository: string; baseSha: string; expiresAt: number } | null> {
+        const row = await this.fenced(repository, holder, { id, lease }, this.now()).where('kind', 'execute')
+            .first('id', 'repository', 'base_sha', 'work_expires_at');
+        return row?.base_sha ? { id: row.id, repository: row.repository, baseSha: row.base_sha, expiresAt: row.work_expires_at } : null;
+    }
+
     async heartbeat(repository: string, holder: string, id: string, lease: string): Promise<number | null> {
         const now = this.now();
         const [row] = await this.fenced(repository, holder, { id, lease }, now).update({

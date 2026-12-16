@@ -544,6 +544,8 @@ export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetectio
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
+export { DotCheckoutStore } from './agents/dot/DotCheckoutStore.js';
+export { makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
 export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';

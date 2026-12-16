@@ -19,6 +19,7 @@ import { accessPrincipal, mcpRequestId, recordMcpAccess, withMcpDispatch, withMc
 import { presentResultText } from './presentation.js';
 import { resolveMcpConfig, isMcpEnabledSync, getMcpScopeCeilingSync } from './configResolver.js';
 import { classifyError, toToolErrorResult } from './errorEnvelope.js';
+import { createDotCheckoutHandler } from './dotCheckout.js';
 import { authenticateDotWorker, serveDotWorkerRequest } from './dotWorker.js';
 import { PROPR_SKILL_URI, attachBundledSkill, bundledSkill } from './skills.js';
 
@@ -411,6 +412,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
       await serveMcpRequest({ principal, deps, catalog }, req, res);
     },
   );
+  app.post('/api/mcp/dot/checkout/:id', gate, createDotCheckoutHandler(services.db));
   app.all('/api/mcp', mcpJsonParser, endpoint);
   app.use('/api/mcp', (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) { next(error); return; }

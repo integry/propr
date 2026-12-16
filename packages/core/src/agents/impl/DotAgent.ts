@@ -15,6 +15,7 @@ import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js
 import { ExecutionAbortedError, getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
 import { DotAgentQueue, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
 import { readDotWorkerConfig } from '../dot/dotWorkerConfig.js';
+import { DotCheckoutStore } from '../dot/DotCheckoutStore.js';
 import { applyDotWorktreePatch, assertCleanDotWorktree, worktreeRevision } from '../dot/dotWorktreePatch.js';
 import type { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalyzeOptions, AnalysisResult } from '../types.js';
 
@@ -73,6 +74,7 @@ interface DotAgentDependencies {
     queue: Pick<DotAgentQueue, 'enqueue' | 'read' | 'cancel'>;
     workerConfigured(repository: string): boolean;
     now(): number;
+    checkout?: Pick<DotCheckoutStore, 'publish' | 'remove'>;
     stopCheck?: (taskId?: string) => DotStopCheck;
     assertPolicy?: (worktreePath?: string) => Promise<void>;
     wait(signal?: AbortSignal): Promise<void>;
@@ -92,6 +94,7 @@ export class DotAgent implements Agent {
         queue: new DotAgentQueue(db),
         workerConfigured: configured,
         now: Date.now,
+        checkout: new DotCheckoutStore(),
         stopCheck: createDotStopCheck,
         assertPolicy: assertSupportedDotPolicy,
         wait: signal => sleep(1_000, undefined, { signal }),
@@ -109,7 +112,18 @@ export class DotAgent implements Agent {
         return selected;
     }
 
-    private async dispatch(request: WorkRequest, model: string, stop: DotStopCheck, timeout = DEFAULT_TIMEOUT_MS): Promise<DotAgentWorkState> {
+    private async stageCheckout(request: WorkRequest, pin: { id: string; expiresAt: number }, checkoutPath?: string,
+        signal?: AbortSignal): Promise<void> {
+        const checkout = this.dependencies.checkout;
+        if (request.kind !== 'execute' || !request.baseSha || !checkoutPath || !checkout) return;
+        const deadline = AbortSignal.timeout(10_000);
+        // Missing snapshots do not prevent a worker from using separately authorized Git access.
+        await checkout.publish({ ...pin, repository: request.repository, baseSha: request.baseSha },
+            checkoutPath, signal ? AbortSignal.any([signal, deadline]) : deadline).catch(() => false);
+    }
+
+    private async dispatch(request: WorkRequest, model: string, stop: DotStopCheck,
+        { timeout = DEFAULT_TIMEOUT_MS, checkoutPath }: { timeout?: number; checkoutPath?: string } = {}): Promise<DotAgentWorkState> {
         if (!this.config.enabled || !this.dependencies.workerConfigured(request.repository)) {
             throw new Error('No Dot worker is configured for this repository.');
         }
@@ -117,9 +131,14 @@ export class DotAgent implements Agent {
         const signal = getExecutionOwnershipContext()?.signal;
         const expiresAt = this.dependencies.now() + Math.min(MAX_TIMEOUT_MS, Math.max(1000, timeout));
         await stop.check();
-        await this.dependencies.queue.enqueue({ ...request, model: model.replace(/^dot-/, ''), id, expiresAt });
         let received = false;
+        let enqueued = false;
+        const checkout = this.dependencies.checkout;
         try {
+            await this.stageCheckout(request, { id, expiresAt }, checkoutPath, signal);
+            await stop.check();
+            await this.dependencies.queue.enqueue({ ...request, model: model.replace(/^dot-/, ''), id, expiresAt });
+            enqueued = true;
             while (this.dependencies.now() < expiresAt) {
                 await stop.check();
                 const run = await this.dependencies.queue.read(id);
@@ -132,7 +151,8 @@ export class DotAgent implements Agent {
             }
             throw new Error('The Dot worker did not report a result before the deadline.');
         } finally {
-            if (!received) await this.dependencies.queue.cancel(id).catch(() => undefined);
+            if (enqueued && !received) await this.dependencies.queue.cancel(id).catch(() => undefined);
+            if (checkoutPath && checkout) await checkout.remove(id).catch(() => undefined);
         }
     }
 
@@ -187,7 +207,7 @@ export class DotAgent implements Agent {
             const run = await this.dispatch({
                 repository, kind: 'execute', baseSha, prompt: joinedPrompt,
                 taskId, issueNumber: issueRef.number > 0 ? issueRef.number : undefined, prNumber,
-            }, model, stop);
+            }, model, stop, { checkoutPath: worktreePath });
             const result = run.result!;
             const success = result.status === 'succeeded';
             await stop.check();
@@ -223,7 +243,7 @@ export class DotAgent implements Agent {
                 issueNumber: options.taskNumber && options.taskNumber > 0 ? options.taskNumber : undefined,
                 prNumber: options.prNumber, responseFormat: options.responseFormat,
                 baseSha: options.repositoryRevision ?? (options.readOnlyWorkspacePath ? worktreeRevision(options.readOnlyWorkspacePath) : undefined),
-            }, model, stop, options.timeoutMs);
+            }, model, stop, { timeout: options.timeoutMs });
             await stop.check();
             const result = run.result!;
             return { response: result.summary, success: result.status === 'succeeded', modelUsed: model, executionTimeMs: elapsed(),
