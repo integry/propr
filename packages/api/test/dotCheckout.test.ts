@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { after, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -111,9 +111,12 @@ test('export rejects archive bounds, credential paths, special entries, and wron
   assert.equal(expected.chunks.reduce((size, chunk) => size + chunk.length, 0), expected.size);
   await assert.rejects(makeDotCheckoutTar(worktree, pin.baseSha, signal, { ...generous, maxArchiveBytes: 2048 }), /export limit/);
   await assert.rejects(store.publish({ ...pin, baseSha: '0'.repeat(40) }, worktree, signal), /pinned assignment/);
-  for (const bad of ['.env', 'C:unsafe', 'tracked-link']) {
+  for (const bad of ['.env', '.git-credentials', 'nested/.Docker/Config.JSON', '.pypirc', '.kube/config', 'nested/Credentials.JSON', 'C:unsafe', 'tracked-link']) {
     if (bad === 'tracked-link') symlinkSync('notes.txt', join(clone, bad));
-    else writeFileSync(join(clone, bad), 'Synthetic fixture');
+    else {
+      mkdirSync(dirname(join(clone, bad)), { recursive: true });
+      writeFileSync(join(clone, bad), 'Synthetic fixture');
+    }
     git(clone, 'add', '--', bad);
     git(clone, 'commit', '-qm', 'Unsupported entry');
     await assert.rejects(makeDotCheckoutTar(worktree, git(clone, 'rev-parse', 'HEAD'), signal, generous),

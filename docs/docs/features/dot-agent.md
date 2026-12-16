@@ -41,8 +41,10 @@ isolated directory. Record patches against the unmodified snapshot, not
 against a newer revision.
 
 The endpoint exports tracked file bytes from the assigned repository's pinned
-Git objects only. It never includes a Git credential, untracked files, Git
-metadata or history; ProPR can serve it without making a GitHub request.
+Git objects only. It does not add Git authentication, injected configuration,
+untracked files, Git metadata or history. It refuses whole snapshots with
+recognized credential paths, but does not scan tracked file contents for
+secrets. ProPR serves it without making a GitHub request.
 It does not grant access to dependency repositories. The worker's separate
 repository authorization still applies. The implementation path returns
 unavailable if the worktree changed, the worker lost its lease, the project

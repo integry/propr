@@ -21,7 +21,7 @@ function readGit(cwd: string, args: string[], { maxBytes, signal, input }: { max
         const git = spawn('git', ['--no-optional-locks', '-c', `safe.directory=${cwd}`, '-c', 'core.hooksPath=/dev/null', ...args], {
             cwd, signal,
             env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-                GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' },
+                GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' },
             stdio: ['pipe', 'pipe', 'ignore'],
         });
         const chunks: Buffer[] = [];
@@ -63,8 +63,13 @@ function allowedSegment(segment: string): boolean {
     if (!segment || segment === '.' || segment === '..' || /[\\:]/.test(segment) || /[. ]$/.test(segment) ||
         [...segment].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) return false;
     if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment)) return false;
-    if (/^\.(?:git(?:modules)?|ssh|aws|netrc|npmrc)$/.test(lower) || /^\.env(?:$|\.(?!example$))/.test(lower)) return false;
-    return !/^(?:id_(?:rsa|dsa|ecdsa|ed25519)|.+\.(?:pem|p12|pfx|key))$/i.test(segment);
+    if (/^\.(?:git(?:modules|-credentials)?|ssh|aws|netrc|npmrc|pypirc)$/.test(lower) || /^\.env(?:$|\.(?!example$))/.test(lower)) return false;
+    return !/^(?:id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|.+\.(?:pem|p12|pfx|key))$/i.test(segment);
+}
+
+function allowedPath(path: string): boolean {
+    const segments = path.split('/');
+    return segments.every(allowedSegment) && !/(?:^|\/)(?:\.docker\/config\.json|\.kube\/config)(?:\/|$)/i.test(path);
 }
 
 function parseTree(raw: Buffer, limits: DotArchiveLimits): { entries: TreeEntry[]; tarSize: number; batchSize: number } {
@@ -77,7 +82,7 @@ function parseTree(raw: Buffer, limits: DotArchiveLimits): { entries: TreeEntry[
         if (!match) throw new Error('Dot checkout contains a non-regular file.');
         const [, mode, oid, encodedSize, path] = match;
         const size = Number(encodedSize);
-        if (!Number.isSafeInteger(size) || size < 0 || !path.split('/').every(allowedSegment)) {
+        if (!Number.isSafeInteger(size) || size < 0 || !allowedPath(path)) {
             throw new Error('Dot checkout contains an ineligible path or size.');
         }
         tarSize += BLOCK_BYTES + Math.ceil(size / BLOCK_BYTES) * BLOCK_BYTES;
