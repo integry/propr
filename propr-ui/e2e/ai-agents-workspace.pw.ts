@@ -218,3 +218,40 @@ for (const fixture of [
     await expect(composer).toHaveValue('Keep this playground draft while resizing');
   });
 }
+
+
+test('preserves one direct agent editor and its draft across the responsive breakpoint', async ({ page }) => {
+  const desktop = { width: 1200, height: 900 };
+  const mobile = { width: 390, height: 780 };
+  await page.setViewportSize(desktop);
+  await stubWorkspaceApis(page);
+  await page.goto('/ai-agents');
+
+  async function expectEditorDraft(title: string, value: string) {
+    await expect(page.locator('[role="dialog"]')).toHaveCount(1);
+    const dialog = page.getByRole('dialog', { name: title });
+    await expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const alias = dialog.getByLabel('ID / Alias');
+    await expect(alias).toHaveValue(value);
+    await expect(alias).toBeFocused();
+    return dialog;
+  }
+
+  await page.getByRole('button', { name: '+ Add Agent' }).click();
+  await page.getByRole('dialog', { name: 'Add new agent' }).getByLabel('ID / Alias').fill('desktop-draft');
+  await page.setViewportSize(mobile);
+  await expectEditorDraft('Add new agent', 'desktop-draft');
+  await (await expectEditorDraft('Add new agent', 'desktop-draft')).getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+  const configurationTab = page.getByRole('button', { name: 'Configuration', exact: true });
+  await expect(configurationTab).toBeFocused();
+  await configurationTab.click();
+  await page.getByRole('button', { name: 'More actions for Codex 1', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Edit agent' }).getByLabel('ID / Alias').fill('mobile-draft');
+  await page.setViewportSize(desktop);
+  await expectEditorDraft('Edit agent', 'mobile-draft');
+  await (await expectEditorDraft('Edit agent', 'mobile-draft')).getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Coding agents workspace' })).toBeFocused();
+});

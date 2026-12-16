@@ -1,13 +1,10 @@
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
-import React, { useState } from 'react';
+import React from 'react';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import Alert from './Alert';
-import AgentConfigModal from './AgentConfigModal';
 import AgentCard from './AgentCard';
-import AgentLoginModal from './AgentLoginModal';
-import type { PendingAgentCredential } from './AgentPastedCredentials';
-import { setAgentCredential } from '../../api/agentCredentialApi';
 import { useAgentHealth } from './useAgentHealth';
+import { useAgentListEditor, type CredentialMessage } from './useAgentListEditor';
 
 // --- Icons ---
 
@@ -34,7 +31,6 @@ interface AgentsListSectionProps {
   warning: string | null;
   onSaveAgents: (agents: AgentConfig[]) => Promise<AgentConfig[] | undefined>;
   showAddModal?: boolean;
-  editorActive?: boolean;
   onCloseAddModal?: () => void;
   onAddClick?: () => void;
   onSelectModel?: (agentId: string, modelId: string) => void;
@@ -43,8 +39,6 @@ interface AgentsListSectionProps {
   cliVersionStateFor?: (agentId: string) => AgentCliVersionState | undefined;
   cliVersionBecameReady?: ReadonlySet<string>;
 }
-
-type CredentialMessage = { type: 'success' | 'error'; text: string };
 
 function AgentListNotices({
   readOnly, error, warning, success, credentialMessage,
@@ -66,7 +60,12 @@ function AgentListNotices({
   );
 }
 
-const AgentsListSection: React.FC<AgentsListSectionProps> = ({
+type AgentListProps = Omit<AgentsListSectionProps, 'showAddModal' | 'onCloseAddModal' | 'agentHealth'> & {
+  agentHealth: ReturnType<typeof useAgentHealth>;
+  editor: ReturnType<typeof useAgentListEditor>;
+};
+
+export const AgentsList: React.FC<AgentListProps> = ({
   agents,
   loading,
   saving,
@@ -74,51 +73,17 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   success,
   warning,
   onSaveAgents,
-  showAddModal = false,
-  editorActive = true,
-  onCloseAddModal,
   onAddClick,
   onSelectModel,
   readOnly = false,
   agentHealth,
   cliVersionStateFor,
   cliVersionBecameReady,
+  editor,
 }) => {
   const runtimeData = useAgentExecutionCapabilities(!loading);
-  const [showModal, setShowModal] = useState(false);
-  const [addDismissed, setAddDismissed] = useState(false);
-  const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
-  const [editMode, setEditMode] = useState<'agent' | 'models' | 'discover'>('agent');
-  const [loginAgent, setLoginAgent] = useState<AgentConfig | null>(null);
-  const [credentialMessage, setCredentialMessage] = useState<CredentialMessage | null>(null);
-
-  const localHealth = useAgentHealth(agents, loading || readOnly || Boolean(agentHealth));
-  const { health, recheck } = agentHealth ?? localHealth;
-
-  const adding = showAddModal && editorActive && !readOnly && !addDismissed;
-
-  // Only the visible layout handles a header request for the portalled editor.
-  React.useEffect(() => {
-    if (!showAddModal) setAddDismissed(false);
-    if (adding) {
-      setEditingAgent(null);
-      setEditMode('agent');
-    }
-  }, [adding, showAddModal]);
-
-  const closeEditor = () => {
-    if (showAddModal) setAddDismissed(true);
-    setShowModal(false);
-    setEditingAgent(null);
-    onCloseAddModal?.();
-  };
-
-  const handleEditAgent = (agent: AgentConfig, mode: typeof editMode = 'agent') => {
-    setEditingAgent(agent);
-    setEditMode(mode);
-    setShowModal(true);
-  };
-
+  const { health, recheck } = agentHealth;
+  const { credentialMessage, handleEditAgent, setLoginAgent } = editor;
   const handleDeleteAgent = (agent: AgentConfig) => {
     if (confirm(`Are you sure you want to delete the agent "${agent.alias}"?`)) {
       const updatedAgents = agents.filter(a => a.id !== agent.id);
@@ -132,46 +97,6 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
     );
     onSaveAgents(updatedAgents);
   };
-
-  const handleSaveAgent = async (
-    agent: AgentConfig,
-    options?: { loginAfterSave: boolean; credential?: PendingAgentCredential },
-  ) => {
-    let updatedAgents: AgentConfig[];
-    const existingIndex = agents.findIndex(a => a.id === agent.id);
-
-    if (existingIndex >= 0) {
-      // Update existing agent
-      updatedAgents = [...agents];
-      updatedAgents[existingIndex] = agent;
-    } else {
-      // Add new agent
-      updatedAgents = [...agents, agent];
-    }
-
-    const savedAgents = await onSaveAgents(updatedAgents);
-    if (!savedAgents) return;
-    closeEditor();
-    setCredentialMessage(null);
-    if (options?.credential) {
-      try {
-        await setAgentCredential(agent.id, options.credential.kind, options.credential.value);
-        setCredentialMessage({ type: 'success', text: `Credential saved for ${agent.alias}.` });
-      } catch (credentialError) {
-        setCredentialMessage({ type: 'error', text: `The agent was saved, but its credential was not: ${(credentialError as Error).message}` });
-      }
-      recheck(agent.id);
-    }
-    if (options?.loginAfterSave) {
-      setLoginAgent(savedAgents.find(saved => saved.id === agent.id) ?? agent);
-    } else if (agent.type === 'pi' && existingIndex < 0) {
-      handleEditAgent(savedAgents.find(saved => saved.id === agent.id) ?? agent, 'discover');
-    }
-  };
-
-  const existingAliases = agents
-    .filter(a => !editingAgent || a.id !== editingAgent.id)
-    .map(a => a.alias);
 
   return (
     <div>
@@ -228,36 +153,18 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
         <p className="text-gray-600 mt-4">Saving agents...</p>
       )}
 
-      {editorActive && (showModal || adding) && (
-        <AgentConfigModal
-          agent={editingAgent}
-          modelsOnly={editMode !== 'agent'}
-          refreshPiModels={editMode === 'discover'}
-          existingAliases={existingAliases}
-          onClose={closeEditor}
-          onSave={handleSaveAgent}
-          onStoredCredentialRemoved={recheck}
-          saving={saving}
-        />
-      )}
-
-      {loginAgent && (
-        <AgentLoginModal
-          key={loginAgent.id}
-          agent={loginAgent}
-          onPiLoginSucceeded={() => {
-            setLoginAgent(null);
-            recheck(loginAgent.id, false);
-            handleEditAgent(agents.find(agent => agent.id === loginAgent.id) ?? loginAgent, 'discover');
-          }}
-          onClose={() => {
-            recheck(loginAgent.id, loginAgent.type !== 'pi');
-            setLoginAgent(null);
-          }}
-        />
-      )}
     </div>
   );
 };
 
-export default AgentsListSection;
+export default function AgentsListSection(props: AgentsListSectionProps) {
+  const localHealth = useAgentHealth(props.agents, props.loading || props.readOnly || Boolean(props.agentHealth));
+  const agentHealth = props.agentHealth ?? localHealth;
+  const editor = useAgentListEditor({ ...props, recheck: agentHealth.recheck });
+  return (
+    <>
+      <AgentsList {...props} agentHealth={agentHealth} editor={editor} />
+      {editor.dialogs}
+    </>
+  );
+}

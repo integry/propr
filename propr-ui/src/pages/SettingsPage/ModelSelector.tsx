@@ -236,7 +236,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {modelTable(rows, group.label)}
             </section>
           );
-        }) : modelTable(buildSelectableModels(agentType, [...availableModelIds, ...supportedModels])
+        }) : modelTable(buildSelectableModels(agentType, [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])])
           .map(model => renderModel(model, false, false)), 'Supported models')}
       </div>
     )}

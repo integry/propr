@@ -9,13 +9,14 @@ interface AgentConfigDialogProps {
   children: ReactNode;
   formId: string;
   onClose: () => void;
+  getReturnFocusFallback?: () => HTMLElement | null;
   saving?: boolean;
   submitDisabled: boolean;
   submitLabel: string;
 }
 
 export function AgentConfigDialog({
-  title, headerActions, children, formId, onClose, saving, submitDisabled, submitLabel,
+  title, headerActions, children, formId, onClose, getReturnFocusFallback, saving, submitDisabled, submitLabel,
 }: AgentConfigDialogProps) {
   const dialogTitleId = useId();
   const layerRef = useRef<HTMLDivElement>(null);
@@ -29,9 +30,10 @@ export function AgentConfigDialog({
     dialog.focus();
     return () => {
       restoreBackground();
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      if (opener instanceof HTMLElement && opener.isConnected && opener.getClientRects().length > 0) opener.focus();
+      else getReturnFocusFallback?.()?.focus();
     };
-  }, []);
+  }, [getReturnFocusFallback]);
 
   return createPortal(
     <div ref={layerRef} className="app-modal-layer fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-2 sm:p-4">

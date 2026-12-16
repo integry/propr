@@ -242,6 +242,29 @@ describe('AgentConfigModal', () => {
     expect(screen.queryByText('opencode-openai/gpt-5.5')).not.toBeInTheDocument();
   });
 
+  it('shows a saved default outside the catalog and supported models so it can be enabled', () => {
+    const onSave = vi.fn();
+    const legacy = 'historical-codex-variant';
+    render(<AgentConfigModal agent={{
+      id: 'legacy-codex', type: 'codex', alias: 'codex', enabled: true,
+      dockerImage: AGENT_DEFAULTS.codex.dockerImage, configPath: AGENT_DEFAULTS.codex.configPath,
+      supportedModels: [AGENT_MODELS.codex[0].id], defaultModel: legacy,
+    }} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const table = screen.getByRole('table', { name: 'Supported models' });
+    const row = within(table).getByRole('rowheader', { name: /Historical Codex Variant/i }).closest('tr')!;
+    const radio = within(row).getByRole('radio');
+    expect(radio).toBeChecked();
+    expect(radio).toBeDisabled();
+    fireEvent.click(within(row).getByRole('checkbox'));
+    expect(radio).toBeEnabled();
+    fireEvent.click(radio);
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultModel: legacy, supportedModels: [AGENT_MODELS.codex[0].id, legacy] }),
+      { loginAfterSave: false },
+    );
+  });
+
   it('saves a model-specific reasoning level for Codex agents', () => {
     const onSave = vi.fn();
     const model = AGENT_MODELS.codex[0];

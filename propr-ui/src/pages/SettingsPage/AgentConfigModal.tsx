@@ -41,6 +41,7 @@ interface AgentConfigModalProps {
   agent: AgentConfig | null;
   existingAliases: string[];
   onClose: () => void;
+  getReturnFocusFallback?: () => HTMLElement | null;
   onSave: (agent: AgentConfig, options?: { loginAfterSave: boolean; credential?: PendingAgentCredential }) => void;
   saving?: boolean;
   modelsOnly?: boolean;
@@ -87,7 +88,7 @@ function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent, existingAliases, onClose, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels,
+  agent, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels,
 }) => {
   const isEditing = agent !== null;
   const formId = useId();
@@ -309,6 +310,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       headerActions={!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />}
       formId={formId}
       onClose={onClose}
+      getReturnFocusFallback={getReturnFocusFallback}
       saving={saving}
       submitDisabled={Boolean(submitDisabled)}
       submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, credentialSetup, formData.type)}
