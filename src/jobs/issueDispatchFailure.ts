@@ -61,10 +61,15 @@ export async function handleDispatchFailure(
             jobId, issue: issueRef.number,
             ...(unknownAgent ? { agentAlias: error.alias } : { modelLabels: error.unresolvedTokens }),
         }, body);
-        await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
-            kind: 'agent-configuration', scope: 'dispatch',
-            fingerprint: unknownAgent ? error.alias : JSON.stringify(error.unresolvedTokens), body,
-        }, { log });
+        // Notice delivery must not turn a terminal dispatch rejection into a retry.
+        try {
+            await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
+                kind: 'agent-configuration', scope: 'dispatch',
+                fingerprint: unknownAgent ? error.alias : JSON.stringify(error.unresolvedTokens), body,
+            }, { log });
+        } catch (noticeError) {
+            log.warn({ jobId, issue: issueRef.number, err: noticeError }, 'Could not publish terminal dispatch notice');
+        }
         if (submission && !deps.persistMatrix) await deps.recordDispatchFailure(submission.id, body);
         throw new UnrecoverableError(body);
     }
