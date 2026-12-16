@@ -92,6 +92,27 @@ test('a token the service rejects (401 or 403) is refused with the reason, and t
   assert.doesNotMatch(await auditText(f), /check-sentinel/);
 });
 
+test('a refused token cannot mask the check result by matching a protocol key or status', async t => {
+  let status = 200;
+  const f = await providerFixture(t, 'hetzner-cloud', () => ({ status }));
+  await f.store.setConnection('1', 'hetzner-cloud', 'api-token', OLD_TOKEN, f.check);
+  const before = await sealedRows(f, 'hetzner-cloud');
+
+  for (const candidate of ['status', 'reason', 'refused', 'a', 'message']) {
+    status = status === 401 ? 403 : 401;
+    await assert.rejects(f.store.setConnection('1', 'hetzner-cloud', 'api-token', candidate, f.check), (error: unknown) => {
+      assert.ok(error instanceof PluginError);
+      assert.equal(error.status, 400);
+      assert.match(error.message, /was not saved/);
+      if (candidate === 'refused') assert.doesNotMatch(error.message, /refused/);
+      return true;
+    });
+    assert.equal(await f.store.connectionSecret('hetzner-cloud', 'api-token'), OLD_TOKEN);
+  }
+  assert.equal(f.http.requests.length, 6);
+  assert.deepEqual(await sealedRows(f, 'hetzner-cloud'), before);
+});
+
 test('an unreachable service, a server error or a check past its time limit stores the token unverified', async t => {
   let answer: Answer = 'unreachable';
   const f = await providerFixture(t, 'hetzner-cloud', () => answer);
