@@ -70,7 +70,7 @@ export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (r
 export async function serveDotWorkerRequest(worker: Worker, db: Knex, req: Request, res: Response): Promise<void> {
   const queue = new DotAgentQueue(db);
   const handler = createMcpHandler(() => buildDotWorkerServer(worker, queue, async repo =>
-    (await loadMonitoredReposRaw()).some(config => config.enabled && config.name.toLowerCase() === repo)),
+    (await loadMonitoredReposRaw({ fresh: true })).some(config => config.enabled && config.name.toLowerCase() === repo)),
   { legacy: 'stateless', maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
   try { await toNodeHandler(handler)(req, res, req.body); }
   finally { await handler.close(); }
