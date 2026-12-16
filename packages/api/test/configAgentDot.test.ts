@@ -26,7 +26,7 @@ test('accepts a disabled Dot agent without touching the CLI or image preparer', 
 
 test('rejects a runner, local credentials, CLI, or Codex model on Dot', async () => {
   const { prepareAgentsUpdate } = await import('../routes/configRoutesAgentsPreparation.js');
-  for (const override of [{ runtime: 'docker' }, { configPath: '~/.codex' }, { cliVersionType: 'default' },
+  for (const override of [{ runtime: 'docker' }, { configPath: '~/.codex' }, { configPath: 123 }, { cliVersionType: 'default' },
     { envVars: { TEST_ONLY: 'fixture' } }, { supportedModels: ['gpt-6.3-astra'] }]) {
     const result = await prepareAgentsUpdate([{ ...dot, ...override }]);
     assert.equal(result.status, 400, JSON.stringify(override));
