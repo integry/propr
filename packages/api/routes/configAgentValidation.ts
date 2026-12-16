@@ -73,9 +73,17 @@ function validateAgentBaseFields(agent: AgentConfig, normalizedAlias: string): s
   if (!ALIAS_REGEX.test(normalizedAlias)) return `Agent '${agent.id}' has invalid alias '${agent.alias}'. Must match pattern ^[a-z0-9-]+$`;
   if (typeof agent.enabled !== 'boolean') return `Agent '${agent.id}' missing required 'enabled' field`;
   if (agent.dockerImage !== undefined && typeof agent.dockerImage !== 'string') return `Agent '${agent.id}' has invalid 'dockerImage'. Must be a string`;
-  if (agent.type === 'dot' && (agent.runtime || agent.configPath || agent.dockerImage || agent.cliVersion || agent.cliVersionType || agent.cliVersionResolved || Object.keys(agent.envVars || {}).length)) return 'Dot does not support a runner, CLI, or local credentials';
-  if (agent.type === 'dot' && agent.configPath !== undefined && typeof agent.configPath !== 'string') return 'Dot does not accept a credential path';
-  if (agent.type !== 'dot' && (!agent.configPath || typeof agent.configPath !== 'string')) return `Agent '${agent.id}' missing required 'configPath' field`;
+  const pathError = agent.type === 'dot' ? null : validateLocalAgentPath(agent);
+  if (pathError) return pathError;
+  if (!Array.isArray(agent.supportedModels)) return `Agent '${agent.id}' missing required 'supportedModels' field`;
+  if (!agent.supportedModels.every(model => typeof model === 'string' && model.trim().length > 0)) {
+    return `Agent '${agent.id}' has invalid 'supportedModels'. Each supported model must be a non-empty string`;
+  }
+  return agent.type === 'dot' ? validateDotAgent(agent) : null;
+}
+
+function validateLocalAgentPath(agent: AgentConfig): string | null {
+  if (!agent.configPath || typeof agent.configPath !== 'string') return `Agent '${agent.id}' missing required 'configPath' field`;
   if (
     agent.configPath === MANAGED_AGENT_CREDENTIALS_PREFIX
     || agent.configPath?.startsWith(`${MANAGED_AGENT_CREDENTIALS_PREFIX}/`)
@@ -93,11 +101,13 @@ function validateAgentBaseFields(agent: AgentConfig, normalizedAlias: string): s
       return `Agent '${agent.id}' has an invalid ProPR-managed credential path`;
     }
   }
-  if (!Array.isArray(agent.supportedModels)) return `Agent '${agent.id}' missing required 'supportedModels' field`;
-  if (!agent.supportedModels.every(model => typeof model === 'string' && model.trim().length > 0)) {
-    return `Agent '${agent.id}' has invalid 'supportedModels'. Each supported model must be a non-empty string`;
-  }
-  if (agent.type === 'dot' && (agent.supportedModels.length !== 1 || agent.supportedModels[0] !== DOT_MODEL_ID || (agent.defaultModel && agent.defaultModel !== agent.supportedModels[0]))) return 'Dot requires its GPT-6.3 Astra model';
+  return null;
+}
+
+function validateDotAgent(agent: AgentConfig): string | null {
+  if ((agent.runtime || agent.configPath || agent.dockerImage || agent.cliVersion || agent.cliVersionType || agent.cliVersionResolved || Object.keys(agent.envVars || {}).length)) return 'Dot does not support a runner, CLI, or local credentials';
+  if (agent.configPath !== undefined && typeof agent.configPath !== 'string') return 'Dot does not accept a credential path';
+  if ((agent.supportedModels.length !== 1 || agent.supportedModels[0] !== DOT_MODEL_ID || (agent.defaultModel && agent.defaultModel !== agent.supportedModels[0]))) return 'Dot requires its GPT-6.3 Astra model';
   return null;
 }
 

@@ -192,6 +192,10 @@ export function createAgentHealthCheck(dependencies: {
         ? { agentId, status: 'ready', detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
         : { agentId, status: 'error', errorCode: 'runtime_unavailable', error: 'Configure a trusted Dot worker to execute assignments.' };
     }
+    return checkLocalOrRemote(agentId, config, fresh);
+  }
+
+  async function checkLocalOrRemote(agentId: string, config: AgentConfig, fresh: boolean): Promise<AgentHealthResult | undefined> {
     const remote = await remoteCheck(config, fresh);
     if (remote) return currentRemoteResult(config, fresh, remote);
     const key = JSON.stringify(config);
