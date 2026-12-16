@@ -17,6 +17,9 @@
     "@electron/packager": "20.3.0",
     "@electron/rebuild": "4.2.0",
     "braces": "$braces",
+    "bullmq": {
+      "semver": "$semver"
+    },
     "engine.io-client": {
       "ws": "^8.23.1"
     },
@@ -195,7 +198,7 @@
     "eslint": "^9.39.1",
     "globals": "^16.3.0",
     "ioredis-mock": "^8.13.1",
-    "semver": "^7.7.3",
+    "semver": "^7.8.6",
     "tsx": "^4.21.0",
     "turndown": "^7.2.2",
     "typescript": "^5.9.3",
