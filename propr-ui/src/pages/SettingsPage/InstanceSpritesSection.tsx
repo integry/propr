@@ -88,31 +88,45 @@ function SpriteCapacityForm({ capacity, onSave }: { capacity: SpriteCapacity; on
   );
 }
 
+/** The two Sprites versions, and when each is the right choice. */
+const SPRITE_VERSIONS: ReadonlyArray<{ value: 1 | 2; label: string; hint: string }> = [
+  { value: 1, label: 'Sprites 1', hint: 'Your Fly organization still creates new Sprites on Sprites 1. The default.' },
+  { value: 2, label: 'Sprites 2', hint: 'Your Fly organization creates new Sprites on Sprites 2 (switched in Fly). Larger result files, up to 256 MiB each.' },
+];
+
 function SpriteVersionForm({ version, disabled, saving, onSave }: {
   version: 1 | 2; disabled: boolean; saving: boolean; onSave: (value: 1 | 2) => Promise<void>;
 }) {
   const [draftVersion, setDraftVersion] = useState(version);
   return (
-    <fieldset className="space-y-2" disabled={disabled}>
-      <div className="flex flex-wrap items-end gap-3">
-        <label className="flex flex-col gap-1 font-medium text-slate-900">
-          Sprites version
-          <select value={draftVersion} aria-describedby="sprites-version-note"
-            onChange={event => setDraftVersion(event.target.value === '2' ? 2 : 1)}
-            className="rounded border border-slate-300 px-3 py-2">
-            <option value="1">Sprites 1</option>
-            <option value="2">Sprites 2</option>
-          </select>
-        </label>
+    <fieldset className="space-y-2" disabled={disabled} aria-describedby="sprites-version-note">
+      <legend className="font-medium text-slate-900">Sprites version</legend>
+      <p id="sprites-version-note" className="text-slate-600">
+        Fly creates new Sprites on Sprites 1 or Sprites 2, as your Fly organization’s default says. Pick the same version here:
+        ProPR talks to each one differently, and a run on the other version fails instead of starting.
+      </p>
+      <div className="space-y-2">
+        {SPRITE_VERSIONS.map(option => (
+          <label key={option.value} className="flex cursor-pointer items-start gap-2 rounded border border-slate-200 px-3 py-2 has-[:checked]:border-teal-600 has-[:checked]:bg-teal-50/40">
+            <input type="radio" name="sprites-version" value={option.value} checked={draftVersion === option.value}
+              onChange={() => setDraftVersion(option.value)} className="mt-1" />
+            <span>
+              <span className="font-medium text-slate-900">{option.label}</span>
+              {option.value === version && <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">in use</span>}
+              <span className="block text-slate-600">{option.hint}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
         <button type="button" className={`${button} border-slate-300 text-slate-700 hover:bg-slate-50`}
           disabled={draftVersion === version} onClick={() => void onSave(draftVersion)}>
           {saving ? 'Saving…' : 'Save version'}
         </button>
+        <span className="text-slate-500">
+          Applies to new runs and logins. Doesn’t change Fly’s default or move existing Sprites; active runs finish on their version.
+        </span>
       </div>
-      <p id="sprites-version-note" className="text-slate-600">
-        Currently using Sprites {version} for new runs and logins. Match the default for new Sprites in your Fly organization.
-        Saving here doesn’t change that default or migrate existing Sprites. Active runs finish on their original version.
-      </p>
     </fieldset>
   );
 }
