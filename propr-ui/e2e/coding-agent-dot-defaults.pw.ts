@@ -11,8 +11,10 @@ for (const width of [1440, 320]) {
     await mockConfiguration(page, [], (route, { pathname }) => {
       if (pathname !== '/api/config/agents') return;
       if (route.request().method() === 'POST') {
-        agents = route.request().postDataJSON().agents;
-        submissions.push(agents[0]);
+        const requested: AgentConfig[] = route.request().postDataJSON().agents;
+        submissions.push(requested[0]);
+        agents = requested.map(({ dotSubagentDefaults, ...agent }) => Object.keys(dotSubagentDefaults ?? {}).length
+          ? { ...agent, dotSubagentDefaults } : agent);
       }
       return route.fulfill({ json: { agents } });
     });
@@ -61,7 +63,8 @@ for (const width of [1440, 320]) {
     await savedEffort.selectOption('');
     await editor.getByRole('button', { name: 'Save Changes' }).click();
     await expect.poll(() => submissions.length).toBe(2);
-    expect(submissions[1]).not.toHaveProperty('dotSubagentDefaults');
+    expect(submissions[1].dotSubagentDefaults).toEqual({});
+    expect(agents[0]).not.toHaveProperty('dotSubagentDefaults');
     expect(submissions[1].defaultModel).toBe(primary);
   });
 }

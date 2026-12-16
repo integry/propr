@@ -193,6 +193,10 @@ interface SingleSelectModeProps {
   fullWidth?: boolean;
 }
 
+function getCatalogAgentType(agents: InstanceCatalogAgent[], alias: string | null) {
+  return agents.find(agent => agent.alias === alias)?.type;
+}
+
 export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
   compact,
   disabled,
@@ -224,6 +228,8 @@ export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
           {logoProvider && (
             <ProviderLogo
               provider={logoProvider}
+              agentType={getCatalogAgentType(enabledAgents, selectedAgent)}
+              modelId={selectedModel}
               className={compact ? "w-3 h-3" : "w-4 h-4"}
             />
           )}

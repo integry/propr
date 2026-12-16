@@ -6,7 +6,7 @@ import {
   getManagedAgentConfigPath,
   isAgentLoginSupported, isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
-  type AgentExecutionCapabilities, type ReasoningLevel,
+  type ReasoningLevel,
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';

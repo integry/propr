@@ -49,6 +49,8 @@ const modelDisplayName = (modelId: string) => formatModelName(modelId);
 interface ModelMenuOption {
   value: string;
   agent: string | null;
+  modelId?: string;
+  agentType?: string;
   label: string;
   secondary?: string;
 }
@@ -61,7 +63,7 @@ const buildDefaultOption = (planDefault: string | null | undefined, instanceDefa
   return {
     name,
     resolved,
-    option: { value: '', agent: parts?.agent ?? null, label: name ? `${name} (Default)` : 'Configured Default', secondary: parts?.agent ?? undefined },
+    option: { value: '', agent: parts?.agent ?? null, modelId: parts?.model, label: name ? `${name} (Default)` : 'Configured Default', secondary: parts?.agent ?? undefined },
   };
 };
 
@@ -93,6 +95,8 @@ const buildModelOptions = (defaultOption: ModelMenuOption, enabledAgents: Return
     (agent.supportedModels || []).map(modelId => ({
       value: `${agent.alias}:${modelId}`,
       agent: agent.alias,
+      agentType: agent.type,
+      modelId,
       label: modelDisplayName(modelId),
       secondary: agent.alias,
     }))
@@ -131,7 +135,7 @@ const ModelMenuOptions: React.FC<{
           className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs focus:outline-none focus:bg-slate-100 hover:bg-slate-50 ${isSelected ? 'font-medium text-slate-900' : 'text-slate-700'}`}
         >
           <Check className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-teal-600' : 'invisible'}`} aria-hidden="true" />
-          {option.agent && <ProviderLogo provider={option.agent} className="w-3.5 h-3.5 flex-shrink-0" />}
+          {option.agent && <ProviderLogo provider={option.agent} agentType={option.agentType} modelId={option.modelId} className="w-3.5 h-3.5 flex-shrink-0" />}
           <span className="whitespace-nowrap">{option.label}</span>
           {option.secondary && <span className="ml-auto pl-4 font-mono text-[11px] text-slate-400">{option.secondary}</span>}
         </button>
@@ -139,6 +143,19 @@ const ModelMenuOptions: React.FC<{
     })}
   </>
 );
+
+function PlannerModelTriggerLogo({ selectedParts, defaultOption, enabledAgents, disabled }: {
+  selectedParts: ReturnType<typeof splitModelValue> | null;
+  defaultOption: ModelMenuOption;
+  enabledAgents: ReturnType<typeof useAgentsLoader>;
+  disabled: boolean;
+}) {
+  const agent = selectedParts ? selectedParts.agent : defaultOption.agent;
+  if (!agent) return null;
+  const agentType = enabledAgents.find(candidate => candidate.alias === agent)?.type;
+  return <ProviderLogo provider={agent} agentType={agentType} modelId={selectedParts?.model ?? defaultOption.modelId}
+    className={`w-4 h-4 flex-shrink-0 ${disabled ? 'opacity-40 grayscale' : ''}`} />;
+}
 
 /**
  * Plan generation / refinement model picker. The "use the default" choice always names the
@@ -176,7 +193,6 @@ export const ModelSelector: React.FC<{
   // Picking the default model explicitly still reads as the default row.
   const selectedValue = toSelectedValue(generationModel, resolvedDefault);
   const selectedParts = selectedValue ? splitModelValue(selectedValue) : null;
-  const buttonAgent = selectedParts ? selectedParts.agent : defaultOption.agent;
   const layout = fullWidth ? FULL_WIDTH_LAYOUT : INLINE_LAYOUT;
   const buttonLabel = getButtonLabel(selectedParts?.model ?? null, defaultName, !defaultModel && instanceDefaultModel === undefined);
 
@@ -228,9 +244,7 @@ export const ModelSelector: React.FC<{
           data-testid="planner-model-selector"
           className={`inline-flex w-full min-w-0 items-center gap-1.5 rounded-md border py-1 pl-2 pr-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 transition-colors ${disabled ? 'bg-gray-100 border-gray-200 text-gray-400 cursor-not-allowed' : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300 cursor-pointer'}`}
         >
-          {buttonAgent && (
-            <ProviderLogo provider={buttonAgent} className={`w-4 h-4 flex-shrink-0 ${disabled ? 'opacity-40 grayscale' : ''}`} />
-          )}
+          <PlannerModelTriggerLogo {...{ selectedParts, defaultOption, enabledAgents, disabled }} />
           <span className={wrapLabel ? 'min-w-0 text-left [overflow-wrap:anywhere]' : 'truncate'}>{buttonLabel}</span>
           <ChevronDown className={`ml-auto w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0 ${disabled ? 'text-gray-300' : 'text-gray-400'}`} />
         </button>

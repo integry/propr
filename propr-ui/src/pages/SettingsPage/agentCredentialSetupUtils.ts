@@ -1,4 +1,4 @@
-import { normalizeDotSubagentDefaults, validateDotSubagentModel } from './dotSubagentDefaults';
+import { submittedDotSubagentDefaults, validateDotSubagentModel } from './dotSubagentDefaults';
 import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
@@ -86,7 +86,7 @@ export function buildAgentConfig(formData: AgentFormData): AgentConfig {
   return {
     ...formData,
     id: formData.id || crypto.randomUUID(),
-    dotSubagentDefaults: normalizeDotSubagentDefaults(formData),
+    dotSubagentDefaults: submittedDotSubagentDefaults(formData),
     modelCustomLabels: Object.keys(modelCustomLabels).length > 0 ? modelCustomLabels : undefined,
     modelReasoningLevels: Object.keys(modelReasoningLevels).length > 0 ? modelReasoningLevels : undefined,
     envVars: Object.keys(envVars).length > 0 ? envVars : undefined,

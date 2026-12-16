@@ -28,6 +28,9 @@ describe('Dot defaults are not ordinary agent model settings', () => {
       .toEqual({ model: 'test-model' });
     expect(buildAgentConfig({ ...draft, type: 'dot', dotSubagentDefaults: { model: '  ', reasoningEffort: 'max' } }).dotSubagentDefaults)
       .toEqual({ reasoningEffort: 'max' });
+    expect(buildAgentConfig({ ...draft, type: 'dot', dotSubagentDefaults: { model: '', reasoningEffort: undefined } }).dotSubagentDefaults)
+      .toEqual({});
+    expect(buildAgentConfig({ ...draft, type: 'dot' }).dotSubagentDefaults).toBeUndefined();
     expect(buildAgentConfig({ ...draft, dotSubagentDefaults: { model: 'another-model' } }).dotSubagentDefaults).toBeUndefined();
   });
 });

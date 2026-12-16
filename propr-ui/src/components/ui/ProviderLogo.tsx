@@ -3,7 +3,9 @@ import { Bot } from 'lucide-react';
 
 interface ProviderLogoProps {
   provider?: string;
-  modelId?: string;
+  /** Prefer the catalog agent type over model identity and an arbitrary alias. */
+  agentType?: string;
+  modelId?: string | null;
   className?: string;
 }
 
@@ -19,14 +21,15 @@ function DotLogo({ className }: { className: string }) {
   );
 }
 
-function usesDotLogo(provider: string, modelId?: string) {
+function usesDotLogo(provider: string, modelId?: string | null, agentType?: string) {
+  if (agentType) return agentType === 'dot';
   if (modelId) return modelId.toLowerCase().startsWith('dot-');
   return provider === 'dot' || provider.startsWith('dot-gpt-');
 }
 
-export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, modelId, className = "w-4 h-4" }) => {
+export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, modelId, agentType, className = "w-4 h-4" }) => {
   const normalized = provider?.toLowerCase() || '';
-  if (usesDotLogo(normalized, modelId)) return <DotLogo className={className} />;
+  if (usesDotLogo(normalized, modelId, agentType)) return <DotLogo className={className} />;
 
   if (/^grok(?:-|$)/.test(normalized)) {
     // Grok Icon
