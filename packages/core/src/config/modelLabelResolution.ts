@@ -317,13 +317,13 @@ export class UnknownAgentAliasError extends Error {
  * @param options - Require configured agents for issue labels or exact model IDs/aliases for pinned roles.
  * @returns Object with agentAlias and model
  */
-async function resolveLlmLabel(label: string, options?: {
+async function resolveLlmLabel(label: string, options: {
     requireConfiguredAgent?: boolean;
     requireModelMatch?: boolean;
     /** Explicit slash reviews must not dispatch a known Vibe model the account did not select. */
     requireSelectedVibeModel?: boolean;
-}): Promise<LlmLabelResolution> {
-    if (options?.requireConfiguredAgent
+} = {}): Promise<LlmLabelResolution> {
+    if (options.requireConfiguredAgent
         && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
         && (await loadSyntheticAgents()).length === 0) {
         throw new UnknownAgentAliasError(label.split(':', 1)[0]);
@@ -334,7 +334,7 @@ async function resolveLlmLabel(label: string, options?: {
     // A strict alias:model pin names one account, even when OpenCode would
     // also recognize the entire label as a bare model route. A colon after
     // a provider path (provider/model:free) is part of the model ID instead.
-    const pin = options?.requireModelMatch && /^([^:/~]+):/.exec(label);
+    const pin = options.requireModelMatch && /^([^:/~]+):/.exec(label);
     if (pin) {
         const agentAlias = pin[1];
         const agent = registry.getAgentByAlias(agentAlias);
@@ -343,8 +343,8 @@ async function resolveLlmLabel(label: string, options?: {
         return match ?? { agentAlias, model: '' };
     }
 
-    const resolved = resolveRegistryLabel(label, registry, options?.requireModelMatch, options?.requireSelectedVibeModel);
-    if (options?.requireSelectedVibeModel && isUnavailableVibeModel(resolved, registry)) {
+    const resolved = resolveRegistryLabel(label, registry, options.requireModelMatch, options.requireSelectedVibeModel);
+    if (options.requireSelectedVibeModel && isUnavailableVibeModel(resolved, registry)) {
         throw new ReviewModelResolutionError([label]);
     }
     return resolved;
@@ -357,53 +357,22 @@ function resolveRegistryLabel(
     requireSelectedVibeModel = false,
 ): LlmLabelResolution {
     const agents = registry.getAllAgents();
-    const supportedModelMatch = resolveBySupportedModelId(label, agents);
-    if (supportedModelMatch) {
-        return supportedModelMatch;
-    }
+    const exactMatch = resolveBySupportedModelId(label, agents)
+        ?? resolveExplicitAgentModelLabel(label, agents, requireSelectedVibeModel);
+    if (exactMatch) return exactMatch;
 
-    // Handle explicit "agentAlias:modelId" format (used by settings UI for pr_review_model)
-    const explicitLabelMatch = resolveExplicitAgentModelLabel(label, agents, requireSelectedVibeModel);
-    if (explicitLabelMatch) {
-        return explicitLabelMatch;
-    }
-    if (label.includes('~')) {
-        const defaultAgent = registry.getDefaultAgent();
-        return { agentAlias: defaultAgent?.config.alias || 'default', model: label };
-    }
-
-    const lowerLabel = label.toLowerCase();
-    const fullLabel = `llm-${lowerLabel}`;
-
-    // Built-in GitHub labels take precedence over Vibe account labels.
-    const pinnedModel = resolveByGithubLabel(fullLabel, agents) ?? resolveVibeAccountLabel(lowerLabel, agents);
-    if (pinnedModel) return pinnedModel;
-
-    // Check generated "agentType-modelAlias" labels even when the configured
-    // agent alias is different from the built-in type name.
-    const agentTypePrefixMatch = resolveByAgentTypePrefix(label, agents, requireModelMatch);
-    if (agentTypePrefixMatch) {
-        return agentTypePrefixMatch;
-    }
-
-    const agentAliasMatch = resolveAgentAliasLabel(lowerLabel, agents);
-    if (agentAliasMatch) {
-        return agentAliasMatch;
-    }
-
-    const agentPrefixMatch = resolveAgentPrefixedLabel(label, lowerLabel, agents, requireModelMatch);
-    if (agentPrefixMatch) {
-        return agentPrefixMatch;
-    }
-
-    const staticAliasMatch = resolveStaticModelAliasLabel(lowerLabel, agents);
-    if (staticAliasMatch) {
-        return staticAliasMatch;
-    }
-
-    const knownAliasMatch = resolveKnownModelAliasLabel(label, agents);
-    if (knownAliasMatch) {
-        return knownAliasMatch;
+    // Unresolved dynamic labels must not fall through to alias matching.
+    if (!label.includes('~')) {
+        const lowerLabel = label.toLowerCase();
+        // Built-in GitHub labels take precedence over Vibe account labels.
+        const match = resolveByGithubLabel(`llm-${lowerLabel}`, agents)
+            ?? resolveVibeAccountLabel(lowerLabel, agents)
+            ?? resolveByAgentTypePrefix(label, agents, requireModelMatch)
+            ?? resolveAgentAliasLabel(lowerLabel, agents)
+            ?? resolveAgentPrefixedLabel(label, lowerLabel, agents, requireModelMatch)
+            ?? resolveStaticModelAliasLabel(lowerLabel, agents)
+            ?? resolveKnownModelAliasLabel(label, agents);
+        if (match) return match;
     }
 
     const defaultAgent = registry.getDefaultAgent();
