@@ -20,7 +20,8 @@ function DotLogo({ className }: { className: string }) {
 }
 
 function usesDotLogo(provider: string, modelId?: string) {
-  return /^dot(?:-|$)/.test(provider) || modelId?.toLowerCase().startsWith('dot-');
+  if (modelId) return modelId.toLowerCase().startsWith('dot-');
+  return provider === 'dot' || provider.startsWith('dot-gpt-');
 }
 
 export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, modelId, className = "w-4 h-4" }) => {

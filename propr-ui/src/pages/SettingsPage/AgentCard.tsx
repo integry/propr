@@ -201,12 +201,15 @@ function getPiHealthCredentials(agent: AgentConfig, health?: AgentHealthState) {
   return health?.credentials;
 }
 
-function readyAgentStatus(health: AgentHealthState & { status: 'ready' | 'preparing' | 'disabled' | 'error' }) {
-  if (health.dotSetupStatus === 'configured') return { label: 'Configured', title: health.detail };
+function readyAgentStatus(health: Exclude<AgentHealthState, { status: 'checking' }>, type: AgentConfig['type']) {
+  if (type === 'dot') return {
+    label: 'Configured',
+    title: health.detail || 'Dot worker configured. ProPR checks the connection when a task is claimed.',
+  };
   return { label: 'Ready', title: health.detail ? `Ready on ${health.detail}` : `Checked with ${formatModelName(health.model || '')}` };
 }
 
-const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState }> = ({ enabled, health }) => {
+const AgentHeaderStatus: React.FC<{ enabled: boolean; type: AgentConfig['type']; health?: AgentHealthState }> = ({ enabled, type, health }) => {
   if (!enabled || health?.status === 'disabled') return (
     <span role="status" className="inline-flex items-center gap-1 text-[11px] text-slate-400">
       <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full border border-slate-400" />
@@ -214,7 +217,7 @@ const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState 
     </span>
   );
   if (health?.status !== 'ready' && health?.status !== 'checking') return null;
-  const ready = health.status === 'ready' ? readyAgentStatus(health) : undefined;
+  const ready = health.status === 'ready' ? readyAgentStatus(health, type) : undefined;
   return (
     <span role="status" title={ready?.title ?? 'Checking agent…'} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-500">
       <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${ready ? 'bg-emerald-500' : 'animate-pulse bg-slate-400'}`} />
@@ -386,7 +389,7 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
           {agent.configPath}
         </code>}
         <div className="coding-agent-status min-w-0">
-          <AgentHeaderStatus enabled={agent.enabled} health={health} />
+          <AgentHeaderStatus enabled={agent.enabled} type={agent.type} health={health} />
         </div>
       </div>
 

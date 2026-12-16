@@ -66,33 +66,34 @@ for (const width of [1440, 320]) {
   });
 }
 
-test('Dot explains missing registration and distinguishes configured from a live connection', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const dot: AgentConfig = {
-    id: 'dot-test', type: 'dot', alias: 'external-worker', enabled: true, configPath: '', dockerImage: '',
-    supportedModels: [primary], defaultModel: primary,
-  };
-  await mockConfiguration(page, [dot], (route, { pathname, searchParams }) => {
-    if (pathname !== '/api/agents/dot-test/health') return;
-    return route.fulfill({ json: searchParams.get('fresh') === 'true'
-      ? { agentId: dot.id, status: 'ready', dotSetupStatus: 'configured', detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
-      : { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' } });
+for (const legacyHealth of [false, true]) {
+  test(`Dot distinguishes configured from a live connection (${legacyHealth ? 'legacy' : 'typed'} health)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const dot: AgentConfig = {
+      id: 'dot-test', type: 'dot', alias: 'external-worker', enabled: true, configPath: '', dockerImage: '',
+      supportedModels: [primary], defaultModel: primary,
+    };
+    await mockConfiguration(page, [dot], (route, { pathname, searchParams }) => {
+      if (pathname !== '/api/agents/dot-test/health') return;
+      return route.fulfill({ json: searchParams.get('fresh') === 'true'
+        ? { agentId: dot.id, status: 'ready', ...(legacyHealth ? {} : { dotSetupStatus: 'configured' }), detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
+        : { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' } });
+    });
+    await page.goto('/ai-agents');
+    const workspace = page.getByTestId('ai-agents-configuration-pane');
+    await expect(workspace.getByText('Dot worker setup required')).toBeVisible();
+    await expect(workspace.getByText(/Enable this instance’s MCP endpoint over HTTPS/)).toBeVisible();
+    await expect(workspace.getByText(/Register a trusted Dot worker/)).toBeVisible();
+    await expect(workspace.getByText('/api/mcp', { exact: true })).toBeVisible();
+    await expect(workspace.getByRole('link', { name: 'Dot worker setup guide' })).toHaveAttribute('href', 'https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once');
+    await expect(workspace.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
+    await workspace.getByRole('button', { name: 'Check again' }).click();
+    await expect(workspace.getByText('Configured', { exact: true })).toBeVisible();
+    await expect(workspace.getByText('Configured', { exact: true })).toHaveAttribute('title', /checks the connection when a task is claimed/);
+    await expect(workspace.getByText('Dot worker setup required')).toBeHidden();
+    const search = page.getByRole('combobox', { name: 'Search and add models to compare' });
+    await search.fill('external-worker');
+    const pickerOption = page.getByRole('option', { name: /GPT-6.3 Astra.*external-worker/i });
+    await expect(pickerOption.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
   });
-  await page.goto('/ai-agents');
-  const workspace = page.getByTestId('ai-agents-configuration-pane');
-  await expect(workspace.getByText('Dot worker setup required')).toBeVisible();
-  await expect(workspace.getByText(/Enable this instance’s MCP endpoint over HTTPS/)).toBeVisible();
-  await expect(workspace.getByText(/Register a trusted Dot worker/)).toBeVisible();
-  await expect(workspace.getByText('/api/mcp', { exact: true })).toBeVisible();
-  await expect(workspace.getByRole('link', { name: 'Dot worker setup guide' })).toHaveAttribute('href', 'https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once');
-  await expect(workspace.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
-  await workspace.getByRole('button', { name: 'Check again' }).click();
-  await expect(workspace.getByText('Configured', { exact: true })).toBeVisible();
-  await expect(workspace.getByText('Configured', { exact: true })).toHaveAttribute('title', /checks the connection when a task is claimed/);
-  await expect(workspace.getByText('Dot worker setup required')).toBeHidden();
-  const search = page.getByRole('combobox', { name: 'Search and add models to compare' });
-  await search.fill('external-worker');
-  const pickerOption = page.getByRole('option', { name: /GPT-6.3 Astra.*external-worker/i });
-  await expect(pickerOption.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
-
-});
+}
