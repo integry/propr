@@ -7,10 +7,10 @@
  */
 import type { Knex } from 'knex';
 import {
-  RunnerStatusService, loadAgentRunnerDefinitions, saveAgentRunnerDefinitions, remoteRunnerConnected,
+  RunnerStatusService, remoteRunnerConnected,
   type RunnerStatusDeps,
 } from '@propr/core';
-import type { AgentRunnerDefinition, RunnerLoad } from '@propr/shared';
+import type { RunnerLoad } from '@propr/shared';
 
 export const CONFIG_EVENT_CHANNEL = 'system:config:events';
 
@@ -46,11 +46,8 @@ export function createRunnerOperations({ database, publishConfigUpdate, override
     database,
     load: id => latestRunnerLoad(id),
     connected: id => remoteRunnerConnected(id),
-    saveDefinitions: async (runners: AgentRunnerDefinition[]) => {
-      const saved = await saveAgentRunnerDefinitions(runners);
-      await loadAgentRunnerDefinitions();
+    afterDefinitionsChanged: async () => {
       await publishConfigUpdate?.().catch(error => console.warn('[runners] Could not publish the runner definition change:', (error as Error).message));
-      return saved;
     },
     ...overrides,
   });

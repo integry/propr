@@ -18,6 +18,7 @@ export function createRunnerRouteEntries(routes: ReturnType<typeof createRunnerR
     ['post', '/api/admin/runners/provider', requireManageMembers, routes.addProvider],
     ['put', '/api/admin/runners/:runnerId/limit', requireManageMembers, routes.setLimit],
     ['put', '/api/admin/runners/:runnerId/rate', requireManageMembers, routes.setRate],
+    ['put', '/api/admin/runners/:runnerId/settings', requireManageMembers, routes.setSettings],
     ['post', '/api/admin/runners/:runnerId/enable', requireManageMembers, routes.enable],
     ['post', '/api/admin/runners/:runnerId/disable', requireManageMembers, routes.disable],
     ['post', '/api/admin/runners/:runnerId/test', requireManageMembers, routes.test],

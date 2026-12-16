@@ -17,7 +17,7 @@
 import type { Knex } from 'knex';
 import {
     PLUGIN_PROVIDER_AGENT_RUNTIME, RUNNER_JOIN_TOKEN_ENV, builtInAgentRunners, isBuiltInAgentRunnerId, parseAgentRunnerRate,
-    publicPluginManifest,
+    parseProviderRunnerConfig, publicPluginManifest,
     type AgentRunnerDefinition, type AgentRunnerRate, type PluginManifest, type RemoteRunner, type RunnerConnectionState,
     type RunnerLoad, type RunnerMachine, type RunnerPackageStatus, type RunnerProviderType, type RunnerRateSource, type RunnerStatus,
     type RunnerJoinInstructions,
@@ -26,9 +26,11 @@ import type { AgentRunAdmissionSnapshot, AgentAdmissionRunnerReport } from '../a
 import type { AgentConfig } from '../agents/types.js';
 import logger from '../utils/logger.js';
 import { normalizeId, RemoteRunnerError } from './remoteRunnerInput.js';
+import { sameProviderSettings } from './providers/runnerProviderFailures.js';
+import { writeInstanceAudit, type InstanceAuditParty } from '../services/instanceAudit.js';
 import { runnerDependentsOf } from './runnerDependents.js';
 import {
-    admissionCounts, effectiveLimitOf, enrolmentOf, fallbackRate, healthOf, hostOf, iso, optionalLimit, processRunnerPressure, providerOf,
+    admissionCounts, effectiveLimitOf, enrolmentOf, fallbackRate, healthOf, hostOf, iso, optionalLimit, parseObject, processRunnerPressure, providerOf,
     providerRunnerSettings, runnerIsFull, withTimeout, type EnrolledRow, type MachineRow, RunnerPressureTracker,
 } from './runnerStatusModel.js';
 
@@ -62,8 +64,10 @@ export interface RunnerStatusDeps {
     now?: () => number;
     /** The stored operator-defined runners. */
     readDefinitions?: () => Promise<AgentRunnerDefinition[]>;
-    /** Validate and store them (refuses an invalid list), then reload them in every process. */
-    saveDefinitions?: (runners: AgentRunnerDefinition[]) => Promise<AgentRunnerDefinition[]>;
+    /** Apply an atomic mutation to the latest list; production uses the transaction in the runner store. */
+    mutateDefinitions?: <T>(edit: (runners: AgentRunnerDefinition[]) => { value: T; changed: boolean }) => Promise<{ value: T; changed: boolean }>;
+    /** After a committed change, publish reload to other processes. */
+    afterDefinitionsChanged?: () => Promise<void>;
     /** The stored agent configurations (which runners they list). */
     readAgents?: () => Promise<Array<Pick<AgentConfig, 'alias' | 'enabled' | 'runtime'>>>;
     /** The admission ledger's per-runner counts. */
@@ -103,15 +107,16 @@ export class RunnerStatusService {
         return read();
     }
 
-    private async saveDefinitions(runners: AgentRunnerDefinition[]): Promise<void> {
-        const save = this.deps.saveDefinitions ?? (async (list: AgentRunnerDefinition[]) => {
-            const { saveAgentRunnerDefinitions, loadAgentRunnerDefinitions } = await import('../agents/runtime/agentRunnerStore.js');
-            const saved = await saveAgentRunnerDefinitions(list);
-            await loadAgentRunnerDefinitions();
-            return saved;
-        });
+    private async mutateDefinitions<T>(edit: (runners: AgentRunnerDefinition[]) => { value: T; changed: boolean }): Promise<T> {
         try {
-            await save(runners.map(runner => { const copy = { ...runner }; delete copy.builtIn; return copy; }));
+            if (this.deps.mutateDefinitions) return (await this.deps.mutateDefinitions(edit)).value;
+            const { mutateAgentRunnerDefinitions, loadAgentRunnerDefinitions } = await import('../agents/runtime/agentRunnerStore.js');
+            const result = await mutateAgentRunnerDefinitions(this.deps.database, edit);
+            if (result.changed) {
+                await loadAgentRunnerDefinitions();
+                await this.deps.afterDefinitionsChanged?.();
+            }
+            return result.value;
         } catch (error) {
             const message = (error as Error).message;
             if (/^Invalid agent runner definitions/.test(message)) throw new RemoteRunnerError(message, 400, 'INVALID_RUNNER_DEFINITION');
@@ -217,7 +222,9 @@ export class RunnerStatusService {
         const since = this.pressure.observe(def.id, full, now);
         const health = healthOf(def.enabled, connection, { since, now, alertMs: runnerAtLimitAlertSeconds(this.environment) * 1000 });
         const machineRows = [...context.machines.filter(row => row.state !== 'destroyed'), ...context.machines.filter(row => row.state === 'destroyed').slice(0, MACHINES_SHOWN_DESTROYED)];
-        const machines = machineRows.map(row => this.machine(row, rate.hourlyUsd, now));
+        const parsed = def.kind === PLUGIN_PROVIDER_AGENT_RUNTIME ? parseProviderRunnerConfig(def.settings) : null;
+        const currentSettings = parsed && 'config' in parsed ? parsed.config.settings : null;
+        const machines = machineRows.map(row => this.machine(row, rate.hourlyUsd, now, currentSettings));
         return {
             id: def.id, kind: def.kind, builtIn: def.builtIn === true, enabled: def.enabled, name: enrolled?.name ?? null,
             ...hostOf(def, enrolled),
@@ -232,7 +239,7 @@ export class RunnerStatusService {
         };
     }
 
-    private machine(row: MachineRow, hourlyUsd: number | null, now: number): RunnerMachine {
+    private machine(row: MachineRow, hourlyUsd: number | null, now: number, currentSettings: Record<string, unknown> | null): RunnerMachine {
         const requested = Number(row.requested_at);
         const end = row.destroyed_at !== null && row.destroyed_at !== undefined ? Number(row.destroyed_at) : now;
         const ageMs = Math.max(0, end - requested);
@@ -242,6 +249,8 @@ export class RunnerStatusService {
             destroyedAt: iso(row.destroyed_at === null ? null : Number(row.destroyed_at)), ageSeconds: Math.round(ageMs / 1000),
             costUsd: hourlyUsd === null ? null : Math.round(hourlyUsd * (ageMs / 3_600_000) * 10_000) / 10_000,
             lastError: row.last_error,
+            ...(currentSettings && typeof row.settings === 'string' && row.state !== 'destroyed' && row.state !== 'destroying'
+                && !sameProviderSettings(parseObject(row.settings), currentSettings) ? { outdated: true } : {}),
         };
     }
 
@@ -273,26 +282,23 @@ export class RunnerStatusService {
 
     // --- Operator actions -------------------------------------------------
 
-    private async editable(id: string): Promise<{ list: AgentRunnerDefinition[]; index: number }> {
+    private async update(id: string, change: (runner: AgentRunnerDefinition) => AgentRunnerDefinition): Promise<RunnerStatus | null> {
         if (isBuiltInAgentRunnerId(id)) {
             throw new RemoteRunnerError(`"${id}" is a built-in runner configured from the environment; define a runner of kind ${id} to set its limit, rate or state`, 409, 'RUNNER_BUILT_IN');
         }
-        const list = await this.definitions();
-        let index = list.findIndex(runner => runner.id === id);
-        if (index < 0) {
-            // An enrolled runner without a definition yet: its definition is created on its first change.
-            const enrolled = await this.deps.database('runners').where({ id }).first('id', 'kind', 'provider_plugin').catch(() => undefined) as { kind: string; provider_plugin: string | null } | undefined;
-            if (!enrolled || enrolled.provider_plugin) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
-            list.push({ id, kind: 'remote', settings: {}, enabled: true });
-            index = list.length - 1;
-        }
-        return { list, index };
-    }
-
-    private async update(id: string, change: (runner: AgentRunnerDefinition) => AgentRunnerDefinition): Promise<RunnerStatus | null> {
-        const { list, index } = await this.editable(id);
-        list[index] = change({ ...list[index], settings: { ...list[index].settings } });
-        await this.saveDefinitions(list);
+        // Check an enrolled fallback outside the config transaction to avoid acquiring a second DB connection.
+        const hasDefinition = (await this.definitions()).some(runner => runner.id === id);
+        const enrolled = hasDefinition ? undefined : await this.deps.database('runners').where({ id }).first('id', 'provider_plugin').catch(() => undefined) as { provider_plugin: string | null } | undefined;
+        await this.mutateDefinitions(list => {
+            let index = list.findIndex(runner => runner.id === id);
+            if (index < 0) {
+                if (!enrolled || enrolled.provider_plugin) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
+                list.push({ id, kind: 'remote', settings: {}, enabled: true });
+                index = list.length - 1;
+            }
+            list[index] = change({ ...list[index], settings: { ...list[index].settings } });
+            return { value: undefined, changed: true };
+        });
         this.capacityCache.delete(id);
         return this.get(id);
     }
@@ -331,11 +337,67 @@ export class RunnerStatusService {
         if (!type) throw new RemoteRunnerError(`No installed plugin provides runner provider "${plugin}/${provider}"`, 400, 'UNKNOWN_RUNNER_PROVIDER');
         const settings = providerRunnerSettings(type, input);
         const limit = optionalLimit(input.limit);
-        const list = await this.definitions();
-        if (isBuiltInAgentRunnerId(id) || list.some(runner => runner.id === id)) throw new RemoteRunnerError(`A runner with id "${id}" already exists`, 409, 'RUNNER_EXISTS');
-        list.push({ id, kind: PLUGIN_PROVIDER_AGENT_RUNTIME, settings, enabled: true, ...(limit !== undefined && { limit }) });
-        await this.saveDefinitions(list);
+        await this.mutateDefinitions(list => {
+            if (isBuiltInAgentRunnerId(id) || list.some(runner => runner.id === id)) throw new RemoteRunnerError(`A runner with id "${id}" already exists`, 409, 'RUNNER_EXISTS');
+            list.push({ id, kind: PLUGIN_PROVIDER_AGENT_RUNTIME, settings, enabled: true, ...(limit !== undefined && { limit }) });
+            return { value: undefined, changed: true };
+        });
         return this.get(id);
+    }
+
+    /**
+     * Replace the settings of a provider-backed runner (kind `plugin`): its
+     * scaling limits and provider settings, checked exactly as when it was
+     * added. Its plugin and provider stay. Omitted scaling limits take their
+     * defaults, and omitted provider settings are cleared, as on creation.
+     * Machines started with other provider settings finish their runs and are
+     * then retired by the provisioning controller; new machines use the new
+     * settings. The change is written to the instance audit log.
+     */
+    async setProviderSettings(id: string, input: Record<string, unknown>, actor?: InstanceAuditParty): Promise<{ runner: RunnerStatus | null; changed: boolean }> {
+        if (isBuiltInAgentRunnerId(id)) {
+            throw new RemoteRunnerError(`"${id}" is a built-in runner configured from the environment; it has no provider settings to edit`, 409, 'RUNNER_BUILT_IN');
+        }
+        const list = await this.definitions();
+        const index = list.findIndex(runner => runner.id === id);
+        if (index < 0) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
+        const existing = list[index];
+        if (existing.kind !== PLUGIN_PROVIDER_AGENT_RUNTIME) {
+            throw new RemoteRunnerError(
+                `Runner "${id}" is a ${existing.kind} runner: only a provider-backed runner has settings to edit. Set its limit or rate instead`,
+                409, 'RUNNER_NOT_PROVIDER_BACKED');
+        }
+        const plugin = typeof existing.settings.plugin === 'string' ? existing.settings.plugin : '';
+        const provider = typeof existing.settings.provider === 'string' ? existing.settings.provider : '';
+        for (const [key, value] of [['plugin', plugin], ['provider', provider]] as const) {
+            if (input[key] !== undefined && input[key] !== value) {
+                throw new RemoteRunnerError(`The ${key} of runner "${id}" cannot be changed; add a new runner of the other provider instead`, 400, 'INVALID_RUNNER_SETTINGS');
+            }
+        }
+        const type = (await this.providerTypes()).find(entry => entry.plugin === plugin && entry.provider === provider);
+        if (!type) throw new RemoteRunnerError(`No installed plugin provides runner provider "${plugin}/${provider}"; install or enable it to edit this runner`, 409, 'UNKNOWN_RUNNER_PROVIDER');
+        const settings = providerRunnerSettings(type, input);
+        const before = await this.mutateDefinitions(current => {
+            const currentIndex = current.findIndex(runner => runner.id === id);
+            if (currentIndex < 0) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
+            const latest = current[currentIndex];
+            const conflict = () => new RemoteRunnerError('Runner settings changed while being edited; reload and try again', 409, 'RUNNER_SETTINGS_CONFLICT');
+            if (latest.kind !== PLUGIN_PROVIDER_AGENT_RUNTIME || latest.settings.plugin !== plugin || latest.settings.provider !== provider) throw conflict();
+            if (sameProviderSettings(latest.settings, settings)) return { value: null, changed: false };
+            if (!sameProviderSettings(latest.settings, existing.settings)) throw conflict();
+            current[currentIndex] = { ...latest, settings };
+            return { value: latest.settings, changed: true };
+        });
+        if (!before) return { runner: await this.get(id), changed: false };
+        this.capacityCache.delete(id);
+        // The definitions live in another store, so the entry cannot share their transaction: a failed write is
+        // logged rather than reported as a failed change that was in fact saved.
+        if (actor) {
+            await writeInstanceAudit(this.deps.database, { actor, target: { id: `runner:${id}`, username: id }, action: 'runner_settings_changed' })
+                .catch(error => logger.error({ runner: id, error: (error as Error).message }, 'Could not write the audit entry of a runner settings change'));
+        }
+        logger.info({ runner: id, before, after: settings, actor: actor?.username }, 'Provider runner settings changed');
+        return { runner: await this.get(id), changed: true };
     }
 
     /** Reject a hidden machine before minting a token: recovery by this id would select a different definition. */
@@ -350,10 +412,11 @@ export class RunnerStatusService {
 
     /** Define a `remote` runner driving the enrolled runner `runner` (just created), unless a definition names it already. */
     async defineRemoteRunner(runner: Pick<RemoteRunner, 'id' | 'kind'>): Promise<void> {
-        const list = await this.definitions();
-        if (list.some(def => def.id === runner.id || (REMOTE_KINDS.has(def.kind) && enrolledRunnerIdOf(def) === runner.id))) return;
-        list.push({ id: runner.id, kind: 'remote', settings: {}, enabled: true });
-        await this.saveDefinitions(list);
+        await this.mutateDefinitions(list => {
+            if (list.some(def => def.id === runner.id || (REMOTE_KINDS.has(def.kind) && enrolledRunnerIdOf(def) === runner.id))) return { value: undefined, changed: false };
+            list.push({ id: runner.id, kind: 'remote', settings: {}, enabled: true });
+            return { value: undefined, changed: true };
+        });
     }
 
     /** Check that the runner can take a run now: its readiness (connected, agent image) or its capacity report. */

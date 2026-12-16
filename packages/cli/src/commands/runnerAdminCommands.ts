@@ -1,6 +1,6 @@
 /**
- * Operator subcommands of `propr runner`: `list`, `add`, `token`, `limit`,
- * `rate`, `enable`, `disable` and `revoke`. Unlike `run`, `join`, `status` and
+ * Operator subcommands of `propr runner`: `list`, `add`, `token`, `set`,
+ * `limit`, `rate`, `enable`, `disable` and `revoke`. Unlike `run`, `join`, `status` and
  * `install`, which drive the runner process on this machine, these talk to
  * the instance API (`/api/admin/runners`) like the other CLI commands, and
  * need an instance administrator, as Settings > Runners does.
@@ -14,8 +14,9 @@ import { AGENT_RUNNER_ID_PATTERN, isBuiltInAgentRunnerId, type AgentRunnerRate, 
 import { createApiClient, type ApiClient } from "../api/client.js";
 import { ApiError } from "../api/errors.js";
 import {
-  addProviderRunner, addRemoteRunner, getRunnersStatus, revokeRunner, rotateRunnerEnrolmentToken, setRunnerEnabled, setRunnerLimit, setRunnerRate,
-  type AddProviderRunnerRequest, type AddRemoteRunnerRequest,
+  addProviderRunner, addRemoteRunner, getRunnersStatus, revokeRunner, rotateRunnerEnrolmentToken, setProviderRunnerSettings, setRunnerEnabled,
+  setRunnerLimit, setRunnerRate,
+  type AddProviderRunnerRequest, type AddRemoteRunnerRequest, type ProviderRunnerSettingsRequest,
 } from "../api/runners.js";
 import { printOutput } from "../utils/index.js";
 import { presentApiError } from "../utils/apiErrorPresentation.js";
@@ -113,7 +114,8 @@ export function formatMachineLine(machine: RunnerMachine): string {
   const cost = machine.costUsd === null ? "cost unknown" : `cost ${formatUsd(machine.costUsd)}`;
   const runner = machine.runnerId ? `  runner ${machine.runnerId}` : "";
   const error = machine.lastError ? `  error: ${machine.lastError}` : "";
-  return `    machine ${name}  ${machine.state}  age ${formatDuration(machine.ageSeconds)}  ${cost}${runner}${error}`;
+  const outdated = machine.outdated ? "  (old settings: retired once its runs end)" : "";
+  return `    machine ${name}  ${machine.state}${outdated}  age ${formatDuration(machine.ageSeconds)}  ${cost}${runner}${error}`;
 }
 
 function pad(headers: string[], rows: string[][]): (row: string[]) => string {
@@ -355,6 +357,88 @@ export async function runRunnerToken(id: string, options: RunnerTokenOptions, de
   }
 }
 
+export interface RunnerSetOptions {
+  maxMachines?: string;
+  minWarm?: string;
+  runsPerMachine?: string;
+  idleSeconds?: string;
+  joinTimeoutSeconds?: string;
+  setting?: string[];
+  unset?: string[];
+  json?: boolean;
+}
+
+const SET_FLAGS = ["maxMachines", "minWarm", "runsPerMachine", "idleSeconds", "joinTimeoutSeconds", "setting", "unset"] as const;
+
+/**
+ * The full settings `propr runner set` sends: the runner's current ones (as
+ * `runner list` shows them) with the flags applied. The route replaces the
+ * settings, so settings not named keep their current value here.
+ */
+export function buildProviderSettingsRequest(runner: RunnerStatus, options: RunnerSetOptions): ProviderRunnerSettingsRequest {
+  if (!SET_FLAGS.some(key => given(options[key]))) {
+    throw new RunnerUsageError("give at least one setting to change: --max-machines, --min-warm, --runs-per-machine, --idle-seconds, --join-timeout-seconds, --setting <key=value> or --unset <key>");
+  }
+  const { provider } = runner;
+  if (!provider) {
+    throw new RunnerUsageError(runner.builtIn
+      ? `Runner ${runner.id} is built in and configured from the environment; it has no settings to edit.`
+      : `Runner ${runner.id} is a ${runner.kind} runner: only a provider-backed runner has settings to edit. Use 'propr runner limit' or 'propr runner rate'.`);
+  }
+  const settings: Record<string, string | number | boolean> = { ...provider.settings };
+  for (const key of options.unset ?? []) {
+    if (!Object.hasOwn(settings, key)) throw new RunnerUsageError(`--unset ${key}: runner ${runner.id} has no provider setting '${key}'`);
+    delete settings[key];
+  }
+  Object.assign(settings, parseSettings(options.setting ?? []));
+  return {
+    settings,
+    maxMachines: options.maxMachines !== undefined ? parseInteger(options.maxMachines, "--max-machines", 1) : provider.maxMachines,
+    minWarm: options.minWarm !== undefined ? parseInteger(options.minWarm, "--min-warm", 0) : provider.minWarm,
+    runsPerMachine: options.runsPerMachine !== undefined ? parseInteger(options.runsPerMachine, "--runs-per-machine", 1) : provider.runsPerMachine,
+    idleSeconds: options.idleSeconds !== undefined ? parseInteger(options.idleSeconds, "--idle-seconds", 0) : provider.idleSeconds,
+    joinTimeoutSeconds: options.joinTimeoutSeconds !== undefined ? parseInteger(options.joinTimeoutSeconds, "--join-timeout-seconds", 1) : provider.joinTimeoutSeconds,
+  };
+}
+
+/** `key=value` of each provider setting, for the summary line. */
+function describeProviderSettings(settings: Record<string, string | number | boolean>): string {
+  const entries = Object.entries(settings);
+  return entries.length ? entries.map(([key, value]) => `${key}=${value}`).join(", ") : "no provider settings";
+}
+
+/**
+ * Run `propr runner set <id>`: change a provider-backed runner's settings in
+ * place (same id, so agents need no change). Resolves to the exit code.
+ */
+export async function runRunnerSet(id: string, options: RunnerSetOptions, deps: RunnerAdminDeps = {}): Promise<number> {
+  try {
+    const client = deps.client ?? await createApiClient();
+    const { runners } = await getRunnersStatus({ client });
+    const runner = runners.find(entry => entry.id === id);
+    if (!runner) {
+      console.error(`Error: No runner ${id}. Run 'propr runner list' to see the runners of this ProPR.`);
+      return 1;
+    }
+    const body = buildProviderSettingsRequest(runner, options);
+    const result = await setProviderRunnerSettings(id, body, { client });
+    if (printOutput(result, options.json ?? false)) return 0;
+    if (!result.changed) {
+      console.log(`Runner ${id}: the settings are already these; nothing changed.`);
+      return 0;
+    }
+    console.log(`Runner ${id} settings saved: up to ${body.maxMachines} machine(s), ${body.minWarm} warm, ${body.runsPerMachine} run(s) per machine, idle ${formatDuration(body.idleSeconds ?? 0)}, join timeout ${formatDuration(body.joinTimeoutSeconds ?? 0)}; ${describeProviderSettings(body.settings)}.`);
+    const outdated = result.runner?.machines.filter(machine => machine.outdated).length ?? 0;
+    console.log(outdated
+      ? `${outdated} machine(s) started with the previous settings take no new runs; each is retired once its runs end. New machines use the new settings.`
+      : "New machines use the new settings.");
+    return 0;
+  } catch (error) {
+    reportError(error, id, "changing the runner settings");
+    return 1;
+  }
+}
+
 /** `none` clears the operator limit; otherwise a positive integer. */
 export function parseLimitArgument(value: string): number | null {
   if (value.trim().toLowerCase() === "none") return null;
@@ -524,6 +608,29 @@ Use it when the token 'propr runner add' printed was lost or expired before the
 machine joined.
 `)
     .action(async (id: string, options: RunnerTokenOptions) => exitWith(await runRunnerToken(id, options, deps)));
+
+  runner.command("set <id>")
+    .description("Change a provider-backed runner's settings in place: scaling limits and provider settings (same id, so agents need no change)")
+    .option("--max-machines <n>", "Most machines at once")
+    .option("--min-warm <n>", "Machines kept ready")
+    .option("--runs-per-machine <n>", "Runs on one machine at once")
+    .option("--idle-seconds <n>", "Idle time before a machine is destroyed")
+    .option("--join-timeout-seconds <n>", "How long a new machine may take to join")
+    .option("--setting <key=value>", "Set a provider setting (repeatable; true/false and numbers are coerced)", collect)
+    .option("--unset <key>", "Clear a provider setting (repeatable)", collect)
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", `
+Settings not named keep their current value. Machines already running keep
+their runs; one started with other provider settings (another server type or
+location) takes no new runs and is retired once its runs end. New machines use
+the new settings. A runner whose last machine could not be provisioned is
+tried again at once with new provider settings.
+
+Examples:
+  $ propr runner set hetzner --setting serverType=cpx41
+  $ propr runner set hetzner --setting location=hel1 --max-machines 4 --idle-seconds 900
+`)
+    .action(async (id: string, options: RunnerSetOptions) => exitWith(await runRunnerSet(id, options, deps)));
 
   runner.command("limit <id> <limit>")
     .description("Set a runner's operator limit on concurrent runs, or 'none' to clear it")

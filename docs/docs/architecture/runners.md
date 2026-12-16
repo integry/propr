@@ -314,7 +314,9 @@ runs on the worker and does all the scaling:
   - its runner was revoked;
   - it disconnected and the service reports it failed or gone, or it stayed
     disconnected past the join timeout;
-  - its definition was removed.
+  - its definition was removed;
+  - it was started with provider settings the runner no longer has (an
+    administrator changed its server type or location) and holds no run.
 
   A failed `destroy` is retried with backoff and surfaced to operators, since
   a surviving machine keeps costing money.
@@ -337,6 +339,16 @@ runs on the worker and does all the scaling:
   keep failing, its runners are unavailable to placement, so runs spill to
   the next listed runner. Runs already on its machines continue, since they
   never pass through the plugin.
+- **Settings changes.** An administrator can replace a runner's settings in
+  place (`PUT /api/admin/runners/:id/settings`, `propr runner set`, **Edit
+  settings**). Each machine stores the provider settings it was started with.
+  One whose settings differ from the runner's current ones takes no new runs,
+  is not counted as warm or as room for waiting runs, and is destroyed once no
+  run holds it. It keeps its slot until then, so `maxMachines` still holds.
+  New machines get the new settings. New scaling limits apply on the next pass
+  to every machine. A provision block (no machine after a refused or
+  exhausted `provision`) lasts until its cooldown ends or the provider settings
+  change, so new settings are tried at once.
 - **State.** Machines are stored in `runner_provider_machines`, so a restarted
   worker resumes where the last one stopped.
 

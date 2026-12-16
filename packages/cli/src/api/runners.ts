@@ -37,6 +37,16 @@ export interface AddProviderRunnerRequest {
   limit?: number;
 }
 
+/** The full settings of a provider-backed runner (`PUT /api/admin/runners/:id/settings`): they replace the current ones. */
+export interface ProviderRunnerSettingsRequest {
+  settings: Record<string, string | number | boolean>;
+  maxMachines: number;
+  minWarm?: number;
+  runsPerMachine?: number;
+  idleSeconds?: number;
+  joinTimeoutSeconds?: number;
+}
+
 /**
  * The enrolment record of a revoked runner (`RemoteRunner` in the API spec).
  * It is not a `RunnerStatus`: it has no limits, counts or machines.
@@ -83,6 +93,11 @@ export async function addProviderRunner(body: AddProviderRunnerRequest, options:
 /** Set (or, with null, clear) the operator limit of a runner. */
 export async function setRunnerLimit(id: string, limit: number | null, options: RunnerApiOptions = {}): Promise<{ runner: RunnerStatus | null }> {
   return (await (await clientOf(options)).put<{ runner: RunnerStatus | null }>(runnerPath(id, "limit"), { body: { limit } })).data;
+}
+
+/** Replace a provider-backed runner's settings; `changed` is false when they were already these. */
+export async function setProviderRunnerSettings(id: string, body: ProviderRunnerSettingsRequest, options: RunnerApiOptions = {}): Promise<{ runner: RunnerStatus | null; changed: boolean }> {
+  return (await (await clientOf(options)).put<{ runner: RunnerStatus | null; changed: boolean }>(runnerPath(id, "settings"), { body })).data;
 }
 
 /** Set (or, with null, clear) the compute rate of a runner. */

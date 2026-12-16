@@ -910,6 +910,126 @@ test('the price handler supplies the rate of runs on the provider runner', async
   assert.deepEqual(h.invocations.at(-1)?.input, { kind: 'runner_price', provider: 'vm', size: 'small', region: 'eu' });
 });
 
+// Editing a runner's settings (PUT /api/admin/runners/:id/settings) replaces its definition in place: the same id,
+// new settings. The controller sees the new definition on its next pass.
+const provisions = (h: Harness) => h.invocations.filter(i => i.handler === 'provision').map(i => (i.input as Extract<PluginHandlerInput, { kind: 'runner_provision' }>));
+
+test('edited provider settings: a busy machine keeps its run but takes no new one, new runs get a machine with the new settings, and the old one is retired once its run ends', async t => {
+  const h = await harness(t, { definitions: [definition({ maxMachines: 2, runsPerMachine: 2 })] });
+  const first = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 1, 'the first machine');
+  await h.join();
+  const old = await first;
+  h.definitions[0] = definition({ maxMachines: 2, runsPerMachine: 2, 'provider.size': 'large', 'provider.region': 'us' });
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(old.machine.provisioningId))?.state, 'ready', 'a machine running a run is not destroyed');
+  assert.equal(h.fake.machines.size, 1);
+  // The old machine has room for another run, but it was started with the old server type and location.
+  const second = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 2, 'a machine with the new settings');
+  assert.deepEqual(provisions(h).at(-1)?.settings, { size: 'large', region: 'us' });
+  await h.join();
+  const fresh = await second;
+  assert.notEqual(fresh.machine.provisioningId, old.machine.provisioningId);
+  assert.deepEqual(fresh.machine.settings, { size: 'large', region: 'us' });
+  // Its run ends: the old machine is retired at once, without waiting for the idle time.
+  await h.controller.release(old.claimId);
+  await h.controller.tick();
+  const retired = await h.controller.store.get(old.machine.provisioningId);
+  assert.equal(retired?.state, 'destroyed');
+  assert.equal(retired?.destroyReason, 'settings_changed');
+  assert.deepEqual(h.retired, [old.machine.runnerId]);
+  assert.equal(h.fake.machines.size, 1);
+  assert.equal((await h.controller.store.get(fresh.machine.provisioningId))?.state, 'ready', 'the machine with the new settings stays');
+});
+
+test('edited provider settings retire an idle warm machine at once, and a warm machine with the new settings replaces it', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  await h.controller.tick();
+  await h.join();
+  const [warm] = await h.controller.store.live();
+  assert.equal(warm.state, 'ready');
+  h.definitions[0] = definition({ minWarm: 1, maxMachines: 1, 'provider.size': 'large' });
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(warm.provisioningId))?.destroyReason, 'settings_changed', 'minWarm does not keep a machine with the old settings');
+  const live = await h.controller.store.live();
+  assert.equal(live.length, 1, 'within maxMachines 1: the old slot was freed first');
+  assert.deepEqual(live[0].settings, { size: 'large', region: 'eu' });
+  assert.deepEqual(provisions(h).at(-1)?.settings, { size: 'large', region: 'eu' });
+});
+
+test('changed scaling limits alone keep the machines: they are not retired, and still take runs', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 2 })] });
+  await h.controller.tick();
+  await h.join();
+  const [warm] = await h.controller.store.live();
+  // The same provider settings, written in another key order, with other scaling limits.
+  const { 'provider.size': size, 'provider.region': region, ...core } = definition({ minWarm: 1, maxMachines: 3, idleSeconds: 900 }).settings;
+  h.definitions[0] = { ...h.definitions[0], settings: { 'provider.region': region, ...core, 'provider.size': size } };
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(warm.provisioningId))?.state, 'ready');
+  const { machine } = await h.controller.acquire('cloud', { pollMs: 10 });
+  assert.equal(machine.provisioningId, warm.provisioningId);
+  assert.equal(provisions(h).length, 1);
+});
+
+test('lowering maxMachines below the machines running destroys no busy machine and starts none above the new maximum', async t => {
+  const h = await harness(t, { definitions: [definition({ maxMachines: 2 })] });
+  const first = h.controller.acquire('cloud', { pollMs: 10 });
+  const second = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 2, 'two machines');
+  await h.join();
+  const [a, b] = await Promise.all([first, second]);
+  h.definitions[0] = definition({ maxMachines: 1 });
+  await h.controller.tick();
+  assert.deepEqual((await h.controller.store.live()).map(m => m.state), ['ready', 'ready'], 'both busy machines keep running');
+  const aborts = new AbortController();
+  const third = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(error => error);
+  await h.controller.tick();
+  assert.equal(provisions(h).length, 2, 'no machine above the new maximum');
+  aborts.abort();
+  await third;
+  // Once a run ends, its machine goes by the normal idle path.
+  await h.controller.release(a.claimId);
+  h.clock.now += 121_000;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(a.machine.provisioningId))?.destroyReason, 'idle');
+  assert.equal((await h.controller.store.get(b.machine.provisioningId))?.state, 'ready');
+});
+
+test('a provision waiting for its retry with the old settings is retired, not retried with them, and the new settings are provisioned', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  h.fake.failNext('provision', 1, 'Acme Cloud answered HTTP 503');
+  await h.controller.tick();
+  const [pending] = await h.controller.store.live();
+  assert.equal(pending.state, 'provisioning');
+  assert.ok(pending.nextAttemptAt, 'a retry is scheduled');
+  h.definitions[0] = definition({ minWarm: 1, maxMachines: 1, 'provider.size': 'large' });
+  h.clock.now = pending.nextAttemptAt! + 1;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(pending.provisioningId))?.destroyReason, 'settings_changed');
+  assert.deepEqual(provisions(h).map(p => [p.provisioningId === pending.provisioningId, p.settings.size]), [[true, 'small'], [false, 'large']]);
+});
+
+test('a provision block is lifted by edited provider settings but not by the same settings in another key order', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  const provision = h.fake.handlers.provision;
+  h.fake.handlers.provision = async () => { throw new PluginDeliveryError('Acme Cloud answered HTTP 412 (resource_unavailable)', { permanent: true }); };
+  await h.controller.tick();
+  assert.equal(h.controller.availabilityOf('cloud').usable, false);
+  h.fake.handlers.provision = provision;
+  const { 'provider.size': size, ...rest } = h.definitions[0].settings;
+  h.definitions[0] = { ...h.definitions[0], settings: { ...rest, 'provider.size': size } };
+  await h.controller.tick();
+  assert.equal(h.controller.availabilityOf('cloud').usable, false, 'reordered keys are the same settings');
+  assert.equal(h.fake.machines.size, 0);
+  h.definitions[0] = definition({ minWarm: 1, maxMachines: 1, 'provider.size': 'medium' });
+  await h.controller.tick();
+  assert.equal(h.controller.availabilityOf('cloud').usable, true);
+  assert.equal(h.fake.machines.size, 1);
+  assert.equal([...h.fake.machines.values()][0].settings.size, 'medium');
+});
+
 test('a machine size of several settings is priced by their values joined in order, unset ones at their defaults', () => {
   const provider = {
     id: 'vm', handlers: { price: 'price' }, machine: { size: ['kind', 'cpus', 'memory'], region: 'region' },

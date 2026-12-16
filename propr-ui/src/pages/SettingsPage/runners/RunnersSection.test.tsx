@@ -5,7 +5,7 @@ import { AuthProvider } from '../../../contexts/AuthContext';
 import { SocketContext, type SocketContextValue } from '../../../contexts/SocketContext';
 import { runnersSections } from '../settingsDataSections';
 import RunnersSection from './RunnersSection';
-import { macRunner, statusFixture } from './runnersFixtures.testUtils';
+import { gpuPool, macRunner, statusFixture } from './runnersFixtures.testUtils';
 
 const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('../../../api/apiClient', () => ({
@@ -267,6 +267,68 @@ describe('Settings > Runners', () => {
     expect(within(settings).getByLabelText(/Region/)).toBeInTheDocument();
     expect(within(settings).getByLabelText(/Machine size/)).toBeInTheDocument();
     expect(within(dialog).getByLabelText('Max machines')).toHaveValue('2');
+  });
+
+  it('edits a provider runner\'s settings in place, starting from its current ones', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of gpu-pool' }));
+    fireEvent.click(within(row('gpu-pool')).getByRole('button', { name: 'Edit settings' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edit settings of gpu-pool' });
+    // The add dialog's fields, filled with the runner's settings; the run limit keeps its own form.
+    expect(within(dialog).getByLabelText(/Region/)).toHaveValue('eu-west');
+    expect(within(dialog).getByLabelText(/Machine size/)).toHaveValue('');
+    expect(within(dialog).getByLabelText('Max machines')).toHaveValue('3');
+    expect(within(dialog).getByLabelText('Runs per machine')).toHaveValue('2');
+    expect(within(dialog).getByLabelText('Idle seconds')).toHaveValue('600');
+    expect(within(dialog).queryByLabelText('Run limit (optional)')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('runner-settings-effect')).toHaveTextContent(/retired once their runs end/);
+
+    fireEvent.change(within(dialog).getByLabelText('Max machines'), { target: { value: '0' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save settings' }));
+    expect(await within(dialog).findByText('Max machines must be at least 1')).toBeInTheDocument();
+    expect(apiFetch.mock.calls.some(([url]) => String(url).endsWith('/settings'))).toBe(false);
+
+    const edited = {
+      ...gpuPool,
+      provider: { ...gpuPool.provider!, maxMachines: 4, settings: { region: 'us-east', size: 'xl' } },
+      machines: gpuPool.machines.map(machine => ({ ...machine, outdated: true })),
+    };
+    apiFetch.mockImplementationOnce(async () => reply({ runner: edited, changed: true }));
+    fireEvent.change(within(dialog).getByLabelText('Max machines'), { target: { value: '4' } });
+    fireEvent.change(within(dialog).getByLabelText(/Region/), { target: { value: 'us-east' } });
+    fireEvent.change(within(dialog).getByLabelText(/Machine size/), { target: { value: 'xl' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit settings of gpu-pool' })).not.toBeInTheDocument());
+    const call = apiFetch.mock.calls.find(([url]) => String(url).endsWith('/settings'))!;
+    expect(call[0]).toBe('/api/admin/runners/gpu-pool/settings');
+    expect(call[1]).toEqual(expect.objectContaining({ method: 'PUT' }));
+    expect(JSON.parse(String(call[1].body))).toEqual({
+      settings: { region: 'us-east', size: 'xl' }, maxMachines: 4, minWarm: 0, runsPerMachine: 2, idleSeconds: 600, joinTimeoutSeconds: 300,
+    });
+    // The machines started with the old settings say they are being retired.
+    expect(within(row('gpu-pool')).getAllByTestId('runner-machine-outdated')).toHaveLength(2);
+    expect(within(row('gpu-pool')).getByTestId('runner-machines')).toHaveTextContent('max 4');
+  });
+
+  it('shows the server\'s refusal of edited settings and keeps the dialog open', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of gpu-pool' }));
+    fireEvent.click(within(row('gpu-pool')).getByRole('button', { name: 'Edit settings' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edit settings of gpu-pool' });
+    apiFetch.mockImplementationOnce(async () => reply({ error: 'settings.minWarm must be a whole number from 0 to 3', code: 'INVALID_RUNNER_SETTINGS' }, 400));
+    fireEvent.change(within(dialog).getByLabelText('Min warm'), { target: { value: '9' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save settings' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('settings.minWarm must be a whole number from 0 to 3');
+  });
+
+  it('offers Edit settings only on provider runners', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of docker' }));
+    expect(within(row('docker')).getByRole('group', { name: 'Actions for docker' })).toBeInTheDocument();
+    expect(within(row('docker')).queryByRole('button', { name: 'Edit settings' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show details of mac-studio' }));
+    expect(within(row('mac-studio')).getByRole('group', { name: 'Actions for mac-studio' })).toBeInTheDocument();
+    expect(within(row('mac-studio')).queryByRole('button', { name: 'Edit settings' })).not.toBeInTheDocument();
   });
 
   it('shows the error when the first read fails', async () => {
