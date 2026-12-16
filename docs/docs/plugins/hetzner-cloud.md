@@ -63,7 +63,11 @@ file, not the console, and nothing prints the code or the token.
 2. Install **Hetzner Cloud** on the Plugins page and approve
    `runners.provision`.
 3. Enter the token under **Connections**; set **Maximum servers** and **USD per
-   EUR** under **Settings**.
+   EUR** under **Settings**. ProPR checks the token when you save it (one
+   `GET /v1/servers`): a token Hetzner rejects is not saved. A **Read-only**
+   token passes this check, as Hetzner has no request that reports a token's
+   permission short of a write; the first server ProPR creates then fails with
+   "set a token with read and write access".
 4. Create a runner of kind `plugin` with `"plugin": "hetzner-cloud"`,
    `"provider": "server"` and the settings below; enable the plugin.
 

@@ -441,7 +441,13 @@ Open a card to see the plugin's steps, always in this order, each marked
    you come back. A `token` or `signing_secret` connection has a write-only
    field: once saved, the page only says who stored it and when, and offers
    **Replace** and **Clear**. A required connection cannot be cleared while
-   the plugin is enabled.
+   the plugin is enabled. When the plugin declares a
+   [connection check](../plugins/authoring.md#connection-checks), saving a
+   token shows **Checking…** while ProPR asks the service: a token the service
+   rejects (HTTP 401 or 403) is not saved and the reason is shown next to the
+   field; one it accepts shows **Verified**; one it cannot verify (the service
+   is unreachable or there is nothing to check it against yet) is saved and
+   shows **Saved, not verified** with the reason.
 3. **Configure.** A settings form ProPR generates from the manifest's
    [settings schema](#settings), then **Limit to repositories**, which picks
    the repositories the plugin applies in (leave every box unchecked for all

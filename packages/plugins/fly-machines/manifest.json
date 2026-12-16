@@ -17,7 +17,8 @@
       "help": "A deploy token of the dedicated app the runner Machines run in (fly tokens create deploy -a <app>), pasted whole as printed, FlyV1 included. It can manage that app's Machines only. ProPR sends it only to api.machines.dev, as the Authorization header; the handlers never see it.",
       "helpUrl": "https://fly.io/docs/security/tokens/",
       "authorization": "raw",
-      "prefixes": ["FlyV1 "]
+      "prefixes": ["FlyV1 "],
+      "check": "checkConnection"
     }
   ],
   "settings": { "type": "object", "properties": {}, "required": [] },

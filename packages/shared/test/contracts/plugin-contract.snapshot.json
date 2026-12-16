@@ -217,6 +217,10 @@
         "items.maxLength": 40
       }
     },
+    "connections[]{type=token}.check": {
+      "type": "string",
+      "required": false
+    },
     "connections[]{type=signing_secret}.type": {
       "type": "\"signing_secret\"",
       "required": true
@@ -1622,6 +1626,11 @@
         "kind",
         "setting"
       ],
+      "connection_check": [
+        "kind",
+        "connection",
+        "runners"
+      ],
       "runner_provision": [
         "kind",
         "provider",
@@ -1679,6 +1688,8 @@
       "unavailable"
     ],
     "exports": [
+      "PLUGIN_CONNECTION_CHECK_REASON_CHARS",
+      "PLUGIN_CONNECTION_CHECK_TIMEOUT_MS",
       "PLUGIN_HANDLER_TIMEOUT_MS",
       "PLUGIN_HTTP_LIMITS",
       "PLUGIN_LOG_LIMITS",
@@ -1695,6 +1706,7 @@
       "clampPluginRetryAfter",
       "definePluginHandler",
       "definePluginWebhookResponder",
+      "parsePluginConnectionCheckResult",
       "parsePluginRetryAfter",
       "parsePluginRunnerListResult",
       "parsePluginRunnerPriceResult",
@@ -1713,6 +1725,13 @@
       "PluginCommandInput.number": "number",
       "PluginCommandInput.repository": "string",
       "PluginCommandInput.target": "'issue' | 'pull_request'",
+      "PluginConnectionCheckInput.connection": "string",
+      "PluginConnectionCheckInput.kind": "'connection_check'",
+      "PluginConnectionCheckInput.runners": "PluginConnectionCheckRunner[]",
+      "PluginConnectionCheckResult": "{ status: 'verified'; reason?: string } | { status: 'refused'; reason: string } | { status: 'unverified'; reason: string }",
+      "PluginConnectionCheckRunner.provider": "string",
+      "PluginConnectionCheckRunner.runner": "string",
+      "PluginConnectionCheckRunner.settings": "PluginRunnerSettings",
       "PluginContext.http": "(connection?: string) => PluginHttpFetch",
       "PluginContext.log": "PluginLogger",
       "PluginContext.pluginId": "string",
@@ -1742,7 +1761,7 @@
       "PluginEventInput.kind": "'event'",
       "PluginEventInput.manual?": "boolean",
       "PluginHandler": "(input: I, ctx: PluginContext) => Promise<R>",
-      "PluginHandlerInput": "PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput | PluginRunnerProviderInput",
+      "PluginHandlerInput": "PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput | PluginRunnerProviderInput | PluginConnectionCheckInput",
       "PluginHandlerResultValue": "PluginJsonValue | void",
       "PluginHttpFetch": "(url: string, init?: PluginHttpRequestInit) => Promise<PluginHttpResponse>",
       "PluginHttpRequestInit.body?": "string",
@@ -1890,6 +1909,7 @@
       "clampPluginRetryAfter()": "(ms: number) => number",
       "definePluginHandler()": "<I extends PluginHandlerInput, R extends PluginHandlerResultValue = void>(handler: PluginHandler<I, R>) => PluginHandler<I, R>",
       "definePluginWebhookResponder()": "(responder: PluginWebhookResponder) => PluginWebhookResponder",
+      "parsePluginConnectionCheckResult()": "(value: unknown) => PluginConnectionCheckResult | null",
       "parsePluginRetryAfter()": "(value: string | null | undefined, now: number = Date.now()) => number | null",
       "parsePluginRunnerListResult()": "(value: unknown) => PluginRunnerListedMachine[] | null",
       "parsePluginRunnerPriceResult()": "(value: unknown) => { perHourUsd?: number; perCpuSecondUsd?: number; perGiBHourUsd?: number } | null",
