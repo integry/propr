@@ -270,9 +270,7 @@ test('Sprites limits the CLI picker and Docker displays no runtime restrictions 
   await page.getByRole('button', { name: 'More actions for codex' }).click();
   await page.getByRole('menuitem', { name: 'Edit agent' }).click();
   await expect(page.getByText(/Sprites uses the pinned CLI version/)).toBeVisible();
-  await expect(page.getByRole('button', { name: 'NPM Tag' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Version', exact: true })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Custom', exact: true })).toBeDisabled();
+  await expect(page.getByRole('combobox', { name: 'CLI Version' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeDisabled();
   await capture(page, 'sprites-cli-version', page.getByText(/Sprites uses the pinned CLI version/));
   await page.getByRole('button', { name: 'Close agent configuration' }).click();
@@ -284,7 +282,7 @@ test('Sprites limits the CLI picker and Docker displays no runtime restrictions 
   await expect(page.getByText('Beta', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'More actions for codex' }).click();
   await page.getByRole('menuitem', { name: 'Edit agent' }).click();
-  await expect(page.getByRole('button', { name: 'NPM Tag' })).toBeEnabled();
+  await expect(page.getByRole('combobox', { name: 'CLI Version' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeEnabled();
-  await capture(page, 'docker-cli-version', page.getByRole('button', { name: 'NPM Tag' }));
+  await capture(page, 'docker-cli-version', page.getByRole('combobox', { name: 'CLI Version' }));
 });

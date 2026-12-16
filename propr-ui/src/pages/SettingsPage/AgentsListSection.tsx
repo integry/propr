@@ -34,6 +34,7 @@ interface AgentsListSectionProps {
   warning: string | null;
   onSaveAgents: (agents: AgentConfig[]) => Promise<AgentConfig[] | undefined>;
   showAddModal?: boolean;
+  editorActive?: boolean;
   onCloseAddModal?: () => void;
   onAddClick?: () => void;
   onSelectModel?: (agentId: string, modelId: string) => void;
@@ -52,6 +53,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   warning,
   onSaveAgents,
   showAddModal = false,
+  editorActive = true,
   onCloseAddModal,
   onAddClick,
   onSelectModel,
@@ -62,6 +64,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
 }) => {
   const runtimeData = useAgentExecutionCapabilities(!loading);
   const [showModal, setShowModal] = useState(false);
+  const [addDismissed, setAddDismissed] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
   const [editMode, setEditMode] = useState<'agent' | 'models' | 'discover'>('agent');
   const [loginAgent, setLoginAgent] = useState<AgentConfig | null>(null);
@@ -70,14 +73,23 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   const localHealth = useAgentHealth(agents, loading || readOnly || Boolean(agentHealth));
   const { health, recheck } = agentHealth ?? localHealth;
 
-  // Handle external trigger for add modal from header button
+  const adding = showAddModal && editorActive && !readOnly && !addDismissed;
+
+  // Only the visible layout handles a header request for the portalled editor.
   React.useEffect(() => {
-    if (showAddModal && !readOnly) {
+    if (!showAddModal) setAddDismissed(false);
+    if (adding) {
       setEditingAgent(null);
       setEditMode('agent');
-      setShowModal(true);
     }
-  }, [readOnly, showAddModal]);
+  }, [adding, showAddModal]);
+
+  const closeEditor = () => {
+    if (showAddModal) setAddDismissed(true);
+    setShowModal(false);
+    setEditingAgent(null);
+    onCloseAddModal?.();
+  };
 
   const handleEditAgent = (agent: AgentConfig, mode: typeof editMode = 'agent') => {
     setEditingAgent(agent);
@@ -117,9 +129,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
 
     const savedAgents = await onSaveAgents(updatedAgents);
     if (!savedAgents) return;
-    setShowModal(false);
-    setEditingAgent(null);
-    onCloseAddModal?.();
+    closeEditor();
     setCredentialMessage(null);
     if (options?.credential) {
       try {
@@ -204,17 +214,13 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
         <p className="text-gray-600 mt-4">Saving agents...</p>
       )}
 
-      {showModal && (
+      {editorActive && (showModal || adding) && (
         <AgentConfigModal
           agent={editingAgent}
           modelsOnly={editMode !== 'agent'}
           refreshPiModels={editMode === 'discover'}
           existingAliases={existingAliases}
-          onClose={() => {
-            setShowModal(false);
-            setEditingAgent(null);
-            onCloseAddModal?.();
-          }}
+          onClose={closeEditor}
           onSave={handleSaveAgent}
           onStoredCredentialRemoved={recheck}
           saving={saving}

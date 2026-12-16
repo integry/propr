@@ -266,6 +266,7 @@ const AiAgentsPage: React.FC = () => {
         warning={agentsWarning}
         onSaveAgents={handleSaveAgents}
         showAddModal={showAddModal}
+        editorActive={layout === (isDesktopLayout ? 'desktop' : 'mobile')}
         onCloseAddModal={handleCloseModal}
         onAddClick={handleAddAgentClick}
         onSelectModel={handleSelectModel}

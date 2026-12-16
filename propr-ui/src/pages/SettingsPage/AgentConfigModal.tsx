@@ -1,5 +1,5 @@
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
-import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useId } from 'react';
 import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
@@ -12,6 +12,7 @@ import {
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';
+import { AgentConfigDialog } from './AgentConfigDialog';
 import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPastedCredentials';
 import AgentEnabledToggle from './AgentEnabledToggle';
 import MistralApiKeyField from './MistralApiKeyField';
@@ -89,9 +90,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   agent, existingAliases, onClose, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels,
 }) => {
   const isEditing = agent !== null;
-  const dialogTitleId = useId();
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { dialogRef.current?.focus(); }, []);
+  const formId = useId();
   const runtimeData = useAgentExecutionCapabilities();
 
   const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
@@ -296,7 +295,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     onModelToggle: modelId => updateModelSelection(modelId, !formData.supportedModels.includes(modelId)),
     onDefaultModelChange: handleDefaultModelChange,
     onSelectAll: handleSelectAllModels,
-    onDeselectAll: () => { setExplicitDefaultModel(undefined); setFormData(prev => ({ ...prev, supportedModels: [] })); },
+    onDeselectAll: () => { setExplicitDefaultModel(undefined); setFormData(prev => ({ ...prev, supportedModels: [], defaultModel: undefined })); },
     onCustomLabelChange: (modelId, label) => setFormData(prev => ({
       ...prev,
       modelCustomLabels: { ...prev.modelCustomLabels, [modelId]: label },
@@ -305,50 +304,51 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} className="bg-white rounded-lg max-w-2xl w-full max-h-[90vh] flex flex-col border border-gray-300 shadow-lg outline-none">
-        <div className="flex justify-between items-center px-4 py-3 border-b border-gray-200">
-          <h3 id={dialogTitleId} className="text-base font-semibold text-gray-900">
-            {modelsOnly ? `Edit models for ${agent?.alias}` : isEditing ? 'Edit agent' : 'Add new agent'}
-          </h3>
-          <button
-            className="text-gray-500 hover:text-gray-700 text-2xl leading-none"
-            onClick={onClose}
-            disabled={saving}
-            aria-label="Close agent configuration"
-          >
-            &times;
-          </button>
-        </div>
+    <AgentConfigDialog
+      title={modelsOnly ? `Edit models for ${agent?.alias}` : isEditing ? 'Edit agent' : 'Add new agent'}
+      headerActions={!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />}
+      formId={formId}
+      onClose={onClose}
+      saving={saving}
+      submitDisabled={Boolean(submitDisabled)}
+      submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, credentialSetup, formData.type)}
+    >
+      <form id={formId} onSubmit={handleSubmit} className="min-h-0 flex-1 overflow-y-auto p-4 space-y-4">
+        {!modelsOnly && <>
+          <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
+            onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+          <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
-        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
-          {!modelsOnly && <>
-            <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
-              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
-            <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
+          <AgentCredentialSetup
+            isEditing={isEditing}
+            type={formData.type}
+            configPath={formData.configPath}
+            credentialSetup={credentialSetup}
+            configPathError={errors.configPath}
+            onCredentialSetupChange={handleCredentialSetupChange}
+            onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
+          />
 
-            <CliVersionSelector
-              agentType={formData.type}
-              restriction={cliRestriction}
-              pinnedVersion={pinnedVersion}
-              refusal={refusal}
-              cliVersionType={getCliVersionType(formData)}
-              cliVersion={formData.cliVersion}
-              cliVersionResolved={formData.cliVersionResolved}
-              versionData={versionData}
-              versionLoading={versionLoading}
-              onVersionTypeChange={handleVersionTypeChange}
-              onVersionChange={handleVersionChange}
+          {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
+            <AgentPastedCredentials
+              type={formData.type}
+              agentId={storedCredentialAgentId(agent, formData.type)}
+              value={pendingCredential}
+              onChange={next => {
+                setPendingCredential(next);
+                setErrors(prev => ({ ...prev, pastedCredential: '' }));
+              }}
+              onStoredCredentialRemoved={onStoredCredentialRemoved}
+              error={errors.pastedCredential}
             />
-
-            {formData.type === 'vibe' && (
-              <MistralApiKeyField
-                value={formData.envVars?.MISTRAL_API_KEY || ''}
-                onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
-              />
-            )}
-
-            {/* Alias */}
+          )}
+          {formData.type === 'vibe' && (
+            <MistralApiKeyField
+              value={formData.envVars?.MISTRAL_API_KEY || ''}
+              onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
+            />
+          )}
+          <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
                 ID / Alias
@@ -368,72 +368,41 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 Unique identifier using lowercase letters, numbers, and hyphens only.
               </p>
             </div>
-
-            <AgentCredentialSetup
-              isEditing={isEditing}
-              type={formData.type}
-              configPath={formData.configPath}
-              credentialSetup={credentialSetup}
-              configPathError={errors.configPath}
-              onCredentialSetupChange={handleCredentialSetupChange}
-              onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
+            <CliVersionSelector
+              agentType={formData.type}
+              restriction={cliRestriction}
+              pinnedVersion={pinnedVersion}
+              refusal={refusal}
+              cliVersionType={getCliVersionType(formData)}
+              cliVersion={formData.cliVersion}
+              cliVersionResolved={formData.cliVersionResolved}
+              versionData={versionData}
+              versionLoading={versionLoading}
+              onVersionTypeChange={handleVersionTypeChange}
+              onVersionChange={handleVersionChange}
             />
+          </div>
+        </>}
 
-            {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
-              <AgentPastedCredentials
-                type={formData.type}
-                agentId={storedCredentialAgentId(agent, formData.type)}
-                value={pendingCredential}
-                onChange={next => {
-                  setPendingCredential(next);
-                  setErrors(prev => ({ ...prev, pastedCredential: '' }));
-                }}
-                onStoredCredentialRemoved={onStoredCredentialRemoved}
-                error={errors.pastedCredential}
-              />
-            )}
-          </>}
+        {modelFields === 'pi' && (
+          <PiModelEditor
+            agentId={piAgentId}
+            refreshOnOpen={Boolean(refreshPiModels)}
+            result={discovery}
+            waitingForKeyEvidence={waitingForKeyEvidence}
+            onResult={setPiDiscovery}
+            selector={selector}
+            envVars={formData.envVars}
+            savedEnvVars={agent?.envVars}
+            showApiKeys={!modelsOnly}
+            onEnvVarChange={handlePiEnvVarChange}
+            onAddModel={modelId => updateModelSelection(modelId, true)}
+          />
+        )}
 
-          {modelFields === 'pi' && (
-            <PiModelEditor
-              agentId={piAgentId}
-              refreshOnOpen={Boolean(refreshPiModels)}
-              result={discovery}
-              waitingForKeyEvidence={waitingForKeyEvidence}
-              onResult={setPiDiscovery}
-              selector={selector}
-              envVars={formData.envVars}
-              savedEnvVars={agent?.envVars}
-              showApiKeys={!modelsOnly}
-              onEnvVarChange={handlePiEnvVarChange}
-              onAddModel={modelId => updateModelSelection(modelId, true)}
-            />
-          )}
-
-          {modelFields === 'standard' && <ModelSelector {...selector} />}
-          {!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />}
-        </form>
-
-        <div className="flex justify-end gap-2 px-4 py-3 border-t border-gray-200">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={saving}
-            className="px-3 py-1.5 text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-md transition-colors"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            onClick={handleSubmit}
-            disabled={submitDisabled}
-            className="px-3 py-1.5 text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300 rounded-md transition-colors"
-          >
-            {getAgentSubmitLabel(Boolean(saving), isEditing, credentialSetup, formData.type)}
-          </button>
-        </div>
-      </div>
-    </div>
+        {modelFields === 'standard' && <ModelSelector {...selector} />}
+      </form>
+    </AgentConfigDialog>
   );
 };
 

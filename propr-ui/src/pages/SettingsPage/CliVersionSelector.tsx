@@ -1,6 +1,6 @@
 import { RuntimeCapabilityNote } from '../../components/AgentExecutionRuntime';
 import { formatDate } from '../../utils/dateFormat';
-import React from 'react';
+import React, { useId } from 'react';
 import { CliVersionType } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import { AvailableVersionsResponse } from '../../api/agentVersionApi';
@@ -27,104 +27,113 @@ function CliVersionRestriction({ restriction, refusal, pinnedVersion }: Pick<Cli
 const CliVersionSelector: React.FC<CliVersionSelectorProps> = ({
   agentType, cliVersionType, cliVersion, cliVersionResolved, restriction, refusal, pinnedVersion,
   versionData, versionLoading, onVersionTypeChange, onVersionChange
-}) => (
-  <div>
-    <label className="block text-gray-700 mb-1.5 font-medium text-sm">CLI Version</label>
-    <div className="inline-flex bg-gray-100 rounded-full p-1 mb-2">
-      {(['default', 'tag', 'specific', 'custom'] as CliVersionType[]).map(type => (
-        <button
-          key={type}
-          type="button"
-          onClick={() => onVersionTypeChange(type)}
-          disabled={!!restriction && type !== 'default'}
-          className={`px-3 py-1 rounded-full text-xs font-medium capitalize transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
-            cliVersionType === type
-              ? 'bg-white text-gray-900 shadow-sm'
-              : 'text-gray-600 hover:text-gray-900'
-          }`}
-        >
-          {type === 'default' ? 'Default' : type === 'tag' ? 'NPM Tag' : type === 'specific' ? 'Version' : 'Custom'}
-        </button>
-      ))}
-    </div>
+}) => {
+  const selectorId = useId();
+  const version = pinnedVersion || (restriction ? undefined : AGENT_DEFAULTS[agentType].defaultCliVersion);
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <label htmlFor={selectorId} className="block text-gray-700 font-medium text-sm">CLI Version</label>
+      <select
+        id={selectorId}
+        value={restriction ? 'default' : cliVersionType}
+        disabled={!!restriction}
+        onChange={event => onVersionTypeChange(event.target.value as CliVersionType)}
+        className="w-full rounded-md border border-gray-300 bg-gray-50 px-3 py-1.5 text-sm text-gray-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500 disabled:opacity-70"
+      >
+        <option value="default">{version ? `Default (${version})` : 'Runtime-provided version'}</option>
+        <option value="tag">npm tag…</option>
+        <option value="specific">Published version…</option>
+        <option value="custom">Other version…</option>
+      </select>
 
-    <CliVersionRestriction restriction={restriction} refusal={refusal} pinnedVersion={pinnedVersion} />
+      <CliVersionRestriction restriction={restriction} refusal={refusal} pinnedVersion={pinnedVersion} />
 
-    {cliVersionType === 'default' && !restriction && (
-      <div className="bg-gray-50 border border-gray-200 rounded-md p-2">
-        <span className="text-sm text-gray-600">
-          Using default version: <code className="bg-gray-100 px-1.5 py-0.5 rounded font-mono text-xs">{AGENT_DEFAULTS[agentType].defaultCliVersion}</code>
-        </span>
-      </div>
-    )}
-
-    {cliVersionType === 'tag' && !restriction && (
-      <div>
-        <select
-          value={cliVersion || ''}
-          onChange={(e) => onVersionChange(e.target.value)}
-          className="w-full px-3 py-1.5 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 text-sm"
-          disabled={versionLoading}
-        >
-          <option value="">Select a tag...</option>
-          {versionData?.availableTags.map(tag => (
-            <option key={tag.tag} value={tag.tag}>
-              {tag.tag} ({tag.version})
-            </option>
-          ))}
-        </select>
-        {versionLoading && <p className="text-xs text-gray-500 mt-1">Loading tags...</p>}
-      </div>
-    )}
-
-    {cliVersionType === 'specific' && !restriction && (
-      <div>
-        <select
-          value={cliVersion || ''}
-          onChange={(e) => onVersionChange(e.target.value)}
-          className="w-full px-3 py-1.5 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 text-sm"
-          disabled={versionLoading}
-        >
-          <option value="">Select a version...</option>
-          {versionData?.recentVersions.map(v => (
-            <option key={v.version} value={v.version}>
-              {v.version} ({formatDate(v.publishedAt)})
-            </option>
-          ))}
-        </select>
-        {versionLoading && <p className="text-xs text-gray-500 mt-1">Loading versions...</p>}
-      </div>
-    )}
-
-    {cliVersionType === 'custom' && !restriction && (
-      <div>
-        <input
-          type="text"
-          value={cliVersion || ''}
-          onChange={(e) => onVersionChange(e.target.value)}
-          placeholder="e.g., 2.1.77"
-          className="w-full px-3 py-1.5 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 font-mono text-sm"
-        />
-        <p className="mt-1 text-xs text-gray-500">
-          Enter a specific semver version.{' '}
-          <a
-            href={`https://www.npmjs.com/package/${AGENT_DEFAULTS[agentType].npmPackage}?activeTab=versions`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-primary-600 hover:text-primary-800 underline"
+      {restriction && cliVersionType !== 'default' && (
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-slate-600">
+          <span>
+            Configured override: <code className="break-all font-mono">{cliVersion || (cliVersionType === 'tag' ? 'npm tag' : 'custom version')}</code>
+          </span>
+          <button
+            type="button"
+            onClick={() => onVersionTypeChange('default')}
+            className="rounded font-medium text-primary-700 underline underline-offset-2 focus:ring-1 focus:ring-primary-500"
           >
-            View all versions on npm
-          </a>
-        </p>
-      </div>
-    )}
+            Use runtime default
+          </button>
+        </div>
+      )}
 
-    {cliVersionResolved && cliVersionType !== 'default' && (
-      <p className="mt-1.5 text-xs text-green-600">
-        Resolved: <code className="bg-green-50 px-1.5 py-0.5 rounded">{cliVersionResolved}</code>
-      </p>
-    )}
-  </div>
-);
+      {cliVersionType === 'tag' && !restriction && (
+        <div>
+          <select
+            aria-label="npm tag"
+            value={cliVersion || ''}
+            onChange={(e) => onVersionChange(e.target.value)}
+            className="w-full px-3 py-1.5 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 text-sm"
+            disabled={versionLoading}
+          >
+            <option value="">Select a tag...</option>
+            {versionData?.availableTags.map(tag => (
+              <option key={tag.tag} value={tag.tag}>
+                {tag.tag} ({tag.version})
+              </option>
+            ))}
+          </select>
+          {versionLoading && <p className="text-xs text-gray-500 mt-1">Loading tags...</p>}
+        </div>
+      )}
+
+      {cliVersionType === 'specific' && !restriction && (
+        <div>
+          <select
+            aria-label="Published version"
+            value={cliVersion || ''}
+            onChange={(e) => onVersionChange(e.target.value)}
+            className="w-full px-3 py-1.5 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 text-sm"
+            disabled={versionLoading}
+          >
+            <option value="">Select a version...</option>
+            {versionData?.recentVersions.map(v => (
+              <option key={v.version} value={v.version}>
+                {v.version} ({formatDate(v.publishedAt)})
+              </option>
+            ))}
+          </select>
+          {versionLoading && <p className="text-xs text-gray-500 mt-1">Loading versions...</p>}
+        </div>
+      )}
+
+      {cliVersionType === 'custom' && !restriction && (
+        <div>
+          <input
+            type="text"
+            aria-label="Custom CLI version"
+            value={cliVersion || ''}
+            onChange={(e) => onVersionChange(e.target.value)}
+            placeholder="e.g., 2.1.77"
+            className="w-full px-3 py-1.5 bg-gray-50 text-gray-900 border border-gray-300 rounded-md focus:ring-2 focus:ring-primary-500 focus:border-primary-500 font-mono text-sm"
+          />
+          <p className="mt-1 text-xs text-gray-500">
+            Enter a specific semver version.{' '}
+            <a
+              href={`https://www.npmjs.com/package/${AGENT_DEFAULTS[agentType].npmPackage}?activeTab=versions`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-primary-600 hover:text-primary-800 underline"
+            >
+              View all versions on npm
+            </a>
+          </p>
+        </div>
+      )}
+
+      {!restriction && cliVersionResolved && cliVersionType !== 'default' && (
+        <p className="mt-1.5 text-xs text-green-600">
+          Resolved: <code className="bg-green-50 px-1.5 py-0.5 rounded">{cliVersionResolved}</code>
+        </p>
+      )}
+    </div>
+  );
+};
 
 export default CliVersionSelector;

@@ -11,6 +11,8 @@ import { getAgentCredentials } from '../../api/agentCredentialApi';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import { piLoginProviderChoices, piProviderLabel } from './piAgentFieldsUtils';
+import { PI_BUILT_IN_LOGIN_PROVIDERS, PI_LOGIN_CATALOG_VERSION } from './piBuiltInLoginProviders';
+import { AGENT_DEFAULTS } from '../../config/modelDefinitions';
 
 interface PiLoginOptionsDialogProps {
   agent: AgentConfig;
@@ -19,6 +21,7 @@ interface PiLoginOptionsDialogProps {
 }
 
 const OTHER_PROVIDER = '__other__';
+const CREDENTIAL_SETUP_PROVIDERS = new Set(['amazon-bedrock', 'google-vertex']);
 
 function getUnlockedModels(agent: AgentConfig, provider: string, defaultModel?: string): string[] {
   const configured = [...new Set([...(defaultModel ? [defaultModel] : []), ...agent.supportedModels])]
@@ -38,9 +41,17 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
       return provider && isValidAgentLoginProvider(provider) ? provider : undefined;
     } catch { return undefined; }
   });
+  const shippedVersion = !agent.cliVersionType || agent.cliVersionType === 'default';
+  const cliVersion = shippedVersion ? (agent.cliVersionResolved || AGENT_DEFAULTS.pi.defaultCliVersion)
+    : (agent.cliVersionResolved || (agent.cliVersionType === 'tag' ? undefined : agent.cliVersion));
+  const hasCatalog = cliVersion === PI_LOGIN_CATALOG_VERSION;
+  const catalog = hasCatalog ? PI_BUILT_IN_LOGIN_PROVIDERS : [];
   const choices = useMemo(() => [...new Set([
     ...piLoginProviderChoices(agent), ...loggedIn, ...(lastProvider ? [lastProvider] : []),
   ])], [agent, loggedIn, lastProvider]);
+  const additionalProviders = catalog.filter(([id]) => !choices.includes(id));
+  const providerLabel = (id: string) => getPiProviderInfo(id)?.label
+    ?? catalog.find(([providerId]) => providerId === id)?.[1] ?? piProviderLabel(id);
   const defaultModel = agent.defaultModel || agent.supportedModels[0];
   const modelProviders = getPiLoginProviders(agent.supportedModels, defaultModel);
   const defaultProvider = modelProviders[0];
@@ -54,8 +65,13 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
   // id): a choice made for one provider never carries over to another.
   // Providers without an account sign-in only take an API key.
   const [methodChoice, setMethodChoice] = useState<{ provider: string; apiKey: boolean } | undefined>();
-  const keyOnly = info !== undefined && !info.accountLogin;
-  const apiKey = keyOnly || (methodChoice?.provider === provider ? methodChoice.apiKey : false);
+  const methods = catalog.find(([id]) => id === provider)?.[2];
+  // ProPR already forces the key flow for older known key-only IDs on the
+  // server. Do not offer a choice the server cannot honor.
+  const keyOnly = (info !== undefined && !info.accountLogin) || methods === 'key';
+  const accountOnly = methods === 'account' && !keyOnly;
+  const apiKey = keyOnly || (!accountOnly && methodChoice?.provider === provider && methodChoice.apiKey);
+  const externalCredentials = hasCatalog && CREDENTIAL_SETUP_PROVIDERS.has(provider);
   const setApiKey = (value: boolean) => setMethodChoice({ provider, apiKey: value });
   const dialogRef = useRef<HTMLDivElement>(null);
   const valid = isValidAgentLoginProvider(provider);
@@ -129,17 +145,26 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
               >
                 {choices.map(id => (
                   <option key={id} value={id}>
-                    {piProviderLabel(id)}{loggedIn.includes(id) && ' · Logged in'}{id === defaultProvider && ' (default model provider)'}
+                    {providerLabel(id)}{loggedIn.includes(id) && ' · Logged in'}{id === defaultProvider && ' (default model provider)'}
                   </option>
                 ))}
+                {additionalProviders.length > 0 && (
+                  <optgroup label="More built-in providers">
+                    {additionalProviders.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                  </optgroup>
+                )}
                 <option value={OTHER_PROVIDER}>Other provider…</option>
               </select>
+              <p className="mt-1.5 text-xs text-slate-600">
+                {hasCatalog ? `Built-in providers for Pi ${PI_LOGIN_CATALOG_VERSION}. Use Other provider for installed extensions.`
+                  : `The full catalog is verified for Pi ${PI_LOGIN_CATALOG_VERSION}. Use Other provider for IDs supported by your installed version or extensions.`}
+              </p>
               {selected === OTHER_PROVIDER && (
                 <input
                   aria-label="Pi provider id"
                   value={customProvider}
                   onChange={event => setCustomProvider(event.target.value)}
-                  placeholder="e.g. fireworks"
+                  placeholder="e.g. your-provider-id"
                   autoComplete="off"
                   spellCheck={false}
                   className="mt-2 w-full rounded-md border border-gray-300 bg-gray-50 px-3 py-1.5 font-mono text-sm text-gray-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500"
@@ -147,7 +172,7 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
               )}
               {provider && (
                 <div id="pi-login-provider-models" className="mt-2 space-y-1 text-xs text-gray-600" aria-live="polite">
-                  <p>{unlockedModels.length ? `Unlocks ${unlockedModels.join(', ')}.` : `Discovers the models available through ${piProviderLabel(provider)}.`}</p>
+                  <p>{unlockedModels.length ? `Unlocks ${unlockedModels.join(', ')}.` : `Discovers the models available through ${providerLabel(provider)}.`}</p>
                   {defaultModel && defaultProvider && provider !== defaultProvider && !loggedIn.includes(defaultProvider) && (
                     <p>The default model, {getModelDisplayName(defaultModel)}, requires a login for {piProviderLabel(defaultProvider)}.</p>
                   )}
@@ -160,13 +185,13 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
               <div className="grid grid-cols-2 gap-2">
                 {[
                   { value: false, label: 'Sign in with an account', hint: 'Device code or a pasted redirect URL' },
-                  { value: true, label: 'Save an API key', hint: 'Typed into the login terminal' },
+                  { value: true, label: externalCredentials ? 'Configure cloud credentials' : 'Save an API key', hint: 'Entered in the login terminal' },
                 ].map(option => (
                   <button
                     key={option.label}
                     type="button"
                     aria-pressed={apiKey === option.value}
-                    disabled={!option.value && keyOnly}
+                    disabled={option.value ? accountOnly : keyOnly}
                     onClick={() => setApiKey(option.value)}
                     className={`rounded-md border px-3 py-2 text-left text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       apiKey === option.value
