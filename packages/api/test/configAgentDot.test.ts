@@ -110,6 +110,9 @@ test('agent settings save and reload keeps the stock Dot projected and leaves re
   assert.deepEqual(await getConfig('agents', [], { fresh: true }), []);
 
   assert.equal((await update([stock])).status, 200);
+  assert.deepEqual((await readAgents())[0].dotSubagentDefaults, defaults);
+  assert.deepEqual(await getConfig('agents', [], { fresh: true }), []);
+  assert.equal((await update([{ ...stock, dotSubagentDefaults: {} }])).status, 200);
   assert.ok(!('dotSubagentDefaults' in (await readAgents())[0]));
   assert.equal(await getConfig(stockKey, null, { fresh: true }), null);
 
@@ -130,4 +133,26 @@ test('agent settings save and reload keeps the stock Dot projected and leaves re
     assert.deepEqual(await getConfig('settings', {}, { fresh: true }), { default_agent_alias: alias });
     assert.equal(appliedDefault, alias);
   }
+
+  // An older full replacement preserves an existing explicit Dot row too.
+  const custom: AgentConfig = { ...stock, id: 'my-worker', alias: 'my-worker' };
+  await saveConfig('agents', [{ ...custom, dotSubagentDefaults: defaults }]);
+  assert.equal((await update([custom])).status, 200);
+  assert.deepEqual((await readAgents())[0].dotSubagentDefaults, defaults);
+  const cleared = await update([{ ...custom, dotSubagentDefaults: {} }]);
+  assert.equal(cleared.status, 200);
+  assert.ok(!('dotSubagentDefaults' in (cleared.body.agents ?? [])[0]));
+  assert.ok(!('dotSubagentDefaults' in (await readAgents())[0]));
+
+  // Neither another agent type with the same id nor a different id inherits this preference.
+  await saveConfig('agents', [{ ...custom, dotSubagentDefaults: defaults }]);
+  const switched = await update([{ ...explicit, id: custom.id }], true);
+  assert.equal(switched.status, 200);
+  assert.ok(!('dotSubagentDefaults' in (await readAgents())[0]));
+  await saveConfig('agents', [{ ...custom, dotSubagentDefaults: defaults }]);
+  const replacement = await update([{ ...custom, id: 'replacement-worker' }]);
+  assert.equal(replacement.status, 200);
+  const [replaced] = await readAgents();
+  assert.equal(replaced.id, 'replacement-worker');
+  assert.ok(!('dotSubagentDefaults' in replaced));
 });

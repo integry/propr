@@ -24,7 +24,7 @@ On staging, use a dedicated staging bearer and list only the staging test reposi
 
 ### Optional subagent defaults
 
-In the Dot agent configuration, you can save a subagent model identifier, a reasoning effort, both, or neither. These are preferences for delegated child work, not a way to change the root Dot model (GPT-6.3 Astra), a model availability guarantee, or new execution authority. Reasoning effort accepts `low`, `medium`, `high`, `xhigh`, or `max`. Use a bare lowercase model identifier, never a credential.
+In the Dot agent configuration, you can save a subagent model identifier, a reasoning effort, both, or neither. These are preferences for delegated child work, not a way to change the root Dot model (GPT-6.3 Astra), a model availability guarantee, or new execution authority. Reasoning effort accepts `low`, `medium`, `high`, `xhigh`, or `max`. Use a bare lowercase model identifier, never a credential. In a full agent settings API update, omit `dotSubagentDefaults` to leave the existing preferences alone, or send an empty object to clear them.
 
 A worker client that handles these preferences adds `includeSubagentDefaults: true` to its existing claim call. With saved preferences, the assignment carries `dotSubagentDefaults: { model?, reasoningEffort? }` for implementation, reviews, plans, and merges alike. Empty preferences are omitted, and legacy clients get their previous assignment shape. A worker may use its normal defaults when it cannot honor a requested model or effort. ProPR does not claim that a worker is connected or that it used a preference simply because settings were saved.
 
