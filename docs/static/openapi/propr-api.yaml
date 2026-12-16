@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 384
-    documented: 144
+    total: 385
+    documented: 145
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -5914,6 +5914,39 @@ paths:
       responses:
         "200":
           description: up_to_date or updated status with resolved 40-character commit SHA and immutable bundle.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/extensions/v1/skills/github/update-source:
+    post:
+      operationId: updateAgentExtensionGitSkillSource
+      summary: Replace a library GitHub skill and migrate automation references atomically.
+      description: Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: bundleId and optional trackingBranch, exact commit SHA, limits and expectedRevision. A branch resolves to its tip. Omitting both branch and commit locks the current commit.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: Updated library, immutable bundle and resolved commit.
           content:
             application/json:
               schema:

@@ -1,9 +1,7 @@
 import {
   InstanceStorageCapabilities, InstanceRepositoryInventory, InstanceDatabaseExportRequest, InstanceDatabaseExportQuery, InstanceDatabaseExport,
   InstanceStorageUsage, InstanceStoragePolicy, InstanceStoragePolicyRequest, InstanceStoragePreviewRequest, InstanceStorageExecuteRequest, InstanceStoragePreview, InstanceStorageResult, InstanceStorageResultQuery,
-  AuthenticatedUser,
-  Compatibility,
-  DemoModeStatus,
+  AuthenticatedUser, Compatibility, DemoModeStatus,
   DesktopDiscovery,
   DesktopPairingActivationReceipt,
   DesktopPairingCancellation, DesktopPairingPoll, DesktopPairingPollRequest, DesktopPairingStart, DesktopPairingStartRequest,
@@ -71,6 +69,9 @@ export const SYSTEM_ROUTE_DOCS: Record<string, RouteDoc> = {
   },
   'POST /api/instance/extensions/v1/skills/github': {
     operationId: 'importAgentExtensionGitSkill', summary: 'Import an authorized GitHub skill at an exact commit and relative directory.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'repository, 40-character commit SHA, directory, and optional opt-in trackingBranch. Caller repository authorization is required.' }, responses: { 200: { description: 'Immutable digest and exact source commit.', schema: JsonObject } },
+  },
+  'POST /api/instance/extensions/v1/skills/github/update-source': {
+    operationId: 'updateAgentExtensionGitSkillSource', summary: 'Replace a library GitHub skill and migrate automation references atomically.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'bundleId and optional trackingBranch, exact commit SHA, limits and expectedRevision. A branch resolves to its tip. Omitting both branch and commit locks the current commit.' }, responses: { 200: { description: 'Updated library, immutable bundle and resolved commit.', schema: JsonObject } },
   },
   'POST /api/instance/extensions/v1/skills/github/sync': {
     operationId: 'syncAgentExtensionGitSkill', summary: 'Sync an opt-in branch-tracked GitHub skill bundle to the latest commit on its tracked branch.', tags: ['Configuration'], requestBody: { schema: JsonObject, description: 'bundleId of a GitHub skill in the current library imported with trackingBranch. Fails closed on validation errors; 409 when the library does not reference the bundle, for example because another sync replaced it.' }, responses: { 200: { description: 'up_to_date or updated status with resolved 40-character commit SHA and immutable bundle.', schema: JsonObject } },

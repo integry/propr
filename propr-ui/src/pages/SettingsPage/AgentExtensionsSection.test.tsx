@@ -3,10 +3,10 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExtensionLibraryRevision } from '@propr/shared';
 import AgentExtensionsSection from './AgentExtensionsSection';
-import { extensionLibraryHistory, getExtensionLibrary, importArchiveSkill, saveExtensionLibrary, setExtensionItemEnabled, validateExtensionLibrary } from '../../api/extensionProfilesApi';
+import { syncGithubSkill, extensionLibraryHistory, getExtensionLibrary, importArchiveSkill, saveExtensionLibrary, setExtensionItemEnabled, validateExtensionLibrary } from '../../api/extensionProfilesApi';
 
 vi.mock('../../api/extensionProfilesApi', () => ({
-  getExtensionLibrary: vi.fn(), saveExtensionLibrary: vi.fn(), setExtensionItemEnabled: vi.fn(), extensionLibraryHistory: vi.fn(),
+  syncGithubSkill: vi.fn(), getExtensionLibrary: vi.fn(), saveExtensionLibrary: vi.fn(), setExtensionItemEnabled: vi.fn(), extensionLibraryHistory: vi.fn(),
   validateExtensionLibrary: vi.fn(), importArchiveSkill: vi.fn(), importGithubSkill: vi.fn(), discoverExtensionTools: vi.fn(),
   listGithubSkillRefs: vi.fn(), resolveGithubSkillRef: vi.fn(),
 }));
@@ -43,6 +43,45 @@ describe('AgentExtensionsSection', () => {
     vi.clearAllMocks();
     vi.mocked(getExtensionLibrary).mockResolvedValue({ instanceId: 'instance', library, bundles: [], catalog: [], usage });
     vi.mocked(saveExtensionLibrary).mockImplementation(async (input) => ({ library: { ...library, ...input, revision: 4 } as ExtensionLibraryRevision }));
+  });
+
+  it('announces sync results, retains failed rows and adopts updated bundles', async () => {
+    const source = { kind: 'github' as const, repository: 'example/docs', directory: 'skills/test', trackingBranch: 'main', commit: 'a'.repeat(40) };
+    const tracked = { ...bundle, source };
+    vi.mocked(getExtensionLibrary).mockResolvedValue({ instanceId: 'instance', library: { ...library, skillBundles: [tracked] } });
+    const view = await section();
+    const sync = () => within(view).getByRole('button', { name: 'Sync' });
+    expect(view).toHaveTextContent('Tracking main @ aaaaaaa');
+    vi.mocked(syncGithubSkill).mockRejectedValueOnce(new Error('Repository unavailable'));
+    fireEvent.click(sync());
+    expect(await within(view).findByRole('alert')).toHaveTextContent('Repository unavailable');
+    vi.mocked(syncGithubSkill).mockResolvedValueOnce({ status: 'up_to_date', commit: source.commit, bundle: tracked });
+    fireEvent.click(sync());
+    expect(await within(view).findByRole('status')).toHaveTextContent('already up to date at aaaaaaa');
+    const next = { ...tracked, id: newBundleId, source: { ...source, commit: 'b'.repeat(40) } };
+    vi.mocked(syncGithubSkill).mockResolvedValueOnce({ status: 'updated', commit: next.source.commit, bundle: next,
+      library: { ...library, revision: 4, skills: [{ ...library.skills[0], bundleId: next.id }], skillBundles: [next] } });
+    fireEvent.click(sync());
+    await within(view).findByText(/Tracking main @ bbbbbbb/);
+    expect(view).toHaveTextContent('Documentation review synced to bbbbbbb.');
+    expect(syncGithubSkill).toHaveBeenCalledWith(bundleId);
+  });
+
+  it('syncs each tracked skill and reports partial success', async () => {
+    const source = { kind: 'github' as const, repository: 'example/docs', directory: 'skills/test', trackingBranch: 'main', commit: 'a'.repeat(40) };
+    const first = { ...bundle, source };
+    const second = { ...first, id: newBundleId, name: 'Another skill' };
+    vi.mocked(getExtensionLibrary).mockResolvedValue({ instanceId: 'instance', library: { ...library,
+      skills: [library.skills[0], { ...library.skills[0], bundleId: second.id }], skillBundles: [first, second] } });
+    const result = deferred<Awaited<ReturnType<typeof syncGithubSkill>>>();
+    vi.mocked(syncGithubSkill).mockReturnValueOnce(result.promise).mockRejectedValueOnce(new Error('Repository unavailable'));
+    const view = await section();
+    fireEvent.click(within(view).getByRole('button', { name: 'Sync all tracked' }));
+    expect(within(view).getByRole('button', { name: 'Syncing…' })).toBeDisabled();
+    await act(async () => result.resolve({ status: 'up_to_date', bundle: first, commit: source.commit }));
+    expect(await within(view).findByRole('status')).toHaveTextContent('0 updated, 1 already up to date, 1 failed');
+    expect(within(view).getByRole('alert')).toHaveTextContent('Repository unavailable');
+    expect(vi.mocked(syncGithubSkill).mock.calls).toEqual([[first.id], [second.id]]);
   });
 
   it('lists servers and skills as rows with their limits, automatic use, explanation and no profile wording', async () => {

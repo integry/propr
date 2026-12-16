@@ -14,7 +14,7 @@ const badge = 'inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-s
  * tagged "From plugin: <name>", linking to the plugin, and cannot be removed
  * here: uninstalling the plugin removes it. Its form edits only the limits.
  */
-export function ExtensionItemRow({ name, kind, capability, item, enabled, pending, busy, notes, onToggle, onEdit, onRemove, testId, managedBy, pluginName, children }: {
+export function ExtensionItemRow({ name, kind, capability, item, enabled, pending, busy, notes, onToggle, onEdit, onRemove, testId, managedBy, pluginName, actions, children }: {
   name: string;
   kind: string;
   capability?: 'read' | 'write';
@@ -34,6 +34,7 @@ export function ExtensionItemRow({ name, kind, capability, item, enabled, pendin
   pluginName?: string;
   /** Item-specific state and actions shown under the notes, such as an OAuth connection. */
   children?: ReactNode;
+  actions?: ReactNode;
 }) {
   const [confirming, setConfirming] = useState(false);
   return (
@@ -75,6 +76,7 @@ export function ExtensionItemRow({ name, kind, capability, item, enabled, pendin
           </>
         ) : (
           <>
+            {actions}
             <button type="button" className={buttonClass} disabled={busy} onClick={onEdit}>{managedBy ? 'Edit limits' : 'Edit'}</button>
             {!managedBy && <button type="button" className={dangerButtonClass} disabled={busy} onClick={() => setConfirming(true)}>Remove</button>}
           </>

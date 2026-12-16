@@ -167,12 +167,13 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   app.use(createApiRequestRateLimiter({ PROPR_API_RATE_LIMIT_MAX: '100' }));
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.user = { id: '1' } as typeof req.user;
-    req.authorization = { role: 'admin', permissions: ['instance.manage_settings'], source: 'local' };
+    if (!req.get('x-test-anonymous')) req.user = { id: '1' } as typeof req.user;
+    req.authorization = { role: req.get('x-test-member') ? 'member' : 'admin', permissions: ['instance.manage_settings'], source: 'local' };
     next();
   });
   app.post('/import', routes.importGithub);
   app.post('/sync', routes.syncGithub);
+  app.post('/source-update', routes.updateGithubSource);
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(r => server.once('listening', r));
   t.after(async () => {
@@ -324,4 +325,36 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   const libUnchanged = await store.readLibrary('1');
   assert.equal(libUnchanged.revision, synced.revision);
   assert.equal(libUnchanged.skills[0].bundleId, ids.at(-1));
+  currentSkillMarkdown = '---\nname: pinned-test\ndescription: Valid fixture\n---\nReview.';
+  let activeId = ids.at(-1)!;
+  const update = async (source: { trackingBranch?: string; commit?: string }, commit: string) => {
+    const res = await post('/source-update', { bundleId: activeId, ...source });
+    assert.equal(res.status, 200);
+    const result = await res.json();
+    assert.deepEqual(result.bundle.source, { kind: 'github', repository: 'team/repo', directory: 'skills/test', ...source, commit });
+    activeId = result.bundle.id;
+    assert.deepEqual(result.library.skills, [{ ...synced.skills[0], bundleId: activeId }]);
+    assert.deepEqual(JSON.parse((await database('agent_definitions').where({ id: 'explicit' }).first()).extensions).skills, [other, activeId]);
+  };
+  await update({}, '4'.repeat(40));
+  await update({ commit: sha }, sha);
+  await update({ trackingBranch: 'main' }, currentBranchSha);
+  await update({ trackingBranch: 'release/v2' }, currentBranchSha);
+  assert.equal((await post('/source-update', { bundleId: activeId, commit: 'short' })).status, 400);
+  assert.equal((await post('/source-update', { bundleId: activeId, trackingBranch: 'bad..ref' })).status, 400);
+  assert.equal((await post('/source-update', { bundleId: trackedBundle.id })).status, 409);
+  const limits = { repositories: ['team/other'], agents: [], autoApply: false };
+  const revision = (await store.readLibrary('1')).revision;
+  assert.equal((await post('/source-update', { bundleId: activeId, expectedRevision: revision - 1, limits })).status, 409);
+  const edited = await post('/source-update', { bundleId: activeId, expectedRevision: revision, limits });
+  assert.equal(edited.status, 200);
+  const { bundle: locked, library: saved } = await edited.json();
+  assert.equal(saved.revision, revision + 1);
+  assert.deepEqual(saved.skills, [{ ...synced.skills[0], ...limits, bundleId: locked.id }]);
+  assert.deepEqual(JSON.parse((await database('agent_definitions').where({ id: 'explicit' }).first()).extensions).skills, [other, locked.id]);
+  for (const [header, status] of [['x-test-anonymous', 401], ['x-test-member', 403], ['x-propr-extensions', 403]] as const) {
+    const res = await fetch(base + '/source-update', { method: 'POST', headers: { ...headers, [header]: 'invalid' }, body: '{}' });
+    assert.equal(res.status, status);
+  }
+
 });

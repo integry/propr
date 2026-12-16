@@ -136,7 +136,9 @@ export class ExtensionLibraryStore {
     return row ? JSON.parse(row.descriptor) as ExtensionSkillBundle : null;
   }
   private assertActiveSkill(library: ExtensionLibraryRevision, bundleId: string): void {
-    if (!library.skills.some(s => s.bundleId === bundleId)) throw new ExtensionError(409, 'Skill bundle is not in the current extension library; refresh and retry');
+    const skill = library.skills.find(s => s.bundleId === bundleId);
+    if (skill?.managedBy) throw new ExtensionError(409, 'Plugin-managed skill sources cannot be changed');
+    if (!skill) throw new ExtensionError(409, 'Skill bundle is not in the current extension library; refresh and retry');
   }
   /** Refuse with a 409 when the current library does not reference `bundleId`, for example because a sync replaced it. */
   async assertSkillActive(actor: string, bundleId: string): Promise<void> {
@@ -151,7 +153,15 @@ export class ExtensionLibraryStore {
    * automation adding the previous bundle is either moved here or refused. Throws
    * a 409 when the library does not (or no longer) reference the previous bundle.
    */
-  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string): Promise<ExtensionLibraryRevision> {
+  async replaceSkillBundle(
+    actor: string,
+    previousBundleId: string,
+    nextBundleId: string,
+    { limits, expectedRevision }: {
+      limits?: Pick<ExtensionLibrarySkill, 'repositories' | 'agents' | 'autoApply'>;
+      expectedRevision?: number;
+    } = {},
+  ): Promise<ExtensionLibraryRevision> {
     await this.authorize(actor);
     return this.database.transaction(async trx => {
       await this.authorize(actor, trx);
@@ -159,10 +169,11 @@ export class ExtensionLibraryStore {
       const instanceId = await this.instanceId(trx);
       const head = await this.head(trx);
       this.assertActiveSkill(head.snapshot, previousBundleId);
+      if (expectedRevision !== undefined && expectedRevision !== head.snapshot.revision) throw new ExtensionError(409, 'The library changed. Refresh and retry.');
       const nextRow = await trx('extension_skill_bundles').where({ id: nextBundleId, instance_id: instanceId }).first('id');
       if (!nextRow) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
       await migrateAutomationSkill(trx, previousBundleId, nextBundleId);
-      const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, bundleId: nextBundleId } : s));
+      const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, ...limits, bundleId: nextBundleId } : s));
       return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map(), 'carry', undefined, { from: previousBundleId, to: nextBundleId });
     });
   }
