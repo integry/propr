@@ -18,11 +18,19 @@ link_sprite_node() {
     link_node_dir "$(dirname "$real_node")" "$target_dir"
 }
 
+# node is linked; npm and npx get wrappers that run them from their own
+# directory, because npm's launcher finds npm-cli.js relative to the path it was
+# started as (through a symlink in <target dir> it would look under <target dir>/../lib).
 link_node_dir() {
     local real_dir="$1" target_dir="$2" bin
     log "linking node, npm and npx from $real_dir into $target_dir"
-    for bin in node npm npx; do
-        if [ -e "$real_dir/$bin" ]; then ln -sf "$real_dir/$bin" "$target_dir/$bin"; fi
+    if [ -e "$real_dir/node" ]; then ln -sf "$real_dir/node" "$target_dir/node"; fi
+    for bin in npm npx; do
+        if [ -e "$real_dir/$bin" ]; then
+            rm -f "$target_dir/$bin"
+            printf '#!/bin/sh\nexec %q "$@"\n' "$real_dir/$bin" > "$target_dir/$bin"
+            chmod 755 "$target_dir/$bin"
+        fi
     done
     hash -r
 }

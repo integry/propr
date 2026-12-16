@@ -261,22 +261,28 @@ test('Sprite setup links the Node that Sprites 2 manages with mise onto the root
         const installs = path.join(dir, 'installs');
         for (const version of ['22.1.0', '26.10.0', '26']) {
             fs.mkdirSync(path.join(installs, 'node', version, 'bin'), { recursive: true });
-            for (const bin of ['node', 'npm', 'npx']) fs.writeFileSync(path.join(installs, 'node', version, 'bin', bin), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+            // Like npm's launcher, npm and npx locate their files relative to the path they were started as.
+            fs.writeFileSync(path.join(installs, 'node', version, 'bin', 'node'), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+            for (const bin of ['npm', 'npx']) fs.writeFileSync(path.join(installs, 'node', version, 'bin', bin), '#!/bin/sh\necho "$(dirname "$0")" "$@"\n', { mode: 0o755 });
         }
         const link = (mise: string, target: string, pathDirs = '/usr/bin:/bin') => {
             fs.mkdirSync(target);
             const result = spawnSync('/bin/bash', ['-c', 'source scripts/sprites-agent-setup.sh; link_mise_node "$1" "$2" "$3"', 'test', mise, installs, target],
                 { env: { PATH: pathDirs }, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
-            return Object.fromEntries(fs.readdirSync(target).map(bin => [bin, fs.readlinkSync(path.join(target, bin))]));
+            // node is a link; npm and npx run from their own directory, wherever they are started.
+            const run = (bin: string) => spawnSync(path.join(target, bin), ['install', 'x y'], { encoding: 'utf8' }).stdout.trim();
+            return Object.fromEntries(fs.readdirSync(target).map(bin => [bin, bin === 'node' ? fs.readlinkSync(path.join(target, bin)) : run(bin)]));
         };
+        const bin = (version: string) => path.join(installs, 'node', version, 'bin');
         // No usable mise: the newest installed version.
         assert.deepEqual(link(path.join(dir, 'no-mise'), path.join(dir, 'a')),
-            Object.fromEntries(['node', 'npm', 'npx'].map(bin => [bin, path.join(installs, 'node', '26.10.0', 'bin', bin)])));
+            { node: path.join(bin('26.10.0'), 'node'), npm: `${bin('26.10.0')} install x y`, npx: `${bin('26.10.0')} install x y` });
         // mise names the version in use.
         const mise = path.join(dir, 'mise');
-        fs.writeFileSync(mise, `#!/bin/sh\n[ "$1 $2" = "which node" ] && echo ${path.join(installs, 'node', '22.1.0', 'bin', 'node')}\n`, { mode: 0o755 });
-        assert.equal(link(mise, path.join(dir, 'b')).node, path.join(installs, 'node', '22.1.0', 'bin', 'node'));
+        fs.writeFileSync(mise, `#!/bin/sh\n[ "$1 $2" = "which node" ] && echo ${path.join(bin('22.1.0'), 'node')}\n`, { mode: 0o755 });
+        assert.deepEqual(link(mise, path.join(dir, 'b')),
+            { node: path.join(bin('22.1.0'), 'node'), npm: `${bin('22.1.0')} install x y`, npx: `${bin('22.1.0')} install x y` });
         // A node already on PATH (Sprites 1 after link_sprite_node) is left alone.
         assert.deepEqual(link(mise, path.join(dir, 'c'), `${path.join(installs, 'node', '26', 'bin')}:/usr/bin:/bin`), {});
     } finally {
