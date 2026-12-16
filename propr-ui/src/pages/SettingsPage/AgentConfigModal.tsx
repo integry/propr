@@ -331,7 +331,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
-            {formData.type === 'dot' ? <p className="text-xs text-gray-600">Dot uses an external MCP worker. Configure a worker with repository access on the ProPR server before enabling this agent.</p> : <CliVersionSelector
+            {formData.type === 'dot' ? <p className="text-xs text-gray-600">Dot uses an external MCP worker. A stock Dot agent is available automatically after an administrator connects a worker for an enabled repository.</p> : <CliVersionSelector
               agentType={formData.type}
               restriction={cliRestriction}
               pinnedVersion={pinnedVersion}

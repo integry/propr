@@ -1,3 +1,4 @@
+import { readDotWorkerConfig } from '@propr/core';
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
 import { FlyMachinesRuntime, SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
@@ -355,7 +356,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 logger.info({ event }, 'Received config update event');
 
                 // Handle agent config updates by refreshing the registry
-                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update') {
+                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update'
+                    || (event.subtype === 'repos_update' && readDotWorkerConfig().length > 0)) {
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
                     intakeReadiness.refresh();
                 }

@@ -9,6 +9,9 @@ import logger from '../utils/logger.js';
 import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
+import { projectStockDotAgent } from './stockDotAgent.js';
+import { readDotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
+import type { RepoToMonitor } from './configManager.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
 
 export { migrateAgentConfig } from './configManagerAgentMigrations.js';
@@ -66,7 +69,10 @@ export function getDefaultConfigPath(agentType: AgentConfig['type']): string {
 export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConfig[]> {
     const agents = await getConfig<AgentConfig[]>('agents', [], options);
     logger.info({ agentCount: agents.length }, 'Successfully loaded agents configuration');
-    return agents;
+    const workers = readDotWorkerConfig();
+    if (workers.length === 0 || agents.some(agent => agent.type === 'dot')) return agents;
+    const repos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
+    return projectStockDotAgent(agents, Array.isArray(repos) ? repos : [], workers);
 }
 
 /**

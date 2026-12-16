@@ -1,3 +1,4 @@
+import { readDotWorkerConfig } from '@propr/core';
 import 'dotenv/config';
 import { enablePullRequestStatusMaintenance } from './jobs/pullRequestStatusSignal.js';
 import { scheduleManagedDiagnostics } from './daemon/managedDiagnostics.js';
@@ -405,7 +406,8 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
                 await enqueueConfigReload();
 
                 // 2. Handle specific update types
-                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update') {
+                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update'
+                    || (event.subtype === 'repos_update' && readDotWorkerConfig().length > 0)) {
                     logger.info('Refreshing AgentRegistry...');
                     try {
                         await AgentRegistry.getInstance().refresh();

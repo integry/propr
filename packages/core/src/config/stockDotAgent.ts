@@ -1,0 +1,40 @@
+import { DOT_MODEL_ID } from '@propr/shared';
+import { readDotWorkerConfig, type DotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
+import type { AgentConfig } from './configManagerAgents.js';
+
+export const STOCK_DOT_AGENT_ID = '5244c1cc-c74c-5f9e-81d0-ad76ba8e2794';
+
+export function isStockDotAgent(agent: Pick<AgentConfig, 'id' | 'type'>): boolean {
+    return agent.type === 'dot' && agent.id === STOCK_DOT_AGENT_ID;
+}
+
+function stockAlias(agents: AgentConfig[]): string {
+    const aliases = new Set(agents.map(agent => agent.alias));
+    let alias = 'dot';
+    for (let suffix = 2; aliases.has(alias); suffix++) alias = `dot-${suffix}`;
+    return alias;
+}
+
+/** Saving an unchanged Settings page must not turn a generated entry into explicit config. */
+export function omitUnmodifiedStockDotAgent(agents: AgentConfig[]): AgentConfig[] {
+    const alias = stockAlias(agents.filter(agent => !isStockDotAgent(agent)));
+    return agents.filter(agent => !(isStockDotAgent(agent) && agent.enabled && agent.alias === alias
+        && agent.defaultModel === DOT_MODEL_ID && agent.supportedModels.length === 1
+        && agent.supportedModels[0] === DOT_MODEL_ID && !Object.keys(agent.modelCustomLabels ?? {}).length
+        && !Object.keys(agent.modelReasoningLevels ?? {}).length));
+}
+
+export function projectStockDotAgent(
+    agents: AgentConfig[],
+    repositories: readonly { name: string; enabled: boolean }[],
+    workers: readonly DotWorkerConfig[] = readDotWorkerConfig(),
+): AgentConfig[] {
+    if (agents.some(agent => agent.type === 'dot' || agent.id === STOCK_DOT_AGENT_ID)) return agents;
+    const permitted = new Set(workers.flatMap(worker => worker.repositories));
+    if (!repositories.some(repo => repo?.enabled === true && typeof repo.name === 'string'
+        && permitted.has(repo.name.trim().toLowerCase()))) return agents;
+    return [...agents, {
+        id: STOCK_DOT_AGENT_ID, type: 'dot', alias: stockAlias(agents), enabled: true, configPath: '', dockerImage: '',
+        supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID,
+    }];
+}

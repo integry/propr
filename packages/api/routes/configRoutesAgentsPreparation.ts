@@ -4,6 +4,7 @@ import {
   findAgentCliVersionConflicts,
   generateAgentBundleImageTag,
   getAgentCliVersionMatrix,
+  isStockDotAgent,
   resolveVersion,
 } from '@propr/core';
 import type { AgentConfig, AgentType, CliVersionType } from '@propr/core';
@@ -27,7 +28,7 @@ export function resolveDefaultAgentAlias(
   const enabledAliases = new Set(enabledAgents.map(agent => agent.alias));
   for (const alias of additionalEnabledAliases) enabledAliases.add(alias);
   if (currentDefault && enabledAliases.has(currentDefault)) return currentDefault;
-  return enabledAgents[0]?.alias;
+  return enabledAgents.find(agent => !isStockDotAgent(agent))?.alias;
 }
 
 function requiresExplicitVersionSpec(versionType: CliVersionType): boolean {

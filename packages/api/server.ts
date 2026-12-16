@@ -867,6 +867,13 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         if (subtype === 'agents_update' || subtype === 'synthetic_agents_update') {
           invalidateStatusAgentCache?.();
           void import('@propr/core').then(core => core.revalidateAgentRunAdmissionPolicy());
+        } else if (subtype === 'repos_update') {
+          void import('@propr/core').then(async core => {
+            if (core.readDotWorkerConfig().length > 0) {
+              invalidateStatusAgentCache?.();
+              await core.AgentRegistry.getInstance().refresh();
+            }
+          }).catch(error => console.error('Failed to refresh Dot agent availability:', error));
         }
       });
       // Subscribe first, then enqueue the initial load through the same serial

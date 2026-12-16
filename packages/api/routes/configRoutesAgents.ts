@@ -1,6 +1,6 @@
 import { assertConfigRevision } from './configRevision.js';
 import { Request, Response } from 'express';
-import { db, logger } from '@propr/core';
+import { db, isStockDotAgent, logger, omitUnmodifiedStockDotAgent } from '@propr/core';
 import * as configManager from '@propr/core';
 import { AgentRegistry } from '@propr/core';
 import type { AgentConfig } from '@propr/core';
@@ -106,7 +106,7 @@ async function persistAgentConfigurationAtomically({
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
     const transaction = trx;
-    await configManager.saveConfig('agents', agents, transaction);
+    await configManager.saveConfig('agents', omitUnmodifiedStockDotAgent(agents), transaction);
     if (settingsWereUpdated) {
       await configManager.saveConfig('settings', mergedSettings, transaction);
     }
@@ -257,7 +257,16 @@ export async function applyAgentsUpdate({
   // Clients only ever see redacted env values; resolve unchanged markers under the lock.
   const restored = restoreRedactedAgentEnvVars(preparedAgents.processedAgents, previousAgents);
   if (restored.error !== undefined) return { status: 400, body: { error: restored.error } };
+  // Deleting the generated row explicitly disables it instead of letting it
+  // reappear on the next configuration read.
   const processedAgents = restored.agents;
+  const removedStock = previousAgents.find(isStockDotAgent);
+  if (removedStock && !processedAgents.some(agent => agent.id === removedStock.id)) {
+    if (processedAgents.some(agent => agent.alias === removedStock.alias)) {
+      return { status: 409, body: { error: 'Disable the stock Dot agent before reusing its alias.' } };
+    }
+    processedAgents.push({ ...removedStock, enabled: false });
+  }
   const syntheticAgents = await loadSyntheticAgents(configStore);
   const integrityError = validateDirectAgentUpdateIntegrity(previousAgents, processedAgents, syntheticAgents);
   if (integrityError) return integrityError;

@@ -7,12 +7,12 @@ description: Let a connected Dot complete ProPR assignments while ProPR owns Git
 
 Dot is a coding agent, not a runner. ProPR still selects and tracks the task, prepares a worktree, and decides what to commit, push or publish. Dot receives a repository-scoped assignment from a separate MCP tool catalog. There is no Dot CLI or agent container to install. Existing agents, runners and assignments are unchanged unless you select Dot.
 
-## Set up an opted-in worker
+## Connect a trusted worker once
 
 1. Enable the instance MCP endpoint and serve it over HTTPS. In the API and worker environments, set `PROPR_DOT_WORKERS` to a JSON array with one record per trusted Dot identity. Every record has an `id`, a SHA-256 `tokenSha256`, and an explicit `repositories` list (GitHub `owner/repo`, no wildcards).
 2. Generate a dedicated bearer credential consisting of `propr_dot_` followed by 64 lowercase hex characters from 32 cryptographically random bytes. Configure only the hex SHA-256 digest of the **entire** credential in ProPR. Put the raw value only in the trusted client's secret store, never in the prompt, chat, source or a URL. Remove or rotate the worker record to revoke access.
 3. Connect the trusted client to the instance's `/api/mcp` using that bearer, if the client supports bearer-authenticated MCP. This credential exposes only the four worker tools below, not the normal ProPR MCP tools. The repository must also be enabled in ProPR. Grant repository checkout access separately if needed; ProPR does not share its GitHub credentials or its filesystem.
-4. In Settings → Coding Agents, add **Dot**, use its GPT-6.3 Astra option, and enable it when the client is ready. Select it expressly for a repository assignment, or use `llm-dot-astra` with the default `dot` alias. Keep existing defaults until you have tested a low-risk assignment. A worker does not need to be configured as a runner.
+4. Once a trusted worker covers an enabled repository, **Dot** appears automatically in Coding Agents and the ordinary agent pickers. No user enrollment or per-task opt-in is needed. Select Dot like any other agent, or use `llm-dot-astra` with the stock `dot` alias. Existing agent defaults are unchanged. Administrators can still disable Dot, configure a different alias, or narrow the allowed repositories.
 
 ## Worker loop
 
