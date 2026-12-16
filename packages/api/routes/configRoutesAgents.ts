@@ -111,17 +111,16 @@ async function persistAgentConfigurationAtomically({
     );
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
-    const transaction = trx;
     const persisted = planStockDotAgentSave(agents, previousAgents, isAliasReferenced);
-    await configManager.saveConfig('agents', persisted.agents, transaction);
+    await configManager.saveConfig('agents', persisted.agents, trx);
     if (persisted.stockDefaults !== undefined) {
-      await configManager.saveConfig(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, persisted.stockDefaults, transaction);
+      await configManager.saveConfig(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, persisted.stockDefaults, trx);
     }
     if (settingsWereUpdated) {
-      await configManager.saveConfig('settings', mergedSettings, transaction);
+      await configManager.saveConfig('settings', mergedSettings, trx);
     }
     await lock?.assertLockHeld();
-    await transaction.commit();
+    await trx.commit();
     committed = true;
     lock?.markCommitted();
     return { settingsWereUpdated };
@@ -165,7 +164,6 @@ async function applyCommittedAgentsUpdate({
     await registry.refresh({ afterConfigWrite: true });
     await lock?.assertLockHeld();
     registry.setDefaultAgentAlias(newDefault ?? null);
-    return;
   } catch (refreshError) {
     const rollbackSucceeded = await rollbackAgentConfigState({
       configStore,
@@ -313,9 +311,7 @@ export async function applyAgentsUpdate({
       database,
       lock
     });
-    if (liveApplyResult) {
-      return liveApplyResult;
-    }
+    if (liveApplyResult) return liveApplyResult;
   } catch (syncError) {
     if (lock?.hasLockBeenLost()) {
       throw syncError;
@@ -329,7 +325,6 @@ export async function applyAgentsUpdate({
     };
   }
 
-  let publishResult: ApplyAgentsUpdateResult | null = null;
   try {
     await publishAgentUpdates({ processedAgents, defaultChanged, publishConfigUpdate, logActivityHelper, username });
   } catch (error) {
@@ -337,17 +332,13 @@ export async function applyAgentsUpdate({
       throw error;
     }
     console.error('Failed to publish agent configuration updates after commit:', error);
-    publishResult = {
+    return {
       status: 500,
       body: {
         error: 'Agent configuration was saved, but publishing the config update notification failed. Other processes may still be using stale configuration.',
         committed: true
       }
     };
-  }
-
-  if (publishResult) {
-    return publishResult;
   }
 
   return { status: 200, body: await buildAgentsUpdateSuccessBody(configStore, registry, processedAgents) };
