@@ -23,11 +23,13 @@ let dot = false;
 let agentResolution: (worktreePath: string, files: string[]) => Promise<void> = async () => undefined;
 const resolverCalls: string[][] = [];
 let constructions = 0;
+let resolverInitializationFailure: Error | undefined;
 await mock.module('../src/jobs/mergeConflictAgentRunner.js', {
     namedExports: {
         defaultMergeAgentIsDot: async () => dot,
         createAgentConflictResolver: async () => {
             constructions++;
+            if (resolverInitializationFailure) throw resolverInitializationFailure;
             return {
                 dot, prepareConflicts: () => undefined,
                 resolvedModel: 'test-model',
@@ -274,4 +276,23 @@ test('a clean but ineligible Dot integration does not publish even before contin
     assert.equal(constructions, 0);
     assert.equal(git(fx.origin, 'rev-parse', branch), fx.remote);
     assert.equal(git(fx.wt, 'rev-parse', 'HEAD'), fx.followup);
+});
+
+
+test('resolver initialization failure retains refusal for known Dot and ordinary fallback for non-Dot', async t => {
+    const originalError = new Error('Fixture resolver failed to initialize');
+    resolverInitializationFailure = originalError;
+    t.after(() => { dot = false; resolverInitializationFailure = undefined; });
+    for (const isDot of [true, false]) {
+        const fx = await movedBranch();
+        dot = isDot;
+        events.length = 0;
+        const params = options(fx);
+        params.publication = { ...publicationFor(fx.origin), isOriginalSameRepository: true } as never;
+        await assert.rejects(integrateRemoteAndPush(params, fx.wt),
+            error => isDot ? error instanceof DotMergePublicationRefusedError : error === originalError);
+        assert.deepEqual(events, []);
+        assert.equal(git(fx.wt, 'rev-parse', 'HEAD'), fx.followup);
+        assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
+    }
 });

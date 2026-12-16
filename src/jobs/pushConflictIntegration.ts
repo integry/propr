@@ -60,18 +60,23 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         // The fetch of the moved branch runs with the installation token, like the merge-conflict job's.
         merge: { authToken: githubToken },
         onMerged: async context => {
-            if (context.conflictedFiles.length > 0) {
+            const hasConflicts = context.conflictedFiles.length > 0;
+            // Record the policy before initializing a resolver: a known Dot failure must not
+            // fall through to ordinary publication even if there is no usable model.
+            try { dot = await defaultMergeAgentIsDot(correlatedLogger); }
+            catch {
+                if (!hasConflicts) throw new DotMergePublicationRefusedError();
+                // Unknown selection should not change how an ordinary resolver failure is handled.
+            }
+            if (dot && !publication.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
+            if (hasConflicts) {
                 resolver = await createAgentConflictResolver({
                     dotSameRepository: publication.isOriginalSameRepository, worktreeInfo: options.worktreeInfo, pullRequestNumber,
                     repoOwner: options.repoOwner, repoName: options.repoName, baseBranch: remoteBranch, headBranch: branchName, githubToken,
                     stateManager: options.stateManager, taskId: options.taskId, correlationId: options.correlationId,
                     correlatedLogger, redisClient: options.redisClient,
                 });
-                dot = resolver.dot;
-            } else {
-                // Only resolve publication policy; never construct or run a resolver for a clean merge.
-                try { dot = await defaultMergeAgentIsDot(correlatedLogger); }
-                catch { throw new DotMergePublicationRefusedError(); }
+                dot ||= resolver.dot;
             }
             if (!dot) return;
             if (!publication.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
