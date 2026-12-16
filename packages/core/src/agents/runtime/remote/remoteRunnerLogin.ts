@@ -11,13 +11,13 @@
  * Nothing is uploaded: the run carries no repository and no credential.
  */
 import { randomUUID } from 'node:crypto';
-import type { RunnerRunEvent, RunnerRunSpec } from '@propr/shared';
+import { DEFAULT_RUNNER_GRACE_MS, type RunnerRunEvent, type RunnerRunSpec } from '@propr/shared';
 import {
     RemoteLoginCleanupError, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS, assertRemoteLoginPath, remoteLoginEnvironment, shellQuote,
     type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { startupStep } from '../startupStep.js';
-import { RemoteRunnerTransportError, type RemoteRunnerConnection } from './runnerConnection.js';
+import { RemoteRunnerTransportError, type RemoteRunnerConnection, type RunnerRunListener } from './runnerConnection.js';
 
 /** PATH of the agent user in the agent image. */
 export const RUNNER_LOGIN_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
@@ -73,7 +73,7 @@ export function runnerLoginSpec(runId: string, image: string, request: Pick<Remo
 }
 
 export interface RunnerLoginContext {
-    connection: Pick<RemoteRunnerConnection, 'ensure' | 'request' | 'register' | 'unregister' | 'hello'>;
+    connection: Pick<RemoteRunnerConnection, 'ensure' | 'request' | 'register' | 'unregister' | 'hello' | 'connected' | 'disconnectedSince' | 'reapedRun'>;
     runnerId: string;
     /** The agent image by digest the runner runs. */
     image: string;
@@ -86,20 +86,50 @@ export interface RunnerLoginContext {
     /** Called once the login run is removed (a provider-backed runner releases its machine). */
     onClose?: () => Promise<void>;
     leaseMs?: number;
+    graceMs?: number;
     limitMs?: number;
 }
 
 /** The retained retry has no terminal listener, request, or user input. */
-async function removeLogin(connection: RunnerLoginContext['connection'], runId: string, release: RunnerLoginContext['onClose']): Promise<void> {
-    try {
-        // Remove, not Stop, also cancels a registered run that has not finished starting.
-        const result = await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal: AbortSignal.timeout(60_000) });
-        // The protocol reports false for an already absent run. A rejected request never confirms absence.
-        if (typeof result?.removed !== 'boolean') throw new Error('Missing removal acknowledgement');
-    } catch {
-        throw new RemoteLoginCleanupError(() => removeLogin(connection, runId, release));
+function removeLogin(connection: RunnerLoginContext['connection'], runId: string, removed: AbortController, received: number,
+    leaseMs: number, graceMs: number, release: RunnerLoginContext['onClose']): Promise<void> {
+    // Renewal has stopped. A later disconnect can extend the runner's lease again.
+    const leaseEnd = Date.now() + leaseMs;
+    const expired = () => Date.now() > Math.max(leaseEnd, connection.disconnectedSince ?? 0) + graceMs;
+    const fenced = () => removed.signal.aborted || connection.reapedRun(runId) || (!connection.connected && expired());
+    // Keep the stream offset across retries without retaining the login session.
+    const gone = () => removed.abort();
+    const watcher: RunnerRunListener = {
+        received, onRemoved: gone, onReaped: gone,
+        onEvent(event) { if (event.kind === 'lifecycle' && event.state === 'removed') gone(); },
+        onReconnected(_state, _since, reaped) { if (reaped) gone(); },
+    };
+    let pending: Promise<void> | undefined;
+    const retry = (): Promise<void> => pending ??= remove().catch(error => {
+        pending = undefined;
+        throw error;
+    });
+    async function remove() {
+        if (!fenced()) {
+            // Remove also cancels a registered run that has not finished starting.
+            const timeout = AbortSignal.timeout(60_000);
+            connection.register(runId, watcher);
+            try {
+                const signal = AbortSignal.any([removed.signal, timeout]);
+                const result = await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000, signal });
+                // False acknowledges an already absent run.
+                if (typeof result?.removed !== 'boolean') throw new Error('Missing removal acknowledgement');
+            } catch {
+                // A silent channel may still appear connected. An explicit backend
+                // failure from a reachable runner leaves removal pending.
+                if (!fenced() && !(timeout.aborted && expired())) throw new RemoteLoginCleanupError(retry);
+            } finally {
+                connection.unregister(runId);
+            }
+        }
+        await release?.();
     }
-    await release?.();
+    return retry();
 }
 
 /** Starts `request` as a run on the runner and returns it as a login process. */
@@ -144,20 +174,28 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         if (code instanceof Error) settle.reject(code); else settle.resolve(code);
     };
     const decoder = new TextDecoder();
-    connection.register(runId, {
+    const removed = new AbortController();
+    const onRemoved = (reason = 'removed') => {
+        removed.abort();
+        finish(new Error(`The login run on runner ${runnerId} was removed (${reason})`));
+    };
+    const events: RunnerRunListener = {
+        onRemoved,
         received: 0,
         onEvent(event: RunnerRunEvent) {
             if (event.kind === 'output') output(decoder.decode(Buffer.from(event.dataBase64, 'base64'), { stream: true }));
             else if (event.kind === 'truncated') output(decoder.decode() + TERMINAL_TRUNCATED);
             else if (event.kind === 'lifecycle' && event.state === 'exited') finish(event.exitCode ?? 1);
-            else if (event.kind === 'lifecycle' && event.state === 'removed') finish(new Error(`The login run on runner ${runnerId} was removed (${event.reason ?? 'removed'})`));
+            else if (event.kind === 'lifecycle' && event.state === 'removed') onRemoved(event.reason);
             else if (event.kind === 'startup' && event.step === 'pull' && event.status === 'started') request.onProgress?.(`Pulling the agent image on runner ${runnerId}…`);
         },
-        onReconnected(state) {
+        onReconnected(state, _since, reaped) {
+            if (reaped) return onRemoved('lease-expired');
             if (!state) finish(new Error(`Runner ${runnerId} no longer has the login run`));
         },
-        onReaped() { finish(new Error(`Runner ${runnerId} stopped the login: its lease lapsed`)); },
-    });
+        onReaped() { onRemoved('lease-expired'); },
+    };
+    connection.register(runId, events);
 
     let dispatched = false;
     let accepted = false;
@@ -183,11 +221,12 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         pending = '';
         listener = undefined;
         context.onClosing?.();
+        connection.unregister(runId);
         try {
-            if (dispatched) await removeLogin(connection, runId, context.onClose);
-            else await context.onClose?.();
+            if (dispatched) {
+                await removeLogin(connection, runId, removed, events.received, leaseMs, context.graceMs ?? DEFAULT_RUNNER_GRACE_MS, context.onClose);
+            } else await context.onClose?.();
         } finally {
-            connection.unregister(runId);
             finish(new Error('The login was closed'));
         }
     });

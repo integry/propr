@@ -389,7 +389,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         return startRunnerLogin({
             connection: this.connection, runnerId: this.runnerId, image: this.agentImage(options.image),
             authorize: (runId, ephemeral) => this.authorizeRunnerStart(this.runnerId, runId, ephemeral),
-            onClosing: options.onClosing,
+            graceMs: this.graceMs, onClosing: options.onClosing,
             ...(options.location ? { location: options.location } : {}), ...(options.onClose ? { onClose: options.onClose } : {}),
         }, request);
     }

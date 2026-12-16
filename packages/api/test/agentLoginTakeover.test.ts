@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, describe, test } from 'node:test';
-import { closeConnection, shutdownQueue, type RemoteLoginProcess } from '@propr/core';
-import { AGENT_LOGIN_DESCRIPTORS, OPENCODE_LOGIN_COMPACT_ENV } from '@propr/shared';
+import { closeConnection, RemoteRunnerRuntime, shutdownQueue, type RemoteLoginProcess } from '@propr/core';
+import { AGENT_LOGIN_DESCRIPTORS, createInProcessRunnerChannelPair, OPENCODE_LOGIN_COMPACT_ENV, RUNNER_PROTOCOL_VERSION } from '@propr/shared';
 import type { FlatRequest } from '../requestTypes.js';
 import { createAgentLoginRoutes } from '../routes/agentLoginRoutes.js';
 import { AgentLoginConflictError, AgentLoginSessionManager } from '../services/agentLoginSessionManager.js';
@@ -142,6 +142,57 @@ test('Docker cleanup can be retried after the old terminal has expired', async t
   assert.equal((await manager.start(agent(), 'bob')).status, 'running');
   assert.equal(removals, 3);
   assert.equal(attached, 2);
+});
+
+test('a vanished runner blocks another login only through the lease and disconnect grace', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const link = createInProcessRunnerChannelPair();
+  const graceMs = 240_000;
+  let leaseMs = 0;
+  let releases = 0;
+  let attempts = 0;
+  const runtime = new RemoteRunnerRuntime({
+    runnerId: 'pm-1', graceMs, environment: {}, authorizeRunnerStart: async () => {},
+    channel: async () => {
+      if (++attempts > 1) throw new Error('Machine gone');
+      setImmediate(() => link.runner.send({ type: 'hello', protocolVersion: RUNNER_PROTOCOL_VERSION, runnerId: 'pm-1', runs: [], reaped: [] }));
+      return link.instance;
+    },
+  });
+  link.runner.onMessage(message => {
+    if (message.type !== 'request') return;
+    if (message.request.op === 'start') leaseMs = message.request.leaseMs!;
+    const result = message.request.op === 'capabilities' ? { interactiveStdin: true, transientInteractiveOutput: true } : {};
+    link.runner.send({ type: 'response', id: message.id, ok: true, result });
+  });
+  const attached = Promise.withResolvers<void>();
+  const manager = new AgentLoginSessionManager({
+    resolveRemoteLogin: async () => leaseMs ? undefined : {
+      runtime: 'remote',
+      start: async request => {
+        const process = await runtime.startLogin(request, {
+          image: `registry.example/agent@sha256:${'a'.repeat(64)}`, onClose: async () => { releases++; },
+        });
+        attached.resolve();
+        return process;
+      },
+    },
+    runDocker: async () => success, spawnDocker: fakeChild,
+  });
+  t.after(async () => { await manager.close(); await runtime.close(); });
+  const first = await manager.start(agent(), 'alice');
+  await attached.promise;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  link.runner.close('Machine gone');
+  await manager.cancel(first.id, 'alice');
+  t.mock.timers.tick(leaseMs + graceMs - 1);
+  await assert.rejects(manager.start(agent(), 'bob'), /Check the runtime/);
+  assert.equal(releases, 0);
+  const before = attempts;
+  t.mock.timers.tick(2);
+  assert.equal((await manager.start(agent(), 'bob')).status, 'running');
+  assert.equal(attempts, before, 'no more requests to the vanished machine');
+  assert.equal(releases, 1);
 });
 
 test('a late remote cleanup remains reserved until a single shared retry succeeds', async t => {

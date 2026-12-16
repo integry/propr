@@ -15,6 +15,7 @@ function fakeConnection(options: { interactiveStdin?: boolean; transientInteract
     const listeners = new Map<string, RunnerRunListener>();
     let offset = 0;
     const connection = {
+        connected: true, reapedRun: () => undefined,
         hello: { type: 'hello', protocolVersion: 2, runnerId: 'pm-1', runs: [], reaped: [], ...(options.ephemeral ? { ephemeral: true } : {}) },
         ensure: async () => ({}) as never,
         register: (runId: string, listener: RunnerRunListener) => { listeners.set(runId, listener); },
@@ -120,6 +121,69 @@ test('retry removes only the original run before releasing its machine', async (
     assert.equal(removed.length, 2);
     assert.equal(removed[0], removed[1]);
     assert.equal(released, 1);
+});
+
+test('a removal event at the spool end confirms cleanup even when the reply is lost', async t => {
+    const link = createInProcessRunnerChannelPair();
+    const connection = new RemoteRunnerConnection({ runnerId: 'fixture', channel: async () => link.instance });
+    t.after(() => connection.close());
+    let releases = 0;
+    link.runner.onMessage(message => {
+        if (message.type !== 'request') return;
+        if (message.request.op === 'remove') {
+            link.runner.send({ type: 'event', runId: message.request.runId, offset: 0, end: 0,
+                event: { kind: 'lifecycle', state: 'removed' } });
+            return;
+        }
+        const result = message.request.op === 'capabilities' ? { interactiveStdin: true, transientInteractiveOutput: true } : {};
+        link.runner.send({ type: 'response', id: message.id, ok: true, result });
+    });
+    setImmediate(() => link.runner.send({ type: 'hello', protocolVersion: RUNNER_PROTOCOL_VERSION, runnerId: 'fixture', runs: [], reaped: [] }));
+    const login = await startRunnerLogin({ connection, runnerId: 'fixture', image: IMAGE,
+        authorize: async () => {}, onClose: async () => { releases++; } }, request());
+    await login.close();
+    assert.equal(releases, 1);
+});
+
+test('a reap during a cleanup retry confirms removal despite a rejected request', async () => {
+    const fake = fakeConnection();
+    let released = 0;
+    const login = await startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE,
+        authorize: async () => {}, onClose: async () => { released++; } }, request());
+    const [runId] = fake.listeners.keys();
+    fake.listeners.get(runId)!.onReconnected?.(undefined, 0, undefined);
+    await assert.rejects(login.exited, /no longer has/);
+    fake.connection.request = async () => { throw new Error('Unavailable'); };
+    const cleanup = await login.close().catch(error => error);
+    assert.ok(cleanup instanceof RemoteLoginCleanupError);
+    assert.equal(released, 0, 'a missing run in hello alone does not confirm removal');
+    fake.connection.request = async () => {
+        fake.listeners.get(runId)!.onReaped!({ runId, reason: 'lease-expired', leaseExpiredAt: 1, reapedAt: 2, whileDown: false });
+        throw new Error('Reply lost');
+    };
+    await cleanup.retry();
+    assert.equal(released, 1);
+    assert.equal(fake.listeners.size, 0);
+});
+
+test('a connected removal failure stays reserved until the original run is reaped', async t => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const fake = fakeConnection();
+    let releases = 0;
+    const login = await startRunnerLogin({ connection: fake.connection, runnerId: 'fixture', image: IMAGE,
+        authorize: async () => {}, onClose: async () => { releases++; } }, request());
+    const [runId] = fake.listeners.keys();
+    fake.emit(runId, { kind: 'lifecycle', state: 'exited', exitCode: 0 });
+    fake.connection.request = async () => { throw new Error('Backend could not remove the container'); };
+    const cleanup = await login.close().catch(error => error);
+    assert.ok(cleanup instanceof RemoteLoginCleanupError);
+    t.mock.timers.tick(60 * 60_000);
+    await assert.rejects(cleanup.retry(), RemoteLoginCleanupError);
+    assert.equal(releases, 0);
+    fake.connection.reapedRun = id => id === runId
+        ? { runId, reason: 'lease-expired', leaseExpiredAt: 1, reapedAt: 2, whileDown: true } : undefined;
+    await Promise.all([cleanup.retry(), cleanup.retry()]);
+    assert.equal(releases, 1);
 });
 
 test('a runner without interactive stdin refuses the login before anything starts, saying how to fix it', async () => {

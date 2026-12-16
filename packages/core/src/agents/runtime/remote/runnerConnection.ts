@@ -52,6 +52,8 @@ export interface RunnerRunListener {
      * acknowledged once this returns, and not when it throws.
      */
     onEvent(event: RunnerRunEvent, offset: number, end: number): void;
+    /** Final removal is sent outside the spool, with no offset advance. */
+    onRemoved?(): void;
     /** The connection dropped at `since` (epoch ms). */
     onDisconnected?(since: number, reason: string): void;
     /** A new connection was welcomed; `state` is the runner's record of the run, absent when it has none. */
@@ -190,6 +192,10 @@ export class RemoteRunnerConnection {
                 const listener = this.runs.get(message.runId);
                 // A run this side does not hold stays unacknowledged in the runner's spool.
                 if (!listener) return;
+                if (listener.onRemoved && message.offset === message.end && message.event.kind === 'lifecycle' && message.event.state === 'removed') {
+                    listener.onRemoved();
+                    return;
+                }
                 if (message.end <= listener.received) {
                     channel.send({ type: 'ack', runId: message.runId, offset: listener.received });
                     return;
