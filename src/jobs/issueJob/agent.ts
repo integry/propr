@@ -175,7 +175,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       githubToken: githubToken.token,
       branchName: worktreeInfo.branchName,
       reasoningLevel: issueRef.reasoningLevel,
-      onSessionId: createSessionIdCallback(taskId, issueRef, { modelName, stateManager, correlatedLogger, redisClient }),
+      onSessionId: createSessionIdCallback(taskId, issueRef, { modelName, agentType: agent.config.type, stateManager, correlatedLogger, redisClient }),
       onContainerId: createContainerIdCallback(taskId, stateManager, correlatedLogger, worktreeInfo.worktreePath),
       taskId
       }).catch(error => { throw markAgentExecutionFailure(error); });

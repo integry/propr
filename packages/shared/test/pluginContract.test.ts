@@ -322,6 +322,75 @@ const contractAfterSchemaEdit = (edits: Record<string, (node: ManifestSchemaNode
   for (const [path, edit] of Object.entries(edits)) edit(nodes.get(path)!);
   return { ...CURRENT, manifest: buildPluginContract(schema).manifest };
 };
+const MACHINE_SIZE = 'contributes.runnerProviders[].machine.size';
+const LEGACY_KEY_PATTERN = '^[A-Za-z][A-Za-z0-9_]{0,47}$';
+const legacyMachineSize = () => {
+  const snapshot = readJson(SNAPSHOT);
+  snapshot.manifest[MACHINE_SIZE] = { type: 'string', required: true };
+  return snapshot;
+};
+const machineSizeBranches = (node: ManifestSchemaNode) => {
+  const [scalar, list] = node.anyOf!;
+  return { scalar, list };
+};
+
+test('runner machine size accepts exactly the existing scalar plus the new bounded list', () => {
+  assert.deepEqual(CURRENT.manifest[MACHINE_SIZE].schema, {
+    anyOf: [
+      { type: 'string', pattern: LEGACY_KEY_PATTERN },
+      { type: 'array', minItems: 1, maxItems: 4, items: { type: 'string', pattern: LEGACY_KEY_PATTERN } },
+    ],
+  });
+  const historical = legacyMachineSize();
+  assert.deepEqual(comparePluginContract(historical, CURRENT), {
+    breaking: [], additions: [`manifest: field ${MACHINE_SIZE} now also accepts string[]`],
+  });
+  // This is a manifest-field migration, not an exemption for similar retypes.
+  const other = contractAfterSchemaEdit({
+    name: node => {
+      const now = structuredClone(CURRENT.manifest[MACHINE_SIZE].schema!);
+      for (const key of Object.keys(node)) delete node[key];
+      Object.assign(node, now);
+    },
+  });
+  assert.match(comparePluginContract(readJson(SNAPSHOT), other).breaking.join('\n'), /manifest: field name changed type from string to string \| string\[\]/);
+});
+
+test('runner machine size rejects changes to either branch during and after the legacy migration', () => {
+  const current = readJson(SNAPSHOT);
+  const old = legacyMachineSize();
+  for (const [restriction, change] of Object.entries({
+    scalarPattern: (node: ManifestSchemaNode) => { machineSizeBranches(node).scalar.pattern = '^[A-Z][A-Z0-9_]{0,15}$'; },
+    scalarEnum: (node: ManifestSchemaNode) => { machineSizeBranches(node).scalar.enum = ['small']; },
+    scalarLength: (node: ManifestSchemaNode) => { machineSizeBranches(node).scalar.maxLength = 8; },
+    listItemEnum: (node: ManifestSchemaNode) => { machineSizeBranches(node).list.items!.enum = ['small']; },
+    listItemPattern: (node: ManifestSchemaNode) => { machineSizeBranches(node).list.items!.pattern = '^[A-Z][A-Z0-9_]{0,15}$'; },
+    listItemLength: (node: ManifestSchemaNode) => { machineSizeBranches(node).list.items!.maxLength = 8; },
+    listSize: (node: ManifestSchemaNode) => { machineSizeBranches(node).list.maxItems = 2; },
+    wholeUnionConstraint: (node: ManifestSchemaNode) => { node.not = { const: 'small' }; },
+    removeScalar: (node: ManifestSchemaNode) => {
+      const { list } = machineSizeBranches(node);
+      delete node.anyOf;
+      Object.assign(node, list);
+    },
+  })) {
+    const changed = contractAfterSchemaEdit({ [MACHINE_SIZE]: change });
+    for (const baseline of [old, current]) {
+      const { breaking, additions } = comparePluginContract(baseline, changed);
+      assert.ok(breaking.some(message => message.startsWith(`manifest: field ${MACHINE_SIZE}`)), restriction);
+      assert.ok(!additions.includes(`manifest: field ${MACHINE_SIZE} now also accepts string[]`), restriction);
+    }
+  }
+});
+
+test('runner machine size cannot use the migration to add a requirement for an existing optional field', () => {
+  const old = legacyMachineSize();
+  old.manifest[MACHINE_SIZE].required = false;
+  const { breaking, additions } = comparePluginContract(old, CURRENT);
+  assert.match(breaking.join('\n'), /became required/);
+  assert.ok(!additions.includes(`manifest: field ${MACHINE_SIZE} now also accepts string[]`));
+});
+
 const NUMERIC = 'settings.properties.<key>{type=string}.maxLength';
 const NUMBER_DEFAULT = 'settings.properties.<key>{type=number}.default';
 const FILTER = 'contributes.subscriptions[].filter.<key>';

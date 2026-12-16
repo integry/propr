@@ -76,7 +76,8 @@
           },
           "required": ["app", "image"]
         },
-        "handlers": { "provision": "provision", "status": "status", "destroy": "destroy", "list": "list" },
+        "handlers": { "provision": "provision", "status": "status", "destroy": "destroy", "list": "list", "price": "price" },
+        "machine": { "size": ["cpuKind", "cpus", "memoryMb"], "region": "region" },
         "capabilities": { "add": [], "remove": [] }
       }
     ]

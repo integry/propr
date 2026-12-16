@@ -127,6 +127,11 @@ function openCodeEntrySecret(entry: unknown): string | undefined {
 function validateOpenCodeAuth(auth: JsonObject): void {
     const providers = Object.entries(auth);
     if (providers.length === 0) throw new PastedCredentialError('auth.json lists no providers. Copy it after `opencode auth login`.');
+    // Codex's ~/.codex/auth.json (OPENAI_API_KEY, tokens, last_refresh) is the usual wrong file here.
+    if ('OPENAI_API_KEY' in auth || isObject(auth.tokens)) {
+        throw new PastedCredentialError('This is a Codex auth.json (~/.codex/auth.json), not an OpenCode one. Add a Codex agent and paste it there, '
+            + 'or paste ~/.local/share/opencode/auth.json after `opencode auth login`.');
+    }
     for (const [provider, entry] of providers) {
         if (!isObject(entry) || typeof entry.type !== 'string') {
             throw new PastedCredentialError(`auth.json entry "${provider}" has no "type"`);

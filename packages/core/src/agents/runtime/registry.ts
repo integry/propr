@@ -1,4 +1,5 @@
 import { AGENT_EXECUTION_RUNTIME_LABELS } from '@propr/shared';
+import { applyHostWorkspaceRequirement } from './hostWorkspaceRequirement.js';
 import { witnessIssueRuntime } from './issueExecutionEvidence.js';
 import { launchResolvedRun, type RunWitness } from './providerRunLaunch.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
@@ -343,7 +344,7 @@ async function runProviderAgent(
     launchHooks: { witness: RunWitness; onStart?: (handle: AgentRunHandle<ExecutionResult>) => void },
 ): Promise<ExecutionResult> {
     const listed = resolveAgentRunnerList(config);
-    const resolved = await withAgentRunNetworkRequirement(spec, options);
+    const resolved = applyHostWorkspaceRequirement(await withAgentRunNetworkRequirement(spec, options));
     const admission = !options.costCapExempt && listed.length > 1 ? await loadAdmission() : undefined;
     // Capacity is measured only by admission: without it a list could never spill, so it is refused, not silently pinned to its first runner.
     if (admission && !admission.config) throw new AgentRunnerListAdmissionError(spec, listed.map(entry => entry.runner.id));

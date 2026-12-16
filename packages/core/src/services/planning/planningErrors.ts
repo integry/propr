@@ -39,3 +39,18 @@ export class PlannerTextSourceError extends PlanningFailedError {
     this.name = 'PlannerTextSourceError';
   }
 }
+
+/** Error code of a run refused before launch because no listed runner can run it (`AgentRuntimeCapabilityError`). */
+export const AGENT_RUN_REFUSED_CODE = 'AGENT_RUNTIME_CAPABILITY_UNSUPPORTED';
+
+/**
+ * A planning run refused before launch: no runner the agent lists can run it (for example only a
+ * remote runner, where plan generation needs the workspace on the instance). Its message names the
+ * runners and why, and is shown to the plan's owner: it carries no paths, hosts or credentials.
+ */
+export class PlanRunRefusedError extends PlanningFailedError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PlanRunRefusedError';
+  }
+}

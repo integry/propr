@@ -43,25 +43,17 @@ import {
     type PluginRunnerTags, type ProviderRunnerConfig,
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
-import {
-    ProviderMachineStore, newMachineRunnerId,
-    type ProviderMachine, type ProviderMachineDestroyReason,
-} from './runnerProviderMachines.js';
+import { ProviderMachineStore, newMachineRunnerId, type ProviderMachine, type ProviderMachineDestroyReason } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
 import { ProviderCallFailures, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
+    TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
 interface Waiter { runner: string; signal?: AbortSignal }
-
-// The runner name can be reused for a different service. The machine's owner cannot.
-function belongsToProvider(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
-    return machine.pluginId === target.config.plugin && machine.providerId === target.provider.id;
-}
 
 export class RunnerProviderController {
     readonly store: ProviderMachineStore;
@@ -274,6 +266,7 @@ export class RunnerProviderController {
         const now = this.now();
         if (enrolled?.state === 'active' && enrolled.connected) {
             if (await this.store.transition(machine.provisioningId, ['starting'], { state: 'ready', joined_at: now, idle_since: now })) {
+                this.provisionBlocks.joined(machine.runner);
                 logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, joinMs: now - machine.requestedAt }, '[runner-providers] Machine joined');
                 announceMachine(machine, 'machine_ready', 'ready');
                 this.events.emit(`ready:${machine.runner}`);
@@ -283,7 +276,15 @@ export class RunnerProviderController {
         if (now - machine.requestedAt > target.config.joinTimeoutMs) { await this.destroy(machine, 'join_timeout'); return; }
         // The service's own view, at most once a minute per machine: a machine that failed to boot is not waited for.
         const status = await this.liveness.status(machine, target);
-        if (status && (status.state === 'failed' || status.state === 'gone')) await this.destroy(machine, 'failed', status.detail);
+        if (status && (status.state === 'failed' || status.state === 'gone')) {
+            // Stopped before its runner joined: counted, and the runner blocked after too many in a row (see
+            // `ProvisionBlocks.bootFailed`), before the destroy, which wakes the runs waiting for a machine.
+            const detail = status.detail ?? (status.state === 'gone' ? 'the machine is gone' : 'the machine failed');
+            const { count, blocked } = this.provisionBlocks.bootFailed(machine.runner, detail, machine.settings);
+            logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, count, detail }, '[runner-providers] Machine stopped before its runner joined');
+            if (blocked) this.availability.set(machine.runner, { usable: false, reason: blocked });
+            await this.destroy(machine, 'failed', status.detail);
+        }
     }
 
     /**

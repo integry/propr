@@ -1211,3 +1211,10 @@ test('the instance sends the accepted package install ahead of clone without pre
     const start = requests.find(request => request.op === 'start');
     assert.match(start?.spec.workspace.clone?.script ?? '', /apt-get install[\s\S]*'jq'[\s\S]*propr_runner_prepare[\s\S]*echo transport/);
 });
+
+test('a runner whose record is gone counts as fenced, like a revoked one: an ephemeral machine\'s runner is deleted when its run ends', async () => {
+    const { runnerFenced } = await import('../packages/core/src/agents/runtime/remoteRunnerRuntime.ts');
+    assert.equal(await runnerFenced('pm-1', async () => null), true, 'deleted (revoked first)');
+    assert.equal(await runnerFenced('pm-1', async () => ({ state: 'revoked' })), true);
+    assert.equal(await runnerFenced('pm-1', async () => ({ state: 'active' })), false);
+});
