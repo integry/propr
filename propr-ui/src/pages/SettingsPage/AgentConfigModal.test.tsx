@@ -55,14 +55,7 @@ describe('AgentConfigModal', () => {
   it('adds a loginable agent with an isolated managed credential path and requests login', () => {
     const onSave = vi.fn();
 
-    render(
-      <AgentConfigModal
-        agent={null}
-        existingAliases={[]}
-        onClose={vi.fn()}
-        onSave={onSave}
-      />
-    );
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'OpenCode' }));
 
@@ -148,14 +141,7 @@ describe('AgentConfigModal', () => {
 
   it('allows a new agent to reuse an existing config directory instead of logging in', () => {
     const onSave = vi.fn();
-    render(
-      <AgentConfigModal
-        agent={null}
-        existingAliases={[]}
-        onClose={vi.fn()}
-        onSave={onSave}
-      />
-    );
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Use existing config' }));
     const configPath = screen.getByLabelText('Config path');
@@ -181,14 +167,7 @@ describe('AgentConfigModal', () => {
   });
 
   it('adds discovered OpenCode provider models to the supported model selector', async () => {
-    render(
-      <AgentConfigModal
-        agent={null}
-        existingAliases={[]}
-        onClose={vi.fn()}
-        onSave={vi.fn()}
-      />
-    );
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'OpenCode' }));
 
