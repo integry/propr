@@ -544,7 +544,7 @@ export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetectio
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
-export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
+export { DOT_AGENT_PROMPT_MAX_BYTES, DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
 export { agentCliVersionWarnings, describeAgentCliVersionStates, isAwaitingWorkerImagePreparation, type AgentCliVersionState, type AgentCliVersionStatus } from './agents/agentCliVersionState.js';

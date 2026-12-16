@@ -2,7 +2,7 @@ import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import type { EpicCoverage } from './epicCoverageGit.js';
 import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
 import type { Logger } from 'pino';
-import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
+import { DOT_AGENT_PROMPT_MAX_BYTES, buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
 import type { Agent, AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
 import {
     normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
@@ -246,12 +246,24 @@ export async function runSingleReview(
         const sinceReview = changesSinceReviewPromptInputs(ctx.changesSinceReview);
         const promptOptions = reviewPromptOptions(ctx, sinceReview.options);
         const estimator = new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats);
-        const buildPrompt = (workspacePath?: string): ReviewPromptBudgetResult => buildReviewPromptWithinBudget(
-            workspacePath ? { ...promptOptions, repositoryAccess: true } : promptOptions,
-            ceiling.ceiling,
-            workspacePath ? repositoryAccessSafetySuffix(workspacePath) : REVIEW_ANALYSIS_SAFETY_SUFFIX,
-            { preparedDiff: ctx.preparedDiff, ...sinceReview.budget, estimator },
-        );
+        const buildPrompt = (workspacePath?: string): ReviewPromptBudgetResult => {
+            const fit = (limit: number) => buildReviewPromptWithinBudget(
+                workspacePath ? { ...promptOptions, repositoryAccess: true } : promptOptions,
+                limit,
+                workspacePath ? repositoryAccessSafetySuffix(workspacePath) : REVIEW_ANALYSIS_SAFETY_SUFFIX,
+                { preparedDiff: ctx.preparedDiff, ...sinceReview.budget, estimator },
+            );
+            if (agent.config.type !== 'dot') return fit(ceiling.ceiling);
+            let limit = ceiling.ceiling;
+            for (let attempt = 0; attempt < 5; attempt += 1) {
+                const fitted = fit(limit);
+                const bytes = Buffer.byteLength(JSON.stringify(fitted.prompt));
+                if (bytes <= DOT_AGENT_PROMPT_MAX_BYTES) return fitted;
+                // Refit through the normal whole-file trimmer, preserving its omission evidence.
+                limit = Math.floor(Math.min(limit, fitted.estimatedTokens) * DOT_AGENT_PROMPT_MAX_BYTES / bytes * 0.9);
+            }
+            throw new Error('Review context exceeds the Dot handoff limit. Use a configured local reviewer or split the review.');
+        };
 
         const { promptResult, outcome, workspace } = await fitReviewerPrompt(agent, ctx, buildPrompt, { pullRequestNumber, agentAlias: executionAgentAlias });
         repositoryAccess = outcome;

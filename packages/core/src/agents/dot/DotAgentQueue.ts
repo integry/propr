@@ -6,6 +6,7 @@ const LEASE_MS = 5 * 60_000;
 const MAX_PROGRESS = 64;
 const PAYLOAD_RETENTION_MS = 24 * 60 * 60_000;
 const PURGE_LIMIT = 100;
+export const DOT_AGENT_PROMPT_MAX_BYTES = 96 * 1024;
 const encoder = (value: string) => Buffer.byteLength(JSON.stringify(value));
 
 export const DOT_AGENT_PROGRESS_STAGES = ['inspecting', 'editing', 'testing', 'preview', 'reporting'] as const;
@@ -102,7 +103,7 @@ function checkWork(work: DotAgentWork): string {
     const repository = repositoryKey(work.repository);
     checkId(work.id);
     checkText(work.model, 'model', 260);
-    checkText(work.prompt, 'prompt', 96 * 1024);
+    checkText(work.prompt, 'prompt', DOT_AGENT_PROMPT_MAX_BYTES);
     if (work.taskId !== undefined) checkText(work.taskId, 'task reference', 260);
     for (const number of [work.issueNumber, work.prNumber]) {
         if (number !== undefined && (!Number.isSafeInteger(number) || number < 1)) throw new TypeError('Invalid Dot work reference');
