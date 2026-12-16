@@ -45,12 +45,24 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
     const branchName = publication.target.branchName;
     const remoteBranch = `origin/${branchName}`;
     correlatedLogger.info({ pullRequestNumber, branchName }, 'Push conflicted with commits pushed while the follow-up ran; merging them in and resolving conflicts with the agent');
-    const githubToken = await options.getGithubToken();
-    const git = createHooklessGit(worktreePath);
-    const expectedHeadSha = (await git.revparse(['HEAD'])).trim();
+    // Capture known Dot policy before Git can write a merge commit, even if
+    // status or another operation fails before the resolver is reached.
+    let dot: boolean | undefined;
+    try { dot = await defaultMergeAgentIsDot(correlatedLogger); }
+    catch { /* Unknown selection keeps the ordinary failure path. */ }
+    const fail = (error: unknown): never => {
+        if (error instanceof DotMergeAlreadyPublishedError) throw error;
+        if (dot) throw new DotMergePublicationRefusedError();
+        throw error;
+    };
+    if (dot && !publication.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
+    const { githubToken, git, expectedHeadSha } = await (async () => {
+        const githubToken = await options.getGithubToken();
+        const git = createHooklessGit(worktreePath);
+        return { githubToken, git, expectedHeadSha: (await git.revparse(['HEAD'])).trim() };
+    })().catch(fail);
     let resolver: Awaited<ReturnType<typeof createAgentConflictResolver>> | undefined;
     let pinnedDestination: string | undefined;
-    let dot = false;
     const outcome = await performConflictResolution({
         worktreePath,
         expectedHeadSha,
@@ -61,14 +73,7 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         merge: { authToken: githubToken },
         onMerged: async context => {
             const hasConflicts = context.conflictedFiles.length > 0;
-            // Record the policy before initializing a resolver: a known Dot failure must not
-            // fall through to ordinary publication even if there is no usable model.
-            try { dot = await defaultMergeAgentIsDot(correlatedLogger); }
-            catch {
-                if (!hasConflicts) throw new DotMergePublicationRefusedError();
-                // Unknown selection should not change how an ordinary resolver failure is handled.
-            }
-            if (dot && !publication.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
+            if (!hasConflicts && dot === undefined) throw new DotMergePublicationRefusedError();
             if (hasConflicts) {
                 resolver = await createAgentConflictResolver({
                     dotSameRepository: publication.isOriginalSameRepository, worktreeInfo: options.worktreeInfo, pullRequestNumber,
@@ -110,11 +115,7 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
             await options.checkpointCommit?.(headSha);
             return publication.push(path, undefined, { rebaseOnNonFastForward: false });
         },
-    }).catch(error => {
-        if (error instanceof DotMergeAlreadyPublishedError) throw error;
-        if (dot) throw new DotMergePublicationRefusedError();
-        throw error;
-    });
+    }).catch(fail);
     if (outcome.status === 'head_moved' || (dot && outcome.status !== 'resolved' && outcome.status !== 'clean')) throw new DotMergePublicationRefusedError();
     if (outcome.status === 'resolved' || outcome.status === 'clean') {
         correlatedLogger.info({ pullRequestNumber, branchName, commitHash: outcome.headSha, conflictedFiles: outcome.conflictedFiles },

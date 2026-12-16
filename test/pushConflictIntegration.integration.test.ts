@@ -5,6 +5,7 @@ import fs from 'fs-extra';
 import path from 'node:path';
 import os from 'node:os';
 import knex from 'knex';
+import * as hooklessGit from '../packages/core/src/git/hooklessGit.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-push-conflict-'));
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
@@ -17,6 +18,25 @@ await mock.module('../packages/core/src/db/connection.js', {
     },
 });
 after(async () => { await db.destroy(); await fs.remove(root); });
+
+let statusFailureAt: string | undefined;
+let statusFailures = 0;
+await mock.module('../packages/core/src/git/hooklessGit.js', {
+    namedExports: {
+        ...hooklessGit,
+        createHooklessGit: (worktreePath: string) => {
+            const client = hooklessGit.createHooklessGit(worktreePath);
+            if (worktreePath === statusFailureAt) {
+                client.status = () => {
+                    statusFailures++;
+                    assert.equal(git(worktreePath, 'rev-list', '--parents', '-1', 'HEAD').split(' ').length, 3);
+                    return Promise.reject(new Error('Fixture post-merge status failed')) as ReturnType<typeof client.status>;
+                };
+            }
+            return client;
+        },
+    },
+});
 
 // The resolver stub resolves (or refuses) conflicts without invoking an agent.
 let dot = false;
@@ -57,7 +77,7 @@ await mock.module('../src/jobs/prGitOperations.js', {
 });
 const { PullRequestPublication, DotMergePublicationRefusedError } = await import('../src/jobs/prPublication.js');
 const { integrateRemoteAndPush, isRebaseConflictPushError } = await import('../src/jobs/pushConflictIntegration.js');
-const { pushBranch, pushPinnedMergeHead } = await import('@propr/core');
+const { getPushFailure, pushBranch, pushPinnedMergeHead } = await import('@propr/core');
 
 const BRANCH = 'feature';
 const git = (cwd: string, ...args: string[]) => execFileSync('git', [
@@ -295,4 +315,41 @@ test('resolver initialization failure retains refusal for known Dot and ordinary
         assert.equal(git(fx.wt, 'rev-parse', 'HEAD'), fx.followup);
         assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
     }
+});
+
+
+test('a status failure after a clean Dot merge recovers locally without publishing', async t => {
+    const fx = await movedBranch(false);
+    dot = true;
+    statusFailures = 0;
+    statusFailureAt = fx.wt;
+    t.after(() => { dot = false; statusFailureAt = undefined; });
+    initialPushes = constructions = 0;
+    let auths = 0;
+    const publication = new PullRequestPublication(
+        { auth: async () => { assert.equal(++auths, 1); return { token: 'fixture' }; } } as never,
+        { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7 },
+        { head: { ref: BRANCH, sha: fx.original, repo: { full_name: 'acme/widgets' } }, base: { ref: 'main' }, title: 'Fixture', body: null, user: { login: 'test' } },
+    );
+    const params = { ...options(fx), publication, checkpointCommit: async () => assert.fail('Refused merge must not checkpoint') };
+    await assert.rejects(publication.push(fx.wt, undefined, {
+        salvage: { taskId: 'status-failed' },
+        integrateConflicts: path => integrateRemoteAndPush(params, path),
+    }), (error: unknown) => {
+        assert.ok(error instanceof Error && error.cause instanceof DotMergePublicationRefusedError);
+        const failure = getPushFailure(error);
+        assert.deepEqual(failure?.attempts, [{ rung: 'bundle', succeeded: true }]);
+        const recovery = path.join(fx.dir, 'status-recovery.git');
+        git(fx.dir, 'init', '--bare', recovery);
+        git(recovery, 'fetch', failure!.bundlePath!, 'HEAD');
+        const recovered = git(recovery, 'rev-parse', 'FETCH_HEAD');
+        assert.deepEqual(git(recovery, 'rev-list', '--parents', '-1', recovered).split(' '), [recovered, fx.followup, fx.remote]);
+        return true;
+    });
+    assert.equal(statusFailures, 1);
+    assert.equal(constructions, 0);
+    assert.equal(initialPushes, 1);
+    assert.equal(auths, 1);
+    assert.equal(git(fx.origin, 'rev-parse', BRANCH), fx.remote);
+    assert.equal(git(fx.origin, 'for-each-ref', 'refs/propr/rescue'), '');
 });
