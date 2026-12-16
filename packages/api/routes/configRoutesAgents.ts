@@ -234,6 +234,17 @@ async function resolveAgentUpdateDefaults(
   const newDefault = resolveUpdatedDefaultAgent(processedAgents, syntheticAgents, currentDefault);
   return { currentDefault, newDefault, defaultChanged: newDefault !== currentDefault };
 }
+
+function disableRemovedStockDotAgent(previousAgents: AgentConfig[], processedAgents: AgentConfig[]): ApplyAgentsUpdateResult | undefined {
+  const stock = previousAgents.find(isStockDotAgent);
+  if (!stock || processedAgents.some(agent => agent.id === stock.id)) return;
+  if (processedAgents.some(agent => agent.alias === stock.alias)) {
+    return { status: 409, body: { error: 'Disable the stock Dot agent before reusing its alias.' } };
+  }
+  // Persist the disabled row so it isn't generated again on the next configuration read.
+  processedAgents.push({ ...stock, enabled: false });
+}
+
 export async function applyAgentsUpdate({
   agents,
   processedAgents: providedProcessedAgents,
@@ -262,16 +273,9 @@ export async function applyAgentsUpdate({
   // Clients only ever see redacted env values; resolve unchanged markers under the lock.
   const restored = restoreRedactedAgentEnvVars(preparedAgents.processedAgents, previousAgents);
   if (restored.error !== undefined) return { status: 400, body: { error: restored.error } };
-  // Deleting the generated row explicitly disables it instead of letting it
-  // reappear on the next configuration read.
   const processedAgents = restored.agents;
-  const removedStock = previousAgents.find(isStockDotAgent);
-  if (removedStock && !processedAgents.some(agent => agent.id === removedStock.id)) {
-    if (processedAgents.some(agent => agent.alias === removedStock.alias)) {
-      return { status: 409, body: { error: 'Disable the stock Dot agent before reusing its alias.' } };
-    }
-    processedAgents.push({ ...removedStock, enabled: false });
-  }
+  const stockError = disableRemovedStockDotAgent(previousAgents, processedAgents);
+  if (stockError) return stockError;
   const syntheticAgents = await loadSyntheticAgents(configStore);
   const integrityError = validateDirectAgentUpdateIntegrity(previousAgents, processedAgents, syntheticAgents);
   if (integrityError) return integrityError;

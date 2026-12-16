@@ -16,9 +16,7 @@ import { setUltrafixDeps, startIdleShutdownListener, validateAttachmentBaseUrlCo
 import {
     AGENT_RUNTIME_BUILD_QUEUE_NAME,
     buildAgentRuntimePackageProfile,
-    type AgentRuntimeBuildJobData
-} from '@propr/core';
-import {
+    type AgentRuntimeBuildJobData,
     AGENT_IMAGE_PREPARATION_QUEUE_NAME,
     createAgentImagePreparationQueue,
     abortAgentImageBuildsForShutdown, closeAgentImageBuildLock,
