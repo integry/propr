@@ -82,6 +82,10 @@ export function currentQuotaError(agent: AgentUsageData): string | undefined {
   return agent.error && !getPrimaryMetric(agent)?.stale ? agent.error : undefined;
 }
 
+// Keep this match exact: only the scrubbed generic account probe result from
+// accountUsageFailure.ts is already fully explained by the neutral state label.
+const NO_VALID_MEASUREMENT = 'The latest usage probe did not return a valid measurement for this account.';
+
 export function rowQuotaErrorDetail(
   agent: AgentUsageData,
   staleTitle: string | undefined,
@@ -92,5 +96,6 @@ export function rowQuotaErrorDetail(
     ? staleQuotaFailure(agent.name, staleTitle)
     : (staleFailure ?? undefined);
   const raw = currentQuotaError(agent) || staleError;
+  if (agent.accountState === 'error' && !agent.windows?.length && raw === NO_VALID_MEASUREMENT) return undefined;
   return raw ? humanizeQuotaError(raw) : undefined;
 }

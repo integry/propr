@@ -57,6 +57,45 @@ describe('AgentTankSidebar when a provider quota fetch fails', () => {
     localStorage.clear();
   });
 
+  it('shows a neutral leaf row for a missing reading, even with its account saved as expanded', async () => {
+    const error = 'The latest usage probe did not return a valid measurement for this account.';
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true, mode: 'bundled',
+      agents: { grok: { name: 'grok', accountProvider: 'grok', accountState: 'error', usage: {}, windows: [], error } },
+    });
+    localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, '["grok"]');
+
+    await renderSidebar();
+
+    expect(screen.getByText('Grok')).toBeInTheDocument();
+    expect(screen.getByText('Quota unavailable')).toHaveAttribute('title', error);
+    expect(screen.queryByRole('button', { name: /Grok/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('usage-row-error')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Login expired|Auth error/)).not.toBeInTheDocument();
+  });
+
+  it('still expands real auth and timeout explanations', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true, mode: 'bundled',
+      agents: {
+        grok: { name: 'grok', accountProvider: 'grok', accountState: 'error', usage: {}, error: 'Usage API authentication failed.' },
+        opencode: { name: 'opencode', accountProvider: 'opencode', accountState: 'error', usage: {}, error: 'Usage API timed out.' },
+      },
+    });
+    localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, '[]');
+    await renderSidebar();
+
+    const grok = providerRow('Grok');
+    const opencode = providerRow('OpenCode');
+    expect(within(grok).getByText('Auth error')).toBeInTheDocument();
+    expect(within(opencode).getByText('Timed out')).toBeInTheDocument();
+    fireEvent.click(grok);
+    fireEvent.click(opencode);
+    expect(screen.getAllByTestId('usage-row-error').map(element => element.textContent)).toEqual([
+      'Usage API authentication failed.', 'Usage API timed out.',
+    ]);
+  });
+
   it('shows the scoped account reason rather than the generic unavailable label', async () => {
     mockGetAgentTankUsage.mockResolvedValue({
       enabled: true, mode: 'bundled',
@@ -69,6 +108,26 @@ describe('AgentTankSidebar when a provider quota fetch fails', () => {
     expect(within(row).getByText('Rate limited')).toHaveAttribute('title', 'Usage API rate limited; retrying in 10m.');
     fireEvent.click(row);
     expect(screen.getByTestId('usage-row-error')).toHaveTextContent('retrying in 10m');
+  });
+
+  it('keeps saved account measurements when the latest probe found no reading', async () => {
+    const error = 'The latest usage probe did not return a valid measurement for this account.';
+    const measured = new Date(Date.now() - 12 * 60_000).toISOString();
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true, mode: 'bundled', measuredAt: { grok: measured }, stale: ['grok'],
+      agents: { grok: { name: 'grok', accountProvider: 'grok', accountState: 'error', usage: {}, error,
+        windows: [{ type: 'session', label: 'Session', used_percent: 28, remaining_percent: 72,
+          model: null, resets_at: null, resets_in_seconds: null }] } },
+    });
+    localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, '[]');
+    await renderSidebar();
+
+    const row = providerRow('Grok');
+    expect(within(row).getByText('28%')).toBeInTheDocument();
+    expect(row.parentElement).toHaveAttribute('data-stale', 'true');
+    fireEvent.click(row);
+    expect(screen.getByText('28%')).toBeInTheDocument();
+    expect(screen.queryByTestId('usage-row-error')).not.toBeInTheDocument();
   });
 
   it('keeps stale account percentages with their own humanized reason even for a provider-named alias', async () => {
