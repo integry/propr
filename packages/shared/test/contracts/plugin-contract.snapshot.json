@@ -1299,6 +1299,23 @@
       "bounds": {
         "minItems": 1,
         "maxItems": 4
+      },
+      "schema": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+          },
+          {
+            "minItems": 1,
+            "maxItems": 4,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+            }
+          }
+        ]
       }
     },
     "contributes.runnerProviders[].machine.region": {

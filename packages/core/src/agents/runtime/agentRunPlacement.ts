@@ -124,6 +124,10 @@ const CLONE_ONLY_RUNNER_KINDS: ReadonlySet<string> = new Set(['remote', PLUGIN_P
 function workspaceModeOf(
     runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime, spec: AgentRunSpec, deps: AgentRunPlacementDeps,
 ): { error: Error } | { mode: WorkspaceTransportMode | 'none' } {
+    // A caller that reads files back from the workspace on the instance needs it bind-mounted there.
+    if (spec.workspace.hostWorkspaceFor && !(runtime.capabilities.supportsBindMounts && runtimeWorkspaceTransports(runtime.capabilities).includes('bind'))) {
+        return { error: new AgentRuntimeCapabilityError(`Agent runner "${runner.id}" cannot run ${spec.name}: it needs a workspace bind-mounted on the instance (${spec.workspace.hostWorkspaceFor}), which only the instance's Docker runner provides`, runtime.kind, 'bind_mounts') };
+    }
     let mode: WorkspaceTransportMode | 'none';
     try {
         mode = spec.workspace.mode === 'none' ? 'none' : resolveWorkspaceTransportMode(spec, runtime.capabilities, deps.environment);
