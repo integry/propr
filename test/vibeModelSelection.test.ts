@@ -1,13 +1,14 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import pino from 'pino';
+import { findRepositoryModelLabel, matchEnabledModel } from '../packages/api/mcp/pullRequestInventory.js';
 import { resolveReviewAssignments } from '../src/jobs/reviewModelResolution.js';
 import { routeReviewAssignments } from '../src/jobs/prReviewRunner.js';
 import { SyntheticRoutingService } from '../packages/core/src/services/syntheticRoutingService.js';
 import { AgentRegistry } from '../packages/core/src/agents/AgentRegistry.js';
 import { resolveLlmLabel, resolveReviewModels, ReviewModelResolutionError } from '../packages/core/src/config/modelLabelResolution.js';
 import { findMatchingModel, getModelShortName, getAgentTypeFromModel } from '../packages/core/src/config/modelAliases.js';
-import { buildAgentModelLlmLabel, AGENT_DEFAULTS, agentSupportsSavedModel, VIBE_MODELS } from '@propr/shared';
+import { buildAgentModelLlmLabel, buildDynamicLlmLabel, AGENT_DEFAULTS, agentSupportsSavedModel, VIBE_MODELS } from '@propr/shared';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.js';
 
@@ -150,6 +151,16 @@ test('persisted hashed GLM 5.2 labels pin the original Vibe account and its sele
     const dynamic = buildAgentModelLlmLabel(other.type, other.alias, { ...retired, githubLabel: `llm-opencode~${retired.id}` }).slice(4);
     assert.match(dynamic, /~.+-vtedgx$/);
     assert.deepEqual(await resolveLlmLabel(dynamic), { agentAlias: other.alias, model: retired.id });
+
+    const compatible = { ...other, id: 'foreign-collision', type: 'claude' as const, alias: staging.alias };
+    assert.equal(buildDynamicLlmLabel(compatible.alias, retired.id), `llm-${label}`);
+    agents.push({ config: compatible });
+    const foreignChoice = { agentAlias: compatible.alias, model: retired.id };
+    assert.deepEqual(await resolveReviewAssignments([label], undefined, log), [{ ...foreignChoice, label }]);
+    agents.push({ config });
+    await reject(label);
+    compatible.enabled = false;
+    await reject(label);
 });
 
 test('hashed catalog labels route to the account that generated them, not an exact short-alias neighbor', async (t) => {
@@ -215,6 +226,10 @@ test('hashed catalog labels route to the account that generated them, not an exa
         ambiguous.enabled = false;
         configs.splice(1);
         await reject(label);
+        const choice = { agentAlias: short.alias, model: model.id };
+        assert.equal(await matchEnabledModel(`llm-${label}`, [choice]), null);
+        const valid = `llm-${labelFor(short, model)}`;
+        assert.equal(await findRepositoryModelLabel([`llm-${label}`, valid], choice), valid);
         configs.push(owner);
     }
 });

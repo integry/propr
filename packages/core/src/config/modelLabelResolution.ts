@@ -4,7 +4,7 @@ import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { buildAgentModelLlmLabel, currentVibeModel, VIBE_MODELS, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { buildAgentModelLlmLabel, buildDynamicLlmLabel, currentVibeModel, VIBE_MODELS, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
@@ -172,10 +172,21 @@ async function resolveHashedVibeLabel(
     // A truncated alias may itself be another account. Only accounts whose
     // generated label matches the full token can own this hash.
     const token = `llm-${label.toLowerCase()}`;
-    const matches = (configs: AgentConfig[]) => configs.flatMap(config =>
-        config.type !== 'vibe' ? [] : catalog
-            .filter(model => buildAgentModelLlmLabel(config.type, config.alias, model).toLowerCase() === token)
-            .map(model => ({ config, model: currentVibeModel(model.id) })));
+    const matches = (configs: AgentConfig[]) => configs.flatMap(config => {
+        if (config.type === 'vibe') {
+            return catalog
+                .filter(model => buildAgentModelLlmLabel(config.type, config.alias, model).toLowerCase() === token)
+                .map(model => ({ config, model: currentVibeModel(model.id) }));
+        }
+        // Custom models on other providers can generate exactly the same token.
+        return config.supportedModels.filter(model => {
+            const info = MODEL_INFO_MAP[model];
+            const modelLabel = info
+                ? buildAgentModelLlmLabel(config.type, config.alias, info)
+                : buildDynamicLlmLabel(config.alias, config.type === 'opencode' ? toProprOpenCodeModelId(model) : model);
+            return modelLabel.toLowerCase() === token;
+        }).map(model => ({ config, model }));
+    });
     const agents = registry.getAllAgents();
     const live = matches(agents.map(agent => agent.config));
     // The live registry omits disabled accounts, which still count for ambiguity.
@@ -190,8 +201,8 @@ async function resolveHashedVibeLabel(
     const [{ config, model }] = live;
     const [owner] = owners;
     if (owner.model !== model || owner.config.id !== config.id || owner.config.alias !== config.alias
-        || !owner.config.enabled || !config.enabled || !antigravitySupportedModel(owner.config, model)
-        || !antigravitySupportedModel(config, model)) {
+        || !owner.config.enabled || !config.enabled
+        || !owner.config.supportedModels.includes(model) || !config.supportedModels.includes(model)) {
         throw new ReviewModelResolutionError([label]);
     }
     return { agentAlias: config.alias, model };
