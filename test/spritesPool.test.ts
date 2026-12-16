@@ -714,6 +714,61 @@ test('a Redis reset holds every slot and checkout fails if the fence persists af
     await pool.discard(slot.sprite);
 });
 
+for (const login of [false, true]) {
+    const kind = login ? 'login' : 'task';
+    for (const target of [1, 2] as const) {
+        test(`${kind} rechecks the version after Redis recovery and retries for v${target}`, async t => {
+            const { open, provider } = fixture();
+            const inventory = await open();
+            const reserve = t.mock.method(inventory, 'reserve');
+            reserve.mock.mockImplementationOnce(async () => ({ retryAt: Date.now() }));
+            const finish = t.mock.method(inventory, 'finish');
+            let version: 1 | 2 = target === 1 ? 2 : 1;
+            provider.loadVersion = async () => version;
+            provider.setup = sprite => Object.assign(sprite, { client: { baseURL: 'https://test.invalid', token: 'fixture' } });
+            t.mock.method(globalThis, 'fetch', async (url: string) => {
+                if (url.endsWith('/checkpoint')) return Response.json({ type: 'info', data: '  ID: v1' });
+                if (url.endsWith('/restore')) return Response.json({ type: 'complete' });
+                return Response.json({ name: provider.created[0].name, backend: 'sprites_2' });
+            });
+            const pool = new SpritePool(provider, inventory);
+            t.after(() => pool.close());
+            const slot = await pool.acquire(AbortSignal.timeout(5000), { onWaiting(_, reason) {
+                assert.equal(reason, 'recovery');
+                version = target;
+            } }, undefined, { login });
+            assert.equal(slot.version, target);
+            const unused = reserve.mock.calls[0].arguments[0];
+            assert.deepEqual(finish.mock.calls.map(call => call.arguments), [[unused, 'gone']]);
+            assert.notEqual(slot.sprite.name, unused);
+            assert.deepEqual(provider.created.map(sprite => sprite.name), [slot.sprite.name]);
+            await pool.discard(slot.sprite);
+        });
+    }
+
+    for (const abort of [false, true]) {
+        test(`${kind} frees its reservation once when the version recheck ${abort ? 'is cancelled' : 'fails'}`, { timeout: 5000 }, async t => {
+            const { open, provider, status } = fixture();
+            const inventory = await open();
+            const reserve = t.mock.method(inventory, 'reserve');
+            const finish = t.mock.method(inventory, 'finish');
+            const controller = new AbortController();
+            provider.loadVersion = async () => {
+                if (!reserve.mock.callCount()) return 1;
+                if (!abort) throw new Error('version unavailable');
+                controller.abort(new Error('cancelled'));
+                return new Promise<never>(() => {});
+            };
+            const pool = new SpritePool(provider, inventory);
+            t.after(() => pool.close());
+            await assert.rejects(pool.acquire(controller.signal, undefined, undefined, { login }), abort ? /cancelled/ : /version unavailable/);
+            assert.deepEqual(finish.mock.calls.map(call => call.arguments), [[reserve.mock.calls[0].arguments[0], 'gone']]);
+            assert.equal((await status()).provisioning, 0);
+            assert.deepEqual(provider.created, []);
+        });
+    }
+}
+
 test('a pre-dispatch failure immediately frees the reservation', async t => {
     const { open, provider, status } = fixture();
     const inventory = await open();
@@ -877,6 +932,27 @@ test('a switch preserves an active lease and provisions its failed-reset replace
     assert.equal(provider.deleted[0], first.sprite.name);
     assert.equal(provider.created.length, 2);
     assert.equal(provider.created[1].events.length, 0, 'replacement must pass the v2 backend check before provisioning');
+});
+
+test('a failed version read after speculative reservation releases capacity without creating a replacement', async t => {
+    const { provider, open, status } = fixture();
+    const inventory = await open();
+    const reserve = t.mock.method(inventory, 'reserve');
+    const finish = t.mock.method(inventory, 'finish');
+    provider.loadVersion = async () => {
+        if (reserve.mock.calls.at(-1)?.arguments[1]) throw new Error('version unavailable');
+        return 1;
+    };
+    const pool = new SpritePool(provider, inventory);
+    t.after(() => pool.close());
+    const slot = await pool.acquire(AbortSignal.timeout(5000));
+    provider.created[0].failWipe = true;
+    await pool.release(slot);
+    const [replacement, speculative] = reserve.mock.calls[1].arguments;
+    assert.equal(speculative, true);
+    assert.deepEqual(finish.mock.calls.map(call => call.arguments), [[slot.sprite.name, 'gone'], [replacement, 'gone']]);
+    assert.equal((await status()).provisioning, 0);
+    assert.equal(provider.created.length, 1);
 });
 
 test('a background replacement is provisioned with the package servers of the Sprite it replaces', async t => {

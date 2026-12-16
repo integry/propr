@@ -145,6 +145,18 @@ export class SpritePool {
         await this.inventory?.finish(sprite.name, 'gone');
     }
 
+    // Package checks and reservation (including Redis recovery) can outlast a Settings change.
+    // Until create is dispatched, a failed read or cancellation leaves no machine to delete.
+    private async reservedVersion(name: string, signal: AbortSignal) {
+        try {
+            const lease = this.inventory?.signal(name);
+            return await startupStep(lease ? AbortSignal.any([signal, lease]) : signal, this.loadVersion);
+        } catch (error) {
+            await this.inventory?.finish(name, 'gone');
+            throw error;
+        }
+    }
+
     private provisionForPool(name: string, version: SpriteVersion, packages: readonly string[], servers: RemotePackageInstall | undefined) {
         const lease = this.inventory?.signal(name);
         // Agent setup (20m), runtime packages (15m) and package MCP servers (10m + npm bounds), with headroom.
@@ -227,9 +239,11 @@ export class SpritePool {
                 return;
             }
             const queueMs = queue.elapsedMs();
-            if (signal.aborted) {
+            const current = await this.reservedVersion(name, signal);
+            if (signal.aborted || current !== version) {
                 await this.inventory?.finish(name, 'gone'); // No create request was sent.
                 signal.throwIfAborted();
+                return; // Retry with a fresh pool key, including any matching warm Sprite.
             }
             try {
                 return { slot: await this.claim(this.provisionForPool(name, version, packages, servers), signal), queueMs };
@@ -332,7 +346,6 @@ export class SpritePool {
         let packages: readonly string[];
         try {
             packages = await this.loadPackages();
-            version = await this.loadVersion();
             await checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, this.shutdown.signal);
         } catch (error) {
             // Nothing was reserved or created; the next run provisions its own Sprite.
@@ -342,6 +355,12 @@ export class SpritePool {
         if (this.closed) return;
         const name = (this.inventory?.prefix ?? 'propr-') + randomUUID();
         if (this.inventory && await this.inventory.reserve(name, true) !== true) return;
+        // A speculative replacement has no requested pool key until it is admitted.
+        try { version = await this.reservedVersion(name, this.shutdown.signal); }
+        catch {
+            if (!this.closed) logger.warn('Could not read the Sprites version for a replacement Sprite');
+            return;
+        }
         if (this.closed) {
             await this.inventory?.finish(name, 'gone');
             return;
