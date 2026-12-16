@@ -6,9 +6,11 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import Redis from 'ioredis-mock';
 import { spritePoolKey, spritePoolStatus, spriteTaskPoolSizeKey } from '@propr/shared';
-import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.ts';
+import { SpriteInventory, spriteDeleteSettle } from '../packages/core/src/agents/runtime/sprites/spritesInventory.ts';
 import { SpritePool } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.ts';
+
+spriteDeleteSettle.ms = 50;
 
 const data = mkdtempSync(path.join(tmpdir(), 'sprite-markers-'));
 after(() => rmSync(data, { recursive: true, force: true }));
@@ -202,6 +204,28 @@ test('confirmed external deletion frees an idle reservation even while its owner
     const next = await first.acquire(new AbortController().signal);
     assert.notEqual(next.sprite.name, slot.sprite.name);
     await first.release(next);
+});
+
+test('a Sprite that stays visible briefly after an acknowledged delete (Sprites 2) counts as deleted', async t => {
+    const { open, provider, status } = fixture();
+    const inventory = await open();
+    const pool = new SpritePool(provider, inventory);
+    t.after(() => pool.close());
+    const slot = await pool.acquire(new AbortController().signal);
+    const remove = provider.deleteSprite.bind(provider);
+    const read = provider.getSprite.bind(provider);
+    let deleting = 0;
+    provider.deleteSprite = async () => { deleting = 2; };
+    provider.getSprite = async name => {
+        if (deleting > 0 && --deleting === 0) await remove(name);
+        return read(name);
+    };
+    const settle = spriteDeleteSettle.ms;
+    spriteDeleteSettle.ms = 5_000;
+    t.after(() => { spriteDeleteSettle.ms = settle; });
+    await pool.discard(slot.sprite);
+    assert.equal((await status()).awaitingCleanup, 0);
+    await assert.rejects(read(slot.sprite.name));
 });
 
 test('an acknowledged delete that leaves the machine visible keeps its cap slot', async t => {

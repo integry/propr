@@ -255,6 +255,35 @@ test('a failed tmp wipe discards the Sprite before another lease', async () => {
     await next.release!();
 });
 
+test('Sprite setup links the Node that Sprites 2 manages with mise onto the root PATH', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mise-node-'));
+    try {
+        const installs = path.join(dir, 'installs');
+        for (const version of ['22.1.0', '26.10.0', '26']) {
+            fs.mkdirSync(path.join(installs, 'node', version, 'bin'), { recursive: true });
+            for (const bin of ['node', 'npm', 'npx']) fs.writeFileSync(path.join(installs, 'node', version, 'bin', bin), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+        }
+        const link = (mise: string, target: string, pathDirs = '/usr/bin:/bin') => {
+            fs.mkdirSync(target);
+            const result = spawnSync('/bin/bash', ['-c', 'source scripts/sprites-agent-setup.sh; link_mise_node "$1" "$2" "$3"', 'test', mise, installs, target],
+                { env: { PATH: pathDirs }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return Object.fromEntries(fs.readdirSync(target).map(bin => [bin, fs.readlinkSync(path.join(target, bin))]));
+        };
+        // No usable mise: the newest installed version.
+        assert.deepEqual(link(path.join(dir, 'no-mise'), path.join(dir, 'a')),
+            Object.fromEntries(['node', 'npm', 'npx'].map(bin => [bin, path.join(installs, 'node', '26.10.0', 'bin', bin)])));
+        // mise names the version in use.
+        const mise = path.join(dir, 'mise');
+        fs.writeFileSync(mise, `#!/bin/sh\n[ "$1 $2" = "which node" ] && echo ${path.join(installs, 'node', '22.1.0', 'bin', 'node')}\n`, { mode: 0o755 });
+        assert.equal(link(mise, path.join(dir, 'b')).node, path.join(installs, 'node', '22.1.0', 'bin', 'node'));
+        // A node already on PATH (Sprites 1 after link_sprite_node) is left alone.
+        assert.deepEqual(link(mise, path.join(dir, 'c'), `${path.join(installs, 'node', '26', 'bin')}:/usr/bin:/bin`), {});
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown output', () => {
     const check = (listing: string, status: number) => spawnSync('bash', ['-c',
         'source scripts/sprites-agent-setup.sh; sudo() { echo "$listing"; return "$status"; }; verify_node_sudo',

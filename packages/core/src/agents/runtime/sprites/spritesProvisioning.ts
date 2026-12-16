@@ -119,7 +119,7 @@ export class SpritePool {
             // `signal`, so checking afterwards would report every failure as "Sprite lease expired".
             const cancelled = signal.aborted ? signal.reason : undefined;
             await this.discard(sprite).catch(cleanupError => {
-                throw new AggregateError([failure, cleanupError], `${failure.message} (also failed to delete Sprite ${sprite.name})`);
+                throw new AggregateError([failure, cleanupError], `${failure.message} (also failed to delete Sprite ${sprite.name}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)})`);
             });
             if (cancelled !== undefined) throw cancelled;
             throw failure;
@@ -136,7 +136,7 @@ export class SpritePool {
         } catch (error) {
             if (this.inventory || !spriteGone(error)) {
                 await this.inventory?.finish(sprite.name, 'abandon');
-                logger.error({ sprite: sprite.name }, 'Could not delete Sprite');
+                logger.error({ sprite: sprite.name, err: error }, 'Could not delete Sprite');
                 throw error;
             }
         }

@@ -11,16 +11,38 @@ die() { log "$*"; exit 1; }
 # node user would have no node. Link the shim's real bin directory's node, npm
 # and npx into <target dir> (a directory on every PATH).
 link_sprite_node() {
-    local shim="$1" target_dir="$2" real_node real_dir bin
+    local shim="$1" target_dir="$2" real_node
     [ -x "$shim" ] || return 0
     real_node="$("$shim" -p 'process.execPath' 2>/dev/null || true)"
     if [ -z "$real_node" ] || [ ! -x "$real_node" ]; then return 0; fi
-    real_dir="$(dirname "$real_node")"
+    link_node_dir "$(dirname "$real_node")" "$target_dir"
+}
+
+link_node_dir() {
+    local real_dir="$1" target_dir="$2" bin
     log "linking node, npm and npx from $real_dir into $target_dir"
     for bin in node npm npx; do
         if [ -e "$real_dir/$bin" ]; then ln -sf "$real_dir/$bin" "$target_dir/$bin"; fi
     done
     hash -r
+}
+
+# Sprites 2 has no /.sprite/bin/node: it manages Node with a system-wide mise
+# (<mise>, installs under <installs dir>/node/<version>), whose shims are not on
+# sudo's secure_path either. When no node is on PATH, link mise's Node
+# (`mise which node`, else the newest installed version) into <target dir>.
+link_mise_node() {
+    local mise="$1" installs="$2" target_dir="$3" real_node=""
+    command -v node >/dev/null 2>&1 && return 0
+    if [ -x "$mise" ]; then real_node="$("$mise" which node 2>/dev/null || true)"; fi
+    if [ -z "$real_node" ] || [ ! -x "$real_node" ]; then
+        local candidate
+        real_node="$(for candidate in "$installs"/node/*/bin/node; do
+            [ -x "$candidate" ] && printf '%s\t%s\n' "$(basename "$(dirname "$(dirname "$candidate")")")" "$candidate"
+        done | sort -V -k1,1 | tail -n 1 | cut -f2)"
+    fi
+    if [ -z "$real_node" ] || [ ! -x "$real_node" ]; then return 0; fi
+    link_node_dir "$(dirname "$real_node")" "$target_dir"
 }
 
 installed_version() { "$@" --version 2>/dev/null | head -n 1 || true; }
@@ -333,6 +355,7 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 
 [ "$(id -u)" = "0" ] || die "must run as root (sudo -n)"
 link_sprite_node /.sprite/bin/node /usr/local/bin
+link_mise_node /usr/local/bin/mise /usr/local/share/mise/installs /usr/local/bin
 for tool in node npm git curl tar sha512sum mkfifo tee stat install useradd sed readlink unshare mount find; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool $tool is missing on this Sprite"
 done
