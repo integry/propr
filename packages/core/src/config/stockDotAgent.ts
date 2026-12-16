@@ -24,9 +24,12 @@ function stockAlias(agents: AgentConfig[]): string {
 }
 
 /** Saving an unchanged Settings page must not turn a generated entry into explicit config. */
-export function omitUnmodifiedStockDotAgent(agents: AgentConfig[]): AgentConfig[] {
-    const alias = stockAlias(agents.filter(agent => !isStockDotAgent(agent)));
-    return agents.filter(agent => !(isStockDotAgent(agent) && agent.enabled && agent.alias === alias
+export function omitUnmodifiedStockDotAgent(agents: AgentConfig[], previousAgents: AgentConfig[]): AgentConfig[] {
+    // The projected alias can change if this save removes a colliding local
+    // alias. Compare with what the operator actually saw, not a new projection.
+    const previous = previousAgents.find(isProjectedStockDotAgent);
+    if (!previous) return agents;
+    return agents.filter(agent => !(isStockDotAgent(agent) && agent.enabled && agent.alias === previous.alias
         && agent.defaultModel === DOT_MODEL_ID && agent.supportedModels.length === 1
         && agent.supportedModels[0] === DOT_MODEL_ID && !Object.keys(agent.modelCustomLabels ?? {}).length
         && !Object.keys(agent.modelReasoningLevels ?? {}).length));

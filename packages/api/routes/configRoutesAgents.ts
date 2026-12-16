@@ -62,6 +62,7 @@ async function rollbackAgentConfigState({
     const { settingsWereUpdated } = await persistAgentConfigurationAtomically({
       configStore,
       agents: previousAgents,
+      previousAgents,
       settingsPatch: defaultChanged ? { default_agent_alias: currentDefault } : null,
       database,
       lock
@@ -85,12 +86,14 @@ async function rollbackAgentConfigState({
 async function persistAgentConfigurationAtomically({
   configStore,
   agents,
+  previousAgents,
   settingsPatch,
   database,
   lock
 }: {
   configStore: AgentConfigStore;
   agents: AgentConfig[];
+  previousAgents: AgentConfig[];
   settingsPatch: Record<string, unknown> | null;
   database: Pick<Knex, 'transaction'>;
   lock?: ConfigLockContext;
@@ -106,7 +109,7 @@ async function persistAgentConfigurationAtomically({
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
     const transaction = trx;
-    await configManager.saveConfig('agents', omitUnmodifiedStockDotAgent(agents), transaction);
+    await configManager.saveConfig('agents', omitUnmodifiedStockDotAgent(agents, previousAgents), transaction);
     if (settingsWereUpdated) {
       await configManager.saveConfig('settings', mergedSettings, transaction);
     }
@@ -278,6 +281,7 @@ export async function applyAgentsUpdate({
     const { settingsWereUpdated } = await persistAgentConfigurationAtomically({
       configStore,
       agents: processedAgents,
+      previousAgents,
       settingsPatch: defaultChanged ? { default_agent_alias: newDefault } : null,
       database,
       lock

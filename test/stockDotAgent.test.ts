@@ -42,10 +42,10 @@ test('does not expose stock Dot outside an enabled repository allowed by valid w
 
 test('does not save a generated entry on unrelated edits, but keeps admin overrides', () => {
     const [dot] = projectStockDotAgent([], repos, workers);
-    assert.deepEqual(omitUnmodifiedStockDotAgent([agent(), dot]), [agent()]);
+    assert.deepEqual(omitUnmodifiedStockDotAgent([agent(), dot], [dot]), [agent()]);
     for (const override of [{ enabled: false }, { alias: 'my-dot' }, { modelCustomLabels: { [DOT_MODEL_ID]: 'custom-label' } }]) {
         const updated = { ...dot, ...override };
-        assert.deepEqual(omitUnmodifiedStockDotAgent([updated]), [updated]);
+        assert.deepEqual(omitUnmodifiedStockDotAgent([updated], [dot]), [updated]);
     }
 });
 
@@ -61,4 +61,13 @@ test('legacy default fallback applies only to a truly empty configuration or a g
         assert.equal(entries.length, 1);
         assert.equal(entries.every(isProjectedStockDotAgent), false);
     }
+});
+
+test('removing a colliding alias does not persist the previously projected Dot row', () => {
+    const previous = projectStockDotAgent([agent({ alias: 'dot' })], repos, workers);
+    const stock = { ...previous[1] };
+    assert.equal(stock.alias, 'dot-2');
+    assert.deepEqual(omitUnmodifiedStockDotAgent([stock], previous), []);
+    assert.deepEqual(omitUnmodifiedStockDotAgent([stock], [stock]), [stock]);
+    assert.deepEqual(projectStockDotAgent([], [], []), []);
 });
