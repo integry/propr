@@ -49,7 +49,13 @@ function harness(options: { names?: string[]; failing?: string[]; busy?: number 
   if (options.token !== null) env.SPRITES_TOKEN = options.token ?? 'tok';
   const marker = options.marker === undefined ? MARKER : options.marker;
   const stored = new Map<string, string>();
+  let version: 1 | 2 = 1;
+  const versions: NonNullable<InstanceSpritesRouteDeps['versions']> = {
+    loadSpriteVersion: async () => version,
+    saveSpriteVersion: async value => { version = value; return true; },
+  };
   const deps: InstanceSpritesRouteDeps = {
+    versions,
     env,
     redis: {
       get: async key => (key === spritePoolKey(env.PROPR_INSTANCE_ID) + ':deployment' ? marker : stored.get(key) ?? null),
@@ -59,7 +65,7 @@ function harness(options: { names?: string[]; failing?: string[]; busy?: number 
     readBusy: typeof options.busy === 'function' ? options.busy : async () => (options.busy as number | undefined) ?? 0,
     fence: removal.fence,
   };
-  return { routes: createInstanceSpritesRoutes(deps), ...fake, env, stored, removal: removal.calls };
+  return { routes: createInstanceSpritesRoutes(deps), ...fake, env, stored, versions, removal: removal.calls };
 }
 
 async function call(handler: (req: Request, res: Response) => Promise<void>, body?: unknown) {
@@ -83,6 +89,33 @@ describe('instance Sprites admin routes', () => {
     assert.equal(json.count, 2);
     assert.deepEqual((json.sprites as Array<{ name: string }>).map(sprite => sprite.name), [`${PREFIX}aaa`, `${PREFIX}bbb`]);
     assert.deepEqual(h.calls.listed, [PREFIX]);
+  });
+
+  test('saves only numeric Sprite versions without touching provider resources or inventory', async () => {
+    const h = harness({ busy: 1 });
+    assert.equal((await call(h.routes.getSprites)).json.version, 1);
+    for (const body of [null, {}, 2, [2], { version: null }, { version: '2' }, { version: 3 }, { version: 2, poolSize: 1 }]) {
+      assert.equal((await call(h.routes.updateVersion, body)).status, 400);
+    }
+    for (const version of [2, 1]) {
+      assert.deepEqual(await call(h.routes.updateVersion, { version }), { status: 200, json: { version } });
+      assert.equal((await call(h.routes.getSprites)).json.version, version);
+    }
+    assert.deepEqual(h.calls.deleted, []);
+    assert.deepEqual(h.removal.reserved, []);
+    assert.equal(h.stored.size, 0);
+    assert.equal((await call(harness({ token: null }).routes.updateVersion, { version: 2 })).status, 409);
+  });
+
+  test('setting failures neither report a default nor disclose the token', async () => {
+    const h = harness();
+    h.versions.loadSpriteVersion = h.versions.saveSpriteVersion = async () => { throw new Error('private-token'); };
+    for (const handler of [h.routes.getSprites, h.routes.updateVersion]) {
+      const { status, json } = await call(handler, { version: 2 });
+      assert.equal(status, 503);
+      assert.equal(json.version, undefined);
+      assert.doesNotMatch(JSON.stringify(json), /private-token/);
+    }
   });
 
   test('shows defaults, saves a live pool override, and keeps a slot for login', async () => {

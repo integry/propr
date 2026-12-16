@@ -18,11 +18,15 @@ import { installSpriteRuntimePackages, type SpritePackageSource } from './sprite
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
 import { createCleanCheckpoint, restoreCleanCheckpoint } from './spritesCheckpoint.js';
 import { privateDirectoryV2, stopV2, verifySprites2 } from './spritesV2.js';
+import { loadSpriteVersion, type SpriteVersion } from './spritesVersion.js';
 import { reportSpriteSetupOutput } from './spritesSetupOutput.js';
 
 export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, type SpritesCliPins };
 
-export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>>;
+export type SpriteClient = Pick<SpritesClient, 'createSprite' | 'deleteSprite'> & Partial<Pick<SpritesClient, 'listAllSprites' | 'getSprite'>> & {
+    /** For embedded clients without an instance database. */
+    loadVersion?: () => Promise<SpriteVersion>;
+};
 
 class SpriteCreateCapacityError extends Error {}
 
@@ -43,10 +47,10 @@ export class SpritePool {
      * Background replacements, each for the package server set of the Sprite it replaces and the
      * runtime package list current when it started, with their pool key.
      */
-    private readonly replacements: Array<{ work: Promise<Slot>; packagesDigest: string; key: string }> = [];
+    private readonly replacements: Array<{ work: Promise<Slot>; version: SpriteVersion; packagesDigest: string; key: string }> = [];
     private get closed() { return this.shutdown.signal.aborted; }
     constructor(private readonly client: SpriteClient, private readonly inventory?: SpriteInventory,
-        private readonly loadPackages: SpritePackageSource = async () => [], readonly version: 1 | 2 = 1) {
+        private readonly loadPackages: SpritePackageSource = async () => [], private readonly loadVersion = client.loadVersion ?? loadSpriteVersion) {
         inventory?.start(async () => {
             // Another worker is waiting at the cap: yield the least recently used idle Sprite.
             const idle = this.idle.shift();
@@ -56,7 +60,8 @@ export class SpritePool {
 
     listTaskSprites() { return this.inventory?.listTaskSprites(); }
 
-    private async provision(signal: AbortSignal, name: string, packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
+    private async provision(signal: AbortSignal, { name, version }: { name: string; version: SpriteVersion },
+        packages: readonly string[], servers: RemotePackageInstall | undefined): Promise<Slot> {
         // Never discover or adopt a machine by name. Another worker, including an earlier
         // incarnation of this worker, can still have a live run on one it created.
         // A worker rollout provisions fresh checkpoints with the updated setup script.
@@ -86,10 +91,10 @@ export class SpritePool {
         logger.info({ sprite: sprite.name }, 'Worker created Sprite');
         try {
             const step = <T>(operation: () => Promise<T>) => startupStep(signal, operation);
-            if (this.version === 2) await step(() => verifySprites2(sprite, signal));
+            if (version === 2) await step(() => verifySprites2(sprite, signal));
             const fs = sprite.filesystem();
             const dir = '/var/tmp/propr-setup';
-            await step(() => this.version === 2 ? privateDirectoryV2(sprite, dir, signal) : fs.mkdir(dir, { mode: 0o700 }));
+            await step(() => version === 2 ? privateDirectoryV2(sprite, dir, signal) : fs.mkdir(dir, { mode: 0o700 }));
             for (const [file, source] of spriteSetupUploads()) {
                 await step(() => fs.writeFile(dir + '/' + file, readFileSync(source)));
             }
@@ -101,12 +106,12 @@ export class SpritePool {
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.
             const packageServerInstallMs = await installSpritePackageServers({ sprite, dir, install: servers, step, signal });
-            if (this.version === 2) await step(() => sprite.execFile('sudo', ['-n', 'rm', '-r', '--', dir], { cwd: '/', signal, timeout: 30_000 }));
+            if (version === 2) await step(() => sprite.execFile('sudo', ['-n', 'rm', '-r', '--', dir], { cwd: '/', signal, timeout: 30_000 }));
             else await step(() => fs.rm(dir, { recursive: true }));
-            const checkpoint = await createCleanCheckpoint(sprite, this.version, signal);
+            const checkpoint = await createCleanCheckpoint(sprite, version, signal);
             const restoring = Date.now();
-            await restoreCleanCheckpoint(sprite, this.version, checkpoint, signal);
-            return { sprite, lease: this.inventory?.signal(name), checkpoint, ...provisionedPackages(packages, packageInstallMs, servers, packageServerInstallMs),
+            await restoreCleanCheckpoint(sprite, version, checkpoint, signal);
+            return { sprite, version, lease: this.inventory?.signal(name), checkpoint, ...provisionedPackages(packages, packageInstallMs, servers, packageServerInstallMs),
                 provisioningMs: restoring - started, restoreMs: Date.now() - restoring };
         } catch (cause) {
             const stderr = cause instanceof Error && 'stderr' in cause ? String(cause.stderr).slice(-4096).trim() : '';
@@ -140,11 +145,11 @@ export class SpritePool {
         await this.inventory?.finish(sprite.name, 'gone');
     }
 
-    private provisionForPool(name: string, packages: readonly string[], servers: RemotePackageInstall | undefined) {
+    private provisionForPool(name: string, version: SpriteVersion, packages: readonly string[], servers: RemotePackageInstall | undefined) {
         const lease = this.inventory?.signal(name);
         // Agent setup (20m), runtime packages (15m) and package MCP servers (10m + npm bounds), with headroom.
         const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(47 * 60_000), ...(lease ? [lease] : [])]);
-        const work = this.provision(signal, name, packages, servers);
+        const work = this.provision(signal, { name, version }, packages, servers);
         this.pending.add(work);
         void work.finally(() => this.pending.delete(work)).catch(() => {});
         return work;
@@ -212,9 +217,7 @@ export class SpritePool {
         // Read once per run: a package change retires warm Sprites instead of reusing them.
         const packages = await startupStep(signal, () => this.loadPackages());
         const packagesDigest = agentRuntimePackagesDigest(packages);
-        const key = spritePoolKey(packagesDigest, serversDigest);
-
-        const tryProvision = async () => {
+        const tryProvision = async (version: SpriteVersion, key: string) => {
             // Only a new Sprite installs anything; warm and recycled ones keep their checkpoint's packages.
             // Checked before the reservation, so a slow index download never eats into its create window.
             await startupStep(signal, () => checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, signal));
@@ -229,7 +232,7 @@ export class SpritePool {
                 signal.throwIfAborted();
             }
             try {
-                return { slot: await this.claim(this.provisionForPool(name, packages, servers), signal), queueMs };
+                return { slot: await this.claim(this.provisionForPool(name, version, packages, servers), signal), queueMs };
             } catch (error) {
                 if (!login || !(error instanceof SpriteCreateCapacityError)) throw error;
                 await queue.waitForCapacity();
@@ -239,11 +242,15 @@ export class SpritePool {
         for (;;) {
             signal.throwIfAborted();
             queue.checkDeadline();
-            if (!login) this.retireStaleIdle(packagesDigest);
+            // Re-read after each capacity wait. From admission through result retention and
+            // reset, the slot owns its protocol even if an administrator switches versions.
+            const version = await startupStep(signal, this.loadVersion);
+            const key = spritePoolKey(version, packagesDigest, serversDigest);
+            if (!login) this.retireStaleIdle(version, packagesDigest);
             // Only a Sprite built for exactly these runtime packages and package servers is reused.
             let slot = login ? undefined : this.takeIdle(key);
             let queueMs = queue.elapsedMs();
-            const replacement = slot || login ? undefined : this.takeReplacement(packagesDigest, key);
+            const replacement = slot || login ? undefined : this.takeReplacement(version, packagesDigest, key);
             if (replacement) {
                 try { slot = await this.claim(replacement, signal); }
                 catch {
@@ -252,7 +259,7 @@ export class SpritePool {
                 }
             }
             if (!slot) {
-                const provisioned = await tryProvision();
+                const provisioned = await tryProvision(version, key);
                 if (!provisioned) continue;
                 ({ slot, queueMs } = provisioned);
             }
@@ -276,10 +283,10 @@ export class SpritePool {
      * Replacements started with another runtime package list are dropped without waiting for them, and
      * deleted once they finish, best effort; those for another server set stay for the runs that need them.
      */
-    private takeReplacement(packagesDigest: string, key: string): Promise<Slot> | undefined {
-        for (const entry of this.replacements.filter(replacement => replacement.packagesDigest !== packagesDigest)) {
+    private takeReplacement(version: SpriteVersion, packagesDigest: string, key: string): Promise<Slot> | undefined {
+        for (const entry of this.replacements.filter(replacement => replacement.version !== version || replacement.packagesDigest !== packagesDigest)) {
             this.replacements.splice(this.replacements.indexOf(entry), 1);
-            logger.info({ packagesDigest: entry.packagesDigest }, 'Agent runtime packages changed; dropping a replacement Sprite provisioned with the old list');
+            logger.info({ packagesDigest: entry.packagesDigest }, 'Sprite version or runtime packages changed; dropping a replacement Sprite provisioned with the old list');
             void entry.work.then(slot => this.discardStale(slot), () => {});
         }
         const index = this.replacements.findIndex(replacement => replacement.key === key);
@@ -294,11 +301,11 @@ export class SpritePool {
     }
 
     /** Takes idle Sprites with another package set out of the pool (never handed to a run) and deletes them in the background. */
-    private retireStaleIdle(packagesDigest: string) {
-        const stale = this.idle.filter(slot => slot.packagesDigest !== packagesDigest);
+    private retireStaleIdle(version: SpriteVersion, packagesDigest: string) {
+        const stale = this.idle.filter(slot => slot.version !== version || slot.packagesDigest !== packagesDigest);
         if (stale.length === 0) return;
-        this.idle = this.idle.filter(slot => slot.packagesDigest === packagesDigest);
-        logger.info({ sprites: stale.map(slot => slot.sprite.name) }, 'Agent runtime packages changed; retiring warm Sprites');
+        this.idle = this.idle.filter(slot => slot.version === version && slot.packagesDigest === packagesDigest);
+        logger.info({ sprites: stale.map(slot => slot.sprite.name) }, 'Sprite version or runtime packages changed; retiring warm Sprites');
         for (const slot of stale) {
             const retiring: Promise<void> = this.discardStale(slot).finally(() => this.releases.delete(retiring));
             this.releases.add(retiring);
@@ -321,9 +328,11 @@ export class SpritePool {
 
     /** Provision a replacement with the package servers of the Sprite it replaces and the current runtime packages. */
     private async replaceInBackground(servers: RemotePackageInstall | undefined) {
+        let version: SpriteVersion;
         let packages: readonly string[];
         try {
             packages = await this.loadPackages();
+            version = await this.loadVersion();
             await checkAgentRuntimePackagesBeforeInstall(this.loadPackages, packages, this.shutdown.signal);
         } catch (error) {
             // Nothing was reserved or created; the next run provisions its own Sprite.
@@ -337,9 +346,9 @@ export class SpritePool {
             await this.inventory?.finish(name, 'gone');
             return;
         }
-        const work = this.provisionForPool(name, packages, servers);
+        const work = this.provisionForPool(name, version, packages, servers);
         const packagesDigest = agentRuntimePackagesDigest(packages);
-        const entry = { work, packagesDigest, key: spritePoolKey(packagesDigest, packageServersDigest(servers?.servers)) };
+        const entry = { work, version, packagesDigest, key: spritePoolKey(version, packagesDigest, packageServersDigest(servers?.servers)) };
         this.replacements.push(entry);
         const unclaimed = () => {
             const index = this.replacements.indexOf(entry);
@@ -373,7 +382,7 @@ export class SpritePool {
         if (restricted) {
             try {
                 const policy = await startupStep(AbortSignal.timeout(60_000), () => sprite.getNetworkPolicy());
-                if (!sameSpriteNetworkPolicy(policy, restricted.policy)) {
+                if (!sameSpriteNetworkPolicy(policy, restricted.policy, slot.version)) {
                     const message = `Network policy mismatch at release for run ${restricted.run} on Sprite ${sprite.name}`;
                     restricted.recordDiagnostic(message);
                     throw new Error(message);
@@ -391,37 +400,37 @@ export class SpritePool {
     }
 
     private async reset(slot: Slot): Promise<void> {
-        const { sprite, checkpoint, restricted } = slot;
+        const { sprite, version, checkpoint, restricted } = slot;
         if (this.closed) return this.discard(sprite);
         let signal = AbortSignal.any([this.shutdown.signal, ...(slot.lease ? [slot.lease] : [])]);
         let step = 'restart';
         let restoreMs: number;
         try {
             // Stop descendants that outlived the launcher, including detached processes.
-            await restart(sprite, signal, this.version);
+            await restart(sprite, signal, version);
             signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
             // Only Sprites 1 has a separate /tmp disk outside the checkpoint.
-            if (this.version === 1) {
+            if (version === 1) {
                 step = 'wipe /tmp';
                 await startupStep(signal, () => sprite.execFile('sudo', ['-n', 'find', '/tmp', '-xdev', '-mindepth', '1', '-delete'], { cwd: '/', signal, timeout: 60_000 }));
             }
             step = 'restore checkpoint';
             const restoring = Date.now();
-            await restoreCleanCheckpoint(sprite, this.version, checkpoint, signal);
+            await restoreCleanCheckpoint(sprite, version, checkpoint, signal);
             restoreMs = Date.now() - restoring;
             if (restricted) {
                 step = 'clear network policy';
                 await startupStep(signal, () => sprite.updateNetworkPolicy(OPEN_SPRITE_NETWORK_POLICY));
                 step = 'verify cleared network policy';
                 const policy = await startupStep(signal, () => sprite.getNetworkPolicy());
-                if (!sameSpriteNetworkPolicy(policy, OPEN_SPRITE_NETWORK_POLICY)) {
+                if (!sameSpriteNetworkPolicy(policy, OPEN_SPRITE_NETWORK_POLICY, version)) {
                     throw new Error('Sprite did not verify the cleared network policy');
                 }
             }
         } catch (error) {
             return this.replace(slot, step, error);
         }
-        await this.recycleClean({ sprite, lease: slot.lease, checkpoint, packagesDigest: slot.packagesDigest,
+        await this.recycleClean({ sprite, version, lease: slot.lease, checkpoint, packagesDigest: slot.packagesDigest,
             packageServersDigest: slot.packageServersDigest, ...(slot.packages && { packages: slot.packages }), provisioningMs: 0, restoreMs });
     }
 }

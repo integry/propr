@@ -7,12 +7,19 @@ const PREFIX = 'propr-a21b1d274add47ba-';
 async function mockApi(page: Page) {
   const removals: unknown[] = [];
   const capacity = { poolSize: 2, maxPoolSize: 2, workerConcurrency: 2 };
+  let version = 1;
   let sprites = [
     { name: `${PREFIX}7f3c9e2a`, status: 'cold', createdAt: '2026-11-27T22:56:00.000Z' },
   ];
   await page.routeWebSocket('**/socket.io/**', socket => socket.close());
   await page.route('**/api/**', async route => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/admin/sprites/version' && route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON();
+      expect(body).toEqual({ version: version === 1 ? 2 : 1 });
+      version = body.version;
+      return route.fulfill({ json: { version } });
+    }
     if (pathname === '/api/admin/sprites/capacity' && route.request().method() === 'PUT') {
       capacity.poolSize = route.request().postDataJSON().poolSize;
       return route.fulfill({ json: capacity });
@@ -39,7 +46,7 @@ async function mockApi(page: Page) {
       '/api/instance/catalog': { agents: [], repositories: [] },
       '/api/notifications/config': { push: { configured: false, vapidPublicKey: null } },
       '/api/notifications/unread-count': { unreadCount: 0 },
-      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity },
+      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity, version },
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 503, json: { error: 'Unavailable in isolated UI fixture' } });
   });
@@ -92,4 +99,32 @@ test('Settings → Agent runtime shows capacity and saves a smaller task pool', 
   await expect(poolSize).toHaveValue('1');
   await section.getByRole('button', { name: 'Refresh' }).click();
   await expect(poolSize).toHaveValue('1');
+});
+
+test('Settings → Agent runtime saves the Sprites version without removing Sprites', async ({ page }) => {
+  const removals = await mockApi(page);
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  const select = section.getByRole('combobox', { name: 'Sprites version' });
+  const save = section.getByRole('button', { name: 'Save version' });
+  await expect(select).toHaveValue('1');
+  await expect(save).toBeDisabled();
+  await select.selectOption('2');
+  await expect(section.getByText(/Currently using Sprites 1.*Fly organization/)).toBeVisible();
+  await save.click();
+  await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
+  await page.reload();
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  await expect(select).toHaveValue('2');
+  await expect(save).toBeDisabled();
+  await select.selectOption('1');
+  await save.click();
+  await expect(section.getByText('Sprites 1 saved for new runs and logins.')).toBeVisible();
+  await section.getByRole('button', { name: 'Refresh' }).click();
+  await expect(section.getByText('Sprites 1 saved for new runs and logins.')).toHaveCount(0);
+  await expect(select).toHaveCount(1);
+  await expect(select).toHaveValue('1');
+  await expect(section.getByRole('spinbutton', { name: 'Task pool size' })).toHaveValue('2');
+  expect(removals).toEqual([]);
 });

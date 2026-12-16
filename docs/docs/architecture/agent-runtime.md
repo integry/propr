@@ -116,11 +116,11 @@ Set `PROPR_AGENT_RUNTIME=sprites` on the worker, or set `runtime: sprites` on an
 
 ### Choosing Sprites 1 or 2
 
-ProPR uses Sprites 1 by default (`PROPR_SPRITES_VERSION=1`). Set `PROPR_SPRITES_VERSION=2` on all workers for Sprites 2. Other values are invalid. This selects the worker protocol, **not** where Fly creates a Sprite. Choose the matching default for new Sprites in the Fly organization's settings. The v2 worker checks the backend before provisioning and deletes a mismatched Sprite rather than falling back. Existing Sprites are not migrated.
+In **Settings → Maintenance → Agent runtime**, choose **Sprites 1** (default) or **Sprites 2** and save. This instance setting selects the protocol for new runs and interactive logins. The Fly organization's default determines which backend creates new Sprites. ProPR does not change it or migrate existing Sprites. The v2 worker checks the backend before provisioning and deletes a mismatched Sprite rather than falling back. Sprites 2 result retrieval allows up to 256 MiB per file (including `result.bundle`).
 
 1. Review [Fly's Sprites 2 availability, region, compliance and token requirements](https://docs.fly.io/sprites/sprites-2/overview). Use an organization token that can manage newly created Sprites, not an old token restricted to named Sprites. Keep the token on the control plane. Changing the organization default does not revert the new token format.
-2. Canary in an isolated installation with a matching Fly organization, using the default durable image. Check a restricted clone run, result retrieval, private MCP and clean reuse on the next run. The optional `test/spritesRuntime.live.test.ts` suite reads `PROPR_SPRITES_VERSION` and `PROPR_SPRITES_LIVE_TOKEN` and creates billable Sprites.
-3. Drain workers before changing versions. To roll back, restore the organization's Sprites 1 default (or original organization and token), unset the version or set it to `1`, and restart the workers. Provision fresh slots rather than sharing warm machines across versions.
+2. Canary in an isolated installation with a matching Fly organization, using the default durable image. Check a restricted clone run, result retrieval, private MCP and clean reuse on the next run. The optional `test/spritesRuntime.live.test.ts` suite reads the instance database setting and `PROPR_SPRITES_LIVE_TOKEN` and creates billable Sprites.
+3. Upgrade all workers and the API before switching. Pause new jobs and logins while matching the two settings. To roll back, restore the organization's Sprites 1 default and select **Sprites 1** here. No worker restart is needed. Active runs and retained results keep their original protocol. Incompatible warm slots are retired rather than reused on the next task checkout.
 
 ### OpenCode and Mistral Vibe on remote runtimes
 

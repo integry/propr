@@ -851,6 +851,34 @@ test('idle Sprites are kept per package server set; at the cap the least recentl
     }
 });
 
+test('a switch preserves an active lease and provisions its failed-reset replacement with the new version', { timeout: 10_000 }, async t => {
+    const { provider, open, status } = fixture();
+    let version: 1 | 2 = 1;
+    provider.loadVersion = async () => version;
+    const pool = new SpritePool(provider, await open());
+    t.after(() => pool.close());
+    const signal = AbortSignal.timeout(10_000);
+    const first = await pool.acquire(signal);
+    version = 2;
+    assert.equal(first.lease?.aborted, false);
+    assert.equal((await status()).inUse, 1);
+    assert.deepEqual(provider.deleted, []);
+
+    provider.created[0].failWipe = true;
+    const checked = Promise.withResolvers<void>();
+    provider.setup = sprite => Object.assign(sprite, { client: { baseURL: 'https://test.invalid', token: 'fixture' } });
+    t.mock.method(globalThis, 'fetch', async () => {
+        checked.resolve();
+        return Response.json({ backend: 'sprites_1' });
+    });
+    await pool.release(first);
+    await checked.promise;
+    assert.deepEqual(provider.created[0].events.slice(-2), ['restart', 'wipe']);
+    assert.equal(provider.deleted[0], first.sprite.name);
+    assert.equal(provider.created.length, 2);
+    assert.equal(provider.created[1].events.length, 0, 'replacement must pass the v2 backend check before provisioning');
+});
+
 test('a background replacement is provisioned with the package servers of the Sprite it replaces', async t => {
     const provider = new FakeSpriteOrganization();
     const pool = new SpritePool(provider);

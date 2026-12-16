@@ -10,7 +10,7 @@ import { closeConnection } from '../packages/core/src/db/connection.ts';
 import { AgentRunSpecBuilder, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
 import { agentRunNetworkPolicy } from '../packages/core/src/agents/runtime/agentRunNetworkPolicy.ts';
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.ts';
-import { spritesVersion } from '../packages/core/src/agents/runtime/sprites/spritesV2.ts';
+import { parseSpriteVersion, type SpriteVersion } from '../packages/core/src/agents/runtime/sprites/spritesVersion.ts';
 import { WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_SCRIPT } from '../packages/core/src/git/workspaceTransportScript.ts';
 import { FakeSprites } from './helpers/fakeSprites.ts';
 
@@ -25,9 +25,10 @@ const spec = new AgentRunSpecBuilder({
             resultDir: WORKSPACE_TRANSPORT_RESULT_DIR, script: WORKSPACE_TRANSPORT_SCRIPT } },
 }).command('claude', '--version').build();
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, loadVersion: () => Promise<SpriteVersion> = async () => 2) {
     const client = new FakeSprites();
-    const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: token, PROPR_SPRITES_VERSION: '2' }, undefined, async () => []);
+    client.loadVersion = loadVersion;
+    const runtime = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: token }, undefined, async () => []);
     t.after(() => runtime.close());
     const responses = {
         backend: 'sprites_2',
@@ -81,10 +82,51 @@ function fixture(t: TestContext) {
     return { client, runtime, responses, calls, result };
 }
 
-test('Sprite version selection defaults to 1 and rejects malformed values', () => {
-    assert.equal(spritesVersion({}), 1);
-    assert.equal(spritesVersion({ PROPR_SPRITES_VERSION: '1' }), 1);
-    for (const version of ['', 'v2', '02', '3']) assert.throws(() => spritesVersion({ PROPR_SPRITES_VERSION: version }), /must be 1 or 2/);
+test('stored version accepts only a numeric 1 or 2', () => {
+    for (const version of [1, 2]) assert.equal(parseSpriteVersion({ version }), version);
+    for (const setting of [null, {}, false, { version: '2' }, { version: 3 }, { version: 1, extra: true }]) {
+        assert.throws(() => parseSpriteVersion(setting), /must be 1 or 2/);
+    }
+});
+
+test('a saved switch preserves retained v2 results and reset but retires the idle v2 slot before v1 checkout', async t => {
+    let version: SpriteVersion = 2;
+    const { runtime, client, result } = fixture(t, async () => version);
+    const retained = runtime.start(spec);
+    await retained.wait();
+    version = 1;
+    client.setup = () => {};
+    result.set('/opt/propr/result/status', Buffer.from('ok'));
+    assert.equal((await retained.readFile!(WORKSPACE_TRANSPORT_RESULT_DIR + '/status'))?.toString(), 'ok');
+    assert.deepEqual(client.deleted, []);
+    await retained.release!();
+    assert.ok(client.created[0].events.includes('cold'));
+    const next = runtime.start(spec);
+    await next.wait();
+    assert.deepEqual(client.deleted, [client.created[0].name]);
+    assert.ok(client.created[1].events.includes('checkpoint'));
+    await next.release!();
+    assert.ok(client.created[1].events.includes('restart'));
+});
+
+test('a settings outage refuses both a warm worker and an independent login before creating a Sprite', async t => {
+    let available = true;
+    const load = async (): Promise<SpriteVersion> => {
+        if (!available) throw new Error('version unavailable');
+        return 2;
+    };
+    const { runtime, client } = fixture(t, load);
+    const login = new SpritesRuntime(client, { PROPR_SPRITES_TOKEN: token }, undefined, async () => []);
+    t.after(() => login.close());
+    const first = runtime.start(spec);
+    await first.wait();
+    await first.release!();
+    available = false;
+    await assert.rejects(runtime.start(spec).wait(), /version unavailable/);
+    await assert.rejects(login.startLogin({ agentType: 'claude', command: ['claude'], directories: [], files: [],
+        signal: AbortSignal.timeout(10_000) }), /version unavailable/);
+    assert.equal(client.created.length, 1);
+    assert.equal(client.created[0].launches.length, 1);
 });
 
 test('v2 restricted clone reads binary results, cold restores before reuse and never calls v1-only endpoints', async t => {
@@ -144,7 +186,10 @@ test('v2 never recycles a warm-stopped Sprite', async t => {
 test('readback cannot hide v2 address rules behind the same domain and action', () => {
     const rule = { domain: 'example.org', action: 'allow' as const };
     const reported = { rules: [{ ...rule, address: '1.2.3.4', protocol: 'tcp', port: 443 }] };
-    assert.equal(sameSpriteNetworkPolicy(reported, { rules: [rule] }), false);
+    const emptyInclude = { rules: [{ ...rule, include: '' }] };
+    assert.equal(sameSpriteNetworkPolicy(emptyInclude, { rules: [rule] }, 1), true);
+    assert.equal(sameSpriteNetworkPolicy(emptyInclude, { rules: [rule] }, 2), false);
+    assert.equal(sameSpriteNetworkPolicy(reported, { rules: [rule] }, 2), false);
 });
 
 function commandStreams() {
@@ -182,7 +227,7 @@ test('v2 login stages large credentials on stdin as node and discards the machin
         },
         spawn: commandStreams,
     };
-    const pool = { version: 2 as const, acquire: async () => ({ sprite }) as never, discard: async () => { discarded++; } };
+    const pool = { acquire: async () => ({ sprite, version: 2 }) as never, discard: async () => { discarded++; } };
     const login = await startSpriteLogin(pool, request);
     await login.close();
     fail = true;

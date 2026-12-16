@@ -1,3 +1,4 @@
+import type { SpriteVersion } from './spritesVersion.js';
 import { isIP } from 'node:net';
 import type { NetworkPolicy, PolicyRule, Sprite } from '@fly/sprites';
 import { normalizeEgressHost } from '../../../network/egressAllowlist.js';
@@ -118,22 +119,23 @@ function restrictedSpriteGatewayHosts(gatewayUrls: readonly string[]): string[] 
     });
 }
 
-const ruleKey = (rule: PolicyRule) => JSON.stringify([rule.include, rule.domain, rule.action ?? 'allow']);
-
 /** Whether the Sprite reports exactly `expected` (in any order). */
-export function sameSpriteNetworkPolicy(actual: NetworkPolicy | undefined, expected: NetworkPolicy): boolean {
+export function sameSpriteNetworkPolicy(actual: NetworkPolicy | undefined, expected: NetworkPolicy, version: SpriteVersion): boolean {
+    const ruleKey = (rule: PolicyRule) => version === 1
+        ? JSON.stringify([rule.include ?? '', rule.domain ?? '', rule.action ?? 'allow'])
+        : JSON.stringify([rule.domain, rule.action]);
     const keys = (policy: NetworkPolicy) => JSON.stringify([...new Set(policy.rules.map(ruleKey))].sort());
     if (!Array.isArray(actual?.rules) || actual.rules.some(rule => !rule || typeof rule !== 'object')) return false;
     // Sprites 2 adds address, protocol, port, methods and paths. Never
     // collapse an unexpected rule into one we requested by ignoring fields.
-    if (actual.rules.some(rule => Object.keys(rule).some(key => !['action', 'domain', 'include'].includes(key)))) return false;
+    if (version === 2 && actual.rules.some(rule => Object.keys(rule).some(key => key !== 'action' && key !== 'domain'))) return false;
     return keys(actual) === keys(expected);
 }
 
 /** Apply `policy` and read it back; a Sprite that does not report it is never handed the run. */
-export async function applySpriteNetworkPolicy(sprite: Pick<Sprite, 'updateNetworkPolicy' | 'getNetworkPolicy'>, policy: NetworkPolicy): Promise<void> {
+export async function applySpriteNetworkPolicy(sprite: Pick<Sprite, 'updateNetworkPolicy' | 'getNetworkPolicy'>, policy: NetworkPolicy, version: SpriteVersion): Promise<void> {
     await sprite.updateNetworkPolicy(policy);
-    if (!sameSpriteNetworkPolicy(await sprite.getNetworkPolicy(), policy)) {
+    if (!sameSpriteNetworkPolicy(await sprite.getNetworkPolicy(), policy, version)) {
         throw new Error('Sprite did not report the network policy it was given');
     }
 }

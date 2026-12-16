@@ -8,6 +8,8 @@ const InstanceSprite = z.object({
   createdAt: z.string().meta({ format: 'date-time' }).nullable(),
 });
 
+const version = z.union([z.literal(1), z.literal(2)]);
+const SpriteVersion = component('SpriteVersion', z.object({ version }).strict(), 'Protocol for new Sprite tasks and logins. Defaults to Sprites 1.');
 const poolSize = z.number().int().positive();
 const SpriteCapacityRequest = component('SpriteCapacityRequest', z.object({ poolSize }).strict(), 'New maximum number of task Sprites.');
 const SpriteCapacity = component('SpriteCapacity', z.object({
@@ -21,6 +23,7 @@ export const InstanceSprites = component('InstanceSprites', z.object({
   prefix: z.string().nullable().describe('Name prefix of this instance\'s Sprites; null until the agent pool has a marker.'),
   count: z.number().int(),
   busy: z.number().int().describe('Pool Sprites running an agent or being provisioned; these block removal.'),
+  version: version.optional(),
   capacity: SpriteCapacity.optional(),
   sprites: z.array(InstanceSprite),
 }), 'The Sprites this instance created, from the Sprites organization of its token.');
@@ -44,7 +47,20 @@ export const INSTANCE_SPRITES_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       200: { description: 'The instance\'s Sprites; `configured: false` without a Sprites token.', schema: InstanceSprites },
       502: { description: 'The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.' },
-      503: { description: 'The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.' },
+      503: { description: 'The agent pool activity or Sprite settings could not be read.' },
+    },
+  },
+  'PUT /api/admin/sprites/version': {
+    operationId: 'updateSpriteVersion',
+    summary: 'Set the Sprites protocol for new runs and logins',
+    description: 'Does not change the Fly organization default or migrate existing Sprites.',
+    tags: ['Administration'],
+    requestBody: { schema: SpriteVersion },
+    responses: {
+      200: { description: 'The saved protocol version.', schema: SpriteVersion },
+      400: { description: 'Expected version 1 or 2.' },
+      409: { description: 'No Sprites token is configured.' },
+      503: { description: 'The version could not be saved.' },
     },
   },
   'PUT /api/admin/sprites/capacity': {

@@ -11,7 +11,7 @@ import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesPr
 const SPRITE_LOGIN_PATH = `${REMOTE_LOGIN_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin`;
 const SU_EXEC = '/usr/local/bin/su-exec';
 
-type LoginPool = Pick<SpritePool, 'acquire' | 'discard'> & Partial<Pick<SpritePool, 'version'>>;
+type LoginPool = Pick<SpritePool, 'acquire' | 'discard'>;
 
 /**
  * Runs the provider login CLI with a TTY on the dedicated temporary Sprite.
@@ -47,7 +47,7 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
         }
         // Written by the agent user, so the command owns its copies; the Sprite is deleted with them.
         for (const file of files) {
-            if (pool.version === 2) {
+            if (slot.version === 2) {
                 // Keep credentials and inputs larger than the 8 KiB argument limit off the command line.
                 const script = 'umask 077; mkdir -p "$(dirname "$1")" && cat > "$1" && chmod "$2" "$1"';
                 await sprite.execFile('sudo', ['-n', SU_EXEC, 'node', '/bin/sh', '-c', script, 'sh', file.path, file.mode],

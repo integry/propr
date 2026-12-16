@@ -1,13 +1,5 @@
 import type { Sprite } from '@fly/sprites';
 
-export function spritesVersion(env: NodeJS.ProcessEnv): 1 | 2 {
-    switch (env.PROPR_SPRITES_VERSION) {
-        case undefined: case '1': return 1;
-        case '2': return 2;
-        default: throw new Error('PROPR_SPRITES_VERSION must be 1 or 2');
-    }
-}
-
 // The SDK drops backend on GET, expects a different checkpoint terminal event,
 // and has no cold stop. Keep these requests on the same client as creation.
 async function request(sprite: Sprite, path: string, signal: AbortSignal, body?: object) {
@@ -29,7 +21,7 @@ export async function verifySprites2(sprite: Sprite, signal: AbortSignal) {
     const response = await request(sprite, '', signal);
     const data = await response.json().catch(() => null) as { backend?: string; name?: string } | null;
     if (data?.backend !== 'sprites_2' || data.name !== sprite.name) {
-        throw new Error('Expected Sprites 2. Check the organization default for new Sprites and PROPR_SPRITES_VERSION');
+        throw new Error('Expected Sprites 2. Check the organization default for new Sprites and the Sprites version in Agent runtime settings');
     }
 }
 
