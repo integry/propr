@@ -1,5 +1,5 @@
 import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
-import { checkStoredPiCredentials, effectiveAgentBaseImage, readDotWorkerConfig, redactSecrets } from '@propr/core';
+import { checkStoredPiCredentials, effectiveAgentBaseImage, hasConfiguredDotWorkerRepository, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
@@ -188,9 +188,9 @@ export function createAgentHealthCheck(dependencies: {
     if (!config) return undefined;
     if (!config.enabled) return { agentId, status: 'disabled' };
     if (config.type === 'dot') {
-      return readDotWorkerConfig().length > 0
+      return await hasConfiguredDotWorkerRepository()
         ? { agentId, status: 'ready', detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
-        : { agentId, status: 'error', errorCode: 'runtime_unavailable', error: 'Configure a trusted Dot worker to execute assignments.' };
+        : { agentId, status: 'error', errorCode: 'runtime_unavailable', error: 'Configure a trusted Dot worker for an enabled monitored repository.' };
     }
     return checkLocalOrRemote(agentId, config, fresh);
   }

@@ -87,6 +87,7 @@ async function persistAgentConfigurationAtomically({
   configStore,
   agents,
   previousAgents,
+  isAliasReferenced,
   settingsPatch,
   database,
   lock
@@ -94,6 +95,7 @@ async function persistAgentConfigurationAtomically({
   configStore: AgentConfigStore;
   agents: AgentConfig[];
   previousAgents: AgentConfig[];
+  isAliasReferenced?: (alias: string) => boolean;
   settingsPatch: Record<string, unknown> | null;
   database: Pick<Knex, 'transaction'>;
   lock?: ConfigLockContext;
@@ -109,7 +111,7 @@ async function persistAgentConfigurationAtomically({
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
     const transaction = trx;
-    await configManager.saveConfig('agents', omitUnmodifiedStockDotAgent(agents, previousAgents), transaction);
+    await configManager.saveConfig('agents', omitUnmodifiedStockDotAgent(agents, previousAgents, isAliasReferenced), transaction);
     if (settingsWereUpdated) {
       await configManager.saveConfig('settings', mergedSettings, transaction);
     }
@@ -282,6 +284,7 @@ export async function applyAgentsUpdate({
       configStore,
       agents: processedAgents,
       previousAgents,
+      isAliasReferenced: alias => alias === newDefault || findSyntheticReferencesToDirectAgent(syntheticAgents, alias).length > 0,
       settingsPatch: defaultChanged ? { default_agent_alias: newDefault } : null,
       database,
       lock

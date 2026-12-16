@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getActiveRunCostGuard } from '../../budget/runCostGuard.js';
 import { loadInstanceNetworkPolicy } from '../../config/configManagerAgentNetwork.js';
+import { hasConfiguredDotWorkerRepository } from '../../config/configManagerAgents.js';
 import { db } from '../../db/connection.js';
 import { closeAbortRedis, createAbortRedis, plannerAbortSignalKeyForTask, readTaskStopRequest } from '../../claude/docker/dockerAbortController.js';
 import { resolveAgentRunNetworkPolicy } from '../../network/egressExecution.js';
@@ -97,7 +98,7 @@ export class DotAgent implements Agent {
     }) {}
 
     healthCheck(): Promise<boolean> {
-        return Promise.resolve(this.config.enabled && readDotWorkerConfig().length > 0);
+        return this.config.enabled ? hasConfiguredDotWorkerRepository() : Promise.resolve(false);
     }
 
     private model(requested?: string): string {

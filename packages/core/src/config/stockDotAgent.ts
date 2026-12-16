@@ -24,15 +24,30 @@ function stockAlias(agents: AgentConfig[]): string {
 }
 
 /** Saving an unchanged Settings page must not turn a generated entry into explicit config. */
-export function omitUnmodifiedStockDotAgent(agents: AgentConfig[], previousAgents: AgentConfig[]): AgentConfig[] {
+export function omitUnmodifiedStockDotAgent(
+    agents: AgentConfig[],
+    previousAgents: AgentConfig[],
+    isReferenced: (alias: string) => boolean = () => false,
+): AgentConfig[] {
     // The projected alias can change if this save removes a colliding local
     // alias. Compare with what the operator actually saw, not a new projection.
     const previous = previousAgents.find(isProjectedStockDotAgent);
     if (!previous) return agents;
+    const nextAlias = stockAlias(agents.filter(agent => !isStockDotAgent(agent)));
+    if (previous.alias !== nextAlias && isReferenced(previous.alias)) return agents;
     return agents.filter(agent => !(isStockDotAgent(agent) && agent.enabled && agent.alias === previous.alias
         && agent.defaultModel === DOT_MODEL_ID && agent.supportedModels.length === 1
         && agent.supportedModels[0] === DOT_MODEL_ID && !Object.keys(agent.modelCustomLabels ?? {}).length
         && !Object.keys(agent.modelReasoningLevels ?? {}).length));
+}
+
+export function hasDotWorkerRepository(
+    repositories: readonly { name: string; enabled: boolean }[],
+    workers: readonly DotWorkerConfig[] = readDotWorkerConfig(),
+): boolean {
+    const permitted = new Set(workers.flatMap(worker => worker.repositories));
+    return repositories.some(repo => repo?.enabled === true && typeof repo.name === 'string'
+        && permitted.has(repo.name.trim().toLowerCase()));
 }
 
 export function projectStockDotAgent(
@@ -40,10 +55,8 @@ export function projectStockDotAgent(
     repositories: readonly { name: string; enabled: boolean }[],
     workers: readonly DotWorkerConfig[] = readDotWorkerConfig(),
 ): AgentConfig[] {
-    if (agents.some(agent => agent.type === 'dot' || agent.id === STOCK_DOT_AGENT_ID)) return agents;
-    const permitted = new Set(workers.flatMap(worker => worker.repositories));
-    if (!repositories.some(repo => repo?.enabled === true && typeof repo.name === 'string'
-        && permitted.has(repo.name.trim().toLowerCase()))) return agents;
+    if (agents.some(agent => agent.type === 'dot' || agent.id === STOCK_DOT_AGENT_ID)
+        || !hasDotWorkerRepository(repositories, workers)) return agents;
     const stock: AgentConfig = {
         id: STOCK_DOT_AGENT_ID, type: 'dot', alias: stockAlias(agents), enabled: true, configPath: '', dockerImage: '',
         supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID,

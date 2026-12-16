@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DOT_MODEL_ID } from '@propr/shared';
-import { isProjectedStockDotAgent, isStockDotAgent, omitUnmodifiedStockDotAgent, projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
+import { DOT_MODEL_ID, findSyntheticReferencesToDirectAgent, type SyntheticAgentConfig } from '@propr/shared';
+import { hasDotWorkerRepository, isProjectedStockDotAgent, isStockDotAgent, omitUnmodifiedStockDotAgent, projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
 import { readDotWorkerConfig } from '../packages/core/src/agents/dot/dotWorkerConfig.js';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.js';
 
@@ -70,4 +70,21 @@ test('removing a colliding alias does not persist the previously projected Dot r
     assert.deepEqual(omitUnmodifiedStockDotAgent([stock], previous), []);
     assert.deepEqual(omitUnmodifiedStockDotAgent([stock], [stock]), [stock]);
     assert.deepEqual(projectStockDotAgent([], [], []), []);
+});
+
+test('pins an explicitly selected default or pool member only if its projected alias would drift', () => {
+    const previous = projectStockDotAgent([agent({ alias: 'dot' })], repos, workers);
+    const stock = { ...previous[1] };
+    const pool = [{ alias: 'my-pool', models: [{ id: 'my-pool-model', members: [{ directAgentAlias: stock.alias }] }] }] as SyntheticAgentConfig[];
+    const references = [
+        (alias: string) => alias === stock.alias,
+        (alias: string) => findSyntheticReferencesToDirectAgent(pool, alias).length > 0,
+    ];
+    for (const isReferenced of references) {
+        assert.deepEqual(omitUnmodifiedStockDotAgent([stock], previous, isReferenced), [stock]);
+        assert.deepEqual(omitUnmodifiedStockDotAgent(previous, previous, isReferenced), [previous[0]]);
+    }
+    assert.equal(hasDotWorkerRepository(repos, workers), true);
+    assert.equal(hasDotWorkerRepository(repos, []), false);
+    assert.equal(hasDotWorkerRepository([{ name: 'Acme/Other', enabled: true }], workers), false);
 });
