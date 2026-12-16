@@ -2,7 +2,7 @@ import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
-import { resolvePullRequestGitTarget } from './prGitTarget.js';
+import { isGeneratedContinuationBranch, resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
     announceContinuation, continuationStatus, continuationTarget, ensurePRContinuation, findPRContinuation,
     isEmptyPullRequestError, reserveContinuation, savePublicationCheckpoint,
@@ -59,7 +59,13 @@ export class PullRequestPublication {
         if (!sha || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha)) throw new DotMergePublicationRefusedError();
         return sha;
     }
-    get isOriginalSameRepository() { return !this.continuation && !resolvePullRequestGitTarget(this.source.head, this.ref).isFork; }
+    get isOriginalSameRepository() {
+        if (this.continuation) return false;
+        const source = resolvePullRequestGitTarget(this.source.head, this.ref);
+        // GitHub may expose the continuation before its PR number is saved
+        // locally. Do not recover or query it as part of Dot eligibility.
+        return !source.isFork && !isGeneratedContinuationBranch(source.branchName);
+    }
     get status() { return continuationStatus(this.continuation); }
 
     private async adopt(publishHead?: PublishContinuationHead) {

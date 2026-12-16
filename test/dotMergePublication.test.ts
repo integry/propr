@@ -86,3 +86,23 @@ test('a same-repository continuation target cannot launder a fork source into Do
     direct.continuation = publication.continuation;
     assert.equal(direct.isOriginalSameRepository, false);
 });
+
+test('Dot refuses a newly visible continuation before its PR-number mapping exists', async () => {
+    const auth = { auth() { assert.fail('reserved branch refusal must precede auth and all network access'); } } as never;
+    const ref = { repoOwner: 'owner', repoName: 'repo', pullRequestNumber: 24 };
+    const original = 'f'.repeat(40);
+    const target = {
+        head: { ref: 'propr/continuation-pr-23', sha: original, repo: { full_name: 'owner/repo' } },
+        base: { ref: 'main' }, title: 'Continuation', body: null, user: { login: 'bot' },
+    };
+    const unmapped = new PullRequestPublication(auth, ref, target);
+    assert.equal(unmapped.continuation, undefined);
+    assert.equal(unmapped.target.isFork, false);
+    assert.equal(unmapped.isOriginalSameRepository, false);
+    await assert.rejects(unmapped.prepare('never-prepared', { originalDirectOnly: true }), DotMergePublicationRefusedError);
+    await assert.rejects(unmapped.pushPinnedDotMerge('/never-opened', original, 'a'.repeat(40)), DotMergePublicationRefusedError);
+    for (const branch of ['propr/continuation-pr-notes', 'propr/continuation-pr-23-fix', 'feature/propr/continuation-pr-23']) {
+        const ordinary = new PullRequestPublication(auth, ref, { ...target, head: { ...target.head, ref: branch } });
+        assert.equal(ordinary.isOriginalSameRepository, true, branch);
+    }
+});
