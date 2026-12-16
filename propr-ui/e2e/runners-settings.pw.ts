@@ -23,6 +23,17 @@ const join = {
   sshCommand: "ssh <user@host> 'propr runner join https://propr.example.com --token prre_example.XXXX --no-connect && propr runner install'",
 };
 
+const runnerAdmin = {
+  id: 'runner-admin', login: 'runner-admin', username: 'runner-admin', displayName: 'Runner Admin',
+  email: null, avatarUrl: null, role: 'admin', permissions: ['instance.manage_settings', 'instance.manage_members'],
+  authorizationSource: 'local',
+};
+
+async function installRunnerSettingsFixture(page: Page) {
+  await installSettingsFixture(page);
+  await page.route('**/api/auth/user', route => route.fulfill({ json: runnerAdmin }));
+}
+
 async function mockRunners(page: Page) {
   const requests: Array<{ method: string; path: string; body: unknown }> = [];
   await page.route('**/api/admin/runners/**', route => {
@@ -44,7 +55,7 @@ async function shot(target: { screenshot(options: { path: string; animations: 'd
 
 test('Settings > Runners lists every runner, its machines, and joins a remote runner', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1100 });
-  await installSettingsFixture(page);
+  await installRunnerSettingsFixture(page);
   const requests = await mockRunners(page);
   await page.goto('/settings?tab=runners');
 
@@ -77,7 +88,7 @@ test('Settings > Runners lists every runner, its machines, and joins a remote ru
 
 test('a pending runner whose join token was lost gets a new one with the join command', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1100 });
-  await installSettingsFixture(page);
+  await installRunnerSettingsFixture(page);
   const pending = {
     ...macRunner, id: 'build-box', name: 'Build box', os: null, arch: null, emulated: null, connection: 'pending' as const, lastSeenAt: null,
     running: 0, waiting: 0, load: null, usedBy: ['claude-prod'], health: 'disconnected' as const, atLimitSince: null,
@@ -128,8 +139,7 @@ test('the agent editor orders the agent\'s runners and saves the list', async ({
     return undefined;
   }, {
     '/api/auth/user': {
-      id: 'configuration-fixture', login: 'configuration-fixture', username: 'configuration-fixture', displayName: 'Configuration Fixture',
-      email: null, avatarUrl: null, role: 'admin', permissions: ['instance.manage_agents', 'instance.manage_settings'], authorizationSource: 'local',
+      ...runnerAdmin, permissions: [...runnerAdmin.permissions, 'instance.manage_agents'],
     },
     '/api/admin/runners/status': status,
   });
