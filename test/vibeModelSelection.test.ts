@@ -83,3 +83,37 @@ test('account-prefixed Vibe reviews never substitute a different selected model'
         assert.equal((await resolveReviewModels([config.alias]))[0].model, config.defaultModel);
     }
 });
+
+test('persisted hashed GLM 5.2 labels pin the original Vibe account and its selected successor', async (t) => {
+    const config: AgentConfig = {
+        id: 'vibe-account', alias: 'mistral-research-and-editing-work-account-prod', type: 'vibe', enabled: true,
+        dockerImage: 'propr/agent:latest', configPath: '/srv/vibe',
+        supportedModels: ['zai-glm-5-3', 'zai-glm-5-4'], defaultModel: 'zai-glm-5-4',
+    };
+    const fallback = { config: { ...config, id: 'other', alias: 'other' } };
+    const agents = [fallback, { config }];
+    const registry = AgentRegistry.getInstance();
+    t.mock.method(registry, 'ensureInitialized', async () => {});
+    t.mock.method(registry, 'getAllAgents', () => agents);
+    t.mock.method(registry, 'getDefaultAgent', () => fallback);
+    t.mock.method(registry, 'getAgentByAlias', (alias: string) => agents.find(agent => agent.config.alias === alias));
+    const label = buildAgentModelLlmLabel('vibe', config.alias, {
+        id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52',
+    }).slice(4);
+    assert.equal(label, 'mistral-research-and-editing-work-ac~za-vtedgx');
+    const log = pino({ level: 'silent' });
+    const expected = { agentAlias: config.alias, model: 'zai-glm-5-3' };
+    assert.deepEqual(await resolveLlmLabel(label), expected);
+    assert.deepEqual(await resolveReviewAssignments([label], undefined, log), [{ ...expected, label }]);
+
+    const reject = async (token: string) => {
+        await assert.rejects(resolveReviewModels([token]), ReviewModelResolutionError);
+        await assert.rejects(resolveReviewAssignments([token], undefined, log), /None of the explicitly requested review models/);
+    };
+    await reject(label.replace('~za-', '~xx-'));
+    config.supportedModels = ['zai-glm-5-4'];
+    await reject(label);
+    config.supportedModels = ['zai-glm-5-3'];
+    agents.push({ config: { ...config, id: 'staging', alias: config.alias.replace('prod', 'staging') } });
+    await reject(label);
+});

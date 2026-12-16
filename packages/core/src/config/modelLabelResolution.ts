@@ -4,7 +4,7 @@ import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { buildDynamicLlmLabel, currentVibeModel, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
@@ -159,6 +159,20 @@ function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }
     return null;
 }
 
+const RETIRED_VIBE_MODEL = 'zai-glm-5-2';
+const RETIRED_VIBE_HASH_SUFFIX = `-${shortHash(RETIRED_VIBE_MODEL)}`;
+
+function resolveRetiredVibeLabel(label: string, config?: AgentConfig): LlmLabelResolution {
+    // The old hash is persisted on GitHub. Rebuild the entire label to verify
+    // both truncated prefixes, and never fall back to another account.
+    const model = currentVibeModel(RETIRED_VIBE_MODEL);
+    if (!config?.enabled || !config.supportedModels.includes(model)
+        || buildDynamicLlmLabel(config.alias, RETIRED_VIBE_MODEL).toLowerCase() !== `llm-${label.toLowerCase()}`) {
+        throw new ReviewModelResolutionError([label]);
+    }
+    return { agentAlias: config.alias, model };
+}
+
 function resolveExplicitAgentModelLabel(
     label: string,
     agents: { config: AgentConfig }[],
@@ -185,6 +199,9 @@ function resolveExplicitAgentModelLabel(
         if (candidates.length === 1) {
             agent = candidates[0];
         }
+    }
+    if (label[sepIdx] === '~' && explicitModel.endsWith(RETIRED_VIBE_HASH_SUFFIX) && (!agent || agent.config.type === 'vibe')) {
+        return resolveRetiredVibeLabel(label, agent?.config);
     }
     if (requireSelectedVibeModel && agent?.config.type === 'vibe') {
         const requested = knownVibeModel(explicitModel);
