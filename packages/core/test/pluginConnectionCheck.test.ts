@@ -155,7 +155,7 @@ test('the Fly deploy token is checked against each runner\'s app, and saved unve
 
   answer = { status: 401, body: { error: 'unauthorized' } };
   await assert.rejects(f.store.setConnection('1', 'fly-machines', 'api-token', `${FLY_TOKEN}x`, { ...f.check, runners }),
-    /The Fly\.io deploy token was not saved\. Any previously saved token was left unchanged\. Fly\.io refused the deploy token for app propr-runners \(HTTP 401\)\. Create one with fly tokens create deploy -a propr-runners/);
+    /The Fly\.io deploy token was not saved\. Any previously saved token was left unchanged\. Fly\.io did not accept this token: it is incomplete, expired or revoked \(HTTP 401\)\. Create one with fly tokens create deploy -a propr-runners/);
   assert.equal(await f.store.connectionSecret('fly-machines', 'api-token'), FLY_TOKEN);
   assert.doesNotMatch(await auditText(f), /flycheck-sentinel|fm2_/);
 });

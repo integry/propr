@@ -39,6 +39,9 @@ const service: ProviderService = {
   name: 'Fly Machines',
   connection: CONNECTION,
   notConnected: 'Fly.io is not connected yet. Set a deploy token of the runner app under Connections.',
+  refused: status => status === 401
+    ? 'Fly.io did not accept the saved deploy token: it is incomplete, expired or revoked. Replace it under Plugins > Fly Machines > Connect'
+    : 'the saved deploy token has no access to the runner app: it was revoked or belongs to another app. Replace it under Plugins > Fly Machines > Connect',
 };
 
 interface FlyMachine { id: string; name: string; state: string; metadata: Record<string, string>; exitCode: number | null }
@@ -226,8 +229,12 @@ export async function checkDeployToken(input: PluginConnectionCheckInput, ctx: P
     const guidance = apps.length === 1
       ? `Create one with fly tokens create deploy -a ${app} and paste it whole, FlyV1 included.`
       : 'One deploy token covers one Fly app. Check the configured apps in Settings > Runners. Keep access to old apps until their runner machines are cleaned up.';
-    const result = await checkProviderToken(ctx, service, `${appUrl(app)}?metadata.propr-plugin=${PLUGIN_LABEL}`, (status, code) =>
-      `Fly.io refused the deploy token for app ${app} (HTTP ${status}${code ? `, ${code}` : ''}). ${guidance}`);
+    const result = await checkProviderToken(ctx, service, `${appUrl(app)}?metadata.propr-plugin=${PLUGIN_LABEL}`, (status, code) => {
+      const why = status === 401
+        ? 'Fly.io did not accept this token: it is incomplete, expired or revoked'
+        : `This token has no access to the Fly app ${app}, the app the runner Machines run in. A deploy token works for one app only, so it is probably for another app, or it was revoked`;
+      return `${why} (HTTP ${status}${code ? `, ${code}` : ''}). ${guidance}`;
+    });
     if (result.status === 'refused') return result;
     if (result.status === 'unverified') unverified.push(/HTTP 404/.test(result.reason) ? `Fly.io has no app ${app} that this token can see: check the runner's Fly app` : `${app}: ${result.reason}`);
   }
