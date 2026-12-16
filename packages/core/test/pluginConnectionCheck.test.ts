@@ -1,3 +1,6 @@
+import { runPluginHandler } from '../src/plugins/pluginHandlerRunner.js';
+import { up as refusalMigration } from '../src/db/migrations/20261217000000_bind_runner_provider_refusals.js';
+import { currentPluginCredential, trackRunnerCredentialUse } from '../src/plugins/pluginCredentialGeneration.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { AGENT_RUNNERS_CONFIG_KEY, type PluginView } from '@propr/shared';
@@ -202,15 +205,19 @@ test('a stored provider token the service refused after it was saved shows on th
   const setAt = tokenStatus(view).setAt!;
   assert.equal(tokenStatus(view).refused, undefined);
   if (!await f.database.schema.hasTable('runner_provider_machines')) await machinesMigration(f.database);
-  const machine = (id: string, runner: string, error: string | null, at: number | null) => ({
+  if (!await f.database.schema.hasColumn('runner_provider_machines', 'last_error_credential')) await refusalMigration(f.database);
+  const generation = await currentPluginCredential(f.database, 'fly-machines', 'api-token');
+  assert.ok(generation);
+  const binding = JSON.stringify({ connection: 'api-token', generation });
+  const machine = (id: string, runner: string, error: string | null, at: number | null, credential?: string) => ({
     provisioning_id: id, runner, plugin_id: 'fly-machines', provider_id: 'machine', mode: 'ephemeral', state: 'destroyed',
-    last_error: error, last_error_at: at, requested_at: setAt - 60_000, updated_at: setAt,
+    last_error: error, last_error_at: at, last_error_credential: credential ?? null, requested_at: setAt - 60_000, updated_at: setAt,
   });
   await f.database('runner_provider_machines').insert([
-    machine('prv-old', 'flym1', 'Fly Machines answered HTTP 403 (the old token)', setAt - 1),
+    machine('prv-old', 'flym1', 'Fly Machines answered HTTP 403 (the old token)', setAt + 5, JSON.stringify({ connection: 'api-token', generation: 'a'.repeat(64) })),
     machine('prv-other', 'flym1', 'Fly Machines answered HTTP 422 (invalid_size)', setAt + 3),
-    machine('prv-new', 'flym4', 'Fly Machines answered HTTP 403 (the saved deploy token has no access to the runner app)', setAt + 2),
-    machine('prv-older', 'flym4', 'Fly Machines answered HTTP 401 (incomplete)', setAt + 1),
+    machine('prv-new', 'flym4', 'Fly Machines answered HTTP 403 (the saved deploy token has no access to the runner app)', setAt + 2, binding),
+    machine('prv-older', 'flym4', 'Fly Machines answered HTTP 401 (incomplete)', setAt + 1, binding),
     machine('prv-ok', 'flym4', null, null),
   ]);
   assert.deepEqual(tokenStatus(await f.store.get('1', 'fly-machines')).refused, {
@@ -223,3 +230,34 @@ test('a stored provider token the service refused after it was saved shows on th
   assert.doesNotMatch(JSON.stringify(replaced), /flycheck-sentinel/);
 });
 
+
+
+test('a delayed official provider refusal is bound to the exact sealed row used by the guarded HTTP request', { timeout: 5000 }, async t => {
+  const f = await providerFixture(t, 'hetzner-cloud', () => ({ status: 200 }));
+  await f.store.setConnection('1', 'hetzner-cloud', 'api-token', OLD_TOKEN, f.check);
+  await f.store.setEnabled('1', 'hetzner-cloud', true);
+  const plugin = 'hetzner-cloud';
+  const oldGeneration = await currentPluginCredential(f.database, plugin, 'api-token');
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
+  const evidence = trackRunnerCredentialUse();
+  const inFlight = runPluginHandler(plugin, f.manifest.contributes.runnerProviders[0].handlers.list, {
+    kind: 'runner_list', provider: f.manifest.contributes.runnerProviders[0].id, instance: 'test-instance', settings: {},
+  }, {
+    ...f.options, lookup, observeCredential: evidence.observeCredential, onErrorCause: evidence.onErrorCause,
+    transport: async request => {
+      assert.equal(request.headers.authorization, `Bearer ${OLD_TOKEN}`);
+      entered.resolve();
+      await complete.promise;
+      return { status: 403, headers: {}, body: Buffer.from('{"error":{"code":"forbidden"}}') };
+    },
+  });
+  await entered.promise;
+  try { await f.store.setConnection('1', plugin, 'api-token', HETZNER_TOKEN, f.check); }
+  finally { complete.resolve(); }
+  const run = await inFlight;
+  assert.match(run.error ?? '', /HTTP 403/);
+  assert.deepEqual(evidence.result().credentialRefusal, { connection: 'api-token', generation: oldGeneration });
+  assert.notEqual(await currentPluginCredential(f.database, plugin, 'api-token'), oldGeneration);
+  assert.doesNotMatch(JSON.stringify(run), /sentinel/);
+});

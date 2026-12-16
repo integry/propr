@@ -1,3 +1,4 @@
+import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
   PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_CONNECTION_VALUE_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
@@ -28,8 +29,6 @@ import {
 
 export { PluginError } from './pluginState.js';
 
-/** Authenticated binding of a sealed connection secret: it opens only for this instance, plugin and connection. */
-export const pluginSecretIdentity = (instanceId: string, pluginId: string, connection: string) => `plugin/${instanceId}/${pluginId}/${connection}`;
 const AUDIT_LIMIT = 50;
 const SECRET_COLUMNS = ['plugin_id', 'connection_name', 'set_by', 'set_at'] as const;
 /** A pre-registered OAuth client id, as the extension library accepts it. */
@@ -433,10 +432,10 @@ export class PluginStore {
   }
 
   /** Core-internal: the stored secret of a connection, for applying contributions. Never exposed through the API. */
-  async connectionSecret(pluginId: string, connection: string, database: Knex = this.database): Promise<string | null> {
+  async connectionSecret(pluginId: string, connection: string, database: Knex = this.database, observe?: (generation: string) => void): Promise<string | null> {
     const row = await database('plugin_secrets').where({ plugin_id: pluginId, connection_name: connection }).first('sealed');
     if (!row) return null;
-    return unsealExtensionSecrets(row.sealed, pluginSecretIdentity(await this.instanceId(database), pluginId, connection), this.environment).value ?? null;
+    return unsealPluginCredential(row.sealed, pluginSecretIdentity(await this.instanceId(database), pluginId, connection), this.environment, observe);
   }
 
   /** Core-internal: the pre-registered client configured for an `oauth` connection, for applying contributions. Never exposed through the API. */

@@ -1,3 +1,4 @@
+import type { PluginCredentialBinding } from '../../plugins/pluginCredentialGeneration.js';
 /**
  * The provisioning controller of provider-backed runners (worker side).
  *
@@ -39,18 +40,18 @@ import { EventEmitter } from 'node:events';
 import {
     PROVIDER_INSTANCE_URL_ENV, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
     parsePluginRunnerListResult, parsePluginRunnerProvisionResult, providerMachinesMax,
-    type PluginHandlerInput, type PluginHandlerRun, type PluginRunnerListedMachine,
-    type PluginRunnerTags, type ProviderRunnerConfig,
+    type PluginRunnerListedMachine,
+    type PluginRunnerTags,
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
 import { ProviderMachineStore, newMachineRunnerId, type ProviderMachine, type ProviderMachineDestroyReason } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
-import { ProviderCallFailures, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
+import { RunnerProviderCalls, ProvisionBlocks, clipError } from './runnerProviderFailures.js';
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
     TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
-    type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
+    type EnrolledMachineRunner, type ProviderRunnerAvailability, type RunnerProviderCall, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
 interface Waiter { runner: string; signal?: AbortSignal }
@@ -63,9 +64,7 @@ export class RunnerProviderController {
     private readonly events = new EventEmitter();
     private readonly waiters = new Set<Waiter>();
     private readonly availability = new Map<string, ProviderRunnerAvailability>();
-    /** When each plugin was last changed by an administrator, as last read: failures and blocks from before end. */
-    private readonly pluginChangedAt = new Map<string, number>();
-    private readonly failures: ProviderCallFailures;
+    private readonly calls: RunnerProviderCalls;
     private readonly provisionBlocks: ProvisionBlocks;
     private lastList = 0;
     private readonly liveness: ProviderMachineLiveness;
@@ -79,9 +78,9 @@ export class RunnerProviderController {
         this.listIntervalMs = deps.listIntervalMs ?? 10 * 60_000;
         this.store = new ProviderMachineStore(deps.database, this.now);
         this.events.setMaxListeners(0);
-        this.failures = new ProviderCallFailures(this.now);
+        this.calls = new RunnerProviderCalls(deps, this.now);
         this.provisionBlocks = new ProvisionBlocks(this.now);
-        this.liveness = new ProviderMachineLiveness(this.now, (target, handler, input) => this.call(target, handler, input));
+        this.liveness = new ProviderMachineLiveness(this.now, (target, handler, input) => this.calls.invoke(target.config.plugin, handler, input));
     }
 
     /** Run `tick` every `tickIntervalMs` until `stop`. */
@@ -209,7 +208,7 @@ export class RunnerProviderController {
             await this.reconcile(machine, target);
         }
         for (const target of targets) await this.scale(target);
-        await this.retryDestroys();
+        for await (const machine of this.store.dueDestroys((plugin, binding) => this.calls.credentialReplaced(plugin, binding))) await this.attemptDestroy(machine);
         if (this.now() - this.lastList >= this.listIntervalMs) {
             this.lastList = this.now();
             await this.reapOrphans(targets);
@@ -221,28 +220,16 @@ export class RunnerProviderController {
         let availability: ProviderRunnerAvailability;
         if (!target.definition.enabled) availability = { usable: false, reason: 'the runner is disabled' };
         else {
-            const { changedAt, ...health } = await this.deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message, changedAt: undefined }));
-            availability = health;
-            if (changedAt !== undefined) {
-                // A token replaced after the calls started failing: the old token's failures and blocks say nothing about it.
-                this.failures.forgetBefore(plugin, changedAt);
-                this.provisionBlocks.forgetBefore(target.definition.id, changedAt);
-                this.pluginChangedAt.set(plugin, changedAt);
-            }
-            const failing = availability.usable ? this.failures.failingReason(plugin) : null;
+            availability = await this.deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message }));
+            const stale = (binding: PluginCredentialBinding) => this.calls.credentialReplaced(plugin, binding);
+            const failing = availability.usable ? await this.calls.failingReason(plugin) : null;
             if (failing) availability = { usable: false, reason: failing };
-            const blocked = availability.usable ? this.provisionBlocks.reason(target.definition.id, target.config.settings) : null;
+            const blocked = availability.usable ? await this.provisionBlocks.reason(target.definition.id, target.config.settings, stale) : null;
             if (blocked) availability = { usable: false, reason: blocked };
             if (availability.usable && !this.deps.instanceUrl) availability = { usable: false, reason: `no instance URL for machines to join (${PROVIDER_INSTANCE_URL_ENV})` };
         }
         this.availability.set(target.definition.id, availability);
         return availability;
-    }
-
-    private async call(target: Pick<ProviderRunnerTarget, 'config'>, handler: string, input: PluginHandlerInput, secrets?: readonly string[]): Promise<PluginHandlerRun> {
-        const run = await this.deps.invoke(target.config.plugin, handler, input, secrets);
-        this.failures.note(target.config.plugin, run);
-        return run;
     }
 
     /** Move one live machine on: joined, timed out, failed, idle, used, revoked. */
@@ -376,48 +363,57 @@ export class RunnerProviderController {
                 runnerId = created;
             } else ({ token } = await this.deps.mintMachineRunnerToken(runnerId, tokenTtlMs));
         } catch (error) {
-            await this.provisionFailed(machine, attempt, `Could not mint the enrolment token: ${(error as Error).message}`);
+            await this.provisionFailed(machine, attempt, { error: `Could not mint the enrolment token: ${(error as Error).message}` });
             return;
         }
         const bootstrap = await createBootstrap(this.deps, instanceUrl, { runnerId, token, ttlMs: tokenTtlMs }).catch((error: unknown) => error as Error);
         if (bootstrap instanceof Error) {
-            await this.provisionFailed(machine, attempt, `Could not store the bootstrap handoff: ${bootstrap.message}`);
+            await this.provisionFailed(machine, attempt, { error: `Could not store the bootstrap handoff: ${bootstrap.message}` });
             return;
         }
         const tags: PluginRunnerTags = { 'propr-instance': this.deps.instanceId, 'propr-provisioning-id': machine.provisioningId, 'propr-runner': target.definition.id };
         const environment: Record<string, string> = { [RUNNER_JOIN_URL_ENV]: instanceUrl, [RUNNER_JOIN_TOKEN_ENV]: token, ...(ephemeral ? { PROPR_RUNNER_EPHEMERAL: '1' } : {}) };
-        const run = await this.call(target, target.provider.handlers.provision, {
+        const run = await this.calls.invoke(target.config.plugin, target.provider.handlers.provision, {
             kind: 'runner_provision', provider: target.provider.id, mode: target.provider.mode, provisioningId: machine.provisioningId, runner: target.definition.id,
             settings: machine.settings, enrolmentToken: token, instanceUrl, environment, tags, attempt, ...(bootstrap ? { bootstrap } : {}),
         }, [token, instanceUrl, ...(bootstrap ? [bootstrap.code] : [])]);
         const result = run.outcome === 'succeeded' ? parsePluginRunnerProvisionResult(run.result) : null;
-        if (!result) {
-            await this.provisionFailed(machine, attempt, run.outcome === 'succeeded' ? 'provision returned no machineId' : run.error ?? 'provision failed', run.outcome === 'failed' && run.permanent === true);
-            return;
-        }
-        await this.started(machine, result.machineId, runnerId);
+        if (!result) return this.refusedProvision(machine, attempt, run);
+        await this.started(machine, result.machineId, runnerId, !run.outdatedSuccess);
     }
 
-    private async started(machine: ProviderMachine, machineId: string, runnerId: string | null): Promise<void> {
+    private async refusedProvision(machine: ProviderMachine, attempt: number, run: RunnerProviderCall): Promise<void> {
+        const credential = run.credentialRefusal;
+        if (credential && await this.calls.credentialReplaced(machine.pluginId, credential)) {
+            if (await this.store.failProvisionAttempt(machine.provisioningId, attempt, { error: null, retryAt: null })) await this.destroyMarked(machine, 'provision_failed');
+            return;
+        }
+        await this.provisionFailed(machine, attempt, {
+            error: run.outcome === 'succeeded' ? 'provision returned no machineId' : run.error ?? 'provision failed',
+            permanent: run.outcome === 'failed' && run.permanent === true, credential,
+        });
+    }
+
+    private async started(machine: ProviderMachine, machineId: string, runnerId: string | null, clearBlock = true): Promise<void> {
         if (await this.store.transition(machine.provisioningId, ['provisioning'], { state: 'starting', machine_id: machineId, last_error: null, next_attempt_at: null })) {
             logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId }, '[runner-providers] Machine provisioned; waiting for its runner to join');
             announceMachine(machine, 'machine_starting', 'starting', machineId);
-            this.provisionBlocks.clear(machine.runner);
+            if (clearBlock) this.provisionBlocks.clear(machine.runner);
             if (runnerId) await this.deps.recordMachineId?.(runnerId, machineId).catch(() => undefined);
         }
     }
 
     /** A provision attempt failed: retried later, unless the provider refused it (`permanent`) or it was the last attempt. */
-    private async provisionFailed(machine: ProviderMachine, attempt: number, error: string, permanent = false): Promise<void> {
+    private async provisionFailed(machine: ProviderMachine, attempt: number, { error, permanent = false, credential }: { error: string; permanent?: boolean; credential?: PluginCredentialBinding }): Promise<void> {
         const now = this.now();
         logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, attempt, permanent, error }, '[runner-providers] Provision failed');
         const retryAt = permanent || attempt >= PROVISION_MAX_ATTEMPTS ? null : now + providerRetryDelayMs(attempt);
-        const updated = await this.store.failProvisionAttempt(machine.provisioningId, attempt, clipError(error), retryAt);
+        const updated = await this.store.failProvisionAttempt(machine.provisioningId, attempt, { error: clipError(error), retryAt, credential });
         if (updated) announceProvisionFailure(this.deps.database, machine, { attempt, retrying: retryAt !== null, error: clipError(error) });
         if (updated && retryAt === null) {
             // No new machine for this runner until the cooldown passes or its settings change: the runs waiting on it
             // fail (or move down their agent's runner list) with this reason instead of waiting on endless attempts.
-            this.availability.set(machine.runner, { usable: false, reason: this.provisionBlocks.block(machine.runner, error, machine.settings) });
+            this.availability.set(machine.runner, { usable: false, reason: this.provisionBlocks.block(machine.runner, error, machine.settings, credential) });
             await this.destroyMarked(machine, 'provision_failed', error);
         }
     }
@@ -433,7 +429,7 @@ export class RunnerProviderController {
     }
 
     private async list(target: ProviderRunnerTarget): Promise<PluginRunnerListedMachine[] | null> {
-        const run = await this.call(target, target.provider.handlers.list, { kind: 'runner_list', provider: target.provider.id, instance: this.deps.instanceId, settings: target.config.settings });
+        const run = await this.calls.invoke(target.config.plugin, target.provider.handlers.list, { kind: 'runner_list', provider: target.provider.id, instance: this.deps.instanceId, settings: target.config.settings });
         if (run.outcome !== 'succeeded') {
             logger.warn({ runner: target.definition.id, error: run.error }, '[runner-providers] list failed');
             return null;
@@ -471,12 +467,13 @@ export class RunnerProviderController {
         const attempt = machine.destroyAttempts + 1;
         const now = this.now();
         let error: string | null = null;
+        let credential: PluginCredentialBinding | undefined;
         if (!provider) error = `plugin ${machine.pluginId} no longer has runner provider ${machine.providerId}`;
         else {
-            const run = await this.call({ config: { plugin: machine.pluginId } as ProviderRunnerConfig }, provider.handlers.destroy, {
+            const run = await this.calls.invoke(machine.pluginId, provider.handlers.destroy, {
                 kind: 'runner_destroy', provider: provider.id, provisioningId: machine.provisioningId, machineId: machine.machineId, settings: machine.settings, attempt,
             });
-            if (run.outcome !== 'succeeded') error = run.error ?? 'destroy failed';
+            if (run.outcome !== 'succeeded') { error = run.error ?? 'destroy failed'; credential = run.credentialRefusal; }
         }
         if (error === null) {
             if (await this.store.transition(machine.provisioningId, ['destroying'], { state: 'destroyed', slot: null, instance_slot: null, destroyed_at: now, destroy_attempts: attempt, next_attempt_at: null })) {
@@ -487,21 +484,19 @@ export class RunnerProviderController {
             this.kick();
             return;
         }
-        await this.store.transition(machine.provisioningId, ['destroying'], { destroy_attempts: attempt, last_error: clipError(error), last_error_at: now, next_attempt_at: now + providerRetryDelayMs(attempt) });
+        if (credential && await this.calls.credentialReplaced(machine.pluginId, credential)) {
+            await this.store.transition(machine.provisioningId, ['destroying'], { next_attempt_at: now });
+            return;
+        }
+        await this.store.transition(machine.provisioningId, ['destroying'], {
+            destroy_attempts: attempt, last_error: clipError(error), last_error_at: now,
+            last_error_credential: credential ? JSON.stringify(credential) : null, next_attempt_at: now + providerRetryDelayMs(attempt),
+        });
         logger.error({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, attempt, error }, '[runner-providers] Destroy failed; the machine may keep costing money until a retry succeeds');
         if (attempt === DESTROY_FAILURE_NOTICE_AFTER && this.deps.notifyDestroyFailure) {
             const failed = await this.store.get(machine.provisioningId);
             if (failed) await this.deps.notifyDestroyFailure(failed).catch(notice => logger.warn({ error: (notice as Error).message }, '[runner-providers] Could not notify the operators of a failed destroy'));
         }
-    }
-
-    /** Retry the destroys that are due. */
-    private async retryDestroys(): Promise<void> {
-        const now = this.now();
-        // A destroy that failed before its plugin was changed (a refused token replaced) is retried now, not after its backoff.
-        const due = (m: ProviderMachine) => (m.nextAttemptAt ?? 0) <= now
-            || (m.lastErrorAt !== null && m.lastErrorAt < (this.pluginChangedAt.get(m.pluginId) ?? 0));
-        for (const machine of (await this.store.live()).filter(m => m.state === 'destroying' && due(m))) await this.attemptDestroy(machine);
     }
 
     /**
@@ -530,7 +525,7 @@ export class RunnerProviderController {
                 }
                 if (entry.state === 'gone') continue;
                 logger.warn({ runner: target.definition.id, machineId: entry.machineId, provisioningId }, '[runner-providers] Destroying a machine this instance no longer tracks');
-                const run = await this.call(target, target.provider.handlers.destroy, {
+                const run = await this.calls.invoke(target.config.plugin, target.provider.handlers.destroy, {
                     kind: 'runner_destroy', provider: target.provider.id, provisioningId: provisioningId ?? '', machineId: entry.machineId, settings: target.config.settings, attempt: 1,
                 });
                 if (run.outcome === 'succeeded') destroyed++;

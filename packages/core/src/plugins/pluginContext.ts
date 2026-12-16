@@ -1,3 +1,4 @@
+import type { PluginCredentialBinding } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
   PLUGIN_LOG_LIMITS, PluginSdkError, defaultPluginSettings, pluginOutboundHosts, validatePluginSettings,
@@ -24,6 +25,8 @@ export interface PluginContextDeps {
   backend?: PluginProprBackend;
   /** The stored secret of a connection; defaults to the plugin store's sealed connection secrets. */
   connectionSecret?: (pluginId: string, connection: string) => Promise<string | null>;
+  /** Core-only observer for runner provider invocations, never exposed through the plugin SDK. */
+  observeCredential?: (response: object, status: number, binding: PluginCredentialBinding) => void;
   lookup?: ExtensionLookup;
   transport?: PluginHttpTransport;
   now?: () => number;
@@ -169,13 +172,13 @@ function logFields(fields: Record<string, unknown> | undefined): Record<string, 
 }
 
 /** The connection secret of the installation `guard` names, read in one transaction with that installation; refused once it was removed, replaced or disabled. */
-async function defaultConnectionSecret({ database, environment, allowDisabled }: { database: Knex; environment: NodeJS.ProcessEnv; allowDisabled: boolean }, pluginId: string, connection: string, guard: PluginStateWriteGuard): Promise<string | null> {
+async function defaultConnectionSecret({ database, environment, allowDisabled, observe }: { database: Knex; environment: NodeJS.ProcessEnv; allowDisabled: boolean; observe?: (generation: string) => void }, pluginId: string, connection: string, guard: PluginStateWriteGuard) {
   const { PluginStore } = await import('./pluginStore.js');
   const store = new PluginStore(database, environment);
   return database.transaction(async trx => {
     const authority = await requireInstallation(trx, pluginId, guard);
     if (!authority.enabled && !allowDisabled) throw new PluginSdkError('unavailable', 'The plugin is disabled');
-    return store.connectionSecret(pluginId, connection, trx);
+    return store.connectionSecret(pluginId, connection, trx, observe);
   });
 }
 
@@ -241,6 +244,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     let credential: (() => Promise<string>) | undefined;
     let credentialUse: 'bearer' | 'raw' | 'basic' | 'signature' | 'url' = 'bearer';
     let secretUrl: PluginSecretUrl | undefined;
+    let binding: PluginCredentialBinding | undefined;
     if (connection !== undefined) {
       const declared = manifest.connections.find(c => c.name === connection);
       if (!declared) throw new PluginSdkError('connection_unavailable', `The plugin declares no connection ${String(connection).slice(0, 48)}`);
@@ -249,7 +253,9 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
       if (declared.type === 'token' && declared.secretUrl) { credentialUse = 'url'; secretUrl = declared.secretUrl; }
       else if (declared.type === 'token' && (declared.authorization === 'raw' || declared.authorization === 'basic')) credentialUse = declared.authorization;
       credential = async () => {
-        const secret = await (deps.connectionSecret ?? ((id, name) => defaultConnectionSecret({ database: deps.database, environment, allowDisabled }, id, name, installation)))(pluginId, connection);
+        const observe = declared.type === 'token' && deps.observeCredential ? (generation: string) => { binding = { connection, generation }; } : undefined;
+        const secret = deps.connectionSecret ? await deps.connectionSecret(pluginId, connection)
+          : await defaultConnectionSecret({ database: deps.database, environment, allowDisabled, observe }, pluginId, connection, installation);
         if (!secret) throw new PluginSdkError('connection_unavailable', `Connection ${connection} is not set`);
         // A secret URL is redacted whole and by its path and query, which carry its credential.
         // Basic credentials are redacted whole and by their secret part (the API token) too.
@@ -257,11 +263,17 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
         return secret;
       };
     }
-    return createPluginHttp({
+    const fetch = createPluginHttp({
       outboundHosts, credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
       authorize: credential ? authorize.request : undefined,
       onDecision: ({ host, allowed, reason }) => write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) }),
     });
+    if (!deps.observeCredential) return fetch;
+    return async (url, init) => {
+      const response = await fetch(url, init);
+      if (binding) deps.observeCredential?.(response, response.status, binding);
+      return response;
+    };
   };
 
   // Once the run has ended (returned, failed or timed out) nothing the handler left running can act through ctx.

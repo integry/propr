@@ -337,15 +337,15 @@ runs on the worker and does all the scaling:
   keep failing, its runners are unavailable to placement, so runs spill to
   the next listed runner. Runs already on its machines continue, since they
   never pass through the plugin.
-- **Replaced token.** Saving or clearing a connection, or any other change
-  to the plugin, bumps its update time. Every process reads that time with
-  the plugin's health: failures and provisioning blocks from before it end
-  at once, rather than after the cooldown, and a destroy that failed before it
-  is retried at once. The API process rereads its runners right after the
-  save, so a login started next sees the new token. A failure with the new
-  token starts its own window. The plugin page shows the newest 401 or 403
-  that a machine call got after the token was saved, and keeps **Connect**
-  unfinished until the token is replaced.
+- **Replaced token.** Saving a replacement clears only the failure window and
+  provisioning block tied to that connection's previous credential. General
+  provisioning and machine-start failures keep their cooldown. The API
+  rechecks availability after a save, and the worker retries cleanup refused
+  by the previous credential on its next pass, even for a disabled runner.
+  A late 401 or 403 from a request already using the previous credential
+  cannot refuse the replacement. The plugin page shows only refusals tied
+  to the currently saved credential, and keeps **Connect** unfinished while
+  that credential is refused.
 - **State.** Machines are stored in `runner_provider_machines`, so a restarted
   worker resumes where the last one stopped.
 

@@ -1,43 +1,49 @@
+import type { PluginCredentialBinding } from '../../plugins/pluginCredentialGeneration.js';
 /**
  * Consecutive failed provider calls of each plugin: a plugin whose calls keep
  * failing makes its runners unavailable to placement until a call succeeds or
  * the cooldown runs out.
  */
-import type { PluginHandlerRun } from '@propr/shared';
-import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS } from './runnerProviderTypes.js';
+import type { PluginHandlerInput, PluginHandlerRun } from '@propr/shared';
+import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type RunnerProviderCall, type RunnerProviderControllerDeps } from './runnerProviderTypes.js';
 
 export const clipError = (text: string | null | undefined) => (text ? text.slice(0, 1000) : null);
 
+const bindingKey = ({ connection, generation }: PluginCredentialBinding) => JSON.stringify([connection, generation]);
+
 export class ProviderCallFailures {
-    /** Consecutive failed provider calls of each plugin, and when they started failing. */
-    private readonly failures = new Map<string, { count: number; since: number; last: number; lastError: string }>();
+    /** One ordinary bucket, plus active credential versions for declared connections. Rotation only discards matching credential failures. */
+    private readonly failures = new Map<string, Map<string, { count: number; since: number; last: number; lastError: string; binding?: PluginCredentialBinding }>>();
 
     constructor(private readonly now: () => number) {}
 
-    /** Record the outcome of one provider call of `plugin`. */
-    note(plugin: string, run: PluginHandlerRun): void {
-        if (run.outcome === 'succeeded') { this.failures.delete(plugin); return; }
-        const current = this.failures.get(plugin);
-        const count = (current?.count ?? 0) + 1;
-        // A cooldown that ran out starts a fresh window: one more failure makes it unavailable again.
-        const since = current && this.now() - current.since < PROVIDER_FAILING_COOLDOWN_MS ? current.since : this.now();
-        this.failures.set(plugin, { count, since, last: this.now(), lastError: clipError(run.error) ?? 'failed' });
+    note(plugin: string, run: PluginHandlerRun, binding?: PluginCredentialBinding, accepted: readonly PluginCredentialBinding[] = []): void {
+        const buckets = this.failures.get(plugin) ?? new Map();
+        if (run.outcome === 'succeeded') {
+            buckets.delete('');
+            for (const use of accepted) buckets.delete(bindingKey(use));
+        } else {
+            const key = binding ? bindingKey(binding) : '';
+            const current = buckets.get(key);
+            const now = this.now();
+            const continuation = current && now - current.since < PROVIDER_FAILING_COOLDOWN_MS;
+            buckets.set(key, { count: continuation ? current.count + 1 : 1, since: continuation ? current.since : now, last: now, lastError: clipError(run.error) ?? 'failed', binding });
+        }
+        if (buckets.size) this.failures.set(plugin, buckets);
+        else this.failures.delete(plugin);
     }
 
-    /**
-     * The plugin was changed at `at` (a token replaced): failures that all came before no longer say anything
-     * about it. A failure after the change, with the new token, keeps the window.
-     */
-    forgetBefore(plugin: string, at: number): void {
-        const failing = this.failures.get(plugin);
-        if (failing && failing.last < at) this.failures.delete(plugin);
-    }
-
-    /** Why `plugin`'s runners are unavailable because its calls keep failing, or null. */
-    failingReason(plugin: string): string | null {
-        const failing = this.failures.get(plugin);
-        if (!failing || failing.count < PROVIDER_FAILING_AFTER || this.now() - failing.since >= PROVIDER_FAILING_COOLDOWN_MS) return null;
-        return `its provider calls are failing (${failing.lastError})`;
+    /** Keep unrelated errors and check again when deleting so an awaited lookup cannot delete a newer entry. */
+    async failingReason(plugin: string, stale: (binding: PluginCredentialBinding) => Promise<boolean>): Promise<string | null> {
+        const buckets = this.failures.get(plugin);
+        if (!buckets) return null;
+        for (const [key, record] of buckets) {
+            if ((this.now() - record.since >= PROVIDER_FAILING_COOLDOWN_MS || (record.binding && await stale(record.binding))) && buckets.get(key) === record) buckets.delete(key);
+        }
+        const active = [...buckets.values()];
+        if (active.reduce((count, row) => count + row.count, 0) < PROVIDER_FAILING_AFTER) return null;
+        const latest = active.reduce((a, b) => a.last <= b.last ? b : a);
+        return `its provider calls are failing (${latest.lastError})`;
     }
 }
 
@@ -47,27 +53,21 @@ export class ProviderCallFailures {
  * unavailable server type was tried again every minute or two for as long as runs waited.
  */
 export class ProvisionBlocks {
-    private readonly blocks = new Map<string, { at: number; until: number; reason: string; settings: string }>();
+    private readonly blocks = new Map<string, { until: number; reason: string; settings: string; binding?: PluginCredentialBinding }>();
     /** Consecutive machines of each runner that stopped before their runner joined (see `bootFailed`). */
     private readonly bootFailures = new Map<string, number>();
 
     constructor(private readonly now: () => number) {}
 
     /** No new machine for `runner` until the cooldown passes or its settings change. Returns the unavailability reason. */
-    block(runner: string, error: string, settings: unknown): string {
+    block(runner: string, error: string, settings: unknown, binding?: PluginCredentialBinding): string {
         const reason = clipError(error) ?? 'provision failed';
-        this.blocks.set(runner, { at: this.now(), until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: JSON.stringify(settings) });
+        this.blocks.set(runner, { until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: JSON.stringify(settings), binding });
         return `its last machine could not be provisioned (${reason})`;
     }
 
     clear(runner: string): void {
         this.blocks.delete(runner);
-    }
-
-    /** Its plugin was changed at `at` (a token replaced): a block from before ends, so the next run tries again. */
-    forgetBefore(runner: string, at: number): void {
-        const block = this.blocks.get(runner);
-        if (block && block.at < at) this.blocks.delete(runner);
     }
 
     /**
@@ -90,13 +90,43 @@ export class ProvisionBlocks {
     }
 
     /** Why `runner` takes no runs after a failed provisioning, or null (cooldown over, settings changed, never failed). */
-    reason(runner: string, settings: unknown): string | null {
+    async reason(runner: string, settings: unknown, stale: (binding: PluginCredentialBinding) => Promise<boolean>): Promise<string | null> {
         const block = this.blocks.get(runner);
         if (!block) return null;
-        if (this.now() >= block.until || block.settings !== JSON.stringify(settings)) {
-            this.blocks.delete(runner);
+        if (this.now() >= block.until || block.settings !== JSON.stringify(settings) || (block.binding && await stale(block.binding))) {
+            if (this.blocks.get(runner) === block) this.blocks.delete(runner);
             return null;
         }
         return `its last machine could not be provisioned (${block.reason}); it is tried again after ${new Date(block.until).toISOString()} or once its settings change`;
+    }
+}
+
+/** Provider outcomes contribute to health only for the credential versions they actually used. */
+export class RunnerProviderCalls {
+    private readonly failures: ProviderCallFailures;
+    constructor(private readonly deps: Pick<RunnerProviderControllerDeps, 'invoke' | 'credentialGeneration'>, now: () => number) {
+        this.failures = new ProviderCallFailures(now);
+    }
+
+    /** A failed lookup is not evidence that a replacement was saved. */
+    credentialReplaced(plugin: string, binding: PluginCredentialBinding): Promise<boolean> {
+        return this.deps.credentialGeneration(plugin, binding.connection).then(generation => generation !== binding.generation, () => false);
+    }
+
+    failingReason(plugin: string): Promise<string | null> {
+        return this.failures.failingReason(plugin, binding => this.credentialReplaced(plugin, binding));
+    }
+
+    async invoke(plugin: string, handler: string, input: PluginHandlerInput, secrets?: readonly string[]): Promise<RunnerProviderCall> {
+        const run = await this.deps.invoke(plugin, handler, input, secrets);
+        if (run.credentialRefusal && await this.credentialReplaced(plugin, run.credentialRefusal)) return run;
+        let accepted = run.acceptedCredentials;
+        if (run.outcome === 'succeeded' && accepted?.length) {
+            const stale = await Promise.all(accepted.map(binding => this.credentialReplaced(plugin, binding)));
+            accepted = accepted.filter((_binding, index) => !stale[index]);
+            if (!accepted.length) return { ...run, outdatedSuccess: true };
+        }
+        this.failures.note(plugin, run, run.credentialRefusal, accepted);
+        return run;
     }
 }
