@@ -6,7 +6,7 @@ import {
   type PluginManifestInput,
 } from '../src/plugins.js';
 import { neededPluginOAuthConnections, pluginConnectionNeeded, pluginSettingProblem, requiredPluginConnections, validatePluginSettings } from '../src/pluginInstallations.js';
-import { PLUGIN_SETTING_OPTIONS_LIMITS, parsePluginSettingOptions } from '../src/pluginSdk.js';
+import { PLUGIN_CONNECTION_CHECK_REASON_CHARS, PLUGIN_SETTING_OPTIONS_LIMITS, parsePluginConnectionCheckResult, parsePluginSettingOptions } from '../src/pluginSdk.js';
 
 const INTEGRITY = `sha512-${'A'.repeat(86)}==`;
 const valid = (): PluginManifestInput => ({
@@ -436,4 +436,31 @@ test('a token connection may declare prefixes of printable characters with at mo
   assert.equal(parse([]), false);
   assert.equal(parse(['a  b']), false);
   assert.equal(parse(['a\nb']), false);
+});
+
+test('a token connection may name a check handler; other connection types may not', () => {
+  const parse = (connection: Record<string, unknown>) => pluginManifestSchema.shape.connections.safeParse([{ name: 'api-token', label: 'Token', help: 'h', helpUrl: 'https://example.com/', ...connection }]).success;
+  assert.equal(parse({ type: 'token', check: 'checkConnection' }), true);
+  assert.equal(parse({ type: 'token', check: 'not a name' }), false);
+  assert.equal(parse({ type: 'signing_secret', check: 'checkConnection' }), false);
+  assert.equal(parse({ type: 'oauth', check: 'checkConnection' }), false);
+  const input = valid();
+  const manifest = parsePluginManifest({ ...input, connections: [...(input.connections ?? []), { type: 'token', name: 'checked-token', label: 'Token', help: 'h', helpUrl: 'https://example.com/', check: 'checkConnection' }] });
+  assert.ok(manifest.ok, manifest.ok ? '' : manifest.errors.join('; '));
+  const checked = manifest.ok ? publicPluginManifest(manifest.manifest).connections.find(c => c.name === 'checked-token') : undefined;
+  assert.equal(checked && 'check' in checked && checked.check, 'checkConnection', 'the UI learns that saving the token checks it');
+});
+
+test('a connection check result is verified, or refused or unverified with a reason', () => {
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'verified' }), { status: 'verified' });
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'verified', reason: ' ok\n now ' }), { status: 'verified', reason: 'ok now' });
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'refused', reason: 'HTTP 401' }), { status: 'refused', reason: 'HTTP 401' });
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'unverified', reason: 'down' }), { status: 'unverified', reason: 'down' });
+  assert.equal(parsePluginConnectionCheckResult({ status: 'refused' }), null, 'a refusal needs a reason');
+  assert.equal(parsePluginConnectionCheckResult({ status: 'unverified', reason: '  ' }), null);
+  assert.equal(parsePluginConnectionCheckResult({ status: 'ok' }), null);
+  assert.equal(parsePluginConnectionCheckResult(null), null);
+  assert.equal(parsePluginConnectionCheckResult([]), null);
+  const long = parsePluginConnectionCheckResult({ status: 'refused', reason: 'x'.repeat(1000) });
+  assert.equal(long?.status === 'refused' && long.reason.length, PLUGIN_CONNECTION_CHECK_REASON_CHARS);
 });

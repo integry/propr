@@ -15,7 +15,8 @@
       "label": "Hetzner Cloud API token",
       "required": true,
       "help": "A Read & Write API token of the Hetzner Cloud project the runner servers are created in (Cloud Console, the project, Security, API tokens). Use a project for ProPR's runners only: the token can manage every server in it. ProPR sends it only to api.hetzner.cloud, as a Bearer token; the handlers never see it.",
-      "helpUrl": "https://docs.hetzner.cloud/reference/cloud#authentication"
+      "helpUrl": "https://docs.hetzner.cloud/reference/cloud#authentication",
+      "check": "checkConnection"
     }
   ],
   "settings": {

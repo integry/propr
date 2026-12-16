@@ -74,7 +74,14 @@ adds no files, mounts or services.
    `runners.provision`; paste the token under **Connections** whole, as
    printed, `FlyV1 ` included. ProPR sends it as the whole `Authorization`
    header, as Fly expects, and refuses a token without that prefix as it is
-   entered.
+   entered. When you save it, ProPR lists this plugin's Machines in the app of
+   each Fly Machine runner and refuses a token Fly rejects for one of them. A
+   deploy token belongs to one app, which is a runner setting: before the first
+   runner exists there is nothing to check it against, so it is saved as
+   **not verified** and checked by the first run. Use the same dedicated app
+   for all runners that share this connection. Turning a runner off stops new
+   placements, not machine cleanup, so keep access to its app until cleanup
+   is complete. A refused save leaves the previous token unchanged.
 3. Create a runner of kind `plugin` with `"plugin": "fly-machines"`,
    `"provider": "machine"` and the settings below; enable the plugin.
 
