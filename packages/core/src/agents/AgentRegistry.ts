@@ -10,7 +10,7 @@ import { SyntheticAgentRegistry, type BeginSyntheticRoutingOptions, type Synthet
 import { createAgentFromConfig } from './createAgentFromConfig.js';
 import { isAwaitingWorkerImagePreparation } from './agentCliVersionState.js';
 import { instrumentAgentRuntimeEvents } from './agentRuntimeEvent.js';
-import { isStockDotAgent } from '../config/stockDotAgent.js';
+import { isProjectedStockDotAgent } from '../config/stockDotAgent.js';
 import { createConfiguredAgent, refreshDotAgentsAfterImageRefusal } from './dot/dotAgentRegistration.js';
 import { resolveDefaultAgentConfig, resolveUnifiedAgentImage } from './agentImagePreparation.js';
 import { dockerAgentRuntimeInUse } from './runtime/runtimeSelection.js';
@@ -139,7 +139,7 @@ export class AgentRegistry {
                 this.defaultAgentAlias = null;
             }
 
-            if (configs.every(isStockDotAgent)) {
+            if (configs.every(isProjectedStockDotAgent)) {
                 // Fallback: Create default Claude agent from ENV vars if no config exists
                 logger.info('No agents configured, creating default Claude agent from environment');
                 await this.registerDefaultAgent(prepareImages);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DOT_MODEL_ID } from '@propr/shared';
-import { isStockDotAgent, omitUnmodifiedStockDotAgent, projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
+import { isProjectedStockDotAgent, isStockDotAgent, omitUnmodifiedStockDotAgent, projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
 import { readDotWorkerConfig } from '../packages/core/src/agents/dot/dotWorkerConfig.js';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.js';
 
@@ -46,5 +46,19 @@ test('does not save a generated entry on unrelated edits, but keeps admin overri
     for (const override of [{ enabled: false }, { alias: 'my-dot' }, { modelCustomLabels: { [DOT_MODEL_ID]: 'custom-label' } }]) {
         const updated = { ...dot, ...override };
         assert.deepEqual(omitUnmodifiedStockDotAgent([updated]), [updated]);
+    }
+});
+
+test('legacy default fallback applies only to a truly empty configuration or a generated sole entry', () => {
+    const generated = projectStockDotAgent([], repos, workers);
+    assert.ok([].every(isProjectedStockDotAgent));
+    assert.ok(generated.every(isProjectedStockDotAgent));
+    const [stock] = generated;
+    for (const persisted of [
+        { ...stock, enabled: false }, { ...stock, alias: 'renamed-dot' }, { ...stock },
+    ]) {
+        const entries = projectStockDotAgent([persisted], repos, workers);
+        assert.equal(entries.length, 1);
+        assert.equal(entries.every(isProjectedStockDotAgent), false);
     }
 });

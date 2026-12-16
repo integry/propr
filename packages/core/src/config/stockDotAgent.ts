@@ -4,6 +4,14 @@ import type { AgentConfig } from './configManagerAgents.js';
 
 export const STOCK_DOT_AGENT_ID = '5244c1cc-c74c-5f9e-81d0-ad76ba8e2794';
 
+// The registry sees the objects returned by loadAgents directly. Provenance
+// is process-local and cannot be supplied by a saved or client-sent config.
+const projectedStockAgents = new WeakSet<AgentConfig>();
+
+export function isProjectedStockDotAgent(agent: AgentConfig): boolean {
+    return projectedStockAgents.has(agent);
+}
+
 export function isStockDotAgent(agent: Pick<AgentConfig, 'id' | 'type'>): boolean {
     return agent.type === 'dot' && agent.id === STOCK_DOT_AGENT_ID;
 }
@@ -33,8 +41,10 @@ export function projectStockDotAgent(
     const permitted = new Set(workers.flatMap(worker => worker.repositories));
     if (!repositories.some(repo => repo?.enabled === true && typeof repo.name === 'string'
         && permitted.has(repo.name.trim().toLowerCase()))) return agents;
-    return [...agents, {
+    const stock: AgentConfig = {
         id: STOCK_DOT_AGENT_ID, type: 'dot', alias: stockAlias(agents), enabled: true, configPath: '', dockerImage: '',
         supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID,
-    }];
+    };
+    projectedStockAgents.add(stock);
+    return [...agents, stock];
 }
