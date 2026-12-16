@@ -2,7 +2,7 @@ import React, { useId, useState } from 'react';
 import { getReasoningLevelsForAgentType, type ReasoningLevel } from '@propr/shared';
 import { getModelDisplayName } from '../../utils/modelDisplay';
 import { AgentType } from '../../config/modelDefinitions';
-import { buildSelectableModels, getModelGithubLabel } from './modelSelectionHelpers';
+import { buildSelectableModels, buildStandardSelectableModels, getModelGithubLabel } from './modelSelectionHelpers';
 import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './reasoningLevelOptions';
 
 // GitHub icon component
@@ -236,7 +236,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {modelTable(rows, group.label)}
             </section>
           );
-        }) : modelTable(buildSelectableModels(agentType, [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])])
+        }) : modelTable(buildStandardSelectableModels(agentType, availableModelIds, supportedModels, defaultModel)
           .map(model => renderModel(model, false, false)), 'Supported models')}
       </div>
     )}

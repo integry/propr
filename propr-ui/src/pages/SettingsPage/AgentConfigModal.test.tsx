@@ -265,6 +265,44 @@ describe('AgentConfigModal', () => {
     );
   });
 
+  it('uses the visible legacy inventory for Select all without silently replacing the saved default', () => {
+    const onSave = vi.fn();
+    const legacy = 'historical-codex-variant';
+    render(<AgentConfigModal agent={{
+      id: 'legacy-codex', type: 'codex', alias: 'codex', enabled: true,
+      dockerImage: AGENT_DEFAULTS.codex.dockerImage, configPath: AGENT_DEFAULTS.codex.configPath,
+      supportedModels: [AGENT_MODELS.codex[0].id], defaultModel: legacy,
+    }} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const table = screen.getByRole('table', { name: 'Supported models' });
+    const row = () => within(table).getByRole('rowheader', { name: /Historical Codex Variant/i }).closest('tr')!;
+    const radio = () => within(row()).getByRole('radio');
+    const selectAll = () => fireEvent.click(screen.getByRole('button', { name: 'Select all', exact: true }));
+    const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    selectAll();
+    expect(within(row()).getByRole('checkbox')).toBeChecked();
+    expect(radio()).toBeChecked();
+    save();
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({ defaultModel: legacy, supportedModels: expect.arrayContaining([legacy]) }),
+      { loginAfterSave: false },
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Deselect all' }));
+    expect(within(table).getAllByRole('checkbox').every(input => !(input as HTMLInputElement).checked)).toBe(true);
+    expect(radio()).toBeDisabled();
+    expect(radio()).not.toBeChecked();
+    onSave.mockClear();
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText('At least one model is required')).toBeVisible();
+
+    selectAll();
+    expect(within(row()).getByRole('checkbox')).toBeChecked();
+    expect(radio()).not.toBeChecked();
+    expect(within(table).getByRole('radio', { name: `Set ${AGENT_MODELS.codex[0].name} as default` })).toBeChecked();
+  });
+
   it('saves a model-specific reasoning level for Codex agents', () => {
     const onSave = vi.fn();
     const model = AGENT_MODELS.codex[0];

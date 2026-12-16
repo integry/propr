@@ -35,7 +35,7 @@ import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import {
   envVarsAfterTypeChange, getPiDiscoveryFormState, isPiModelReady, resolveDefaultModel, savedDefaultChoice, updatePiApiKey,
 } from './piAgentFieldsUtils';
-import { buildSelectableModels } from './modelSelectionHelpers';
+import { buildStandardSelectableModels } from './modelSelectionHelpers';
 
 interface AgentConfigModalProps {
   agent: AgentConfig | null;
@@ -85,6 +85,15 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
 function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
   if (pi) return isEditing ? 'pi' : undefined;
   if (!modelsOnly) return 'standard';
+}
+
+function getAvailableModelIds(agent: AgentConfig | null, type: AgentType, discoveredOpenCodeModels: string[]) {
+  // Keep the original default in the inventory even if the draft clears it or changes the default.
+  const savedDefault = agent?.type === type ? agent.defaultModel : undefined;
+  return [
+    ...(type === 'opencode' ? discoveredOpenCodeModels : []),
+    ...(savedDefault ? [savedDefault] : []),
+  ];
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
@@ -246,11 +255,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     }));
   };
 
+  const availableModelIds = getAvailableModelIds(agent, formData.type, discoveredOpenCodeModels);
   const handleSelectAllModels = () => {
-    const allModels = buildSelectableModels(
-      formData.type,
-      [...(formData.type === 'opencode' ? discoveredOpenCodeModels : []), ...formData.supportedModels]
-    ).map(m => m.id);
+    const allModels = buildStandardSelectableModels(
+      formData.type, availableModelIds, formData.supportedModels, formData.defaultModel,
+    ).map(model => model.id);
     setFormData(prev => ({ ...prev, supportedModels: allModels, defaultModel: resolveDefaultModel(prev, allModels, defaultModelContext) }));
   };
 
@@ -289,7 +298,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     agentAlias: formData.alias,
     supportedModels: formData.supportedModels,
     defaultModel: formData.defaultModel,
-    availableModelIds: formData.type === 'opencode' ? discoveredOpenCodeModels : undefined,
+    availableModelIds,
     modelCustomLabels: formData.modelCustomLabels,
     modelReasoningLevels: formData.modelReasoningLevels,
     errors: modelErrors,
