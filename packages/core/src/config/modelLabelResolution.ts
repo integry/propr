@@ -11,6 +11,8 @@ import {
     NoDefaultModelConfiguredError,
     findMatchingModel,
     knownVibeModel,
+    resolveVibeAccountLabel,
+    isUnavailableVibeModel,
     getAgentTypeFromModel,
     getDefaultModel,
     getModelShortName,
@@ -342,12 +344,8 @@ async function resolveLlmLabel(label: string, options?: {
     }
 
     const resolved = resolveRegistryLabel(label, registry, options?.requireModelMatch, options?.requireSelectedVibeModel);
-    if (options?.requireSelectedVibeModel && resolved.model && knownVibeModel(resolved.model)) {
-        const agent = registry.getAgentByAlias(resolved.agentAlias);
-        if ((agent?.config.type === 'vibe' && (!agent.config.enabled || !antigravitySupportedModel(agent.config, resolved.model)))
-            || (!agent && resolved.agentAlias === 'vibe')) {
-            throw new ReviewModelResolutionError([label]);
-        }
+    if (options?.requireSelectedVibeModel && isUnavailableVibeModel(resolved, registry)) {
+        throw new ReviewModelResolutionError([label]);
     }
     return resolved;
 }
@@ -377,26 +375,9 @@ function resolveRegistryLabel(
     const lowerLabel = label.toLowerCase();
     const fullLabel = `llm-${lowerLabel}`;
 
-    // Check if label matches a githubLabel from modelDefinitions exactly
-    // This ensures labels like "gemini-g3-flash-preview" correctly resolve to "gemini-3-flash-preview"
-    const githubLabelMatch = resolveByGithubLabel(fullLabel, agents);
-    if (githubLabelMatch) {
-        return githubLabelMatch;
-    }
-
-    // Like a built-in GitHub label, a known Vibe account label pins the
-    // requested model even if deselected. Let the caller reject it rather
-    // than falling through to a shorter prefix or the account default.
-    for (const { config } of agents) {
-        if (config.type !== 'vibe' || !lowerLabel.startsWith(config.alias.toLowerCase() + '-')) continue;
-        const model = knownVibeModel(lowerLabel.slice(config.alias.length + 1));
-        if (!model) continue;
-        // An exact account name or a more specific account still owns its label.
-        const moreSpecific = agents.some(({ config: other }) =>
-            other.alias.length > config.alias.length && (other.alias.toLowerCase() === lowerLabel
-                || lowerLabel.startsWith(other.alias.toLowerCase() + '-')));
-        if (!moreSpecific) return { agentAlias: config.alias, model };
-    }
+    // Built-in GitHub labels take precedence over Vibe account labels.
+    const pinnedModel = resolveByGithubLabel(fullLabel, agents) ?? resolveVibeAccountLabel(lowerLabel, agents);
+    if (pinnedModel) return pinnedModel;
 
     // Check generated "agentType-modelAlias" labels even when the configured
     // agent alias is different from the built-in type name.

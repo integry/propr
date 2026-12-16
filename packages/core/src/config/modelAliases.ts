@@ -393,6 +393,30 @@ export function knownVibeModel(suffix: string): string | undefined {
     return AGENT_MODELS.vibe.find(model => model.id === key || model.shortAlias === key)?.id;
 }
 
+export function resolveVibeAccountLabel(lowerLabel: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
+    // Like a built-in GitHub label, a known Vibe account label pins the
+    // requested model even if deselected. Let the caller reject it rather
+    // than falling through to a shorter prefix or the account default.
+    for (const { config } of agents) {
+        if (config.type !== 'vibe' || !lowerLabel.startsWith(config.alias.toLowerCase() + '-')) continue;
+        const model = knownVibeModel(lowerLabel.slice(config.alias.length + 1));
+        if (!model) continue;
+        // An exact account name or a more specific account still owns its label.
+        const moreSpecific = agents.some(({ config: other }) =>
+            other.alias.length > config.alias.length && (other.alias.toLowerCase() === lowerLabel
+                || lowerLabel.startsWith(other.alias.toLowerCase() + '-')));
+        if (!moreSpecific) return { agentAlias: config.alias, model };
+    }
+    return null;
+}
+
+export function isUnavailableVibeModel({ agentAlias, model }: LlmLabelResolution, registry: AgentRegistry): boolean {
+    if (!model || !knownVibeModel(model)) return false;
+    const agent = registry.getAgentByAlias(agentAlias);
+    if (!agent) return agentAlias === 'vibe';
+    return agent.config.type === 'vibe' && (!agent.config.enabled || !antigravitySupportedModel(agent.config, model));
+}
+
 function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = false): string | null {
     const lowerShort = shortName.toLowerCase();
     if (config.type === 'vibe') {
