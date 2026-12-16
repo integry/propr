@@ -144,13 +144,17 @@ const ModelMenuOptions: React.FC<{
   </>
 );
 
+function plannerTriggerAgent(selectedParts: ReturnType<typeof splitModelValue> | null, defaultOption: ModelMenuOption) {
+  return selectedParts ? selectedParts.agent : defaultOption.agent;
+}
+
 function PlannerModelTriggerLogo({ selectedParts, defaultOption, enabledAgents, disabled }: {
   selectedParts: ReturnType<typeof splitModelValue> | null;
   defaultOption: ModelMenuOption;
   enabledAgents: ReturnType<typeof useAgentsLoader>;
   disabled: boolean;
 }) {
-  const agent = selectedParts ? selectedParts.agent : defaultOption.agent;
+  const agent = plannerTriggerAgent(selectedParts, defaultOption);
   if (!agent) return null;
   const agentType = enabledAgents.find(candidate => candidate.alias === agent)?.type;
   return <ProviderLogo provider={agent} agentType={agentType} modelId={selectedParts?.model ?? defaultOption.modelId}
@@ -193,6 +197,7 @@ export const ModelSelector: React.FC<{
   // Picking the default model explicitly still reads as the default row.
   const selectedValue = toSelectedValue(generationModel, resolvedDefault);
   const selectedParts = selectedValue ? splitModelValue(selectedValue) : null;
+  const buttonAgent = plannerTriggerAgent(selectedParts, defaultOption);
   const layout = fullWidth ? FULL_WIDTH_LAYOUT : INLINE_LAYOUT;
   const buttonLabel = getButtonLabel(selectedParts?.model ?? null, defaultName, !defaultModel && instanceDefaultModel === undefined);
 
