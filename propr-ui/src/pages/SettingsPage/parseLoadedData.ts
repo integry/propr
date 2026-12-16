@@ -10,11 +10,11 @@ export const MAX_PLAN_UNATTENDED_MAX_ISSUES = 1000;
 // Helper function to determine default agent alias
 function resolveDefaultAgentAlias(savedAlias: string | undefined, enabledAgents: AgentConfig[]): string {
   if (savedAlias) return savedAlias;
-  if (enabledAgents.length === 0) return '';
-  const claudeAgent = enabledAgents.find((a: AgentConfig) =>
+  const defaultCandidates = enabledAgents.filter(agent => agent.type !== 'dot');
+  const claudeAgent = defaultCandidates.find((a: AgentConfig) =>
     a.alias.toLowerCase() === 'claude' || a.alias.toLowerCase().includes('claude')
   );
-  return claudeAgent ? claudeAgent.alias : enabledAgents[0].alias;
+  return claudeAgent?.alias ?? defaultCandidates[0]?.alias ?? '';
 }
 
 interface SettingsApiData {

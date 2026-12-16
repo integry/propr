@@ -8,7 +8,7 @@ function getFirstValidModel(agent: Agent | undefined): string | null {
 }
 
 function getFallbackAgent(registry: AgentRegistry): Agent | undefined {
-    return registry.getDefaultAgent() ?? registry.getAllAgents().find(agent => agent.config.enabled);
+    return registry.getDefaultAgent() ?? registry.getAllAgents().find(agent => agent.config.enabled && agent.config.type !== 'dot');
 }
 
 export async function resolvePlanIssueDefaultSelection(
