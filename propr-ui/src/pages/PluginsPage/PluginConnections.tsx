@@ -15,6 +15,8 @@ export interface PluginConnectionActions {
   onDisconnect: (name: string) => void;
   /** Store (`value`) or clear (`null`) a write-only secret; resolves true once saved. */
   onSetSecret: (name: string, value: string | null) => Promise<boolean>;
+  /** Why the latest save or clear of connection `name` was refused (a token the service rejected), if it was. */
+  secretError?: (name: string) => string | undefined;
 }
 
 const TYPE_LABELS = { oauth: 'OAuth sign-in', token: 'API token', signing_secret: 'Signing secret' } as const;
@@ -43,6 +45,28 @@ function storedNote(connection: PluginConnectionView): string {
   return `Stored${by}${at}. ProPR never shows it again.`;
 }
 
+/** Whether the manifest verifies this token with the service when it is saved. */
+const checksToken = (declared?: DeclaredConnection): boolean => declared?.type === 'token' && typeof declared.check === 'string' && declared.check.length > 0;
+
+/** The connection check: in progress while the save waits for it, then what it said when the stored token was saved. */
+function CheckNote({ connection, checking, fieldId }: { connection: PluginConnectionView; checking: boolean; fieldId: string }) {
+  if (checking) return <p id={`${fieldId}-check`} role="status" className="text-xs text-slate-600">Checking…</p>;
+  const check = connection.state === 'connected' ? connection.check : undefined;
+  if (!check) return null;
+  if (check.status === 'verified') {
+    return (
+      <p id={`${fieldId}-check`} role="status" data-check="verified" className="text-xs text-teal-800 [overflow-wrap:anywhere]">
+        <span className="font-medium">Verified</span> · {formatWhen(check.at)}{check.reason ? `. ${check.reason}` : ''}
+      </p>
+    );
+  }
+  return (
+    <p id={`${fieldId}-check`} role="status" data-check="unverified" className="text-xs text-amber-800 [overflow-wrap:anywhere]">
+      <span className="font-medium">Saved, not verified:</span> {check.reason ?? 'the service could not be reached'}
+    </p>
+  );
+}
+
 /** What the empty field shows: the shape of a URL, or the token's first declared prefix. */
 function secretPlaceholder(declared: DeclaredConnection | undefined, webhookHosts?: string[]): string | undefined {
   if (webhookHosts) return 'https://…';
@@ -58,7 +82,13 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
   // Pasted tokens often carry a trailing line break; anything else wrong is shown before saving.
   const entered = value.trim();
   const problem = entered ? secretProblem(declared, connection.label, entered) : null;
-  const save = () => void actions.onSetSecret(connection.name, entered).then(ok => { if (ok) setValue(''); });
+  // A token the plugin verifies: the save waits for the service, so say so while it does.
+  const [checking, setChecking] = useState(false);
+  const refusal = actions.secretError?.(connection.name);
+  const save = () => {
+    setChecking(checksToken(declared));
+    void actions.onSetSecret(connection.name, entered).then(ok => { if (ok) setValue(''); }).finally(() => setChecking(false));
+  };
   return (
     <div className="space-y-2">
       <p className="text-xs text-slate-600">
@@ -80,6 +110,8 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
         )}
       </div>
       {problem && <p id={`${fieldId}-problem`} role="alert" className="text-xs text-red-700">{problem}</p>}
+      {!problem && refusal && !checking && <p id={`${fieldId}-refused`} role="alert" className="text-xs text-red-700 [overflow-wrap:anywhere]">{refusal}</p>}
+      <CheckNote connection={connection} checking={checking} fieldId={fieldId} />
       {webhookHosts && <p id={`${fieldId}-hosts`} className="text-xs text-slate-600 [overflow-wrap:anywhere]">Accepted only on {webhookHosts.join(', ')}.</p>}
       {set && locked && <p className="text-xs text-slate-600">Disable the plugin before clearing this required connection.</p>}
     </div>

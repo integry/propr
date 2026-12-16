@@ -69,6 +69,14 @@ function resultValue(value: unknown, maxBytes: number): PluginJsonValue | undefi
   return JSON.parse(text) as PluginJsonValue;
 }
 
+/** Keep only fixed protocol tags; redact the whole reason before the check parser normalizes or truncates it. */
+function redactCheckResult(result: PluginJsonValue, redact: (text: string) => string): PluginJsonValue {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  const { status, reason } = result;
+  if (status !== 'verified' && status !== 'unverified' && status !== 'refused') return null;
+  return typeof reason === 'string' ? { status, reason: redact(reason) } : { status };
+}
+
 const HANDLER_FAILED = 'The handler failed';
 
 /**
@@ -154,7 +162,8 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
     finalLogs = built.finalLogs; redact = built.redact; clip = built.clip;
     const value = await withTimeout(() => handler(input, built.ctx), options.timeoutMs ?? PLUGIN_HANDLER_TIMEOUT_MS, controller);
     const result = resultValue(value, resultBytes(input));
-    return finish({ outcome: 'succeeded', timedOut: false, error: null, ...(result === undefined ? {} : { result: redact(result) }) });
+    const output = result === undefined ? undefined : input.kind === 'connection_check' ? redactCheckResult(result, redact) : redact(result);
+    return finish({ outcome: 'succeeded', timedOut: false, error: null, ...(output === undefined ? {} : { result: output }) });
   } catch (error) {
     return finish({ outcome: 'failed', timedOut: isTimeout(error), error: message(error), ...deliveryHint(error) });
   }

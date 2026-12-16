@@ -29,7 +29,7 @@ const back = (
 const focusStep = (number: number) => document.getElementById(pluginStepToggleId(number))?.focus();
 
 /**
- * Which steps are expanded: by default only the first step still to do; a step the administrator opens or closes
+ * Expand the first unfinished step and keep connection check results visible. A step the administrator opens or closes
  * keeps that choice. When a step collapses and takes focus with it, move focus to the next step or keep it on
  * the completed step's heading if setup is finished.
  */
@@ -37,7 +37,10 @@ function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
   const [chosen, setChosen] = useState<Partial<Record<PluginStepKey, boolean>>>({});
   const steps = view ? pluginStepStatuses(view, runners) : [];
   const current = currentStep(steps);
-  const expanded = (step: PluginStepStatus) => chosen[step.key] ?? step.key === current?.key;
+  const hasCheckResult = view?.connections.some(connection => connection.state === 'connected' && connection.check);
+  const expanded = (step: PluginStepStatus) => chosen[step.key] ?? (
+    step.key === current?.key || (step.key === 'connect' && !!hasCheckResult)
+  );
   const display = (step: PluginStepStatus): PluginStepDisplay => ({
     ...step, expanded: expanded(step), current: step.key === current?.key,
     onToggle: () => setChosen(values => ({ ...values, [step.key]: !expanded(step) })),
@@ -153,6 +156,7 @@ export function PluginDetail({ id }: { id: string }) {
         <PluginConnections step={byKey.connect} view={view} actions={{
           redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
           onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
+          secretError: name => (detail.secretError?.name === name ? detail.secretError.message : undefined),
         }} />
         <PluginConfigureStep step={byKey.configure} view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
         <PluginEnableStep step={byKey.enable} view={view} busy={detail.busy} onChange={detail.setEnabled} />

@@ -1,4 +1,7 @@
-import { PluginDeliveryError, PluginSdkError, parsePluginRetryAfter, type PluginContext, type PluginHttpRequestInit, type PluginJsonValue } from '@propr/shared';
+import {
+  PluginDeliveryError, PluginSdkError, parsePluginRetryAfter,
+  type PluginConnectionCheckResult, type PluginContext, type PluginHttpRequestInit, type PluginJsonValue,
+} from '@propr/shared';
 
 /**
  * JSON requests of the official runner provider plugins (`hetzner-cloud`,
@@ -27,8 +30,11 @@ export interface ProviderResponse<T> { status: number; body: T | null }
 
 /** A refusal from the service, with its HTTP status and coded reason. */
 export class ProviderApiError extends PluginDeliveryError {
-  constructor(readonly service: string, readonly status: number, readonly reason: string | null, options: { permanent?: boolean; retryAfterMs?: number | null } = {}) {
+  /** The service's own coded reason (`error.code`), alone. */
+  readonly code: string | null;
+  constructor(readonly service: string, readonly status: number, readonly reason: string | null, options: { permanent?: boolean; retryAfterMs?: number | null; code?: string | null } = {}) {
     super(`${service} answered HTTP ${status}${reason ? ` (${reason})` : ''}`, options);
+    this.code = options.code ?? null;
   }
 }
 
@@ -61,9 +67,28 @@ export async function providerRequest<T>(ctx: PluginContext, service: ProviderSe
   // The service's own code (Hetzner: `forbidden` for a Read-only token) is kept, but never
   // replaces the step that fixes it.
   const refused = 'the API token was refused; set a token with read and write access under Connections';
-  if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ? `${reason}: ${refused}` : refused, { permanent: true });
+  if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ? `${reason}: ${refused}` : refused, { permanent: true, code: reason });
   const transient = status >= 500 || status === 408 || status === 409 || status === 429;
-  throw new ProviderApiError(service.name, status, reason, { permanent: !transient, retryAfterMs: parsePluginRetryAfter(retryAfter) });
+  throw new ProviderApiError(service.name, status, reason, { permanent: !transient, retryAfterMs: parsePluginRetryAfter(retryAfter), code: reason });
+}
+
+/**
+ * A connection check (`PluginConnectionCheckInput`) made of one read-only
+ * request with the token being saved: `verified` when the service answers
+ * 2xx, `refused` with `refusal(status, code)` when it rejects the token
+ * (401 or 403), and `unverified` when it cannot be reached or answers
+ * anything else: an outage must not block saving a token.
+ */
+export async function checkProviderToken(
+  ctx: PluginContext, service: ProviderService, url: string, refusal: (status: number, code: string | null) => string,
+): Promise<PluginConnectionCheckResult> {
+  try {
+    await providerRequest(ctx, service, url);
+    return { status: 'verified' };
+  } catch (error) {
+    if (error instanceof ProviderApiError && (error.status === 401 || error.status === 403)) return { status: 'refused', reason: refusal(error.status, error.code) };
+    return { status: 'unverified', reason: error instanceof Error && error.message ? error.message : `${service.name} could not be reached` };
+  }
 }
 
 /** A JSON object, or null. */

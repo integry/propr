@@ -223,6 +223,10 @@
                   "maxLength": 40,
                   "pattern": "^[\\x21-\\x7e]+(?: [\\x21-\\x7e]*)?$"
                 }
+              },
+              "check": {
+                "type": "string",
+                "pattern": "^[A-Za-z_$][A-Za-z0-9_$]{0,63}$"
               }
             },
             "required": [

@@ -245,6 +245,22 @@ export interface PluginInvokeInput { kind: 'invoke'; payload: PluginJsonValue }
  * do. Only an administrator can ask.
  */
 export interface PluginSettingOptionsInput { kind: 'setting_options'; setting: string }
+/** One runner of the plugin's runner providers, as an administrator configured it: what a connection check may need (the Fly app a deploy token belongs to). */
+export interface PluginConnectionCheckRunner { runner: string; provider: string; settings: PluginRunnerSettings }
+/**
+ * An administrator is saving a new value of the `token` connection
+ * `connection`, whose manifest entry names this handler in `check`. The new
+ * value is not stored yet: `ctx.http(connection)` sends it, and only for the
+ * length of this run. Make one cheap, read-only request that proves the
+ * service accepts it, and return `PluginConnectionCheckResult`.
+ *
+ * It runs whether or not the plugin is enabled, with `ctx.http` and
+ * `ctx.state` but no `ctx.propr` permission, within
+ * `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`. `runners` lists the plugin's
+ * configured runners (runner providers only; empty otherwise), for a
+ * credential scoped to something a runner setting names.
+ */
+export interface PluginConnectionCheckInput { kind: 'connection_check'; connection: string; runners: PluginConnectionCheckRunner[] }
 /** A runner provider's settings as the administrator chose them for one runner: flat scalars. */
 export type PluginRunnerSettings = Record<string, string | number | boolean>;
 /**
@@ -321,7 +337,30 @@ export interface PluginRunnerPriceInput { kind: 'runner_price'; provider: string
 export type PluginRunnerPriceResult = { perHourUsd?: number; perCpuSecondUsd?: number; perGiBHourUsd?: number }
 export type PluginRunnerProviderInput = PluginRunnerProvisionInput | PluginRunnerStatusInput | PluginRunnerDestroyInput | PluginRunnerListInput | PluginRunnerPriceInput;
 
-export type PluginHandlerInput = PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput | PluginRunnerProviderInput;
+export type PluginHandlerInput = PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput | PluginRunnerProviderInput | PluginConnectionCheckInput;
+
+/** A connection check runs at most this long: the administrator's save waits for it. Past it, the value is saved unverified. */
+export const PLUGIN_CONNECTION_CHECK_TIMEOUT_MS = 10_000;
+/** Characters of a connection check's reason kept. */
+export const PLUGIN_CONNECTION_CHECK_REASON_CHARS = 300;
+/**
+ * What a connection check returns.
+ *
+ * - `verified`: the service accepted the credential.
+ * - `refused`: the service clearly rejected it (HTTP 401 or 403, a revoked or
+ *   under-privileged token). ProPR refuses the save with `reason`, which
+ *   should say what to do ("set a token with read and write access").
+ * - `unverified`: the check could not tell (the service is unreachable, or
+ *   there is nothing to check the credential against yet). ProPR saves the
+ *   value and shows `reason` as a warning.
+ *
+ * A check that throws or runs out of time counts as `unverified`: a network
+ * blip never blocks saving a credential.
+ */
+export type PluginConnectionCheckResult =
+  | { status: 'verified'; reason?: string }
+  | { status: 'refused'; reason: string }
+  | { status: 'unverified'; reason: string };
 
 const SETTING_OPTIONS = { options: 250, valueChars: 500, labelChars: 200 } as const;
 /**
@@ -409,6 +448,20 @@ export function parsePluginSettingOptions(value: unknown): PluginSettingOption[]
   return parsed;
 }
 
+
+/**
+ * A connection check's result, checked: a known status and, for `refused` and
+ * `unverified`, a non-empty reason (one line, cut to
+ * `PLUGIN_CONNECTION_CHECK_REASON_CHARS`). Null when it is neither.
+ */
+export function parsePluginConnectionCheckResult(value: unknown): PluginConnectionCheckResult | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { status, reason } = value as { status?: unknown; reason?: unknown };
+  const text = typeof reason === 'string' ? reason.replace(/\s+/g, ' ').trim().slice(0, PLUGIN_CONNECTION_CHECK_REASON_CHARS) : '';
+  if (status === 'verified') return text ? { status, reason: text } : { status };
+  if ((status === 'refused' || status === 'unverified') && text) return { status, reason: text };
+  return null;
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const MACHINE_ID = /^[\x21-\x7e]{1,200}$/;

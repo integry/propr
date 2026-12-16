@@ -1,10 +1,10 @@
 import {
   PluginDeliveryError,
-  type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
+  type PluginConnectionCheckResult, type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
   type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings,
   type PluginRunnerStatusInput, type PluginRunnerStatusResult, type PluginSettingOption,
 } from '@propr/shared';
-import { ProviderApiError, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
+import { ProviderApiError, checkProviderToken, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
 import { renderBootScript } from './bootScript.js';
 
 /**
@@ -229,4 +229,18 @@ export async function serverTypeChoices(ctx: PluginContext): Promise<PluginSetti
   const { body } = await providerRequest<{ server_types?: HetznerServerType[] }>(ctx, service, `${API}/server_types?per_page=50`);
   return (body?.server_types ?? []).filter(t => typeof t.name === 'string' && SLUG.test(t.name) && !t.deprecated)
     .map(t => ({ value: t.name, label: `${t.name}: ${t.cores} vCPU, ${t.memory} GB` }));
+}
+
+/**
+ * The connection check of the API token: one read-only request, a page of one
+ * server of the project. A token Hetzner rejects (401, or 403 for a token
+ * without access) is refused. A Read-only token passes: Hetzner has no request
+ * that reports a token's permission, and only a write tells the two apart
+ * (403 `forbidden`), so the check would have to send one. The first server
+ * ProPR creates reports it instead, with the same instruction.
+ */
+export async function checkApiToken(ctx: PluginContext): Promise<PluginConnectionCheckResult> {
+  const result = await checkProviderToken(ctx, service, `${API}/servers?per_page=1`, (status, code) =>
+    `Hetzner Cloud refused the API token (HTTP ${status}${code ? `, ${code}` : ''}). Create a Read & Write API token in the project (Security, API tokens) and paste it whole.`);
+  return result.status === 'verified' ? { status: 'verified', reason: 'Hetzner Cloud accepted the token. Creating servers needs Read & Write access, which is confirmed when the first server is created.' } : result;
 }

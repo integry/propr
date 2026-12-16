@@ -291,9 +291,9 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     signal,
   };
   // Lines logged before a credential was acquired were redacted without it: redact every line again with all the credentials of this run, then cut it.
-  const finalLogs = (): PluginLogLine[] => logs.map(line => {
-    const redacted = redact(line);
-    return { ...redacted, message: clip(redacted.message, PLUGIN_LOG_LIMITS.messageChars) };
-  });
+  // Redact the contents, not the fixed envelope keys: a short secret can match "message" itself.
+  const finalLogs = (): PluginLogLine[] => logs.map(({ level, at, message, fields }) => ({
+    level, at, message: clip(message, PLUGIN_LOG_LIMITS.messageChars), ...(fields ? { fields: redact(fields) } : {}),
+  }));
   return { ctx: Object.freeze(ctx), finalLogs, redact, clip };
 }
