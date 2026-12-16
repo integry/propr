@@ -296,6 +296,7 @@ export async function runSingleReview(
             prNumber: pullRequestNumber,
             repository: `${repoOwner}/${repoName}`,
             executionType: 'pr-review',
+            repositoryRevision: ctx.reviewedHead,
             responseFormat: 'text',
             reasoningLevel: ctx.reasoningLevel,
             timeoutMs: REVIEW_TIMEOUT_MS,

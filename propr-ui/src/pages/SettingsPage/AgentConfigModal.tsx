@@ -92,7 +92,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const dialogTitleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => { dialogRef.current?.focus(); }, []);
-  const runtimeData = useAgentExecutionCapabilities();
+  const instanceRuntimeData = useAgentExecutionCapabilities();
 
   const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
@@ -102,6 +102,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
+  const runtimeData = formData.type === 'dot' ? undefined : instanceRuntimeData;
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
   // The default the user picked from the radios (or the saved one), forgotten once it is unchecked; defaults the form picks itself may be replaced.
@@ -323,12 +324,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
+        <form onSubmit={handleSubmit} className={`flex-1 overflow-y-auto p-4 space-y-3 ${formData.type === 'dot' ? '[&_[data-testid=agent-runner-order]]:hidden' : ''}`}>
           {!modelsOnly && <>
-            <div hidden={formData.type === 'dot'}>
             <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
               onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
-            </div>
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
             {formData.type === 'dot' ? <p className="text-xs text-gray-600">Dot uses an external MCP worker. Configure a worker with repository access on the ProPR server before enabling this agent.</p> : <CliVersionSelector

@@ -344,6 +344,8 @@ export interface AnalyzeOptions {
     correlationId?: string;
     /** Repository in owner/repo format */
     repository?: string;
+    /** Immutable repository revision the supplied analysis context represents. */
+    repositoryRevision?: string;
     /** Additional metadata to include in logs */
     metadata?: Record<string, unknown>;
     /** Optional timeout for lightweight analysis execution. */

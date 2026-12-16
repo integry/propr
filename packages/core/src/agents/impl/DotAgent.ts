@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { db } from '../../db/connection.js';
-import { getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
+import { closeAbortRedis, createAbortRedis, plannerAbortSignalKeyForTask, readTaskStopRequest } from '../../claude/docker/dockerAbortController.js';
+import { resolveAgentRunNetworkPolicy } from '../../network/egressExecution.js';
+import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js';
+import { ExecutionAbortedError, getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
 import { DotAgentQueue, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
 import { readDotWorkerConfig } from '../dot/dotWorkerConfig.js';
 import { applyDotWorktreePatch, assertCleanDotWorktree, worktreeRevision } from '../dot/dotWorktreePatch.js';
@@ -11,10 +16,40 @@ const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_TIMEOUT_MS = 60 * 60 * 1000;
 const DOT_MODEL = 'dot-gpt-6.3-astra';
 
+interface DotStopCheck {
+    check(): Promise<void>;
+    close(): Promise<void>;
+}
+
+function createDotStopCheck(taskId?: string): DotStopCheck {
+    const signal = getExecutionOwnershipContext()?.signal;
+    const redis = taskId ? createAbortRedis() : undefined;
+    const key = taskId ? plannerAbortSignalKeyForTask(taskId) : undefined;
+    return {
+        async check() {
+            signal?.throwIfAborted();
+            if (redis && taskId && key && await readTaskStopRequest(redis, taskId, key)) throw new ExecutionAbortedError();
+            signal?.throwIfAborted();
+        },
+        close: () => redis ? closeAbortRedis(redis) : Promise.resolve(),
+    };
+}
+
+async function assertSupportedDotPolicy(worktreePath?: string): Promise<void> {
+    const workflow = repositoryWorkflowExecution.getStore()?.workflow.config;
+    if (await resolveAgentRunNetworkPolicy() || workflow?.validation?.length || workflow?.hooks ||
+        workflow?.limits?.max_cost_usd != null ||
+        (worktreePath && existsSync(join(worktreePath, '.propr', 'setup.sh')))) {
+        throw new Error('Dot cannot enforce this repository’s execution policy. Use a configured local agent for this task.');
+    }
+}
+
 interface DotAgentDependencies {
     queue: Pick<DotAgentQueue, 'enqueue' | 'read' | 'cancel'>;
     workerConfigured(repository: string): boolean;
     now(): number;
+    stopCheck?: (taskId?: string) => DotStopCheck;
+    assertPolicy?: (worktreePath?: string) => Promise<void>;
     wait(signal?: AbortSignal): Promise<void>;
 }
 
@@ -32,6 +67,8 @@ export class DotAgent implements Agent {
         queue: new DotAgentQueue(db),
         workerConfigured: configured,
         now: Date.now,
+        stopCheck: createDotStopCheck,
+        assertPolicy: assertSupportedDotPolicy,
         wait: signal => sleep(1_000, undefined, { signal }),
     }) {}
 
@@ -47,21 +84,20 @@ export class DotAgent implements Agent {
         return selected;
     }
 
-    private async dispatch(request: WorkRequest, model: string, timeout = DEFAULT_TIMEOUT_MS): Promise<DotAgentWorkState> {
+    private async dispatch(request: WorkRequest, model: string, stop: DotStopCheck, timeout = DEFAULT_TIMEOUT_MS): Promise<DotAgentWorkState> {
         if (!this.config.enabled || !this.dependencies.workerConfigured(request.repository)) {
             throw new Error('No Dot worker is configured for this repository.');
         }
         const id = randomUUID();
         const signal = getExecutionOwnershipContext()?.signal;
         const expiresAt = this.dependencies.now() + Math.min(MAX_TIMEOUT_MS, Math.max(1000, timeout));
-        signal?.throwIfAborted();
+        await stop.check();
         await this.dependencies.queue.enqueue({ ...request, model: model.replace(/^dot-/, ''), id, expiresAt });
         let received = false;
         try {
             while (this.dependencies.now() < expiresAt) {
-                signal?.throwIfAborted();
+                await stop.check();
                 const run = await this.dependencies.queue.read(id);
-                signal?.throwIfAborted();
                 if (run?.result) {
                     received = true;
                     return run;
@@ -81,19 +117,21 @@ export class DotAgent implements Agent {
         const elapsed = () => this.dependencies.now() - startedAt;
         const { issueRef, taskId, prNumber, worktreePath, prompt, systemPrompt } = options;
         const repository = `${issueRef.repoOwner}/${issueRef.repoName}`.toLowerCase();
+        const stop = this.dependencies.stopCheck?.(taskId) ?? createDotStopCheck();
         try {
             if (options.executionMode === 'goal' || options.repositoryAccess === 'none' || options.toolPolicy) {
                 throw new Error('Dot does not support native goals or these restricted execution modes.');
             }
+            await this.dependencies.assertPolicy?.(worktreePath);
             assertCleanDotWorktree(worktreePath);
             const baseSha = worktreeRevision(worktreePath);
             const run = await this.dispatch({
                 repository, kind: 'execute', baseSha, prompt: systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt,
                 taskId, issueNumber: issueRef.number > 0 ? issueRef.number : undefined, prNumber,
-            }, model);
+            }, model, stop);
             const result = run.result!;
             const success = result.status === 'succeeded';
-            getExecutionOwnershipContext()?.signal.throwIfAborted();
+            await stop.check();
             if (worktreeRevision(worktreePath) !== baseSha) throw new Error('The ProPR worktree changed while Dot was working.');
             assertCleanDotWorktree(worktreePath);
             const modifiedFiles = success && result.patch ? applyDotWorktreePatch(worktreePath, baseSha, result.patch) : [];
@@ -101,32 +139,40 @@ export class DotAgent implements Agent {
             return { success, modifiedFiles, logs, summary: result.summary, modelUsed: model, executionTimeMs: elapsed(),
                 ...(success ? {} : { error: 'The Dot worker reported that it could not complete this task.' }) };
         } catch (error) {
+            if (error instanceof ExecutionAbortedError) throw error;
             return { success: false, modifiedFiles: [], logs: '', modelUsed: model, executionTimeMs: elapsed(),
                 error: error instanceof Error ? error.message : 'Dot task execution failed.' };
-        }
+        } finally { await stop.close(); }
     }
 
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
         const startedAt = this.dependencies.now();
         const model = this.model(options?.model);
         const elapsed = () => this.dependencies.now() - startedAt;
+        const stop = this.dependencies.stopCheck?.(options?.taskId) ?? createDotStopCheck();
         try {
             if (!options?.repository || options.allowReadOnlyCommands) {
                 throw new Error('Dot analysis requires an explicitly assigned repository and does not provide repository scout tools.');
             }
+            if (options.executionType === 'pr-review' && !options.repositoryRevision) {
+                throw new Error('Dot reviews require the exact pull request commit.');
+            }
+            await this.dependencies.assertPolicy?.();
             const run = await this.dispatch({
                 repository: options.repository.toLowerCase(), kind: 'analyze',
                 prompt: options.context ? `${options.context}\n\n${prompt}` : prompt, taskId: options.taskId,
                 issueNumber: options.taskNumber && options.taskNumber > 0 ? options.taskNumber : undefined,
                 prNumber: options.prNumber, responseFormat: options.responseFormat,
-                baseSha: options.readOnlyWorkspacePath ? worktreeRevision(options.readOnlyWorkspacePath) : undefined,
-            }, model, options.timeoutMs);
+                baseSha: options.repositoryRevision ?? (options.readOnlyWorkspacePath ? worktreeRevision(options.readOnlyWorkspacePath) : undefined),
+            }, model, stop, options.timeoutMs);
+            await stop.check();
             const result = run.result!;
             return { response: result.summary, success: result.status === 'succeeded', modelUsed: model, executionTimeMs: elapsed(),
                 ...(result.status === 'failed' ? { error: 'The Dot worker reported that it could not complete this analysis.' } : {}) };
         } catch (error) {
+            if (error instanceof ExecutionAbortedError) throw error;
             return { success: false, response: '', modelUsed: model, executionTimeMs: elapsed(),
                 error: error instanceof Error ? error.message : 'Dot analysis failed.' };
-        }
+        } finally { await stop.close(); }
     }
 }

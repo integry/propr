@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import { closeConnection } from '@propr/core';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
@@ -8,6 +9,8 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { validateGitHubToken } from '../authBearer.js';
 import { authenticateDotWorker, buildDotWorkerServer } from '../mcp/dotWorker.js';
+
+after(closeConnection);
 
 const token = `propr_dot_${'1'.repeat(64)}`;
 const worker = { id: 'dot-a', tokenSha256: createHash('sha256').update(token).digest('hex'),

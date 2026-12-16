@@ -13,6 +13,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { closeConnection as closeApiDatabase, DotAgentQueue } from '@propr/core';
 import { closeConnection as closeAgentDatabase } from '../../core/src/db/connection.js';
+import { ExecutionAbortedError } from '../../core/src/claude/docker/dockerExecutionOwnership.js';
 import { DotAgent } from '../../core/src/agents/impl/DotAgent.js';
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { buildDotWorkerServer } from '../mcp/dotWorker.js';
@@ -33,9 +34,11 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
   const queue = new DotAgentQueue(a);
   const repository = 'owner/notes';
   const model = 'dot-gpt-6.3-astra';
+  let stopped = false;
   const agent = new DotAgent({ id: 'dot-id', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',
     supportedModels: [model], defaultModel: model },
-  { queue, workerConfigured: repo => repo === repository, now: Date.now, wait: signal => sleep(10, undefined, { signal }) });
+  { queue, workerConfigured: repo => repo === repository, now: Date.now, wait: signal => sleep(10, undefined, { signal }),
+    stopCheck: () => ({ check: async () => { if (stopped) throw new ExecutionAbortedError(); }, close: async () => undefined }) });
   const app = express();
   app.post('/api/mcp', express.json(), async (req, res) => {
     const handler = createMcpHandler(() => buildDotWorkerServer(
@@ -91,13 +94,24 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
   assert.equal(git('rev-parse', 'HEAD').trim(), head);
   assert.equal(git('diff', '--cached'), '');
   assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Retry.' } })).accepted, false);
-  const analyzing = agent.analyze('Review the PR diff.', { repository, taskId: 'task-23', prNumber: 15, timeoutMs: 3000 });
+  const analyzing = agent.analyze('Review the PR diff.', { repository, taskId: 'task-23', prNumber: 15, executionType: 'pr-review', repositoryRevision: head, timeoutMs: 3000 });
   const readOnly = await claim();
   assert.equal(readOnly.kind, 'analyze');
   assert.equal(readOnly.prNumber, 15);
+  assert.equal(readOnly.baseSha, head);
   const readLease = { repository, id: readOnly.id, lease: readOnly.lease };
   assert.equal((await call('complete_dot_work', { ...readLease, result: { status: 'succeeded', summary: 'Not allowed.', patch } })).accepted, false);
   assert.equal((await call('complete_dot_work', { ...readLease, result: { status: 'succeeded', summary: 'No blockers.' } })).accepted, true);
   assert.equal((await analyzing).response, 'No blockers.');
+  git('restore', '--', 'notes.txt');
+  const pending = agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
+    prompt: 'Check the first line.', githubToken: 'test-never-forwarded', taskId: 'task-24' });
+  const rejected = assert.rejects(pending, ExecutionAbortedError);
+  const cancellable = await claim();
+  stopped = true;
+  await rejected;
+  const cancelledLease = { repository, id: cancellable.id, lease: cancellable.lease };
+  assert.equal((await call('complete_dot_work', { ...cancelledLease, result: { status: 'succeeded', summary: 'Too late.', patch } })).accepted, false);
+  assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Before\n');
   assert.equal(git('rev-parse', 'HEAD').trim(), head);
 });
