@@ -4,7 +4,8 @@ import { createHooklessGit, performConflictResolution } from '@propr/core';
 import type { WorkerStateManager, WorktreeInfo } from '@propr/core';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
 import { createAgentConflictResolver } from './mergeConflictAgentRunner.js';
-import { DotMergePublicationRefusedError, type PullRequestPublication } from './prPublication.js';
+import { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
+import type { PullRequestPublication } from './prPublication.js';
 
 export { isRebaseConflictPushError } from './prGitOperations.js';
 
@@ -62,16 +63,14 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         branchName,
         // The fetch of the moved branch runs with the installation token, like the merge-conflict job's.
         merge: { authToken: githubToken },
-        onMerged: async context => {
-            if (git) {
-                // Refuse to reintroduce the original PR head if it was withdrawn.
-                const original = publication.originalHeadSha;
-                const mergeBase = await git.raw(['--no-replace-objects', 'merge-base', original, context.baseCommit]);
-                if (mergeBase.trim() !== original || context.conflictedFiles.length === 0) throw new DotMergePublicationRefusedError();
-                pinnedDestination = context.baseCommit;
-            }
+        onMerged: git ? async context => {
+            // Refuse to reintroduce the original PR head if it was withdrawn.
+            const original = publication.originalHeadSha;
+            const mergeBase = await git.raw(['--no-replace-objects', 'merge-base', original, context.baseCommit]);
+            if (mergeBase.trim() !== original || context.conflictedFiles.length === 0) throw new DotMergePublicationRefusedError();
+            pinnedDestination = context.baseCommit;
             prepareConflicts(context);
-        },
+        } : undefined,
         resolveConflicts,
         author: AI_COMMIT_AUTHOR,
         commitMessage: ({ conflictedFiles }) => [

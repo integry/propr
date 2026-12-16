@@ -1,7 +1,8 @@
-import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations, getAuthenticatedOctokit, getRepoUrl, logger, pushPinnedMergeHead, salvageFailedPush } from '@propr/core';
+import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations, getAuthenticatedOctokit, getRepoUrl, logger, salvageFailedPush } from '@propr/core';
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
+import { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
 import { isGeneratedContinuationBranch, resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
     announceContinuation, continuationStatus, continuationTarget, ensurePRContinuation, findPRContinuation,
@@ -13,10 +14,7 @@ import { checkPullRequestHeadWritable, createPublicationBundle, restorePublicati
 /** Runs before a saved checkpoint is pushed; reject to keep it unpublished. */
 export type PublishGuard = () => Promise<void>;
 
-/** A Dot merge must not fall through to a normal push, continuation or salvage. */
-export class DotMergePublicationRefusedError extends Error {
-    constructor() { super('Dot merge publication refused: the original PR branch is no longer an eligible exact destination.'); }
-}
+export { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
 
 /** Identifies the task whose commits a failed final push must not lose. */
 export interface PublicationSalvage {
@@ -241,6 +239,7 @@ export class PullRequestPublication {
         const target = this.target;
         try {
             const { token } = await this.octokit.auth({ type: 'installation' }) as { token: string };
+            const { pushPinnedMergeHead } = await import('@propr/core');
             return await pushPinnedMergeHead(worktreePath, target.branchName, {
                 expectedRemoteHead, mergeHead, authToken: token,
                 repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),

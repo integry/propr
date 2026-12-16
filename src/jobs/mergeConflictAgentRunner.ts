@@ -2,8 +2,6 @@ import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 import {
     AgentRegistry,
-    bindDotMergeCarrier,
-    captureDotMergeSnapshot,
     TaskStates,
     createLogFiles,
     db,
@@ -11,10 +9,10 @@ import {
     performConflictResolution,
     recordLLMMetrics,
 } from '@propr/core';
-import type { ClaudeCodeResponse, ConflictResolverContext, JobResult, MergeBaseIntoBranchOptions, WorkerStateManager, WorktreeInfo } from '@propr/core';
+import type { ClaudeCodeResponse, ConflictResolverContext, DotMergeSnapshot, JobResult, MergeBaseIntoBranchOptions, WorkerStateManager, WorktreeInfo } from '@propr/core';
 import { createContainerIdCallbackForPR, createSessionIdCallbackForPR } from './prCommentJobHelpers.js';
 import type { PullRequestPublication } from './prPublication.js';
-import { DotMergePublicationRefusedError } from './prPublication.js';
+import { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
 import { recordPushSalvageEvent } from './pushSalvageTimeline.js';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
 import { agentResultToClaudeResponse, toClaudeResult } from './prCommentJobUtils.js';
@@ -160,15 +158,16 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
 
     const dot = agent.config.type === 'dot';
     if (dot && !options.dotSameRepository) throw new DotMergePublicationRefusedError();
-    let snapshot: ReturnType<typeof captureDotMergeSnapshot> | undefined;
+    const snapshotTools = dot ? await import('@propr/core') : undefined;
+    let snapshot: DotMergeSnapshot | undefined;
     const prepareConflicts = (context: ConflictResolverContext) => {
-        if (dot && context.conflictedFiles.length > 0) snapshot = captureDotMergeSnapshot(context);
+        if (snapshotTools && context.conflictedFiles.length > 0) snapshot = snapshotTools.captureDotMergeSnapshot(context);
     };
 
     const resolveConflicts = async ({ conflictedFiles, worktreePath }: ConflictResolverContext): Promise<ClaudeCodeResponse> => {
         if (dot && !snapshot) throw new Error('Dot requires text conflicts from a ProPR merge snapshot; use a local agent for clean-merge verification.');
         const resolvedPath = dot ? worktreePath : worktreeInfo.worktreePath;
-        const dotMergeCarrier = snapshot ? bindDotMergeCarrier(resolvedPath, snapshot) : undefined;
+        const dotMergeCarrier = snapshot && snapshotTools ? snapshotTools.bindDotMergeCarrier(resolvedPath, snapshot) : undefined;
         const prompt = dot ? '' : buildConflictResolutionPrompt({
             pullRequestNumber, baseBranch, headBranch, conflictedFiles, worktreeInfo, repoOwner, repoName,
         });
@@ -250,7 +249,7 @@ export async function handleMergeWithAgent(options: {
         // /merge semantics: an agent verifies clean merges too.
         resolveCleanMerges: true,
         onMerged: async context => {
-            prepareConflicts(context);
+            if (dot) prepareConflicts(context);
             await onMerged?.(context, dot);
         },
         resolveConflicts,
