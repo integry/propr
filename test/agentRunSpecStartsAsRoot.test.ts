@@ -31,12 +31,13 @@ import { FakeSprites } from './helpers/fakeSprites.ts';
 // spec, unlike every other agent's, did not start as root (#3853). Docker's bind transport
 // never checked, so the local tests passed. Every agent type's task spec is checked here.
 
+const LOCAL_AGENT_TYPES = AGENT_TYPES.filter(type => type !== 'dot');
 let root: string;
 const savedEnvironment = { ...process.env };
 
 before(() => {
     root = mkdtempSync(join(tmpdir(), 'propr-starts-as-root-'));
-    for (const type of AGENT_TYPES) mkdirSync(join(root, `${type}-config`));
+    for (const type of LOCAL_AGENT_TYPES) mkdirSync(join(root, `${type}-config`));
     writeFileSync(join(root, 'vibe-config', 'config.toml'), 'active_model = "m"');
     process.env.CLAUDE_JSON_PATH = join(root, 'claude.json');
     writeFileSync(process.env.CLAUDE_JSON_PATH, '{}');
@@ -83,13 +84,13 @@ const taskSpecs = {
         ...base, mistralApiKey: 'mistral-key', promptFilePath: join(root, 'prompt.txt'), runtimeHomePath: join(root, 'vibe-home'),
     })],
     pi: () => [buildPiRunSpec({ ...base, config: config('pi'), modelName: 'pi-anthropic/claude-sonnet-5-5' }, base.githubToken).spec],
-} satisfies Record<AgentType, () => AgentRunSpec[] | Promise<AgentRunSpec[]>>;
+} satisfies Record<Exclude<AgentType, 'dot'>, () => AgentRunSpec[] | Promise<AgentRunSpec[]>>;
 
-test('every agent type has a task spec case', () => {
-    assert.deepEqual(Object.keys(taskSpecs).sort(), [...AGENT_TYPES].sort());
+test('every local agent type has a task spec case', () => {
+    assert.deepEqual(Object.keys(taskSpecs).sort(), [...LOCAL_AGENT_TYPES].sort());
 });
 
-for (const type of AGENT_TYPES) {
+for (const type of LOCAL_AGENT_TYPES) {
     test(`${type}: the task spec starts as root and passes the clone workspace transport's root gate`, async () => {
         for (const spec of await taskSpecs[type]()) {
             assert.ok(cloneRunStartsAsRoot(spec.user), `${spec.name} starts as ${spec.user ?? 'the image user'}`);

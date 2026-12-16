@@ -92,7 +92,8 @@ export function buildAgentExecutionCapabilities(
 ): Omit<AgentExecutionCapabilities, 'flyBetaDismissed'> {
     const runtimes = registeredAgentRuntimes().map(kind => describeAgentExecutionRuntime(kind, environment, networkMode));
     const runtimeEnvironment = { [AGENT_RUNTIME_ENV]: defaultRuntime };
-    const agents = configs.map(config => {
+    const localConfigs = configs.filter(config => config.type !== 'dot');
+    const agents = localConfigs.map(config => {
         const runtime = selectedAgentRuntimeName(config, runtimeEnvironment);
         const descriptor = runtimes.find(item => item.runtime === runtime);
         const typeSupported = descriptor?.agentTypes.includes(config.type);
@@ -108,7 +109,7 @@ export function buildAgentExecutionCapabilities(
         if (typeSupported && descriptor?.cliVersion === 'image') result.cliVersionRefusal = flyCliVersionRefusal(config);
         return result;
     });
-    const activeRuntimes = [...new Set(agents.filter((_, index) => configs[index].enabled !== false).map(agent => agent.runtime))];
+    const activeRuntimes = [...new Set(agents.filter((_, index) => localConfigs[index].enabled !== false).map(agent => agent.runtime))];
     return {
         defaultRuntime,
         activeRuntimes: activeRuntimes.length ? activeRuntimes : [defaultRuntime],
