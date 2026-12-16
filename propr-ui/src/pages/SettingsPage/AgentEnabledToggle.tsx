@@ -10,6 +10,7 @@ const AgentEnabledToggle: React.FC<AgentEnabledToggleProps> = ({ checked, onChan
     <label className="relative inline-flex items-center cursor-pointer">
       <input
         type="checkbox"
+        aria-label="Enabled"
         checked={checked}
         onChange={event => onChange(event.target.checked)}
         className="sr-only peer"

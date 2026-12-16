@@ -10,8 +10,10 @@ import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
 import { createPollingGate } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
+import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
 
 type Octokit = {
+    request?: Parameters<typeof fetchConditionalCommentPages>[0]['request'];
     graphql?: Parameters<typeof pollPublishedIssueUpdates>[2]['github']['graphql'];
     paginate: <T>(endpoint: string, options: Record<string, unknown>) => Promise<T[]>;
 };
@@ -187,13 +189,13 @@ async function processPullRequestComments(
     }, 'Checking PR for comments');
 
     const [issueComments, reviewComments] = await Promise.all([
-        octokit.paginate<PRComment>('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+        fetchConditionalCommentPages<PRComment>(octokit, 'GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner,
             repo,
             issue_number: pr.number,
             per_page: 100
         }),
-        octokit.paginate<PRComment>('GET /repos/{owner}/{repo}/pulls/{pull_number}/comments', {
+        fetchConditionalCommentPages<PRComment>(octokit, 'GET /repos/{owner}/{repo}/pulls/{pull_number}/comments', {
             owner,
             repo,
             pull_number: pr.number,

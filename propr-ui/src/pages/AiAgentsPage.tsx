@@ -10,7 +10,8 @@ import {
   saveSyntheticAgents,
   AgentConfig
 } from '../api/proprApi';
-import AgentsListSection from './SettingsPage/AgentsListSection';
+import { AgentsList } from './SettingsPage/AgentsListSection';
+import { useAgentListEditor } from './SettingsPage/useAgentListEditor';
 import { useAgentHealth } from './SettingsPage/useAgentHealth';
 import { useCliVersionStates } from './SettingsPage/useCliVersionStates';
 import ChatPanel, { type AgentModelSelection } from '../components/AgentChat/ChatPanel';
@@ -240,6 +241,23 @@ const AiAgentsPage: React.FC = () => {
     setShowAddModal(false);
   }, []);
 
+  const desktopFocusRef = useRef<HTMLDivElement>(null);
+  const mobileFocusRef = useRef<HTMLButtonElement>(null);
+  const getEditorReturnFocus = useCallback(() => {
+    const mobileTarget = mobileFocusRef.current;
+    return mobileTarget?.getClientRects().length ? mobileTarget : desktopFocusRef.current;
+  }, []);
+  const directAgentEditor = useAgentListEditor({
+    agents,
+    saving: agentsSaving,
+    onSaveAgents: handleSaveAgents,
+    showAddModal,
+    onCloseAddModal: handleCloseModal,
+    readOnly: isDemoMode,
+    recheck: agentHealth.recheck,
+    getReturnFocusFallback: getEditorReturnFocus,
+  });
+
   const handleSelectModel = useCallback((agentId: string, modelId: string) => {
     const agent = agents.find(candidate => candidate.id === agentId);
     if (!agent?.enabled || !agent.supportedModels.includes(modelId)) return;
@@ -256,7 +274,7 @@ const AiAgentsPage: React.FC = () => {
         <button type="button" aria-pressed={configView === 'direct'} onClick={() => setConfigView('direct')} className={`touch-hit flex-1 rounded border border-transparent px-2 py-1.5 focus-visible:outline focus-visible:outline-teal-700 ${configView === 'direct' ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-white'}`}>Direct agents</button>
         <button type="button" aria-pressed={configView === 'synthetic'} onClick={() => setConfigView('synthetic')} className={`touch-hit flex-1 rounded border border-transparent px-2 py-1.5 focus-visible:outline focus-visible:outline-teal-700 ${configView === 'synthetic' ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-white'}`}>Synthetic Pools</button>
       </div>
-      {configView === 'direct' ? <AgentsListSection
+      {configView === 'direct' ? <AgentsList
         agents={agents}
         agentHealth={agentHealth}
         loading={agentsLoading}
@@ -265,8 +283,7 @@ const AiAgentsPage: React.FC = () => {
         success={agentsSuccess}
         warning={agentsWarning}
         onSaveAgents={handleSaveAgents}
-        showAddModal={showAddModal}
-        onCloseAddModal={handleCloseModal}
+        editor={directAgentEditor}
         onAddClick={handleAddAgentClick}
         onSelectModel={handleSelectModel}
         readOnly={isDemoMode}
@@ -326,6 +343,7 @@ const AiAgentsPage: React.FC = () => {
             Playground
           </button>
           <button
+            ref={mobileFocusRef}
             onClick={() => setMobileTab('config')}
             className={`flex-1 flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium transition-colors ${
               mobileTab === 'config'
@@ -372,7 +390,7 @@ const AiAgentsPage: React.FC = () => {
 
   // Desktop layout
   const renderDesktopLayout = () => (
-    <div className="hidden h-full md:block">
+    <div ref={desktopFocusRef} tabIndex={-1} role="region" aria-label="Coding agents workspace" className="hidden h-full md:block">
       <AiAgentsDesktopWorkspace
         addKind={configView === 'synthetic' ? 'pool' : 'agent'}
         addDisabled={addDisabled}
@@ -396,6 +414,7 @@ const AiAgentsPage: React.FC = () => {
     <>
       {renderMobileLayout()}
       {renderDesktopLayout()}
+      {directAgentEditor.dialogs}
     </>
   );
 };

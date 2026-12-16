@@ -36,17 +36,18 @@ interface AgentTypeSelectorProps {
 const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange, runtime }) => (
   <div>
     <span className="block text-gray-700 mb-1.5 font-medium text-sm">Agent type</span>
-    <div className="flex flex-wrap gap-1 bg-gray-100 rounded-full p-1 w-fit">
+    <div role="group" aria-label="Agent type" className="flex flex-wrap gap-1 rounded-lg bg-slate-100 p-1 w-fit">
       {AGENT_DISPLAY_ORDER.map(type => (
         <button
           key={type}
           type="button"
+          aria-pressed={value === type}
           onClick={() => onChange(type)}
           disabled={runtime && type !== 'dot' && !runtime.agentTypes.includes(type)}
           title={runtime && type !== 'dot' && !runtime.agentTypes.includes(type) ? `${runtimeLabel(runtime.runtime)} cannot run ${agentRuntimeLabel(type)}` : undefined}
-          className={`px-4 py-1.5 rounded-full text-sm font-medium capitalize transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
+          className={`px-3 py-1.5 rounded-md text-sm font-medium capitalize transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
             value === type
-              ? 'bg-white text-gray-900 shadow-sm'
+              ? 'bg-primary-50 text-primary-700 shadow-sm'
               : 'text-gray-600 hover:text-gray-900'
           }`}
         >
