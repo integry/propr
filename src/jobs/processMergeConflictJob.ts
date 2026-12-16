@@ -71,11 +71,12 @@ async function acquireMergeJobLock(
     return { acquired: true };
 }
 
-async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
+async function resolveModelForTask(correlatedLogger: Logger): Promise<{ modelName: string; dotDefault: boolean }> {
     try {
         const registry = AgentRegistry.getInstance();
         await registry.ensureInitialized();
-        return (await resolveDefaultAgentAndModel(registry, correlatedLogger)).resolvedModel;
+        const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
+        return { modelName: resolvedModel, dotDefault: registry.getAgentByAlias(resolvedAlias)?.config.type === 'dot' };
     } catch (error) {
         if (error instanceof NoDefaultModelConfiguredError) throw error;
         correlatedLogger.debug({ error: (error as Error).message }, 'Failed to resolve default agent model for merge task state');
@@ -84,7 +85,7 @@ async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
     if (!defaultModel) {
         throw new NoDefaultModelConfiguredError();
     }
-    return defaultModel;
+    return { modelName: defaultModel, dotDefault: false };
 }
 
 
@@ -344,7 +345,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
         onLockLost: () => correlatedLogger.warn({ lockKey }, 'Merge job PR lock was lost'),
     });
     try {
-        const modelName = await resolveModelForTask(correlatedLogger);
+        const { modelName, dotDefault } = await resolveModelForTask(correlatedLogger);
 
         try {
             await stateManager.createTaskStateIfAbsent(taskId, {
@@ -399,7 +400,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
             await ensureGitRepository(correlatedLogger);
 
             const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
-            ({ localRepoPath, worktreeInfo } = await publication.prepare(`pr-${pullRequestNumber}-merge-${timestamp}`));
+            ({ localRepoPath, worktreeInfo } = await publication.prepare(`pr-${pullRequestNumber}-merge-${timestamp}`, dotDefault ? { originalDirectOnly: true } : undefined));
             target = publication.target;
 
             // The merge commit replaces the current head, so its validation is obsolete.
@@ -413,8 +414,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
                 headRepository: `${target.repoOwner}/${target.repoName}`,
             }, 'Created worktree for merge conflict resolution');
 
-            const [mergeTarget, preparedWorktree] = [target, worktreeInfo];
-            const [mergePublication, mergeOctokit, mergeCommentId] = [publication, octokit, startingCommentId];
+            const [mergeTarget, preparedWorktree, mergePublication, mergeOctokit, mergeCommentId] = [target, worktreeInfo, publication, octokit, startingCommentId];
             const result = await runWithJobAgentCapacity(agentCapacity, () => handleMergeWithAgent({
                 mergeOptions: buildBaseMergeOptions({ target: mergeTarget, repoOwner, repoName, githubToken }),
                 onMerged: async ({ conflictedFiles, baseCommit }, dot) => {

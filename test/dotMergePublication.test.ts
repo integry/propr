@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { closeConnection, performConflictResolution, pushPinnedMergeHead } from '@propr/core';
+import { DotMergePublicationRefusedError, PullRequestPublication } from '../src/jobs/prPublication.js';
+
+after(closeConnection);
+
+const git = (root: string, ...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+test('Dot can only publish a two-parent fast-forward at the exact untouched remote head', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dot-pinned-push-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const repo = join(dir, 'repo');
+    const remote = join(dir, 'remote');
+    mkdirSync(repo); mkdirSync(remote);
+    git(remote, 'init', '--bare', '-b', 'feature');
+    git(repo, 'init', '-b', 'feature');
+    git(repo, 'remote', 'add', 'origin', remote);
+    git(repo, 'config', 'user.name', 'Fixture');
+    git(repo, 'config', 'user.email', 'fixture@example.com');
+    const commit = (name: string) => {
+        writeFileSync(join(repo, name), name);
+        git(repo, 'add', name);
+        git(repo, 'commit', '-m', name);
+        return git(repo, 'rev-parse', 'HEAD');
+    };
+    const ancestor = commit('ancestor');
+    git(repo, 'branch', 'other');
+    const expectedRemoteHead = commit('feature');
+    git(repo, 'push', 'origin', 'feature');
+    git(repo, 'checkout', 'other');
+    const secondParent = commit('other');
+    git(repo, 'checkout', 'feature');
+    git(repo, 'merge', 'other', '--no-edit');
+    const mergeHead = git(repo, 'rev-parse', 'HEAD');
+    // Simulate a withdrawal while the worker has its already verified lease inputs.
+    git(remote, 'update-ref', 'refs/heads/feature', ancestor);
+    await assert.rejects(pushPinnedMergeHead(repo, 'feature', { expectedRemoteHead, mergeHead }));
+    assert.equal(git(remote, 'rev-parse', 'refs/heads/feature'), ancestor);
+    // A missing destination must not be (re)created.
+    git(remote, 'update-ref', '-d', 'refs/heads/feature');
+    await assert.rejects(pushPinnedMergeHead(repo, 'feature', { expectedRemoteHead, mergeHead }));
+    assert.throws(() => git(remote, 'rev-parse', '--verify', 'refs/heads/feature'));
+    // A non-parent expected head is refused locally, even if it is an ancestor.
+    git(remote, 'update-ref', 'refs/heads/feature', ancestor);
+    await assert.rejects(pushPinnedMergeHead(repo, 'feature', { expectedRemoteHead: ancestor, mergeHead }), /would not fast-forward/);
+    git(remote, 'update-ref', 'refs/heads/feature', expectedRemoteHead);
+    assert.deepEqual(await pushPinnedMergeHead(repo, 'feature', { expectedRemoteHead, mergeHead }), { rebased: false, commitHash: mergeHead });
+    assert.equal(git(remote, 'rev-parse', 'refs/heads/feature'), mergeHead);
+    assert.deepEqual(git(remote, 'rev-list', '--parents', '-1', 'feature').split(' '), [mergeHead, expectedRemoteHead, secondParent]);
+
+    // The local worktree changed before the resolver: existing exact-head
+    // hook short-circuits before any merge fetch, snapshot or push.
+    const rejected = await performConflictResolution({
+        worktreePath: repo, expectedHeadSha: expectedRemoteHead, baseBranch: 'not-fetched', branchName: 'feature',
+        resolveConflicts: async () => assert.fail('resolver must not run'),
+        commitMessage: 'not committed', push: async () => assert.fail('publisher must not run'),
+    });
+    assert.deepEqual(rejected, { status: 'head_moved', previousHeadSha: mergeHead, expectedHeadSha: expectedRemoteHead });
+});
+
+test('a same-repository continuation target cannot launder a fork source into Dot eligibility', async () => {
+    const auth = { auth() { assert.fail('refusal must precede auth and all network access'); } } as never;
+    const ref = { repoOwner: 'owner', repoName: 'repo', pullRequestNumber: 23 };
+    const original = 'f'.repeat(40);
+    const source = {
+        head: { ref: 'branch', sha: original, repo: { full_name: 'contributor/repo' } },
+        base: { ref: 'main' }, title: 'Source', body: null, user: { login: 'contributor' },
+    };
+    const publication = new PullRequestPublication(auth, ref, source);
+    publication.continuation = {
+        repository: 'owner/repo', source_pr: 23, source_sha: original, base_branch: 'main',
+        branch_name: 'propr/continuation-pr-23', continuation_pr: 24,
+    } as NonNullable<PullRequestPublication['continuation']>;
+    assert.equal(publication.target.isFork, false);
+    assert.equal(publication.isOriginalSameRepository, false);
+    await assert.rejects(publication.pushPinnedDotMerge('/never-opened', original, 'a'.repeat(40)), DotMergePublicationRefusedError);
+    await assert.rejects(publication.prepare('never-prepared', { originalDirectOnly: true }), DotMergePublicationRefusedError);
+    const direct = new PullRequestPublication(auth, ref, { ...source, head: { ...source.head, repo: { full_name: 'owner/repo' } } });
+    assert.equal(direct.originalHeadSha, original);
+    assert.equal(direct.isOriginalSameRepository, true);
+    direct.continuation = publication.continuation;
+    assert.equal(direct.isOriginalSameRepository, false);
+});

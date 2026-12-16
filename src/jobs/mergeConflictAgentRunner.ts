@@ -14,6 +14,7 @@ import {
 import type { ClaudeCodeResponse, ConflictResolverContext, JobResult, MergeBaseIntoBranchOptions, WorkerStateManager, WorktreeInfo } from '@propr/core';
 import { createContainerIdCallbackForPR, createSessionIdCallbackForPR } from './prCommentJobHelpers.js';
 import type { PullRequestPublication } from './prPublication.js';
+import { DotMergePublicationRefusedError } from './prPublication.js';
 import { recordPushSalvageEvent } from './pushSalvageTimeline.js';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
 import { agentResultToClaudeResponse, toClaudeResult } from './prCommentJobUtils.js';
@@ -158,7 +159,7 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
     if (!agent) throw new Error(`Agent not found for alias: ${resolvedAlias}`);
 
     const dot = agent.config.type === 'dot';
-    if (dot && !options.dotSameRepository) throw new Error('Dot conflict resolution is restricted to same-repository pull requests.');
+    if (dot && !options.dotSameRepository) throw new DotMergePublicationRefusedError();
     let snapshot: ReturnType<typeof captureDotMergeSnapshot> | undefined;
     const prepareConflicts = (context: ConflictResolverContext) => {
         if (dot && context.conflictedFiles.length > 0) snapshot = captureDotMergeSnapshot(context);
@@ -235,12 +236,14 @@ export async function handleMergeWithAgent(options: {
     const branchName = publication.target.branchName;
 
     const { resolveConflicts, prepareConflicts, dot, resolvedModel } = await createAgentConflictResolver({
-        worktreeInfo, dotSameRepository: !publication.target.isFork, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
+        worktreeInfo, dotSameRepository: publication.isOriginalSameRepository, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
         githubToken: githubToken.token, stateManager, taskId, correlationId, correlatedLogger, redisClient,
     });
 
+    const expectedHeadSha = dot ? publication.originalHeadSha : undefined;
     const outcome = await performConflictResolution<ClaudeCodeResponse>({
         worktreePath: worktreeInfo.worktreePath,
+        expectedHeadSha,
         baseBranch,
         branchName,
         merge: mergeOptions,
@@ -259,12 +262,13 @@ export async function handleMergeWithAgent(options: {
         // A final fork rejection can be stricter than the dry-run preflight (for example,
         // when this merge introduces workflow commits). Preserve this exact HEAD and adopt
         // it into a ProPR-owned continuation rather than rerunning conflict resolution.
-        push: ({ worktreePath }) => publication.push(worktreePath, undefined, {
-            // Rebasing replays individual commits and can drop the merge commit that proves
-            // the fetched base was incorporated.
-            rebaseOnNonFastForward: false,
-            salvage: { taskId, onEvent: recordPushSalvageEvent(stateManager, taskId, correlatedLogger) },
-        }),
+        push: ({ worktreePath, headSha }) => expectedHeadSha
+            ? publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha)
+            : publication.push(worktreePath, undefined, {
+                // Rebasing replays individual commits and can drop the merge commit.
+                rebaseOnNonFastForward: false,
+                salvage: { taskId, onEvent: recordPushSalvageEvent(stateManager, taskId, correlatedLogger) },
+            }),
     });
 
     if (outcome.status === 'unresolved') {

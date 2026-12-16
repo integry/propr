@@ -59,3 +59,6 @@ Protected paths, binary content, symlinks, unsupported conflict types and clean
 merges that require an agent verification are left to local agents. ProPR
 rechecks the captured pins and exact clean temporary worktree, applies the
 accepted text, validates and creates its normal two-parent merge commit.
+A moved or deleted PR head, or a fork adopted into a continuation branch,
+cannot receive a Dot merge. Publication requires an ordinary fast-forward
+from the exact reviewed parent and refuses the update if the branch changed.
