@@ -5,10 +5,11 @@ import type { Logger } from 'pino';
 import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
 import type { Agent, AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
 import {
-    DOT_AGENT_PROMPT_MAX_BYTES, normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
+    normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
 } from '@propr/shared';
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
+import { fitDotReviewPrompt } from './dotReviewPromptBudget.js';
 import { buildReviewPromptWithinBudget, type ReviewPromptBudgetResult, type ReviewPromptOptions } from './reviewPromptBuilder.js';
 import { changesSinceReviewPromptInputs, type ChangesSinceLastReview } from './reviewSinceLastReviewText.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
@@ -205,6 +206,10 @@ async function analyzeAsAssigned({ assignment, registry, agent }: { assignment: 
     return assignment.routingSession ? assignment.routingSession.analyze(prompt, options) : agent.analyze(prompt, options);
 }
 
+function isStoppedDotReview(agent: Agent, error: unknown): boolean {
+    return agent.config.type === 'dot' && (error as Error).name === 'ExecutionAbortedError';
+}
+
 function propagatePinnedReviewError(assignment: ReviewAssignment, error: unknown) {
     if ((error as Error).name === 'UnavailableUltrafixPin' || (assignment.pin && (error as Error).name === 'UsageLimitError')) throw error;
 }
@@ -253,16 +258,7 @@ export async function runSingleReview(
                 workspacePath ? repositoryAccessSafetySuffix(workspacePath) : REVIEW_ANALYSIS_SAFETY_SUFFIX,
                 { preparedDiff: ctx.preparedDiff, ...sinceReview.budget, estimator },
             );
-            if (agent.config.type !== 'dot') return fit(ceiling.ceiling);
-            let limit = ceiling.ceiling;
-            for (let attempt = 0; attempt < 5; attempt += 1) {
-                const fitted = fit(limit);
-                const bytes = Buffer.byteLength(JSON.stringify(fitted.prompt));
-                if (bytes <= DOT_AGENT_PROMPT_MAX_BYTES) return fitted;
-                // Refit through the normal whole-file trimmer, preserving its omission evidence.
-                limit = Math.floor(Math.min(limit, fitted.estimatedTokens) * DOT_AGENT_PROMPT_MAX_BYTES / bytes * 0.9);
-            }
-            throw new Error('Review context exceeds the Dot handoff limit. Use a configured local reviewer or split the review.');
+            return agent.config.type === 'dot' ? fitDotReviewPrompt(fit, ceiling.ceiling) : fit(ceiling.ceiling);
         };
 
         const { promptResult, outcome, workspace } = await fitReviewerPrompt(agent, ctx, buildPrompt, { pullRequestNumber, agentAlias: executionAgentAlias });
@@ -362,7 +358,7 @@ export async function runSingleReview(
     } catch (reviewError) {
         propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;
-        if (agent.config.type === 'dot' && (reviewError as Error).name === 'ExecutionAbortedError') {
+        if (isStoppedDotReview(agent, reviewError)) {
             return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, error: errorMsg };
         }
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
