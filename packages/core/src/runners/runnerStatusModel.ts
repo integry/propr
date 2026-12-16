@@ -22,6 +22,8 @@ export interface EnrolledRow {
 export interface MachineRow {
     provisioning_id: string; runner: string; runner_id: string | null; machine_id: string | null; mode: 'host' | 'ephemeral'; state: RunnerMachine['state'];
     requested_at: number | string; joined_at: number | string | null; destroyed_at: number | string | null; last_error: string | null;
+    /** The provider settings the machine was started with (JSON). */
+    settings?: string | null;
 }
 
 export function iso(value: string | number | Date | null | undefined): string | null {

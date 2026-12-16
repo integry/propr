@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 399
-    documented: 159
+    total: 400
+    documented: 160
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -1362,6 +1362,66 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The runner is revoked, but its admission holders could not be fenced; code `RUNNER_FENCE_FAILED`. Revoke again to retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/settings:
+    put:
+      operationId: setProviderRunnerSettings
+      summary: Replace a provider-backed runner's settings
+      description: |-
+        Replaces the scaling limits and provider settings of a provider-backed runner (kind `plugin`), validated as adding the runner validates them; omitted scaling limits take their defaults and omitted provider settings are cleared. The runner keeps its id, so agents listing it need no change. Scaling limits apply at once; lowering `maxMachines` starts no new machine above it and destroys no busy one. Machines started with other provider settings (another server type or location) take no new runs, finish the ones they hold and are then retired; new machines use the new settings. A runner whose last machine could not be provisioned is tried again at once with new provider settings. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderRunnerSettingsRequest"
+      responses:
+        "200":
+          description: The runner, and whether anything changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderRunnerSettingsResult"
+        "400":
+          description: Invalid settings (`INVALID_RUNNER_SETTINGS`), or an attempt to change the plugin or provider.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A built-in runner (`RUNNER_BUILT_IN`), a runner that is not provider-backed (`RUNNER_NOT_PROVIDER_BACKED`), its provider plugin is not installed (`UNKNOWN_RUNNER_PROVIDER`), or the settings changed during the request (`RUNNER_SETTINGS_CONFLICT`; reload and retry).
           content:
             application/json:
               schema:
@@ -20425,6 +20485,57 @@ components:
         - runningWork
       additionalProperties: false
       description: Running and latest ProPR version, and the Fly self-update state.
+    ProviderRunnerSettingsRequest:
+      type: object
+      properties:
+        plugin:
+          description: "Must be the runner's plugin when given: the plugin and provider cannot be changed."
+          type: string
+        provider:
+          description: Must be the runner's provider when given.
+          type: string
+        settings:
+          description: The provider's settings, keys as in its manifest. Settings left out are cleared.
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties:
+            type:
+              - string
+              - number
+              - boolean
+        maxMachines:
+          type: integer
+          minimum: 1
+        minWarm:
+          type: integer
+          minimum: 0
+        runsPerMachine:
+          type: integer
+          minimum: 1
+        idleSeconds:
+          type: integer
+        joinTimeoutSeconds:
+          type: integer
+      required:
+        - maxMachines
+      additionalProperties: false
+      description: The full settings of a provider-backed runner, replacing its current ones; validated as on creation.
+    ProviderRunnerSettingsResult:
+      type: object
+      properties:
+        runner:
+          anyOf:
+            - $ref: "#/components/schemas/RunnerStatus"
+            - type: "null"
+        changed:
+          type: boolean
+          description: False when the settings were already these (nothing was saved or audited).
+      required:
+        - runner
+        - changed
+      additionalProperties: false
+      description: The runner after its settings were replaced.
     PullRequestReadiness:
       type: object
       properties:
@@ -21171,6 +21282,9 @@ components:
           type:
             - string
             - "null"
+        outdated:
+          description: "A live machine started with provider settings the runner no longer has: it takes no new runs and is retired once its runs end."
+          type: boolean
       required:
         - provisioningId
         - machineId

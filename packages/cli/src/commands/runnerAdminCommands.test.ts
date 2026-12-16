@@ -9,7 +9,8 @@ import type { ConfigManager } from "../config/index.js";
 import { createRunnerCommand } from "./runnerCommands.js";
 import {
   RUNNER_LIST_HEADERS, addRunnerAdminCommands, buildProviderRunnerRequest, buildRunnerRate, coerceSettingValue, formatRunnerRow, formatRunnerTable,
-  parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke, runRunnerToken,
+  buildProviderSettingsRequest, parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke,
+  runRunnerSet, runRunnerToken, type RunnerSetOptions,
 } from "./runnerAdminCommands.js";
 
 const NOW = Date.parse("2026-12-13T12:00:00.000Z");
@@ -102,6 +103,12 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
     const limit = (body as { limit: number | null }).limit;
     return { status: 200, body: { runner: runner({ id: "mac-mini", limits: { inferred: 3, inferredSource: "memory", operator: limit, effective: limit ?? 3 } }) } };
   }
+  if (request.method === "PUT" && url.endsWith("/settings")) {
+    const sent = body as { maxMachines: number; settings: Record<string, unknown> };
+    const unchanged = sent.settings.serverType === "cpx31" && sent.maxMachines === 3;
+    const machines = provider.machines.map(machine => machine.state === "destroyed" ? machine : { ...machine, outdated: true });
+    return { status: 200, body: { runner: { ...provider, machines }, changed: !unchanged } };
+  }
   if (request.method === "PUT" && url.endsWith("/rate")) return { status: 200, body: { runner: runner({ id: "mac-mini" }) } };
   if (request.method === "POST" && /\/(enable|disable)$/.test(url)) return { status: 200, body: { runner: runner({ id: "mac-mini", enabled: url.endsWith("/enable") }) } };
   if (request.method === "POST" && url.endsWith("/revoke")) return { status: 200, body: { runner: { id: "mac-mini", name: "Mac mini", kind: "remote", state: "revoked", labels: [], lastSeenAt: null, revokedAt: "2026-12-13T12:00:00.000Z" }, closedConnections: 1, fencedHolders: 2 } };
@@ -147,7 +154,7 @@ const deps = () => ({ client, now: () => NOW });
 test("the operator subcommands join run, join, status and install without clashing", () => {
   const command = addRunnerAdminCommands(createRunnerCommand());
   const names = command.commands.map(sub => sub.name());
-  for (const name of ["run", "join", "status", "install", "list", "add", "token", "limit", "rate", "enable", "disable", "revoke"]) assert.ok(names.includes(name), name);
+  for (const name of ["run", "join", "status", "install", "list", "add", "token", "set", "limit", "rate", "enable", "disable", "revoke"]) assert.ok(names.includes(name), name);
   assert.equal(new Set(names).size, names.length);
   assert.ok(command.commands.find(sub => sub.name() === "revoke")!.options.some(option => option.long === "--yes"));
   // `runnerCommands.ts` stays free of the API client: the agent image bundles it alone.
@@ -259,6 +266,51 @@ test("runner add --provider sends the provider body with coerced settings", asyn
   assert.throws(() => buildProviderRunnerRequest(undefined, { provider: "a/b", id: "x", maxMachines: "0" }), /--max-machines must be an integer of at least 1/);
   assert.throws(() => buildProviderRunnerRequest(undefined, { provider: "a/b", id: "x", maxMachines: "1", ssh: "u@h" }), /--ssh only apply to a remote runner/);
   assert.throws(() => buildProviderRunnerRequest(undefined, { provider: "a/b", id: "x", maxMachines: "1", setting: ["novalue"] }), /--setting must be key=value/);
+});
+
+test("runner set sends the runner's current settings with the flags applied, and says what happens to the old machines", async () => {
+  const { code, out, err } = await capture(() => runRunnerSet("hetzner", {
+    setting: ["serverType=cx32", "location=hel1"], maxMachines: "4", idleSeconds: "900",
+  }, deps()));
+  assert.deepEqual(err, []);
+  assert.equal(code, 0);
+  assert.deepEqual(requests.map(r => [`${r.method} ${r.url}`, r.body]), [
+    ["GET /api/admin/runners/status", undefined],
+    ["PUT /api/admin/runners/hetzner/settings", {
+      settings: { serverType: "cx32", location: "hel1" }, maxMachines: 4, minWarm: 1, runsPerMachine: 2, idleSeconds: 900, joinTimeoutSeconds: 300,
+    }],
+  ]);
+  assert.match(out[0], /^Runner hetzner settings saved: up to 4 machine\(s\), 1 warm, 2 run\(s\) per machine, idle 15m, join timeout 5m; serverType=cx32, location=hel1\.$/);
+  assert.match(out[1], /^1 machine\(s\) started with the previous settings take no new runs; each is retired once its runs end\./);
+});
+
+test("runner set --unset clears a provider setting; the same settings change nothing", async () => {
+  listed = [runner(), remote, { ...provider, provider: { ...provider.provider!, settings: { serverType: "cpx31", location: "fsn1" } } }];
+  let result = await capture(() => runRunnerSet("hetzner", { unset: ["location"] }, deps()));
+  assert.equal(result.code, 0);
+  assert.deepEqual((requests.at(-1)?.body as { settings: unknown }).settings, { serverType: "cpx31" });
+  assert.equal(result.out[0], "Runner hetzner: the settings are already these; nothing changed.");
+  result = await capture(() => runRunnerSet("hetzner", { unset: ["colour"] }, deps()));
+  assert.equal(result.code, 1);
+  assert.match(result.err[0], /--unset colour: runner hetzner has no provider setting 'colour'/);
+});
+
+test("runner set refuses built-in, remote and unknown runners and an empty change before sending anything", async () => {
+  const cases: Array<[string, RunnerSetOptions, RegExp]> = [
+    ["docker", { maxMachines: "2" }, /Runner docker is built in and configured from the environment/],
+    ["mac-mini", { maxMachines: "2" }, /Runner mac-mini is a remote runner: only a provider-backed runner has settings to edit\. Use 'propr runner limit' or 'propr runner rate'/],
+    ["hetzner", {}, /give at least one setting to change/],
+    ["hetzner", { maxMachines: "0" }, /--max-machines must be an integer of at least 1/],
+    ["hetzner", { setting: ["novalue"] }, /--setting must be key=value/],
+    ["nope", { maxMachines: "2" }, /No runner nope\. Run 'propr runner list'/],
+  ];
+  for (const [id, options, message] of cases) {
+    const result = await capture(() => runRunnerSet(id, options, deps()));
+    assert.equal(result.code, 1, id);
+    assert.match(result.err[0], message, id);
+  }
+  assert.ok(requests.every(r => r.method === "GET"), "nothing is changed");
+  assert.throws(() => buildProviderSettingsRequest(remote, { minWarm: "1" }), /remote runner/);
 });
 
 test("runner limit sends a number, or null for none, and rejects anything else", async () => {

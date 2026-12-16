@@ -2567,6 +2567,30 @@ export interface ProprUpdateStatus {
   } | null;
 }
 
+/** The full settings of a provider-backed runner, replacing its current ones; validated as on creation. */
+export interface ProviderRunnerSettingsRequest {
+  /** Must be the runner's plugin when given: the plugin and provider cannot be changed. */
+  plugin?: string;
+  /** Must be the runner's provider when given. */
+  provider?: string;
+  /** The provider's settings, keys as in its manifest. Settings left out are cleared. */
+  settings?: {
+    [key: string]: string | number | boolean;
+  };
+  maxMachines: number;
+  minWarm?: number;
+  runsPerMachine?: number;
+  idleSeconds?: number;
+  joinTimeoutSeconds?: number;
+}
+
+/** The runner after its settings were replaced. */
+export interface ProviderRunnerSettingsResult {
+  runner: RunnerStatus | null;
+  /** False when the settings were already these (nothing was saved or audited). */
+  changed: boolean;
+}
+
 /** Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state. */
 export interface PullRequestReadiness {
   repository: string;
@@ -2852,6 +2876,8 @@ export interface RunnerMachine {
   /** List-price cost so far at the runner's hourly rate; null when no rate is known. */
   costUsd: number | null;
   lastError: string | null;
+  /** A live machine started with provider settings the runner no longer has: it takes no new runs and is retired once its runs end. */
+  outdated?: boolean;
 }
 
 /** An installed plugin's runner provider an administrator can add a runner of. */

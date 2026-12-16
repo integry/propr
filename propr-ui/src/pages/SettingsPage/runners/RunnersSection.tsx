@@ -73,7 +73,7 @@ export function RunnersControls() {
       {runners.length > 0 && (
         <ul className="divide-y divide-slate-200 border-y border-slate-200" aria-label="Runners" data-testid="runners-list">
           {runners.map(runner => (
-            <RunnerRow key={runner.id} runner={runner} expanded={expanded === runner.id}
+            <RunnerRow key={runner.id} runner={runner} providerTypes={data?.providerTypes ?? []} expanded={expanded === runner.id}
               onToggle={() => setExpanded(current => (current === runner.id ? null : runner.id))}
               onChanged={replaceRunner} />
           ))}

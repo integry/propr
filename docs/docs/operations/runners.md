@@ -58,7 +58,7 @@ same kind to manage it.
 The agent editor lets you choose the runners an agent may use and order them.
 
 The page updates without a reload: runner state changes (connected,
-disconnected, revoked, limit changed, machine starting or destroyed), running
+disconnected, revoked, limit or settings changed, machine starting or destroyed), running
 and waiting counts and the CPU and memory load runners report arrive over the
 socket (`subscribe:runners`, event `runner:update`). Only roles that may see
 instance settings (`instance.manage_settings`) can join; load updates are
@@ -71,6 +71,7 @@ propr runner list [--json]
 propr runner add <name> [--id <id>] [--label <label>] [--ssh <user@host>]
 propr runner add <name> --provider <plugin>/<provider> --max-machines <n> [--setting key=value ...]
 propr runner token <id> [--expires-in <seconds>] [--ssh <user@host>]   # new join token for a runner not joined yet
+propr runner set <id> [--max-machines <n>] [--setting key=value ...] [--unset key ...]   # change a provider runner in place
 propr runner limit <id> <n|none>
 propr runner rate <id> --per-hour <usd> | --monthly <usd> | --clear
 propr runner enable <id>
@@ -82,8 +83,9 @@ Use the first column of `propr runner list` for `<id>`. If the definition
 `gpu` points to `mac-1`, `token gpu` and `revoke gpu` act on the enrolled
 machine `mac-1`, affecting every alias of that machine. The listed definition
 takes precedence over a same-named machine. An enrolled id that is not a
-definition id still works directly. Limit, rate, enable and disable apply to
-the definition itself.
+definition id still works directly. Limit, rate, settings, enable and disable
+apply to the definition itself. See
+[Change a provider runner's settings](./runner-operations.md#change-a-provider-runners-settings).
 
 `propr admission` adds a per-runner table; `propr status` (when the local stack
 is running) and `propr remote-status` add one row per runner with its health.

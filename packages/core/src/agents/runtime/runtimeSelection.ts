@@ -6,6 +6,16 @@ export const DEFAULT_AGENT_RUNTIME = 'docker';
 export const FLY_MACHINES_AGENT_RUNTIME = 'fly-machines';
 export const SPRITES_AGENT_RUNTIME = 'sprites';
 
+/**
+ * Runner kinds whose agents run away from the worker's Docker daemon: hosted sandboxes (Sprites,
+ * Fly Machines), enrolled runners (`remote`, `ephemeral`) and provider-backed machines (`plugin`).
+ * Status, health hints and discovery treat these alike; keep the next kind in this one list.
+ */
+export const OFF_WORKER_RUNNER_KINDS: ReadonlySet<string> = new Set([SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, 'remote', 'ephemeral', 'plugin']);
+
+/** Whether runner kind `kind` runs agents away from the worker's Docker daemon. */
+export const runsOffWorker = (kind: string | undefined): boolean => kind !== undefined && OFF_WORKER_RUNNER_KINDS.has(kind);
+
 let defaultDockerRuntimeReplaced = false;
 
 /**

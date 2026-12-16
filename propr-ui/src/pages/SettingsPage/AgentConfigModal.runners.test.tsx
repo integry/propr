@@ -25,7 +25,7 @@ const capabilities = {
 } as unknown as AgentExecutionCapabilities;
 vi.mock('../../hooks/useAgentExecutionCapabilities', () => ({ useAgentExecutionCapabilities: () => capabilities }));
 
-const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings'] } as CurrentUser;
+const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings', 'instance.manage_members'] } as CurrentUser;
 const agent: AgentConfig = {
   id: 'agent-1', type: 'claude', alias: 'claude', enabled: true, dockerImage: 'propr/agent:latest', configPath: '~/.claude',
   supportedModels: ['claude-opus-5-5'], defaultModel: 'claude-opus-5-5', runtime: ['mac-studio', 'docker'],

@@ -109,6 +109,7 @@ describe('runner routes', () => {
             'POST /api/admin/runners/provider',
             'PUT /api/admin/runners/:runnerId/limit',
             'PUT /api/admin/runners/:runnerId/rate',
+            'PUT /api/admin/runners/:runnerId/settings',
             'POST /api/admin/runners/:runnerId/enable',
             'POST /api/admin/runners/:runnerId/disable',
             'POST /api/admin/runners/:runnerId/test',

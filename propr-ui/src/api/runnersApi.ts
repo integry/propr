@@ -62,6 +62,8 @@ export interface RunnerMachine {
   ageSeconds: number;
   costUsd: number | null;
   lastError: string | null;
+  /** A live machine started with provider settings the runner no longer has: it takes no new runs and is retired once its runs end. */
+  outdated?: boolean;
 }
 
 export interface RunnerProviderInfo {
@@ -200,13 +202,24 @@ export interface AddProviderRunnerInput {
   limit?: number;
 }
 
+/** The full settings of a provider runner: they replace its current ones (the run limit and rate stay). */
+export interface ProviderRunnerSettingsInput {
+  /** Manifest settings, keys without the `provider.` prefix; settings left out are cleared. */
+  settings: Record<string, string | number | boolean>;
+  maxMachines: number;
+  minWarm?: number;
+  runsPerMachine?: number;
+  idleSeconds?: number;
+  joinTimeoutSeconds?: number;
+}
+
 /** Socket.IO: client → server to join and leave the runner room, and the server's update event. */
 export const RUNNER_SUBSCRIBE = 'subscribe:runners';
 export const RUNNER_UNSUBSCRIBE = 'unsubscribe:runners';
 export const RUNNER_UPDATE = 'runner:update';
 
 export const RUNNER_UPDATE_CHANGES = [
-  'connected', 'disconnected', 'revoked', 'enabled', 'disabled', 'limit_changed', 'rate_changed', 'created', 'removed',
+  'connected', 'disconnected', 'revoked', 'enabled', 'disabled', 'limit_changed', 'rate_changed', 'settings_changed', 'created', 'removed',
   'machine_starting', 'machine_ready', 'machine_destroyed', 'machine_failed', 'counts', 'load',
 ] as const;
 export type RunnerUpdateChange = typeof RUNNER_UPDATE_CHANGES[number];
@@ -279,6 +292,10 @@ export const addRemoteRunner = (input: AddRemoteRunnerInput) =>
 
 export const addProviderRunner = (input: AddProviderRunnerInput) =>
   send<{ runner: RunnerStatus | null }>(`${BASE()}/provider`, 'POST', input);
+
+/** Replace a provider runner's settings in place (same id); `changed` is false when they were already these. */
+export const setProviderRunnerSettings = (id: string, input: ProviderRunnerSettingsInput) =>
+  send<{ runner: RunnerStatus | null; changed: boolean }>(runnerPath(id, 'settings'), 'PUT', input);
 
 export const setRunnerLimit = (id: string, limit: number | null) =>
   send<{ runner: RunnerStatus | null }>(runnerPath(id, 'limit'), 'PUT', { limit });
