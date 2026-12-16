@@ -50,7 +50,7 @@ interface AgentConfigModalProps {
 function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, formData: AgentFormData, agent: AgentConfig | null) {
   const runtimeName = formData.runtime || runtimeData?.defaultRuntime;
   const runtime = runtimeData?.runtimes.find(item => item.runtime === runtimeName);
-  const typeUnsupported = !!runtime && !runtime.agentTypes.includes(formData.type);
+  const typeUnsupported = formData.type !== 'dot' && !!runtime && !runtime.agentTypes.includes(formData.type);
   const savedRuntime = runtimeData?.agents.find(item => item.id === agent?.id && item.runtime === runtimeName);
   const pinnedVersion = agent?.type === formData.type ? savedRuntime?.pinnedCliVersion : undefined;
   const cliRestriction = runtime?.cliVersion === 'pinned'
@@ -126,7 +126,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!cliRestriction) void loadVersionData(formData.type);
+    if (formData.type !== 'dot' && !cliRestriction) void loadVersionData(formData.type);
   }, [cliRestriction, formData.type, loadVersionData]);
 
   useEffect(() => {
@@ -169,10 +169,12 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => ({
       ...prev,
       type: newType,
+      enabled: newType === 'dot' ? false : prev.enabled,
+      runtime: newType === 'dot' ? undefined : prev.runtime,
       // Update alias to new default if it was the previous default alias (for new agents)
       alias: prev.alias === prevDefaults.defaultAlias ? defaults.defaultAlias : prev.alias,
       dockerImage: defaults.dockerImage, // Docker image is predefined and not editable
-      configPath: (
+      configPath: newType === 'dot' ? '' : (
         (!isEditing && usesManagedPath)
         || isManagedAgentConfigPath(prev.configPath)
       ) && isAgentLoginSupported(newType)
@@ -262,7 +264,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const isPiSetup = pi && !modelsOnly && (agent?.type !== 'pi' || agent.supportedModels.length === 0);
     const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isPiSetup);
     if (defaultModelError) newErrors.supportedModels = defaultModelError;
-    if (!isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
+    if (formData.type !== 'dot' && !isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
       newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
     }
     setErrors(newErrors);
@@ -323,11 +325,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
           {!modelsOnly && <>
-            <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
-              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+            {formData.type !== 'dot' && <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
+              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />}
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
-            <CliVersionSelector
+            {formData.type === 'dot' ? <p className="text-xs text-gray-600">Dot uses an external MCP worker. Configure a worker with repository access on the ProPR server before enabling this agent.</p> : <CliVersionSelector
               agentType={formData.type}
               restriction={cliRestriction}
               pinnedVersion={pinnedVersion}
@@ -339,7 +341,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               versionLoading={versionLoading}
               onVersionTypeChange={handleVersionTypeChange}
               onVersionChange={handleVersionChange}
-            />
+            />}
 
             {formData.type === 'vibe' && (
               <MistralApiKeyField
@@ -369,7 +371,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               </p>
             </div>
 
-            <AgentCredentialSetup
+            {formData.type !== 'dot' && <AgentCredentialSetup
               isEditing={isEditing}
               type={formData.type}
               configPath={formData.configPath}
@@ -377,9 +379,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               configPathError={errors.configPath}
               onCredentialSetupChange={handleCredentialSetupChange}
               onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
-            />
+            />}
 
-            {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
+            {formData.type !== 'dot' && showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
               <AgentPastedCredentials
                 type={formData.type}
                 agentId={storedCredentialAgentId(agent, formData.type)}

@@ -58,7 +58,7 @@ export function validateAgentFormData(
   } else if (formData.alias !== originalAlias && existingAliases.includes(formData.alias)) {
     errors.alias = 'This alias is already in use';
   }
-  if (!formData.configPath) errors.configPath = 'Config path is required';
+  if (formData.type !== 'dot' && !formData.configPath) errors.configPath = 'Config path is required';
   if (!allowEmptyModels && formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
   return errors;
 }
@@ -87,7 +87,8 @@ export function buildAgentConfig(formData: AgentFormData): AgentConfig {
     modelCustomLabels: Object.keys(modelCustomLabels).length > 0 ? modelCustomLabels : undefined,
     modelReasoningLevels: Object.keys(modelReasoningLevels).length > 0 ? modelReasoningLevels : undefined,
     envVars: Object.keys(envVars).length > 0 ? envVars : undefined,
-    cliVersionType,
+    cliVersionType: formData.type === 'dot' ? undefined : cliVersionType,
+    cliVersionResolved: formData.type === 'dot' ? undefined : formData.cliVersionResolved,
     cliVersion: cliVersionType === 'default' ? undefined : formData.cliVersion,
   };
 }

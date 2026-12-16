@@ -560,6 +560,7 @@ export const CONTAINER_CONFIG_PATHS: Record<AgentType, string> = {
     opencode: '/home/node/.config/opencode',
     vibe: '/home/node/.vibe',
     grok: '/home/node/.grok',
+    dot: '',
     pi: '/home/node/.pi/agent'
 };
 

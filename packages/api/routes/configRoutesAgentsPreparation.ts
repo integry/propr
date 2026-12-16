@@ -97,6 +97,10 @@ export async function prepareAgentsUpdate(
   for (const agent of normalizedAgents) {
     const processedAgent = { ...agent };
     const agentType = agent.type as AgentType;
+    if (agent.type === 'dot') {
+      processedAgents.push(processedAgent);
+      continue;
+    }
     if (!agent.enabled) {
       // Disabled agents do not affect the unified bundle. Preserve a previously
       // resolved version when available and avoid making unrelated settings
@@ -135,7 +139,8 @@ export async function prepareAgentsUpdate(
     processedAgents.push(processedAgent);
   }
 
-  const versionConflicts = findAgentCliVersionConflicts(processedAgents);
+  const localAgents = processedAgents.filter(agent => agent.type !== 'dot');
+  const versionConflicts = findAgentCliVersionConflicts(localAgents);
   if (versionConflicts.length > 0) {
     const details = versionConflicts
       .map(conflict => `${conflict.agentType} (${conflict.aliases.join(', ')}: ${conflict.versions.join(' vs ')})`)
@@ -146,12 +151,13 @@ export async function prepareAgentsUpdate(
     };
   }
 
+  if (localAgents.length === 0) return { processedAgents };
   try {
     const bundleImage = preparationDeps.generateAgentBundleImageTag(
-      getAgentCliVersionMatrix(processedAgents),
+      getAgentCliVersionMatrix(localAgents),
       preparationDeps.computeContentHash(),
     );
-    for (const agent of processedAgents) agent.dockerImage = bundleImage;
+    for (const agent of localAgents) agent.dockerImage = bundleImage;
   } catch (error) {
     console.error('Failed to derive managed agent image:', error);
     return {

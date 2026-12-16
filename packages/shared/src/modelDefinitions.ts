@@ -2,8 +2,8 @@
 // This file provides a single source of truth for model information
 // Both backend (packages/core) and frontend (propr-ui) import from this package
 
-export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok';
-export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok'];
+export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok' | 'dot';
+export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok', 'dot'];
 
 export interface ModelInfo {
   id: string;
@@ -186,8 +186,15 @@ export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-high', '4.6', '4.5'].map(ve
     contextWindow: '500K', maxTokens: 500000, openRouterId: `x-ai/${id}` };
 });
 
+// Dot's model id is distinct from the Codex CLI route. A worker selects the
+// actual OpenAI model; no provider pricing or CLI version is implied here.
+export const DOT_MODEL_ID = 'dot-gpt-6.3-astra';
+export const DOT_MODELS: ModelInfo[] = [
+  { id: DOT_MODEL_ID, name: 'GPT-6.3 Astra (Dot)', shortName: 'Astra (Dot)', shortAlias: 'astra', githubLabel: 'llm-dot-astra', contextWindow: '', maxTokens: 0, openRouterId: '' },
+];
+
 // All models combined
-export const ALL_MODELS: ModelInfo[] = [...CLAUDE_MODELS, ...CODEX_MODELS, ...ANTIGRAVITY_MODELS, ...OPENCODE_MODELS, ...VIBE_MODELS, ...PI_MODELS, ...GROK_MODELS];
+export const ALL_MODELS: ModelInfo[] = [...CLAUDE_MODELS, ...CODEX_MODELS, ...ANTIGRAVITY_MODELS, ...OPENCODE_MODELS, ...VIBE_MODELS, ...PI_MODELS, ...GROK_MODELS, ...DOT_MODELS];
 
 // Map of agent types to their models
 export const AGENT_MODELS: Record<AgentType, ModelInfo[]> = {
@@ -198,6 +205,7 @@ export const AGENT_MODELS: Record<AgentType, ModelInfo[]> = {
   vibe: VIBE_MODELS,
   grok: GROK_MODELS,
   pi: PI_MODELS,
+  dot: DOT_MODELS,
 };
 
 export const AGENT_DISPLAY: Record<AgentType, AgentDisplayInfo> = {
@@ -208,6 +216,7 @@ export const AGENT_DISPLAY: Record<AgentType, AgentDisplayInfo> = {
   vibe: { label: 'Vibe', order: 50 },
   grok: { label: 'Grok', order: 70 },
   pi: { label: 'Pi', order: 60 },
+  dot: { label: 'Dot', order: 80 },
 };
 
 export const AGENT_DISPLAY_ORDER: AgentType[] = (Object.keys(AGENT_DISPLAY) as AgentType[])
@@ -274,6 +283,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     npmPackage: 'mistral-vibe',
     defaultCliVersion: '3.2.3'
   },
+  dot: { dockerImage: '', configPath: '', defaultModels: [DOT_MODEL_ID], defaultAlias: 'dot', npmPackage: '', defaultCliVersion: '' },
   grok: {
     dockerImage: 'propr/agent:latest', configPath: '~/.grok',
     defaultModels: GROK_MODELS.map(m => m.id), defaultAlias: 'grok',
@@ -297,5 +307,6 @@ export const typeBadgeColors: Record<AgentType, string> = {
   opencode: 'bg-cyan-100 text-cyan-800 border-cyan-300',
   vibe: 'bg-red-100 text-red-700 border-red-400',  // Mistral Vibe brand orange-red (#FA500F)
   grok: 'bg-neutral-100 text-neutral-800 border-neutral-300',
+  dot: 'bg-blue-100 text-blue-800 border-blue-300',
   pi: 'bg-slate-100 text-slate-800 border-slate-300'
 };

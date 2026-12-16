@@ -35,7 +35,7 @@ export function readManagedAgentPin(env: NodeJS.ProcessEnv = process.env): Manag
  * image labels are verified against the same matrix before it is used.
  */
 export function managedAgentVersionDifferences(versions: AgentCliVersionMatrix): AgentType[] {
-    return AGENT_TYPES.filter(type => versions[type] !== AGENT_DEFAULT_VERSIONS[type]);
+    return AGENT_TYPES.filter(type => type !== 'dot' && versions[type] !== AGENT_DEFAULT_VERSIONS[type]);
 }
 
 /** The pin when it can serve this exact CLI matrix; null keeps the generated-bundle path. */

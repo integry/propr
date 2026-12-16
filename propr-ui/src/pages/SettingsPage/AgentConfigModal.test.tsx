@@ -21,6 +21,17 @@ vi.mock('../../api/proprApi', () => ({
 }));
 
 describe('AgentConfigModal', () => {
+  it('adds Dot as a disabled external worker, without CLI or credentials', () => {
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    fireEvent.click(screen.getByRole('button', { name: /^dot$/i }));
+    expect(screen.getByText(/Dot uses an external MCP worker/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'dot', alias: 'dot', enabled: false, configPath: '', dockerImage: '',
+      supportedModels: ['dot-gpt-6.3-astra'], cliVersionType: undefined, runtime: undefined,
+    }), { loginAfterSave: false });
+  });
   it('preserves distinct migrated effort labels when editing and saving an Antigravity agent', () => {
     const onSave = vi.fn();
     const labels = {

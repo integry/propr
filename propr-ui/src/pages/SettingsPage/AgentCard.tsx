@@ -377,9 +377,9 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
           </div>
         </div>
 
-        <code className="coding-agent-path min-w-0 truncate font-mono text-[11px] text-slate-500" title={agent.configPath}>
+        {agent.type === 'dot' ? <span className="coding-agent-path text-[11px] text-slate-500">External worker</span> : <code className="coding-agent-path min-w-0 truncate font-mono text-[11px] text-slate-500" title={agent.configPath}>
           {agent.configPath}
-        </code>
+        </code>}
         <div className="coding-agent-status min-w-0">
           <AgentHeaderStatus enabled={agent.enabled} health={health} />
         </div>
@@ -389,8 +389,8 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} onRecheck={onRecheck} readOnly={readOnly} />
       )}
 
-      <AgentRuntimeLabel runtime={executionRuntime} />
-      {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
+      {agent.type !== 'dot' && <AgentRuntimeLabel runtime={executionRuntime} />}
+      {agent.type !== 'dot' && agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
       {quickActions.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">

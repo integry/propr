@@ -67,7 +67,7 @@ export function describeAgentExecutionRuntime(
         reattach: capabilities.reattach,
         workspaceTransports,
         extensions: runtimeExtensionCapabilities(runtime),
-        agentTypes: sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES,
+        agentTypes: sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES.filter(type => type !== 'dot'),
         cliVersion: sprites ? 'pinned' : fly ? 'image' : 'selectable',
     };
 }
