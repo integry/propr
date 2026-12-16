@@ -8,6 +8,7 @@ import { parentExecutionMarker, parentScopeFromCommentJob, parentScopeFromIssueB
 
 const root = await mkdtemp(path.join(tmpdir(), 'followup-gate-'));
 process.env.DATA_DIR = root;
+process.env.GIT_CLONES_BASE_PATH = path.join(root, 'clones');
 process.env.DB_FILENAME = path.join(root, 'core.sqlite');
 process.env.NODE_ENV = 'test';
 
@@ -291,6 +292,8 @@ function prCommentEvent(body: string, author: GitHubUser | { id: number; login: 
         comment: { id: nextCommentId++, body, user: author },
         issue: { number: PR, labels: [{ name: 'AI' }] },
     });
+    // Polling skips edited commands, so a new comment must have identical timestamps.
+    event.comment.updated_at = event.comment.created_at;
     (event.issue as Record<string, unknown>).pull_request = { url: `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${PR}` };
     return event;
 }
@@ -695,7 +698,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         test(`one /review when a poll of ${repoSpelling} races its webhook`, async () => {
             const redis = createMockRedis();
             const event = prCommentEvent('/review', ALICE);
-            event.comment.updated_at = event.comment.created_at;
             // Deliver both copies before either can write the completed receipt.
             let release!: () => void;
             const bothRead = new Promise<void>(resolve => { release = resolve; });
@@ -721,7 +723,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
     test('an inline command, conversation command and distinct edits own separate claims and queue IDs', async () => {
         const redis = createMockRedis();
         const event = prCommentEvent('/review', ALICE);
-        event.comment.updated_at = event.comment.created_at;
         const inline = createWebhookPRReviewCommentCreatedEvent({
             comment: { id: event.comment.id, body: event.comment.body, user: ALICE }, pullRequest: { number: PR },
         });
@@ -740,7 +741,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
 
     test('a poll keeps the configured repository spelling in the job, not the dedup ID', async () => {
         const event = prCommentEvent('/review', ALICE);
-        event.comment.updated_at = event.comment.created_at;
         const owner = OWNER.toUpperCase();
         const repo = REPO.toUpperCase();
         await poll(createMockRedis(), [{ ...event.comment, user: ALICE }], `${owner}/${repo}`);
@@ -760,7 +760,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
                 const redis = createMockRedis();
                 const event = prCommentEvent(body, ALICE);
                 Object.assign(event.sender, ALICE);
-                event.comment.updated_at = event.comment.created_at;
                 const polled = [{ ...event.comment, user: ALICE }];
                 const webhook = () => processCommentEvent(event, 'issue_comment', 'command-parity', createConfig(redis));
                 const polling = () => poll(redis, polled);
@@ -831,7 +830,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         test(`${first} explains a mixed-case command once instead of merging or starting a prose job`, async () => {
             const redis = createMockRedis();
             const event = prCommentEvent('/Merge', ALICE);
-            event.comment.updated_at = event.comment.created_at;
             const polling = () => poll(redis, [{ ...event.comment, user: ALICE }]);
             const webhook = () => processCommentEvent(event, 'issue_comment', 'case-check', createConfig(redis));
             await (first === 'polling' ? polling() : webhook());
