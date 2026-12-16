@@ -10,6 +10,7 @@ import {
     MODEL_ALIASES,
     NoDefaultModelConfiguredError,
     findMatchingModel,
+    knownVibeModel,
     getAgentTypeFromModel,
     getDefaultModel,
     getModelShortName,
@@ -355,6 +356,20 @@ function resolveRegistryLabel(label: string, registry: AgentRegistry, requireMod
     const githubLabelMatch = resolveByGithubLabel(fullLabel, agents);
     if (githubLabelMatch) {
         return githubLabelMatch;
+    }
+
+    // Like a built-in GitHub label, a known Vibe account label pins the
+    // requested model even if deselected. Let the caller reject it rather
+    // than falling through to a shorter prefix or the account default.
+    for (const { config } of agents) {
+        if (config.type !== 'vibe' || !lowerLabel.startsWith(config.alias.toLowerCase() + '-')) continue;
+        const model = knownVibeModel(lowerLabel.slice(config.alias.length + 1));
+        if (!model) continue;
+        // An exact account name or a more specific account still owns its label.
+        const moreSpecific = agents.some(({ config: other }) =>
+            other.alias.length > config.alias.length && (other.alias.toLowerCase() === lowerLabel
+                || lowerLabel.startsWith(other.alias.toLowerCase() + '-')));
+        if (!moreSpecific) return { agentAlias: config.alias, model };
     }
 
     // Check generated "agentType-modelAlias" labels even when the configured

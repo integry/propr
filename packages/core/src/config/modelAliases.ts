@@ -386,11 +386,19 @@ function findAntigravityCompatibilityModel(lowerShort: string, config: AgentConf
     return isCompatibility && antigravitySupportedModel(config, compatibility) ? compatibility : null;
 }
 
+export function knownVibeModel(suffix: string): string | undefined {
+    const key = suffix.toLowerCase();
+    const current = currentVibeModel(key);
+    if (current !== key) return current;
+    return AGENT_MODELS.vibe.find(model => model.id === key || model.shortAlias === key)?.id;
+}
+
 function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = false): string | null {
     const lowerShort = shortName.toLowerCase();
     if (config.type === 'vibe') {
-        const successor = currentVibeModel(lowerShort);
-        if (successor !== lowerShort) return config.supportedModels.includes(successor) ? successor : null;
+        // A rolling alias must not partially match an older, still selected release.
+        const requested = knownVibeModel(lowerShort);
+        if (requested) return config.supportedModels.find(model => model.toLowerCase() === requested) ?? null;
     }
     if (config.type === 'antigravity') {
         const compatibility = findAntigravityCompatibilityModel(lowerShort, config);
