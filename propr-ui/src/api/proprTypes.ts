@@ -145,6 +145,7 @@ export interface MonitoredRepo {
   /** Whether Inbox and push notifications are generated for this repository. Missing values are on. */
   notificationsEnabled?: boolean;
   /** Repository-wide merge-conflict auto-resolve override; missing or null inherits the instance default. */
+  autoUpdateCleanBranches?: boolean | null;
   autoResolveMergeConflicts?: boolean | null;
   /** Whether ProPR assigns its finished pull requests. Missing values are off. */
   autoAssignPullRequests?: boolean;
@@ -239,6 +240,7 @@ export interface SystemSettings {
   auto_followup_score_threshold?: number;
   deprecated_settings?: Record<string, string>;
   usage_tips_enabled?: boolean;
+  clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts?: boolean;
   /** Only users assigned to a task may start follow-up work on it. */
   followup_requires_assignment?: boolean;

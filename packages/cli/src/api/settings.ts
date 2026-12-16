@@ -37,6 +37,9 @@ export const AGENT_RUN_USAGE_PAUSE_PERCENT_MAX = 100;
 /** Upper bound of `plan_unattended_max_issues`. Mirrors MAX_PLAN_UNATTENDED_MAX_ISSUES in @propr/core. */
 export const MAX_PLAN_UNATTENDED_MAX_ISSUES = 1000;
 
+const CLEAN_BRANCH_UPDATE_MODES = ["off", "failing_or_active", "all_open"] as const;
+type CleanBranchUpdateMode = typeof CLEAN_BRANCH_UPDATE_MODES[number];
+
 /**
  * System settings configuration object.
  * These settings control global system behavior. Includes the token-outlier alert settings (`token_outlier_*`), always present in responses.
@@ -94,6 +97,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts: boolean;
   /** Maximum automatic merge-conflict resolution attempts per PR within a rolling 24h window (1-50, default 3). */
   auto_resolve_merge_conflicts_max_attempts?: number;
+  clean_branch_update_mode?: CleanBranchUpdateMode;
   dashboard_summary_enabled: boolean;
   ultrafix_independent?: boolean;
   followup_requires_assignment: boolean;
@@ -306,6 +310,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
    */
   auto_resolve_merge_conflicts?: boolean;
   auto_resolve_merge_conflicts_max_attempts?: number;
+  clean_branch_update_mode?: CleanBranchUpdateMode;
   dashboard_summary_enabled?: boolean;
   ultrafix_independent?: boolean;
   followup_requires_assignment?: boolean;
@@ -458,6 +463,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "planner_generation_model",
   "auto_resolve_merge_conflicts",
   "auto_resolve_merge_conflicts_max_attempts",
+  "clean_branch_update_mode",
   "dashboard_summary_enabled",
   "ultrafix_independent",
   "followup_requires_assignment",
@@ -715,6 +721,13 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
         throw new Error(`Invalid value for ${key}: must be "true" or "false"`);
       }
       return lower === "true";
+    }
+    case "clean_branch_update_mode": {
+      const mode = value.trim().toLowerCase();
+      if (!CLEAN_BRANCH_UPDATE_MODES.some(option => option === mode)) {
+        throw new Error(`Invalid value for ${key}: must be one of: ${CLEAN_BRANCH_UPDATE_MODES.join(", ")}`);
+      }
+      return mode;
     }
     case "ultrafix_validation": {
       const mode = value.trim().toLowerCase();

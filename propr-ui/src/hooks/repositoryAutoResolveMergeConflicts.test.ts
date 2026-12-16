@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildRepositoriesForDisplay, defaultVisualPreview, updateRepositoryAutoResolveMergeConflicts, type ManagedRepo } from './repositoryVisualPreview';
+import { buildRepositoriesForDisplay, defaultVisualPreview, updateRepositoryBranchOverride, type ManagedRepo } from './repositoryVisualPreview';
 
 const repo = (id: string, name: string, autoResolveMergeConflicts?: boolean | null, baseBranch?: string): ManagedRepo => ({
   id, name, enabled: true, baseBranch, autoFollowupOnFailedCi: false, cancelCiDuringFollowup: false,
@@ -11,9 +11,9 @@ const repo = (id: string, name: string, autoResolveMergeConflicts?: boolean | nu
 describe('repository merge-conflict auto-resolve override', () => {
   it('is one value per repository across its branch entries', () => {
     const repos = [repo('a', 'integry/propr'), repo('b', 'Integry/Propr', undefined, 'next'), repo('c', 'integry/other', false)];
-    const always = updateRepositoryAutoResolveMergeConflicts(repos, 'b', true);
+    const always = updateRepositoryBranchOverride(repos, 'b', true);
     expect(always.map(entry => entry.autoResolveMergeConflicts)).toEqual([true, true, false]);
-    const inherit = updateRepositoryAutoResolveMergeConflicts(always, 'a', null);
+    const inherit = updateRepositoryBranchOverride(always, 'a', null);
     expect(inherit.map(entry => entry.autoResolveMergeConflicts)).toEqual([null, null, false]);
   });
 

@@ -267,6 +267,7 @@ async function saveNormalizedSettingsWithRollback({
 }: SaveSettingsRequest): Promise<SaveResponse> {
   const {
     auto_followup_score_threshold,
+    clean_branch_update_mode,
     auto_resolve_merge_conflicts,
     auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
@@ -310,6 +311,7 @@ async function saveNormalizedSettingsWithRollback({
 
   const extracted = await extractSettingSaves({
     auto_followup_score_threshold,
+    clean_branch_update_mode,
     auto_resolve_merge_conflicts,
     auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,

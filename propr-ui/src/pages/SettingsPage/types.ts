@@ -6,6 +6,7 @@ export interface Settings {
   planner_generation_model: string;
   default_agent_alias: string;
   usage_tips_enabled?: boolean;
+  clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;
   review_status_check_enabled: boolean;

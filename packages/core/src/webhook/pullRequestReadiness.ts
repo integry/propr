@@ -1,3 +1,4 @@
+import { inheritsCleanBranchReview } from './cleanBranchReview.js';
 /**
  * Read-only pull request readiness: one verdict, with a coded reason per gate,
  * from the same signals the auto-merge path evaluates (`processPRAutoMerge`).
@@ -15,7 +16,7 @@ import { evaluatePullRequestAutoMerge, type AutoMergeGateOctokit } from '../serv
 import type { AutoMergeReason } from '../workflow/autoMergePolicy.js';
 import logger from '../utils/logger.js';
 import {
-    getUltrafixLoopState, readActiveTasksForPR, readCiMergeReadiness, readLinkedIssueAutoMergeLabel,
+    getUltrafixStateRedis, getUltrafixLoopState, readActiveTasksForPR, readCiMergeReadiness, readLinkedIssueAutoMergeLabel,
     type ActivePRWork, type CiMergeClassification, type CiMergeReadiness, type PRAutoMergeInfo,
 } from './checkRunHelpers.js';
 import {
@@ -87,6 +88,7 @@ interface PullRequestFacts {
     head: string;
     headRef: string;
     base: string;
+    baseSha?: string;
     labels: string[];
     mergeable: boolean | null;
     mergeableState: string;
@@ -113,6 +115,7 @@ async function readPullRequest(octokit: ReadinessOctokit, owner: string, repo: s
         head: data.head.sha,
         headRef: data.head.ref,
         base: data.base.ref,
+        baseSha: data.base.sha,
         labels,
         mergeable: typeof data.mergeable === 'boolean' ? data.mergeable : null,
         mergeableState: typeof data.mergeable_state === 'string' ? data.mergeable_state : 'unknown',
@@ -268,11 +271,15 @@ export async function evaluatePullRequestReadiness(
     ]);
 
     const { review, scoresUnavailable } = reviewFacts(scores, ratingGoal, pr.head);
+    if (review && !review.matchesCurrentHead && pr.baseSha && !ultrafixState?.active && !ultrafixState?.unavailable) {
+        review.matchesCurrentHead = await inheritsCleanBranchReview(octokit, deps.observations ?? getUltrafixStateRedis(),
+            repository, prNumber, review.reviewedHead, pr.head, pr.baseSha);
+    }
     const prInfo = autoMergeInfo(pr, ultrafixState);
     // The review of the head comes from the scores already read, judged as the auto-merge path judges it.
     const readHeadReview = async () => {
         if (scores === null || ratingGoal === null) throw new Error('review scores are unavailable');
-        return headReviewVerdict(scores, pr.head, ratingGoal);
+        return headReviewVerdict(scores, review?.matchesCurrentHead && review.reviewedHead ? review.reviewedHead : pr.head, ratingGoal);
     };
     const eligibility = await evaluateAutoMergeEligibilityWithReason({
         owner, repoName: repo, prNumber, prInfo, log: quietLog, readLinkedIssueLabel, readHeadReview,
