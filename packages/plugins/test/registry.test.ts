@@ -80,10 +80,11 @@ test('released plugins are listed in registry order and an invalid manifest thro
   assert.throws(() => officialPlugins({ root: broken }), /example-pack\/manifest\.json: name:/);
 });
 
-test('every optionsFrom and subscription of an official plugin names an exported handler', async () => {
+test('every optionsFrom, connection check and subscription of an official plugin names an exported handler', async () => {
   for (const { manifest } of officialPlugins({ includeDevelopment: true })) {
     const named = [
       ...Object.values(manifest.settings.properties).flatMap(s => ((s.type === 'string' || s.type === 'object') && s.optionsFrom ? [s.optionsFrom] : [])),
+      ...manifest.connections.flatMap(c => (c.type === 'token' && c.check ? [c.check] : [])),
       ...manifest.contributes.subscriptions.map(s => s.handler),
     ];
     if (!named.length) continue;

@@ -194,3 +194,32 @@ test('the setting options list locations and server types from the API', async (
   assert.deepEqual(await handlers.locationOptions({ kind: 'setting_options', setting: 'location' }, ctx), { options: [{ value: 'fsn1', label: 'fsn1 (Falkenstein, DE)' }] });
   assert.deepEqual(await handlers.serverTypeOptions({ kind: 'setting_options', setting: 'serverType' }, ctx), { options: [{ value: 'cx32', label: 'cx32: 4 vCPU, 8 GB' }] });
 });
+
+const checkInput = { kind: 'connection_check', connection: 'api-token', runners: [] } as const;
+
+test('the API token declares a connection check that verifies it with one read-only request', async () => {
+  const [connection] = manifest.connections;
+  assert.equal(connection.type === 'token' && connection.check, 'checkConnection');
+  assert.equal(typeof handlers.checkConnection, 'function');
+  const { ctx, requests, respond } = kit();
+  respond(`${API}/servers?per_page=1`, { json: { servers: [] } });
+  const result = await handlers.checkConnection(checkInput, ctx);
+  assert.equal(result.status, 'verified');
+  assert.match(result.reason ?? '', /Read & Write access, which is confirmed when the first server is created/);
+  assert.deepEqual(requests.map(r => [r.init.method ?? 'GET', r.url, r.connection]), [['GET', `${API}/servers?per_page=1`, 'api-token']]);
+});
+
+test('the connection check refuses a token Hetzner rejects and leaves an unreachable or failing service unverified', async () => {
+  const { ctx, respond } = kit();
+  respond(`${API}/servers`, { status: 401, json: { error: { code: 'unauthorized', message: 'unable to authenticate' } } });
+  assert.deepEqual(await handlers.checkConnection(checkInput, ctx), {
+    status: 'refused', reason: 'Hetzner Cloud refused the API token (HTTP 401, unauthorized). Create a Read & Write API token in the project (Security, API tokens) and paste it whole.',
+  });
+  respond(`${API}/servers`, { status: 403, json: { error: { code: 'forbidden' } } });
+  assert.equal((await handlers.checkConnection(checkInput, ctx)).status, 'refused');
+  respond(`${API}/servers`, { status: 503, json: { error: { code: 'unavailable' } } });
+  assert.deepEqual(await handlers.checkConnection(checkInput, ctx), { status: 'unverified', reason: 'Hetzner Cloud answered HTTP 503 (unavailable)' });
+  // No scripted answer: the request fails as an unreachable service does.
+  const unreachable = kit();
+  assert.deepEqual(await handlers.checkConnection(checkInput, unreachable.ctx), { status: 'unverified', reason: 'Hetzner Cloud could not be reached: http_failed' });
+});

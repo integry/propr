@@ -18400,6 +18400,9 @@ components:
                           required:
                             description: "true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it."
                             type: boolean
+                          check:
+                            description: "A token connection the plugin verifies against its service when it is saved: the name of its check handler."
+                            type: string
                           authorization:
                             description: "How the plugin's handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`)."
                             type: string
@@ -18785,6 +18788,23 @@ components:
                     type: string
                   setAt:
                     type: number
+                  check:
+                    description: "For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored."
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        enum:
+                          - verified
+                          - unverified
+                      reason:
+                        type: string
+                      at:
+                        type: number
+                    required:
+                      - status
+                      - at
+                    additionalProperties: false
                 required:
                   - name
                   - type
@@ -19379,6 +19399,9 @@ components:
                       required:
                         description: "true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it."
                         type: boolean
+                      check:
+                        description: "A token connection the plugin verifies against its service when it is saved: the name of its check handler."
+                        type: string
                       authorization:
                         description: "How the plugin's handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`)."
                         type: string
@@ -19764,6 +19787,23 @@ components:
                 type: string
               setAt:
                 type: number
+              check:
+                description: "For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored."
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - verified
+                      - unverified
+                  reason:
+                    type: string
+                  at:
+                    type: number
+                required:
+                  - status
+                  - at
+                additionalProperties: false
             required:
               - name
               - type

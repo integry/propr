@@ -1,9 +1,9 @@
 import {
   PluginDeliveryError,
-  type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
+  type PluginConnectionCheckInput, type PluginConnectionCheckResult, type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
   type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
 } from '@propr/shared';
-import { ProviderApiError, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
+import { ProviderApiError, checkProviderToken, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
 
 /**
  * The Fly Machines API (https://docs.fly.io/machines/api/), through
@@ -202,6 +202,37 @@ export async function listMachines(input: PluginRunnerListInput, ctx: PluginCont
       state: machineState(machine.state),
     })),
   };
+}
+
+/** Apps a connection check looks at, at most: one request each. */
+const CHECK_APPS = 3;
+
+/**
+ * The connection check of the deploy token. A Fly deploy token belongs to one
+ * app, and the app is a runner setting, not a plugin setting: the check lists
+ * this plugin's Machines (read-only) in the app of each configured Fly Machine
+ * runner, up to three apps. A token Fly rejects for one of them (401 or 403)
+ * is refused. With no runner yet there is nothing to check the token against:
+ * Fly has no request that tells a deploy token is valid without naming its
+ * app, so the token is saved unverified and checked by the first run.
+ */
+export async function checkDeployToken(input: PluginConnectionCheckInput, ctx: PluginContext): Promise<PluginConnectionCheckResult> {
+  const apps = [...new Set(input.runners.map(runner => settingText(runner.settings, 'app')).filter(app => APP.test(app)))].slice(0, CHECK_APPS);
+  if (!apps.length) {
+    return { status: 'unverified', reason: 'Not checked yet: a Fly deploy token belongs to one app, and no Fly Machine runner names its app yet. It is checked when the first run starts a Machine.' };
+  }
+  const unverified: string[] = [];
+  for (const app of apps) {
+    const guidance = apps.length === 1
+      ? `Create one with fly tokens create deploy -a ${app} and paste it whole, FlyV1 included.`
+      : 'One deploy token covers one Fly app. Check the configured apps in Settings > Runners. Keep access to old apps until their runner machines are cleaned up.';
+    const result = await checkProviderToken(ctx, service, `${appUrl(app)}?metadata.propr-plugin=${PLUGIN_LABEL}`, (status, code) =>
+      `Fly.io refused the deploy token for app ${app} (HTTP ${status}${code ? `, ${code}` : ''}). ${guidance}`);
+    if (result.status === 'refused') return result;
+    if (result.status === 'unverified') unverified.push(/HTTP 404/.test(result.reason) ? `Fly.io has no app ${app} that this token can see: check the runner's Fly app` : `${app}: ${result.reason}`);
+  }
+  if (unverified.length) return { status: 'unverified', reason: unverified.join('; ') };
+  return { status: 'verified', reason: `The token can read the Machines of ${apps.join(', ')}.` };
 }
 
 /**

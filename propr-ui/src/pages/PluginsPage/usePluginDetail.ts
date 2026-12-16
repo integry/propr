@@ -10,9 +10,9 @@ const OAUTH_CHANNEL = 'propr-extension-oauth';
 /** Connect stays available when the redirect URI could not be read; the API then explains a refusal. */
 const UNKNOWN_REDIRECT = 'unknown';
 
-/** Where a refusal is shown: settings refusals go next to their fields, uninstall refusals in its confirmation. */
-type Area = 'general' | 'settings' | 'uninstall';
-const NO_ERRORS: Record<Area, string> = { general: '', settings: '', uninstall: '' };
+/** Where a refusal is shown: settings and connection refusals go next to their fields, uninstall refusals in its confirmation. */
+type Area = 'general' | 'settings' | 'uninstall' | 'connection';
+const NO_ERRORS: Record<Area, string> = { general: '', settings: '', uninstall: '', connection: '' };
 const message = (error: unknown) => (error instanceof Error ? error.message : 'Plugin operation unavailable.');
 
 /** The redirect URI of the extension OAuth sign-in, read only when the plugin has an OAuth connection. */
@@ -37,6 +37,8 @@ export function usePluginDetail(id: string) {
   const [busy, setBusy] = useState(false);
   const [oauthBusy, setOAuthBusy] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+  // The connection the latest secret save or clear was for: its refusal (a token the service rejected) is shown next to it.
+  const [secretTarget, setSecretTarget] = useState<string | null>(null);
   const current = useRef(id);
   current.current = id;
 
@@ -118,7 +120,13 @@ export function usePluginDetail(id: string) {
     connectOAuth, disconnectOAuth,
     install: (acknowledged: string[]) => run(() => installPlugin(id, acknowledged), 'Installed. Connect it, then enable it.'),
     approve: (acknowledged: string[]) => run(() => approvePlugin(id, acknowledged), 'Approved.'),
-    setSecret: (name: string, value: string | null) => run(() => setPluginConnection(id, name, value), value === null ? 'Connection cleared.' : 'Connection saved.'),
+    setSecret: (name: string, value: string | null) => {
+      if (mutating.current) return Promise.resolve(false);
+      setSecretTarget(name);
+      return run(() => setPluginConnection(id, name, value), value === null ? 'Connection cleared.' : 'Connection saved.', 'connection');
+    },
+    /** The refusal of the latest secret save or clear, with the connection it was for. */
+    secretError: errors.connection && secretTarget ? { name: secretTarget, message: errors.connection } : null,
     setSettings: (settings: Parameters<typeof setPluginSettings>[1]) => run(() => setPluginSettings(id, settings), 'Settings saved.', 'settings'),
     setRepositories: (repositories: string[]) => run(() => setPluginRepositories(id, repositories), 'Repository limit saved.'),
     setEnabled: (enabled: boolean) => run(() => setPluginEnabled(id, enabled), enabled ? 'Enabled.' : 'Disabled. Its settings and connections are kept.'),

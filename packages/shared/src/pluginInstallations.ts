@@ -35,7 +35,16 @@ export interface PluginConnectionStatus {
   required: boolean;
   /** Who set the value and when; for an `oauth` connection, who configured its pre-registered client. */
   setBy?: string; setAt?: number;
+  /** For a stored `token` whose manifest entry has a `check`: what the check said when it was saved. */
+  check?: PluginConnectionCheckState;
 }
+/**
+ * The outcome of the connection check of a stored token, at `at`: `verified`,
+ * or `unverified` with the reason (the service could not be reached, or there
+ * was nothing to check it against yet). A token the check refused is never
+ * stored. The reason never contains the token.
+ */
+export interface PluginConnectionCheckState { status: 'verified' | 'unverified'; reason?: string; at: number }
 
 /** The extension library route that lists and edits managed items. */
 export const PLUGIN_LIBRARY_HREF = '/api/instance/extensions/v1' as const;

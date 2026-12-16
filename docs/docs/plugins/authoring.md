@@ -123,7 +123,8 @@ It receives one input envelope, by `kind`: `event` (a
 [subscription](#events-and-payloads)), `webhook` (an
 [inbound webhook](#webhook-verification)), `command` (a `handler`
 [command](#commands)), `setting_options` (an [`optionsFrom`](#settings)
-setting) or `invoke`. It returns nothing or a small JSON result (16 KiB).
+setting), `connection_check` (a token connection's [`check`](#connection-checks))
+or `invoke`. It returns nothing or a small JSON result (16 KiB).
 `ctx` is the only way it touches anything:
 
 | `ctx` member | What it is |
@@ -294,6 +295,45 @@ error message is shown next to the field, so say what to do.
 Each needs a `label`, `help` that says exactly what to paste, and a `helpUrl`
 where to get it. Secrets are stored sealed, are never shown again and never
 reach a handler.
+
+### Connection checks
+
+A `token` connection can name a `check` handler, so a wrong token is caught
+when the administrator saves it instead of at the first real request:
+
+```json
+{ "type": "token", "name": "api-token", "label": "API token", "help": "…", "helpUrl": "https://…", "check": "checkConnection" }
+```
+
+```ts
+import { definePluginHandler, type PluginConnectionCheckInput, type PluginConnectionCheckResult } from '@propr/shared';
+
+export const checkConnection = definePluginHandler<PluginConnectionCheckInput, PluginConnectionCheckResult>(async (input, ctx) => {
+  const response = await ctx.http(input.connection)('https://api.example.com/v1/me');
+  if (response.status === 401 || response.status === 403) return { status: 'refused', reason: 'Example refused the token: create one with read access and paste it whole.' };
+  if (!response.ok) return { status: 'unverified', reason: `Example answered HTTP ${response.status}` };
+  return { status: 'verified' };
+});
+```
+
+ProPR runs it before storing the token, with the new value behind
+`ctx.http(<connection>)` (the handler never sees it, and it is redacted from
+the run's logs, errors and result). Make one cheap, read-only request. The
+handler runs whether or not the plugin is enabled, without `ctx.propr`
+permissions, for at most 10 seconds.
+
+| Return | What the administrator sees |
+| --- | --- |
+| `{ status: 'verified', reason? }` | The token is saved and shows **Verified** (with `reason` as a note). |
+| `{ status: 'refused', reason }` | The token is **not saved**; `reason` is shown next to the field. Return it only when the service clearly rejects the credential (HTTP 401 or 403), and say what to do. |
+| `{ status: 'unverified', reason }` | The token is saved and shows **Saved, not verified** with `reason`. Use it when the service cannot be reached or there is nothing to check against yet. |
+
+A check that throws or runs out of time counts as `unverified`: an outage
+never blocks saving a token. A runner provider plugin also receives
+`input.runners`, its configured runners with their provider settings, for a
+credential scoped to something a runner setting names (the Fly Machines
+plugin checks its deploy token against each runner's app). `checkProviderToken`
+in `packages/plugins/_shared/providerHttp.ts` implements the common case.
 
 ## Permissions
 
@@ -713,6 +753,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `connections[]{type=token}.secretUrl.pathPrefixes` | `string[]`; at least 1 entry; at most 8 entries; each at most 200 characters; each matches `^\/[A-Za-z0-9_.~/-]*$` | Paths the URL must start with, such as `/services/`. |
 | `connections[]{type=token}.authorization` | `string`; one of `bearer`, `raw`, `basic` | How `ctx.http` sends the token: `bearer` (`Authorization: Bearer <token>`, the default), `raw` (`Authorization: <token>`) or `basic` (the token is entered as `<user>:<secret>`). MCP servers always receive it as Bearer. |
 | `connections[]{type=token}.prefixes` | `string[]`; at least 1 entry; at most 8 entries; each not empty; each at most 40 characters; each matches `^[\x21-\x7e]+(?: [\x21-\x7e]*)?$` | Text the token must start with, such as `lin_api_`, or its own scheme with `raw`, such as `FlyV1 `: a mistyped or truncated token is refused as it is entered and when it is set. |
+| `connections[]{type=token}.check` | `string`; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | An exported handler (input kind `connection_check`) that verifies a new token against the service when an administrator saves it, with one cheap read-only request. A token the service rejects (it returns `refused`) is not saved and the reason is shown; one it cannot verify (`unverified`, an error or a timeout) is saved with a warning. |
 | `connections[]{type=signing_secret}.type` | `"signing_secret"`; **required** | Connection type: `oauth` (a sign-in), `token` (a pasted secret) or `signing_secret` (a shared secret that verifies inbound webhooks and signs outbound requests). |
 | `connections[]{type=signing_secret}.name` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | Name the manifest and `ctx.http(<name>)` use. Unique within the plugin. |
 | `connections[]{type=signing_secret}.label` | `string`; **required**; not empty; at most 100 characters | Label of the field on the Plugins page. |
@@ -956,6 +997,7 @@ Handler inputs (a `?` marks an optional field):
 | `command` | `kind`, `command`, `args`, `repository`, `number`, `target`, `actor`, `commentId`, `deliveryId`, `attempt` |
 | `invoke` | `kind`, `payload` |
 | `setting_options` | `kind`, `setting` |
+| `connection_check` | `kind`, `connection`, `runners` |
 | `runner_provision` | `kind`, `provider`, `mode`, `provisioningId`, `runner`, `settings`, `enrolmentToken`, `instanceUrl`, `environment`, `tags`, `attempt`, `bootstrap?` |
 | `runner_status` | `kind`, `provider`, `provisioningId`, `machineId`, `settings` |
 | `runner_destroy` | `kind`, `provider`, `provisioningId`, `machineId`, `settings`, `attempt` |
@@ -964,7 +1006,7 @@ Handler inputs (a `?` marks an optional field):
 
 `PluginSdkError` codes: `permission_denied`, `repository_not_allowed`, `not_found`, `invalid_input`, `host_not_allowed`, `insecure_url`, `private_address`, `connection_unavailable`, `response_too_large`, `http_failed`, `state_limit`, `unavailable`.
 
-Runtime exports of the SDK module: `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
+Runtime exports of the SDK module: `PLUGIN_CONNECTION_CHECK_REASON_CHARS`, `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`, `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginConnectionCheckResult`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
 
 Limits:
 
@@ -976,6 +1018,7 @@ Limits:
 | `ctx.log` | 200 lines per run, 2000 characters per message, 4 KiB of fields |
 | `ctx.propr` text | titles 256 characters, bodies 65536, 20 labels of 50, 100 events per `listEvents` |
 | Inbound webhooks | bodies 256 KiB, `respond` answers 4 KiB, delivery ids 200 characters, Slack timestamps within 300 s |
+| Connection check run time | 10 s |
 | `optionsFrom` choices | 250 options, values 500 characters, labels 200 |
 | `PluginDeliveryError` `retryAfterMs` | 1 s to 6 h |
 

@@ -1884,6 +1884,8 @@ export interface PluginDetailResponse {
         };
         /** true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it. */
         required?: boolean;
+        /** A token connection the plugin verifies against its service when it is saved: the name of its check handler. */
+        check?: string;
         /** How the plugin's handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`). */
         authorization?: "bearer" | "raw" | "basic";
         [key: string]: unknown;
@@ -2003,6 +2005,12 @@ export interface PluginDetailResponse {
       /** Who set the value; for an `oauth` connection, who configured its pre-registered client. */
       setBy?: string;
       setAt?: number;
+      /** For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored. */
+      check?: {
+        status: "verified" | "unverified";
+        reason?: string;
+        at: number;
+      };
     }>;
     /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
     needsApproval: boolean;
@@ -2208,6 +2216,8 @@ export interface PluginView {
       };
       /** true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it. */
       required?: boolean;
+      /** A token connection the plugin verifies against its service when it is saved: the name of its check handler. */
+      check?: string;
       /** How the plugin's handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`). */
       authorization?: "bearer" | "raw" | "basic";
       [key: string]: unknown;
@@ -2327,6 +2337,12 @@ export interface PluginView {
     /** Who set the value; for an `oauth` connection, who configured its pre-registered client. */
     setBy?: string;
     setAt?: number;
+    /** For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored. */
+    check?: {
+      status: "verified" | "unverified";
+      reason?: string;
+      at: number;
+    };
   }>;
   /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
   needsApproval: boolean;
