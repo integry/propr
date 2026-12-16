@@ -52,6 +52,7 @@ export interface InstanceSpritesResponse {
   count: number;
   busy: number;
   version?: 1 | 2;
+  versionUnavailable?: true;
   capacity?: { poolSize: number; maxPoolSize: number; workerConcurrency: number };
   sprites: Array<{ name: string; status: string | null; createdAt: string | null }>;
 }
@@ -94,12 +95,19 @@ export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
     try {
       const current = await describe();
       if (!current.configured) { res.json(current); return; }
+      // A broken version setting must not hide verified inventory or imply a default.
       try {
-        const version = await (deps.versions ?? await import('@propr/core')).loadSpriteVersion();
-        res.json({ ...current, version, capacity: await capacity() });
+        current.version = await (deps.versions ?? await import('@propr/core')).loadSpriteVersion();
+      } catch {
+        current.versionUnavailable = true;
+      }
+      try {
+        current.capacity = await capacity();
       } catch {
         res.status(503).json({ error: 'Could not read the Sprite runtime settings. Try again.', code: 'SPRITES_SETTINGS_UNAVAILABLE' });
+        return;
       }
+      res.json(current);
     } catch (error) {
       sendFailure(res, error, LIST_FAILED);
     }

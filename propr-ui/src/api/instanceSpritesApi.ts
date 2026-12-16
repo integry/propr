@@ -8,6 +8,7 @@ export interface InstanceSprites {
   busy: number;
   capacity?: SpriteCapacity;
   version?: 1 | 2;
+  versionUnavailable?: true;
   sprites: Array<{ name: string; status: string | null; createdAt: string | null }>;
 }
 

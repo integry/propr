@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const PREFIX = 'propr-a21b1d274add47ba-';
 
-async function mockApi(page: Page) {
+async function mockApi(page: Page, { versionUnavailable = false } = {}) {
   const removals: unknown[] = [];
   const capacity = { poolSize: 2, maxPoolSize: 2, workerConcurrency: 2 };
   let version = 1;
@@ -46,7 +46,8 @@ async function mockApi(page: Page) {
       '/api/instance/catalog': { agents: [], repositories: [] },
       '/api/notifications/config': { push: { configured: false, vapidPublicKey: null } },
       '/api/notifications/unread-count': { unreadCount: 0 },
-      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity, version },
+      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity,
+        ...(versionUnavailable ? { versionUnavailable: true } : { version }) },
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 503, json: { error: 'Unavailable in isolated UI fixture' } });
   });
@@ -126,5 +127,46 @@ test('Settings → Agent runtime saves the Sprites version without removing Spri
   await expect(select).toHaveCount(1);
   await expect(select).toHaveValue('1');
   await expect(section.getByRole('spinbutton', { name: 'Task pool size' })).toHaveValue('2');
+  expect(removals).toEqual([]);
+});
+
+test('An unreadable Sprites version does not hide inventory or suggest a default', async ({ page }) => {
+  const removals = await mockApi(page, { versionUnavailable: true });
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  await expect(section.getByRole('alert')).toHaveText('Could not read the Sprites version. Refresh to try again.');
+  await expect(section.getByRole('combobox', { name: 'Sprites version' })).toHaveCount(0);
+  await expect(section.getByText(/Currently using Sprites/)).toHaveCount(0);
+  await expect(section.getByText(`${PREFIX}7f3c9e2a`)).toBeVisible();
+  await section.getByRole('button', { name: 'Remove all Sprites of this instance' }).click();
+  await expect(page.getByRole('dialog', { name: 'Remove 1 Sprite?' })).toBeVisible();
+  expect(removals).toEqual([]);
+});
+
+test('A failed Sprites version save keeps the draft for retry without changing the current version', async ({ page }) => {
+  const removals = await mockApi(page);
+  const error = 'Could not save the Sprites version. Try again.';
+  await page.route('**/api/admin/sprites/version', route => {
+    expect(route.request().method()).toBe('PUT');
+    expect(route.request().postDataJSON()).toEqual({ version: 2 });
+    return route.fulfill({ status: 503, json: { error, code: 'SPRITES_SETTINGS_UNAVAILABLE' } });
+  }, { times: 1 });
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  const select = section.getByRole('combobox', { name: 'Sprites version' });
+  const save = section.getByRole('button', { name: 'Save version' });
+  await select.selectOption('2');
+  await save.click();
+  await expect(section.getByRole('alert')).toHaveText(error);
+  await expect(section.getByText(/Currently using Sprites 1/)).toBeVisible();
+  await expect(select).toHaveValue('2');
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
+  await expect(section.getByText(/Currently using Sprites 2/)).toBeVisible();
+  await expect(section.getByRole('alert')).toHaveCount(0);
+  await expect(save).toBeDisabled();
   expect(removals).toEqual([]);
 });

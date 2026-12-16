@@ -187,6 +187,7 @@ function InstanceSpritesControls() {
 
   const state = headerState(sprites, error);
   const busy = loading || removing || savingVersion;
+  const { version, versionUnavailable, capacity } = sprites ?? {};
 
   return (
     <SettingsSection
@@ -195,9 +196,10 @@ function InstanceSpritesControls() {
       status={<SettingsStatus tone={state.tone} role="status">{state.label}</SettingsStatus>}
     >
       <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="instance-sprites">
-        {sprites?.version && <SpriteVersionForm key={`version-${sprites.version}`} version={sprites.version} disabled={busy}
-          saving={savingVersion} onSave={saveVersion} />}
-        {sprites?.capacity && <SpriteCapacityForm key={`capacity-${sprites.capacity.poolSize}`} capacity={sprites.capacity} onSave={saveCapacity} />}
+        {versionUnavailable
+          ? <p role="alert" className="text-red-700">Could not read the Sprites version. Refresh to try again.</p>
+          : version && <SpriteVersionForm key={`version-${version}`} version={version} disabled={busy} saving={savingVersion} onSave={saveVersion} />}
+        {capacity && <SpriteCapacityForm key={`capacity-${capacity.poolSize}`} capacity={capacity} onSave={saveCapacity} />}
         {sprites && <SpritesDetails sprites={sprites} />}
         {error && <p role="alert" className="text-red-700">{error}</p>}
         {message && <p role="status" className="text-emerald-700">{message}</p>}

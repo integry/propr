@@ -835,7 +835,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "503":
-          description: The agent pool activity or Sprite settings could not be read.
+          description: The agent pool activity or Sprite capacity could not be read.
           content:
             application/json:
               schema:
@@ -15885,6 +15885,10 @@ components:
               const: 1
             - type: number
               const: 2
+        versionUnavailable:
+          description: The version could not be read. `version` is omitted; do not assume Sprites 1.
+          type: boolean
+          const: true
         capacity:
           $ref: "#/components/schemas/SpriteCapacity"
         sprites:

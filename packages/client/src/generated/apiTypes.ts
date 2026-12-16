@@ -1269,6 +1269,8 @@ export interface InstanceSprites {
   /** Pool Sprites running an agent or being provisioned; these block removal. */
   busy: number;
   version?: 1 | 2;
+  /** The version could not be read. `version` is omitted; do not assume Sprites 1. */
+  versionUnavailable?: true;
   capacity?: SpriteCapacity;
   sprites: Array<{
     /** Starts with the instance prefix `propr-<marker>-`. */

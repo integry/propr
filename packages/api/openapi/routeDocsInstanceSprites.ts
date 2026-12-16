@@ -24,6 +24,7 @@ export const InstanceSprites = component('InstanceSprites', z.object({
   count: z.number().int(),
   busy: z.number().int().describe('Pool Sprites running an agent or being provisioned; these block removal.'),
   version: version.optional(),
+  versionUnavailable: z.literal(true).optional().describe('The version could not be read. `version` is omitted; do not assume Sprites 1.'),
   capacity: SpriteCapacity.optional(),
   sprites: z.array(InstanceSprite),
 }), 'The Sprites this instance created, from the Sprites organization of its token.');
@@ -47,7 +48,7 @@ export const INSTANCE_SPRITES_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       200: { description: 'The instance\'s Sprites; `configured: false` without a Sprites token.', schema: InstanceSprites },
       502: { description: 'The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.' },
-      503: { description: 'The agent pool activity or Sprite settings could not be read.' },
+      503: { description: 'The agent pool activity or Sprite capacity could not be read.' },
     },
   },
   'PUT /api/admin/sprites/version': {

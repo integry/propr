@@ -3,21 +3,48 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 
 const token = process.env.PROPR_SPRITES_LIVE_TOKEN;
+if (token) {
+    let closeConnection: (() => Promise<void>) | undefined;
+    before(async () => {
+        process.env.SPRITES_CLIENT_SIGNALS ??= '0';
+        const { DB_FILENAME, DATA_DIR, NODE_ENV } = process.env;
+        // The test connection always opens propr.test.sqlite, even if DB_FILENAME names another file.
+        assert.ok(NODE_ENV !== 'test' || !DB_FILENAME || path.basename(DB_FILENAME) === 'propr.test.sqlite',
+            'NODE_ENV=test only reads propr.test.sqlite. Use NODE_ENV=development to read the selected canary DB_FILENAME.');
+        const filename = DB_FILENAME || (DATA_DIR && path.join(DATA_DIR, NODE_ENV === 'test' ? 'propr.test.sqlite' : 'propr.sqlite'));
+        assert.ok(filename && fs.statSync(filename, { throwIfNoEntry: false })?.isFile(),
+            'Set DB_FILENAME or DATA_DIR for an existing, migrated, isolated canary database.');
+        ({ closeConnection } = await import('../packages/core/src/db/connection.ts'));
+    });
+    after(() => closeConnection?.());
+
+    // Both tests create a billable Sprite before handing it to the pool. Check the same
+    // settings as the pool before each creation, without migrating or overriding them.
+    beforeEach(async t => {
+        const { loadSpriteVersion } = await import('../packages/core/src/agents/runtime/sprites/spritesVersion.ts');
+        const { loadAcceptedRemoteAgentRuntimePackages } = await import('../packages/core/src/agents/runtime/agentRuntimeRemotePackages.ts');
+        try {
+            const version = await loadSpriteVersion();
+            await loadAcceptedRemoteAgentRuntimePackages('sprites');
+            t.diagnostic(`Canary instance selected Sprites ${version}`);
+        } catch (cause) {
+            throw new Error('Cannot read the Sprites version or runtime packages. Point DB_FILENAME or DATA_DIR at a migrated, isolated canary instance.', { cause });
+        }
+    });
+}
+
 test('real Sprite provisions all pinned CLIs, captures a Chromium preview and encodes H.264 with ffmpeg as node and restores between clone runs', {
     skip: !token && 'set PROPR_SPRITES_LIVE_TOKEN', timeout: 30 * 60_000,
 }, async t => {
-    process.env.SPRITES_CLIENT_SIGNALS ??= '0';
     const { SpritesClient } = await import('@fly/sprites');
     const { SpritesRuntime } = await import('../packages/core/src/agents/runtime/spritesRuntime.ts');
     const { readSpritesCliPins } = await import('../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts');
     const { AgentRunSpecBuilder, agentRunNetwork } = await import('../packages/core/src/agents/runtime/agentRunSpec.ts');
     const { buildAgentRunRepoSetup } = await import('../packages/core/src/claude/docker/repoSetupWrapper.ts');
     const { WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR } = await import('../packages/core/src/git/workspaceTransportScript.ts');
-    const { closeConnection } = await import('../packages/core/src/db/connection.ts');
-    t.after(closeConnection);
     const api = new SpritesClient(token!);
     const sprite = await api.createSprite('propr-test-' + randomUUID());
     t.after(() => api.deleteSprite(sprite.name));
@@ -116,15 +143,12 @@ JS
 test('real Sprite reaches a worker-local ProPR API over the SSH reverse forward, streaming included', {
     skip: !token && 'set PROPR_SPRITES_LIVE_TOKEN', timeout: 30 * 60_000,
 }, async t => {
-    process.env.SPRITES_CLIENT_SIGNALS ??= '0';
     const http = await import('node:http');
     const { SpritesClient } = await import('@fly/sprites');
     const { SpritesRuntime } = await import('../packages/core/src/agents/runtime/spritesRuntime.ts');
     const { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } = await import('../packages/core/src/agents/runtime/agentRunSpec.ts');
     const { planAgentRunMcpTransport } = await import('../packages/core/src/agents/runtime/agentRunMcpTransport.ts');
     const { WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR } = await import('../packages/core/src/git/workspaceTransportScript.ts');
-    const { closeConnection } = await import('../packages/core/src/db/connection.ts');
-    t.after(closeConnection);
     // The "internal API": reachable only from this machine, never from the internet.
     const grantToken = 'propr_mcp_live_' + randomUUID();
     const api = http.createServer((req, res) => {

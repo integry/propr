@@ -107,15 +107,26 @@ describe('instance Sprites admin routes', () => {
     assert.equal((await call(harness({ token: null }).routes.updateVersion, { version: 2 })).status, 409);
   });
 
-  test('setting failures neither report a default nor disclose the token', async () => {
-    const h = harness();
+  test('an unreadable version preserves verified inventory and the removal fence without implying a default', async () => {
+    const h = harness({ reserve: async () => ({ busy: 1 }) });
     h.versions.loadSpriteVersion = h.versions.saveSpriteVersion = async () => { throw new Error('private-token'); };
-    for (const handler of [h.routes.getSprites, h.routes.updateVersion]) {
-      const { status, json } = await call(handler, { version: 2 });
-      assert.equal(status, 503);
-      assert.equal(json.version, undefined);
-      assert.doesNotMatch(JSON.stringify(json), /private-token/);
-    }
+    const { status, json } = await call(h.routes.getSprites);
+    assert.equal(status, 200);
+    assert.equal(json.versionUnavailable, true);
+    assert.ok(!('version' in json));
+    assert.equal(json.busy, 0);
+    assert.equal(json.count, 2);
+    assert.ok(json.capacity);
+    assert.doesNotMatch(JSON.stringify(json), /private-token/);
+    const save = await call(h.routes.updateVersion, { version: 2 });
+    assert.equal(save.status, 503);
+    assert.equal(save.json.version, undefined);
+    assert.doesNotMatch(JSON.stringify(save.json), /private-token/);
+    const removal = await call(h.routes.removeSprites, { count: json.count });
+    assert.equal(removal.status, 409);
+    assert.equal(removal.json.code, 'SPRITES_BUSY');
+    assert.deepEqual(h.removal.reserved, [[`${PREFIX}aaa`, `${PREFIX}bbb`]]);
+    assert.deepEqual(h.calls.deleted, []);
   });
 
   test('shows defaults, saves a live pool override, and keeps a slot for login', async () => {
