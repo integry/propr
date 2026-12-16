@@ -24,35 +24,38 @@ function authRequiredTitle({ credentials, error }: AgentHealthResult): string {
 const AGY_ERROR_MARKER = /(?:^|\s)AGY_ERROR(?::\s*|\s+|$)/;
 const RATE_LIMIT_PREFIX = /^(?:Analysis failed:\s*)?(?:error:\s*)?/i;
 const GENERIC_RATE_LIMIT = /^(?:analysis failed|rate limit exceeded|resource_exhausted(?: \(code 429\))?|http 429)[.!]?$/i;
-const RETRY_GUIDANCE = /(?:^|[.!?]\s+)((?:please )?(?:(?:try again|retry) (?:in|after|at)|(?:antigravity quota )?resets (?:in|after|at))\s+(?:[^.!?\n]|\.(?=\d))+[.!?]?)/i;
+const RETRY_GUIDANCE = /(?:^|[.!?:;,]\s*|\n[ \t]*)((?:please )?(?:(?:try again|retry) (?:in|after|at)|(?:antigravity quota )?resets (?:in|after|at))\s+(?:[^.!?\n]|\.(?=\d))+[.!?]?)/i;
 
 function safeAntigravityMessage(value: unknown): string {
   if (typeof value !== 'string' || value.length > 1000) return '';
+  const message = value.replace(/\r\n/g, '\n');
   // Only surface readable prose, not nested envelopes or operational IDs.
-  if (/[{}[\]\u0000-\u0008\u000b-\u001f\u007f]|\bAGY_ERROR\b|\berror[_ -]?id\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(value)) return '';
-  return value.trim().replace(RATE_LIMIT_PREFIX, '');
+  if (/[{}[\]\u0000-\u0008\u000b-\u001f\u007f]|\bAGY_ERROR\b|\b(?:error|request)[_ -]?id\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(message)) return '';
+  return message.trim().replace(RATE_LIMIT_PREFIX, '');
 }
 
 function antigravityDiagnosticMessage(payload: string): string {
   const text = payload.trim();
   if (text.length > 8192) return '';
   if (!text.startsWith('{')) return safeAntigravityMessage(text);
+  let envelope: unknown;
   try {
-    let envelope: unknown;
-    try {
-      envelope = JSON.parse(text);
-    } catch {
-      // Health checks clip errors at 2,000 characters. Recover only a complete
-      // top-level short_error by validating the JSON prefix through its value.
-      const field = /"short_error"\s*:\s*"(?:[^"\\]|\\.)*"\s*(?=,|$)/.exec(text);
-      if (!field) return '';
-      envelope = JSON.parse(text.slice(0, field.index + field[0].length) + '}');
-    }
-    return envelope && typeof envelope === 'object' && 'short_error' in envelope
-      ? safeAntigravityMessage(envelope.short_error) : '';
+    envelope = JSON.parse(text);
   } catch {
-    return '';
+    // Health checks clip errors at 2,000 characters. Only a complete top-level
+    // short_error allows the JSON prefix to close with a single brace.
+    const fields = /"short_error"\s*:\s*"(?:[^"\\]|\\.)*"\s*(?=,|$)/g;
+    for (const field of text.matchAll(fields)) {
+      try {
+        envelope = JSON.parse(text.slice(0, field.index + field[0].length) + '}');
+        break;
+      } catch {
+        // A nested match may precede the actual top-level field.
+      }
+    }
   }
+  return envelope && typeof envelope === 'object' && 'short_error' in envelope
+    ? safeAntigravityMessage(envelope.short_error) : '';
 }
 
 function simplifyAntigravityQuota(message: string): string {
