@@ -276,7 +276,7 @@ describe('AgentConfigModal', () => {
     const table = screen.getByRole('table', { name: 'Supported models' });
     const row = () => within(table).getByRole('rowheader', { name: /Historical Codex Variant/i }).closest('tr')!;
     const radio = () => within(row()).getByRole('radio');
-    const selectAll = () => fireEvent.click(screen.getByRole('button', { name: 'Select all', exact: true }));
+    const selectAll = () => fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
     const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
 
     selectAll();
