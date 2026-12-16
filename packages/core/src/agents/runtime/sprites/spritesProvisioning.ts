@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type SpriteInventory, spriteGone } from './spritesInventory.js';
 import logger from '../../../utils/logger.js';
-import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
+import type { Sprite, SpritesClient } from '@fly/sprites';
 import { readSpritesCliPins, spriteSetupUploads, type SpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
@@ -16,6 +16,8 @@ import { startupStep } from '../startupStep.js';
 import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIndex.js';
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
+import { createCleanCheckpoint, restoreCleanCheckpoint } from './spritesCheckpoint.js';
+import { privateDirectoryV2, stopV2, verifySprites2 } from './spritesV2.js';
 import { reportSpriteSetupOutput } from './spritesSetupOutput.js';
 
 export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, type SpritesCliPins };
@@ -27,18 +29,9 @@ class SpriteCreateCapacityError extends Error {}
 function isSpriteCreateCapacityError(error: unknown) {
     const response = error as { statusCode?: number; errorCode?: string; message?: string };
     return response?.statusCode !== undefined && response.statusCode >= 400 && response.statusCode < 500
-        && (response.errorCode === 'concurrent_sprite_limit_exceeded'
+        && (response.errorCode === 'concurrent_sprite_limit_exceeded' || response.errorCode === 'org_limit_exceeded'
             || /max[ _-]sprites|sprite (?:capacity|limit) (?:reached|exceeded)/i.test(
                 [response.errorCode, response.message].join(' ')));
-}
-
-async function complete(stream: AsyncIterable<StreamMessage>) {
-    let finished = false;
-    for await (const message of stream) {
-        if (message.type === 'error') throw new Error(message.error || message.data || 'Sprite checkpoint operation failed');
-        finished = message.type === 'complete';
-    }
-    if (!finished) throw new Error('Sprite checkpoint operation ended before completion');
 }
 
 export class SpritePool {
@@ -53,7 +46,7 @@ export class SpritePool {
     private readonly replacements: Array<{ work: Promise<Slot>; packagesDigest: string; key: string }> = [];
     private get closed() { return this.shutdown.signal.aborted; }
     constructor(private readonly client: SpriteClient, private readonly inventory?: SpriteInventory,
-        private readonly loadPackages: SpritePackageSource = async () => []) {
+        private readonly loadPackages: SpritePackageSource = async () => [], readonly version: 1 | 2 = 1) {
         inventory?.start(async () => {
             // Another worker is waiting at the cap: yield the least recently used idle Sprite.
             const idle = this.idle.shift();
@@ -93,9 +86,10 @@ export class SpritePool {
         logger.info({ sprite: sprite.name }, 'Worker created Sprite');
         try {
             const step = <T>(operation: () => Promise<T>) => startupStep(signal, operation);
+            if (this.version === 2) await step(() => verifySprites2(sprite, signal));
             const fs = sprite.filesystem();
             const dir = '/var/tmp/propr-setup';
-            await step(() => fs.mkdir(dir, { mode: 0o700 }));
+            await step(() => this.version === 2 ? privateDirectoryV2(sprite, dir, signal) : fs.mkdir(dir, { mode: 0o700 }));
             for (const [file, source] of spriteSetupUploads()) {
                 await step(() => fs.writeFile(dir + '/' + file, readFileSync(source)));
             }
@@ -107,14 +101,12 @@ export class SpritePool {
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.
             const packageServerInstallMs = await installSpritePackageServers({ sprite, dir, install: servers, step, signal });
-            await step(() => fs.rm(dir, { recursive: true }));
-            const comment = 'propr clean setup';
-            await step(async () => complete(await sprite.createCheckpoint(comment)));
-            const checkpoint = (await step(() => sprite.listCheckpoints())).find(cp => cp.comment === comment && cp.id !== 'Current');
-            if (!checkpoint) throw new Error('Missing clean Sprite checkpoint');
+            if (this.version === 2) await step(() => sprite.execFile('sudo', ['-n', 'rm', '-r', '--', dir], { cwd: '/', signal, timeout: 30_000 }));
+            else await step(() => fs.rm(dir, { recursive: true }));
+            const checkpoint = await createCleanCheckpoint(sprite, this.version, signal);
             const restoring = Date.now();
-            await step(async () => complete(await sprite.restoreCheckpoint(checkpoint.id)));
-            return { sprite, lease: this.inventory?.signal(name), checkpoint: checkpoint.id, ...provisionedPackages(packages, packageInstallMs, servers, packageServerInstallMs),
+            await restoreCleanCheckpoint(sprite, this.version, checkpoint, signal);
+            return { sprite, lease: this.inventory?.signal(name), checkpoint, ...provisionedPackages(packages, packageInstallMs, servers, packageServerInstallMs),
                 provisioningMs: restoring - started, restoreMs: Date.now() - restoring };
         } catch (cause) {
             const stderr = cause instanceof Error && 'stderr' in cause ? String(cause.stderr).slice(-4096).trim() : '';
@@ -406,13 +398,16 @@ export class SpritePool {
         let restoreMs: number;
         try {
             // Stop descendants that outlived the launcher, including detached processes.
-            await restart(sprite, signal);
+            await restart(sprite, signal, this.version);
             signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
-            step = 'wipe /tmp';
-            await startupStep(signal, () => sprite.execFile('sudo', ['-n', 'find', '/tmp', '-xdev', '-mindepth', '1', '-delete'], { cwd: '/', signal, timeout: 60_000 }));
+            // Only Sprites 1 has a separate /tmp disk outside the checkpoint.
+            if (this.version === 1) {
+                step = 'wipe /tmp';
+                await startupStep(signal, () => sprite.execFile('sudo', ['-n', 'find', '/tmp', '-xdev', '-mindepth', '1', '-delete'], { cwd: '/', signal, timeout: 60_000 }));
+            }
             step = 'restore checkpoint';
             const restoring = Date.now();
-            await startupStep(signal, async () => complete(await sprite.restoreCheckpoint(checkpoint)));
+            await restoreCleanCheckpoint(sprite, this.version, checkpoint, signal);
             restoreMs = Date.now() - restoring;
             if (restricted) {
                 step = 'clear network policy';
@@ -431,7 +426,7 @@ export class SpritePool {
     }
 }
 
-async function restart(sprite: Sprite, signal: AbortSignal) {
+async function restart(sprite: Sprite, signal: AbortSignal, version: 1 | 2) {
     const probe = async (file: string, parent: AbortSignal) => {
         const attempt = AbortSignal.any([parent, AbortSignal.timeout(5000)]);
         const result = await startupStep(attempt, () => sprite.execFile('cat', [file], { cwd: '/', signal: attempt, timeout: 5000 }));
@@ -445,8 +440,11 @@ async function restart(sprite: Sprite, signal: AbortSignal) {
     const started = performance.now();
     for (let request = 0; request < 2; request++) {
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
-        try { await startupStep(requestSignal, () => sprite.restart()); }
-        catch { signal.throwIfAborted(); } // Even a failed response can accompany a successful restart.
+        if (version === 2) await stopV2(sprite, requestSignal);
+        else {
+            try { await startupStep(requestSignal, () => sprite.restart()); }
+            catch { signal.throwIfAborted(); } // Even a failed response can accompany a successful restart.
+        }
         const until = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
         while (!until.aborted) {
             const elapsed = performance.now() - started;

@@ -35,7 +35,7 @@ test('real Sprite provisions all pinned CLIs, captures a Chromium preview and en
     const runtime = new SpritesRuntime({
         createSprite: async () => { assert.ok(!created, 'the warm Sprite should be reused'); created = true; return sprite; },
         deleteSprite: async () => { throw new Error('live Sprite restore failed'); },
-    }, { PROPR_SPRITES_TOKEN: token });
+    }, { PROPR_SPRITES_VERSION: process.env.PROPR_SPRITES_VERSION, PROPR_SPRITES_TOKEN: token });
     const pins = readSpritesCliPins();
     const agyStore = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-live-credentials-'));
     t.after(() => fs.rmSync(agyStore, { recursive: true, force: true }));
@@ -135,7 +135,7 @@ test('real Sprite reaches a worker-local ProPR API over the SSH reverse forward,
     });
     await new Promise<void>(resolve => api.listen(0, '127.0.0.1', () => resolve()));
     t.after(() => { api.closeAllConnections(); api.close(); });
-    const environment = { PROPR_SPRITES_TOKEN: token, PROPR_INTERNAL_API_URL: `http://127.0.0.1:${(api.address() as { port: number }).port}` };
+    const environment = { PROPR_SPRITES_VERSION: process.env.PROPR_SPRITES_VERSION, PROPR_SPRITES_TOKEN: token, PROPR_INTERNAL_API_URL: `http://127.0.0.1:${(api.address() as { port: number }).port}` };
     const client = new SpritesClient(token!);
     const sprite = await client.createSprite('propr-test-' + randomUUID());
     t.after(() => client.deleteSprite(sprite.name));

@@ -118,12 +118,15 @@ function restrictedSpriteGatewayHosts(gatewayUrls: readonly string[]): string[] 
     });
 }
 
-const ruleKey = (rule: PolicyRule) => `${rule.include ?? ''}|${rule.domain ?? ''}|${rule.action ?? 'allow'}`;
+const ruleKey = (rule: PolicyRule) => JSON.stringify([rule.include, rule.domain, rule.action ?? 'allow']);
 
 /** Whether the Sprite reports exactly `expected` (in any order). */
 export function sameSpriteNetworkPolicy(actual: NetworkPolicy | undefined, expected: NetworkPolicy): boolean {
     const keys = (policy: NetworkPolicy) => JSON.stringify([...new Set(policy.rules.map(ruleKey))].sort());
     if (!Array.isArray(actual?.rules) || actual.rules.some(rule => !rule || typeof rule !== 'object')) return false;
+    // Sprites 2 adds address, protocol, port, methods and paths. Never
+    // collapse an unexpected rule into one we requested by ignoring fields.
+    if (actual.rules.some(rule => Object.keys(rule).some(key => !['action', 'domain', 'include'].includes(key)))) return false;
     return keys(actual) === keys(expected);
 }
 
