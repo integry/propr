@@ -382,7 +382,7 @@ async function resolveUnpinnedReviewAssignments(
                 const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
                 addAssignment({ agentAlias: resolvedAlias, model: resolvedModel, label: resolvedModel });
             } else {
-                const resolution = await resolveLlmLabel(modelLabel);
+                const resolution = await resolveLlmLabel(modelLabel, { requireSelectedVibeModel: hasExplicitRequestedModels });
                 addAssignment({ agentAlias: resolution.agentAlias, model: resolution.model, label: modelLabel });
             }
         } catch (resolveError) {

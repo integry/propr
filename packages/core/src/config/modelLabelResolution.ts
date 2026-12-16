@@ -157,7 +157,11 @@ function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }
     return null;
 }
 
-function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
+function resolveExplicitAgentModelLabel(
+    label: string,
+    agents: { config: AgentConfig }[],
+    requireSelectedVibeModel: boolean,
+): LlmLabelResolution | null {
     // Try ~ separator first (dynamic labels), then : (settings UI values)
     let sepIdx = label.indexOf('~');
     if (sepIdx <= 0 || sepIdx >= label.length - 1) {
@@ -179,6 +183,10 @@ function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentCo
         if (candidates.length === 1) {
             agent = candidates[0];
         }
+    }
+    if (requireSelectedVibeModel && agent?.config.type === 'vibe') {
+        const requested = knownVibeModel(explicitModel);
+        if (requested) return { agentAlias: agent.config.alias, model: requested };
     }
     return agent ? resolveExplicitModelOnAgent(agent, explicitModel) : null;
 }
@@ -307,7 +315,12 @@ export class UnknownAgentAliasError extends Error {
  * @param options - Require configured agents for issue labels or exact model IDs/aliases for pinned roles.
  * @returns Object with agentAlias and model
  */
-async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent?: boolean; requireModelMatch?: boolean }): Promise<LlmLabelResolution> {
+async function resolveLlmLabel(label: string, options?: {
+    requireConfiguredAgent?: boolean;
+    requireModelMatch?: boolean;
+    /** Explicit slash reviews must not dispatch a known Vibe model the account did not select. */
+    requireSelectedVibeModel?: boolean;
+}): Promise<LlmLabelResolution> {
     if (options?.requireConfiguredAgent
         && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
         && (await loadSyntheticAgents()).length === 0) {
@@ -328,10 +341,23 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
         return match ?? { agentAlias, model: '' };
     }
 
-    return resolveRegistryLabel(label, registry, options?.requireModelMatch);
+    const resolved = resolveRegistryLabel(label, registry, options?.requireModelMatch, options?.requireSelectedVibeModel);
+    if (options?.requireSelectedVibeModel && resolved.model && knownVibeModel(resolved.model)) {
+        const agent = registry.getAgentByAlias(resolved.agentAlias);
+        if ((agent?.config.type === 'vibe' && (!agent.config.enabled || !antigravitySupportedModel(agent.config, resolved.model)))
+            || (!agent && resolved.agentAlias === 'vibe')) {
+            throw new ReviewModelResolutionError([label]);
+        }
+    }
+    return resolved;
 }
 
-function resolveRegistryLabel(label: string, registry: AgentRegistry, requireModelMatch = false): LlmLabelResolution {
+function resolveRegistryLabel(
+    label: string,
+    registry: AgentRegistry,
+    requireModelMatch = false,
+    requireSelectedVibeModel = false,
+): LlmLabelResolution {
     const agents = registry.getAllAgents();
     const supportedModelMatch = resolveBySupportedModelId(label, agents);
     if (supportedModelMatch) {
@@ -339,7 +365,7 @@ function resolveRegistryLabel(label: string, registry: AgentRegistry, requireMod
     }
 
     // Handle explicit "agentAlias:modelId" format (used by settings UI for pr_review_model)
-    const explicitLabelMatch = resolveExplicitAgentModelLabel(label, agents);
+    const explicitLabelMatch = resolveExplicitAgentModelLabel(label, agents, requireSelectedVibeModel);
     if (explicitLabelMatch) {
         return explicitLabelMatch;
     }

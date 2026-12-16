@@ -1,5 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import pino from 'pino';
+import { resolveReviewAssignments } from '../src/jobs/reviewModelResolution.js';
 import { AgentRegistry } from '../packages/core/src/agents/AgentRegistry.js';
 import { resolveLlmLabel, resolveReviewModels, ReviewModelResolutionError } from '../packages/core/src/config/modelLabelResolution.js';
 import { findMatchingModel, getModelShortName, getAgentTypeFromModel } from '../packages/core/src/config/modelAliases.js';
@@ -48,17 +50,35 @@ test('account-prefixed Vibe reviews never substitute a different selected model'
     t.mock.method(registry, 'ensureInitialized', async () => {});
     t.mock.method(registry, 'getAllAgents', () => [{ config }]);
     t.mock.method(registry, 'getAgentByAlias', (alias: string) => alias === config.alias ? { config } : undefined);
-    for (const [suffix, minor, target] of [['glm52', '2', '3'], ['glm53', '3', '3'], ['glm', '4', '4']]) {
+    const log = pino({ level: 'silent' });
+    for (const [suffix, modelId, wanted] of [
+        ['glm52', 'zai-glm-5-2', 'zai-glm-5-3'],
+        ['glm53', 'zai-glm-5-3', 'zai-glm-5-3'],
+        ['glm', 'zai-glm-5-4', 'zai-glm-5-4'],
+        ['mistral', 'mistral-medium-3.5', 'mistral-medium-3.5'],
+    ]) {
         const label = buildAgentModelLlmLabel('vibe', config.alias, {
-            id: `zai-glm-5-${minor}`, githubLabel: `llm-vibe-${suffix}`,
+            id: modelId, githubLabel: `llm-vibe-${suffix}`,
         }).slice(4);
-        const wanted = `zai-glm-5-${target}`;
         config.supportedModels = AGENT_DEFAULTS.vibe.defaultModels;
         const [assignment] = await resolveReviewModels([label]);
+        const explicitLabels = [label, `vibe-${suffix}`, suffix, `${config.alias}:${modelId}`, `${config.alias}~${modelId}`];
+        for (const explicit of explicitLabels) {
+            assert.deepEqual(await resolveReviewAssignments([explicit], undefined, log), [
+                { agentAlias: config.alias, model: wanted, label: explicit },
+            ]);
+        }
         assert.equal(assignment.agentAlias, config.alias);
         assert.equal(assignment.model, wanted);
         config.supportedModels = config.supportedModels.filter(id => id !== wanted);
+        config.defaultModel = config.supportedModels.includes('mistral-medium-3.5') ? 'mistral-medium-3.5' : 'zai-glm-5-4';
         await assert.rejects(resolveReviewModels([label]), ReviewModelResolutionError, label);
+        for (const explicit of explicitLabels) {
+            await assert.rejects(resolveReviewAssignments([explicit], undefined, log), /None of the explicitly requested review models/, explicit);
+        }
+        assert.deepEqual(await resolveReviewAssignments([label, config.alias], undefined, log), [
+            { agentAlias: config.alias, model: config.defaultModel, label: config.alias },
+        ]);
         assert.equal(findMatchingModel(suffix, config), null);
         assert.equal((await resolveReviewModels([config.alias]))[0].model, config.defaultModel);
     }
