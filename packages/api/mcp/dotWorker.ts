@@ -1,0 +1,77 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
+import { toNodeHandler } from '@modelcontextprotocol/node';
+import { DotAgentQueue, loadMonitoredReposRaw, readDotWorkerConfig } from '@propr/core';
+import type { Request, Response } from 'express';
+import type { Knex } from 'knex';
+import { z } from 'zod';
+import { MCP_MAX_REQUEST_BODY_BYTES } from './config.js';
+
+const repository = z.string().max(255).regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).transform(value => value.toLowerCase());
+const progress = z.object({
+  stage: z.enum(['inspecting', 'editing', 'testing', 'preview', 'reporting']),
+  message: z.string().min(1).max(2048),
+}).strict();
+const result = z.object({
+  status: z.enum(['succeeded', 'failed']),
+  summary: z.string().min(1).max(16 * 1024),
+  patch: z.string().max(128 * 1024).optional(),
+}).strict();
+const leaseFields = { repository, id: z.string().min(1).max(255), lease: z.string().regex(/^[a-f0-9]{64}$/) };
+type Worker = ReturnType<typeof readDotWorkerConfig>[number];
+type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'>;
+
+export function authenticateDotWorker(bearer: string, raw?: string): Worker | undefined {
+  if (!/^propr_dot_[a-f0-9]{64}$/.test(bearer)) return;
+  const digest = createHash('sha256').update(bearer).digest();
+  return readDotWorkerConfig(raw).find(worker => timingSafeEqual(digest, Buffer.from(worker.tokenSha256, 'hex')));
+}
+
+function failure(message: string) {
+  return { isError: true as const, content: [{ type: 'text' as const, text: message }] };
+}
+
+export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (repo: string) => Promise<boolean>) {
+  const server = new McpServer({ name: 'propr-dot-worker', version: '1.0.0' });
+  async function invoke(repo: string, action: () => Promise<object>) {
+    try {
+      if (!worker.repositories.includes(repo) || !await monitored(repo)) return failure('Repository is not authorized for this worker.');
+      return { content: [{ type: 'text' as const, text: JSON.stringify(await action()) }] };
+    } catch {
+      // Queue errors may include storage details or task text. Do not send or log them here.
+      return failure('Dot work operation failed.');
+    }
+  }
+  server.registerTool('claim_dot_work', {
+    description: 'Claim one queued ProPR assignment from the given repository. Null means no work.',
+    inputSchema: z.object({ repository }).strict(),
+  }, ({ repository: repo }) => invoke(repo, async () => ({ assignment: await queue.claim(repo, worker.id) })));
+  server.registerTool('heartbeat_dot_work', {
+    description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
+    inputSchema: z.object(leaseFields).strict(),
+  }, ({ repository: repo, id, lease }) => invoke(repo, async () => ({
+    leaseExpiresAt: await queue.heartbeat(repo, worker.id, id, lease),
+  })));
+  server.registerTool('report_dot_work_progress', {
+    description: 'Record a brief factual report of actions or checks, not private reasoning or credentials.',
+    inputSchema: z.object({ ...leaseFields, progress }).strict(),
+  }, ({ repository: repo, id, lease, progress: report }) => invoke(repo, async () => ({
+    accepted: await queue.progress(repo, worker.id, id, lease, report),
+  })));
+  server.registerTool('complete_dot_work', {
+    description: 'Return a result for a live assignment. ProPR validates and owns Git publication. Never put credentials in the result.',
+    inputSchema: z.object({ ...leaseFields, result }).strict(),
+  }, ({ repository: repo, id, lease, result: outcome }) => invoke(repo, async () => ({
+    accepted: await queue.complete(repo, worker.id, id, lease, outcome),
+  })));
+  return server;
+}
+
+export async function serveDotWorkerRequest(worker: Worker, db: Knex, req: Request, res: Response): Promise<void> {
+  const queue = new DotAgentQueue(db);
+  const handler = createMcpHandler(() => buildDotWorkerServer(worker, queue, async repo =>
+    (await loadMonitoredReposRaw()).some(config => config.enabled && config.name.toLowerCase() === repo)),
+  { legacy: 'stateless', maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
+  try { await toNodeHandler(handler)(req, res, req.body); }
+  finally { await handler.close(); }
+}
