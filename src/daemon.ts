@@ -8,7 +8,8 @@ import { parseTruthyEnvValue, resolveGithubEventIntakeMode } from '@propr/shared
 import {
     getAuthenticatedOctokit,
     generateCorrelationId,
-    withErrorHandling,
+    getGitHubPollingRetryAt,
+    withGitHubCaller,
     handleError,
     withRetry,
     retryConfigs,
@@ -66,6 +67,8 @@ import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
 import { readSkippedIssuesByRepository, scanIssueRepository, scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
+import { createGitHubPollingScheduler } from './daemon/githubPollingScheduler.js';
+import { resolveShutdownTimeoutMs } from './allInOneConfig.js';
 import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
 
 process.on('uncaughtException', (error: Error) => {
@@ -106,10 +109,11 @@ function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
 }
 
 
-async function pollForIssues(): Promise<DetectedIssue[]> {
+async function pollForIssues(signal?: AbortSignal): Promise<DetectedIssue[]> {
     const correlationId = generateCorrelationId();
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
 
+    if (signal?.aborted || getGitHubPollingRetryAt() > Date.now()) return [];
     correlatedLogger.info('Starting GitHub issue polling cycle...');
 
     let octokit;
@@ -133,6 +137,7 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
     await reconcileTaskIntentsSafely(redisClient, repos, Boolean(intakeBlocker));
 
     for (const repoFullName of repos) {
+        if (signal?.aborted || getGitHubPollingRetryAt() > Date.now()) break;
         correlatedLogger.debug({ repository: repoFullName }, 'Polling repository');
 
         try {
@@ -141,7 +146,7 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
             });
             allDetectedIssues.push(...issues);
 
-            if (ENABLE_PR_COMMENT_POLLING) {
+            if (ENABLE_PR_COMMENT_POLLING && !signal?.aborted && getGitHubPollingRetryAt() <= Date.now()) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
                     resolveReceiptAuthor: detectVerifiedBotUsername,
@@ -293,15 +298,27 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     producers.add('agent run sweeps', () => scheduleAgentRunSweeps());
     const stopManagedDiagnostics = scheduleManagedDiagnostics();
 
-    let intervalId: NodeJS.Timeout | null = null;
     let routingService: RoutingWebSocketIntakeService | null = null;
 
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const GITHUB_BOT_USERNAME = getBotUsername();
     const GITHUB_USER_WHITELIST = getUserWhitelist();
 
-    // Define safePoll function for polling mode (used for both regular polling and on-demand config updates)
-    const safePoll = withErrorHandling(pollForIssues, 'daemon polling');
+    const polling = createGitHubPollingScheduler({
+        intervalMs: POLLING_INTERVAL_MS,
+        rateLimitRetryAt: getGitHubPollingRetryAt,
+        poll: async signal => {
+            try {
+                await withGitHubCaller('daemon_poll', () => pollForIssues(signal));
+            } finally {
+                const retryAt = getGitHubPollingRetryAt();
+                if (retryAt > Date.now()) {
+                    logger.info({ retryAt: new Date(retryAt).toISOString() }, 'GitHub polling deferred by rate limit');
+                }
+            }
+        },
+        onError: error => { handleError(error, 'daemon polling'); },
+    });
 
     // Resolve how GitHub events are delivered. The new default is `routing_websocket`,
     // with explicit `polling` and `direct_webhook` opt-ins. The legacy boolean
@@ -317,6 +334,12 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         enableGithubWebhooks: process.env.ENABLE_GITHUB_WEBHOOKS,
     });
     const EVENT_INTAKE_MODE = eventIntakeModeResult.mode;
+    // Leave time in the process shutdown budget for the remaining services.
+    // The polling AbortSignal can stop further scans, but cannot bound an
+    // already-issued GitHub or Redis request.
+    const pollDrainTimeout = EVENT_INTAKE_MODE === 'polling'
+        ? Math.floor(resolveShutdownTimeoutMs(process.env.PROPR_SHUTDOWN_TIMEOUT_MS) / 2)
+        : 0;
 
     // Surface resolver warnings on startup (e.g. a still-present, deprecated
     // ENABLE_GITHUB_WEBHOOKS that no longer affects mode selection).
@@ -415,18 +438,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
                     }
                 }
 
-                // 3. If repos changed and we are in polling mode, trigger immediate poll
-                // This ensures new repos are picked up right away
-                if (event.subtype === 'repos_update' && EVENT_INTAKE_MODE === 'polling' && intervalId) {
-                    logger.info('Repository configuration changed, triggering immediate poll...');
-
-                    // Reset the interval to avoid double-polling immediately
-                    clearInterval(intervalId);
-
-                    // Run poll immediately, then restore the interval
-                    safePoll().finally(() => {
-                        intervalId = setInterval(safePoll, POLLING_INTERVAL_MS);
-                    });
+                // Coalesce updates while a pass is running; the next pass reads the latest config.
+                if (event.subtype === 'repos_update' && EVENT_INTAKE_MODE === 'polling') {
+                    polling.requestPoll();
                 }
             } catch (error) {
                 const err = error as Error;
@@ -447,7 +461,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
             logger.info({ channel: CONFIG_EVENT_CHANNEL }, 'Subscribed to config update events');
             await enqueueConfigReload();
         },
-        safePoll,
+        startPolling: polling.start,
         pollingIntervalMs: POLLING_INTERVAL_MS,
         initWebhookHandler: initSharedWebhookHandler,
         // Assigned on creation, not after startup resolves, so a config reload
@@ -459,7 +473,6 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         webhookSecretConfigured: !!process.env.GH_WEBHOOK_SECRET,
         routingUrl: process.env.PROPR_ROUTING_URL,
     });
-    intervalId = intakeStartup.intervalId;
     if (EVENT_INTAKE_MODE !== 'polling') {
         producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
     }
@@ -473,8 +486,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     let idleShutdown: DaemonIdleShutdown | null = null;
     const close = async (): Promise<void> => {
         closing = true;
+        const pollingStopped = polling.stop(pollDrainTimeout);
         await idleShutdown?.stop();
-        const intervals = [intervalId, configReloadInterval, heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval];
+        const intervals = [configReloadInterval, heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval];
         for (const interval of intervals) if (interval) clearInterval(interval);
         stopManagedDiagnostics();
         await producers.stop();
@@ -482,6 +496,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         // send their ACKs while the connection is still up, THEN stop the publisher
         // (which clears the published routing state). Clearing first would report the
         // routing path as down in Redis while it is still actively draining.
+        if (!await pollingStopped) {
+            logger.warn({ timeoutMs: pollDrainTimeout }, 'GitHub polling did not drain before shutdown; continuing');
+        }
         if (routingService) await routingService.stop();
         await intakeStartup.routingStatusPublisher?.stop();
         await subscriberRedis.quit();
