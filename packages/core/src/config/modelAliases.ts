@@ -1,5 +1,5 @@
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, claudeRetainedModelForLabel, currentClaudeModel, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
+import { currentVibeModel, OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, claudeRetainedModelForLabel, currentClaudeModel, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from '../agents/impl/openCodeModelIds.js';
@@ -231,6 +231,8 @@ function resolveModelAlias(modelNameOrAlias?: string | null): ModelId {
     const lowerCaseModel = modelNameOrAlias.toLowerCase();
     if (ANTIGRAVITY_COMPATIBILITY_ALIASES[lowerCaseModel]) return ANTIGRAVITY_COMPATIBILITY_ALIASES[lowerCaseModel];
     if (getAntigravityCompatibilityRoute(lowerCaseModel)) return lowerCaseModel;
+    const vibeRoute = currentVibeModel(lowerCaseModel);
+    if (vibeRoute !== lowerCaseModel) return vibeRoute;
     const openCodeRoute = OPENCODE_RETIRED_MODEL_ROUTES[lowerCaseModel] ?? OPENCODE_RETIRED_MODEL_ALIASES[lowerCaseModel]
         ?? OPENCODE_RETIRED_MODEL_ALIASES[`opencode-${lowerCaseModel}`];
     if (openCodeRoute) return openCodeRoute;
@@ -386,6 +388,10 @@ function findAntigravityCompatibilityModel(lowerShort: string, config: AgentConf
 
 function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = false): string | null {
     const lowerShort = shortName.toLowerCase();
+    if (config.type === 'vibe') {
+        const successor = currentVibeModel(lowerShort);
+        if (successor !== lowerShort) return config.supportedModels.includes(successor) ? successor : null;
+    }
     if (config.type === 'antigravity') {
         const compatibility = findAntigravityCompatibilityModel(lowerShort, config);
         if (compatibility) return compatibility;

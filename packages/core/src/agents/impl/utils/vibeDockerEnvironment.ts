@@ -1,3 +1,4 @@
+import { currentVibeModel } from '@propr/shared';
 import type { AgentConfig, AgentToolPolicy } from '../../types.js';
 import { vibeToolPolicyArgs } from '../../mcpLaunch/vibeMcpLaunch.js';
 import logger from '../../../utils/logger.js';
@@ -27,7 +28,8 @@ export function vibeStdioSecretEnv(toolPolicy: AgentToolPolicy | undefined): Rec
 }
 
 export function buildVibeDockerEnvVars(config: AgentConfig, params: { cleanModelName?: string; mode: 'execute' | 'analysis'; maxTurns: number; runtimeHomePath?: string; repositoryInspection?: boolean; toolPolicy?: AgentToolPolicy }): string[] {
-    const { cleanModelName, mode, maxTurns, runtimeHomePath, repositoryInspection = false, toolPolicy } = params;
+    const cleanModelName = params.cleanModelName && currentVibeModel(params.cleanModelName);
+    const { mode, maxTurns, runtimeHomePath, repositoryInspection = false, toolPolicy } = params;
     const forwardedEnvVars = getForwardedVibeEnvVars(config.envVars, true);
     for (const envVar of forwardedEnvVars.skipped) logger.warn({ agentAlias: config.alias, envVar }, 'Skipping invalid Vibe Docker environment variable');
     const envVars = forwardedEnvVars.dockerArgs;
@@ -47,7 +49,7 @@ export function buildVibeDockerEnvVars(config: AgentConfig, params: { cleanModel
     // Vibe's bundled catalog does not include Mistral-hosted GLM. Its nested
     // environment layer merges this preset with existing user/provider config,
     // including in read-only analysis runs, without editing host credentials.
-    if (cleanModelName === 'zai-glm-5-3' || cleanModelName === 'zai-glm-5-2') {
+    if (cleanModelName === 'zai-glm-5-4' || cleanModelName === 'zai-glm-5-3') {
         envVars.push('-e', `VIBE_MODELS__${cleanModelName}=${JSON.stringify({
             name: cleanModelName,
             alias: cleanModelName,

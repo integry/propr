@@ -10,7 +10,8 @@ import {
     MODEL_INFO_MAP,
     OPENCODE_MODELS,
     OPENCODE_RETIRED_MODEL_ROUTES,
-    currentPiModel
+    currentPiModel,
+    currentVibeModel
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { AGENT_DEFAULT_VERSIONS } from '../agents/version/types.js';
@@ -307,39 +308,33 @@ function offerPiSuccessorModels(agent: AgentConfig): boolean {
     return true;
 }
 
-/** Replaces retired Pi presets, then offers successors of superseded ones. */
-function migratePiModels(agent: AgentConfig): boolean {
-    const replaced = replaceRetiredPiModels(agent);
-    const offered = offerPiSuccessorModels(agent);
-    return replaced || offered;
-}
-
-/** Moves Pi agents off presets the provider no longer serves, keeping per-model settings. */
-function replaceRetiredPiModels(agent: AgentConfig): boolean {
-    if (agent.type !== 'pi' || !agent.supportedModels) {
+// Preserve per-model settings when replacing retired Pi and Vibe presets.
+function replaceRetiredModels(agent: AgentConfig): boolean {
+    if ((agent.type !== 'pi' && agent.type !== 'vibe') || !agent.supportedModels) {
         return false;
     }
 
-    const replaced = agent.supportedModels.filter(model => currentPiModel(model) !== model);
-    const defaultSuccessor = agent.defaultModel ? currentPiModel(agent.defaultModel) : undefined;
+    const successorFor = agent.type === 'pi' ? currentPiModel : currentVibeModel;
+    const replaced = agent.supportedModels.filter(model => successorFor(model) !== model);
+    const defaultSuccessor = agent.defaultModel ? successorFor(agent.defaultModel) : undefined;
     if (replaced.length === 0 && defaultSuccessor === agent.defaultModel) {
         return false;
     }
 
-    agent.supportedModels = [...new Set(agent.supportedModels.map(currentPiModel))];
+    agent.supportedModels = [...new Set(agent.supportedModels.map(successorFor))];
     if (agent.defaultModel) agent.defaultModel = defaultSuccessor;
     for (const key of ['modelCustomLabels', 'modelReasoningLevels'] as const) {
         const settings = agent[key] as Record<string, string> | undefined;
         if (!settings) continue;
         for (const model of Object.keys(settings)) {
-            const successor = currentPiModel(model);
+            const successor = successorFor(model);
             // A setting the successor already has wins; the old key still routes.
             if (successor === model || Object.hasOwn(settings, successor)) continue;
             settings[successor] = settings[model];
             delete settings[model];
         }
     }
-    logger.info({ agentAlias: agent.alias, replacedModels: replaced, defaultModel: agent.defaultModel }, 'Replaced retired Pi models');
+    logger.info({ agentAlias: agent.alias, agentType: agent.type, replacedModels: replaced, defaultModel: agent.defaultModel }, 'Replaced retired models');
     return true;
 }
 
@@ -399,7 +394,8 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     migrated = updateAntigravityDefaults(agent) || migrated;
     migrated = normalizeOpenCodeModelIds(agent) || migrated;
     migrated = updateOpenCodeDefaultModels(agent) || migrated;
-    migrated = migratePiModels(agent) || migrated;
+    migrated = replaceRetiredModels(agent) || migrated;
+    migrated = offerPiSuccessorModels(agent) || migrated;
     migrated = removeDeprecatedModels(agent, previouslyOfferedVibeSuccessor) || migrated;
     if (currentDefaultModels && agent.type !== 'opencode' && agent.defaultModel !== undefined &&
         !agent.supportedModels.includes(agent.defaultModel)) {

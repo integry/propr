@@ -26,6 +26,10 @@ for (const dockerfilePath of appDockerfiles) {
   });
 }
 
+test('Vibe installs the TOML writer used by the extension entrypoint', () => {
+  assert.match(dockerfile, /uv tool install .*--with tomli-w==1\.2\.0/);
+});
+
 test('Antigravity agent build uses a versioned artifact with a pinned checksum', () => {
   assert.match(dockerfile, /ARG ANTIGRAVITY_CLI_VERSION=\d+\.\d+\.\d+/);
   assert.doesNotMatch(dockerfile, /ANTIGRAVITY_CLI_VERSION=latest/);
@@ -33,9 +37,9 @@ test('Antigravity agent build uses a versioned artifact with a pinned checksum',
   assert.match(dockerfile, /antigravity-cli\/\$\{ANTIGRAVITY_CLI_VERSION\}-\$\{ANTIGRAVITY_CLI_RELEASE_ID\}/);
 });
 
-test('the Antigravity 1.5.31 login launches agy without arguments and waits for a new file token', () => {
+test('the Antigravity 1.5.32 login launches agy without arguments and waits for a new file token', () => {
   const versions = [...dockerfile.matchAll(/^ARG ANTIGRAVITY_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
-  assert.deepEqual(versions, ['1.5.31', '1.5.31'], 'Recheck the interactive login and file token when changing the CLI pin');
+  assert.deepEqual(versions, ['1.5.32', '1.5.32'], 'Recheck the interactive login and file token when changing the CLI pin');
 
   const home = mkdtempSync(join(tmpdir(), 'propr-antigravity-login-'));
   try {

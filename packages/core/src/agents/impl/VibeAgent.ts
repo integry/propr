@@ -1,3 +1,4 @@
+import { currentVibeModel } from '@propr/shared';
 import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
 import { retireProviderRuntime } from '../../diagnostics/managedLogRuntime.js';
 import { assertToolPolicySupported, vibeToolPolicyArgs, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
@@ -81,7 +82,8 @@ export class VibeAgent implements Agent {
         assertToolPolicySupported(options);
         const { worktreePath, issueRef, prompt: customPrompt, model, isRetry = false, retryReason, onSessionId, onContainerId, taskId, prNumber, metadata, toolPolicy } = options;
         const startTime = Date.now();
-        const effectiveModel = model || this.config.defaultModel;
+        const requestedModel = model || this.config.defaultModel;
+        const effectiveModel = requestedModel && currentVibeModel(requestedModel);
         const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
 
         logger.info({ issueNumber: issueRef.number, repository, worktreePath, dockerImage: this.config.dockerImage, agentAlias: this.config.alias, isRetry, retryReason }, isRetry ? 'Starting Vibe agent execution (RETRY)...' : 'Starting Vibe agent execution...');
@@ -207,7 +209,8 @@ export class VibeAgent implements Agent {
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
         const { context, model, taskId, taskNumber, prNumber, executionType, correlationId, repository, metadata, timeoutMs, responseFormat = 'text', suppressLlmLog, readOnlyWorkspacePath, allowReadOnlyCommands = false } = options || {};
         const startTime = Date.now();
-        const effectiveModel = model || this.config.defaultModel;
+        const requestedModel = model || this.config.defaultModel;
+        const effectiveModel = requestedModel && currentVibeModel(requestedModel);
         if (!effectiveModel) throw new NoDefaultModelConfiguredError();
         const suffix = buildAnalysisSafetySuffix(responseFormat, allowReadOnlyCommands, readOnlyWorkspacePath);
         const analysisPrompt = context ? `${prompt}\n\nContext:\n${context}${suffix}` : `${prompt}${suffix}`;
