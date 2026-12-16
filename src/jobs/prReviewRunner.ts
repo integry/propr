@@ -2,10 +2,10 @@ import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import type { EpicCoverage } from './epicCoverageGit.js';
 import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
 import type { Logger } from 'pino';
-import { DOT_AGENT_PROMPT_MAX_BYTES, buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
+import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
 import type { Agent, AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
 import {
-    normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
+    DOT_AGENT_PROMPT_MAX_BYTES, normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
 } from '@propr/shared';
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
@@ -362,6 +362,9 @@ export async function runSingleReview(
     } catch (reviewError) {
         propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;
+        if (agent.config.type === 'dot' && (reviewError as Error).name === 'ExecutionAbortedError') {
+            return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, error: errorMsg };
+        }
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
 
         let errorComment: { data: { id: number; html_url: string } } | undefined;

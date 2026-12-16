@@ -33,7 +33,7 @@ function patchPaths(cwd: string, patch: string): string[] {
         if (!match) throw new Error('Dot returned a patch with unsupported file changes.');
         const name = match[1];
         const segments = name.split('/');
-        if (segments.some(part => !part || part === '.' || part === '..' || part.includes('\\') || /[\x00-\x1f\x7f]/.test(part)) ||
+        if (segments.some(part => !part || part === '.' || part === '..' || part.includes('\\') || [...part].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) ||
             segments.some(part => part.toLowerCase() === '.git' || /^\.env(?:$|\.(?!example$))/i.test(part)) ||
             /^\.github\/(?:workflows|actions)(?:\/|$)/i.test(name) || /^\.gitmodules$/i.test(name)) {
             throw new Error('Dot returned a patch outside the permitted worktree paths.');

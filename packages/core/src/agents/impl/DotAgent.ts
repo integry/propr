@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { getActiveRunCostGuard } from '../../budget/runCostGuard.js';
 import { db } from '../../db/connection.js';
 import { closeAbortRedis, createAbortRedis, plannerAbortSignalKeyForTask, readTaskStopRequest } from '../../claude/docker/dockerAbortController.js';
 import { resolveAgentRunNetworkPolicy } from '../../network/egressExecution.js';
@@ -37,7 +38,7 @@ function createDotStopCheck(taskId?: string): DotStopCheck {
 
 async function assertSupportedDotPolicy(worktreePath?: string): Promise<void> {
     const workflow = repositoryWorkflowExecution.getStore()?.workflow.config;
-    if (await resolveAgentRunNetworkPolicy() || workflow?.validation?.length || workflow?.hooks ||
+    if (getActiveRunCostGuard()?.cap || await resolveAgentRunNetworkPolicy() || workflow?.validation?.length || workflow?.hooks ||
         workflow?.limits?.max_cost_usd != null ||
         (worktreePath && existsSync(join(worktreePath, '.propr', 'setup.sh')))) {
         throw new Error('Dot cannot enforce this repository’s execution policy. Use a configured local agent for this task.');

@@ -262,3 +262,23 @@ describe('runSingleReview budgeting', () => {
         assert.equal((rejectionLog.reviewRejection as { section: string }).section, 'review');
     });
 });
+test('Dot receives the reviewed SHA and a fitting budget with whole-file omissions', async () => {
+    const prompts = new Map<string, string>();
+    const reviewedHead = 'a'.repeat(40);
+    const ctx = { ...createContext({ dot: { type: 'dot' } }, prompts, []), reviewedHead };
+    const physical = ctx.registry.getAgentByAlias('dot')!;
+    let pin = '';
+    ctx.registry.getAgentByAlias = () => ({
+        ...physical,
+        analyze: async (prompt, options: { model: string; repositoryRevision?: string }) => {
+            pin = options.repositoryRevision ?? '';
+            return physical.analyze(prompt, options);
+        },
+    });
+    const output = await runSingleReview({ agentAlias: 'dot', model: 'dot-gpt-6.3-astra', label: 'Dot' }, ctx as never);
+    assert.equal(output.analysisResult.success, true);
+    assert.equal(output.isPartial, true);
+    assert.equal(pin, reviewedHead);
+    assert.ok(Buffer.byteLength(JSON.stringify(prompts.get('dot'))) <= 96 * 1024);
+    assert.ok((renderCalls.at(-1)?.budgetOmittedFiles as string[]).length > 0);
+});

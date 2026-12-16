@@ -10,6 +10,7 @@ import { SyntheticAgentRegistry, type BeginSyntheticRoutingOptions, type Synthet
 import { createAgentFromConfig } from './createAgentFromConfig.js';
 import { isAwaitingWorkerImagePreparation } from './agentCliVersionState.js';
 import { instrumentAgentRuntimeEvents } from './agentRuntimeEvent.js';
+import { createConfiguredAgent, refreshDotAgentsAfterImageRefusal } from './dot/dotAgentRegistration.js';
 import { resolveDefaultAgentConfig, resolveUnifiedAgentImage } from './agentImagePreparation.js';
 import { dockerAgentRuntimeInUse } from './runtime/runtimeSelection.js';
 import { closeAgentImagePreparationQueue, enqueueAgentImagePreparation } from './agentImagePreparationQueue.js';
@@ -146,28 +147,7 @@ export class AgentRegistry {
                 return;
             }
 
-            if (!configs.some(config => config.enabled)) {
-                // A non-empty, explicitly disabled configuration is different
-                // from an unconfigured installation: there is no execution
-                // runtime to prepare. This keeps no-work installations alive
-                // without weakening the empty-config default-agent fallback or
-                // any startup that has an enabled direct agent.
-                this.unifiedBaseImage.track(undefined, undefined);
-                this.markUnifiedAgentImageReady('');
-                this.agents.clear();
-                this.agentsByAlias.clear();
-                this.goalCapabilityProbe.clear();
-                this.syntheticAgents.clear();
-                await this.syntheticAgents.register();
-                await this.captureRuntimePackageStateVersion();
-                this.initialized = true;
-                logger.info(
-                    { configuredAgentCount: configs.length },
-                    'Agent registry initialized without an execution image because every configured direct agent is disabled',
-                );
-                return;
-            }
-
+            // Unlike an empty configuration, a disabled or Dot-only configuration needs no local image.
             const local = configs.filter(config => config.type !== 'dot');
             const localEnabled = local.some(config => config.enabled);
             const bundleImage = localEnabled ? await this.ensureUnifiedAgentImage(local, prepareImages) : '';
@@ -176,17 +156,7 @@ export class AgentRegistry {
                 this.markUnifiedAgentImageReady('');
             }
             if (bundleImage === null) {
-                for (const [id, agent] of this.agents) {
-                    if (agent.config.type !== 'dot') continue;
-                    this.agents.delete(id);
-                    this.agentsByAlias.delete(agent.config.alias);
-                }
-                for (const config of configs.filter(config => config.type === 'dot' && config.enabled)) {
-                    if (this.agentsByAlias.has(config.alias)) continue;
-                    const agent = this.createAgentFromConfig(config);
-                    this.agents.set(config.id, agent);
-                    this.agentsByAlias.set(config.alias, agent);
-                }
+                refreshDotAgentsAfterImageRefusal(configs, this.agents, this.agentsByAlias, config => this.createAgentFromConfig(config));
                 await this.syntheticAgents.register();
                 await this.captureRuntimePackageStateVersion();
                 this.initialized = true;
@@ -221,9 +191,7 @@ export class AgentRegistry {
                         continue;
                     }
 
-                    if (config.type !== 'dot') config.dockerImage = bundleImage;
-                    const agent = this.createAgentFromConfig(config);
-                    if (config.type !== 'dot') instrumentAgentRuntimeEvents(agent);
+                    const agent = createConfiguredAgent(config, bundleImage, config => this.createAgentFromConfig(config));
                     this.agents.set(config.id, agent);
                     this.agentsByAlias.set(config.alias, agent);
 

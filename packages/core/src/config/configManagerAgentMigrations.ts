@@ -382,7 +382,10 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
  * Migrates agent configurations to include CLI version fields and new models.
  */
 export function migrateAgentConfig(agent: AgentConfig): boolean {
-    if (agent.type === 'dot') return false;
+    return agent.type !== 'dot' && migrateLocalAgentConfig(agent);
+}
+
+function migrateLocalAgentConfig(agent: AgentConfig): boolean {
     let migrated = false;
     migrated = migrateCliVersion(agent) || migrated;
     migrated = applyDefaultAgentFields(agent) || migrated;
