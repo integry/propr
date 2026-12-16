@@ -17,7 +17,7 @@ vi.mock('../../../api/apiClient', () => ({
   },
 }));
 
-const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings'] } as CurrentUser;
+const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings', 'instance.manage_members'] } as CurrentUser;
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 /** The shared socket as the section sees it: handlers by event, and what it emitted. */
@@ -54,9 +54,12 @@ beforeEach(() => {
 afterEach(() => { cleanup(); apiFetch.mockReset(); });
 
 describe('Settings > Runners', () => {
-  it('is a Runners section only for viewers who manage instance settings', () => {
+  it('is a Runners section only for viewers who manage instance settings and members, as the runner API requires', () => {
     expect(runnersSections(admin).map(section => [section.id, section.category])).toEqual([['runners', 'runners']]);
     expect(runnersSections({ ...admin, permissions: ['instance.manage_agents'] })).toEqual([]);
+    // Status alone would load, but listing, adding, limits, rates and revoking would all answer 403.
+    expect(runnersSections({ ...admin, permissions: ['instance.manage_settings'] })).toEqual([]);
+    expect(runnersSections({ ...admin, permissions: ['instance.manage_members'] })).toEqual([]);
     expect(runnersSections(null)).toEqual([]);
   });
 

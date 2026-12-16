@@ -63,6 +63,16 @@ test('the API follows the runtime the worker published when its own environment 
     assert.equal(await profile.remoteAgentRuntimeConfigured([{ runtime: 'docker' }], {}, { published }), true);
     assert.equal(await profile.remoteAgentRuntimeConfigured([{ runtime: 'docker' }], {}, { published: async () => 'docker' }), false);
     assert.equal(await profile.remoteAgentRuntimeConfigured([{ runtime: 'sprites', enabled: true }], {}, { published: async () => undefined }), true);
+    // Enrolled and provider-backed runners run off the worker too, under any id.
+    const { setAgentRunnerDefinitions } = await import('../packages/core/src/agents/runtime/runtimeSelection.js');
+    setAgentRunnerDefinitions([{ id: 'flym4', kind: 'plugin', enabled: true, settings: {} }, { id: 'mac-box', kind: 'remote', enabled: true, settings: {} }]);
+    try {
+        for (const runtime of ['flym4', 'mac-box']) {
+            assert.equal(await profile.remoteAgentRuntimeConfigured([{ runtime, enabled: true }], {}, { published: async () => undefined }), true, runtime);
+        }
+    } finally {
+        setAgentRunnerDefinitions([]);
+    }
 
     // Published through the shared config store by the worker, read back by the default reader.
     await profile.publishWorkerAgentRuntime({ PROPR_AGENT_RUNTIME: 'sprites' });
