@@ -15,9 +15,10 @@ vi.mock('../../api/extensionProfilesApi', () => ({
 
 const TOKEN = 'tok_check_sentinel_123';
 type Check = NonNullable<PluginView['connections'][number]['check']>;
+type Refused = NonNullable<PluginView['connections'][number]['refused']>;
 
 /** The example plugin whose API token declares a connection check (`checked`), at `step`, with the stored token's check state. */
-function examplePlugin(step: 'installed' | 'connected', options: { checked?: boolean; check?: Check } = {}): PluginView {
+function examplePlugin(step: 'installed' | 'connected', options: { checked?: boolean; check?: Check; refused?: Refused } = {}): PluginView {
   const view = exampleAt(step);
   const checked = options.checked ?? true;
   return {
@@ -26,7 +27,8 @@ function examplePlugin(step: 'installed' | 'connected', options: { checked?: boo
       ...view.manifest,
       connections: view.manifest.connections.map(c => (c.name === 'example-token' && checked ? { ...c, check: 'checkConnection' } : c)),
     },
-    connections: view.connections.map(c => (c.name === 'example-token' && options.check ? { ...c, check: options.check } : c)),
+    connections: view.connections.map(c => (c.name === 'example-token'
+      ? { ...c, ...(options.check && { check: options.check }), ...(options.refused && { refused: options.refused }) } : c)),
   };
 }
 
@@ -91,5 +93,19 @@ describe('Plugin connection check', () => {
     expect(within(tokenRow()).queryByText('Checking…')).toBeNull();
     await act(async () => { resolve({ plugin: examplePlugin('connected', { checked: false }) }); });
     expect(within(tokenRow()).queryByRole('status')).toBeNull();
+  });
+
+  it('flags a stored token the service refused after it was saved, and does not call Connect done', async () => {
+    const reason = 'Example answered HTTP 403 (the saved token has no access to the runner app: it was revoked or belongs to another app)';
+    await open(examplePlugin('connected', {
+      check: { status: 'verified', at: Date.UTC(2026, 11, 15) },
+      refused: { reason, at: Date.UTC(2026, 11, 16, 21, 20), runner: 'flym4' },
+    }));
+    const connect = screen.getByRole('region', { name: /^\d\. Connect/ });
+    // Connect is the next step again, not Done, and opens on its own.
+    expect(connect).toHaveTextContent(/^2\. ConnectNext/);
+    const alert = within(tokenRow()).getByRole('alert');
+    expect(alert).toHaveAttribute('data-refused', 'provider');
+    expect(alert).toHaveTextContent(/^Refused after it was saved · .*, runner flym4: Example answered HTTP 403 \(.*\)\. Runs and logins on its runners fail until you replace it above\.$/);
   });
 });

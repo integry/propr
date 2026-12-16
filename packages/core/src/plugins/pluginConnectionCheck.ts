@@ -2,7 +2,8 @@ import type { Knex } from 'knex';
 import {
   AGENT_RUNNERS_CONFIG_KEY, PLUGIN_CONNECTION_CHECK_REASON_CHARS, PLUGIN_CONNECTION_CHECK_TIMEOUT_MS, PLUGIN_PROVIDER_AGENT_RUNTIME,
   parseAgentRunnerDefinitions, parsePluginConnectionCheckResult, parseProviderRunnerConfig,
-  type PluginConnectionCheckResult, type PluginConnectionCheckRunner, type PluginConnectionCheckState, type PluginConnectionStatus, type PluginManifest,
+  type PluginConnectionCheckResult, type PluginConnectionCheckRunner, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionStatus,
+  type PluginManifest,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import type { PluginInstallationTarget } from './pluginContext.js';
@@ -95,4 +96,34 @@ export async function storedConnectionChecks(database: Knex, pluginId: string, m
     if (!names.size) break;
   }
   return checks;
+}
+
+/** A provider error that is a refused token: the 401 or 403 that `providerRequest` reports (`<service> answered HTTP 403 (...)`). */
+const REFUSED_TOKEN = /\banswered HTTP 40[13]\b/;
+
+/**
+ * The newest refusal of each stored `token` of a plugin with runner providers, after the token was saved: the error a
+ * provisioned machine recorded when the service refused the token to start or destroy it. Read from the database, so
+ * the plugin page shows it whichever process made the call. A connection the plugin's provider does not use is
+ * never blamed: only token connections of a plugin that contributes runner providers are considered, and a plugin
+ * with runner providers keeps its service token as its only token connection.
+ */
+export async function providerTokenRefusals(database: Knex, pluginId: string, manifest: PluginManifest, statuses: readonly PluginConnectionStatus[]): Promise<Map<string, PluginConnectionRefusal>> {
+  const refusals = new Map<string, PluginConnectionRefusal>();
+  if (!manifest.contributes.runnerProviders.length) return refusals;
+  const tokens = statuses.filter(status => status.type === 'token' && status.state === 'connected' && status.setAt !== undefined);
+  if (tokens.length !== 1) return refusals;
+  const [token] = tokens;
+  let rows: { runner: string; last_error: string | null; last_error_at: number | string | null }[];
+  try {
+    rows = await database('runner_provider_machines').where({ plugin_id: pluginId }).where('last_error_at', '>', token.setAt!)
+      .orderBy('last_error_at', 'desc').limit(20).select('runner', 'last_error', 'last_error_at');
+  } catch (error) {
+    // Before the provider migration: nothing to show.
+    logger.debug({ pluginId, error: (error as Error).message }, '[plugins] Could not read provider token refusals');
+    return refusals;
+  }
+  const refused = rows.find(row => typeof row.last_error === 'string' && REFUSED_TOKEN.test(row.last_error));
+  if (refused) refusals.set(token.name, { reason: refused.last_error!.slice(0, PLUGIN_CONNECTION_CHECK_REASON_CHARS), at: Number(refused.last_error_at), runner: refused.runner });
+  return refusals;
 }

@@ -39,6 +39,9 @@ export async function resolveProviderTargets(deps: Pick<RunnerProviderController
 /** Whether a provider-backed runner may take new runs now, and why not. */
 export interface ProviderRunnerAvailability { usable: boolean; reason?: string }
 
+/** A plugin's health, and when an administrator last changed it: a token saved or cleared, settings, enablement. */
+export interface ProviderPluginHealth extends ProviderRunnerAvailability { changedAt?: number }
+
 export interface EnrolledMachineRunner { state: 'pending' | 'active' | 'revoked' | 'missing'; connected: boolean }
 
 export interface RunnerProviderControllerDeps {
@@ -49,8 +52,11 @@ export interface RunnerProviderControllerDeps {
     manifest(pluginId: string): Promise<PluginManifest | undefined>;
     /** Run one handler of the plugin; never throws. `secretInputs` are redacted from its logs and refused by its state. */
     invoke(pluginId: string, handler: string, input: PluginHandlerInput, secretInputs?: readonly string[]): Promise<PluginHandlerRun>;
-    /** Whether the plugin can serve its providers: installed, enabled, granted `runners.provision`, deliveries not paused or degraded. */
-    pluginHealth(pluginId: string): Promise<ProviderRunnerAvailability>;
+    /**
+     * Whether the plugin can serve its providers: installed, enabled, granted `runners.provision`, deliveries not paused or
+     * degraded. With when it was last changed: a token replaced after its calls started failing clears that state.
+     */
+    pluginHealth(pluginId: string): Promise<ProviderPluginHealth>;
     /** Create the pending runner a machine enrols as, with a one-time enrolment token. */
     createMachineRunner(input: { id: string; name: string; ephemeral: boolean; plugin: string; tokenTtlMs: number }): Promise<{ token: string }>;
     /** Mint a fresh one-time token for a machine runner that has not enrolled yet (a retried `provision`). */

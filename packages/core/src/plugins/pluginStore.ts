@@ -2,7 +2,7 @@ import type { Knex } from 'knex';
 import {
   PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_CONNECTION_VALUE_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
-  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
+  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { DURABLE_ADMIN_REQUIRED } from '../extensions/extensionErrors.js';
@@ -14,7 +14,9 @@ import { discardOAuthConnectionsOf, oauthConnectionStates } from '../extensions/
 import { PluginContributions, oauthServersOf, pluginContributionViews, type PluginOAuthClient } from './pluginContributions.js';
 import { pluginTemplateIds } from './pluginTemplates.js';
 import { pluginSettingHostProblems } from './pluginSettingHosts.js';
-import { checkPluginConnection, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
+import {
+  checkPluginConnection, providerTokenRefusals, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome,
+} from './pluginConnectionCheck.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
@@ -142,11 +144,13 @@ export class PluginStore {
     const snapshot = library ?? (await this.library.head()).snapshot;
     const ids = templateIds ?? pluginTemplateIds(await this.manifests());
     const checks = row ? await storedConnectionChecks(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionCheckState>();
+    const refusals = row ? await providerTokenRefusals(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionRefusal>();
     const connections = [];
     for (const status of base.connections) {
       const servers = status.type === 'oauth' && row ? oauthServersOf(manifest, pluginId, snapshot, status.name) : [];
       const check = checks.get(status.name);
-      if (!servers.length) { connections.push(check ? { ...status, check } : status); continue; }
+      const refused = refusals.get(status.name);
+      if (!servers.length) { connections.push({ ...status, ...(check && { check }), ...(refused && { refused }) }); continue; }
       const states = Object.values(await oauthConnectionStates(this.database, snapshot.instanceId, servers));
       const state: PluginConnectionState = states.every(s => s === 'connected') ? 'connected' : states.includes('needs_sign_in') ? 'needs_sign_in' : 'not_connected';
       connections.push({ ...status, state });

@@ -7,6 +7,7 @@ import type { PluginHttpTransport, PluginHttpTransportRequest } from '../src/plu
 import type { PluginConnectionCheckOptions } from '../src/plugins/pluginConnectionCheck.js';
 import { storedPluginRunners } from '../src/plugins/pluginConnectionCheck.js';
 import { FIXTURE_ID, pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
+import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
 
 /**
  * Saving a token whose connection declares a `check`: the official Hetzner
@@ -193,3 +194,32 @@ test('no check runs for a non-administrator, a value refused anyway, a clear, or
   assert.equal(tokenStatus(view).check, undefined, 'a connection without a check has no check state');
   assert.equal(f.http.requests.length, 1);
 });
+
+test('a stored provider token the service refused after it was saved shows on the plugin view, with the newest refusal only', async t => {
+  const f = await providerFixture(t, 'fly-machines', () => ({ status: 200, body: [] }));
+  // No runner names an app yet: the token is saved unverified, without a request.
+  const view = await f.store.setConnection('1', 'fly-machines', 'api-token', FLY_TOKEN, { ...f.check, runners: async () => [] });
+  const setAt = tokenStatus(view).setAt!;
+  assert.equal(tokenStatus(view).refused, undefined);
+  if (!await f.database.schema.hasTable('runner_provider_machines')) await machinesMigration(f.database);
+  const machine = (id: string, runner: string, error: string | null, at: number | null) => ({
+    provisioning_id: id, runner, plugin_id: 'fly-machines', provider_id: 'machine', mode: 'ephemeral', state: 'destroyed',
+    last_error: error, last_error_at: at, requested_at: setAt - 60_000, updated_at: setAt,
+  });
+  await f.database('runner_provider_machines').insert([
+    machine('prv-old', 'flym1', 'Fly Machines answered HTTP 403 (the old token)', setAt - 1),
+    machine('prv-other', 'flym1', 'Fly Machines answered HTTP 422 (invalid_size)', setAt + 3),
+    machine('prv-new', 'flym4', 'Fly Machines answered HTTP 403 (the saved deploy token has no access to the runner app)', setAt + 2),
+    machine('prv-older', 'flym4', 'Fly Machines answered HTTP 401 (incomplete)', setAt + 1),
+    machine('prv-ok', 'flym4', null, null),
+  ]);
+  assert.deepEqual(tokenStatus(await f.store.get('1', 'fly-machines')).refused, {
+    reason: 'Fly Machines answered HTTP 403 (the saved deploy token has no access to the runner app)', at: setAt + 2, runner: 'flym4',
+  });
+  // A replaced token clears it: the refusals came before the new save.
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const replaced = await f.store.setConnection('1', 'fly-machines', 'api-token', `${FLY_TOKEN}2`, { ...f.check, runners: async () => [] });
+  assert.equal(tokenStatus(replaced).refused, undefined);
+  assert.doesNotMatch(JSON.stringify(replaced), /flycheck-sentinel/);
+});
+

@@ -37,7 +37,13 @@ export interface PluginConnectionStatus {
   setBy?: string; setAt?: number;
   /** For a stored `token` whose manifest entry has a `check`: what the check said when it was saved. */
   check?: PluginConnectionCheckState;
+  /**
+   * For the stored `token` of a plugin with runner providers: the service refused it (HTTP 401 or 403) after it was
+   * saved, when a runner's machine was started or destroyed. The newest such refusal; it never contains the token.
+   */
+  refused?: PluginConnectionRefusal;
 }
+export interface PluginConnectionRefusal { reason: string; at: number; runner: string }
 /**
  * The outcome of the connection check of a stored token, at `at`: `verified`,
  * or `unverified` with the reason (the service could not be reached, or there

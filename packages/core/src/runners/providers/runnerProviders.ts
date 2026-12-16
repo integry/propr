@@ -17,7 +17,7 @@ import type { ComputeRate } from '../../agents/runtime/computeUsage.js';
 import type { PluginHandlerSource } from '../../plugins/pluginHandlerRunner.js';
 import type { PluginCatalogSource } from '../../plugins/pluginCatalog.js';
 import { RunnerProviderController } from './runnerProviderController.js';
-import type { RunnerProviderControllerDeps } from './runnerProviderTypes.js';
+import type { ProviderPluginHealth, RunnerProviderControllerDeps } from './runnerProviderTypes.js';
 import type { ProviderMachine } from './runnerProviderMachines.js';
 import { ProviderRunnerRuntime, providerMachineRuntime } from './runnerProviderRuntime.js';
 import { agentRunnerEnvironment, operatorAgentRunners } from '../../agents/runtime/runtimeSelection.js';
@@ -61,24 +61,27 @@ export async function providerInstanceId(database: Knex, environment: NodeJS.Pro
     return row.instance_id;
 }
 
-interface InstallationHealthRow { enabled: number | boolean; granted_permissions: string | null; paused_at: number | string | null; degraded_at: number | string | null }
+interface InstallationHealthRow { enabled: number | boolean; granted_permissions: string | null; updated_at: number | string | null; paused_at: number | string | null; degraded_at: number | string | null }
 
 /**
  * Whether plugin `pluginId` can serve its runner providers: installed,
  * enabled, granted `runners.provision`, and its deliveries neither paused
- * nor Degraded (the plugin runtime's health states).
+ * nor Degraded (the plugin runtime's health states); and when it was last
+ * changed, so a replaced token ends the failing state of the old one.
  */
-export async function runnerProviderPluginHealth(database: Knex, pluginId: string): Promise<{ usable: boolean; reason?: string }> {
+export async function runnerProviderPluginHealth(database: Knex, pluginId: string): Promise<ProviderPluginHealth> {
     const row = await database('plugin_installations as i').leftJoin('plugin_dispatch as d', 'd.plugin_id', 'i.plugin_id')
-        .where('i.plugin_id', pluginId).first('i.enabled', 'i.granted_permissions', 'd.paused_at', 'd.degraded_at') as InstallationHealthRow | undefined;
+        .where('i.plugin_id', pluginId).first('i.enabled', 'i.granted_permissions', 'i.updated_at', 'd.paused_at', 'd.degraded_at') as InstallationHealthRow | undefined;
     if (!row) return { usable: false, reason: `plugin ${pluginId} is not installed` };
-    if (!row.enabled) return { usable: false, reason: `plugin ${pluginId} is disabled` };
+    // Every administrator change bumps it, a token saved or cleared included.
+    const set = Number(row.updated_at) > 0 ? { changedAt: Number(row.updated_at) } : {};
+    if (!row.enabled) return { usable: false, reason: `plugin ${pluginId} is disabled`, ...set };
     let granted: unknown = [];
     try { granted = JSON.parse(row.granted_permissions ?? '[]'); } catch { /* none */ }
-    if (!Array.isArray(granted) || !granted.includes('runners.provision')) return { usable: false, reason: `plugin ${pluginId} is not granted runners.provision` };
-    if (row.paused_at !== null && row.paused_at !== undefined) return { usable: false, reason: `plugin ${pluginId} is paused` };
-    if (row.degraded_at !== null && row.degraded_at !== undefined) return { usable: false, reason: `plugin ${pluginId} is failing` };
-    return { usable: true };
+    if (!Array.isArray(granted) || !granted.includes('runners.provision')) return { usable: false, reason: `plugin ${pluginId} is not granted runners.provision`, ...set };
+    if (row.paused_at !== null && row.paused_at !== undefined) return { usable: false, reason: `plugin ${pluginId} is paused`, ...set };
+    if (row.degraded_at !== null && row.degraded_at !== undefined) return { usable: false, reason: `plugin ${pluginId} is failing`, ...set };
+    return { usable: true, ...set };
 }
 
 /** Tell the instance administrators that a machine could not be destroyed. */

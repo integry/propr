@@ -10,7 +10,7 @@ export const clipError = (text: string | null | undefined) => (text ? text.slice
 
 export class ProviderCallFailures {
     /** Consecutive failed provider calls of each plugin, and when they started failing. */
-    private readonly failures = new Map<string, { count: number; since: number; lastError: string }>();
+    private readonly failures = new Map<string, { count: number; since: number; last: number; lastError: string }>();
 
     constructor(private readonly now: () => number) {}
 
@@ -21,7 +21,16 @@ export class ProviderCallFailures {
         const count = (current?.count ?? 0) + 1;
         // A cooldown that ran out starts a fresh window: one more failure makes it unavailable again.
         const since = current && this.now() - current.since < PROVIDER_FAILING_COOLDOWN_MS ? current.since : this.now();
-        this.failures.set(plugin, { count, since, lastError: clipError(run.error) ?? 'failed' });
+        this.failures.set(plugin, { count, since, last: this.now(), lastError: clipError(run.error) ?? 'failed' });
+    }
+
+    /**
+     * The plugin was changed at `at` (a token replaced): failures that all came before no longer say anything
+     * about it. A failure after the change, with the new token, keeps the window.
+     */
+    forgetBefore(plugin: string, at: number): void {
+        const failing = this.failures.get(plugin);
+        if (failing && failing.last < at) this.failures.delete(plugin);
     }
 
     /** Why `plugin`'s runners are unavailable because its calls keep failing, or null. */
@@ -38,7 +47,7 @@ export class ProviderCallFailures {
  * unavailable server type was tried again every minute or two for as long as runs waited.
  */
 export class ProvisionBlocks {
-    private readonly blocks = new Map<string, { until: number; reason: string; settings: string }>();
+    private readonly blocks = new Map<string, { at: number; until: number; reason: string; settings: string }>();
     /** Consecutive machines of each runner that stopped before their runner joined (see `bootFailed`). */
     private readonly bootFailures = new Map<string, number>();
 
@@ -47,12 +56,18 @@ export class ProvisionBlocks {
     /** No new machine for `runner` until the cooldown passes or its settings change. Returns the unavailability reason. */
     block(runner: string, error: string, settings: unknown): string {
         const reason = clipError(error) ?? 'provision failed';
-        this.blocks.set(runner, { until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: JSON.stringify(settings) });
+        this.blocks.set(runner, { at: this.now(), until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: JSON.stringify(settings) });
         return `its last machine could not be provisioned (${reason})`;
     }
 
     clear(runner: string): void {
         this.blocks.delete(runner);
+    }
+
+    /** Its plugin was changed at `at` (a token replaced): a block from before ends, so the next run tries again. */
+    forgetBefore(runner: string, at: number): void {
+        const block = this.blocks.get(runner);
+        if (block && block.at < at) this.blocks.delete(runner);
     }
 
     /**

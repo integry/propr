@@ -9,6 +9,7 @@ import { up as machinesMigration } from '../src/db/migrations/20261213000000_cre
 import { up as handoffsMigration } from '../src/db/migrations/20261213100000_create_runner_bootstrap_handoffs.js';
 import { RunnerBootstrapHandoffs } from '../src/runners/runnerBootstrapHandoff.js';
 import { RunnerProviderController } from '../src/runners/providers/runnerProviderController.js';
+import { ProviderCallFailures } from '../src/runners/providers/runnerProviderFailures.js';
 import { DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderTypes.js';
 import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
 import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
@@ -39,7 +40,7 @@ const definition = (settings: Record<string, string | number | boolean> = {}, id
 interface Harness {
   database: Knex; fake: FakeRunnerProvider; controller: RunnerProviderController; clock: { now: number };
   runners: Map<string, EnrolledMachineRunner>; tokens: string[]; retired: string[]; notices: ProviderMachine[];
-  health: { usable: boolean; reason?: string }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
+  health: { usable: boolean; reason?: string; changedAt?: number }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
   join(provisioningId?: string): Promise<void>;
   restart(): RunnerProviderController;
 }
@@ -68,7 +69,7 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
   const runners = new Map<string, EnrolledMachineRunner>();
   const tokens: string[] = []; const retired: string[] = []; const notices: ProviderMachine[] = [];
   const invocations: Harness['invocations'] = [];
-  const health = { usable: true } as { usable: boolean; reason?: string };
+  const health = { usable: true } as { usable: boolean; reason?: string; changedAt?: number };
   const definitions = options.definitions ?? [definition()];
   const build = () => new RunnerProviderController({
     database, now: () => clock.now, instanceId: 'test-instance', instanceUrl: INSTANCE_URL, environment: options.environment ?? {},
@@ -855,6 +856,64 @@ test('a paused plugin makes its runner unavailable to placement, so runs spill, 
   await h.controller.tick();
   assert.equal((await h.controller.store.get(running.machine.provisioningId))?.state, 'ready');
   assert.equal(h.fake.machines.size, 1);
+});
+
+test('replacing a refused token ends the runner\'s block at once, in a process that runs no pass too', async t => {
+  // A revoked token: Fly answers 403 when a run or login starts a machine. Saving a new token used to leave the
+  // runner blocked (and the plugin failing) for the cooldown, so the next login said no runner could take it.
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  const provision = h.fake.handlers.provision;
+  let calls = 0;
+  h.fake.handlers.provision = async () => { calls++; throw new PluginDeliveryError('Acme Cloud answered HTTP 403 (the API token was refused)', { permanent: true }); };
+  await h.controller.tick();
+  assert.equal(calls, 1);
+  assert.match(h.controller.availabilityOf('cloud').reason ?? '', /its last machine could not be provisioned \(Acme Cloud answered HTTP 403/);
+  // An administrator replaces the token: the plugin's update time moves past the block.
+  h.fake.handlers.provision = provision;
+  h.clock.now += 1_000;
+  h.health.changedAt = h.clock.now;
+  h.clock.now += 1_000;
+  // The API process reads it at once (no tick there); the worker on its next pass.
+  await h.controller.pluginChanged('acme-cloud');
+  assert.equal(h.controller.availabilityOf('cloud').usable, true);
+  await h.controller.tick();
+  assert.equal(calls, 1, 'the refused provision is not repeated');
+  assert.equal(h.fake.machines.size, 1, 'a machine starts with the new token, well before the cooldown ends');
+});
+
+test('a destroy that failed before the token was replaced is retried at once, not after its backoff', async t => {
+  const h = await harness(t);
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(() => undefined);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  aborts.abort();
+  await acquiring;
+  h.fake.fail('destroy', 'Acme Cloud answered HTTP 403 (the API token was refused)');
+  h.clock.now += 301_000;
+  await h.controller.tick();
+  const [machine] = await h.controller.store.live();
+  assert.equal(machine.state, 'destroying');
+  h.fake.recover('destroy');
+  h.clock.now += 1_000;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroying', 'still in its backoff');
+  h.health.changedAt = h.clock.now;
+  h.clock.now += 1_000;
+  assert.ok(machine.nextAttemptAt! > h.clock.now);
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+});
+
+test('a plugin change ends its failing state only when every failure came before it', () => {
+  const clock = { now: 1_000 };
+  const failures = new ProviderCallFailures(() => clock.now);
+  const failed = { outcome: 'failed', error: 'Acme Cloud answered HTTP 403' } as never;
+  for (let i = 0; i < 3; i++) { failures.note('acme-cloud', failed); clock.now += 10; }
+  assert.match(failures.failingReason('acme-cloud') ?? '', /its provider calls are failing/);
+  failures.forgetBefore('acme-cloud', 1_000);
+  assert.ok(failures.failingReason('acme-cloud'), 'a change before the latest failure leaves the window');
+  failures.forgetBefore('acme-cloud', clock.now);
+  assert.equal(failures.failingReason('acme-cloud'), null);
 });
 
 test('a failed destroy is retried with backoff and surfaced to the operators', async t => {

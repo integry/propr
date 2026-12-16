@@ -64,6 +64,8 @@ export class RunnerProviderController {
     private readonly events = new EventEmitter();
     private readonly waiters = new Set<Waiter>();
     private readonly availability = new Map<string, ProviderRunnerAvailability>();
+    /** When each plugin was last changed by an administrator, as last read: failures and blocks from before end. */
+    private readonly pluginChangedAt = new Map<string, number>();
     private readonly failures: ProviderCallFailures;
     private readonly provisionBlocks: ProvisionBlocks;
     private lastList = 0;
@@ -100,6 +102,16 @@ export class RunnerProviderController {
     }
 
     /** Whether runner `runner` may take new runs, as last checked (placement reads this synchronously). */
+    /**
+     * Plugin `pluginId` was changed in this process (a token saved or cleared): read the availability of its runners
+     * again now, so a login or placement here does not wait for the next pass to see a replaced token.
+     */
+    async pluginChanged(pluginId: string): Promise<void> {
+        const { targets } = await this.targets();
+        // No pass here: the process that runs the timer (the worker) provisions and retries destroys on its next tick.
+        for (const target of targets.filter(t => t.config.plugin === pluginId)) await this.refreshAvailability(target);
+    }
+
     availabilityOf(runner: string): ProviderRunnerAvailability {
         return this.availability.get(runner) ?? { usable: true };
     }
@@ -221,7 +233,14 @@ export class RunnerProviderController {
         let availability: ProviderRunnerAvailability;
         if (!target.definition.enabled) availability = { usable: false, reason: 'the runner is disabled' };
         else {
-            availability = await this.deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message }));
+            const { changedAt, ...health } = await this.deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message, changedAt: undefined }));
+            availability = health;
+            if (changedAt !== undefined) {
+                // A token replaced after the calls started failing: the old token's failures and blocks say nothing about it.
+                this.failures.forgetBefore(plugin, changedAt);
+                this.provisionBlocks.forgetBefore(target.definition.id, changedAt);
+                this.pluginChangedAt.set(plugin, changedAt);
+            }
             const failing = availability.usable ? this.failures.failingReason(plugin) : null;
             if (failing) availability = { usable: false, reason: failing };
             const blocked = availability.usable ? this.provisionBlocks.reason(target.definition.id, target.config.settings) : null;
@@ -491,7 +510,10 @@ export class RunnerProviderController {
     /** Retry the destroys that are due. */
     private async retryDestroys(): Promise<void> {
         const now = this.now();
-        for (const machine of (await this.store.live()).filter(m => m.state === 'destroying' && (m.nextAttemptAt ?? 0) <= now)) await this.attemptDestroy(machine);
+        // A destroy that failed before its plugin was changed (a refused token replaced) is retried now, not after its backoff.
+        const due = (m: ProviderMachine) => (m.nextAttemptAt ?? 0) <= now
+            || (m.lastErrorAt !== null && m.lastErrorAt < (this.pluginChangedAt.get(m.pluginId) ?? 0));
+        for (const machine of (await this.store.live()).filter(m => m.state === 'destroying' && due(m))) await this.attemptDestroy(machine);
     }
 
     /**
