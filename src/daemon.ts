@@ -6,13 +6,10 @@ import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import { parseTruthyEnvValue, resolveGithubEventIntakeMode } from '@propr/shared';
 import {
-    getAuthenticatedOctokit,
     generateCorrelationId,
     getGitHubPollingRetryAt,
     withGitHubCaller,
     handleError,
-    withRetry,
-    retryConfigs,
     shutdownQueue,
     getDefaultModel,
     initializeWebhookHandler,
@@ -32,20 +29,19 @@ import {
     setGitHubRateBudgetStorage,
     WRITE_GITHUB_RATE_WINDOW,
     runMigrations, installIssueDispatchPublication,
-    readAgentIntakeBlocker, readAgentIntakeSkipBlocker, agentIntakeSkipBlocker,
+    readAgentIntakeBlocker, readAgentIntakeSkipBlocker,
     logger,
     loadAllConfigs,
     reloadConfigs,
     getRepos,
     monitoredRepositoryFilter,
-    getBotUsername, detectVerifiedBotUsername,
+    getBotUsername,
     getUserWhitelist,
     getFollowupKeywords,
     getPrimaryProcessingLabels,
     loadSettingsFromConfig,
     type AgentIntakeBlocker, type CommentPayload, type CommentEventConfig, type CommentEventType, type DeliveryDisposition,
 } from '@propr/core';
-import { pollForPullRequestComments } from './polling/prCommentPolling.js';
 import { resetQueues, resetIssueLabels } from './daemon/queueReset.js';
 import { sweepDraftContext } from './daemon/draftContextSweep.js';
 import { sweepRepositoryEvents } from './daemon/repositoryEventRetention.js';
@@ -65,9 +61,10 @@ import { processDetectedIssue, fetchIssuesForRepo, type DetectedIssue } from './
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
-import { readSkippedIssuesByRepository, scanIssueRepository, scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
+import { scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
 import { createGitHubPollingScheduler } from './daemon/githubPollingScheduler.js';
+import { runGitHubPollingCycle } from './daemon/githubPollingCycle.js';
 import { resolveShutdownTimeoutMs } from './allInOneConfig.js';
 import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
 
@@ -109,64 +106,12 @@ function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
 }
 
 
-async function pollForIssues(signal?: AbortSignal): Promise<DetectedIssue[]> {
-    const correlationId = generateCorrelationId();
-    const correlatedLogger: Logger = logger.withCorrelation(correlationId);
-
-    if (signal?.aborted || getGitHubPollingRetryAt() > Date.now()) return [];
-    correlatedLogger.info('Starting GitHub issue polling cycle...');
-
-    let octokit;
-    try {
-        octokit = await withRetry(
-            () => getAuthenticatedOctokit(),
-            { ...retryConfigs.githubApi, correlationId },
-            'get_authenticated_octokit'
-        );
-    } catch (authError) {
-        handleError(authError, 'Failed to get authenticated Octokit instance', { correlationId });
-        return [];
-    }
-
-    const allDetectedIssues: DetectedIssue[] = [];
-    const repos = getRepos();
-    const intakeBlocker = await readAgentIntakeBlocker(redisClient);
-    // A worker that is still starting is no reason to skip: the work is queued.
-    const readBlocker = async () => agentIntakeSkipBlocker(intakeBlocker ?? await readAgentIntakeBlocker(redisClient));
-    const skipped = intakeBlocker ? undefined : await readSkippedIssuesByRepository(redisClient);
-    await reconcileTaskIntentsSafely(redisClient, repos, Boolean(intakeBlocker));
-
-    for (const repoFullName of repos) {
-        if (signal?.aborted || getGitHubPollingRetryAt() > Date.now()) break;
-        correlatedLogger.debug({ repository: repoFullName }, 'Polling repository');
-
-        try {
-            const issues = await scanIssueRepository(octokit, repoFullName, correlationId, {
-                redis: redisClient, readBlocker, skipped: skipped?.get(repoFullName.toLowerCase()),
-            });
-            allDetectedIssues.push(...issues);
-
-            if (ENABLE_PR_COMMENT_POLLING && !signal?.aborted && getGitHubPollingRetryAt() <= Date.now()) {
-                await pollForPullRequestComments(octokit, repoFullName, correlationId, {
-                    redisClient,
-                    resolveReceiptAuthor: detectVerifiedBotUsername,
-                    PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
-                    MODEL_LABEL_PATTERN,
-                    readIntakeBlocker: readBlocker,
-                });
-            }
-
-        } catch (error) {
-            handleError(error, `Error polling repository ${repoFullName}`, { correlationId });
-        }
-    }
-
-    correlatedLogger.info({
-        totalIssues: allDetectedIssues.length,
-        repositories: repos.length
-    }, 'Polling cycle completed');
-
-    return allDetectedIssues;
+function pollForIssues(signal?: AbortSignal) {
+    return runGitHubPollingCycle({
+        redisClient,
+        enablePullRequestComments: ENABLE_PR_COMMENT_POLLING,
+        modelLabelPattern: MODEL_LABEL_PATTERN,
+    }, signal);
 }
 
 // Reclaim stale draft context (generated_context + cached file previews) past its TTL.
