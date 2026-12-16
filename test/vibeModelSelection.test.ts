@@ -94,12 +94,12 @@ test('persisted hashed GLM 5.2 labels pin the original Vibe account and its sele
     const agents = [fallback, { config }];
     const registry = AgentRegistry.getInstance();
     t.mock.method(registry, 'ensureInitialized', async () => {});
-    t.mock.method(registry, 'getAllAgents', () => agents);
+    t.mock.method(registry, 'getAllAgents', () => agents.filter(a => a.config.enabled));
+    t.mock.method(registry, 'getAllConfigs', async () => agents.map(a => a.config));
     t.mock.method(registry, 'getDefaultAgent', () => fallback);
     t.mock.method(registry, 'getAgentByAlias', (alias: string) => agents.find(agent => agent.config.alias === alias));
-    const label = buildAgentModelLlmLabel('vibe', config.alias, {
-        id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52',
-    }).slice(4);
+    const retired = { id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52' };
+    const label = buildAgentModelLlmLabel('vibe', config.alias, retired).slice(4);
     assert.equal(label, 'mistral-research-and-editing-work-ac~za-vtedgx');
     const log = pino({ level: 'silent' });
     const expected = { agentAlias: config.alias, model: 'zai-glm-5-3' };
@@ -107,13 +107,45 @@ test('persisted hashed GLM 5.2 labels pin the original Vibe account and its sele
     assert.deepEqual(await resolveReviewAssignments([label], undefined, log), [{ ...expected, label }]);
 
     const reject = async (token: string) => {
+        await assert.rejects(resolveLlmLabel(token), ReviewModelResolutionError);
         await assert.rejects(resolveReviewModels([token]), ReviewModelResolutionError);
         await assert.rejects(resolveReviewAssignments([token], undefined, log), /None of the explicitly requested review models/);
     };
+    const short = { ...config, id: 'short', alias: label.split('~')[0] };
+    assert.equal(buildAgentModelLlmLabel('vibe', short.alias, retired), `llm-${short.alias}-glm52`);
+    agents.unshift({ config: short });
+    for (const type of ['vibe', 'codex'] as const) {
+        short.type = type;
+        short.supportedModels = type === 'vibe' ? ['zai-glm-5-3'] : ['gpt-5.5'];
+        for (const token of [label, label.toUpperCase()]) {
+            assert.deepEqual(await resolveLlmLabel(token), expected);
+            assert.deepEqual(await resolveReviewAssignments([token], undefined, log), [{ ...expected, label: token }]);
+        }
+    }
     await reject(label.replace('~za-', '~xx-'));
+    config.enabled = false;
+    await reject(label.toUpperCase());
+    config.enabled = true;
     config.supportedModels = ['zai-glm-5-4'];
     await reject(label);
     config.supportedModels = ['zai-glm-5-3'];
-    agents.push({ config: { ...config, id: 'staging', alias: config.alias.replace('prod', 'staging') } });
+    const staging = { ...config, id: 'staging', alias: config.alias.replace('prod', 'staging') };
+    assert.equal(buildAgentModelLlmLabel('vibe', staging.alias, retired), `llm-${label}`);
+    agents.push({ config: staging });
     await reject(label);
+    staging.enabled = false;
+    await reject(label);
+    staging.enabled = true;
+    staging.supportedModels = ['zai-glm-5-4'];
+    await reject(label);
+    agents.splice(2);
+    await reject(label);
+    await reject(label.toUpperCase());
+
+    // The same model ID on another provider is not a Vibe migration.
+    const other = { ...config, id: 'custom', type: 'opencode' as const, alias: 'custom-provider-with-a-long-account-name-for-testing', supportedModels: [retired.id] };
+    agents.push({ config: other });
+    const dynamic = buildAgentModelLlmLabel(other.type, other.alias, { ...retired, githubLabel: `llm-opencode~${retired.id}` }).slice(4);
+    assert.match(dynamic, /~.+-vtedgx$/);
+    assert.deepEqual(await resolveLlmLabel(dynamic), { agentAlias: other.alias, model: retired.id });
 });
