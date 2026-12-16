@@ -185,12 +185,36 @@ for (const fixture of [
     expect(addBox.x + addBox.width).toBeLessThanOrEqual(headerBox.x + headerBox.width + 1);
 
     await addButton.click();
-    const aliasDraft = page.getByLabel('ID / Alias');
+    const dialog = page.getByRole('dialog', { name: 'Add new agent' });
+    const aliasDraft = dialog.getByLabel('ID / Alias');
     await aliasDraft.fill('resize-draft');
+
+    // The portalled dialog owns focus while open. A resize handle behind it
+    // must not take keyboard focus or move the panes.
+    const handleXWithDialog = (await box(handle)).x;
+    expect(await handle.evaluate(element => Boolean(element.closest('[inert]')))).toBe(true);
+    await handle.evaluate(element => (element as HTMLElement).focus());
+    await expect(aliasDraft).toBeFocused();
+    await page.keyboard.press('ArrowLeft');
+    expect(Math.abs((await box(handle)).x - handleXWithDialog)).toBeLessThanOrEqual(1);
+
+    // An actual window resize can still happen with the editor open.
+    await page.setViewportSize({ width: fixture.width + 48, height: fixture.height + 16 });
+    await expect.poll(async () => (await box(group)).width).toBeGreaterThan(groupBoxBefore.width);
+    await expect(aliasDraft).toHaveValue('resize-draft');
+    await page.setViewportSize({ width: fixture.width, height: fixture.height });
+    await expect.poll(async () => (await box(group)).width).toBeCloseTo(groupBoxBefore.width, 0);
+    await expect(aliasDraft).toHaveValue('resize-draft');
+    await expect(composer).toHaveValue('Keep this playground draft while resizing');
+
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(addButton).toBeFocused();
     const handleXBeforeKeyboardResize = (await box(handle)).x;
     await handle.press('ArrowLeft');
-    expect(Math.abs((await box(handle)).x - handleXBeforeKeyboardResize)).toBeGreaterThan(1);
-    await expect(aliasDraft).toHaveValue('resize-draft');
+    await expect.poll(async () => Math.abs((await box(handle)).x - handleXBeforeKeyboardResize)).toBeGreaterThan(1);
+    await expectAlignedPane(configurationPane, configurationHeader, configurationScroll);
+    await expectAlignedPane(playgroundPane, playgroundHeader, playgroundContent);
     await expect(composer).toHaveValue('Keep this playground draft while resizing');
   });
 }
