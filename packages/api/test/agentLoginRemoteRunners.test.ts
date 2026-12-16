@@ -161,7 +161,7 @@ test('without local Docker and without a runner that can host it, the login fail
     error instanceof NoLoginRuntimeError && /no local Docker/.test(error.message) && /Paste a key or token/.test(error.message) && !/docker\.sock/.test(error.message));
 });
 
-test('when every runner that could host the login refuses it, the error gives their reasons instead of "lists no runner"', async () => {
+test('when the listed runner is disabled, the login names it and offers an alternative', async () => {
   setAgentRunnerDefinitions([
     { id: 'old-box', kind: 'remote', enabled: false, settings: {} },
     { id: 'sprites-a', kind: 'sprites', enabled: true, settings: { PROPR_SPRITES_TOKEN: 'token-a' } },
@@ -170,9 +170,21 @@ test('when every runner that could host the login refuses it, the error gives th
   const listed = { id: 'agent-r', type: 'opencode', runtime: ['old-box'] } as unknown as AgentConfig;
   await assert.rejects(resolver.resolve(listed), (error: Error) =>
     error instanceof NoLoginRuntimeError
-    && /no runner the agent lists can run it now: Agent runner "old-box" \(set by agent configuration\) is disabled\./.test(error.message)
+    && /no runner the agent lists can run it now: Agent runner "old-box" is disabled\./.test(error.message)
     && /Paste a key or token/.test(error.message) && !/lists no runner/.test(error.message));
   assert.deepEqual(started, []);
+});
+
+test('login errors describe unavailable runners without exposing provider diagnostics or unsafe names', () => {
+  const list = () => ['team-1', 'invalid\nname', 'team-3', 'team-4'].map(id => ({
+    runner: { id, kind: 'plugin', enabled: true, settings: {} },
+    refusal: 'synthetic private provider detail',
+  }));
+  assert.throws(() => runnerLoginBackend(agent('team-1'), apiEnvironment, undefined, list), (error: Error) =>
+    error instanceof NoLoginRuntimeError
+    && /Agent runner "team-1" is unavailable; An agent runner is unavailable/.test(error.message)
+    && /additional runners are unavailable/.test(error.message)
+    && !/synthetic|private|invalid|team-4/.test(error.message));
 });
 
 test('with local Docker the login keeps running in a local container, even for an agent on a runner', async () => {

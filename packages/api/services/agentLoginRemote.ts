@@ -21,7 +21,7 @@ import {
   type RemoteLoginProcess,
   type RemoteLoginRequest,
 } from '@propr/core';
-import { OPENCODE_LOGIN_COMPACT_ENV, getAgentLoginDescriptor, type AgentLoginDescriptor } from '@propr/shared';
+import { AGENT_RUNNER_ID_PATTERN, OPENCODE_LOGIN_COMPACT_ENV, getAgentLoginDescriptor, type AgentLoginDescriptor } from '@propr/shared';
 import { loginCredentialPaths, storeReturnedLoginFiles, type ReturnedLoginFile } from './agentCredentialStore.js';
 
 /**
@@ -56,6 +56,12 @@ const defaultRunnerLoginRuntime: RunnerLoginRuntimeLookup = id => {
   return runtime && typeof runtime.startLogin === 'function' ? runtime as RunnerLoginRuntime : undefined;
 };
 
+// Resolver errors become public session JSON. Never interpolate provider diagnostics here.
+function publicRunnerRefusal({ id, enabled }: { id: string; enabled: boolean }): string {
+  const name = AGENT_RUNNER_ID_PATTERN.test(id) ? `Agent runner "${id}"` : 'An agent runner';
+  return enabled ? `${name} is unavailable` : `${name} is disabled`;
+}
+
 /**
  * The first runner the agent lists that can host a login as a run: enabled, and an enrolled
  * runner or a provider-backed runner. Undefined when the agent lists none; when every such
@@ -70,10 +76,9 @@ export function runnerLoginBackend(
   const candidates = listed.filter(item => RUNNER_LOGIN_KINDS.has(item.runner.kind));
   const entry = candidates.find(item => !item.refusal);
   if (!entry) {
-    // Runners that could host the login but refuse it now (disabled, or a provider plugin that is failing):
-    // their reasons say what to fix, where "lists no runner" would send the user looking for a runner to add.
-    const refusals = candidates.flatMap(item => (item.refusal ? [item.refusal] : []));
-    if (refusals.length) {
+    if (candidates.length) {
+      const refusals = candidates.slice(0, 3).map(item => publicRunnerRefusal(item.runner));
+      if (candidates.length > 3) refusals.push('additional runners are unavailable');
       throw new NoLoginRuntimeError(`This instance has no local Docker to run the ${agent.type} login in, and no runner the agent lists can run it now: `
         + `${refusals.join('; ')}. Try again once the runner is available, or use "Paste a key or token" instead.`);
     }
