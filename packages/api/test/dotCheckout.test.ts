@@ -11,6 +11,8 @@ import express from 'express';
 import knex from 'knex';
 import { closeConnection, DotAgentQueue, DotCheckoutStore, makeDotCheckoutTar } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
+import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { createDotCheckoutHandler } from '../mcp/dotCheckout.js';
 
 after(closeConnection);
@@ -46,7 +48,10 @@ function fixture(t: TestContext) {
 test('streamed checkout is exact, private, scoped to an execute lease, and revocable', async t => {
   const { root, clone, worktree, pin, store } = fixture(t);
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
   await up(db);
+  await addPlanWorkspace(db);
+  await addMergeSnapshot(db);
   const queue = new DotAgentQueue(db);
   const signal = AbortSignal.timeout(10_000);
   assert.equal(await store.publish(pin, worktree, signal), true);
@@ -61,7 +66,6 @@ test('streamed checkout is exact, private, scoped to an execute lease, and revoc
   const server = createServer(app);
   t.after(async () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
-    await db.destroy();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
