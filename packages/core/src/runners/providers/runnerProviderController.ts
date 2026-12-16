@@ -57,7 +57,6 @@ interface Waiter { runner: string; signal?: AbortSignal }
 
 export class RunnerProviderController {
     readonly store: ProviderMachineStore;
-    readonly deps: RunnerProviderControllerDeps;
     private readonly now: () => number;
     private readonly lapseMs: number;
     private readonly listIntervalMs: number;
@@ -74,8 +73,7 @@ export class RunnerProviderController {
     private tickAgain = false;
     private timer: NodeJS.Timeout | undefined;
 
-    constructor(deps: RunnerProviderControllerDeps) {
-        this.deps = deps;
+    constructor(readonly deps: RunnerProviderControllerDeps) {
         this.now = deps.now ?? Date.now;
         this.lapseMs = deps.claimLapseMs ?? 5 * 60_000;
         this.listIntervalMs = deps.listIntervalMs ?? 10 * 60_000;
@@ -101,7 +99,6 @@ export class RunnerProviderController {
         await this.ticking;
     }
 
-    /** Whether runner `runner` may take new runs, as last checked (placement reads this synchronously). */
     /**
      * Plugin `pluginId` was changed in this process (a token saved or cleared): read the availability of its runners
      * again now, so a login or placement here does not wait for the next pass to see a replaced token.
@@ -112,19 +109,14 @@ export class RunnerProviderController {
         for (const target of targets.filter(t => t.config.plugin === pluginId)) await this.refreshAvailability(target);
     }
 
-    availabilityOf(runner: string): ProviderRunnerAvailability {
-        return this.availability.get(runner) ?? { usable: true };
-    }
+    /** Whether runner `runner` may take new runs, as last checked (placement reads this synchronously). */
+    availabilityOf(runner: string): ProviderRunnerAvailability { return this.availability.get(runner) ?? { usable: true }; }
 
     /** Runs waiting for a machine of `runner` in this process. */
-    waiting(runner: string): number {
-        return [...this.waiters].filter(waiter => waiter.runner === runner).length;
-    }
+    waiting(runner: string): number { return [...this.waiters].filter(waiter => waiter.runner === runner).length; }
 
     /** The provider-backed runners and their providers, as the definitions and manifests are now. */
-    targets(): Promise<ProviderRunnerTargets> {
-        return resolveProviderTargets(this.deps);
-    }
+    targets(): Promise<ProviderRunnerTargets> { return resolveProviderTargets(this.deps); }
 
     /**
      * Wait for a place on a ready machine of `runner` for one run, starting a
@@ -162,9 +154,7 @@ export class RunnerProviderController {
     }
 
     /** Keep a run's claim alive. */
-    async renew(claimId: string): Promise<void> {
-        await this.store.renewClaim(claimId);
-    }
+    async renew(claimId: string): Promise<void> { await this.store.renewClaim(claimId); }
 
     /** A run on a machine ended: drop its claim; an ephemeral machine is destroyed now. */
     async release(claimId: string): Promise<void> {
@@ -177,9 +167,7 @@ export class RunnerProviderController {
     }
 
     /** Run a tick soon (coalesced with one in progress). */
-    kick(): void {
-        void this.tick();
-    }
+    kick(): void { void this.tick(); }
 
     /** One pass over every provider-backed runner: joins, timeouts, scale up and down, destroy retries and (periodically) orphans. */
     tick(): Promise<void> {

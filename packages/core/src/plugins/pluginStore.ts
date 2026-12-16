@@ -14,9 +14,7 @@ import { discardOAuthConnectionsOf, oauthConnectionStates } from '../extensions/
 import { PluginContributions, oauthServersOf, pluginContributionViews, type PluginOAuthClient } from './pluginContributions.js';
 import { pluginTemplateIds } from './pluginTemplates.js';
 import { pluginSettingHostProblems } from './pluginSettingHosts.js';
-import {
-  checkPluginConnection, providerTokenRefusals, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome,
-} from './pluginConnectionCheck.js';
+import { checkPluginConnection, providerTokenRefusals, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
@@ -135,9 +133,8 @@ export class PluginStore {
     await viaLibrary(() => this.contributions.sync(trx, { pluginId, manifest: loaded.manifest, record: loaded.row ? installationRecord(loaded.row) : null, connections, oauthClients, actor, resetRepositories: options.resetRepositories ?? false, deactivateOnly: options.deactivateOnly ?? false }));
   }
   /** The state view with OAuth connection states and the managed items and templates the plugin contributes. */
-  private async view(pluginId: string, loaded: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
-    const view = pluginView(pluginId, loaded.manifest, loaded.row, loaded.secrets);
-    const { manifest, row } = loaded;
+  private async view(pluginId: string, { manifest, row, secrets }: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
+    const view = pluginView(pluginId, manifest, row, secrets);
     if (!manifest) return view;
     // A disabled plugin whose command another enabled plugin has cannot be enabled: say so before the attempt.
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;

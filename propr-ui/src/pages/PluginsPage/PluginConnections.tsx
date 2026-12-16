@@ -86,6 +86,13 @@ function secretPlaceholder(declared: DeclaredConnection | undefined, webhookHost
   return prefix ? `${prefix}…` : undefined;
 }
 
+function secretDescribedBy(fieldId: string, webhookHosts: string[] | undefined, problem: string | null) {
+  const ids = [];
+  if (webhookHosts) ids.push(`${fieldId}-hosts`);
+  if (problem) ids.push(`${fieldId}-problem`);
+  return ids.join(' ') || undefined;
+}
+
 /** A write-only secret: the field never shows a stored value, only whether one is set and by whom. */
 function SecretField({ connection, declared, actions, locked, webhookHosts }: { connection: PluginConnectionView; declared?: DeclaredConnection; actions: PluginConnectionActions; locked: boolean; webhookHosts?: string[] }) {
   const [value, setValue] = useState('');
@@ -112,7 +119,7 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
           <textarea id={fieldId} rows={3} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} data-1p-ignore data-lpignore="true"
             className={`${inputClass} resize-y font-mono text-xs [overflow-wrap:anywhere]`} value={value}
             aria-invalid={problem ? true : undefined}
-            aria-describedby={[webhookHosts ? `${fieldId}-hosts` : '', problem ? `${fieldId}-problem` : ''].filter(Boolean).join(' ') || undefined}
+            aria-describedby={secretDescribedBy(fieldId, webhookHosts, problem)}
             placeholder={secretPlaceholder(declared, webhookHosts)}
             onChange={event => setValue(event.target.value)} />
         </label>
