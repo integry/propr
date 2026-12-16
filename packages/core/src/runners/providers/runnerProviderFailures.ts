@@ -4,8 +4,8 @@ import type { PluginCredentialBinding } from '../../plugins/pluginCredentialGene
  * failing makes its runners unavailable to placement until a call succeeds or
  * the cooldown runs out.
  */
-import type { PluginHandlerInput, PluginHandlerRun } from '@propr/shared';
-import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type RunnerProviderCall, type RunnerProviderControllerDeps } from './runnerProviderTypes.js';
+import { PROVIDER_INSTANCE_URL_ENV, type PluginHandlerInput, type PluginHandlerRun } from '@propr/shared';
+import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type ProviderRunnerAvailability, type RunnerProviderCall, type RunnerProviderControllerDeps, type ProviderRunnerTarget } from './runnerProviderTypes.js';
 
 export const clipError = (text: string | null | undefined) => (text ? text.slice(0, 1000) : null);
 
@@ -129,4 +129,44 @@ export class RunnerProviderCalls {
         this.failures.note(plugin, run, run.credentialRefusal, accepted);
         return run;
     }
+}
+
+
+/** An older asynchronous availability read must not overwrite a newer refresh or direct update. */
+export class RunnerAvailability {
+    private readonly values = new Map<string, ProviderRunnerAvailability>();
+    private readonly pending = new Map<string, Promise<ProviderRunnerAvailability>>();
+
+    get(runner: string): ProviderRunnerAvailability { return this.values.get(runner) ?? { usable: true }; }
+
+    set(runner: string, value: ProviderRunnerAvailability): void {
+        this.pending.delete(runner);
+        this.values.set(runner, value);
+    }
+
+    refresh(runner: string, read: () => Promise<ProviderRunnerAvailability>): Promise<ProviderRunnerAvailability> {
+        const pending = read().then(value => {
+            if (this.pending.get(runner) !== pending) return this.pending.get(runner) ?? this.get(runner);
+            this.set(runner, value);
+            return value;
+        }, error => {
+            if (this.pending.get(runner) === pending) this.pending.delete(runner);
+            throw error;
+        });
+        this.pending.set(runner, pending);
+        return pending;
+    }
+}
+
+/** Compute availability from current plugin health and the matching refusal state. */
+export async function readRunnerAvailability(target: ProviderRunnerTarget, deps: Pick<RunnerProviderControllerDeps, 'pluginHealth' | 'instanceUrl'>, calls: RunnerProviderCalls, blocks: ProvisionBlocks): Promise<ProviderRunnerAvailability> {
+    if (!target.definition.enabled) return { usable: false, reason: 'the runner is disabled' };
+    const plugin = target.config.plugin;
+    const health = await deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message }));
+    if (!health.usable) return health;
+    const failing = await calls.failingReason(plugin);
+    if (failing) return { usable: false, reason: failing };
+    const blocked = await blocks.reason(target.definition.id, target.config.settings, binding => calls.credentialReplaced(plugin, binding));
+    if (blocked) return { usable: false, reason: blocked };
+    return deps.instanceUrl ? health : { usable: false, reason: `no instance URL for machines to join (${PROVIDER_INSTANCE_URL_ENV})` };
 }
