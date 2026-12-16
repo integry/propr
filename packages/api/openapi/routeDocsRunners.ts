@@ -87,6 +87,7 @@ const RunnerMachine = component('RunnerMachine', z.object({
   ageSeconds: count,
   costUsd: z.number().nullable().describe('List-price cost so far at the runner\'s hourly rate; null when no rate is known.'),
   lastError: z.string().nullable(),
+  outdated: z.boolean().optional().describe('A live machine started with provider settings the runner no longer has: it takes no new runs and is retired once its runs end.'),
 }), 'A machine a provider plugin provisioned for a provider-backed runner.');
 
 const RunnerRate = component('RunnerRate', z.object({
@@ -195,6 +196,22 @@ const AddProviderRunnerRequest = component('AddProviderRunnerRequest', z.object(
   limit: z.number().int().positive().optional(),
 }).strict(), 'Add a runner of an installed provider plugin\'s type.');
 
+const ProviderRunnerSettingsRequest = component('ProviderRunnerSettingsRequest', z.object({
+  plugin: z.string().optional().describe('Must be the runner\'s plugin when given: the plugin and provider cannot be changed.'),
+  provider: z.string().optional().describe('Must be the runner\'s provider when given.'),
+  settings: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('The provider\'s settings, keys as in its manifest. Settings left out are cleared.'),
+  maxMachines: z.number().int().min(1),
+  minWarm: z.number().int().min(0).optional(),
+  runsPerMachine: z.number().int().min(1).optional(),
+  idleSeconds: z.number().int().optional(),
+  joinTimeoutSeconds: z.number().int().optional(),
+}).strict(), 'The full settings of a provider-backed runner, replacing its current ones; validated as on creation.');
+
+const ProviderRunnerSettingsResult = component('ProviderRunnerSettingsResult', z.object({
+  runner: RunnerStatus.nullable(),
+  changed: z.boolean().describe('False when the settings were already these (nothing was saved or audited).'),
+}), 'The runner after its settings were replaced.');
+
 const RunnerLimitRequest = component('RunnerLimitRequest', z.object({ limit: z.number().int().positive().nullable() }).strict(), 'Set (or clear, with null) the operator limit.');
 const RunnerRateRequest = component('RunnerRateRequest', z.object({ rate: RunnerRate.nullable() }).strict(), 'Set (or clear, with null) the runner\'s own rate.');
 
@@ -284,6 +301,20 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
     pathParams: RUNNER_PATH_PARAMS,
     requestBody: { schema: RunnerRateRequest },
     responses: { 200: { description: 'The runner.', schema: RunnerResult }, 400: { description: 'Invalid rate.' }, 404: { description: 'No such runner.' }, 409: { description: 'A built-in runner.' } },
+  },
+  'PUT /api/admin/runners/:runnerId/settings': {
+    operationId: 'setProviderRunnerSettings',
+    summary: 'Replace a provider-backed runner\'s settings',
+    description: `Replaces the scaling limits and provider settings of a provider-backed runner (kind \`plugin\`), validated as adding the runner validates them; omitted scaling limits take their defaults and omitted provider settings are cleared. The runner keeps its id, so agents listing it need no change. Scaling limits apply at once; lowering \`maxMachines\` starts no new machine above it and destroys no busy one. Machines started with other provider settings (another server type or location) take no new runs, finish the ones they hold and are then retired; new machines use the new settings. A runner whose last machine could not be provisioned is tried again at once with new provider settings. ${ADMIN_ONLY}`,
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    requestBody: { schema: ProviderRunnerSettingsRequest },
+    responses: {
+      200: { description: 'The runner, and whether anything changed.', schema: ProviderRunnerSettingsResult },
+      400: { description: 'Invalid settings (`INVALID_RUNNER_SETTINGS`), or an attempt to change the plugin or provider.' },
+      404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
+      409: { description: 'A built-in runner (`RUNNER_BUILT_IN`), a runner that is not provider-backed (`RUNNER_NOT_PROVIDER_BACKED`), its provider plugin is not installed (`UNKNOWN_RUNNER_PROVIDER`), or the settings changed during the request (`RUNNER_SETTINGS_CONFLICT`; reload and retry).' },
+    },
   },
   'POST /api/admin/runners/:runnerId/enable': {
     operationId: 'enableRunner',

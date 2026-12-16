@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Knex } from 'knex';
 import type { AgentConfig } from '../types.js';
-import { AGENT_RUNTIME_ENV, agentRunnerKind, selectedAgentRunner, type SelectedAgentRunner, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, selectedAgentRuntimeNames, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
+import { AGENT_RUNTIME_ENV, agentRunnerKind, selectedAgentRunner, type SelectedAgentRunner, dockerAgentRuntimeInUse, FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, selectedAgentRuntimeNames, runsOffWorker, SPRITES_AGENT_RUNTIME } from './runtimeSelection.js';
 
 /**
  * The configured instance runtime package list, without the Docker image
@@ -188,7 +188,7 @@ export async function remoteAgentRuntimeConfigured(
     configs?: ReadonlyArray<Pick<AgentConfig, 'runtime' | 'enabled'>>, environment: NodeJS.ProcessEnv = process.env,
     { published = readPublishedWorkerAgentRuntime }: RemoteAgentRuntimeOptions = {},
 ): Promise<boolean> {
-    const remote = (name: string) => name === SPRITES_AGENT_RUNTIME || name === FLY_MACHINES_AGENT_RUNTIME || name === 'remote';
+    const remote = runsOffWorker;
     const agents = (await agentSelections(configs).catch(() => [])).filter(config => config.enabled !== false);
     const publishedRuntime = await published().catch(() => undefined);
     const listsRemote = (config: Pick<AgentConfig, 'runtime'> | null) => selectedAgentRuntimeNames(config, environment).some(id => remote(agentRunnerKind(id)));

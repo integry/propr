@@ -1,6 +1,5 @@
 import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { AlertTriangle, Check, Copy, Plug, Server } from 'lucide-react';
-import type { PluginSettingValue } from '@propr/shared';
 import { CreationDialog } from '../../../components/CreationDialog';
 import { RelativeTime } from '../../../components/ui/RelativeTime';
 import {
@@ -8,13 +7,15 @@ import {
   type AddRemoteRunnerResponse, type RunnerProviderType, type RunnerStatus,
 } from '../../../api/runnersApi';
 import { PluginSettingField } from '../../PluginsPage/PluginSettingFields';
-import { clientSettingErrors, draftsOf, settingsPayload, type SettingDraft, type SettingDrafts } from '../../PluginsPage/pluginSettingsUi';
+import { clientSettingErrors, draftsOf, type SettingDraft, type SettingDrafts } from '../../PluginsPage/pluginSettingsUi';
 import { buttonClass, inputClass, labelClass, hintClass, fieldErrorClass, primaryButtonClass } from '../extensions/extensionUi';
-import { parseWholeNumber } from './runnerFormat';
+import {
+  SCALING_FIELDS, parseScaling, providerSettingsOf, typeKey, useProviderRunnerDrafts, type ScalingDraft, type ScalingKey,
+} from './providerRunnerSettings';
 
 const RUNNER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const actionsClass = 'flex flex-none flex-wrap justify-end gap-3 border-t border-slate-200 bg-slate-50 px-5 py-4 sm:px-7';
-const bodyClass = 'min-w-0 space-y-4 px-5 py-5 text-sm sm:px-7';
+export const actionsClass = 'flex flex-none flex-wrap justify-end gap-3 border-t border-slate-200 bg-slate-50 px-5 py-4 sm:px-7';
+export const bodyClass = 'min-w-0 space-y-4 px-5 py-5 text-sm sm:px-7';
 
 function Field({ id, label, hint, error, children }: { id: string; label: string; hint?: ReactNode; error?: string; children: ReactNode }) {
   return (
@@ -174,17 +175,54 @@ export function AddRemoteRunnerDialog({ existingIds, onClose, onAdded }: {
   );
 }
 
-const SCALING_FIELDS = [
-  { key: 'maxMachines', label: 'Max machines', min: 1, optional: false, initial: '2', hint: 'Machines the provider may run at once.' },
-  { key: 'minWarm', label: 'Min warm', min: 0, optional: true, initial: '', hint: 'Machines kept ready with no run waiting.' },
-  { key: 'runsPerMachine', label: 'Runs per machine', min: 1, optional: true, initial: '', hint: 'Concurrent runs on one machine.' },
-  { key: 'idleSeconds', label: 'Idle seconds', min: 0, optional: true, initial: '', hint: 'Idle time before a machine is destroyed.' },
-  { key: 'joinTimeoutSeconds', label: 'Join timeout (seconds)', min: 1, optional: true, initial: '', hint: 'How long a new machine may take to join.' },
-  { key: 'limit', label: 'Run limit (optional)', min: 1, optional: true, initial: '', hint: 'Operator limit on concurrent runs on this runner.' },
-] as const;
-type ScalingKey = typeof SCALING_FIELDS[number]['key'];
-
-const typeKey = (type: RunnerProviderType) => `${type.plugin}:${type.provider}`;
+/**
+ * A provider runner's settings fields: the provider settings generated from
+ * the type's manifest schema (the same fields the Plugins page renders, with
+ * `optionsFrom` choices loaded from the plugin) and its scaling limits. Shared
+ * by adding a runner and editing one.
+ */
+export function ProviderRunnerFields({ idPrefix, type, scope, drafts, settingErrors, onSetting, scaling, scalingKeys, scalingErrors, onScaling, busy, repositories }: {
+  idPrefix: string;
+  type: RunnerProviderType;
+  /** Re-mounts the setting fields when the provider type changes. */
+  scope: string;
+  drafts: SettingDrafts;
+  settingErrors: Record<string, string>;
+  onSetting: (key: string, draft: SettingDraft) => void;
+  scaling: ScalingDraft;
+  scalingKeys: readonly ScalingKey[];
+  scalingErrors: Partial<Record<ScalingKey, string>>;
+  onScaling: (key: ScalingKey, value: string) => void;
+  busy: boolean;
+  repositories: string[];
+}) {
+  const settingKeys = Object.keys(type.settings.properties);
+  return (
+    <>
+      {settingKeys.length > 0 && (
+        <div className="space-y-4 border-t border-slate-100 pt-4" data-testid={`${idPrefix}-settings`}>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Provider settings</p>
+          {settingKeys.map(key => (
+            <div key={`${scope}-${key}`} data-setting={key}>
+              <PluginSettingField name={key} setting={type.settings.properties[key]} draft={drafts[key]}
+                required={type.settings.required.includes(key)} error={settingErrors[key]} disabled={busy}
+                repositories={repositories} pluginId={type.plugin} onChange={draft => onSetting(key, draft)} />
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="grid gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2" data-testid={`${idPrefix}-scaling`}>
+        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 sm:col-span-2">Scaling</p>
+        {SCALING_FIELDS.filter(field => scalingKeys.includes(field.key)).map(field => (
+          <Field key={field.key} id={`${idPrefix}-${field.key}`} label={field.label} hint={field.hint} error={scalingErrors[field.key]}>
+            <input id={`${idPrefix}-${field.key}`} className={`${inputClass} font-mono`} inputMode="numeric"
+              value={scaling[field.key]} onChange={event => onScaling(field.key, event.target.value)} />
+          </Field>
+        ))}
+      </div>
+    </>
+  );
+}
 
 /**
  * A runner backed by a plugin's runner provider: its type, the provider
@@ -201,50 +239,36 @@ export function AddProviderRunnerDialog({ providerTypes, existingIds, repositori
   const [selected, setSelected] = useState(() => (providerTypes[0] ? typeKey(providerTypes[0]) : ''));
   const type = providerTypes.find(entry => typeKey(entry) === selected);
   const [id, setId] = useState('');
-  const [drafts, setDrafts] = useState<SettingDrafts>(() => (providerTypes[0] ? draftsOf(providerTypes[0].settings, {}) : {}));
-  const [settingErrors, setSettingErrors] = useState<Record<string, string>>({});
-  const [scaling, setScaling] = useState<Record<ScalingKey, string>>(
-    () => Object.fromEntries(SCALING_FIELDS.map(field => [field.key, field.initial])) as Record<ScalingKey, string>);
-  const [scalingErrors, setScalingErrors] = useState<Partial<Record<ScalingKey, string>>>({});
+  const fields = useProviderRunnerDrafts(
+    () => (providerTypes[0] ? draftsOf(providerTypes[0].settings, {}) : {}),
+    () => Object.fromEntries(SCALING_FIELDS.map(field => [field.key, field.initial])) as ScalingDraft,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const scalingKeys = useMemo(() => SCALING_FIELDS.map(field => field.key), []);
 
   const trimmedId = id.trim().toLowerCase();
   const idError = trimmedId && !RUNNER_ID_PATTERN.test(trimmedId)
     ? 'Use lowercase letters, digits and hyphens (up to 64)'
     : trimmedId && existingIds.includes(trimmedId) ? 'A runner with this id exists' : undefined;
-  const settingKeys = useMemo(() => (type ? Object.keys(type.settings.properties) : []), [type]);
 
   const chooseType = (key: string) => {
     setSelected(key);
     const next = providerTypes.find(entry => typeKey(entry) === key);
-    setDrafts(next ? draftsOf(next.settings, {}) : {});
-    setSettingErrors({});
-  };
-  const changeSetting = (key: string, draft: SettingDraft) => {
-    setDrafts(values => ({ ...values, [key]: draft }));
-    setSettingErrors(values => Object.fromEntries(Object.entries(values).filter(([other]) => other !== key)));
+    fields.setDrafts(next ? draftsOf(next.settings, {}) : {});
+    fields.setSettingErrors({});
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!type || busy) return;
     if (!trimmedId || idError) { setError(idError ?? 'Runner id is required'); return; }
-    const problems = clientSettingErrors(type.settings, drafts, true);
-    const numbers: Partial<Record<ScalingKey, number>> = {};
-    const numberProblems: Partial<Record<ScalingKey, string>> = {};
-    for (const field of SCALING_FIELDS) {
-      const parsed = parseWholeNumber(scaling[field.key], field.label, field.min, field.optional);
-      if (parsed.error) numberProblems[field.key] = parsed.error;
-      else if (parsed.value !== undefined) numbers[field.key] = parsed.value;
-    }
-    setSettingErrors(problems);
-    setScalingErrors(numberProblems);
+    const problems = clientSettingErrors(type.settings, fields.drafts, true);
+    const { numbers, problems: numberProblems } = parseScaling(fields.scaling, scalingKeys);
+    fields.setSettingErrors(problems);
+    fields.setScalingErrors(numberProblems);
     if (Object.keys(problems).length || Object.keys(numberProblems).length) return;
-    const payload = settingsPayload(type.settings, drafts);
-    const settings = Object.fromEntries(Object.entries(payload)
-      .filter((entry): entry is [string, PluginSettingValue] => entry[1] !== null)
-      .filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value))) as Record<string, string | number | boolean>;
+    const settings = providerSettingsOf(type, fields.drafts);
     setBusy(true);
     setError(null);
     try {
@@ -288,31 +312,11 @@ export function AddProviderRunnerDialog({ providerTypes, existingIds, repositori
                 hint="The id agents list in their runtime, e.g. gpu-pool.">
                 <input id="provider-runner-id" className={`${inputClass} font-mono`} value={id} onChange={event => setId(event.target.value)} autoComplete="off" spellCheck={false} />
               </Field>
-              {type && settingKeys.length > 0 && (
-                <div className="space-y-4 border-t border-slate-100 pt-4" data-testid="provider-runner-settings">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Provider settings</p>
-                  {settingKeys.map(key => (
-                    <div key={`${selected}-${key}`} data-setting={key}>
-                      <PluginSettingField name={key} setting={type.settings.properties[key]} draft={drafts[key]}
-                        required={type.settings.required.includes(key)} error={settingErrors[key]} disabled={busy}
-                        repositories={repositories} pluginId={type.plugin} onChange={draft => changeSetting(key, draft)} />
-                    </div>
-                  ))}
-                </div>
+              {type && (
+                <ProviderRunnerFields idPrefix="provider-runner" type={type} scope={selected} drafts={fields.drafts} settingErrors={fields.settingErrors}
+                  onSetting={fields.onSetting} scaling={fields.scaling} scalingKeys={scalingKeys} scalingErrors={fields.scalingErrors}
+                  onScaling={fields.onScaling} busy={busy} repositories={repositories} />
               )}
-              <div className="grid gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2" data-testid="provider-runner-scaling">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 sm:col-span-2">Scaling</p>
-                {SCALING_FIELDS.map(field => (
-                  <Field key={field.key} id={`provider-runner-${field.key}`} label={field.label} hint={field.hint} error={scalingErrors[field.key]}>
-                    <input id={`provider-runner-${field.key}`} className={`${inputClass} font-mono`} inputMode="numeric"
-                      value={scaling[field.key]} onChange={event => {
-                        const value = event.target.value;
-                        setScaling(current => ({ ...current, [field.key]: value }));
-                        setScalingErrors(current => ({ ...current, [field.key]: undefined }));
-                      }} />
-                  </Field>
-                ))}
-              </div>
             </>
           )}
           {error && <p role="alert" className="text-[12px] text-red-700 [overflow-wrap:anywhere]">{error}</p>}

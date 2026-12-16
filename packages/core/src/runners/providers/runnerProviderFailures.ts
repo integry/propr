@@ -8,6 +8,15 @@ import { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATT
 
 export const clipError = (text: string | null | undefined) => (text ? text.slice(0, 1000) : null);
 
+/** Provider settings as a canonical string: the same settings in another key order compare equal. */
+export function providerSettingsKey(settings: unknown): string {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return JSON.stringify(settings ?? null);
+    return JSON.stringify(Object.entries(settings as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+/** Whether two provider settings objects hold the same values. */
+export const sameProviderSettings = (a: unknown, b: unknown): boolean => providerSettingsKey(a) === providerSettingsKey(b);
+
 export class ProviderCallFailures {
     /** Consecutive failed provider calls of each plugin, and when they started failing. */
     private readonly failures = new Map<string, { count: number; since: number; lastError: string }>();
@@ -47,7 +56,7 @@ export class ProvisionBlocks {
     /** No new machine for `runner` until the cooldown passes or its settings change. Returns the unavailability reason. */
     block(runner: string, error: string, settings: unknown): string {
         const reason = clipError(error) ?? 'provision failed';
-        this.blocks.set(runner, { until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: JSON.stringify(settings) });
+        this.blocks.set(runner, { until: this.now() + PROVIDER_FAILING_COOLDOWN_MS, reason, settings: providerSettingsKey(settings) });
         return `its last machine could not be provisioned (${reason})`;
     }
 
@@ -78,7 +87,7 @@ export class ProvisionBlocks {
     reason(runner: string, settings: unknown): string | null {
         const block = this.blocks.get(runner);
         if (!block) return null;
-        if (this.now() >= block.until || block.settings !== JSON.stringify(settings)) {
+        if (this.now() >= block.until || block.settings !== providerSettingsKey(settings)) {
             this.blocks.delete(runner);
             return null;
         }

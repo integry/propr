@@ -14,7 +14,7 @@ export type ProviderMachineState = typeof PROVIDER_MACHINE_STATES[number];
 export const LIVE_PROVIDER_MACHINE_STATES: readonly ProviderMachineState[] = ['provisioning', 'starting', 'ready', 'destroying'];
 /** Why a machine is destroyed. */
 export type ProviderMachineDestroyReason =
-    | 'join_timeout' | 'idle' | 'run_ended' | 'revoked' | 'provision_failed' | 'failed' | 'runner_removed' | 'orphan';
+    | 'join_timeout' | 'idle' | 'run_ended' | 'revoked' | 'provision_failed' | 'failed' | 'runner_removed' | 'settings_changed' | 'orphan';
 
 export interface ProviderMachine {
     provisioningId: string;

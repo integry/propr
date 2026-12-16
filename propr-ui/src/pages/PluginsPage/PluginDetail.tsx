@@ -1,4 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import type { PluginHealthView, PluginView } from '../../api/pluginsApi';
 import { ArrowLeft } from 'lucide-react';
 import { PageHeading } from '../../components/ui/PageHeading';
 import { PluginConfigureStep } from './PluginConfigureStep';
@@ -9,8 +11,12 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginIcon, PluginStateBadge } from './PluginBits';
-import { CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
+import { ExternalLink, PluginIcon, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
+import { PluginProgress } from './PluginProgress';
+import { currentStep, pluginStepStatuses, pluginStepToggleId, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
+import { PluginUseStep } from './PluginUseStep';
+import { usePluginRunners, type PluginRunners } from './usePluginRunners';
+import { buttonClass, CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
 
@@ -20,11 +26,113 @@ const back = (
   </Link>
 );
 
-/** One plugin: its header (with Degraded or Paused delivery health), the four steps in a fixed order, what it added, its command settings, its activity and uninstall. */
+const focusStep = (number: number) => document.getElementById(pluginStepToggleId(number))?.focus();
+
+/**
+ * Expand the first unfinished step and keep connection check results visible. A step the administrator opens or closes
+ * keeps that choice. When a step collapses and takes focus with it, move focus to the next step or keep it on
+ * the completed step's heading if setup is finished.
+ */
+function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
+  const [chosen, setChosen] = useState<Partial<Record<PluginStepKey, boolean>>>({});
+  const steps = view ? pluginStepStatuses(view, runners) : [];
+  const current = currentStep(steps);
+  const hasCheckResult = view?.connections.some(connection => connection.state === 'connected' && connection.check);
+  const expanded = (step: PluginStepStatus) => chosen[step.key] ?? (
+    step.key === current?.key || (step.key === 'connect' && !!hasCheckResult)
+  );
+  const display = (step: PluginStepStatus): PluginStepDisplay => ({
+    ...step, expanded: expanded(step), current: step.key === current?.key,
+    onToggle: () => setChosen(values => ({ ...values, [step.key]: !expanded(step) })),
+  });
+  const open = useCallback((step: PluginStepStatus) => {
+    setChosen(values => ({ ...values, [step.key]: true }));
+    setTimeout(() => focusStep(step.number), 0);
+  }, []);
+  // The pending mutation can disable the focused control before collapsing its panel, leaving body focused by the time the effect runs.
+  const lastFocusedPanel = useRef<string | null>(null);
+  useEffect(() => {
+    const rememberPanel = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLElement) || event.target === document.body) return;
+      lastFocusedPanel.current = event.target.closest('[id^="plugin-step-"][id$="-body"]')?.id ?? null;
+    };
+    document.addEventListener('focusin', rememberPanel);
+    return () => document.removeEventListener('focusin', rememberPanel);
+  }, []);
+  // Undefined until the plugin is read: the first current step of a page load takes no focus.
+  const currentNumber = view ? current?.number ?? null : undefined;
+  const previous = useRef(currentNumber);
+  useEffect(() => {
+    const previousNumber = previous.current;
+    if (previousNumber === currentNumber) return;
+    previous.current = currentNumber;
+    if (previousNumber === undefined) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !active.closest('[hidden]')) return;
+    if (typeof currentNumber === 'number') {
+      focusStep(currentNumber);
+      return;
+    }
+    if (currentNumber !== null || typeof previousNumber !== 'number') return;
+    const completed = document.getElementById(pluginStepToggleId(previousNumber));
+    const panelId = completed?.getAttribute('aria-controls');
+    // Do not move focus on a background completion, or away from a step the administrator chose to leave open.
+    if (panelId && lastFocusedPanel.current === panelId && document.getElementById(panelId)?.hidden) completed?.focus();
+  }, [currentNumber]);
+  const byKey = Object.fromEntries(steps.map(step => [step.key, display(step)])) as Record<PluginStepKey, PluginStepDisplay>;
+  return { steps, current, byKey, open };
+}
+
+/** The one-line state under the title: the next step to do and why, or that the plugin is set up. */
+function NextStep({ current, use }: { current: PluginStepStatus | null; use: PluginStepStatus | undefined }) {
+  return (
+    <p data-testid="plugin-next-step" className="text-sm text-slate-800 [overflow-wrap:anywhere]">
+      {current
+        ? <><span className="font-semibold">Next: {current.number}. {current.title}.</span> {current.summary}</>
+        : <><span className="font-semibold">Set up.</span> {use?.summary}</>}
+    </p>
+  );
+}
+
+function PluginDetailHeader({ view, health, canSetUp }: { view: PluginView; health?: PluginHealthView; canSetUp: boolean }) {
+  const { manifest } = view;
+  const homepage = safeHttpsUrl(manifest?.homepage);
+  return (
+    <header className="flex gap-3">
+      <PluginIcon category={manifest?.category} />
+      <div className="min-w-0 space-y-1">
+        <PageHeading className="flex flex-wrap items-center gap-2">
+          <span className="[overflow-wrap:anywhere]">{manifest?.name ?? view.id}</span>
+          <PluginStateBadge view={view} />
+          {view.installation && <PluginHealthBadge health={health} />}
+        </PageHeading>
+        {manifest && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{manifest.description}</p>}
+        <p className="flex flex-wrap gap-x-3 text-xs text-slate-500">
+          {manifest && <span>{CATEGORY_LABELS[manifest.category]}</span>}
+          {manifest && <span>Version {manifest.version}</span>}
+          {homepage && <ExternalLink href={homepage}>Homepage</ExternalLink>}
+        </p>
+        {!canSetUp && <p className="text-sm text-amber-800">
+          This plugin is no longer in this ProPR version.
+          {view.installation?.enabled ? ' It can only be disabled or uninstalled.' : view.installation && ' It can only be uninstalled.'}
+        </p>}
+      </div>
+    </header>
+  );
+}
+
+/**
+ * One plugin: its header (one state badge, with Degraded or Paused delivery health, and the next step to do), the setup
+ * progress, the five steps in a fixed order with only the current one expanded, what it added, its command settings,
+ * its activity and uninstall. A plugin that is no longer available has maintenance actions, not setup steps.
+ */
 export function PluginDetail({ id }: { id: string }) {
   const detail = usePluginDetail(id);
   const { view } = detail;
   const activity = usePluginActivity(id, Boolean(view?.installation));
+  const runners = usePluginRunners(view);
+  const canSetUp = Boolean(view?.available && view.manifest);
+  const { steps, current, byKey, open } = useStepDisplays(canSetUp ? view : null, runners);
   if (!view) {
     return (
       <div className="space-y-4">
@@ -33,41 +141,36 @@ export function PluginDetail({ id }: { id: string }) {
       </div>
     );
   }
-  const { manifest } = view;
-  const homepage = safeHttpsUrl(manifest?.homepage);
   return (
     <div className="space-y-4">
       {back}
-      <header className="flex gap-3">
-        <PluginIcon category={manifest?.category} />
-        <div className="min-w-0 space-y-1">
-          <PageHeading className="flex flex-wrap items-center gap-2">
-            <span className="[overflow-wrap:anywhere]">{manifest?.name ?? view.id}</span>
-            <PluginStateBadge view={view} />
-            {view.installation && <PluginHealthBadge health={activity.activity?.health} />}
-          </PageHeading>
-          {manifest && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{manifest.description}</p>}
-          <p className="flex flex-wrap gap-x-3 text-xs text-slate-500">
-            {manifest && <span>{CATEGORY_LABELS[manifest.category]}</span>}
-            {manifest && <span>Version {manifest.version}</span>}
-            {homepage && <ExternalLink href={homepage}>Homepage</ExternalLink>}
-          </p>
-          {!view.available && <p className="text-sm text-amber-800">This plugin is no longer in this ProPR version. It can only be disabled or uninstalled.</p>}
-        </div>
-      </header>
+      <PluginDetailHeader view={view} health={activity.activity?.health} canSetUp={canSetUp} />
+      {canSetUp && <>
+        <NextStep current={current} use={steps.find(step => step.key === 'use')} />
+        <PluginProgress steps={steps} current={current} onOpen={open} />
+      </>}
       {detail.errors.general && <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-800 [overflow-wrap:anywhere]">{detail.errors.general}</p>}
       {detail.notice && <p role="status" className="text-sm text-teal-800">{detail.notice}</p>}
-      <PluginInstallStep view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
-      <PluginConnections view={view} actions={{
-        redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
-        onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
-        secretError: name => (detail.secretError?.name === name ? detail.secretError.message : undefined),
-      }} />
-      <PluginConfigureStep view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
-      <PluginEnableStep view={view} busy={detail.busy} onChange={detail.setEnabled} />
-      <PluginContributions view={view} />
-      <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
-      {view.installation && <PluginActivity activity={activity} />}
+      {canSetUp ? <>
+        <PluginInstallStep step={byKey.install} view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
+        <PluginConnections step={byKey.connect} view={view} actions={{
+          redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
+          onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
+          secretError: name => (detail.secretError?.name === name ? detail.secretError.message : undefined),
+        }} />
+        <PluginConfigureStep step={byKey.configure} view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
+        <PluginEnableStep step={byKey.enable} view={view} busy={detail.busy} onChange={detail.setEnabled} />
+        <PluginUseStep step={byKey.use} view={view} runners={runners} onShowWebhooks={() => { const connect = steps.find(step => step.key === 'connect'); if (connect) open(connect); }} />
+        <PluginContributions view={view} />
+        <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
+      </> : view.installation?.enabled && (
+        <section aria-labelledby="plugin-disable-heading" className="ledger-panel space-y-3 p-4 sm:p-5">
+          <h2 id="plugin-disable-heading" className="text-base font-semibold text-slate-900">Disable</h2>
+          <p className="text-sm text-slate-700">Turn the plugin off and keep its settings and connections.</p>
+          <button type="button" className={buttonClass} disabled={detail.busy} onClick={() => void detail.setEnabled(false)}>Disable plugin</button>
+        </section>
+      )}
+      {view.installation && <PluginActivity activity={activity} canRunDeliveries={canSetUp} />}
       <PluginUninstall view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />
     </div>
   );

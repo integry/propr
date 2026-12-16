@@ -160,7 +160,11 @@ test('list filters by this plugin and instance, and returns only those Machines 
 test('a refused token is a permanent failure; an outage is retried', async () => {
   const { ctx, respond } = kit();
   respond(MACHINES, { status: 401, json: { error: 'unauthorized' } });
-  await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent && /HTTP 401/.test(e.message));
+  await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent
+    && /HTTP 401 \(Fly\.io did not accept the saved deploy token: it is incomplete, expired or revoked\. Replace it under Plugins > Fly Machines > Connect\)/.test(e.message));
+  respond(MACHINES, { status: 403, json: {} });
+  await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent
+    && /HTTP 403 \(the saved deploy token has no access to the runner app: it was revoked or belongs to another app\./.test(e.message));
   respond(MACHINES, { status: 503, body: 'unavailable' });
   await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && !e.permanent);
 });
@@ -212,7 +216,7 @@ test('a refusal with two configured apps identifies the denied app without advis
   respond('https://api.machines.dev/v1/apps/previous-app/machines?', { status: 403, json: { error: 'private-provider-detail' } });
   const result = await handlers.checkConnection(checkInput(['propr-runners', 'previous-app']), ctx);
   assert.equal(result.status, 'refused');
-  assert.match(result.reason ?? '', /app previous-app \(HTTP 403\)\. One deploy token covers one Fly app\./);
+  assert.match(result.reason ?? '', /the Fly app previous-app, .* or it was revoked \(HTTP 403\)\. One deploy token covers one Fly app\./);
   assert.match(result.reason ?? '', /Settings > Runners\. Keep access to old apps until their runner machines are cleaned up\./);
   assert.doesNotMatch(result.reason ?? '', /fly tokens create|private-provider-detail/);
   assert.deepEqual(requests.map(r => [r.init.method ?? 'GET', new URL(r.url).pathname]), [
@@ -225,10 +229,13 @@ test('the connection check refuses a token Fly rejects and leaves a missing app 
   respond(`${MACHINES}?`, { status: 401, json: { error: 'unauthorized' } });
   assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), ctx), {
     status: 'refused',
-    reason: 'Fly.io refused the deploy token for app propr-runners (HTTP 401). Create one with fly tokens create deploy -a propr-runners and paste it whole, FlyV1 included.',
+    reason: 'Fly.io did not accept this token: it is incomplete, expired or revoked (HTTP 401). Create one with fly tokens create deploy -a propr-runners and paste it whole, FlyV1 included.',
   });
   respond(`${MACHINES}?`, { status: 403, json: {} });
-  assert.equal((await handlers.checkConnection(checkInput(['propr-runners']), ctx)).status, 'refused');
+  assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), ctx), {
+    status: 'refused',
+    reason: 'This token has no access to the Fly app propr-runners, the app the runner Machines run in. A deploy token works for one app only, so it is probably for another app, or it was revoked (HTTP 403). Create one with fly tokens create deploy -a propr-runners and paste it whole, FlyV1 included.',
+  });
   respond(`${MACHINES}?`, { status: 404, json: { error: 'app not found' } });
   assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), ctx), {
     status: 'unverified', reason: 'Fly.io has no app propr-runners that this token can see: check the runner\'s Fly app',

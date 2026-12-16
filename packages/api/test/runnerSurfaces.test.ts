@@ -49,6 +49,7 @@ function fakeOperations(calls: unknown[][]): RunnerStatusService {
     providerTypes: async () => [],
     setLimit: async (id: string, limit: unknown) => { calls.push(['limit', id, limit]); return runner({ id }); },
     setRate: async (id: string, rate: unknown) => { calls.push(['rate', id, rate]); return runner({ id }); },
+    setProviderSettings: async (id: string, input: unknown, actor: unknown) => { calls.push(['settings', id, input, actor]); return { runner: runner({ id, kind: 'plugin' }), changed: true }; },
     setEnabled: async (id: string, enabled: boolean) => { calls.push(['enabled', id, enabled]); return runner({ id, enabled }); },
     addProviderRunner: async (input: unknown) => { calls.push(['provider', input]); return runner({ id: 'cloud', kind: 'plugin' }); },
     idForRemoteAdd: async (id: string) => id,
@@ -104,6 +105,24 @@ test('the runner routes serve the status and apply limits, rates, enabled state 
   const anonymous = recorder();
   await routes.setLimit({ params: { runnerId: 'gpu-box' }, body: { limit: 1 } } as unknown as Request, anonymous.response);
   assert.equal(anonymous.record.status, 401);
+});
+
+test('the settings route hands the body and the acting administrator to the service, and refuses anonymous or malformed requests', async () => {
+  const calls: unknown[][] = [];
+  const routes = createRunnerRoutes({ service: {} as never, operations: fakeOperations(calls), environment: {} });
+  const body = { maxMachines: 3, minWarm: 0, settings: { serverType: 'cx32', location: 'hel1' } };
+  const saved = recorder();
+  await routes.setSettings({ user: admin, params: { runnerId: 'cloud' }, body } as unknown as Request, saved.response);
+  assert.equal(saved.record.status, 200);
+  assert.equal((saved.record.body as { changed: boolean }).changed, true);
+  assert.deepEqual(calls, [['settings', 'cloud', body, admin]]);
+  const anonymous = recorder();
+  await routes.setSettings({ params: { runnerId: 'cloud' }, body } as unknown as Request, anonymous.response);
+  assert.equal(anonymous.record.status, 401);
+  const malformed = recorder();
+  await routes.setSettings({ user: admin, params: { runnerId: 'cloud' }, body: [1] } as unknown as Request, malformed.response);
+  assert.equal(malformed.record.status, 400);
+  assert.equal(calls.length, 1);
 });
 
 test('only sockets that may see instance settings receive runner updates; loads are kept for the first read', async () => {

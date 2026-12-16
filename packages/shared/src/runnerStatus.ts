@@ -78,6 +78,12 @@ export interface RunnerMachine {
     /** List-price cost so far at the runner's hourly rate; null when no rate is known. */
     costUsd: number | null;
     lastError: string | null;
+    /**
+     * A live machine started with provider settings the runner no longer has
+     * (its server type or location was edited): it takes no new runs and is
+     * retired once its runs end.
+     */
+    outdated?: boolean;
 }
 
 /** The provider plugin behind a provider-backed runner and its scaling limits. */
@@ -208,7 +214,7 @@ export const RUNNER_SUBSCRIBE = 'subscribe:runners';
 export const RUNNER_UNSUBSCRIBE = 'unsubscribe:runners';
 
 export const RUNNER_UPDATE_CHANGES = [
-    'connected', 'disconnected', 'revoked', 'enabled', 'disabled', 'limit_changed', 'rate_changed', 'created', 'removed',
+    'connected', 'disconnected', 'revoked', 'enabled', 'disabled', 'limit_changed', 'rate_changed', 'settings_changed', 'created', 'removed',
     'machine_starting', 'machine_ready', 'machine_destroyed', 'machine_failed', 'counts', 'load',
 ] as const;
 export type RunnerUpdateChange = typeof RUNNER_UPDATE_CHANGES[number];

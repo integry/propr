@@ -5,6 +5,7 @@ import { parseAgentRunnerDefinitions, parsePluginManifest, type AgentRunnerDefin
 import { up as runnersMigration } from '../src/db/migrations/20261207000000_create_runners.js';
 import { up as connectionMigration } from '../src/db/migrations/20261210000000_add_runner_connection_state.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
+import { up as instanceMembersMigration } from '../src/db/migrations/20260730000000_create_instance_members.js';
 import {
     RunnerPressureTracker, RunnerStatusService, enrolledRunnerIdOf, runnerIsFull, runnerJoinInstructions, reportSustainedRunnerPressure, type RunnerStatusDeps,
 } from '../src/runners/runnerStatusService.js';
@@ -52,7 +53,12 @@ async function harness(overrides: Partial<RunnerStatusDeps> = {}, stored: AgentR
     const deps: RunnerStatusDeps = {
         database: db, environment: {}, now: () => clock.now,
         readDefinitions: async () => state.stored.map(runner => ({ ...runner, settings: { ...runner.settings } })),
-        saveDefinitions: async runners => { state.stored = runners; return runners; },
+        mutateDefinitions: async edit => {
+            const draft = structuredClone(state.stored);
+            const result = edit(draft);
+            if (result.changed) state.stored = draft;
+            return result;
+        },
         readAgents: async () => [{ alias: 'claude-prod', enabled: true, runtime: ['gpu-box', 'docker'] }, { alias: 'off', enabled: false, runtime: 'cloud' }],
         readAdmission: async () => ({ runners: [] }),
         inferLimit: async runner => ({ limit: runner.id === 'gpu-box' ? 4 : null, source: 'test' }),
@@ -244,6 +250,62 @@ test('a provider runner is checked against the plugin manifest and defined with 
     assert.deepEqual(types.map(type => [type.plugin, type.provider, type.name]), [['acme-cloud', 'vm', 'Acme VM']]);
 });
 
+test('a provider runner\'s settings are replaced in place, validated as on creation, audited, and only for provider runners', async () => {
+    const h = await harness({}, [
+        { id: 'gpu-box', kind: 'remote', settings: {}, enabled: true },
+        { id: 'cloud', kind: 'plugin', enabled: true, limit: 4, rate: { perHourUsd: 0.5 },
+            settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, minWarm: 1, 'provider.size': 'small', 'provider.region': 'eu' } },
+    ]);
+    await instanceMembersMigration(h.db);
+    const actor = { id: '7', username: 'admin' };
+    const audit = async () => (await h.db('instance_role_audit').select('actor_github_user_id', 'target_github_user_id', 'action')).map(row => ({ ...row }));
+    // Built-in, non-provider and unknown runners refuse with a clear reason.
+    await assert.rejects(h.service.setProviderSettings('docker', { maxMachines: 1 }, actor), { code: 'RUNNER_BUILT_IN', status: 409 });
+    await assert.rejects(h.service.setProviderSettings('gpu-box', { maxMachines: 1 }, actor), { code: 'RUNNER_NOT_PROVIDER_BACKED', status: 409, message: /remote runner.*limit or rate/ });
+    await assert.rejects(h.service.setProviderSettings('nope', { maxMachines: 1 }, actor), { code: 'RUNNER_NOT_FOUND', status: 404 });
+    // The same checks as adding the runner: the manifest schema, required settings and the scaling bounds.
+    await assert.rejects(h.service.setProviderSettings('cloud', { maxMachines: 2, settings: {} }, actor), { code: 'INVALID_RUNNER_SETTINGS', message: /settings.size is required/ });
+    await assert.rejects(h.service.setProviderSettings('cloud', { maxMachines: 2, settings: { size: 's', colour: 'red' } }, actor), /not a setting/);
+    await assert.rejects(h.service.setProviderSettings('cloud', { settings: { size: 's' } }, actor), /settings.maxMachines must be a whole number/);
+    await assert.rejects(h.service.setProviderSettings('cloud', { maxMachines: 2, minWarm: 3, settings: { size: 's' } }, actor), /settings.minWarm must be a whole number from 0 to 2/);
+    await assert.rejects(h.service.setProviderSettings('cloud', { maxMachines: 2, idleSeconds: 5, settings: { size: 's' } }, actor), /settings.idleSeconds/);
+    await assert.rejects(h.service.setProviderSettings('cloud', { maxMachines: 2, provider: 'other', settings: { size: 's' } }, actor), /provider of runner "cloud" cannot be changed/);
+    assert.deepEqual(await audit(), [], 'nothing refused is audited');
+    assert.equal(h.stored[1].settings['provider.size'], 'small', 'nothing refused is saved');
+    // Replaced: the same id, limit, rate and enabled state; omitted scaling limits and provider settings are cleared.
+    const result = await h.service.setProviderSettings('cloud', { maxMachines: 3, runsPerMachine: 4, idleSeconds: 900, settings: { size: 'large' } }, actor);
+    assert.equal(result.changed, true);
+    assert.equal(result.runner?.provider?.maxMachines, 3);
+    assert.deepEqual(result.runner?.provider?.settings, { size: 'large' });
+    assert.deepEqual(h.stored[1], {
+        id: 'cloud', kind: 'plugin', enabled: true, limit: 4, rate: { perHourUsd: 0.5 },
+        settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 3, runsPerMachine: 4, idleSeconds: 900, 'provider.size': 'large' },
+    });
+    assert.deepEqual(await audit(), [{ actor_github_user_id: '7', target_github_user_id: 'runner:cloud', action: 'runner_settings_changed' }]);
+    // The same settings again change nothing and write no audit entry.
+    const again = await h.service.setProviderSettings('cloud', { plugin: 'acme-cloud', provider: 'vm', maxMachines: 3, runsPerMachine: 4, idleSeconds: 900, settings: { size: 'large' } }, actor);
+    assert.equal(again.changed, false);
+    assert.equal((await audit()).length, 1);
+});
+
+test('a live machine started with provider settings its runner no longer has is listed as outdated', async () => {
+    const h = await harness({}, [{
+        id: 'cloud', kind: 'plugin', enabled: true,
+        settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 3, 'provider.size': 'large', 'provider.region': 'eu' },
+    }]);
+    const row = (id: string, state: string, settings: Record<string, string>) => ({
+        provisioning_id: id, runner: 'cloud', plugin_id: 'acme-cloud', provider_id: 'vm', mode: 'host', state, machine_id: `m-${id}`,
+        settings: JSON.stringify(settings), requested_at: NOW - 3600_000, updated_at: NOW, ...(state === 'destroyed' ? { destroyed_at: NOW } : {}),
+    });
+    await h.db('runner_provider_machines').insert([
+        row('old', 'ready', { size: 'small', region: 'eu' }),
+        row('new', 'ready', { region: 'eu', size: 'large' }),
+        row('gone', 'destroyed', { size: 'small', region: 'eu' }),
+    ]);
+    const machines = (await h.service.get('cloud'))?.machines ?? [];
+    assert.deepEqual(Object.fromEntries(machines.map(machine => [machine.provisioningId, machine.outdated === true])), { old: true, new: false, gone: false });
+});
+
 test('a remote runner gets a definition once, and the connection test reports the outcome', async () => {
     const h = await harness({ testConnection: async runner => ({ ok: runner.id === 'gpu-box', detail: 'probe' }) });
     await h.service.defineRemoteRunner({ id: 'gpu-box', kind: 'remote' });
@@ -311,4 +373,85 @@ test('dependents are the enabled agents listing a runner; a spill wait reads in 
     assert.equal(formatSpillWait(45_000), '45s');
     assert.equal(formatSpillWait(90_000), '1m 30s');
     assert.equal(formatSpillWait(2 * 3600_000 + 5 * 60_000), '2h 5m');
+});
+
+test('changing provider settings does not overwrite an overlapping unrelated limit edit', async () => {
+    let entered!: () => void;
+    let proceed!: () => void;
+    const pluginEntered = new Promise<void>(resolve => { entered = resolve; });
+    const resumePlugin = new Promise<void>(resolve => { proceed = resolve; });
+    const h = await harness({
+        pluginManifests: async () => { entered(); await resumePlugin; return [manifest()]; },
+    }, [
+        { id: 'cloud', kind: 'plugin', enabled: true, settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, 'provider.size': 'small' } },
+        { id: 'gpu-box', kind: 'remote', enabled: true, limit: 2, settings: {} },
+    ]);
+    const update = h.service.setProviderSettings('cloud', { maxMachines: 2, settings: { size: 'large' } });
+    await pluginEntered;
+    await h.service.setLimit('gpu-box', 4);
+    assert.equal(h.stored.find(x => x.id === 'gpu-box')?.limit, 4);
+    proceed();
+    await update;
+    assert.equal(h.stored.find(x => x.id === 'cloud')?.settings['provider.size'], 'large');
+    assert.equal(h.stored.find(x => x.id === 'gpu-box')?.limit, 4);
+});
+
+test('transaction preserves another writer’s limit and refuses removed or changed provider settings', async t => {
+    const { mutateAgentRunnerDefinitions } = await import('../src/agents/runtime/agentRunnerStore.js');
+    const { db: defaultDb } = await import('../src/db/connection.js');
+    t.after(() => defaultDb.destroy());
+    const configDb = await database();
+    await configDb.schema.createTable('system_configs', table => {
+        table.string('key').primary(); table.json('value').notNullable();
+        table.timestamp('created_at').notNullable(); table.timestamp('updated_at').notNullable();
+    });
+    const demo: AgentRunnerDefinition = { id: 'cloud', kind: 'plugin', enabled: true, settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, 'provider.size': 'small' } };
+    const readDefinitions = async (): Promise<AgentRunnerDefinition[]> => {
+        const row = await configDb('system_configs').where({ key: 'agent_runners' }).first('value');
+        return row ? JSON.parse(row.value) : [];
+    };
+    const mutateDefinitions: NonNullable<RunnerStatusDeps['mutateDefinitions']> = edit => mutateAgentRunnerDefinitions(configDb, edit);
+    const second = await harness({ readDefinitions, mutateDefinitions });
+    for (const result of ['limit', 'same', 'removed', 'changed'] as const) {
+        await mutateDefinitions(rows => {
+            rows.splice(0, rows.length, demo, { id: 'gpu-box', kind: 'remote', enabled: true, limit: 2, settings: {} });
+            return { value: null, changed: true };
+        });
+        let entered!: () => void;
+        let proceed!: () => void;
+        const pluginEntered = new Promise<void>(resolve => { entered = resolve; });
+        const resumePlugin = new Promise<void>(resolve => { proceed = resolve; });
+        const first = await harness({
+            readDefinitions, mutateDefinitions,
+            pluginManifests: async () => { entered(); await resumePlugin; return [manifest()]; },
+        });
+        const edit = { maxMachines: 2, settings: { size: 'large' } };
+        const pending = first.service.setProviderSettings('cloud', edit);
+        const wanted = result === 'removed' ? assert.rejects(pending, { code: 'RUNNER_NOT_FOUND' })
+            : result === 'changed' ? assert.rejects(pending, { code: 'RUNNER_SETTINGS_CONFLICT' }) : pending;
+        await Promise.race([pluginEntered, pending.then(() => { throw new Error('settings edit unexpectedly completed before manifest read'); })]);
+        try {
+            if (result === 'limit') {
+                await second.service.setLimit('gpu-box', 4);
+                await second.service.setLimit('cloud', 5);
+            } else if (result === 'removed') {
+                await mutateDefinitions(rows => { rows.splice(0, 1); return { value: null, changed: true }; });
+            } else {
+                await second.service.setProviderSettings('cloud', result === 'same' ? edit : { ...edit, settings: { size: 'medium' } });
+            }
+        } finally { proceed(); }
+        const completed = await wanted;
+        const rows = await readDefinitions();
+        if (result === 'limit') {
+            assert.equal(rows.find(r => r.id === 'gpu-box')?.limit, 4);
+            assert.equal(rows.find(r => r.id === 'cloud')?.limit, 5);
+            assert.equal(rows.find(r => r.id === 'cloud')?.settings['provider.size'], 'large');
+        } else if (result === 'removed') {
+            assert.equal(rows.some(r => r.id === 'cloud'), false);
+        } else if (result === 'changed') {
+            assert.equal(rows.find(r => r.id === 'cloud')?.settings['provider.size'], 'medium');
+        } else {
+            assert.equal(completed?.changed, false);
+        }
+    }
 });

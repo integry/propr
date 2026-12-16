@@ -234,6 +234,28 @@ export function createRunnerRoutes({ database = db, service, operations: given, 
         }
     }
 
+    /**
+     * Replace a provider-backed runner's settings (scaling limits and provider
+     * settings), validated as adding it validates them. Machines started with
+     * other provider settings finish their runs and are then retired.
+     */
+    async function setSettings(req: FlatRequest, res: Response): Promise<void> {
+        const actor = requestActor(req, res);
+        if (!actor) return;
+        const body = req.body;
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            res.status(400).json({ error: 'The body must be the runner settings: maxMachines, minWarm, runsPerMachine, idleSeconds, joinTimeoutSeconds and settings', code: 'INVALID_RUNNER_SETTINGS' });
+            return;
+        }
+        try {
+            const result = await operations().setProviderSettings(req.params.runnerId, body as Record<string, unknown>, actor);
+            if (result.changed) announce(req.params.runnerId, 'settings_changed');
+            res.json(result);
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not change the runner settings');
+        }
+    }
+
     function setEnabled(enabled: boolean) {
         return async (req: FlatRequest, res: Response): Promise<void> => {
             if (!requestActor(req, res)) return;
@@ -279,6 +301,6 @@ export function createRunnerRoutes({ database = db, service, operations: given, 
 
     return {
         list, create, rotateEnrolmentToken, revoke, remove, enrol, bootstrap,
-        status, addRemote, addProvider, setLimit, setRate, enable: setEnabled(true), disable: setEnabled(false), test,
+        status, addRemote, addProvider, setLimit, setRate, setSettings, enable: setEnabled(true), disable: setEnabled(false), test,
     };
 }

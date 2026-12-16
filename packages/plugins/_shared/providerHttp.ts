@@ -24,6 +24,8 @@ export interface ProviderService {
   notConnected: string;
   /** The service's coded reason in an error body (`error.code`), if any. */
   reason?(body: unknown): string | null;
+  /** What a 401 or 403 means for this service's token and how to fix it; a generic hint otherwise. */
+  refused?(status: number): string;
 }
 
 export interface ProviderResponse<T> { status: number; body: T | null }
@@ -66,7 +68,7 @@ export async function providerRequest<T>(ctx: PluginContext, service: ProviderSe
   const reason = codeOf(service.reason?.(body));
   // The service's own code (Hetzner: `forbidden` for a Read-only token) is kept, but never
   // replaces the step that fixes it.
-  const refused = 'the API token was refused; set a token with read and write access under Connections';
+  const refused = service.refused?.(status) ?? 'the API token was refused; set a token with read and write access under Connections';
   if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ? `${reason}: ${refused}` : refused, { permanent: true, code: reason });
   const transient = status >= 500 || status === 408 || status === 409 || status === 429;
   throw new ProviderApiError(service.name, status, reason, { permanent: !transient, retryAfterMs: parsePluginRetryAfter(retryAfter), code: reason });

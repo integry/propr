@@ -474,7 +474,7 @@ export { emulatedRemoteRunnerIds, remoteRunnerAgentImage, REMOTE_RUNNER_IMAGE_SE
 export { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerConnected, type RemoteRunnerRuntimeOptions } from './agents/runtime/remoteRunnerRuntime.js';
 export { RemoteRunnerConnection, RemoteRunnerTransportError } from './agents/runtime/remote/runnerConnection.js';
 export {
-    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, disabledAgentRunnerRefusal, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
+    FLY_MACHINES_AGENT_RUNTIME, OFF_WORKER_RUNNER_KINDS, SPRITES_AGENT_RUNTIME, agentRunnerKind, runsOffWorker, disabledAgentRunnerRefusal, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
     AGENT_RUNNER_SPILL_SECONDS_ENV, DEFAULT_AGENT_RUNNER_SPILL_SECONDS, agentRunnerSpillAfterMs, agentRuntimeConfigured, parseAgentRunnerList, selectedAgentRuntimeNames,
     type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';

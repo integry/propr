@@ -17,8 +17,7 @@ import {
   AgentRegistry,
   SyntheticRoutingService,
   checkStoredPiCredentials,
-  FLY_MACHINES_AGENT_RUNTIME,
-  SPRITES_AGENT_RUNTIME,
+  runsOffWorker,
   effectiveAgentRuntimeName,
   selectedAgentRuntimeKind,
   agentRuntimeConfigured,
@@ -767,7 +766,7 @@ async function getAgentStatusSnapshot({
   const runtimeFor = (config: AgentConfig): 'docker' | 'remote' | 'unresolved' => {
     const runtime = agentRuntimeConfigured(config) ? selectedAgentRuntimeKind(config) : defaultRuntime && agentRunnerKind(defaultRuntime);
     if (runtime === undefined) return 'unresolved';
-    return runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME ? 'remote' : 'docker';
+    return runsOffWorker(runtime) ? 'remote' : 'docker';
   };
   const authById = new Map(enabledConfigs.map(config => [
     config.id, buildAgentAuthStatus(config, healthTimeoutMs, now()),
