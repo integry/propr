@@ -31,6 +31,42 @@ function getUnlockedModels(agent: AgentConfig, provider: string, defaultModel?: 
   return models.map(model => getModelDisplayName(model));
 }
 
+function getBuiltInLoginCatalog(agent: AgentConfig) {
+  const shippedVersion = !agent.cliVersionType || agent.cliVersionType === 'default';
+  const cliVersion = shippedVersion ? (agent.cliVersionResolved || AGENT_DEFAULTS.pi.defaultCliVersion)
+    : (agent.cliVersionResolved || (agent.cliVersionType === 'tag' ? undefined : agent.cliVersion));
+  const hasCatalog = cliVersion === PI_LOGIN_CATALOG_VERSION;
+  return hasCatalog ? PI_BUILT_IN_LOGIN_PROVIDERS : undefined;
+}
+
+function getProviderSuggestion(
+  agent: AgentConfig, loggedIn: string[], choices: string[], lastProvider?: string,
+) {
+  const defaultModel = agent.defaultModel || agent.supportedModels[0];
+  const modelProviders = getPiLoginProviders(agent.supportedModels, defaultModel);
+  const defaultProvider = modelProviders[0];
+  const suggestedProvider = lastProvider ?? modelProviders.find(id => !loggedIn.includes(id))
+    ?? loggedIn[0] ?? choices[0] ?? OTHER_PROVIDER;
+  return { defaultModel, defaultProvider, suggestedProvider };
+}
+
+type ProviderMethodChoice = { provider: string; apiKey: boolean };
+
+function getProviderMethod(
+  provider: string,
+  info: ReturnType<typeof getPiProviderInfo>,
+  catalog: ReadonlyArray<(typeof PI_BUILT_IN_LOGIN_PROVIDERS)[number]>,
+  methodChoice?: ProviderMethodChoice,
+) {
+  const methods = catalog.find(([id]) => id === provider)?.[2];
+  // ProPR already forces the key flow for older known key-only IDs on the
+  // server. Do not offer a choice the server cannot honor.
+  const keyOnly = (info !== undefined && !info.accountLogin) || methods === 'key';
+  const accountOnly = methods === 'account' && !keyOnly;
+  const apiKey = keyOnly || (!accountOnly && methodChoice?.provider === provider && methodChoice.apiKey);
+  return { keyOnly, accountOnly, apiKey };
+}
+
 const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onStart, onClose }) => {
   const [loggedIn, setLoggedIn] = useState<string[]>([]);
   const [selectedProvider, setSelected] = useState<string>();
@@ -41,22 +77,16 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
       return provider && isValidAgentLoginProvider(provider) ? provider : undefined;
     } catch { return undefined; }
   });
-  const shippedVersion = !agent.cliVersionType || agent.cliVersionType === 'default';
-  const cliVersion = shippedVersion ? (agent.cliVersionResolved || AGENT_DEFAULTS.pi.defaultCliVersion)
-    : (agent.cliVersionResolved || (agent.cliVersionType === 'tag' ? undefined : agent.cliVersion));
-  const hasCatalog = cliVersion === PI_LOGIN_CATALOG_VERSION;
-  const catalog = hasCatalog ? PI_BUILT_IN_LOGIN_PROVIDERS : [];
+  const builtInProviders = getBuiltInLoginCatalog(agent);
+  const hasCatalog = Boolean(builtInProviders);
+  const catalog = builtInProviders ?? [];
   const choices = useMemo(() => [...new Set([
     ...piLoginProviderChoices(agent), ...loggedIn, ...(lastProvider ? [lastProvider] : []),
   ])], [agent, loggedIn, lastProvider]);
   const additionalProviders = catalog.filter(([id]) => !choices.includes(id));
   const providerLabel = (id: string) => getPiProviderInfo(id)?.label
     ?? catalog.find(([providerId]) => providerId === id)?.[1] ?? piProviderLabel(id);
-  const defaultModel = agent.defaultModel || agent.supportedModels[0];
-  const modelProviders = getPiLoginProviders(agent.supportedModels, defaultModel);
-  const defaultProvider = modelProviders[0];
-  const suggestedProvider = lastProvider ?? modelProviders.find(id => !loggedIn.includes(id))
-    ?? loggedIn[0] ?? choices[0] ?? OTHER_PROVIDER;
+  const { defaultModel, defaultProvider, suggestedProvider } = getProviderSuggestion(agent, loggedIn, choices, lastProvider);
   const selected = selectedProvider ?? suggestedProvider;
   const provider = (selected === OTHER_PROVIDER ? customProvider : selected).trim().toLowerCase();
   const info = getPiProviderInfo(provider);
@@ -64,13 +94,8 @@ const PiLoginOptionsDialog: React.FC<PiLoginOptionsDialogProps> = ({ agent, onSt
   // The method follows the resolved provider (a listed one or a typed custom
   // id): a choice made for one provider never carries over to another.
   // Providers without an account sign-in only take an API key.
-  const [methodChoice, setMethodChoice] = useState<{ provider: string; apiKey: boolean } | undefined>();
-  const methods = catalog.find(([id]) => id === provider)?.[2];
-  // ProPR already forces the key flow for older known key-only IDs on the
-  // server. Do not offer a choice the server cannot honor.
-  const keyOnly = (info !== undefined && !info.accountLogin) || methods === 'key';
-  const accountOnly = methods === 'account' && !keyOnly;
-  const apiKey = keyOnly || (!accountOnly && methodChoice?.provider === provider && methodChoice.apiKey);
+  const [methodChoice, setMethodChoice] = useState<ProviderMethodChoice>();
+  const { keyOnly, accountOnly, apiKey } = getProviderMethod(provider, info, catalog, methodChoice);
   const externalCredentials = hasCatalog && CREDENTIAL_SETUP_PROVIDERS.has(provider);
   const setApiKey = (value: boolean) => setMethodChoice({ provider, apiKey: value });
   const dialogRef = useRef<HTMLDivElement>(null);

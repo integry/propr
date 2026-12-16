@@ -44,6 +44,28 @@ interface AgentsListSectionProps {
   cliVersionBecameReady?: ReadonlySet<string>;
 }
 
+type CredentialMessage = { type: 'success' | 'error'; text: string };
+
+function AgentListNotices({
+  readOnly, error, warning, success, credentialMessage,
+}: Pick<AgentsListSectionProps, 'readOnly' | 'error' | 'warning' | 'success'> & {
+  credentialMessage: CredentialMessage | null;
+}) {
+  return (
+    <>
+      {readOnly && (
+        <div className="mb-4 rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          Demo mode is read-only. Agent configuration can be inspected but not changed.
+        </div>
+      )}
+      {error && <Alert message={error} type="error" />}
+      {warning && <Alert message={warning} type="warning" />}
+      {success && <Alert message={success} type="success" />}
+      {credentialMessage && <Alert message={credentialMessage.text} type={credentialMessage.type} />}
+    </>
+  );
+}
+
 const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   agents,
   loading,
@@ -68,7 +90,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
   const [editMode, setEditMode] = useState<'agent' | 'models' | 'discover'>('agent');
   const [loginAgent, setLoginAgent] = useState<AgentConfig | null>(null);
-  const [credentialMessage, setCredentialMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [credentialMessage, setCredentialMessage] = useState<CredentialMessage | null>(null);
 
   const localHealth = useAgentHealth(agents, loading || readOnly || Boolean(agentHealth));
   const { health, recheck } = agentHealth ?? localHealth;
@@ -153,15 +175,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
 
   return (
     <div>
-      {readOnly && (
-        <div className="mb-4 rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-          Demo mode is read-only. Agent configuration can be inspected but not changed.
-        </div>
-      )}
-      {error && <Alert message={error} type="error" />}
-      {warning && <Alert message={warning} type="warning" />}
-      {success && <Alert message={success} type="success" />}
-      {credentialMessage && <Alert message={credentialMessage.text} type={credentialMessage.type} />}
+      <AgentListNotices {...{ readOnly, error, warning, success, credentialMessage }} />
 
       {loading ? (
         <p className="text-gray-600">Loading agents...</p>
