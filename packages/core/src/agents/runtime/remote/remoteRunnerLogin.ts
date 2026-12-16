@@ -90,9 +90,18 @@ export interface RunnerLoginContext {
     limitMs?: number;
 }
 
+interface LoginRemoval {
+    connection: RunnerLoginContext['connection'];
+    runId: string;
+    removed: AbortController;
+    received: number;
+    leaseMs: number;
+    graceMs: number;
+    release: RunnerLoginContext['onClose'];
+}
+
 /** The retained retry has no terminal listener, request, or user input. */
-function removeLogin(connection: RunnerLoginContext['connection'], runId: string, removed: AbortController, received: number,
-    leaseMs: number, graceMs: number, release: RunnerLoginContext['onClose']): Promise<void> {
+function removeLogin({ connection, runId, removed, received, leaseMs, graceMs, release }: LoginRemoval): Promise<void> {
     // Renewal has stopped. A later disconnect can extend the runner's lease again.
     const leaseEnd = Date.now() + leaseMs;
     const expired = () => Date.now() > Math.max(leaseEnd, connection.disconnectedSince ?? 0) + graceMs;
@@ -224,7 +233,11 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         connection.unregister(runId);
         try {
             if (dispatched) {
-                await removeLogin(connection, runId, removed, events.received, leaseMs, context.graceMs ?? DEFAULT_RUNNER_GRACE_MS, context.onClose);
+                await removeLogin({
+                    connection, runId, removed, received: events.received, leaseMs,
+                    graceMs: context.graceMs ?? DEFAULT_RUNNER_GRACE_MS,
+                    release: context.onClose,
+                });
             } else await context.onClose?.();
         } finally {
             finish(new Error('The login was closed'));
