@@ -1,4 +1,4 @@
-import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
+import { AGENT_EXECUTION_RUNTIME_LABELS, LOCAL_AGENT_TYPES as AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
 import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
@@ -67,7 +67,7 @@ export function describeAgentExecutionRuntime(
         reattach: capabilities.reattach,
         workspaceTransports,
         extensions: runtimeExtensionCapabilities(runtime),
-        agentTypes: sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES.filter(type => type !== 'dot'),
+        agentTypes: sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES,
         cliVersion: sprites ? 'pinned' : fly ? 'image' : 'selectable',
     };
 }

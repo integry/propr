@@ -325,8 +325,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
           {!modelsOnly && <>
-            {formData.type !== 'dot' && <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
-              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />}
+            <div hidden={formData.type === 'dot'}>
+            <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
+              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+            </div>
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
             {formData.type === 'dot' ? <p className="text-xs text-gray-600">Dot uses an external MCP worker. Configure a worker with repository access on the ProPR server before enabling this agent.</p> : <CliVersionSelector

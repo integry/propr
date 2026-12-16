@@ -3,6 +3,7 @@ export {
   type AgentType,
   type AgentDisplayInfo,
   AGENT_TYPES,
+  LOCAL_AGENT_TYPES,
   type ModelInfo,
   CLAUDE_MODELS,
   CODEX_MODELS,

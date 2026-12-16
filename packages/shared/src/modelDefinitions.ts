@@ -4,6 +4,7 @@
 
 export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok' | 'dot';
 export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok', 'dot'];
+export const LOCAL_AGENT_TYPES = AGENT_TYPES.filter(type => type !== 'dot');
 
 export interface ModelInfo {
   id: string;
