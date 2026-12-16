@@ -11,7 +11,7 @@ describe('Dot defaults are not ordinary agent model settings', () => {
   it('clears a Dot draft if the provider is changed before saving', () => {
     const onSave = vi.fn();
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
-    const dot = screen.getByRole('button', { name: 'Dot', exact: true });
+    const dot = screen.getByRole('button', { name: /^Dot$/ });
     fireEvent.click(dot);
     fireEvent.change(screen.getByRole('textbox', { name: 'Subagent model ID' }), { target: { value: 'gpt-6.3-astra' } });
     fireEvent.change(screen.getByRole('combobox', { name: 'Subagent reasoning effort' }), { target: { value: 'medium' } });
