@@ -4,7 +4,8 @@ import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { buildAgentModelLlmLabel, buildDynamicLlmLabel, currentVibeModel, VIBE_MODELS, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { resolveHashedVibeLabel } from './hashedVibeLabel.js';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
@@ -157,55 +158,6 @@ function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }
     }
 
     return null;
-}
-
-const VIBE_HASH_LABEL_MODELS = [
-    ...VIBE_MODELS,
-    { id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52' },
-].map(model => ({ ...model, hash: shortHash(model.id) }));
-
-async function resolveHashedVibeLabel(
-    label: string,
-    registry: AgentRegistry,
-    catalog: typeof VIBE_HASH_LABEL_MODELS,
-): Promise<LlmLabelResolution> {
-    // A truncated alias may itself be another account. Only accounts whose
-    // generated label matches the full token can own this hash.
-    const token = `llm-${label.toLowerCase()}`;
-    const matches = (configs: AgentConfig[]) => configs.flatMap(config => {
-        if (config.type === 'vibe') {
-            return catalog
-                .filter(model => buildAgentModelLlmLabel(config.type, config.alias, model).toLowerCase() === token)
-                .map(model => ({ config, model: currentVibeModel(model.id) }));
-        }
-        // Custom models on other providers can generate exactly the same token.
-        return config.supportedModels.filter(model => {
-            const info = MODEL_INFO_MAP[model];
-            const modelLabel = info
-                ? buildAgentModelLlmLabel(config.type, config.alias, info)
-                : buildDynamicLlmLabel(config.alias, config.type === 'opencode' ? toProprOpenCodeModelId(model) : model);
-            return modelLabel.toLowerCase() === token;
-        }).map(model => ({ config, model }));
-    });
-    const agents = registry.getAllAgents();
-    const live = matches(agents.map(agent => agent.config));
-    // The live registry omits disabled accounts, which still count for ambiguity.
-    const owners = matches(await registry.getAllConfigs());
-    if (!owners.length && !live.length) {
-        // A model hash isn't provider-specific. Preserve valid non-Vibe routes,
-        // but never send an unresolved token to a shortened Vibe account or the default.
-        const other = resolveExplicitAgentModelLabel(label, agents.filter(a => a.config.enabled && a.config.type !== 'vibe'), false);
-        if (other) return other;
-    }
-    if (owners.length !== 1 || live.length !== 1) throw new ReviewModelResolutionError([label]);
-    const [{ config, model }] = live;
-    const [owner] = owners;
-    if (owner.model !== model || owner.config.id !== config.id || owner.config.alias !== config.alias
-        || !owner.config.enabled || !config.enabled
-        || !owner.config.supportedModels.includes(model) || !config.supportedModels.includes(model)) {
-        throw new ReviewModelResolutionError([label]);
-    }
-    return { agentAlias: config.alias, model };
 }
 
 function resolveExplicitAgentModelLabel(
@@ -388,11 +340,9 @@ async function resolveLlmLabel(label: string, options: {
         return match ?? { agentAlias, model: '' };
     }
 
-    if (label.includes('~')) {
-        const hash = label.slice(label.lastIndexOf('-') + 1).toLowerCase();
-        const catalog = VIBE_HASH_LABEL_MODELS.filter(model => model.hash === hash);
-        if (catalog.length > 0) return resolveHashedVibeLabel(label, registry, catalog);
-    }
+    const hashedVibe = await resolveHashedVibeLabel(label, registry, agents => resolveExplicitAgentModelLabel(label, agents, false));
+    if (hashedVibe === null) throw new ReviewModelResolutionError([label]);
+    if (hashedVibe) return hashedVibe;
     const resolved = resolveRegistryLabel(label, registry, options.requireModelMatch, options.requireSelectedVibeModel);
     if (options.requireSelectedVibeModel && isUnavailableVibeModel(resolved, registry)) {
         throw new ReviewModelResolutionError([label]);
