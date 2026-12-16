@@ -206,7 +206,7 @@ jobs:
     if: ${{ !cancelled() && needs.classify.outputs.cli != 'false' }}
     runs-on: ubuntu-24.04
     container:
-      image: node:22.22.3-bullseye-slim@sha256:f81e523790f0a2c86827ff6356a28fad2edbe0fe36bc3c4275a4d1e16304bf43
+      image: public.ecr.aws/docker/library/node:22.22.3-bullseye-slim@sha256:f81e523790f0a2c86827ff6356a28fad2edbe0fe36bc3c4275a4d1e16304bf43
     permissions:
       contents: read
     steps:
