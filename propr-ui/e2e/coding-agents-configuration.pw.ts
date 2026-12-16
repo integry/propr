@@ -388,9 +388,9 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await expect.poll(() => checked.filter(id => id === 'antigravity-config').length).toBe(2);
     await codexCard.getByRole('button', { name: 'Log in', exact: true }).click();
     await expect(page.getByRole('dialog')).toContainText('Log in to codex');
-    await expect(page.getByRole('dialog')).toContainText('Login completed. New jobs can now use these credentials.');
+    await expect(page.getByRole('dialog')).toContainText('Sign-in completed for this agent.');
     codexReady = true;
-    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(codexCard.getByText('Ready', { exact: true })).toBeVisible();
     await expect(codexCard.getByRole('alert')).toHaveCount(0);
     await expect(codexCard.locator('.coding-agent-name')).toHaveText(codexModelCount!);
@@ -419,8 +419,8 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await expect.poll(() => checks).toBe(1);
     await card.getByRole('button', { name: 'More actions for codex' }).click();
     await card.getByRole('menuitem', { name: 'Log in' }).click();
-    await expect(page.getByRole('dialog')).toContainText('Login completed. New jobs can now use these credentials.');
-    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(page.getByRole('dialog')).toContainText('Sign-in completed for this agent.');
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
     await expect.poll(() => checks).toBe(2);
     await initialProbe.fulfill({ json: { agentId: codex.id, status: 'error', errorCode: 'auth_required', error: 'Login expired' } });
     await expect(card.getByText('Checking agent…')).toBeVisible();

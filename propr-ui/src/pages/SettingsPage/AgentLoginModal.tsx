@@ -7,13 +7,15 @@ import {
   startAgentLogin,
   type AgentLoginSession,
 } from '../../api/agentLoginApi';
-import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import type { AgentLoginOptions } from '@propr/shared';
 import PiLoginOptionsDialog from './PiLoginOptionsDialog';
+import { AgentLoginDialogView } from './AgentLoginDialogView';
+import { getAgentLoginInputView, getAgentLoginStatus, isAgentLoginTerminalVisible, loginCredentialIdentity } from './agentLoginViewState';
+import { readAgentLoginPrompt, type AgentLoginMethod } from './AgentLoginPrompt';
 
 const POLL_INTERVAL_MS = 750;
-const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
 const ACTIVE_STATUSES = new Set(['starting', 'running']);
+const CARRIAGE_RETURN_PROVIDERS = new Set(['antigravity', 'grok']);
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'button:not([disabled])',
@@ -37,58 +39,19 @@ function isActive(session?: AgentLoginSession): boolean {
   return Boolean(session && ACTIVE_STATUSES.has(session.status));
 }
 
-const STARTING_STATUS = { label: 'Starting', classes: 'border-amber-200 bg-amber-50 text-amber-700' };
-const FAILED_STATUS_CLASSES = 'border-red-200 bg-red-50 text-red-700';
-const LOGIN_STATUS: Record<AgentLoginSession['status'], typeof STARTING_STATUS> = {
-  starting: STARTING_STATUS,
-  running: { label: 'Waiting for login', classes: STARTING_STATUS.classes },
-  succeeded: { label: 'Authenticated', classes: 'border-green-200 bg-green-50 text-green-700' },
-  failed: { label: 'Failed', classes: FAILED_STATUS_CLASSES },
-  cancelled: { label: 'Cancelled', classes: 'border-gray-200 bg-gray-50 text-gray-600' },
-  timed_out: { label: 'Timed out', classes: FAILED_STATUS_CLASSES },
-};
-
-function loginSubtitle(agent: AgentConfig, session?: AgentLoginSession): string {
-  const target = `Credentials are saved to ${agent.configPath}`;
-  return session?.provider ? `${session.provider} · ${target}` : target;
-}
-
-function trimUrlPunctuation(value: string): { url: string; suffix: string } {
-  const match = value.match(/^(.*?)([),.;]+)?$/);
-  return { url: match?.[1] || value, suffix: match?.[2] || '' };
-}
-
-function LinkifiedOutput({ output }: { output: string }) {
-  const parts = useMemo(() => output.split(URL_RE), [output]);
-  return (
-    <>
-      {parts.map((part, index) => {
-        if (!/^https?:\/\//.test(part)) return <React.Fragment key={index}>{part}</React.Fragment>;
-        const { url, suffix } = trimUrlPunctuation(part);
-        return (
-          <React.Fragment key={index}>
-            <a
-              href={url}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="text-cyan-300 underline decoration-cyan-500 underline-offset-2 hover:text-cyan-200"
-            >
-              {url}
-            </a>
-            {suffix}
-          </React.Fragment>
-        );
-      })}
-    </>
-  );
-}
 
 const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, onClose, loginOptions, onPiLoginSucceeded }) => {
   const [session, setSession] = useState<AgentLoginSession>();
-  const status = (session && LOGIN_STATUS[session.status]) || STARTING_STATUS;
   const [input, setInput] = useState('');
-  const [requestError, setRequestError] = useState<string>();
+  const [requestError, setRequestError] = useState<{ phase: 'start' | 'poll' | 'send'; message: string }>();
+  const [terminalPreference, setTerminalPreference] = useState<boolean>();
+  const [openRouterFallback, setOpenRouterFallback] = useState(false);
+  const [allowPublicGitHubDevice, setAllowPublicGitHubDevice] = useState(false);
+  const [menuAction, setMenuAction] = useState<AgentLoginMethod | 'continue'>();
+  const [menuFallback, setMenuFallback] = useState(false);
   const [sending, setSending] = useState(false);
+  const inputGenerationRef = useRef(0);
+  const inputPendingRef = useRef(false);
   const sessionRef = useRef<AgentLoginSession | undefined>(undefined);
   const startPromiseRef = useRef<Promise<AgentLoginSession> | undefined>(undefined);
   const startAgentIdRef = useRef<string | undefined>(undefined);
@@ -99,15 +62,19 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const { id: sessionId, status: sessionStatus, output, error: sessionError } = session ?? {};
-  const loginError = requestError || sessionError;
+  const status = getAgentLoginStatus(sessionStatus, requestError?.phase === 'start');
+  const { privateInput, piProvider } = loginCredentialIdentity(session, loginOptions);
+  const prompt = useMemo(
+    () => readAgentLoginPrompt(agent.type, output ?? '', piProvider, allowPublicGitHubDevice),
+    [agent.type, output, piProvider, allowPublicGitHubDevice],
+  );
+  const running = sessionStatus === 'running';
+  const canSend = running && !sending;
+  const showTerminal = isAgentLoginTerminalVisible({ terminalPreference, sessionStatus, promptKind: prompt.kind, menuFallback });
+  const loginError = requestError?.message || sessionError;
+  const inputView = getAgentLoginInputView({ promptKind: prompt.kind, input, running, showTerminal, openRouterFallback });
   // Antigravity and Grok raw terminals treat LF as Ctrl+J and expect CR for Enter.
-  const enterKey = agent.type === 'antigravity' || agent.type === 'grok' ? '\r' : '\n';
-
-  // Terminal output accumulates, so an earlier menu stays visible after the OAuth link arrives.
-  const terminalKeysHint = agent.type === 'antigravity' && sessionStatus === 'running' && output
-    && output.lastIndexOf('Select login method:') > output.lastIndexOf('https://')
-    ? 'Google OAuth is selected by default. Click the Enter button to continue.'
-    : 'Use these for provider and login-method menus.';
+  const enterKey = CARRIAGE_RETURN_PROVIDERS.has(agent.type) ? '\r' : '\n';
 
   const close = useCallback(async () => {
     if (closingRef.current) return;
@@ -152,7 +119,15 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
       sessionRef.current = undefined;
       setSession(undefined);
       setInput('');
+      inputGenerationRef.current++;
+      inputPendingRef.current = false;
+      setSending(false);
       setRequestError(undefined);
+      setTerminalPreference(undefined);
+      setOpenRouterFallback(false);
+      setAllowPublicGitHubDevice(false);
+      setMenuAction(undefined);
+      setMenuFallback(false);
       closingRef.current = false;
     }
     startAgentIdRef.current = agent.id;
@@ -169,7 +144,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
         }
       })
       .catch(error => {
-        if (!disposed) setRequestError((error as Error).message || 'Could not start agent login');
+        if (!disposed) setRequestError({ phase: 'start', message: (error as Error).message || 'Could not start agent login' });
       });
     return () => {
       disposed = true;
@@ -207,16 +182,22 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     let timer: number | undefined;
     const poll = async () => {
       let keepPolling = true;
+      const generation = inputGenerationRef.current;
+      const overlappedInput = inputPendingRef.current;
+      // A GET started before/during a terminal input can return a stale menu
+      // after the POST's newer reply. Never act on that obsolete selection.
+      const currentPoll = () => !disposed && !overlappedInput
+        && inputGenerationRef.current === generation && !inputPendingRef.current;
       try {
         const next = await getAgentLogin(agent.id, sessionId);
-        if (!disposed) {
+        if (currentPoll()) {
           setSession(next);
-          setRequestError(undefined);
           keepPolling = isActive(next);
+          setRequestError(previous => previous?.phase === 'poll' || !keepPolling ? undefined : previous);
         }
       } catch (error) {
-        if (!disposed) {
-          setRequestError((error as Error).message || 'Could not refresh login status');
+        if (currentPoll()) {
+          setRequestError({ phase: 'poll', message: (error as Error).message || 'Could not refresh login status' });
         }
       }
       if (!disposed && keepPolling) {
@@ -234,11 +215,12 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     if (outputRef.current) {
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
     }
-  }, [output]);
+  }, [output, showTerminal]);
 
   useEffect(() => {
-    if (sessionStatus === 'running') inputRef.current?.focus();
-  }, [sessionStatus]);
+    // Don't steal focus if the user started tabbing while the prompt loaded.
+    if (inputView.showInput && document.activeElement === dialogRef.current) inputRef.current?.focus();
+  }, [inputView.showInput]);
 
   useEffect(() => {
     dialogRef.current?.focus();
@@ -273,141 +255,101 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [close]);
 
+  const currentMenuMethod = running && 'selected' in prompt ? prompt.selected : undefined;
+  useEffect(() => {
+    if (!menuAction) return;
+    if (!currentMenuMethod || currentMenuMethod === menuAction) {
+      setMenuAction(undefined);
+      setMenuFallback(false);
+      return;
+    }
+
+    // Do not assume a key press selected the option or advanced the provider.
+    // If the terminal never confirms the change, hand control back to the user.
+    const timeout = window.setTimeout(() => {
+      setMenuAction(undefined);
+      setMenuFallback(true);
+      setTerminalPreference(true);
+    }, 3500);
+    return () => window.clearTimeout(timeout);
+  }, [menuAction, currentMenuMethod]);
+
   const sendTerminalInput = async (value: string, clearTextInput = false) => {
-    if (!session || session.status !== 'running') return;
+    if (!canSend || !session || inputPendingRef.current) return false;
+    const generation = ++inputGenerationRef.current;
+    inputPendingRef.current = true;
     setSending(true);
     setRequestError(undefined);
     try {
       const next = await sendAgentLoginInput(agent.id, session.id, value);
+      if (closingRef.current || inputGenerationRef.current !== generation) return false;
       setSession(next);
       if (clearTextInput) setInput('');
+      return true;
     } catch (error) {
-      setRequestError((error as Error).message || 'Could not send login response');
+      if (!closingRef.current && inputGenerationRef.current === generation) {
+        setRequestError({ phase: 'send', message: (error as Error).message || 'Could not send login response' });
+      }
+      return false;
     } finally {
-      setSending(false);
+      if (inputGenerationRef.current === generation) {
+        inputPendingRef.current = false;
+        setSending(false);
+      }
     }
+  };
+
+  const chooseMenuAction = async (action: AgentLoginMethod | 'continue') => {
+    if (!canSend || menuAction || !currentMenuMethod || currentMenuMethod === action) return;
+    setMenuAction(action);
+    const key = action === 'continue' ? enterKey : (action === 'sso' || action === 'cloud-project' || action === 'grok') ? '\u001b[B' : '\u001b[A';
+    if (!await sendTerminalInput(key) && startAgentIdRef.current === agent.id) setMenuAction(undefined);
   };
 
   const submitInput = (event: React.FormEvent) => {
     event.preventDefault();
-    void sendTerminalInput(`${input}${enterKey}`, true);
+    if (inputView.invalidDomain || (inputView.needsText && !input.trim())) return;
+    if (prompt.kind === 'github-copilot') {
+      const domain = inputView.valueToSend;
+      setAllowPublicGitHubDevice(!showTerminal && (domain === '' || domain === 'github.com'));
+    }
+    void sendTerminalInput(`${inputView.valueToSend}${enterKey}`, true);
   };
 
   return (
-    <div
-      data-testid="agent-login-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      onMouseDown={event => {
-        if (event.target === event.currentTarget) void close();
+    <AgentLoginDialogView
+      agent={agent}
+      provider={session?.provider}
+      status={status}
+      sessionStatus={sessionStatus}
+      requestPhase={requestError?.phase}
+      canCancel={isActive(session) || (!session && !requestError)}
+      onClose={() => { void close(); }}
+      dialogRef={dialogRef}
+      prompt={prompt}
+      menuAction={menuAction}
+      menuFallback={menuFallback}
+      canSend={canSend}
+      onChooseMenuAction={action => { void chooseMenuAction(action); }}
+      showTerminal={showTerminal}
+      onToggleTerminal={() => setTerminalPreference(!showTerminal)}
+      outputRef={outputRef}
+      output={output}
+      loginError={loginError}
+      enterKey={enterKey}
+      onSendTerminalKey={key => { void sendTerminalInput(key); }}
+      inputView={inputView}
+      inputRef={inputRef}
+      input={input}
+      onInputChange={setInput}
+      onSubmitInput={submitInput}
+      sending={sending}
+      privateInput={privateInput}
+      onOpenRouterFallback={() => {
+        setOpenRouterFallback(true);
+        requestAnimationFrame(() => inputRef.current?.focus());
       }}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="agent-login-title"
-        tabIndex={-1}
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg bg-white shadow-xl"
-      >
-        <div className="flex items-center justify-between border-b border-gray-200 px-5 py-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <ProviderLogo provider={agent.type} className="h-6 w-6 flex-shrink-0 text-gray-700" />
-            <div className="min-w-0">
-              <h2 id="agent-login-title" className="truncate text-lg font-semibold text-gray-900">
-                Log in to {agent.alias}
-              </h2>
-              <p className="truncate text-xs text-gray-500">
-                {loginSubtitle(agent, session)}
-              </p>
-            </div>
-          </div>
-          <span className={`ml-3 shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
-            {status.label}
-          </span>
-        </div>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-3 p-5">
-          <p className="text-sm text-gray-600">
-            Follow the agent’s instructions below. Open any authorization link in a new tab, then paste a requested confirmation code or response here.
-          </p>
-
-          <div
-            ref={outputRef}
-            aria-label="Agent login output"
-            className="min-h-52 flex-1 overflow-auto rounded-md bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200"
-          >
-            <pre className="whitespace-pre-wrap break-words font-inherit">
-              {output ? <LinkifiedOutput output={output} /> : 'Starting login container…'}
-            </pre>
-          </div>
-
-          {loginError && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-              {loginError}
-            </div>
-          )}
-
-          {sessionStatus === 'succeeded' && (
-            <div className="rounded-md border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-700">
-              Login completed. New jobs can now use these credentials.
-            </div>
-          )}
-
-          <form onSubmit={submitInput} className="flex gap-2">
-            <label htmlFor="agent-login-input" className="sr-only">Login response or confirmation code</label>
-            <input
-              ref={inputRef}
-              id="agent-login-input"
-              value={input}
-              onChange={event => setInput(event.target.value)}
-              disabled={sessionStatus !== 'running' || sending}
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="Confirmation code, response, or blank for Enter"
-              className="min-w-0 flex-1 rounded-md border border-gray-300 px-3 py-2 font-mono text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:bg-gray-100"
-            />
-            <button
-              type="submit"
-              disabled={sessionStatus !== 'running' || sending}
-              className="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300"
-            >
-              {sending ? 'Sending…' : 'Send'}
-            </button>
-          </form>
-
-          <div className="flex items-center gap-2 text-xs text-gray-500">
-            <span>Terminal keys:</span>
-            {[
-              { label: '↑', value: '\u001b[A', title: 'Up arrow' },
-              { label: '↓', value: '\u001b[B', title: 'Down arrow' },
-              { label: 'Enter', value: enterKey, title: 'Enter' },
-            ].map(key => (
-              <button
-                key={key.title}
-                type="button"
-                aria-label={key.title}
-                onClick={() => void sendTerminalInput(key.value)}
-                disabled={sessionStatus !== 'running' || sending}
-                className="rounded border border-gray-300 bg-white px-2 py-1 font-mono text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
-              >
-                {key.label}
-              </button>
-            ))}
-            <span className="ml-1">{terminalKeysHint}</span>
-          </div>
-        </div>
-
-        <div className="flex justify-end border-t border-gray-200 px-5 py-3">
-          <button
-            type="button"
-            onClick={() => void close()}
-            className="rounded-md border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
-          >
-            {isActive(session) ? 'Cancel login' : 'Close'}
-          </button>
-        </div>
-      </div>
-    </div>
+    />
   );
 };
 
