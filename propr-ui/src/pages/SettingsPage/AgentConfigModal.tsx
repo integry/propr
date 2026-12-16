@@ -4,11 +4,9 @@ import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprA
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
   getManagedAgentConfigPath,
-  isAgentLoginSupported,
-  isManagedAgentConfigPath,
+  isAgentLoginSupported, isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
-  type AgentExecutionCapabilities,
-  type ReasoningLevel,
+  type AgentExecutionCapabilities, type ReasoningLevel,
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';
@@ -16,15 +14,13 @@ import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPast
 import AgentEnabledToggle from './AgentEnabledToggle';
 import MistralApiKeyField from './MistralApiKeyField';
 import {
-  createNewAgentFormData,
-  buildAgentConfig,
+  createNewAgentFormData, buildAgentConfig,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
   showsPastedCredentials, storedCredentialAgentId,
   updateModelReasoningLevel,
   validateAgentFormData,
-  type AgentFormData,
-  type CredentialSetup,
+  type AgentFormData, type CredentialSetup,
 } from './agentCredentialSetupUtils';
 import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
 import CliVersionSelector from './CliVersionSelector';
@@ -78,6 +74,11 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
     cliVersion: cliVersionType === 'default' ? undefined : agent.cliVersion,
     cliVersionResolved: agent.cliVersionResolved || AGENT_DEFAULTS[agent.type].defaultCliVersion,
   };
+}
+
+function getDialogTitle(agent: AgentConfig | null, modelsOnly?: boolean) {
+  if (modelsOnly) return `Edit models for ${agent?.alias}`;
+  return agent ? 'Edit agent' : 'Add new agent';
 }
 
 function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
@@ -312,7 +313,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} className="bg-white rounded-lg max-w-2xl w-full max-h-[90vh] flex flex-col border border-gray-300 shadow-lg outline-none">
         <div className="flex justify-between items-center px-4 py-3 border-b border-gray-200">
           <h3 id={dialogTitleId} className="text-base font-semibold text-gray-900">
-            {modelsOnly ? `Edit models for ${agent?.alias}` : isEditing ? 'Edit agent' : 'Add new agent'}
+            {getDialogTitle(agent, modelsOnly)}
           </h3>
           <button
             className="text-gray-500 hover:text-gray-700 text-2xl leading-none"
