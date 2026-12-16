@@ -2,12 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES } from '@propr/shared';
 
-const MAX_FILES = 12;
-const MAX_FILE_BYTES = 16 * 1024;
-// Reserve room beneath the normal 96 KiB lease limit for encoding the JSON
-// inside the prompt, instruction framing and trusted task metadata.
-const MAX_PACKET_BYTES = 48 * 1024;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MARKER = /^(?:<{7,}|={7,}|>{7,}|\|{7,})(?:\s|$)/m;
 const SENSITIVE_COMPONENT = /^(?:\.git[^/]*|\.propr|\.env(?:$|\.)|\.ssh|\.aws|\.kube|\.npmrc|\.netrc|\.pypirc|\.docker|credentials(?:$|\.)|secrets?(?:$|\.))/i;
@@ -71,20 +67,20 @@ function digest(value: unknown): string {
 }
 
 function verifyText(value: string) {
-    verify(Buffer.byteLength(value) <= MAX_FILE_BYTES && Buffer.from(value).toString('utf8') === value);
+    verify(Buffer.byteLength(value) <= DOT_AGENT_MERGE_MAX_FILE_BYTES && Buffer.from(value).toString('utf8') === value);
     // eslint-disable-next-line no-control-regex -- Disallow bytes that indicate non-text payloads.
     verify(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value) && !PRIVATE_KEY.test(value) && !TOKEN_LITERAL.test(value));
     return value;
 }
 
 function text(buffer: Buffer): string {
-    verify(buffer.length <= MAX_FILE_BYTES);
+    verify(buffer.length <= DOT_AGENT_MERGE_MAX_FILE_BYTES);
     return verifyText(decode.decode(buffer));
 }
 
 function checkPacket(value: unknown) {
     // The stringified packet is itself put inside the lease's JSON string.
-    verify(Buffer.byteLength(JSON.stringify(JSON.stringify(value))) <= MAX_PACKET_BYTES);
+    verify(Buffer.byteLength(JSON.stringify(JSON.stringify(value))) <= DOT_AGENT_MERGE_MAX_BYTES);
 }
 
 function checkPath(path: string) {
@@ -106,8 +102,8 @@ function markerFile(root: string, path: string): string {
     const fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
         const info = fstatSync(fd);
-        verify(info.isFile() && info.nlink === 1 && (info.mode & 0o111) === 0 && info.size <= MAX_FILE_BYTES);
-        const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+        verify(info.isFile() && info.nlink === 1 && (info.mode & 0o111) === 0 && info.size <= DOT_AGENT_MERGE_MAX_FILE_BYTES);
+        const buffer = Buffer.alloc(DOT_AGENT_MERGE_MAX_FILE_BYTES + 1);
         const count = readSync(fd, buffer, 0, buffer.length, 0);
         verify(count === info.size && count === fstatSync(fd).size);
         return text(buffer.subarray(0, count));
@@ -152,14 +148,14 @@ function readStages(input: string): Map<string, Map<string, string>> {
         verify(!stages.has(stage));
         stages.set(stage, oid);
         files.set(path, stages);
-        verify(files.size <= MAX_FILES);
+        verify(files.size <= DOT_AGENT_MERGE_MAX_FILES);
     }
     return files;
 }
 
 function readBlob(root: string, oid: string): string {
     const size = Number(decode.decode(git(root, 'cat-file', '-s', oid)).trim());
-    verify(Number.isSafeInteger(size) && size >= 0 && size <= MAX_FILE_BYTES);
+    verify(Number.isSafeInteger(size) && size >= 0 && size <= DOT_AGENT_MERGE_MAX_FILE_BYTES);
     const blob = git(root, 'cat-file', 'blob', oid);
     verify(blob.length === size);
     return text(blob);
@@ -182,7 +178,7 @@ export function captureDotMergeSnapshot(context: DotMergeSnapshotContext): DotMe
     try {
         const root = getRoot(worktreePath);
         mergeIdentity(root, previousHeadSha, baseCommit);
-        verify(conflictedFiles.length > 0 && conflictedFiles.length <= MAX_FILES);
+        verify(conflictedFiles.length > 0 && conflictedFiles.length <= DOT_AGENT_MERGE_MAX_FILES);
         const allowed = new Set(conflictedFiles);
         verify(allowed.size === conflictedFiles.length && new Set(conflictedFiles.map(file => file.toLowerCase())).size === allowed.size);
         const stageInput = mergeStages(root);

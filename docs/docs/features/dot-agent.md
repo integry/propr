@@ -25,7 +25,7 @@ This integration does not install a connector or start a polling loop in the cli
 
 ## Current limits
 
-This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, in-progress Git conflict resolution, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Use a local agent for repositories with managed validation commands, hooks, setup scripts, cost caps or restricted networking; the Dot worker cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
+This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Use a local agent for repositories with managed validation commands, hooks, setup scripts, cost caps or restricted networking; the Dot worker cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
 
 ## File-based planning
 
@@ -41,3 +41,21 @@ can have at most 200 task files. Do not send a patch for planning. ProPR re-runs
 its own validator on the exact returned data and any original text; the worker's
 test claim does not replace that check. Existing workers do not receive plan
 assignments until they opt in. Isolated plan imports are not yet supported.
+
+## Resolve eligible merge conflicts
+
+A worker that implements conflict resolution opts in with
+`claim_dot_work({ repository, includeMergeConflicts: true })`. For a `merge`
+assignment, resolve only the complete text of the files in
+`mergeSnapshot.files` using the captured base, sides, and marker content. For a
+successful result, return `result.mergeResult: { snapshotId, files }`, echoing
+the assigned snapshot ID and returning exactly one `{ path, text }` for every
+listed file. Do not fetch a temporary commit, send a patch, or commit or push
+anything. The regular lease and cancellation rules still apply.
+
+Dot handles same-repository text conflicts only. At most 12 existing regular
+files are accepted, each up to 16 KiB, under a 48 KiB encoded packet limit.
+Protected paths, binary content, symlinks, unsupported conflict types and clean
+merges that require an agent verification are left to local agents. ProPR
+rechecks the captured pins and exact clean temporary worktree, applies the
+accepted text, validates and creates its normal two-parent merge commit.

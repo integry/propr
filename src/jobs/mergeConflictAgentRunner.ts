@@ -2,6 +2,8 @@ import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 import {
     AgentRegistry,
+    bindDotMergeCarrier,
+    captureDotMergeSnapshot,
     TaskStates,
     createLogFiles,
     db,
@@ -121,6 +123,7 @@ async function verifyNoConflictMarkers(worktreeInfo: WorktreeInfo, pullRequestNu
 
 export interface AgentConflictResolverOptions {
     worktreeInfo: WorktreeInfo;
+    dotSameRepository?: boolean;
     pullRequestNumber: number;
     repoOwner: string;
     repoName: string;
@@ -142,6 +145,8 @@ export interface AgentConflictResolverOptions {
  */
 export async function createAgentConflictResolver(options: AgentConflictResolverOptions): Promise<{
     resolveConflicts: (context: ConflictResolverContext) => Promise<ClaudeCodeResponse>;
+    prepareConflicts: (context: ConflictResolverContext) => void;
+    dot: boolean;
     resolvedModel: string;
 }> {
     const { worktreeInfo, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch, githubToken,
@@ -152,8 +157,18 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
     const agent = registry.getAgentByAlias(resolvedAlias);
     if (!agent) throw new Error(`Agent not found for alias: ${resolvedAlias}`);
 
-    const resolveConflicts = async ({ conflictedFiles }: ConflictResolverContext): Promise<ClaudeCodeResponse> => {
-        const prompt = buildConflictResolutionPrompt({
+    const dot = agent.config.type === 'dot';
+    if (dot && !options.dotSameRepository) throw new Error('Dot conflict resolution is restricted to same-repository pull requests.');
+    let snapshot: ReturnType<typeof captureDotMergeSnapshot> | undefined;
+    const prepareConflicts = (context: ConflictResolverContext) => {
+        if (dot && context.conflictedFiles.length > 0) snapshot = captureDotMergeSnapshot(context);
+    };
+
+    const resolveConflicts = async ({ conflictedFiles, worktreePath }: ConflictResolverContext): Promise<ClaudeCodeResponse> => {
+        if (dot && !snapshot) throw new Error('Dot requires text conflicts from a ProPR merge snapshot; use a local agent for clean-merge verification.');
+        const resolvedPath = dot ? worktreePath : worktreeInfo.worktreePath;
+        const dotMergeCarrier = snapshot ? bindDotMergeCarrier(resolvedPath, snapshot) : undefined;
+        const prompt = dot ? '' : buildConflictResolutionPrompt({
             pullRequestNumber, baseBranch, headBranch, conflictedFiles, worktreeInfo, repoOwner, repoName,
         });
         correlatedLogger.info({
@@ -161,11 +176,12 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
         }, 'Executing merge conflict resolution with agent');
 
         const agentResult = await agent.executeTask({
-            worktreePath: worktreeInfo.worktreePath,
+            worktreePath: resolvedPath,
             issueRef: { number: pullRequestNumber, repoOwner, repoName },
             prompt,
             model: resolvedModel,
-            githubToken,
+            githubToken: dot ? '' : githubToken,
+            ...(dotMergeCarrier ? { dotMergeCarrier } : {}),
             branchName: headBranch,
             onSessionId: createSessionIdCallbackForPR(taskId, { pullRequestNumber, repoOwner, repoName }, { llm: resolvedModel, stateManager, correlatedLogger, redisClient }),
             onContainerId: createContainerIdCallbackForPR(taskId, stateManager),
@@ -185,18 +201,18 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
             throw new Error(`Agent execution failed during conflict resolution: ${getAgentFailureDetail(claudeResult)}`);
         }
         // Markers anywhere in the tree, not only in the files git reported.
-        await verifyNoConflictMarkers(worktreeInfo, pullRequestNumber, correlatedLogger);
+        await verifyNoConflictMarkers({ ...worktreeInfo, worktreePath: resolvedPath }, pullRequestNumber, correlatedLogger);
         return claudeResult;
     };
 
-    return { resolveConflicts, resolvedModel };
+    return { resolveConflicts, prepareConflicts, dot, resolvedModel };
 }
 
 export async function handleMergeWithAgent(options: {
     /** Where the base branch is fetched from (the base repository for fork heads). */
     mergeOptions: MergeBaseIntoBranchOptions;
     /** Runs after the local merge and before the agent. */
-    onMerged?: (context: ConflictResolverContext) => Promise<void>;
+    onMerged?: (context: ConflictResolverContext, dot: boolean) => Promise<void>;
     worktreeInfo: WorktreeInfo;
     /** Owns the mutable destination and adopts an unpushable fork into a continuation. */
     publication: PullRequestPublication;
@@ -218,8 +234,8 @@ export async function handleMergeWithAgent(options: {
         stateManager, taskId, correlationId, correlatedLogger, redisClient } = options;
     const branchName = publication.target.branchName;
 
-    const { resolveConflicts, resolvedModel } = await createAgentConflictResolver({
-        worktreeInfo, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
+    const { resolveConflicts, prepareConflicts, dot, resolvedModel } = await createAgentConflictResolver({
+        worktreeInfo, dotSameRepository: !publication.target.isFork, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
         githubToken: githubToken.token, stateManager, taskId, correlationId, correlatedLogger, redisClient,
     });
 
@@ -230,7 +246,10 @@ export async function handleMergeWithAgent(options: {
         merge: mergeOptions,
         // /merge semantics: an agent verifies clean merges too.
         resolveCleanMerges: true,
-        onMerged,
+        onMerged: async context => {
+            prepareConflicts(context);
+            await onMerged?.(context, dot);
+        },
         resolveConflicts,
         author: AI_COMMIT_AUTHOR,
         commitMessage: ({ conflictedFiles, wasCleanMerge, resolverResult }) => buildMergeConflictCommitMessage({

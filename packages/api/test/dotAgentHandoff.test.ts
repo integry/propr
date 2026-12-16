@@ -1,32 +1,30 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, fork } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
-import express from 'express';
 import knex from 'knex';
-import { createMcpHandler } from '@modelcontextprotocol/server';
-import { toNodeHandler } from '@modelcontextprotocol/node';
 import { closeConnection as closeApiDatabase, DotAgentQueue } from '@propr/core';
 import { closeConnection as closeAgentDatabase } from '../../core/src/db/connection.js';
 import { ExecutionAbortedError } from '../../core/src/claude/docker/dockerExecutionOwnership.js';
 import { assertSupportedDotPolicy, DotAgent } from '../../core/src/agents/impl/DotAgent.js';
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
-import { buildDotWorkerServer } from '../mcp/dotWorker.js';
+import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { performConflictResolution } from '../../core/src/git/conflictResolution.js';
+import { captureDotMergeSnapshot, bindDotMergeCarrier } from '../../core/src/agents/dot/dotMergeSnapshot.js';
 
-test('ProPR agent and MCP worker hand off a patch and a read-only review using the real queue', async t => {
+test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolution using the real queue', async t => {
   const temp = mkdtempSync(join(tmpdir(), 'propr-dot-handoff-'));
   const storage = () => knex({ client: 'better-sqlite3', connection: { filename: join(temp, 'db.sqlite') }, useNullAsDefault: true });
   const a = storage();
-  const b = storage();
   const git = (...args: string[]) => execFileSync('git', args, { cwd: temp, encoding: 'utf8' });
   await up(a);
   await addPlanWorkspace(a);
+  await addMergeSnapshot(a);
   git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
   writeFileSync(join(temp, 'notes.txt'), 'Before\n');
   git('add', 'notes.txt'); git('commit', '-qm', 'Fixture');
@@ -46,22 +44,22 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
       return { mode: restrictPlanner ? 'restricted' : 'open', enforced: restrictPlanner, allow: [], ignoreRepositoryAllow: false };
     }),
     stopCheck: () => ({ check: async () => { if (stopped) throw new ExecutionAbortedError(); }, close: async () => undefined }) });
-  const app = express();
-  app.post('/api/mcp', express.json(), async (req, res) => {
-    const handler = createMcpHandler(() => buildDotWorkerServer(
-      { id: 'worker-1', tokenSha256: '0'.repeat(64), repositories: [repository] },
-      new DotAgentQueue(b), async repo => repo === repository), { legacy: 'stateless' });
-    try { await toNodeHandler(handler)(req, res, req.body); }
-    finally { await handler.close(); }
+  // The fake Dot worker owns a separate process, MCP server and SQLite connection.
+  const worker = fork(new URL('./dotWorkerMcp.fixture.ts', import.meta.url), [join(temp, 'db.sqlite'), repository], {
+    execArgv: ['--import', 'tsx'],
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
-  const server = createServer(app);
+  const workerExit = once(worker, 'exit');
   t.after(async () => {
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    await Promise.all([a.destroy(), b.destroy(), closeApiDatabase(), closeAgentDatabase()]);
+    if (worker.connected) worker.disconnect();
+    await workerExit.catch(() => undefined);
+    await Promise.all([a.destroy(), closeApiDatabase(), closeAgentDatabase()]);
     rmSync(temp, { recursive: true, force: true });
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
+  const [{ port }] = await Promise.race([
+    once(worker, 'message', { signal: AbortSignal.timeout(60_000) }),
+    workerExit.then(() => { throw new Error('Fake Dot worker stopped before startup'); }),
+  ]);
   const call = async (name: string, args: object) => {
     const http = await fetch(`http://127.0.0.1:${port}/api/mcp`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' },
@@ -72,9 +70,9 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
     assert.ok(!json.error && !json.result.isError, data);
     return JSON.parse(json.result.content[0].text);
   };
-  const claim = async (includePlanning = false) => {
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      const { assignment } = await call('claim_dot_work', { repository, includePlanning });
+  const claim = async (includePlanning = false, includeMergeConflicts = false) => {
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts });
       if (assignment) return assignment;
       await sleep(10);
     }
@@ -160,4 +158,84 @@ test('ProPR agent and MCP worker hand off a patch and a read-only review using t
     assert.match(restricted.error || '', policy === true ? /cannot enforce/ : /policy unavailable/);
   }
   assert.equal((await call('claim_dot_work', { repository, includePlanning: true })).assignment, null);
+
+  restrictPlanner = false;
+
+  // Use only a temporary Git repository as both worktree and origin. The
+  // publication callback observes the final synthetic commit, never pushes.
+  const currentBranch = git('branch', '--show-current').trim();
+  git('remote', 'add', 'origin', temp);
+  git('checkout', '-qb', 'incoming');
+  writeFileSync(join(temp, 'notes.txt'), 'Incoming intention\n');
+  git('add', 'notes.txt'); git('commit', '-qm', 'Incoming');
+  const incoming = git('rev-parse', 'HEAD').trim();
+  git('checkout', '-q', currentBranch);
+  writeFileSync(join(temp, 'notes.txt'), 'Original PR intention\n');
+  git('add', 'notes.txt'); git('commit', '-qm', 'PR work');
+  const original = git('rev-parse', 'HEAD').trim();
+  let published = 0;
+  let handled = 0;
+  const merge = (failAfterApply = false) => {
+    let snapshot: ReturnType<typeof captureDotMergeSnapshot>;
+    return performConflictResolution({
+      worktreePath: temp, baseBranch: 'incoming', branchName: currentBranch,
+      expectedHeadSha: original, commitMessage: 'Synthetic merge',
+      onMerged: async context => { snapshot = captureDotMergeSnapshot(context); },
+      resolveConflicts: async context => {
+        const result = await agent.executeTask({
+          worktreePath: context.worktreePath, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 15 },
+          prompt: 'A caller string never passed to the merge worker', githubToken: 'merge-credential-not-forwarded',
+          taskId: `merge-${++handled}`, prNumber: 15, dotMergeCarrier: bindDotMergeCarrier(temp, snapshot),
+        });
+        if (!result.success) throw new Error(result.error);
+        assert.equal(git('diff', '--cached').trim(), '');
+        if (failAfterApply) throw new Error('Synthetic final verification failure');
+        return result;
+      },
+      push: async () => { published += 1; },
+    });
+  };
+  const broken = merge();
+  const aborted = assert.rejects(broken, /safely apply/);
+  const bad = await claim(false, true);
+  assert.equal((await call('claim_dot_work', { repository })).assignment, null);
+  const badFence = { repository, id: bad.id, lease: bad.lease };
+  const badResult = { snapshotId: bad.mergeSnapshot.snapshotId, files: [{ path: '../escape.txt', text: 'Invalid' }] };
+  assert.equal((await call('complete_dot_work', { ...badFence, result: { status: 'succeeded', summary: 'Patch is forbidden', patch } })).accepted, false);
+  assert.equal((await call('complete_dot_work', { ...badFence, result: { status: 'succeeded', summary: 'Wrong snapshot',
+    mergeResult: { ...badResult, snapshotId: '4'.repeat(64) } } })).accepted, false);
+  assert.equal((await call('complete_dot_work', { ...badFence, result: { status: 'succeeded', summary: 'Invalid path', mergeResult: badResult } })).accepted, true);
+  await aborted;
+  assert.equal(git('rev-parse', 'HEAD').trim(), original);
+  assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Original PR intention\n');
+  assert.equal(published, 0);
+
+  const interim = merge(true);
+  const failedVerification = assert.rejects(interim, /Synthetic final verification failure/);
+  const locallyApplied = await claim(false, true);
+  assert.equal((await call('complete_dot_work', { repository, id: locallyApplied.id, lease: locallyApplied.lease,
+    result: { status: 'succeeded', summary: 'Apply before simulated verification failure', mergeResult: {
+      snapshotId: locallyApplied.mergeSnapshot.snapshotId, files: [{ path: 'notes.txt', text: 'Not published\n' }],
+    } } })).accepted, true);
+  await failedVerification;
+  assert.equal(git('rev-parse', 'HEAD').trim(), original);
+  assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Original PR intention\n');
+  assert.equal(published, 0);
+
+  const mergeResult = merge();
+  const assignment = await claim(false, true);
+  assert.equal(assignment.kind, 'merge');
+  assert.equal(assignment.prNumber, 15);
+  assert.equal(assignment.mergeSnapshot.previousHeadSha, original);
+  assert.equal(assignment.mergeSnapshot.baseCommit, incoming);
+  assert.ok(!JSON.stringify(assignment).includes(temp));
+  assert.ok(!JSON.stringify(assignment).includes('merge-credential-not-forwarded'));
+  assert.ok(!JSON.stringify(assignment).includes('A caller string'));
+  const ready = { snapshotId: assignment.mergeSnapshot.snapshotId, files: [{ path: 'notes.txt', text: 'Original and incoming intentions\n' }] };
+  assert.equal((await call('complete_dot_work', { repository, id: assignment.id, lease: assignment.lease,
+    result: { status: 'succeeded', summary: 'Kept both intentions', mergeResult: ready } })).accepted, true);
+  assert.equal((await mergeResult).status, 'resolved');
+  assert.equal(published, 1);
+  assert.deepEqual(git('rev-list', '--parents', '-1', 'HEAD').trim().split(' ').slice(1), [original, incoming]);
+  assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Original and incoming intentions\n');
 });

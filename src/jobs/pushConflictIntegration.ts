@@ -45,8 +45,8 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
     const remoteBranch = `origin/${branchName}`;
     correlatedLogger.info({ pullRequestNumber, branchName }, 'Push conflicted with commits pushed while the follow-up ran; merging them in and resolving conflicts with the agent');
     const githubToken = await options.getGithubToken();
-    const { resolveConflicts } = await createAgentConflictResolver({
-        worktreeInfo: options.worktreeInfo, pullRequestNumber, repoOwner: options.repoOwner, repoName: options.repoName,
+    const { resolveConflicts, prepareConflicts } = await createAgentConflictResolver({
+        dotSameRepository: !publication.target.isFork, worktreeInfo: options.worktreeInfo, pullRequestNumber, repoOwner: options.repoOwner, repoName: options.repoName,
         baseBranch: remoteBranch, headBranch: branchName, githubToken,
         stateManager: options.stateManager, taskId: options.taskId, correlationId: options.correlationId,
         correlatedLogger, redisClient: options.redisClient,
@@ -58,6 +58,7 @@ export async function integrateRemoteAndPush(options: PushConflictIntegrationOpt
         branchName,
         // The fetch of the moved branch runs with the installation token, like the merge-conflict job's.
         merge: { authToken: githubToken },
+        onMerged: async context => { prepareConflicts(context); },
         resolveConflicts,
         author: AI_COMMIT_AUTHOR,
         commitMessage: ({ conflictedFiles }) => [

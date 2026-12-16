@@ -219,6 +219,7 @@ async function fetchMergeTitleContextInfo(options: {
 
 async function updateMergeTaskAfterLocalMerge(options: {
     mergeResult: MergeResult;
+    useDeterministicTitle?: boolean;
     mergeTitleInfo: MergeTaskPrInfo;
     prDescription: string | null | undefined;
     recentComments: Awaited<ReturnType<typeof fetchAllComments>>;
@@ -241,7 +242,7 @@ async function updateMergeTaskAfterLocalMerge(options: {
     const fallbackSubtitle = buildDeterministicPrTaskSubtitle('merge', { baseBranch, headBranch });
     let subtitle = fallbackSubtitle;
     let titleContextMetadata: Record<string, unknown> | undefined;
-    if (hasConflictedFiles) {
+    if (hasConflictedFiles && !options.useDeterministicTitle) {
         try {
             const conflictDiff = await getConflictDiffForTitle(worktreeInfo.worktreePath, mergeResult.conflictedFiles);
             const titleContext = buildPrTaskTitleContext({
@@ -412,14 +413,14 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
                 headRepository: `${target.repoOwner}/${target.repoName}`,
             }, 'Created worktree for merge conflict resolution');
 
-            const mergeTarget = target;
-            const preparedWorktree = worktreeInfo;
+            const [mergeTarget, preparedWorktree] = [target, worktreeInfo];
             const [mergePublication, mergeOctokit, mergeCommentId] = [publication, octokit, startingCommentId];
             const result = await runWithJobAgentCapacity(agentCapacity, () => handleMergeWithAgent({
                 mergeOptions: buildBaseMergeOptions({ target: mergeTarget, repoOwner, repoName, githubToken }),
-                onMerged: async ({ conflictedFiles, baseCommit }) => {
+                onMerged: async ({ conflictedFiles, baseCommit }, dot) => {
                     if (conflictedFiles.length === 0 && !prInfo) return;
                     await updateMergeTaskAfterLocalMerge({
+                        useDeterministicTitle: dot,
                         mergeResult: { outcome: conflictedFiles.length > 0 ? 'conflicts' : 'clean', baseCommit, conflictedFiles },
                         mergeTitleInfo: prInfo ?? { prTitle: 'Untitled pull request', linkedIssueNumber: null },
                         prDescription,

@@ -76,12 +76,13 @@ test('worker MCP wire exposes only fenced worker operations; scope and identity 
     const claimed = await call('claim_dot_work', scope);
     assert.deepEqual(JSON.parse(claimed.result.content[0].text), { assignment: null });
     await call('claim_dot_work', { ...scope, includePlanning: true });
+    await call('claim_dot_work', { ...scope, includeMergeConflicts: true });
     await call('heartbeat_dot_work', fence);
     const validate = { stage: 'testing', message: 'Unit check passed.' };
     await call('report_dot_work_progress', { ...fence, progress: validate });
     const outcome = { status: 'succeeded', summary: 'Complete.' };
     await call('complete_dot_work', { ...fence, result: outcome });
     const expectedFence = ['owner/allowed', 'dot-a', 'job-1', fence.lease];
-    assert.deepEqual(calls, [['owner/allowed', 'dot-a', undefined], ['owner/allowed', 'dot-a', true], expectedFence, [...expectedFence, validate], [...expectedFence, outcome]]);
+    assert.deepEqual(calls, [['owner/allowed', 'dot-a', undefined, undefined], ['owner/allowed', 'dot-a', true, undefined], ['owner/allowed', 'dot-a', undefined, true], expectedFence, [...expectedFence, validate], [...expectedFence, outcome]]);
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 });

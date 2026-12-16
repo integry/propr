@@ -739,4 +739,6 @@ export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch 
 export {
     DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES,
     type DotPlanFile, type DotPlanOutputPayload,
+    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
+    type DotMergeFile, type DotMergeOutputPayload,
 } from './dotAgentProtocol.js';

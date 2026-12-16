@@ -4,7 +4,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { DotAgentQueue, loadMonitoredReposRaw, readDotWorkerConfig } from '@propr/core';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES } from '@propr/shared';
+import { DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES } from '@propr/shared';
 import { z } from 'zod';
 import { MCP_MAX_REQUEST_BODY_BYTES } from './config.js';
 
@@ -17,6 +17,10 @@ const result = z.object({
   status: z.enum(['succeeded', 'failed']),
   summary: z.string().min(1).max(16 * 1024),
   patch: z.string().max(128 * 1024).optional(),
+  mergeResult: z.object({
+    snapshotId: z.string().regex(/^[a-f0-9]{64}$/),
+    files: z.array(z.object({ path: z.string().min(1).max(255), text: z.string().max(DOT_AGENT_MERGE_MAX_FILE_BYTES) }).strict()).min(1).max(DOT_AGENT_MERGE_MAX_FILES),
+  }).strict().optional(),
   planResult: z.object({
     inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
     files: z.array(z.object({ path: z.string().max(64), text: z.string().max(DOT_AGENT_PLAN_MAX_BYTES) }).strict()).max(DOT_AGENT_PLAN_MAX_FILES),
@@ -48,10 +52,10 @@ export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (r
     }
   }
   server.registerTool('claim_dot_work', {
-    description: 'Claim one queued ProPR assignment from the given repository. Set includePlanning only if your worker supports planWorkspace and planResult. Null means no work.',
-    inputSchema: z.object({ repository, includePlanning: z.boolean().optional() }).strict(),
-  }, ({ repository: repo, includePlanning }) => invoke(repo, async () => ({
-    assignment: await queue.claim(repo, worker.id, includePlanning),
+    description: 'Claim one queued ProPR assignment from the given repository. Opt in via includePlanning for planWorkspace/planResult or includeMergeConflicts for mergeSnapshot/mergeResult. Null means no work.',
+    inputSchema: z.object({ repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional() }).strict(),
+  }, ({ repository: repo, includePlanning, includeMergeConflicts }) => invoke(repo, async () => ({
+    assignment: await queue.claim(repo, worker.id, includePlanning, includeMergeConflicts),
   })));
   server.registerTool('heartbeat_dot_work', {
     description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
@@ -66,7 +70,7 @@ export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (r
     accepted: await queue.progress(repo, worker.id, id, lease, report),
   })));
   server.registerTool('complete_dot_work', {
-    description: 'Return a result for a live assignment. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. ProPR validates and owns Git publication. Never put credentials in the result.',
+    description: 'Return a result for a live assignment. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. ProPR validates and owns Git publication. Never put credentials in the result.',
     inputSchema: z.object({ ...leaseFields, result }).strict(),
   }, ({ repository: repo, id, lease, result: outcome }) => invoke(repo, async () => ({
     accepted: await queue.complete(repo, worker.id, id, lease, outcome),

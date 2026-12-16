@@ -14,3 +14,17 @@ export interface DotPlanOutputPayload {
     readonly inputDigest: string;
     readonly files: readonly DotPlanFile[];
 }
+
+export const DOT_AGENT_MERGE_MAX_FILES = 12;
+export const DOT_AGENT_MERGE_MAX_FILE_BYTES = 16 * 1024;
+export const DOT_AGENT_MERGE_MAX_BYTES = 48 * 1024;
+
+export interface DotMergeFile {
+    readonly path: string;
+    readonly text: string;
+}
+
+export interface DotMergeOutputPayload {
+    readonly snapshotId: string;
+    readonly files: readonly DotMergeFile[];
+}

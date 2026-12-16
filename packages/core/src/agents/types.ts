@@ -1,3 +1,4 @@
+import type { DotMergeCarrier } from './dot/dotMergeSnapshot.js';
 import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
@@ -100,6 +101,8 @@ export interface AgentExtensionRequest {
 }
 
 export interface AgentTaskOptions {
+    /** Internal merge job context; only Dot consumes it and publishes no Git changes. */
+    dotMergeCarrier?: DotMergeCarrier;
     /** Worker-generated plan scratch inputs. Only the Dot adapter consumes this; not a tool/issue argument. */
     dotPlanInput?: DotPlanInput;
     /**

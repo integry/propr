@@ -8,6 +8,7 @@ import { DotAgentQueue, type DotAgentWork } from '../src/agents/dot/DotAgentQueu
 import { createDotPlanSnapshot } from '../src/services/taskPlanning/dotPlanWorkspace.js';
 import { down, up } from '../src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlanWorkspace } from '../src/db/migrations/20261216010000_add_dot_plan_workspace.js';
+import { up as addMergeSnapshot } from '../src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 
 const NOW = 1_798_000_000_000;
 const MINUTE = 60_000;
@@ -27,6 +28,7 @@ async function fixture(t: TestContext) {
     });
     await up(coordinatorDb);
     await addPlanWorkspace(coordinatorDb);
+    await addMergeSnapshot(coordinatorDb);
     let time = NOW;
     const advance = (delta: number) => { time += delta; };
     const coax = new DotAgentQueue(coordinatorDb, () => time);
@@ -209,4 +211,27 @@ test('plan work is opt-in and its result is fenced to the assigned scratch diges
     advance(DAY + 1);
     await coax.enqueue(make('fresh'));
     assert.equal((await coax.read(first.id))?.planWorkspace, undefined);
+});
+
+test('merge claims require an independent opt-in; sets and receipts are lane-specific', async t => {
+    const { coax, worker, make } = await fixture(t);
+    const snapshotId = 'c'.repeat(64);
+    const mergeSnapshot = {
+        snapshotId, previousHeadSha: BASE, baseCommit: 'a'.repeat(40),
+        files: [{ path: 'notes.txt', base: null, ours: 'ours', theirs: 'theirs', marked: 'markers' }],
+    };
+    await coax.enqueue(make('merge', { kind: 'merge', baseSha: undefined, prNumber: 52, mergeSnapshot }));
+    assert.equal(await worker.claim(REPO, 'older'), null);
+    assert.equal(await worker.claim(REPO, 'plan-only', true), null);
+    const assignment = await worker.claim(REPO, 'merge-worker', false, true);
+    assert.equal(assignment?.kind, 'merge');
+    assert.deepEqual(assignment?.mergeSnapshot, mergeSnapshot);
+    const mergeResult = { snapshotId, files: [{ path: 'notes.txt', text: 'result' }] };
+    assert.equal(await worker.complete(REPO, 'merge-worker', 'merge', assignment!.lease, { status: 'succeeded', summary: 'Missing result' }), false);
+    assert.equal(await worker.complete(REPO, 'merge-worker', 'merge', assignment!.lease, { status: 'succeeded', summary: 'Correct', mergeResult }), true);
+    assert.deepEqual((await coax.read('merge'))?.result?.mergeResult, mergeResult);
+    await coax.enqueue(make('plain'));
+    const ordinary = await worker.claim(REPO, 'merge-worker', false, true);
+    assert.ok(ordinary);
+    assert.equal(await worker.complete(REPO, 'merge-worker', 'plain', ordinary.lease, { status: 'succeeded', summary: 'Wrong type', mergeResult }), false);
 });

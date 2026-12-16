@@ -952,3 +952,5 @@ export { PlannerTextSourceError } from './services/planning/planningErrors.js';
 
 export { pollIssueUpdates, pollPublishedIssueUpdates, type PollIssueBoundary } from './webhook/pollIssueUpdates.js';
 export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthorizedIssueUpdateComment, type IssueUpdateOrder, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, postIssueUpdateNotice, issueUpdateNoticeMarker, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';
+
+export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';

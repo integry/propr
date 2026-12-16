@@ -2,7 +2,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
     DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
+    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
 } from '@propr/shared';
+import type { DotMergeSnapshot } from './dotMergeSnapshot.js';
 import type { DotPlanSnapshot } from '../../services/taskPlanning/dotPlanWorkspace.js';
 
 const TABLE = 'dot_agent_work';
@@ -17,7 +19,8 @@ export const DOT_AGENT_PROGRESS_STAGES = ['inspecting', 'editing', 'testing', 'p
 export interface DotAgentWork {
     id: string;
     repository: string;
-    kind: 'execute' | 'analyze' | 'plan';
+    kind: 'execute' | 'analyze' | 'plan' | 'merge';
+    mergeSnapshot?: DotMergeSnapshot;
     planWorkspace?: DotPlanSnapshot;
     baseSha?: string;
     taskId?: string;
@@ -44,6 +47,7 @@ export interface DotAgentResult {
     summary: string;
     patch?: string;
     planResult?: DotPlanOutputPayload;
+    mergeResult?: DotMergeOutputPayload;
 }
 
 type State = 'pending' | 'leased' | 'completed' | 'cancelled';
@@ -53,6 +57,7 @@ interface WorkRow {
     kind: DotAgentWork['kind'];
     base_sha: string | null;
     plan_workspace_json: string | null;
+    merge_snapshot_json: string | null;
     task_id: string | null;
     issue_number: number | null;
     pr_number: number | null;
@@ -115,15 +120,32 @@ function checkWork(work: DotAgentWork): string {
         if (number !== undefined && (!Number.isSafeInteger(number) || number < 1)) throw new TypeError('Invalid Dot work reference');
     }
     if (!Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1 ||
-        !['execute', 'analyze', 'plan'].includes(work.kind) ||
-        ((work.kind === 'plan') !== (work.planWorkspace !== undefined)) ||
-        (work.kind === 'plan' && [work.baseSha, work.issueNumber, work.prNumber, work.responseFormat].some(value => value !== undefined)) ||
-        (work.planWorkspace && !validPlanEnvelope(work.planWorkspace, 3)) ||
+        !['execute', 'analyze', 'plan', 'merge'].includes(work.kind) ||
         (work.responseFormat !== undefined && work.responseFormat !== 'text' && work.responseFormat !== 'json') ||
         (work.baseSha !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(work.baseSha))) {
         throw new TypeError('Invalid Dot work request');
     }
+    checkPlanWork(work);
+    checkMergeWork(work);
     return repository;
+}
+
+function checkPlanWork(work: DotAgentWork): void {
+    if (((work.kind === 'plan') !== (work.planWorkspace !== undefined)) ||
+        (work.kind === 'plan' && [work.baseSha, work.issueNumber, work.prNumber, work.responseFormat].some(value => value !== undefined)) ||
+        (work.planWorkspace && !validPlanEnvelope(work.planWorkspace, 3))) {
+        throw new TypeError('Invalid Dot plan assignment');
+    }
+}
+
+function checkMergeWork(work: DotAgentWork): void {
+    if (((work.kind === 'merge') !== (work.mergeSnapshot !== undefined)) ||
+        (work.mergeSnapshot && (!work.prNumber || work.baseSha || work.responseFormat || work.issueNumber ||
+            !/^[0-9a-f]{64}$/.test(work.mergeSnapshot.snapshotId) || !Array.isArray(work.mergeSnapshot.files) ||
+            work.mergeSnapshot.files.length === 0 || work.mergeSnapshot.files.length > DOT_AGENT_MERGE_MAX_FILES ||
+            Buffer.byteLength(JSON.stringify(JSON.stringify(work.mergeSnapshot))) > DOT_AGENT_MERGE_MAX_BYTES))) {
+        throw new TypeError('Invalid Dot merge assignment');
+    }
 }
 
 function validPlanEnvelope(value: DotPlanOutputPayload, maxFiles: number): boolean {
@@ -131,6 +153,15 @@ function validPlanEnvelope(value: DotPlanOutputPayload, maxFiles: number): boole
         /^[a-f0-9]{64}$/.test(value.inputDigest) && Array.isArray(value.files) && value.files.length <= maxFiles &&
         value.files.every(file => file != null && typeof file.path === 'string' && typeof file.text === 'string' && file.path.length <= 64 && file.text.length <= DOT_AGENT_PLAN_MAX_BYTES) &&
         Buffer.byteLength(JSON.stringify(value)) <= DOT_AGENT_PLAN_MAX_BYTES;
+}
+
+function validMergeEnvelope(value: DotMergeOutputPayload): boolean {
+    return !!value && typeof value === 'object' && typeof value.snapshotId === 'string' &&
+        /^[a-f0-9]{64}$/.test(value.snapshotId) && Array.isArray(value.files) &&
+        value.files.length > 0 && value.files.length <= DOT_AGENT_MERGE_MAX_FILES &&
+        value.files.every(file => file != null && typeof file.path === 'string' && typeof file.text === 'string' &&
+            file.path.length > 0 && file.path.length <= 255 && Buffer.byteLength(file.text) <= DOT_AGENT_MERGE_MAX_FILE_BYTES) &&
+        Buffer.byteLength(JSON.stringify(JSON.stringify(value))) <= DOT_AGENT_MERGE_MAX_BYTES;
 }
 
 function checkResult(result: DotAgentResult): DotAgentResult {
@@ -146,8 +177,13 @@ function checkResult(result: DotAgentResult): DotAgentResult {
             throw new TypeError('Invalid Dot plan result envelope');
         }
     }
+    const mergeResult = result.mergeResult;
+    if (mergeResult !== undefined && (result.status !== 'succeeded' || result.patch !== undefined || planResult !== undefined || !validMergeEnvelope(mergeResult))) {
+        throw new TypeError('Invalid Dot merge result envelope');
+    }
     return {
         status: result.status, summary: result.summary, ...(result.patch !== undefined ? { patch: result.patch } : {}),
+        ...(mergeResult !== undefined ? { mergeResult: { snapshotId: mergeResult.snapshotId, files: mergeResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
         ...(planResult !== undefined ? { planResult: { inputDigest: planResult.inputDigest, files: planResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
     };
 }
@@ -160,6 +196,7 @@ function leaseDigest(lease: string): string {
 function toWork(row: WorkRow): DotAgentWork {
     return {
         id: row.id, repository: row.repository, kind: row.kind,
+        ...(row.merge_snapshot_json != null ? { mergeSnapshot: JSON.parse(row.merge_snapshot_json) as DotMergeSnapshot } : {}),
         ...(row.plan_workspace_json != null ? { planWorkspace: JSON.parse(row.plan_workspace_json) as DotPlanSnapshot } : {}),
         ...(row.base_sha != null ? { baseSha: row.base_sha } : {}),
         ...(row.task_id != null ? { taskId: row.task_id } : {}),
@@ -189,17 +226,19 @@ export class DotAgentQueue {
         const planWorkspace = work.planWorkspace;
         // Keep v1 idempotency digests unchanged when there is no plan payload.
         const plan_workspace_json = planWorkspace ? JSON.stringify(planWorkspace) : null;
+        const merge_snapshot_json = work.mergeSnapshot ? JSON.stringify(work.mergeSnapshot) : null;
+        const identity = planWorkspace ? { ...payload, plan_workspace_json } : merge_snapshot_json ? { ...payload, merge_snapshot_json } : payload;
         const work_digest = createHash('sha256')
-            .update(JSON.stringify(planWorkspace ? { ...payload, plan_workspace_json } : payload)).digest('hex');
+            .update(JSON.stringify(identity)).digest('hex');
         await this.purgeOldPayloads(now);
-        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, plan_workspace_json, work_digest, enqueued_at: now })
+        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, plan_workspace_json, merge_snapshot_json, work_digest, enqueued_at: now })
             .onConflict('id').ignore().returning('id');
         if (written.length > 0) return;
         const existing = await this.db<WorkRow>(TABLE).where({ id: work.id }).first('work_digest');
         if (!existing || existing.work_digest !== work_digest) throw new Error('Dot work id is already in use');
     }
 
-    async claim(repository: string, holder: string, includePlanning = false): Promise<DotAgentClaim | null> {
+    async claim(repository: string, holder: string, includePlanning = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
         checkHolder(holder);
         const scope = repositoryKey(repository);
         const now = this.now();
@@ -209,6 +248,7 @@ export class DotAgentQueue {
                 q.where('state', 'pending').orWhere(q => q.where('state', 'leased').where('lease_expires_at', '<=', now));
             }).orderBy('enqueued_at', 'asc').orderBy('id', 'asc').limit(1);
         if (!includePlanning) candidate.whereNot('kind', 'plan');
+        if (!includeMergeConflicts) candidate.whereNot('kind', 'merge');
         // Keep the search and update in one SQLite statement. Reclaiming
         // changes the token even if the same authenticated Dot is polling.
         const [row] = await this.db<WorkRow>(TABLE).where('id', candidate).update({
@@ -247,7 +287,9 @@ export class DotAgentQueue {
         if (outcome.patch !== undefined) query.where('kind', 'execute').whereNotNull('base_sha');
         if (outcome.planResult) {
             query.where('kind', 'plan').whereRaw("json_extract(plan_workspace_json, '$.inputDigest') = ?", [outcome.planResult.inputDigest]);
-        } else if (outcome.status === 'succeeded') query.whereNot('kind', 'plan');
+        } else if (outcome.mergeResult) {
+            query.where('kind', 'merge').whereRaw("json_extract(merge_snapshot_json, '$.snapshotId') = ?", [outcome.mergeResult.snapshotId]);
+        } else if (outcome.status === 'succeeded') query.whereNotIn('kind', ['plan', 'merge']);
         const updated = await query.update({
             state: 'completed', result_json: JSON.stringify(outcome), result_status: outcome.status, settled_at: now,
             lease_holder: null, lease_hash: null, lease_expires_at: null,
@@ -285,7 +327,7 @@ export class DotAgentQueue {
                 .orWhere(q => q.whereIn('state', ['pending', 'leased']).where('work_expires_at', '<=', cutoff));
         }).limit(PURGE_LIMIT);
         await this.db<WorkRow>(TABLE).whereIn('id', old).update({
-            prompt: '', plan_workspace_json: null, progress_json: '[]', result_json: null, payload_purged_at: now,
+            prompt: '', plan_workspace_json: null, merge_snapshot_json: null, progress_json: '[]', result_json: null, payload_purged_at: now,
             lease_holder: null, lease_hash: null, lease_expires_at: null,
         });
     }
