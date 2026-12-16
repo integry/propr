@@ -44,6 +44,8 @@ let allComments: unknown[] = [];
 let agentMessage = '';
 let agentSucceeds = true;
 const prompts: string[] = [];
+const validationModels: Array<string | null | undefined> = [];
+const { PRCommentModelAdmissionError } = await import('../src/jobs/prCommentModelAdmissionError.js');
 const requests: Array<{ route: string; body?: string }> = [];
 const forbidden: string[] = [];
 let worktree = '';
@@ -84,9 +86,13 @@ await mock.module('../src/jobs/prGitOperations.js', { namedExports: {
 } });
 await mock.module('../src/jobs/prCommentAgentUtils.js', { namedExports: {
     ...realAgentUtils,
-    resolvePRCommentAgent: async () => ({ agentAlias: 'claude', model: 'claude-opus-5-5' }),
-    resolveAndExecuteAgent: async ({ prompt, worktreePath }: { prompt: string; worktreePath: string }) => {
+    resolvePRCommentAdmissionAgent: async (llm: string | null | undefined, _logger: unknown, requests: Array<{ id: number; author: string }>) => {
+        if (llm === 'retired~za-example') throw new PRCommentModelAdmissionError(requests);
+        return { agentAlias: 'claude', model: llm ?? 'claude-opus-5-5' };
+    },
+    resolveAndExecuteAgent: async ({ prompt, worktreePath, llm }: { prompt: string; worktreePath: string; llm: string | null | undefined }) => {
         prompts.push(prompt);
+        validationModels.push(llm);
         // The agent writes a throwaway test into the checkout.
         writeFileSync(path.join(worktreePath, 'repro.test.ts'), 'throwaway');
         const extracted = (await import('@propr/shared')).extractValidatedFindings(agentMessage);
@@ -119,10 +125,11 @@ const updates: Array<{ state: string; data: any }> = [];
 
 beforeEach(() => {
     agentSucceeds = true;
-    prompts.length = 0; requests.length = 0; updates.length = 0; forbidden.length = 0; sets.clear();
+    prompts.length = 0;
+    validationModels.length = 0; requests.length = 0; updates.length = 0; forbidden.length = 0; sets.clear();
 });
 
-async function validate(commandLine: string) {
+async function validate(commandLine: string, liveLlm: string | null = null) {
     const state: any = {};
     const result = await executeValidationProcessing({
         job: { id: 'job', data: { commandMode: 'validate', commandMeta: { mode: 'validate', commandLine, instructions: '' } } },
@@ -133,12 +140,27 @@ async function validate(commandLine: string) {
             updateHistoryMetadata: async () => undefined, getTaskState: async () => null,
         },
         validatePRAndComments: async () => ({
-            skip: false, prData, llm: null,
+            skip: false, prData, llm: liveLlm,
             unprocessedComments: [{ id: 800, body: `/validate ${commandLine}`, author: 'integry', type: 'issue' }],
         }),
     } as never);
     return { result, state };
 }
+
+test('validation uses the current model from PR validation, not the queued default', async () => {
+    allComments = [REVIEW_COMMENT];
+    agentMessage = 'PROPR_VALIDATED: F3 | confirmed | Synthetic review result.';
+    assert.equal((await validate('F3', 'claude-sonnet-5-5')).result.status, 'complete');
+    assert.deepEqual(validationModels, ['claude-sonnet-5-5']);
+});
+
+test('validation of a selected finding refuses a stale live model before posting or invoking an agent', async () => {
+    allComments = [REVIEW_COMMENT];
+    await assert.rejects(() => validate('F3', 'retired~za-example'), PRCommentModelAdmissionError);
+    assert.deepEqual(validationModels, []);
+    assert.deepEqual(requests, []);
+    assert.equal(sets.size, 0, 'no finding was consumed');
+});
 
 test('/validate F3 gives the run F3\'s full record and posts a Finding validation comment with its verdict', async () => {
     allComments = [REVIEW_COMMENT];
@@ -198,7 +220,7 @@ test('a failed run records no verdict and leaves every finding open', async () =
 
 test('/validate with no open merge blockers replies that there is nothing to validate and starts no run', async () => {
     allComments = [];
-    const { result } = await validate('');
+    const { result } = await validate('', 'retired~za-example');
     assert.equal(result.status, 'skipped');
     assert.equal(result.reason, 'no_open_merge_blockers');
     assert.equal(prompts.length, 0, 'no agent run was started');

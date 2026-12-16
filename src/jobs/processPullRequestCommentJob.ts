@@ -18,7 +18,9 @@ import {
     buildCommentHistory, updateTaskTitleForPR, resolvePrReasoningLevelOverride
 } from './prCommentJobHelpers.js';
 import { localizeContentImages } from './issueJobHelpers.js';
+import { hasUnverifiedPRCommentAttempt, assertVerifiedPRCommentAttempt } from './prCommentLaunchEvidence.js';
 import { pullRequestJobAllowed } from './prCommentLabelGate.js';
+import { isUnresolvedPRCommentModel, rethrowPRCommentModelAdmissionError } from './prCommentModelAdmissionError.js';
 import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
     handleJobError, cleanupJob, toClaudeResult, buildStartingWorkCommentBody
@@ -356,7 +358,9 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
 
         // The direct agent is known once the (possibly escalated) model is: a saturated
         // agent defers here, before the starting comment, worktree and handoff exist.
-        const agentCapacity = await checkJobAgentCapacity(job, async () => [job.data.ultrafixMeta?.pins?.fixer ?? await (await import('./prCommentAgentUtils.js')).resolvePRCommentAgent(llm, correlatedLogger)]);
+        const { resolvePRCommentAdmissionAgent } = await import('./prCommentAgentUtils.js');
+        const executionAgent = await resolvePRCommentAdmissionAgent(llm, correlatedLogger, state.unprocessedComments, job.data.ultrafixMeta);
+        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent]);
         await admitAgentCapacity(job);
 
         await markSelectedUltrafixFindings(
@@ -631,15 +635,33 @@ async function processLockedPRCommentJob(
     },
 ): Promise<JobResult> {
     const { taskId, stateManager, octokit, modelName, lockKey, lockToken, releaseLock, executionSignal } = lease;
-    const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger, commentsToProcess, llm } = context;
+    const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger, commentsToProcess } = context;
+    let { llm } = context;
+    let launchRuntimeUnknown = false;
     const recovery = await evaluatePRCommentPreExecutionRecovery({
         job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger,
-        getRuntime: async () => (await import('./prCommentAgentUtils.js')).resolvePRCommentRuntime(llm, correlatedLogger),
+        getRuntime: async () => {
+            const { resolvePRCommentRuntime } = await import('./prCommentAgentUtils.js');
+            try {
+                return await resolvePRCommentRuntime(llm, correlatedLogger);
+            } catch (error) {
+                if (!llm || !await isUnresolvedPRCommentModel(error)) throw error;
+                // Do not resurrect stale queued label data if GitHub removed it. A surviving /use or /switch
+                // still chooses its own model, and a live label is read again in validatePRAndComments.
+                if (context.llmWithoutOverride === llm) context.llmWithoutOverride = null;
+                context.llm = llm = null;
+                launchRuntimeUnknown = true;
+                return null;
+            }
+        },
     });
     if (recovery.result) return recovery.result;
     const { preexistingState } = recovery;
     executionSignal.throwIfAborted();
 
+    const unverifiedPriorAttempt = launchRuntimeUnknown && await hasUnverifiedPRCommentAttempt({
+        job, taskId, preexistingState, ...context,
+    });
     // A recoverable predecessor's interrupted publication is finished under this
     // same PR lease before any new worktree is prepared; a still-live or
     // unverifiable predecessor reschedules this writer instead of racing it.
@@ -692,6 +714,7 @@ async function processLockedPRCommentJob(
             const recovered = await runWithExecutionAbortSignal(executionSignal,
                 () => recoverPendingPublication({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, redisClient), hashTaskAttemptToken(lockToken));
             if (recovered) return recovered;
+            assertVerifiedPRCommentAttempt(unverifiedPriorAttempt, commentsToProcess);
             const stopped = await stopOriginalPRReviewCycle({
                 ref: context, continuation: await findPRContinuation(context), commandMode: job.data.commandMode,
                 ultrafix: Boolean(job.data.ultrafixMeta), redis: redisClient, octokit: state.octokit,
@@ -710,6 +733,7 @@ async function processLockedPRCommentJob(
             return await runLockedCommentCommand({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
         } catch (error) {
             executionFailed = true;
+            rethrowPRCommentModelAdmissionError(error);
             // A recovery adopted this handoff: the successor now owns the starting
             // comment, the task's terminal state and the handoff settlement, so
             // neither failure publication nor settlement may run for this writer.

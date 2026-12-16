@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { UnrecoverableError } from 'bullmq';
+import { buildDynamicLlmLabel } from '@propr/shared';
 import { after, beforeEach, describe, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -60,6 +63,7 @@ await mock.module('ioredis', { namedExports: { Redis: FakeRedis } });
 /** A BullMQ job as the processor and the retry scheduler see it. */
 class QueueJob {
     attemptsMade = 0;
+    attemptsStarted = 1;
     token: string | undefined = 'worker-lock';
     opts = { attempts: 1 };
     constructor(public id: string, public name: string, public data: Record<string, unknown>, public state = 'waiting', public delay = 0) {}
@@ -113,6 +117,7 @@ function addComment(id: number, login: string, body: string): GitHubComment {
     return comment;
 }
 const octokit = {
+    paginate: async () => [],
     auth: async () => ({ token: 'fixture-token' }),
     request: async (endpoint: string, params: Record<string, unknown>) => {
         if (endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
@@ -125,7 +130,11 @@ const octokit = {
         if (endpoint === 'GET /repos/{owner}/{repo}/issues/{issue_number}/comments') {
             return { data: params.page === 1 ? structuredClone(github.comments) : [], headers: {} };
         }
-        if (endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/comments') return { data: [], headers: {} };
+        if (endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/comments'
+            || endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews') return { data: [], headers: {} };
+        if (endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/files') {
+            return { data: [{ filename: 'src/app.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }], headers: {} };
+        }
         if (endpoint === 'POST /repos/{owner}/{repo}/issues/{issue_number}/comments') {
             const comment = addComment(github.nextId++, BOT, String(params.body));
             github.writes.push({ method: 'POST', id: comment.id, body: comment.body });
@@ -146,10 +155,19 @@ const core = await import('../packages/core/src/index.ts');
 await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
 // Require a trigger keyword so plain comments still need a processing label.
 await setPersistedConfig(db, 'followup_keywords', ['@propr']);
+await setPersistedConfig(db, 'settings', { pr_review_context_enabled: false, pr_review_repository_access: 'off' });
 await core.loadSettingsFromConfig();
+const runtimeLookups: Array<string | undefined> = [];
+let runtimeEvidenceFixture = false;
 await mock.module('@propr/core', { namedExports: {
     ...core,
     getStateManager: () => stateManager,
+    getAgentRuntime: (config?: { runtime?: string }) => {
+        runtimeLookups.push(config?.runtime);
+        if (!runtimeEvidenceFixture) return core.getAgentRuntime(config);
+        if (config?.runtime !== 'fly-machines') throw new Error('an unrelated default runtime is unavailable');
+        return { kind: 'fly-machines', inspectTaskLiveness: async () => 'running' };
+    },
     getAuthenticatedOctokit: async () => octokit,
     preventWithdrawnJob: async () => null,
     inspectTaskContainerLivenessForTask: async () => ({ liveness: 'not_found', container: null }),
@@ -163,6 +181,7 @@ await mock.module('@propr/core', { namedExports: {
 const noOp = async () => {};
 /** Each agent launch, recorded by the configured agent whose executeTask ran: its alias and the model it received. */
 let launches: Array<{ agent: string; model: string; prompt: string }> = [];
+let reviewLaunches: Array<{ agent: string; model: string }> = [];
 
 /**
  * The configured agents. Only executeTask is stubbed; the registry lookup, the
@@ -172,6 +191,10 @@ let launches: Array<{ agent: string; model: string; prompt: string }> = [];
 function configuredAgent(alias: string, type: string, model: string) {
     return {
         config: { alias, type, enabled: true, defaultModel: model, supportedModels: [model] },
+        analyze: async (_prompt: string, options: { model: string }) => {
+            reviewLaunches.push({ agent: alias, model: options.model });
+            return { response: '## Overall Evaluation\nNo blockers found.', modelUsed: options.model, executionTimeMs: 1, success: true };
+        },
         executeTask: async (options: { model: string; prompt: string }) => {
             launches.push({ agent: alias, model: options.model, prompt: options.prompt });
             return {
@@ -181,8 +204,11 @@ function configuredAgent(alias: string, type: string, model: string) {
         },
     };
 }
+const sonnet = 'claude-sonnet-5-5';
+const claude = configuredAgent('claude', 'claude', 'claude-opus-5-5');
+claude.config.supportedModels.push(sonnet);
 const agents = [
-    configuredAgent('claude', 'claude', 'claude-opus-5-5'),
+    claude,
     configuredAgent('codex', 'codex', 'gpt-6.3-astra'),
     configuredAgent('antigravity', 'antigravity', 'antigravity-gemini-3.8-flash'),
 ];
@@ -252,7 +278,7 @@ const modules: Record<string, Record<string, unknown>> = {
         },
     },
     prCommentHandoffIntegration: {
-        recordExecutionHandoff: noOp, gatePredecessorHandoff: async () => undefined,
+        recordExecutionHandoff: noOp,
         checkpointExecutionHandoffUsageLimitRetry: noOp, settleExecutionHandoffAfterError: noOp,
         retireExecutionHandoffAfterCleanup: noOp, markExecutionHandoffCleanupPending: noOp,
         markExecutionHandoffContainer: noOp, markExecutionHandoffAgentExited: noOp,
@@ -335,9 +361,14 @@ async function run(job: QueueJob) {
 beforeEach(async () => {
     await db('task_history').delete();
     await db('tasks').delete();
+    await db('pr_followup_handoffs').delete();
+    runtimeLookups.length = 0;
+    runtimeEvidenceFixture = false;
     redisValues.clear();
     queued.clear();
     launches = [];
+    reviewLaunches = [];
+    await setPersistedConfig(db, 'pr_review_model', '');
     reportedModels = [];
     executedModels = [];
     pendingList = [];
@@ -347,6 +378,141 @@ beforeEach(async () => {
     github.writes = [];
     github.pr = { state: 'open', merged: false, labels: [{ name: 'AI' }, { name: 'llm-claude-opus55' }] };
 });
+
+test('follow-up carrying a retired Vibe account label fails once with an actionable receipt, not a collision replacement', async () => {
+    const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+    github.pr.labels = [{ name: 'AI' }, { name: label }];
+    const request = postComment('Please update the heading.');
+    const picked = postComment('Also update the short title.');
+    pendingList.push({ ...picked });
+    const job = jobFor(request);
+    job.data.llm = label.slice(4); // This is the model stamped by webhook intake from the PR label.
+    job.opts.attempts = 5;
+    assert.equal(await stateManager.getTaskState(job.id), null, 'webhook intake has not created a task');
+    let failure: Error | undefined;
+    await assert.rejects(() => run(job), error => {
+        assert.ok(error instanceof UnrecoverableError, 'this configuration will not change on another delivery');
+        failure = error;
+        return true;
+    });
+    assert.equal(queued.size, 0, 'no collision recovery chain');
+    assert.deepEqual(launched(), []);
+    const { attachPRCommentTaskStateFinalizers } = await import('../src/jobs/prCommentTaskStateFinalizers.js');
+    const worker = new EventEmitter();
+    const finalizer = attachPRCommentTaskStateFinalizers(worker as never, stateManager);
+    job.state = 'failed';
+    worker.emit('failed', job, failure);
+    await finalizer.close();
+    assert.equal((await stateManager.getTaskState(job.id))?.state, core.TaskStates.FAILED);
+    assert.equal(github.writes.length, 1, 'one PR notice for a newly enqueued request');
+    assert.match(github.writes[0].body, /model label/i);
+    assert.match(github.writes[0].body, /replace|remove/i);
+    assert.match(github.writes[0].body, /post.*again/i);
+    assert.match(github.writes[0].body, new RegExp(request.id + '✓'));
+    assert.match(github.writes[0].body, new RegExp(picked.id + '✓'));
+});
+
+test('a replaced PR model label no longer inherits the stale queued token', async () => {
+    const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+    github.pr.labels = [{ name: 'AI' }, { name: 'llm-antigravity-flash38' }];
+    const job = jobFor(postComment('Use the current pull request model.'));
+    job.data.llm = label.slice(4);
+    assert.equal((await run(job)).status, 'complete');
+    assert.deepEqual(launched(), [ANTIGRAVITY]);
+});
+
+test('a removed PR model label falls back to the configured default, not stale queue data', async () => {
+    const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+    github.pr.labels = [{ name: 'AI' }];
+    const job = jobFor(postComment('Use the current pull request model.'));
+    job.data.llm = label.slice(4);
+    assert.equal((await run(job)).status, 'complete');
+    assert.deepEqual(launched(), [CLAUDE]);
+});
+
+test('a bare review with no configured reviewer refuses a stale inherited label before launch', async () => {
+    const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+    github.pr.labels = [{ name: 'AI' }, { name: label }];
+    const job = jobFor(postComment('/review'));
+    job.data.commandMode = 'review';
+    job.data.llm = label.slice(4);
+    await assert.rejects(() => run(job), UnrecoverableError);
+    assert.deepEqual(reviewLaunches, []);
+    assert.deepEqual(launched(), []);
+    assert.equal(queued.size, 0);
+});
+
+for (const prior of ['collision ancestor', 'stalled delivery'] as const) {
+    test(`a stale label with an unverified ${prior} does not guess the runtime, run work or reschedule`, async () => {
+        const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+        github.pr.labels = [{ name: 'AI' }, { name: label }];
+        runtimeEvidenceFixture = true;
+        const job = jobFor(postComment('/review sonnet'));
+        job.data.commandMode = 'review';
+        job.data.requestedModels = ['sonnet'];
+        job.data.llm = label.slice(4);
+        if (prior === 'collision ancestor') job.data.containerCollisionTaskId = 'legacy-prior-attempt';
+        else job.attemptsStarted = 2; // BullMQ did not record a completed attempt for a stalled worker.
+        await assert.rejects(() => run(job), /could not verify where an earlier attempt ran/);
+        assert.deepEqual(runtimeLookups, []);
+        assert.deepEqual(reviewLaunches, []);
+        assert.equal(queued.size, 0);
+    });
+}
+
+test('a stale-label recovery checks the handoff launcher instead of the unavailable worker default', async () => {
+    const { recordFollowupHandoff } = await import('../src/jobs/followupHandoffStore.js');
+    const { resolvePullRequestGitTarget } = await import('../src/jobs/prGitOperations.js');
+    const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+    github.pr.labels = [{ name: 'AI' }, { name: label }];
+    runtimeEvidenceFixture = true;
+    const job = jobFor(postComment('/review sonnet'));
+    job.data.commandMode = 'review';
+    job.data.requestedModels = ['sonnet'];
+    job.data.llm = label.slice(4);
+    job.data.containerCollisionTaskId = 'recorded-prior-attempt';
+    await recordFollowupHandoff({
+        ref: { repoOwner: 'acme', repoName: 'web', pullRequestNumber: 42 },
+        taskId: 'recorded-prior-attempt', sourceTaskIds: [],
+        target: resolvePullRequestGitTarget({ ref: 'feature', repo: { full_name: 'acme/web' } }, { repoOwner: 'acme', repoName: 'web' }),
+        worktreePath: root, localRepoPath: root, claimedComments: [],
+        jobData: job.data as never, llm: job.data.llm as string, agentRuntime: 'fly-machines',
+        lockKey: 'lock:pr:acme:web:42', lockToken: 'historical-lease',
+    });
+    const { DelayedError } = await import('bullmq');
+    await assert.rejects(() => run(job), DelayedError);
+    assert.deepEqual(runtimeLookups, ['fly-machines']);
+    assert.equal(job.state, 'delayed');
+    assert.deepEqual(reviewLaunches, []);
+    assert.equal(queued.size, 0, 'genuine predecessor liveness waits in place');
+});
+
+for (const explicit of [true, false]) {
+    test(`review with ${explicit ? 'an explicitly requested model' : 'a configured reviewer'} launches despite a stale PR label`, async t => {
+        // Keep review selection and the worker real; provide a synthetic session for the selected agent.
+        t.mock.method(registry, 'beginRoutingSession', ({ requestedAgentAlias, requestedModel }) => ({
+            select: async () => ({ physicalAgentAlias: requestedAgentAlias, physicalModel: requestedModel }),
+            analyze: agents.find(agent => agent.config.alias === requestedAgentAlias)!.analyze,
+        }));
+        const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+        github.pr.labels = [{ name: 'AI' }, { name: label }];
+        const job = jobFor(postComment(explicit ? '/review sonnet' : '/review'));
+        job.data.commandMode = 'review';
+        job.data.llm = label.slice(4);
+        if (explicit) job.data.requestedModels = ['sonnet'];
+        else {
+            await setPersistedConfig(db, 'pr_review_model', 'codex:gpt-6.3-astra');
+            job.attemptsStarted = 2;
+            job.data.prLockWaitAttempts = 1; // The earlier delivery was demonstrably pre-execution.
+        }
+        runtimeEvidenceFixture = true; // An unrelated unavailable Docker runtime must not block a fresh review.
+        const result = await run(job);
+        assert.equal(result.status, 'complete');
+        assert.deepEqual(runtimeLookups, []);
+        assert.deepEqual(reviewLaunches, [explicit ? { agent: 'claude', model: sonnet } : CODEX]);
+        assert.deepEqual(launched(), [], 'the review never runs the implementation path');
+    });
+}
 
 describe('/use on a pull request labelled with another model (#4147)', () => {
     test('the follow-up launches on the /use model and its agent, and reports that model', async () => {

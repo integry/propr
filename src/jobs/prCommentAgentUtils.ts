@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { rejectUnresolvedPRCommentModel } from './prCommentModelAdmissionError.js';
 import { runWithNetworkPolicy } from './networkEgress.js';
 import { runRepositoryWorkflow } from './repositoryWorkflow.js';
 import type { ResolvedRepositoryWorkflow } from '@propr/core';
@@ -277,6 +278,19 @@ export async function resolvePRCommentAgent(llm: string | null | undefined, corr
     }
     const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
     return { agentAlias: resolvedAlias, model: resolvedModel };
+}
+
+export async function resolvePRCommentAdmissionAgent(
+    llm: string | null | undefined, log: Logger, requests: ReadonlyArray<{ id: number; author: string }>,
+    ultrafixMeta?: { pins?: import('@propr/shared').UltrafixPins },
+): Promise<{ agentAlias: string; model: string }> {
+    if (ultrafixMeta?.pins?.fixer) return ultrafixMeta.pins.fixer;
+    try {
+        return await resolvePRCommentAgent(llm, log);
+    } catch (error) {
+        await rejectUnresolvedPRCommentModel(error, requests);
+        throw error;
+    }
 }
 
 export async function resolvePRCommentRuntime(llm: string | null | undefined, correlatedLogger: Logger) {

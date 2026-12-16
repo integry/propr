@@ -72,6 +72,24 @@ describe('PR comment container collision recovery', () => {
         }
     });
 
+    test('keeps an unknown runtime lookup failure recoverable', async () => {
+        const collision = await inspectPRCommentContainerCollision(['attempt-1'], async () => {
+            throw new Error('runtime service temporarily unavailable');
+        });
+        assert.deepEqual(collision, { taskId: 'attempt-1', inspection: { liveness: 'unavailable', container: null }, source: 'runtime' });
+    });
+
+    test('does not probe the instance default when launch execution must use durable evidence', async () => {
+        inspectLegacy.mock.resetCalls();
+        exactLiveness = 'unavailable';
+        try {
+            assert.equal(await inspectPRCommentContainerCollision(['attempt-1'], async () => null), null);
+            assert.equal(inspectLegacy.mock.callCount(), 0);
+        } finally {
+            exactLiveness = 'not_found';
+        }
+    });
+
     test('treats a thrown remote probe as unavailable', async () => {
         const runtime = { kind: 'fly-machines', async inspectTaskLiveness() { throw new Error('API unavailable'); } };
         const collision = await inspectPRCommentContainerCollision(['attempt-1'], async () => runtime as unknown as ProviderAgentRuntime);
