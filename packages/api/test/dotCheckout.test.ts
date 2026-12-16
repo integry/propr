@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { after, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import knex from 'knex';
 import { closeConnection, DotAgentQueue, DotCheckoutStore, makeDotCheckoutTar } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
@@ -58,7 +59,8 @@ test('streamed checkout is exact, private, scoped to an execute lease, and revoc
   await queue.enqueue({ ...pin, kind: 'execute', prompt: 'Edit the notes', model: 'test' });
   const app = express();
   let monitored = true;
-  app.post('/api/mcp/dot/checkout/:id', createDotCheckoutHandler(db, {
+  // Bound requests to this loopback-only fixture without changing production middleware.
+  app.post('/api/mcp/dot/checkout/:id', rateLimit({ windowMs: 60_000, limit: 30 }), createDotCheckoutHandler(db, {
     authenticate: bearer => ['test-owner', 'test-other'].includes(bearer)
       ? { id: bearer, tokenSha256: '', repositories: [repository] } : undefined,
     monitored: async repo => monitored && repo === repository, queue, store,
