@@ -7,6 +7,7 @@
  * job, runner and prompt builder are real.
  */
 import assert from 'node:assert/strict';
+import { createReviewTaskStateFixture } from './fixtures/reviewTaskState.js';
 import { after, mock, test } from 'node:test';
 import type { EpicReviewContext } from '@propr/core';
 
@@ -207,7 +208,7 @@ function runUltrafixReview(headSha = 'epic-head') {
         job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { workEpoch: 1 } } },
         context: { pullRequestNumber: 900, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: 'ultrafix-review-task', redisClient,
-        stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
+        stateManager: createReviewTaskStateFixture('ultrafix-review-task'),
         state: {},
         validatePRAndComments: async () => ({
             skip: false, prData: reviewedPrData, llm: null,

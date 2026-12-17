@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 402
-    documented: 162
+    total: 403
+    documented: 163
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -6721,6 +6721,39 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_settings
       x-legacy-error: true
+  /api/instance/extensions/v1/skills/github/update-source:
+    post:
+      operationId: updateAgentExtensionGitSkillSource
+      summary: Replace a library GitHub skill and migrate automation references atomically.
+      description: Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: bundleId and optional trackingBranch, exact commit SHA, limits and expectedRevision. A branch resolves to its tip. Omitting both branch and commit locks the current commit.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: Updated library, immutable bundle and resolved commit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
   /api/instance/extensions/v1/tools/discover:
     post:
       operationId: discoverAgentExtensionTools
@@ -13210,6 +13243,13 @@ components:
                   - selectable
                   - pinned
                   - image
+              existingConfigRefusals:
+                description: By agent type, why the portable existing-config path cannot resolve on this runtime.
+                type: object
+                propertyNames:
+                  type: string
+                additionalProperties:
+                  type: string
             required:
               - runtime
               - bindMounts

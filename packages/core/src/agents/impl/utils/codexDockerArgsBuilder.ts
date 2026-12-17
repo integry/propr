@@ -5,9 +5,9 @@ import { codexToolPolicyArgs } from '../../agentToolPolicy.js';
 import { agentContainerNetwork } from '../../agentContainerNetwork.js';
 import {
     assertCodexConfigPathAvailable,
-    resolveCodexConfigPath,
     type CodexRuntimeReasoningLevel
 } from '../../../config/configManager.js';
+import { resolveAgentLaunchConfigPath } from '../../../config/agentConfigPaths.js';
 import { applyAgentRunLaunchWrapper } from '../../../claude/docker/repoSetupWrapper.js';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../../runtime/agentRunSpec.js';
 import { renderDockerRunArgs } from '../../runtime/dockerRunArgs.js';
@@ -192,7 +192,7 @@ export function buildCodexRunSpec(config: AgentConfig, params: CodexDockerArgsPa
     }
 
     const dockerImage = config.dockerImage;
-    const configPath = resolveCodexConfigPath(config.configPath);
+    const configPath = resolveAgentLaunchConfigPath(config);
     assertCodexConfigPathAvailable(configPath);
     const workerOwnedGit = !agentOwnsGit(params);
     const streamConfig = resolveCodexStreamConfig({

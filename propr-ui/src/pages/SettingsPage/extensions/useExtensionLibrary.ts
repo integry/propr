@@ -171,11 +171,18 @@ export function useExtensionLibrary() {
 
   const addBundle = useCallback((bundle: ExtensionSkillBundle) =>
     setBundles(items => [...items.filter(existing => existing.id !== bundle.id), bundle]), []);
+  const adoptSkill = (previousId: string, result: { library: ExtensionLibraryRevision; bundle: ExtensionSkillBundle }) => {
+    adopt(result.library);
+    addBundle(result.bundle);
+    setUsage(value => ({ ...value, automations: value.automations.map(automation => ({
+      ...automation, skills: automation.skills.map(id => id === previousId ? result.bundle.id : id),
+    })) }));
+  };
   /** The checkbox state of an item: the requested state while its toggle is in flight. */
   const shownEnabled = (ref: ExtensionItemRef, saved: boolean) => pending[itemRefKey(ref)] ?? saved;
   const isPending = (ref: ExtensionItemRef) => itemRefKey(ref) in pending;
   return {
-    library, loads, catalog, bundles, usage, choices, error, notice, setError, setNotice, reload, save, toggle, remove, addBundle, shownEnabled, isPending,
+    library, loads, catalog, bundles, usage, choices, error, notice, setError, setNotice, reload, save, toggle, remove, addBundle, adoptSkill, shownEnabled, isPending,
     /** Display names of the plugins that manage items, by plugin id. */
     pluginNames: usePluginNames(library),
     oauth, connectOAuth, disconnectOAuth, refreshConnections, isOAuthBusy: (name: string) => Boolean(ownEntry(oauthBusy, name)),

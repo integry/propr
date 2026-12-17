@@ -723,6 +723,8 @@ export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNe
 export { getConfigWithClient, saveConfig } from './config/configStore.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
+export { resolveVibeExecutionConfigPath } from './config/agentConfigPaths.js';
+
 // Agent version management
 export * from './agents/version/index.js';
 export { effectiveAgentBaseImage } from './agents/managedAgentPin.js';
@@ -991,3 +993,4 @@ export { PlannerTextSourceError } from './services/planning/planningErrors.js';
 
 export { pollIssueUpdates, pollPublishedIssueUpdates, type PollIssueBoundary } from './webhook/pollIssueUpdates.js';
 export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthorizedIssueUpdateComment, type IssueUpdateOrder, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, postIssueUpdateNotice, issueUpdateNoticeMarker, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';
+export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';

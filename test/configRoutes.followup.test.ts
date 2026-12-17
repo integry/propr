@@ -1371,6 +1371,7 @@ describe('config route follow-up helpers', () => {
             deprecated_settings: {
                 auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
             },
+            clean_branch_update_mode: 'off',
             auto_resolve_merge_conflicts: false,
             auto_resolve_merge_conflicts_max_attempts: 3,
             usage_tips_enabled: true,
@@ -1482,6 +1483,7 @@ describe('config route follow-up helpers', () => {
             deprecated_settings: {
                 auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
             },
+            clean_branch_update_mode: 'off',
             auto_resolve_merge_conflicts: true,
             auto_resolve_merge_conflicts_max_attempts: 3,
             usage_tips_enabled: true,
@@ -1586,6 +1588,7 @@ describe('config route follow-up helpers', () => {
             deprecated_settings: {
                 auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
             },
+            clean_branch_update_mode: 'off',
             auto_resolve_merge_conflicts: false,
             auto_resolve_merge_conflicts_max_attempts: 3,
             usage_tips_enabled: true,
@@ -3319,6 +3322,7 @@ describe('config route follow-up helpers', () => {
                 deprecated_settings: {
                     auto_followup_score_threshold: 'Deprecated: retained for REST compatibility only; post-implementation analysis was removed and this setting has no effect.',
                 },
+                clean_branch_update_mode: 'off',
                 auto_resolve_merge_conflicts: false,
                 auto_resolve_merge_conflicts_max_attempts: 3,
                 usage_tips_enabled: true,

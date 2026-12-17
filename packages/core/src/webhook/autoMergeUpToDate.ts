@@ -127,6 +127,14 @@ const keys = (owner: string, repo: string, prNumber?: number) => {
     };
 };
 
+export function autoMergeUpdateTurnKey(owner: string, repo: string): string {
+    return keys(owner, repo).turn;
+}
+
+export function autoMergeRepositoryOwnershipKey(owner: string, repo: string): string {
+    return keys(owner, repo).merging;
+}
+
 function defaultRedis(deps: UpToDateDependencies): UpToDateRedis {
     return deps.redis ?? (getUltrafixStateRedis() as unknown as UpToDateRedis);
 }

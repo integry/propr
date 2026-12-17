@@ -264,7 +264,7 @@ for (const width of [1440, 390]) {
     await expect(github.getByTestId('extension-skill-commit')).toHaveText(`Confirmed import commit: ${commit}`);
     expect(requests.some(request => request.body.ref === commit)).toBe(true);
     await github.getByLabel('Relative skill directory').fill('skills/review');
-    await expect(github.getByRole('button', { name: 'Import pinned skill' })).toBeEnabled();
+    await expect(github.getByRole('button', { name: 'Import locked commit' })).toBeEnabled();
     await capture(page, testInfo, `extension-skill-form-${width}`, width < 600 ? page.locator('body') : form);
 
     // Escape, and leaving through a category tab or the phone back button, ask first.

@@ -25,8 +25,14 @@ await mock.module('../packages/core/src/git/conflictResolution.js', {
         },
     },
 });
+const resolverOptions: Array<Record<string, unknown>> = [];
 await mock.module('../src/jobs/mergeConflictAgentRunner.js', {
-    namedExports: { createAgentConflictResolver: async () => ({ resolvedModel: 'm', resolveConflicts: async () => ({ success: true }) }) },
+    namedExports: {
+        createAgentConflictResolver: async (options: Record<string, unknown>) => {
+            resolverOptions.push(options);
+            return { resolvedModel: 'm', resolveConflicts: async () => ({ success: true }) };
+        },
+    },
 });
 const { integrateRemoteAndPush } = await import('../src/jobs/pushConflictIntegration.js');
 
@@ -43,5 +49,7 @@ test('the integration merge fetches the moved PR branch with the installation to
     assert.equal(resolutions.length, 1);
     assert.deepEqual(resolutions[0].merge, { authToken: 'installation-token' });
     assert.equal(resolutions[0].baseBranch, 'feature');
+    assert.equal(resolverOptions[0].baseBranch, 'origin/feature');
+    assert.equal(resolverOptions[0].expectedTargetBaseSha, undefined, 'the remote PR head is not the PR target');
     assert.equal(tokens, 1, 'one token serves both the resolver and the fetch');
 });

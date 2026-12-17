@@ -1,5 +1,7 @@
 import path from 'node:path';
 
+export const REPOSITORY_PREPARATION_DIRECTORY = 'propr-preparation';
+
 const OWNER_PATTERN = /^[A-Za-z0-9_-]+$/;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9._-]+$/;
 const MAX_REPOSITORY_COMPONENT_LENGTH = 100;

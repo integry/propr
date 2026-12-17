@@ -2,6 +2,7 @@ import type { AgentConfig } from '../types.js';
 import { PLUGIN_PROVIDER_AGENT_RUNTIME, type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
 import { RunnerProbeUnsupportedError } from '../../runners/runnerSessionFences.js';
 import { redactSecrets } from '../../utils/secretRedaction.js';
+import { DEFAULT_CONFIG_PATHS, remoteExistingConfigRefusal } from '../../config/agentConfigPaths.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { flyConfig, type FlyConfig } from './fly/config.js';
@@ -204,6 +205,13 @@ function providerRunnerReadiness(config: AgentConfig, runnerId: string): RemoteR
 export async function checkRemoteRuntimeReadiness(
     config: AgentConfig, runtime: string, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {},
 ): Promise<RemoteRuntimeReadiness | undefined> {
+    if ((runtime === SPRITES_AGENT_RUNTIME || runtime === FLY_MACHINES_AGENT_RUNTIME)
+        && isRemoteAgentType(config.type) && config.type !== 'pi' && config.type !== 'vibe') {
+        // Pi and Vibe can run on a configured API key without an existing store.
+        const path = config.configPath || (config.type === 'codex' ? DEFAULT_CONFIG_PATHS.codex : '');
+        const error = remoteExistingConfigRefusal(path, runtime, environment);
+        if (error) return { runtime, ready: false, error };
+    }
     if (runtime === SPRITES_AGENT_RUNTIME) return spritesReadiness(config, environment, deps);
     if (runtime === FLY_MACHINES_AGENT_RUNTIME) return flyReadiness(config, environment, deps);
     if (runtime === 'remote') return remoteRunnerReadiness(config, deps.runnerId ?? runtime, environment, deps);

@@ -16,8 +16,8 @@ import { Redis } from 'ioredis';
 import { getDefaultModel, NoDefaultModelConfiguredError } from '@propr/core';
 import { cleanupWorktree, formatPushFailureMarkdown, getPushFailure } from '@propr/core';
 import {
-    fetchMergeTaskPRInfo,
-    updateMergeTaskWithKnownPRInfo,
+    fetchMergeTaskPRInfo, type PullRequestVerificationBase,
+    updateMergeTaskWithKnownPRInfo, verifiedTargetBaseSha,
 } from './mergeConflictHelpers.js';
 import { handleMergeWithAgent } from './mergeConflictAgentRunner.js';
 import { resolvePullRequestGitTarget } from './prGitOperations.js';
@@ -41,9 +41,7 @@ import { checkMergeConflictAgentCapacity } from './mergeConflictCapacity.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
 type MergeTaskPrInfo = { prTitle: string; linkedIssueNumber: number | null };
-type LivePullRequest = Contribution & {
-    head: Contribution['head'] & { sha: string };
-};
+type LivePullRequest = Contribution & { head: Contribution['head'] & { sha: string }; base: PullRequestVerificationBase };
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -417,6 +415,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
             const [mergePublication, mergeOctokit, mergeCommentId] = [publication, octokit, startingCommentId];
             const result = await runWithJobAgentCapacity(agentCapacity, () => handleMergeWithAgent({
                 mergeOptions: buildBaseMergeOptions({ target: mergeTarget, repoOwner, repoName, githubToken }),
+                expectedTargetBaseSha: verifiedTargetBaseSha(head.prData.base, baseBranch, `${repoOwner}/${repoName}`),
                 onMerged: async ({ conflictedFiles, baseCommit }) => {
                     if (conflictedFiles.length === 0 && !prInfo) return;
                     await updateMergeTaskAfterLocalMerge({

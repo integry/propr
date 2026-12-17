@@ -183,7 +183,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.5.1
+ARG OPENCODE_CLI_VERSION=2.6.0
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -525,7 +525,7 @@ ARG AGENT_YARN_VERSION
 ARG CLAUDE_CLI_VERSION=2.1.345
 ARG CODEX_CLI_VERSION=0.178.0
 ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG OPENCODE_CLI_VERSION=2.5.1
+ARG OPENCODE_CLI_VERSION=2.6.0
 ARG VIBE_CLI_VERSION=3.2.4
 ARG GROK_CLI_VERSION=2.0.21
 ARG PI_CLI_VERSION=1.10.0

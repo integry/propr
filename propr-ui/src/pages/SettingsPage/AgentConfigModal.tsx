@@ -6,7 +6,6 @@ import {
   getManagedAgentConfigPath,
   isAgentLoginSupported,
   isManagedAgentConfigPath,
-  supportsPastedAgentCredentials,
   type AgentExecutionCapabilities,
   type ReasoningLevel,
 } from '@propr/shared';
@@ -23,6 +22,7 @@ import {
   shouldLoginAfterSave,
   showsPastedCredentials, storedCredentialAgentId, agentRuntimeIds,
   updateModelReasoningLevel,
+  applyCredentialSetup, credentialSetupConfigPath, credentialSetupState, setupAfterAgentTypeChange, setupNeedsManagedPath,
   validateAgentFormData,
   type AgentFormData,
   type CredentialSetup,
@@ -175,10 +175,14 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);
-    const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'paste';
+    const nextSetup = setupAfterAgentTypeChange(credentialSetup, newType);
+    const usesManagedPath = setupNeedsManagedPath(nextSetup);
+    // A custom Add draft belongs to the previous provider, unlike a saved Edit path.
+    const resetCustomPath = !isEditing && credentialSetup === 'custom';
+    if (resetCustomPath) setErrors(previous => ({ ...previous, configPath: '' }));
     setPiDiscovery(null);
     setExplicitDefaultModel(undefined);
-    if (credentialSetup === 'paste' && !supportsPastedAgentCredentials(newType)) setCredentialSetup('login');
+    setCredentialSetup(nextSetup);
     setFormData(prev => ({
       ...prev,
       type: newType,
@@ -190,7 +194,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         || isManagedAgentConfigPath(prev.configPath)
       ) && isAgentLoginSupported(newType)
         ? getManagedAgentConfigPath(prev.id!, newType)
-        : (prev.configPath === prevDefaults.configPath || isManagedAgentConfigPath(prev.configPath))
+        : (resetCustomPath || prev.configPath === prevDefaults.configPath || isManagedAgentConfigPath(prev.configPath))
           ? defaults.configPath
           : prev.configPath,
       supportedModels: newType === 'pi' ? [] : defaults.defaultModels,
@@ -204,16 +208,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     }));
   };
 
-  const handleCredentialSetupChange = (next: CredentialSetup) => {
+  const handleCredentialSetupChange = useCallback((next: CredentialSetup) => {
     setCredentialSetup(next);
     setErrors(prev => ({ ...prev, configPath: '' }));
-    setFormData(prev => ({
-      ...prev,
-      configPath: (next === 'login' || next === 'paste') && isAgentLoginSupported(prev.type)
-        ? getManagedAgentConfigPath(prev.id!, prev.type)
-        : AGENT_DEFAULTS[prev.type].configPath,
-    }));
-  };
+    setFormData(prev => ({ ...prev, configPath: credentialSetupConfigPath(prev, next) }));
+  }, []);
 
   const handleVersionTypeChange = (versionType: CliVersionType) => {
     const defaults = AGENT_DEFAULTS[formData.type];
@@ -282,7 +281,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     return Object.keys(newErrors).length === 0;
   };
 
-  const submitDisabled = saving || (!isEditing && typeUnsupported);
+  const { existingConfigRefusal, activeSetup, invalidExistingConfig, resetRefusedAddSetup }
+    = credentialSetupState(formData, runtime, { agent, setup: credentialSetup, modelsOnly });
+  const submitDisabled = saving || (!isEditing && typeUnsupported) || invalidExistingConfig;
+
+  useEffect(() => {
+    if (resetRefusedAddSetup) handleCredentialSetupChange('login');
+  }, [resetRefusedAddSetup, handleCredentialSetupChange]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -291,8 +296,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const credential = pendingCredential?.value.trim() && showsPastedCredentials(formData.type, isEditing, credentialSetup)
       ? pendingCredential
       : undefined;
-    onSave(buildAgentConfig(formData), {
-      loginAfterSave: shouldLoginAfterSave(isEditing, credentialSetup, formData.type),
+    onSave(buildAgentConfig(applyCredentialSetup(formData, activeSetup)), {
+      loginAfterSave: shouldLoginAfterSave(activeSetup, formData.type),
       ...(credential ? { credential } : {}),
     });
   };
@@ -326,7 +331,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       getReturnFocusFallback={getReturnFocusFallback}
       saving={saving}
       submitDisabled={Boolean(submitDisabled)}
-      submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, credentialSetup, formData.type)}
+      submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, activeSetup, formData.type)}
     >
       <form id={formId} onSubmit={handleSubmit} className="min-h-0 flex-1 overflow-y-auto p-4 space-y-4">
         {!modelsOnly && <>
@@ -338,8 +343,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             isEditing={isEditing}
             type={formData.type}
             configPath={formData.configPath}
-            credentialSetup={credentialSetup}
+            credentialSetup={activeSetup}
             configPathError={errors.configPath}
+            existingConfigRefusal={existingConfigRefusal}
             onCredentialSetupChange={handleCredentialSetupChange}
             onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
           />

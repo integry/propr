@@ -1,6 +1,8 @@
 import { isConnectInlinePreviewPolicy, isGitHubLogin, normalizeGitHubAttachmentPlanOverride } from '@propr/shared';
 import type { MonitoredRepo } from '../api/proprApi';
 
+export type RepositoryBranchOverride = 'autoResolveMergeConflicts' | 'autoUpdateCleanBranches';
+
 export type VisualPreviewSettings = NonNullable<MonitoredRepo['visualPreview']>;
 
 export type ManagedRepo = Omit<MonitoredRepo, 'autoFollowupOnFailedCi' | 'cancelCiDuringFollowup' | 'cancelCiDuringFollowupWorkflows' | 'nonBlockingChecks' | 'autoAssignPullRequests' | 'autoAssignDefaultAssignee' | 'autoAssignRequestReview' | 'visualPreview'> & {
@@ -80,21 +82,22 @@ export function resolveRepositoryNotificationsEnabled(
  * the first explicit entry wins; `null` means the repository inherits the
  * instance default.
  */
-export function resolveRepositoryAutoResolveMergeConflicts(
+export function resolveRepositoryBranchOverride(
   repos: readonly ManagedRepo[],
-  repositoryKey: string
+  repositoryKey: string,
+  field: RepositoryBranchOverride
 ): boolean | null {
-  const explicit = repos.find(repo => getRepositoryConfigKey(repo.name) === repositoryKey && typeof repo.autoResolveMergeConflicts === 'boolean');
-  return typeof explicit?.autoResolveMergeConflicts === 'boolean' ? explicit.autoResolveMergeConflicts : null;
+  const explicit = repos.find(repo => getRepositoryConfigKey(repo.name) === repositoryKey && typeof repo[field] === 'boolean');
+  return explicit?.[field] ?? null;
 }
 
 /** Every branch entry of a repository shares the override; `null` returns it to the instance default. */
-export function updateRepositoryAutoResolveMergeConflicts(repos: ManagedRepo[], repoId: string, value: boolean | null): ManagedRepo[] {
+export function updateRepositoryBranchOverride(repos: ManagedRepo[], repoId: string, value: boolean | null, field: RepositoryBranchOverride = 'autoResolveMergeConflicts'): ManagedRepo[] {
   const targetRepo = repos.find(repo => repo.id === repoId);
   if (!targetRepo) return repos;
   const repositoryKey = getRepositoryConfigKey(targetRepo.name);
   return repos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey
-    ? { ...repo, autoResolveMergeConflicts: value }
+    ? { ...repo, [field]: value }
     : repo);
 }
 
@@ -266,7 +269,8 @@ export function buildRepositoriesForDisplay(repos: ManagedRepo[]): ManagedRepo[]
       cancelCiDuringFollowupWorkflows: cancelCiWorkflowsByRepository.get(getRepositoryConfigKey(repo.name)) ?? [],
       nonBlockingChecks: nonBlockingChecksByRepository.get(getRepositoryConfigKey(repo.name)) ?? [],
       notificationsEnabled: resolveRepositoryNotificationsEnabled(repos, getRepositoryConfigKey(repo.name)),
-      autoResolveMergeConflicts: resolveRepositoryAutoResolveMergeConflicts(repos, getRepositoryConfigKey(repo.name)),
+      autoResolveMergeConflicts: resolveRepositoryBranchOverride(repos, getRepositoryConfigKey(repo.name), 'autoResolveMergeConflicts'),
+      autoUpdateCleanBranches: resolveRepositoryBranchOverride(repos, getRepositoryConfigKey(repo.name), 'autoUpdateCleanBranches'),
       visualPreview: visualPreviewByRepository.get(getRepositoryConfigKey(repo.name)) || defaultVisualPreview()
     };
   });

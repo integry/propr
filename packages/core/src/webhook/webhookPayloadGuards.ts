@@ -7,6 +7,7 @@ import type {
     PullRequestEvent, CheckRunEvent, CheckSuiteEvent, PushEvent,
 } from '@octokit/webhooks-types';
 import type { StatusEventPayload } from './checkRunHandler.js';
+import type { ClosedPullRequestBranch } from '../git/closedPullRequestBranch.js';
 
 export function getRepositoryFullName(payload: unknown): string | null {
     if (typeof payload !== 'object' || payload === null || !('repository' in payload)) return null;
@@ -56,4 +57,21 @@ export function isPushEvent(payload: unknown): payload is PushEvent {
 
 export function isStatusEvent(payload: unknown): payload is StatusEventPayload {
     return typeof payload === 'object' && payload !== null && 'sha' in payload && 'state' in payload && !('action' in payload) && !('commits' in payload);
+}
+
+/** Returns same-repo head coordinates when a pull_request.closed webhook arrives. */
+export function getClosedSameRepoPullRequestHead(
+    eventType: string,
+    payload: unknown,
+): ClosedPullRequestBranch | null {
+    if (eventType !== 'pull_request' || !isPullRequestEvent(payload) || payload.action !== 'closed') return null;
+    const repository = getRepositoryFullName(payload);
+    const pr = payload.pull_request;
+    if (!pr || !repository || typeof pr.head?.repo?.full_name !== 'string'
+        || pr.head.repo.full_name.toLowerCase() !== repository.toLowerCase()
+        || typeof pr.head.ref !== 'string' || typeof pr.head.sha !== 'string'
+        || !Number.isSafeInteger(pr.number) || typeof pr.closed_at !== 'string') return null;
+    const [owner, repoName, extra] = repository.split('/');
+    if (!owner || !repoName || extra !== undefined) return null;
+    return { owner, repoName, ref: pr.head.ref, sha: pr.head.sha, number: pr.number, closedAt: pr.closed_at };
 }

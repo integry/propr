@@ -4,6 +4,7 @@ import { realpath } from 'node:fs/promises';
 import { UnrecoverableError } from 'bullmq';
 import type { SimpleGit } from 'simple-git';
 import { StorageBusyError, StorageLifecycle } from '../storage/lifecycle.js';
+import { REPOSITORY_PREPARATION_DIRECTORY } from './repositoryPaths.js';
 
 export const OBJECT_REPAIR_MARKER = 'propr-object-repair-required.json';
 
@@ -42,7 +43,7 @@ export function verifiedInPreparation(common: string): Set<string> | undefined {
 export async function withRepositoryPreparation<T>(git: SimpleGit, run: (common: string) => Promise<T>): Promise<T> {
     const common = await realpath((await git.raw(['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim());
     if (held.getStore()?.has(common)) return run(common);
-    const gate = new StorageLifecycle(path.join(common, 'propr-preparation'));
+    const gate = new StorageLifecycle(path.join(common, REPOSITORY_PREPARATION_DIRECTORY));
     let acquired = false;
     try {
         return await gate.exclusive(() => {

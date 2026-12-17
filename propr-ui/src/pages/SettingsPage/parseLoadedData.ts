@@ -26,6 +26,7 @@ interface SettingsApiData {
   default_agent_alias?: string;
   github_user_whitelist?: string[];
   usage_tips_enabled?: boolean;
+  clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts?: boolean;
   followup_requires_assignment?: boolean;
   review_status_check_enabled?: boolean;
@@ -187,6 +188,7 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     planner_context_model: settingsData.planner_context_model || '',
     planner_generation_model: settingsData.planner_generation_model || '',
     default_agent_alias: resolveDefaultAgentAlias(settingsData.default_agent_alias, enabledAgents),
+    clean_branch_update_mode: settingsData.clean_branch_update_mode ?? 'off',
     auto_resolve_merge_conflicts: settingsData.auto_resolve_merge_conflicts ?? false,
     followup_requires_assignment: settingsData.followup_requires_assignment === true,
     // On unless explicitly turned off.

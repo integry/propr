@@ -188,12 +188,19 @@ let reviewLaunches: Array<{ agent: string; model: string }> = [];
  * label resolution (`llm-claude-opus55` → claude-opus-5-5, and so on) and the
  * choice of agent are production code.
  */
+/** A publishable review: the validator rejects output missing any mandatory section. */
+const VALID_REVIEW = [
+    '## Overall Evaluation', 'No blockers found.',
+    '## Actionable Findings', 'No actionable findings.',
+    '## Suggestions and Follow-ups', 'No suggestions.',
+    '## Score', 'Score: 9/10',
+].join('\n');
 function configuredAgent(alias: string, type: string, model: string) {
     return {
         config: { alias, type, enabled: true, defaultModel: model, supportedModels: [model] },
         analyze: async (_prompt: string, options: { model: string }) => {
             reviewLaunches.push({ agent: alias, model: options.model });
-            return { response: '## Overall Evaluation\nNo blockers found.', modelUsed: options.model, executionTimeMs: 1, success: true };
+            return { response: VALID_REVIEW, modelUsed: options.model, executionTimeMs: 1, success: true };
         },
         executeTask: async (options: { model: string; prompt: string }) => {
             launches.push({ agent: alias, model: options.model, prompt: options.prompt });

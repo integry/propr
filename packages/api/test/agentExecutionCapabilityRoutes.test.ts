@@ -90,3 +90,27 @@ test('Fly.io beta dismissal is persisted per authenticated caller', async () => 
     await database.destroy();
   }
 });
+
+test('the Coding Agents endpoint only refuses portable existing config that cannot resolve on a remote runner', async () => {
+  const request = { user: { id: 'fixture' } } as Request;
+  async function get(environment: NodeJS.ProcessEnv) {
+    let payload: AgentExecutionCapabilities | undefined;
+    const routes = createAgentExecutionCapabilityRoutes({
+      load: async () => [], defaultRuntime: async () => 'sprites', loadPolicy: async () => openPolicy,
+      readDismissal: async () => false, environment,
+    });
+    await routes.get(request, { setHeader() {}, json(value: AgentExecutionCapabilities) { payload = value; } } as unknown as Response);
+    assert.ok(payload);
+    return payload.runtimes;
+  }
+  const runtimes = await get({ PROPR_CONTAINERIZED: '1' });
+  assert.match(runtimes.find(runtime => runtime.runtime === 'sprites')?.existingConfigRefusals?.opencode ?? '', /Sprites.*managed OpenCode login/);
+  assert.match(runtimes.find(runtime => runtime.runtime === 'fly-machines')?.existingConfigRefusals?.claude ?? '', /Fly Machines.*managed Claude login/);
+  const vibe = runtimes.find(runtime => runtime.runtime === 'sprites')?.existingConfigRefusals?.vibe ?? '';
+  assert.match(vibe, /Sprites.*Mistral API key.*directory the worker can read/);
+  assert.doesNotMatch(vibe, /managed .*login|HOST_VIBE_DIR/);
+  assert.equal(runtimes.find(runtime => runtime.runtime === 'docker')?.existingConfigRefusals, undefined);
+  const mapped = await get({ PROPR_CONTAINERIZED: '1', HOST_OPENCODE_XDG_DIR: '/fixture/worker-mapping' });
+  assert.equal(mapped.find(runtime => runtime.runtime === 'sprites')?.existingConfigRefusals?.opencode, undefined);
+  assert.doesNotMatch(JSON.stringify(mapped), /\/fixture\/worker-mapping/);
+});

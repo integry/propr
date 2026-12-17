@@ -8,7 +8,6 @@ import {
   type PastedAgentCredentialKind,
 } from '@propr/shared';
 import {
-  AGENT_DEFAULTS,
   applyPastedCredential,
   claudeLoginFingerprint,
   CredentialBrokerError,
@@ -23,7 +22,7 @@ import {
   readAgentAuthFailure,
   readCredentialStoreFile,
   removePastedCredential,
-  resolveConfigPath,
+  resolveVibeExecutionConfigPath,
   storedConfigCredentialPresent,
   storedLoginPresent,
   storedLoginRejected,
@@ -261,15 +260,6 @@ export async function clearPastedAuthenticationAfterLogin(agent: AgentConfig, si
   }
 }
 
-/**
- * The Vibe config directory a run reads, resolved as its execution resolves it
- * (`VIBE_CONFIG_PATH` first; no managed-login path rules). An unmapped default
- * throws, which execution also reports when no API key is available.
- */
-function vibeExecutionStores(agent: AgentConfig): AgentCredentialStores {
-  return { config: resolveConfigPath(process.env.VIBE_CONFIG_PATH || agent.configPath || AGENT_DEFAULTS.vibe.configPath) };
-}
-
 /** Whether an OpenCode agent offers a built-in free model, which runs without any provider credential. */
 function offersCredentialFreeModel(agent: AgentConfig): boolean {
   const free = new Set(AGENT_MODELS.opencode.map(model => model.id));
@@ -349,7 +339,7 @@ export async function readStoredAgentAuth(
   let storeProblem: string | undefined;
   try {
     // Vibe resolves its config directory as its run does (VIBE_CONFIG_PATH, no managed login path).
-    const stores = agent.type === 'vibe' ? vibeExecutionStores(agent) : resolveAgentCredentialStores(agent);
+    const stores = agent.type === 'vibe' ? { config: resolveVibeExecutionConfigPath(agent) } : resolveAgentCredentialStores(agent);
     const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; }, !!options.remote && agent.type === 'opencode');
     if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return AUTH_READY;
     const login = await storedLoginStatus(agent, read, now, options);

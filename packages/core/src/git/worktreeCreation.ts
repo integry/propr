@@ -17,6 +17,7 @@ import { createHooklessGit } from './hooklessGit.js';
 import { assertRepositoryClonePath, resolveRepositoryClonePath } from './repositoryPaths.js';
 import { configureGitRemoteAuthentication, redactAuthenticatedGitUrl } from './repoBranching.js';
 import { isRescueRef } from './rescueRefs.js';
+import { wasPreviousRemoteTip } from './worktreeRemoteHistory.js';
 
 const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || '/tmp/git-processor/clones';
 
@@ -30,7 +31,7 @@ const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || '/tmp/git-processor
  * A missing tip object is returned as its raw ID, and an unreadable ref
  * database propagates as a Git error.
  */
-async function readLocalBranchTip(git: SimpleGit, branchName: string): Promise<string> {
+export async function readLocalBranchTip(git: SimpleGit, branchName: string): Promise<string> {
     return (await git.raw(['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/heads/${branchName}`])).trim();
 }
 
@@ -65,9 +66,10 @@ export async function addWorktreeWithoutTracking(
         /**
          * Refuse, naming the branch, an existing branch with commits the start
          * point lacks instead of continuing on or resetting past them: a
-         * follow-up on a pull request branch (#3687). Without it a branch ahead
-         * is continued (a replacement resuming its lost attempt) and a diverged
-         * one restarts with a backup ref.
+         * follow-up on a pull request branch (#3687). An exact former tip of
+         * the same tracked branch is already-published work. With this flag
+         * unset an ahead branch is continued (a replacement resuming its lost
+         * attempt), and a diverged one restarts with a backup ref.
          */
         refuseLocalOnlyCommits?: boolean;
     },
@@ -118,9 +120,9 @@ async function addVerifiedWorktree(
  * Brings a reused local branch onto its start point (the pull request head)
  * without losing commits. A branch behind is fast-forwarded. With `refuseLocalOnlyCommits`
  * (a follow-up on a pull request branch), a branch carrying commits the start
- * point lacks, unpushed or diverged, is refused with an error naming it and
- * nothing changes: continuing would publish them with the next push and
- * resetting past them would discard them without anyone deciding (#3687).
+ * point lacks is refused unless its exact tip was recorded for the same
+ * remote-tracking branch. This protects unpushed work (#3687) while allowing
+ * follow-ups after the PR author rewrites published history.
  * Paths that know an attempt is over restart the branch explicitly first
  * (restartBranchFromRemoteHead). Otherwise a branch ahead keeps its unpushed
  * commits, and a diverged branch (the remote was rebased or force-pushed) is
@@ -147,6 +149,9 @@ async function realignDivergedLocalBranch(
     if (refuseLocalOnlyCommits) {
         const localOnly = Number((await git.raw(['rev-list', '--count', localCommit, '--not', target])).trim());
         if (localOnly !== 0) {
+            if (startLabel === `origin/${branchName}` && await wasPreviousRemoteTip(git, branchName, localCommit, target)) {
+                return await restartLocalBranch(git, branchName, { from: local, to: target, reason: `replace former origin/${branchName} tip` }) ? target : local;
+            }
             throw new Error(`Local branch '${branchName}' has ${localOnly} commit(s) that are not on ${startLabel} (local tip ${local}); `
                 + `refusing to reuse or reset it so that work is not discarded or published. Nothing was changed: push, back up or delete refs/heads/${branchName} in the clone, then retry`);
         }
@@ -157,9 +162,11 @@ async function realignDivergedLocalBranch(
 }
 
 /** Backup ref for a superseded branch tip: the second alone can repeat, so the tip's short id keeps it unique. */
-function supersededBackupRef(branchName: string, tip: string): string {
+export async function backUpSupersededTip(git: SimpleGit, branchName: string, tip: string): Promise<string> {
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    return `refs/propr/superseded/${branchName}/${stamp}-${tip.slice(0, 12)}`;
+    const ref = `refs/propr/superseded/${branchName}/${stamp}-${tip.slice(0, 12)}`;
+    await git.raw(['update-ref', ref, tip]);
+    return ref;
 }
 
 /**
@@ -174,8 +181,7 @@ async function restartLocalBranch(git: SimpleGit, branchName: string, move: { fr
     if ((await git.raw(['worktree', 'list', '--porcelain'])).split('\n').includes(`branch ${branchRef}`)) return false;
     const localOnly = (await git.raw(['rev-list', '--count', move.from, '--not', move.to])).trim();
     if (localOnly !== '0') {
-        const backupRef = supersededBackupRef(branchName, move.from);
-        await git.raw(['update-ref', backupRef, move.from]);
+        const backupRef = await backUpSupersededTip(git, branchName, move.from);
         logger.warn({ branchName, localHead: move.from, target: move.to, localOnlyCommits: Number(localOnly), backupRef },
             'Local branch carried commits its new tip lacks; they were kept under a backup ref and the branch restarts from the new tip');
     }
@@ -209,12 +215,7 @@ export async function restartBranchFromRemoteHead(git: SimpleGit, branchName: st
 }
 
 export async function cleanupExistingBranch(git: SimpleGit, branchName: string): Promise<void> {
-    const exists = await localBranchExists(git, branchName);
-    if (exists) throw new Error('Existing branch retained; use a new task branch');
-}
-
-async function handleExistingWorktreePath(): Promise<void> {
-    throw new Error('Existing worktree retained; use a new worktree path');
+    if (await localBranchExists(git, branchName)) throw new Error('Existing branch retained; use a new task branch');
 }
 
 /** Missing checkouts remain protected until their administrative history is proven recoverable. */
@@ -224,10 +225,6 @@ export async function removeStaleWorktreeRegistration(_git: SimpleGit, _worktree
     void _worktreePath;
     // A missing checkout does not prove the administrative HEAD recoverable.
     return false;
-}
-
-async function handleWorktreeConflict(): Promise<void> {
-    throw new Error('Existing worktree retained; branch is in use');
 }
 
 /** The worktree path named by Git when a branch is checked out elsewhere. */
@@ -407,26 +404,6 @@ export async function releaseLostAttemptBranch(owner: string, repoName: string, 
     return await releaseBranchFromLostAttemptWorktree(branchName, holder) ? holder : null;
 }
 
-async function handleImproperWorktree(_worktreePath: string, _branchName: string, error: Error): Promise<void> {
-    throw error;
-}
-
-async function handleWorktreeCreationError(git: SimpleGit, branchName: string, error: Error): Promise<void> {
-    logger.error({ branchName, error: error.message }, 'Failed to create worktree from remote branch');
-
-    try {
-        const remoteBranches = await git.branch(['-r']);
-        const remoteBranchExists = remoteBranches.all.includes(`origin/${branchName}`);
-        if (!remoteBranchExists) {
-            throw new Error(`Cannot create worktree: branch '${branchName}' not found on remote`);
-        } else {
-            throw new Error(`Cannot create worktree: ${error.message}`);
-        }
-    } catch {
-        throw new Error(`Cannot create worktree: ${error.message}`);
-    }
-}
-
 /** Try each targeted recovery at most once, including conflicts revealed by a retry. */
 async function addWorktreeFromRemoteWithRecovery(git: SimpleGit, worktreePath: string, branchName: string): Promise<string> {
     const addWorktree = () => addWorktreeWithoutTracking(
@@ -481,13 +458,13 @@ async function createWorktreeFromRemote(git: SimpleGit, worktreePath: string, br
 
     } catch (error) {
         if (error instanceof RepositoryRepairRequiredError) throw error;
-        if ((error as Error).message && (error as Error).message.includes('is already used by worktree')) {
-            await handleWorktreeConflict();
-        } else if ((error as Error).message && (error as Error).message.includes('.git is a directory')) {
-            await handleImproperWorktree(worktreePath, branchName, error as Error);
-        } else {
-            await handleWorktreeCreationError(git, branchName, error as Error);
+        const message = (error as Error).message;
+        if (message?.includes('is already used by worktree')) {
+            throw new Error('Existing worktree retained; branch is in use');
         }
+        if (message?.includes('.git is a directory')) throw error;
+        logger.error({ branchName, error: message }, 'Failed to create worktree from remote branch');
+        throw new Error(`Cannot create worktree: ${message}`);
     }
 }
 
@@ -541,7 +518,7 @@ async function createWorktreeFromExistingBranchInternal(localRepoPath: string, b
         const git: SimpleGit = createHooklessGit(localRepoPath);
 
         if (await fs.pathExists(worktreePath)) {
-            await handleExistingWorktreePath();
+            throw new Error('Existing worktree retained; use a new worktree path');
         }
 
         await fs.ensureDir(path.dirname(worktreePath));

@@ -13,6 +13,7 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-followup-stale-branc
 process.env.GIT_CLONES_BASE_PATH = path.join(root, 'clones');
 process.env.GIT_WORKTREES_BASE_PATH = path.join(root, 'worktrees');
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
+process.env.DATA_DIR = path.join(root, 'data');
 delete process.env.SSH_ASKPASS;
 const bin = path.join(root, 'bin');
 await fs.ensureDir(bin);
@@ -20,8 +21,15 @@ await fs.writeFile(path.join(bin, 'sudo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => { throw new Error('no database in this suite'); } } });
+const githubAuth = await import('../packages/core/src/auth/githubAuth.js');
+const remoteRequest = mock.fn(async (_route: string, _args?: unknown): Promise<{ data: unknown }> => { throw new Error('Unmocked GitHub request'); });
+await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
+    ...githubAuth, getAuthenticatedOctokit: async () => ({ request: remoteRequest }),
+} });
 const { addWorktreeWithoutTracking } = await import('../packages/core/src/git/worktreeCreation.js');
-const { createWorktreeFromExistingBranch } = await import('../packages/core/src/git/repoManager.js');
+const { createWorktreeFromExistingBranch, cleanupClosedPullRequestBranch } = await import('../packages/core/src/git/repoManager.js');
+const { registerRepositoryCache } = await import('../packages/core/src/storage/registry.js');
+const { auditRepository, repositoryIdentity, repositoryMetadataFingerprint } = await import('../packages/core/src/storage/repositorySafety.js');
 const { OBJECT_REPAIR_MARKER, RepositoryRepairRequiredError } = await import('../packages/core/src/git/repositoryPreparation.js');
 
 const BRANCH = '3621/claude-opus-5-5-stale-branch';
@@ -112,6 +120,80 @@ test('a stale local branch with unpushed commits fails the run with a message na
     assert.equal(await supersededBackups(), '', 'nothing was reset behind a backup');
     assert.equal(await fs.pathExists(path.join(root, 'worktrees', 'owner', repoName, 'ahead')), false);
     assert.doesNotMatch(await git.raw(['worktree', 'list', '--porcelain']), new RegExp(`branch refs/heads/${BRANCH}`));
+});
+
+test('a follow-up restarts a former remote tip after a force-push and preserves the old tip', async () => {
+    const published = await commitIn(author, authorDir, 'tracked', 'published');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin');
+    await staleLocalBranch();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    const result = await followup('rewritten');
+    assert.equal(await head(result.worktreePath), rewritten);
+    assert.equal(await branchTip(), rewritten);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), published);
+});
+
+const trackingRef = `refs/remotes/origin/${BRANCH}`;
+
+/** Model a tracking ref created before reflog recording was enabled. */
+async function trackingRefWithoutHistory(): Promise<void> {
+    await git.raw(['update-ref', '-d', trackingRef]);
+    await git.addConfig('core.logAllRefUpdates', 'false');
+    await git.fetch('origin', `+refs/heads/${BRANCH}:${trackingRef}`);
+    assert.equal((await git.raw(['reflog', 'show', '--format=%H', trackingRef])).trim(), '');
+}
+
+test('a follow-up recognizes the old side of the first recorded remote rewrite', async () => {
+    await trackingRefWithoutHistory();
+    await staleLocalBranch();
+    const published = await branchTip();
+    await git.addConfig('core.logAllRefUpdates', 'true');
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    const result = await followup('first-recorded-rewrite');
+    assert.equal((await git.raw(['reflog', 'show', '--format=%H', trackingRef])).trim(), rewritten,
+        'the former tip is only the oldest entry’s previous value');
+    assert.equal(await head(result.worktreePath), rewritten);
+    assert.equal(await branchTip(), rewritten);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), published);
+});
+
+test('a follow-up with no reflog evidence does not move or expose the old branch', async () => {
+    await trackingRefWithoutHistory();
+    await staleLocalBranch();
+    const originalTip = await branchTip();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    await assert.rejects(followup('rewrite-with-no-reflog'), refusesNamingBranch);
+    assert.equal(await branchTip(), originalTip);
+    assert.equal(await supersededBackups(), '');
+    assert.equal(await fs.pathExists(path.join(root, 'worktrees', 'owner', repoName, 'rewrite-with-no-reflog')), false);
+});
+
+test('a caller pinning an explicit start commit cannot reset a former remote tip', async () => {
+    const published = await commitIn(author, authorDir, 'tracked', 'published');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin');
+    await staleLocalBranch();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+    await git.fetch('origin');
+
+    const checkout = path.join(root, `explicit-start-${serial}`);
+    await assert.rejects(addWorktreeWithoutTracking(git, checkout, BRANCH, {
+        startPoint: rewritten, resetBranch: true, refuseLocalOnlyCommits: true,
+    }), /refusing to reuse or reset/);
+    assert.equal(await branchTip(), published);
+    assert.equal(await supersededBackups(), '');
+    assert.equal(await fs.pathExists(checkout), false);
 });
 
 test('a stale branch diverged from a force-pushed remote fails the run naming the branch instead of being reset', async () => {
@@ -240,4 +322,254 @@ test('a branch Git refuses as already existing is refused, not reused, when it c
     assert.equal(await branchTip(), unpushed);
     assert.equal(await supersededBackups(), '');
     assert.equal(await fs.pathExists(worktreePath), false);
+});
+
+const registered = async () => {
+    await git.remote(['set-url', 'origin', `https://github.com/owner/${repoName}.git`]);
+    await registerRepositoryCache(clone, 'owner', repoName);
+};
+const closedAt = () => new Date(Math.ceil(Date.now() / 1000) * 1000 + 1000).toISOString();
+const event = (sha: string, at = closedAt()) => ({ owner: 'owner', repoName, ref: BRANCH, sha, number: 42, closedAt: at });
+const provenGone = async () => true;
+const cleanup = (sha: string) => cleanupClosedPullRequestBranch(event(sha), { stillClosedAndGone: provenGone });
+
+function mockCurrentClose(details: ReturnType<typeof event>, state = 'closed', refs: Array<{ ref: string }> = []) {
+    remoteRequest.mock.mockImplementation(async route => {
+        if (route.includes('/pulls/')) return { data: { state, closed_at: details.closedAt, head: {
+            sha: details.sha, ref: details.ref, repo: { full_name: `${details.owner}/${details.repoName}` },
+        } } };
+        if (route.includes('/matching-refs/')) return { data: refs };
+        throw new Error('Unexpected mocked route');
+    });
+}
+
+async function registeredCacheAudit() {
+    const identity = await repositoryIdentity(clone);
+    const metadataFingerprint = await repositoryMetadataFingerprint(clone);
+    return () => auditRepository(clone, identity, `file://${remote}`, { allowTestFileRemote: true, metadataFingerprint });
+}
+
+test('removes a registered, contained branch only after the current close and absent exact remote ref are confirmed', async () => {
+    await staleLocalBranch();
+    const finalHead = await commitIn(author, authorDir, 'tracked', 'final PR commit');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin', BRANCH);
+    await author.push('origin', 'HEAD:refs/heads/main');
+    await author.push('origin', `:refs/heads/${BRANCH}`);
+    // Worker-created repository caches have no local user config; commits in
+    // this fixture were made only in the separate author checkout.
+    await git.raw(['config', '--local', '--remove-section', 'user']);
+    await registered();
+    const audit = await registeredCacheAudit();
+    const details = event(finalHead);
+    // Matching-ref responses may contain a longer ref with this prefix.
+    mockCurrentClose(details, 'closed', [{ ref: `refs/heads/${BRANCH}-other` }]);
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal((await git.raw(['branch', '--list', BRANCH])).trim(), '');
+    assert.equal((await git.revparse([`refs/propr/closed-pr-checkpoints/${details.number}/${finalHead}`])).trim(), finalHead);
+    const requestHeaders = remoteRequest.mock.calls.slice(-2).map(call => (call.arguments[1] as { headers: Record<string, string> }).headers);
+    assert.deepEqual(requestHeaders, [{ 'cache-control': 'no-cache' }, { 'cache-control': 'no-cache' }]);
+    assert.deepEqual((await audit()).reasons, [], 'storage can reclaim the proven published cache');
+    await cleanupClosedPullRequestBranch(details); // Retry is a no-op.
+});
+
+test('a delayed close never deletes a live remote ref or a reopened PR, even with the same commit', async () => {
+    await registered();
+    await staleLocalBranch();
+    const tip = await branchTip();
+    const details = event(tip);
+    mockCurrentClose(details, 'closed', [{ ref: `refs/heads/${BRANCH}` }]);
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal(await branchTip(), tip);
+    mockCurrentClose(details, 'open');
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal(await branchTip(), tip);
+    remoteRequest.mock.mockImplementation(async () => { throw new Error('Permission failure'); });
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal(await branchTip(), tip);
+});
+
+test('a branch created after a delayed close is retained even when its tip is identical', async () => {
+    await registered();
+    const tip = await head(clone);
+    const details = event(tip, '2000-01-01T00:00:00Z');
+    await staleLocalBranch(tip);
+    const prove = mock.fn(provenGone);
+    await cleanupClosedPullRequestBranch(details, { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), tip);
+    assert.equal(prove.mock.callCount(), 0);
+});
+
+test('an unregistered or symlinked clone is not mutated', async () => {
+    await staleLocalBranch();
+    const tip = await branchTip();
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
+    await registered();
+    const elsewhere = path.join(root, `different-cache-${repoName}`);
+    await fs.rename(clone, elsewhere);
+    await fs.symlink(elsewhere, clone, 'dir');
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
+});
+
+test('a registered clone whose origin points to a different repository is not mutated', async () => {
+    await registered();
+    await git.remote(['set-url', 'origin', 'https://github.com/owner/different.git']);
+    await staleLocalBranch();
+    const tip = await branchTip();
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
+});
+
+test('closing a PR keeps a branch checked out in a linked worktree', async () => {
+    await registered();
+    await staleLocalBranch();
+    const tip = await branchTip();
+    await git.raw(['worktree', 'add', path.join(root, 'active'), BRANCH]);
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
+});
+
+test('closing a PR keeps and backs up a branch ahead of its final head', async () => {
+    await registered();
+    const prHead = await head(clone);
+    const tip = await commitIn(git, clone, 'tracked', 'local-only');
+    await staleLocalBranch(tip);
+    await cleanup(prHead);
+    assert.equal(await branchTip(), tip);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);
+});
+
+test('closing a PR retains a contained tip whose reflog holds a private commit', async () => {
+    await registered();
+    const safeTip = await head(clone);
+    const privateTip = await commitIn(git, clone, 'tracked', 'private reflog commit');
+    await staleLocalBranch(privateTip);
+    await git.raw(['update-ref', `refs/heads/${BRANCH}`, safeTip, privateTip]);
+    await cleanup(safeTip);
+    assert.equal(await branchTip(), safeTip);
+    assert.match(await git.raw(['reflog', 'show', '--format=%H', `refs/heads/${BRANCH}`]), new RegExp(privateTip));
+});
+
+test('closing a PR backs up the unpushed tip of a checked-out branch', async () => {
+    await registered();
+    await staleLocalBranch();
+    const prHead = await branchTip();
+    const worktree = path.join(root, 'active-ahead');
+    await git.raw(['worktree', 'add', worktree, BRANCH]);
+    const tip = await commitIn(simpleGit(worktree), worktree, 'tracked', 'unpushed');
+
+    await cleanup(prHead);
+
+    assert.equal(await branchTip(), tip);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);
+});
+
+const gitReflog = () => path.join(clone, '.git', 'logs', 'refs', 'heads', BRANCH);
+
+test('closing a PR preserves the oldest surviving old reflog value after expiry', async () => {
+    await registered();
+    const safeTip = await head(clone);
+    const privateTip = await commitIn(git, clone, 'tracked', 'only the old field preserves me');
+    await staleLocalBranch(privateTip);
+    await git.raw(['update-ref', '-m', 'return to published commit', `refs/heads/${BRANCH}`, safeTip, privateTip]);
+    await git.raw(['reset', '--hard', safeTip]);
+    // Expiring without rewrite can leave an oldest entry whose old ID was the
+    // new ID of a removed entry. Keep precisely that surviving record here.
+    const logLines = (await fs.readFile(gitReflog(), 'utf8')).trimEnd().split('\n');
+    await fs.writeFile(gitReflog(), `${logLines.at(-1)}\n`);
+    assert.match(await fs.readFile(gitReflog(), 'utf8'), new RegExp(`^${privateTip} ${safeTip} `));
+    assert.equal((await git.raw(['reflog', 'show', '--format=%H', `refs/heads/${BRANCH}`])).trim(), safeTip);
+    const prove = mock.fn(provenGone);
+    await cleanupClosedPullRequestBranch(event(safeTip), { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), safeTip);
+    assert.equal(prove.mock.callCount(), 0);
+});
+
+test('closing a PR will not fetch an evicted promisor object even from a local named origin', async () => {
+    await staleLocalBranch();
+    const localTip = await branchTip();
+    const missingHead = await commitIn(author, authorDir, 'tracked', 'unreceived final object');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await registered();
+    // Restrict the fixture to disposable local storage even if cleanup lacks
+    // its protocol guard: canonical origin is rewritten to a local bare repo.
+    await simpleGit().cwd(remote).addConfig('uploadpack.allowAnySHA1InWant', 'true');
+    await git.addConfig('remote.origin.promisor', 'true');
+    await simpleGit(clone, { unsafe: { allowUnsafeUrlRewrite: true } })
+        .addConfig(`url.file://${remote}.insteadOf`, `https://github.com/owner/${repoName}.git`);
+    const localObjects = () => git.raw(['cat-file', '--batch-all-objects', '--batch-check=%(objectname)']);
+    assert.ok(!(await localObjects()).includes(missingHead));
+    const prove = mock.fn(provenGone);
+    await cleanupClosedPullRequestBranch(event(missingHead), { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), localTip);
+    assert.ok(!(await localObjects()).includes(missingHead));
+    assert.equal(prove.mock.callCount(), 0);
+});
+
+test('closing a PR retains a directory with substituted Git metadata despite the same working-directory inode', async () => {
+    await staleLocalBranch();
+    await registered();
+    const tip = await branchTip();
+    const gitDir = path.join(clone, '.git');
+    const savedGitDir = path.join(root, `registered-metadata-${repoName}`);
+    await fs.rename(gitDir, savedGitDir);
+    await fs.copy(savedGitDir, gitDir);
+    const prove = mock.fn(provenGone);
+    await cleanupClosedPullRequestBranch(event(tip), { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), tip);
+    assert.equal(prove.mock.callCount(), 0);
+});
+
+test('closing a PR does not let replace objects disguise unpushed ancestry', async () => {
+    await registered();
+    const published = await head(clone);
+    const privateTip = await commitIn(git, clone, 'tracked', 'private despite replace ref');
+    await staleLocalBranch(privateTip);
+    const claimedPublished = await commitIn(git, clone, 'tracked', 'replacement descends from private tip');
+    await git.raw(['replace', published, claimedPublished]);
+    assert.equal((await git.raw(['rev-list', '--count', privateTip, '--not', published])).trim(), '0');
+    const prove = mock.fn(provenGone);
+    await cleanupClosedPullRequestBranch(event(published), { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), privateTip);
+    assert.equal(prove.mock.callCount(), 0);
+});
+
+test('closing a PR retains a live branch when its reflog changes during the remote check', async () => {
+    await registered();
+    await staleLocalBranch();
+    const tip = await branchTip();
+    const oldLog = await fs.readFile(gitReflog(), 'utf8');
+    const before = (await git.raw(['reflog', 'show', '-1', '--date=unix', '--format=%gd', `refs/heads/${BRANCH}`])).trim();
+    const prove = mock.fn(async () => {
+        await fs.writeFile(gitReflog(), oldLog.replace(/(\t).*\n$/, '$1annotated during proof\n'));
+        assert.equal((await git.raw(['reflog', 'show', '-1', '--date=unix', '--format=%gd', `refs/heads/${BRANCH}`])).trim(), before);
+        return true;
+    });
+    await cleanupClosedPullRequestBranch(event(tip), { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), tip);
+    assert.equal(prove.mock.callCount(), 1);
+});
+
+
+test('closed PR checkpoints still retain unadvertised objects and unavailable proof', async () => {
+    await staleLocalBranch();
+    const finalHead = await commitIn(author, authorDir, 'tracked', 'only published on the former PR ref');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin', BRANCH);
+    await author.push('origin', `:refs/heads/${BRANCH}`);
+    // Worker-created repository caches have no local user config; commits in
+    // this fixture were made only in the separate author checkout.
+    await git.raw(['config', '--local', '--remove-section', 'user']);
+    await registered();
+    const audit = await registeredCacheAudit();
+    const details = event(finalHead);
+    mockCurrentClose(details);
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal((await git.raw(['branch', '--list', BRANCH])).trim(), '');
+    assert.equal((await git.revparse([`refs/propr/closed-pr-checkpoints/${details.number}/${finalHead}`])).trim(), finalHead);
+    assert.deepEqual((await audit()).reasons, ['local_history']);
+    await fs.rename(remote, `${remote}.offline`);
+    assert.deepEqual((await audit()).reasons, ['remote_unavailable']);
 });

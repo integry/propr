@@ -180,3 +180,15 @@ it('reveals multi-agent review panel controls when reviewers per cycle is 2 or m
   expect(screen.getByRole('option', { name: 'Claude Sonnet 9.1 (unavailable)' })).toBeInTheDocument();
   expect(screen.queryByText('claude-sonnet-9-1-20990101 (unavailable)')).toBeNull();
 });
+
+it('defaults clean branch updates to off and exposes both enabled scopes', () => {
+  const onSettingChange = vi.fn();
+  render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  const select = screen.getByLabelText('Update cleanly behind PR branches');
+  expect(select).toHaveValue('off');
+  for (const mode of ['failing_or_active', 'all_open']) {
+    fireEvent.change(select, { target: { value: mode } });
+    expect(onSettingChange.mock.lastCall?.[0].target.name).toBe('clean_branch_update_mode');
+    expect(parseLoadedData([{ clean_branch_update_mode: mode }, {}, {}, {}, {}, {}, {}, {}]).settings.clean_branch_update_mode).toBe(mode);
+  }
+});
