@@ -25,7 +25,7 @@ export interface McpGrant<S extends OAuthScope = McpScope> {
   createdAt: number; expiresAt: number; revoked: boolean; membershipSource: string;
 }
 interface Code { grantId: string; clientId: string; challenge: string; redirect: string; resource: string }
-interface Token { grantId: string; clientId: string; expiresAt: number; used?: boolean }
+interface Token { grantId: string; clientId: string; expiresAt: number; used?: boolean; workerGeneration?: string }
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 export interface PendingAuthorization {
   client: OAuthClientInformationFull;
@@ -137,7 +137,7 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
       await this.store.put('grant', grant.id, grant, { database: tx });
       // Never replace a credential a browser consent or refresh already stored.
       if (!await this.store.get('credential', credential.id, tx)) await this.store.put('credential', credential.id, credential, { database: tx });
-      return { grant, accessToken: await this.putAccessToken(grant, tx, permitted, grant.expiresAt) };
+      return { grant, accessToken: await this.putAccessToken(grant, tx, permitted, { expiresAt: grant.expiresAt }) };
     });
   }
 
@@ -171,29 +171,33 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
     return grant;
   }
 
-  private async putAccessToken(grant: McpGrant<OAuthScope>, tx: Knex, scopes: OAuthScope[], expiresAt: number): Promise<string> {
+  private async putAccessToken(grant: McpGrant<OAuthScope>, tx: Knex, scopes: OAuthScope[], {
+    expiresAt, workerGeneration,
+  }: { expiresAt: number; workerGeneration?: string }): Promise<string> {
     const access = `propr_mcp_${secret()}`;
-    await this.store.put('access', digest(access), { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt }, { expiresAt, database: tx });
+    await this.store.put('access', digest(access), { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt, workerGeneration }, { expiresAt, database: tx });
     return access;
   }
 
-  private async issue(grant: McpGrant<S>, tx: Knex, scopes = grant.scopes): Promise<OAuthTokens> {
-    let registrationKind: string | undefined;
+  private async issue(grant: McpGrant<S>, tx: Knex.Transaction, scopes = grant.scopes): Promise<OAuthTokens> {
+    let registration: { kind: string; generation: string } | undefined;
     if (this.worker) {
       if (!this.scopesValid(scopes)) throw new InvalidScopeError('Dot worker token requires worker scope');
-      const { reserveDotOAuthRegistrationKind } = await import('@propr/core');
-      registrationKind = await reserveDotOAuthRegistrationKind(tx, this.config, grant.id);
-      if (!registrationKind) throw new InvalidGrantError('Dot worker registration is unavailable; review instance policy or revoke an existing connection');
+      const { reserveDotOAuthRegistration } = await import('@propr/core');
+      registration = await reserveDotOAuthRegistration(tx, this.config, grant.id);
+      if (!registration) throw new InvalidGrantError('Dot worker registration is unavailable; review instance policy or revoke an existing connection');
     }
     const refresh = secret();
-    const access = await this.putAccessToken(grant, tx, scopes, Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000);
+    const access = await this.putAccessToken(grant, tx, scopes, {
+      expiresAt: Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000, workerGeneration: registration?.generation,
+    });
     // Retain spent refresh tokens until the grant expires, to detect reuse.
     const refreshId = digest(refresh);
     await this.store.put('refresh', refreshId, { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt: grant.expiresAt, used: false }, { expiresAt: grant.expiresAt, database: tx });
-    if (registrationKind) {
+    if (registration) {
       // Consent alone is not a renewable connection. Create/rotate this
       // linkage only in the same commit that issues the worker credentials.
-      await this.store.put(registrationKind, grant.id, { ownerId: grant.ownerId, refreshId },
+      await this.store.put(registration.kind, grant.id, { ownerId: grant.ownerId, refreshId, generation: registration.generation },
         { database: tx, expiresAt: grant.expiresAt });
     }
     return { access_token: access, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: refresh, scope: scopes.join(' ') };
@@ -209,20 +213,40 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
         return null; // Commit revocation before reporting the error.
       }
       if (scopes !== undefined && (!this.scopesValid(scopes) || scopes.some(scope => !token.scopes.includes(scope)))) throw new InvalidScopeError('Scope escalation is forbidden');
-      await this.store.put('refresh', digest(refresh), { ...token, used: true }, { expiresAt: token.expiresAt, database: tx });
       const allowed = this.allowedScopes();
-      return this.issue(grant, tx, (scopes?.length ? scopes as S[] : token.scopes).filter(scope => allowed.has(scope)));
+      // While holding the write lock, the still-live previous marker can
+      // carry an active worker's admission generation to the successor.
+      const successor = await this.issue(grant, tx, (scopes?.length ? scopes as S[] : token.scopes).filter(scope => allowed.has(scope)));
+      await this.store.put('refresh', digest(refresh), { ...token, used: true }, { expiresAt: token.expiresAt, database: tx });
+      return successor;
     });
     if (!result) throw new InvalidGrantError('Refresh reuse detected; grant revoked');
     return result;
   }
 
-  async verifyAccessToken(token: string, tx: Knex = this.store.db) {
-    const record = await this.store.get<Token & { scopes: S[] }>('access', digest(token), tx);
+  async verifyAccessToken(token: string, database: Knex = this.store.db) {
+    if (!this.worker) return this.readAccessToken(token, database);
+    // Use the same durable snapshot for grant, current policy, and renewable
+    // registration. Scoped tool operations already supply their write fence.
+    return database.isTransaction
+      ? this.readAccessToken(token, database as Knex.Transaction)
+      : database.transaction(tx => this.readAccessToken(token, tx));
+  }
+
+  private async readAccessToken(token: string, database: Knex) {
+    const record = await this.store.get<Token & { scopes: S[] }>('access', digest(token), database);
     if (!record || record.expiresAt <= Date.now()) throw new InvalidTokenError('Invalid access token');
-    const grant = await this.grant(record.grantId, tx);
+    const grant = await this.grant(record.grantId, database);
     const allowed = this.allowedScopes();
-    return { token, clientId: grant.clientId, scopes: record.scopes.filter(scope => grant.scopes.includes(scope) && allowed.has(scope)), expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(grant.resource), extra: { grantId: grant.id } };
+    const scopes = record.scopes.filter(scope => grant.scopes.includes(scope) && allowed.has(scope));
+    if (this.worker) {
+      const { matchesDotOAuthRegistration } = await import('@propr/core');
+      if (!this.scopesValid(scopes) || !record.workerGeneration ||
+          !await matchesDotOAuthRegistration(database as Knex.Transaction, this.config, grant.id, record.workerGeneration)) {
+        throw new InvalidTokenError('Dot worker registration is no longer available');
+      }
+    }
+    return { token, clientId: grant.clientId, scopes, expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(grant.resource), extra: { grantId: grant.id } };
   }
 
   async revokeToken(client: OAuthClientInformationFull, request: { token: string }): Promise<void> {

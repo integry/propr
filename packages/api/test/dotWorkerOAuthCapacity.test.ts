@@ -1,25 +1,24 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { after, test } from 'node:test';
 import { activeDotOAuthRegistrationIds, closeConnection } from '@propr/core';
 import { dotOAuthRegistrationKind, dotWorkerResource, McpStore, type McpConfig } from '@propr/core/mcp';
 import { DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS } from '@propr/shared';
 import { recordDotWorkerPoll } from '../mcp/dotWorkerPolling.js';
 import { observeOAuthSetup, readDotSetupChecklist } from '../services/dotSetupChecklist.js';
-import { admin, call, fixture, repo, tool, type Tokens } from './dotWorkerOAuth.fixture.js';
+import { admin, call, fixture, repo, secondAdmin, tool, toolValue, type Tokens } from './dotWorkerOAuth.fixture.js';
 
 after(closeConnection);
 
 async function seedConnections(f: Awaited<ReturnType<typeof fixture>>, config: McpConfig, {
-  count, prefix, markerKind = dotOAuthRegistrationKind(config), liveRefresh = true,
-}: { count: number; prefix: string; markerKind?: string; liveRefresh?: boolean }) {
+  count, prefix, markerKind = dotOAuthRegistrationKind(config), liveRefresh = true, ownerId = admin.id,
+}: { count: number; prefix: string; markerKind?: string; liveRefresh?: boolean; ownerId?: string }) {
   const expiresAt = Date.now() + 60_000;
   await f.database.transaction(async tx => {
     const store = new McpStore(tx, config.encryptionKey);
     for (let i = 0; i < count; i++) {
       const id = `${prefix}-${i}`;
       const scopes = ['dot-worker'];
-      const ownerId = admin.id;
       const clientId = f.client.client_id;
       const refreshId = createHash('sha256').update(id).digest('hex');
       await store.put('grant', id, { id, ownerId, clientId, instanceId: config.instanceId,
@@ -27,7 +26,7 @@ async function seedConnections(f: Awaited<ReturnType<typeof fixture>>, config: M
       if (liveRefresh) {
         await store.put('refresh', refreshId, { grantId: id, clientId, scopes, expiresAt, used: false }, { expiresAt });
       }
-      await store.put(markerKind, id, { ownerId, refreshId }, { expiresAt });
+      await store.put(markerKind, id, { ownerId, refreshId, generation: randomUUID() }, { expiresAt });
     }
   });
 }
@@ -85,4 +84,42 @@ test('an actual legacy poll does not verify the OAuth checklist step', async t =
   const revoked = await check();
   assert.equal(revoked.dotSetupChecks.workerPolling, 'verified');
   assert.equal(revoked.dotWorkerSetup?.oauthPolling, 'not_seen');
+});
+
+test('a pruned worker cannot resume on repromotion until it reacquires a slot and receives new access', async t => {
+  const f = await fixture(t);
+  const original = await f.connect();
+  const originalId = (await f.workerOAuth.verifyAccessToken(original.access_token)).extra.grantId;
+  await seedConnections(f, f.config, { count: MAX_DOT_OAUTH_REGISTRATIONS - 1, prefix: 'next-owner', ownerId: secondAdmin.id });
+  await f.queue.enqueue({ id: randomUUID(), repository: repo, kind: 'analyze', model: 'synthetic-model',
+    baseSha: 'a'.repeat(40), prompt: 'Read a harmless local synthetic fixture.', expiresAt: Date.now() + 60_000 });
+  const { assignment } = toolValue(await tool(f, original.access_token, 'claim_dot_work'));
+  const lease = { id: assignment.id, repository: repo, lease: assignment.lease };
+  const rotate = await f.refresh(original);
+  assert.equal(rotate.status, 200);
+  const proactive: Tokens = await rotate.json();
+  assert.ok(toolValue(await tool(f, proactive.access_token, 'heartbeat_dot_work', lease)).leaseExpiresAt);
+  assert.ok(toolValue(await tool(f, original.access_token, 'heartbeat_dot_work', lease)).leaseExpiresAt,
+    'normal rotation keeps the active admission and does not interrupt already-issued access');
+
+  const owner = f.database('instance_members').where({ github_user_id: admin.id });
+  await owner.update({ role: 'member' });
+  assert.equal((await call(f, proactive.access_token, 'tools/list')).status, 401);
+  const replacement = await f.connect({ 'X-Fixture-Role': 'second-admin' });
+  const replacementId = (await f.workerOAuth.verifyAccessToken(replacement.access_token)).extra.grantId;
+  assert.equal((await activeDotOAuthRegistrationIds(f.database)).length, MAX_DOT_OAUTH_REGISTRATIONS);
+  assert.equal(await f.database('mcp_records').where({ kind: dotOAuthRegistrationKind(f.config), id: originalId }).first(), undefined);
+
+  await owner.update({ role: 'admin' });
+  assert.equal((await call(f, proactive.access_token, 'tools/list')).status, 401);
+  assert.equal((await f.refresh(proactive)).status, 400, 'a still-live refresh cannot bypass the full current slot limit');
+  assert.equal((await call(f, replacement.access_token, 'tools/list')).status, 200);
+  await f.workerOAuth.revokeGrant(replacementId);
+  const reacquired = await f.refresh(proactive);
+  assert.equal(reacquired.status, 200, await reacquired.clone().text());
+  const successor: Tokens = await reacquired.json();
+  assert.equal((await f.workerOAuth.verifyAccessToken(successor.access_token)).extra.grantId, originalId);
+  assert.equal((await call(f, proactive.access_token, 'tools/list')).status, 401, 'previous admission stays invalid after recovery');
+  assert.ok(toolValue(await tool(f, successor.access_token, 'heartbeat_dot_work', lease)).leaseExpiresAt,
+    'a legitimate successor for the same grant keeps its still-active lease');
 });

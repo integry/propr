@@ -1,10 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS } from '@propr/shared';
 import { db } from '../../db/connection.js';
 import { isGithubUserWhitelisted } from '../../utils/userWhitelist.js';
 import { DOT_WORKER_SCOPE, dotOAuthRegistrationKind, dotWorkerResource, McpStore, readDotWorkerRuntimePolicy, type McpConfig } from '../../services/mcp/index.js';
 
-interface Registration { ownerId: string; refreshId: string }
+interface Registration { ownerId: string; refreshId: string; generation: string }
 interface Grant {
     id: string; ownerId: string; clientId: string; resource: string; instanceId: string;
     scopes: string[]; revoked: boolean; expiresAt: number;
@@ -17,7 +18,9 @@ function registrations(database: Knex, kind: string, now: number) {
         .leftJoin('instance_members as owner', 'owner.github_user_id', 'registration.owner_id')
         .leftJoin('mcp_records as grant', function () { this.on('grant.id', 'registration.id').andOnVal('grant.kind', 'grant'); })
         .where('registration.kind', kind)
-        .where('registration.expires_at', '>', now);
+        .where('registration.expires_at', '>', now)
+        .select<RegistrationRow[]>('registration.id', 'registration.owner_id as owner', 'owner.github_username as username',
+            'owner.role as role', 'registration.value as marker', 'grant.value as grant');
 }
 
 function renewsGrant(token: Refresh | undefined, grant: Grant, now: number): boolean {
@@ -27,20 +30,21 @@ function renewsGrant(token: Refresh | undefined, grant: Grant, now: number): boo
 
 async function usable(
     row: RegistrationRow, store: McpStore, config: McpConfig, now: number,
-): Promise<boolean> {
-    if (!row.grant || row.role !== 'admin' || !/^[1-9][0-9]*$/.test(row.owner) || !isGithubUserWhitelisted(row.username)) return false;
+): Promise<string | undefined> {
+    if (!row.grant || row.role !== 'admin' || !/^[1-9][0-9]*$/.test(row.owner) || !isGithubUserWhitelisted(row.username)) return;
     try {
         const marker = store.unseal<Registration>(row.marker);
         const grant = store.unseal<Grant>(row.grant);
         if (marker.ownerId !== row.owner || !/^[a-f0-9]{64}$/.test(marker.refreshId) ||
+            !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(marker.generation) ||
             grant.id !== row.id || grant.ownerId !== row.owner || grant.revoked !== false || !(grant.expiresAt > now) ||
             grant.instanceId !== config.instanceId || grant.resource !== dotWorkerResource(config.origin) ||
-            grant.scopes.length !== 1 || grant.scopes[0] !== DOT_WORKER_SCOPE) return false;
+            grant.scopes.length !== 1 || grant.scopes[0] !== DOT_WORKER_SCOPE) return;
         // Expired access can transparently refresh: prove a live, unspent
         // refresh token for this exact grant, without storing its raw value.
         const token = await store.get<Refresh>('refresh', marker.refreshId);
-        return renewsGrant(token, grant, now);
-    } catch { return false; }
+        return renewsGrant(token, grant, now) ? marker.generation : undefined;
+    } catch { return; }
 }
 
 interface ScanOptions { ignoreId?: string; prune?: boolean }
@@ -56,10 +60,7 @@ async function usableRegistrations(database: Knex, config: McpConfig, options: S
         await database('mcp_records').where({ kind }).where('expires_at', '<=', now).delete();
     }
     for (;;) {
-        const query = registrations(database, kind, now)
-            .select<RegistrationRow[]>('registration.id', 'registration.owner_id as owner', 'owner.github_username as username',
-                'owner.role as role', 'registration.value as marker', 'grant.value as grant')
-            .orderBy('registration.id').limit(MAX_DOT_OAUTH_REGISTRATIONS);
+        const query = registrations(database, kind, now).orderBy('registration.id').limit(MAX_DOT_OAUTH_REGISTRATIONS);
         if (after !== undefined) query.where('registration.id', '>', after);
         if (options.ignoreId !== undefined) query.whereNot('registration.id', options.ignoreId);
         const rows = await query;
@@ -82,13 +83,32 @@ export async function activeDotOAuthRegistrationIds(database: Knex = db): Promis
     return config ? usableRegistrations(database, config) : [];
 }
 
-/** Under token issuance's same write lock, cap only live renewable connections other than this rotation. */
-export async function reserveDotOAuthRegistrationKind(database: Knex, expected: McpConfig, grantId: string): Promise<string | undefined> {
+async function activeGeneration(database: Knex, config: McpConfig, id: string): Promise<string | undefined> {
+    const now = Date.now();
+    const row = await registrations(database, dotOAuthRegistrationKind(config), now).where('registration.id', id).first();
+    return row && usable(row, new McpStore(database, config.encryptionKey), config, now);
+}
+
+/** Worker authorization has already verified the exact live policy and grant in this transaction. */
+export async function matchesDotOAuthRegistration(
+    database: Knex.Transaction, config: McpConfig, grantId: string, generation: string,
+): Promise<boolean> {
+    return await activeGeneration(database, config, grantId) === generation;
+}
+
+/** Under the same write lock as token issuance, cap only live renewable connections other than this rotation. */
+export async function reserveDotOAuthRegistration(
+    database: Knex.Transaction, expected: McpConfig, grantId: string,
+): Promise<{ kind: string; generation: string } | undefined> {
     const config = await readDotWorkerRuntimePolicy(database);
     if (!config || config.origin !== expected.origin || config.instanceId !== expected.instanceId ||
         !config.encryptionKey.equals(expected.encryptionKey)) return;
     const others = await usableRegistrations(database, config, { ignoreId: grantId, prune: true });
-    if (others.length < MAX_DOT_OAUTH_REGISTRATIONS) return dotOAuthRegistrationKind(config);
+    if (others.length >= MAX_DOT_OAUTH_REGISTRATIONS) return;
+    // A routine refresh has a live marker and keeps its admission. If eligibility
+    // was lost, an old bearer can never resume after this slot is reacquired.
+    const generation = await activeGeneration(database, config, grantId) ?? randomUUID();
+    return { kind: dotOAuthRegistrationKind(config), generation };
 }
 
 export async function hasActiveDotOAuthRegistration(database: Knex = db): Promise<boolean> {

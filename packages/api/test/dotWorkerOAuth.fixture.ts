@@ -33,6 +33,9 @@ export const admin: GitHubUser = {
   id: '12345', username: 'admin-fixture', login: 'admin-fixture', displayName: 'Fixture',
   email: null, avatarUrl: null, accessToken: 'synthetic-browser-only-credential',
 };
+export const secondAdmin: GitHubUser = {
+  ...admin, id: '56789', username: 'second-admin-fixture', login: 'second-admin-fixture',
+};
 export type Tokens = { access_token: string; refresh_token: string; scope: string; expires_in: number };
 
 export async function fixture(t: TestContext, extraEnv = {}) {
@@ -80,7 +83,9 @@ export async function fixture(t: TestContext, extraEnv = {}) {
   await createAccessLog(database);
   await createWork(database);
   for (const up of [addPlan, addMerge, addDefaults]) await up(database);
-  await database('instance_members').insert({ github_user_id: admin.id, github_username: admin.username, role: 'admin', source: 'local' });
+  await database('instance_members').insert([admin, secondAdmin].map(user => ({
+    github_user_id: user.id, github_username: user.username, role: 'admin', source: 'local',
+  })));
   await database('system_configs').insert({
     key: 'repos_to_monitor',
     value: JSON.stringify([{ name: repo, enabled: true }, { name: 'fixture/second', enabled: true }, { name: 'fixture/disabled', enabled: false }]),
@@ -88,7 +93,8 @@ export async function fixture(t: TestContext, extraEnv = {}) {
 
   app.use((req, _res, next) => {
     req.user = req.get('X-Fixture-Role') === 'bootstrap'
-      ? { ...admin, id: '99999', username: 'bootstrap-fixture', login: 'bootstrap-fixture' } : admin;
+      ? { ...admin, id: '99999', username: 'bootstrap-fixture', login: 'bootstrap-fixture' }
+      : req.get('X-Fixture-Role') === 'second-admin' ? secondAdmin : admin;
     Object.assign(req, { isAuthenticated: () => true, session: { mcpCsrf: csrf } });
     next();
   });
@@ -132,8 +138,8 @@ export async function fixture(t: TestContext, extraEnv = {}) {
     assert.equal(location.pathname, '/mcp/consent');
     return location.searchParams.get('request')!;
   };
-  const connect = async () => {
-    const response = await approve(await pending());
+  const connect = async (browser?: Record<string, string>) => {
+    const response = await approve(await pending(), browser);
     assert.equal(response.status, 302);
     const location = redirectValue(response);
     assert.equal(location.searchParams.get('iss'), origin + '/');
