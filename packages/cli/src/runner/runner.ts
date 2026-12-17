@@ -53,7 +53,7 @@ import {
   type RunnerToInstanceMessage,
   type RunnerUploadFile,
 } from "@propr/shared";
-import { INTERACTIVE_STDIN, normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
+import { INTERACTIVE_STDIN, RunnerCreateNotSubmittedError, normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
 import { ForwardRelay, forwardSidecarCommand } from "./forwardSidecar.js";
 import { RunSpool, type RunEventBuffer } from "./spool.js";
 import { TransientRunSpool } from "./transientSpool.js";
@@ -599,14 +599,12 @@ export class ProprRunner {
   /** Reaps committed to (by container) whose report is not durable yet; persisted in {@link REAPING_FILE}. */
   private readonly reapObligations = new Map<string, ReapObligation>();
   /**
-   * Containers (by name, with their run id) a failed `create` may have left behind: the engine can
-   * create the container and the client still fail (a lost connection, the command timeout), so a
-   * failed create proves nothing either way. Each is reconciled by its labels (removed when it is
-   * this runner's container for the run, left alone otherwise); until an inspection answered, the
-   * entry is persisted, the lease check retries it, and its run id stays reserved.
+   * Outstanding creates (by name and run id). A failed or vanished client can leave a Docker
+   * operation in flight; for that case, an empty inspection cannot unset the obligation.
+   * Each is reconciled by its labels, and its run id stays reserved while cleanup is owed.
    */
   private readonly unconfirmed = new Map<string, string>();
-  /** A create was issued but its issuing supervisor did not durably observe completion. */
+  /** An engine create may still complete, including when its client failed or disappeared. */
   private readonly unansweredCreates = new Set<string>();
   /** This process's ownership of the state directory. */
   private ownership?: string;
@@ -1152,17 +1150,18 @@ export class ProprRunner {
       const envFile = join(dir, "env");
       try {
         if (!this.backend.createProcess) writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
-        // Preserve uncertainty across a runner crash before the create client answers.
-        this.unconfirmed.set(container, runId);
-        this.unansweredCreates.add(container);
-        this.saveUnconfirmed();
+        const args = this.backend.createProcess ? undefined : runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount, run.interactiveStdin);
+        this.reserveCreate(container, runId);
         try {
-          if (this.backend.createProcess) await this.backend.createProcess(container, labels, spec);
-          else await this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount, run.interactiveStdin));
+          if (args) await this.backend.create(args);
+          else await this.backend.createProcess!(container, labels, spec);
         } catch (error) {
           createFailed = true;
-          this.unansweredCreates.delete(container);
-          this.saveUnconfirmed();
+          // Completion of the local Docker client alone does not settle a request on the engine.
+          if (error instanceof RunnerCreateNotSubmittedError) {
+            this.unansweredCreates.delete(container);
+            this.saveUnconfirmed();
+          }
           throw error;
         }
         run.containerOwned = true;
@@ -1545,7 +1544,7 @@ export class ProprRunner {
     }
     run.attachment?.detach();
     await this.closeEgress(run);
-    this.recordExit(run, run.exitCode, "removed");
+    this.recordExit(run, run.exitCode, creating ? "startup-cancelled" : "removed");
     if (creating) {
       // Cancel now; only the start or a subsequent ownership-checked removal can prove cleanup.
       this.discard(run);
@@ -1870,6 +1869,19 @@ export class ProprRunner {
       await this.removeOrRetry(container);
     } else {
       this.settleReapOfRemoved(container);
+    }
+  }
+
+  /** Do not send create until its uncertainty can survive the issuing process. */
+  private reserveCreate(container: string, runId: string): void {
+    this.unconfirmed.set(container, runId);
+    this.unansweredCreates.add(container);
+    try {
+      this.saveUnconfirmed();
+    } catch (error) {
+      this.unconfirmed.delete(container);
+      this.unansweredCreates.delete(container);
+      throw error;
     }
   }
 

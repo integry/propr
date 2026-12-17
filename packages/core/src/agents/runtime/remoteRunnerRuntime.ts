@@ -400,7 +400,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         const record = this.records.get(handle);
         if (record?.removed || this.connection.reapedRun(handle)) return;
         try {
-            await this.connection.request<'remove'>({ op: 'remove', runId: handle }, { timeoutMs: 60_000 });
+            await this.connection.confirmRemoval(handle);
         } catch (error) {
             if (!this.connection.reapedRun(handle)) throw error;
         }

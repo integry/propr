@@ -721,6 +721,22 @@ test('a transport failure that says Unknown run is not physical removal evidence
     await handle.release!();
 });
 
+test('remove only accepts a typed success; even an authenticated Unknown run error is not proof', async t => {
+    const h = await harness(t);
+    const handle = 'propr-00000000-0000-0000-0000-000000000001';
+    const request = h.runtime.connection.request.bind(h.runtime.connection);
+    t.mock.method(h.runtime.connection, 'request', (operation: Parameters<typeof request>[0]) => {
+        if (operation.op === 'remove') return Promise.reject(new Error('Unknown run while removing a container'));
+        return request(operation);
+    });
+    await assert.rejects(h.runtime.admission.removeExecution(handle), /Unknown run/);
+    t.mock.restoreAll();
+    t.mock.method(h.runtime.connection, 'request', async () => ({}));
+    await assert.rejects(h.runtime.admission.removeExecution(handle), /gave no removal confirmation/);
+    t.mock.restoreAll();
+    await h.runtime.admission.removeExecution(handle); // Real runner returns a successful { removed: false }.
+});
+
 test('a dropped connection whose revocation check fails waits for the reconnect as before', async t => {
     const h = await harness(t, { graceMs: 60_000 });
     h.simulator.program = (container, docker) => docker.emit(container.name, 'stdout', 'started\n');

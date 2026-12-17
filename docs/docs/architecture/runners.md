@@ -105,10 +105,10 @@ means:
   run's id is attached to its holder before the start request is sent, and
   the container carries a digest of the admission token
   (`propr.runner.admission`).
-- **Release after removal.** A slot is released only after the runner confirms
-  the run removed, or after the run's lease has lapsed, at which point the
-  runner removes the run on its own (see [Fencing](#fencing)). A slot is never
-  reused while the old run might still be running.
+- **Release after removal.** An attached remote slot is released only on
+  confirmed cleanup: a successful `remove` reply (including idempotent absence),
+  a runner removal event, or a reap report. Lease expiry tries to trigger
+  removal; it does not prove that removal happened (see [Fencing](#fencing)).
 - **Identity.** A remote runner registers the identity `remote:<runner id>`.
   Before registering, the instance checks that the runner reports no runs
   (`assertEmpty`).
@@ -252,7 +252,11 @@ live owner can still finish an ordinary disconnect after the lease grace
 period, but that is not removal proof and cannot release an attached remote
 holder, even before a revocation fence reaches Redis. Recovery
 after a worker crash has no owner estimate and requires evidence that the run
-is gone before releasing its charge.
+is gone before releasing its charge. If a runner loses the result of an engine
+create and cannot tell whether it may still complete, cancellation does not
+report removal or reap. The runner persists that uncertainty across a restart
+and reconciles any container it actually finds by ownership labels. An empty
+listing alone cannot settle an unaccounted-for create.
 
 ## Trust
 

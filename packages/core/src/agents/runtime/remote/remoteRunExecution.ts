@@ -431,7 +431,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         if (!record.mayExist) record.removed = true;
         if (!record.removed && connection.connected) {
             try {
-                await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 });
+                await connection.confirmRemoval(runId);
                 record.removed = true;
             } catch (error) {
                 logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run removal could not be confirmed');

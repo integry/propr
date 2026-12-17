@@ -260,8 +260,9 @@ Revocation is immediate:
 - The runner's state becomes `revoked`, and its session is closed in whichever
   API process holds it.
 - Every admission holder on the runner is fenced. A run in flight fails on the
-  instance at once, with the revocation on its task timeline, and its slot is
-  released. The runner itself removes the run once its lease lapses.
+  instance, with the revocation on its task timeline. Its slot stays charged
+  unless ProPR already has confirmed cleanup; revocation and an elapsed lease
+  cannot release it. The runner still tries to remove runs once their leases lapse.
 - The runner's reconnects are refused (close code 4403). The process keeps
   supervising its runs until their leases lapse and they are removed, then
   exits with code 78, or 0 under launchd. Its service manager does not restart
@@ -274,7 +275,10 @@ with a new token, after removing `~/.propr/runner/config.json`.
 
 ## Upgrade the runner process
 
-Upgrade the instance and its runners together.
+Upgrade the instance and its runners together. Keep work drained when switching
+between pre-release builds that change cleanup confirmation, even when the
+wire protocol number stays the same: do not mix old and new workers or
+runner supervisors during that rollout.
 
 1. **Drain** the runner: run `propr runner disable <id>` and wait until
    `propr admission` shows nothing running on it. For an upgrade that crosses
@@ -322,6 +326,15 @@ keys or assume a stopped supervisor or expired lease stopped its containers.
 If cleanup cannot be confirmed through the runner, involve the instance operator
 for verified infrastructure cleanup and a coordinated admission drain. The
 quarantine does not provide an automatic slot release in that case.
+
+A runner can also be connected but still unable to confirm removal. If a
+container creation lost its Docker client reply, or the supervisor died while
+create was outstanding, a negative engine listing does not prove that the request
+cannot complete later. A generic Docker CLI failure cannot distinguish an
+engine refusal from a lost reply. The runner keeps the run charged until it can
+confirm cleanup; if that evidence never arrives, involve the instance operator
+to verify the engine's state and coordinate a drain. Do not clear the runner's
+state files or admission records to recover a slot.
 
 ## Clean up machines a provider left behind
 

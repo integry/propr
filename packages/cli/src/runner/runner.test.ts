@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
@@ -14,7 +14,7 @@ import {
   type RunnerRunSpec,
   type RunnerSideChannel,
 } from "@propr/shared";
-import { normalizeArchitecture, type BackendProcess } from "./backend.js";
+import { RunnerCreateNotSubmittedError, normalizeArchitecture, type BackendProcess } from "./backend.js";
 import { FORWARD_FRAME, encodeForwardFrame } from "./forwardSidecar.js";
 import {
   ProprRunner, RunnerRefusedError, acquireStateDir, admissionTokenDigest, releaseStateDir, runnerContainerName, uploadShadowingMount, type ProprRunnerOptions,
@@ -1121,6 +1121,39 @@ test("a restarted runner cannot attest to absence while a previously issued crea
   assert.deepEqual(restarted.pendingReconciliations, []);
 });
 
+test("failed create client with a reachable engine can still leave an execution pending", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  const runId = "lost-create-reply";
+  const name = containerOf(runId);
+  let deliver!: () => Promise<void>;
+  const create = h.simulator.create.bind(h.simulator);
+  h.simulator.create = async (args) => {
+    // Capture arguments as the engine received them before the client lost its reply.
+    const wireArgs = args.filter((arg, index) => arg !== "--env-file" && args[index - 1] !== "--env-file");
+    deliver = () => create(wireArgs);
+    throw new Error("create transport closed while awaiting the engine");
+  };
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId, spec: cloneSpec(), files: [] }), /transport closed/);
+  assert.equal(h.simulator.containers.has(name), false);
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId }), /creation.*unconfirmed/i);
+  await checkLeasesNow(h.runner);
+  assert.deepEqual(h.runner.pendingReconciliations, [name], "an empty engine inspection is not enough");
+  await deliver();
+  assert.ok(h.simulator.containers.has(name));
+  await checkLeasesNow(h.runner);
+  assert.equal(h.simulator.containers.has(name), false);
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId }), { removed: false });
+});
+
+test("failure to persist the before-create marker does not send a create", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  mkdirSync(join(h.stateDir, "unconfirmed.json.tmp")); // prevent the atomic state write
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "not-sent", spec: cloneSpec(), files: [] }), /EISDIR|EACCES/);
+  assert.ok(!h.simulator.operations.some(operation => operation.startsWith("create ")));
+  assert.deepEqual(h.runner.pendingReconciliations, []);
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "not-sent" }), { removed: false });
+});
+
 test("a run removed while its container is being created never starts, and its late container is removed", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;
@@ -1311,7 +1344,7 @@ test("a start whose create fails after a removal cancelled it leaves nothing reg
   await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "r" }), /creation.*unconfirmed/i);
   assert.equal(h.simulator.failRemovals, 1, "no removal reached the engine");
   await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
-  failCreate(new Error("engine refused the create"));
+  failCreate(new RunnerCreateNotSubmittedError("engine refused the create"));
   await assert.rejects(start, /removed while it was starting/);
   h.simulator.failRemovals = 0;
 
@@ -1354,7 +1387,7 @@ test("a create that failed and cannot be checked stays owed a reconciliation, re
   assert.deepEqual(h.runner.activeRunIds, []);
   assert.deepEqual(h.runner.pendingReconciliations, [containerOf("r")]);
   assert.ok(h.runner.hasOutstandingWork, "an owed reconciliation keeps the supervisor alive");
-  assert.deepEqual(JSON.parse(readFileSync(join(h.stateDir, "unconfirmed.json"), "utf8")), [{ container: containerOf("r"), runId: "r" }]);
+  assert.deepEqual(JSON.parse(readFileSync(join(h.stateDir, "unconfirmed.json"), "utf8")), [{ container: containerOf("r"), runId: "r", awaitingReply: true }]);
   await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
 
   // Still unreachable: the reconciliation stays owed, and nothing is removed unconfirmed.
