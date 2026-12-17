@@ -14,6 +14,17 @@ interface PlanEntry {
   plan: Plan | null;
 }
 
+/** Publish the same scope on green runs without uploading unredacted diagnostic logs. */
+export function writeModelMatrixScope(lines: readonly string[], summaryPath: string | undefined): void {
+  if (!summaryPath) return;
+  const escaped = lines.map((line) => line.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("`", "&#96;"));
+  try {
+    fs.appendFileSync(summaryPath, `\n### E2E Model Matrix\n\n- ${escaped.join("\n- ")}\n`);
+  } catch {
+    console.warn("    Could not write the model matrix job summary; scope remains in the E2E log.");
+  }
+}
+
 export async function writeReport(opts: {
   repo: string;
   apiUrl: string;

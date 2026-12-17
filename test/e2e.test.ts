@@ -4,6 +4,7 @@
  * Requires: PROPR_E2E_API_URL, PROPR_E2E_REPO (+ PROPR_E2E_TOKEN or `gh auth token`)
  * Optional: PROPR_E2E_SKIP_SLOW=1, PROPR_E2E_NO_CLEANUP=1,
  * PROPR_E2E_MODEL_TASK_TIMEOUT_MS=1800000
+ * PROPR_E2E_MODEL_MATRIX_SCOPE=live-catalog (default) or stock-checkout
  */
 
 import { describe, it, before, after } from "node:test";
@@ -27,9 +28,9 @@ import { modelPhaseBudgetMs, modelMatrixSuiteTimeoutMs, MODEL_MATRIX_FOLLOWUP_BU
 
 import { waitForIndexedRepo, triggerAndWaitForIndexing, INDEXING_BUDGET_MS, INDEXING_TEST_TIMEOUT_MS } from "./e2e/indexing.js";
 
-import { writeReport } from "./e2e/report.js";
+import { writeModelMatrixScope, writeReport } from "./e2e/report.js";
 import {
-  checkoutModelMatrixSummary, parseModelPairLimit, requireCheckoutModelPairs, selectCheckoutModelMatrix,
+  modelMatrixSummary, parseModelMatrixScope, parseModelPairLimit, requireModelMatrixPairs, selectLiveModelMatrix,
 } from "./e2e/modelMatrix.js";
 
 import type { ApiClient } from "../packages/cli/src/api/client.js";
@@ -74,10 +75,11 @@ let addedRepo = false;
 const planWork = new PlanWorkTracker();
 const modelPairLimit = parseModelPairLimit(process.env.PROPR_E2E_MAX_MODEL_PAIRS);
 
-let checkoutModelMatrix = selectCheckoutModelMatrix([], modelPairLimit);
+const modelMatrixScope = parseModelMatrixScope(process.env.PROPR_E2E_MODEL_MATRIX_SCOPE);
+let liveModelMatrix = selectLiveModelMatrix([], modelPairLimit, modelMatrixScope);
 
 function allPairs() {
-  return requireCheckoutModelPairs(checkoutModelMatrix);
+  return requireModelMatrixPairs(liveModelMatrix);
 }
 
 async function listAllLlmLogs(options: Omit<ListLlmLogsOptions, "page" | "limit">, logClient = client): Promise<LlmLogEntry[]> {
@@ -226,8 +228,10 @@ describe("ProPR CLI E2E", {
       assert.ok(Array.isArray(r.agents));
       const enabledAgents = r.agents.filter((agent) => agent.enabled);
       console.log(`    Agents: ${enabledAgents.map((a) => `${a.alias}(${a.supportedModels.length})`).join(", ")}`);
-      checkoutModelMatrix = selectCheckoutModelMatrix(r.agents, modelPairLimit);
-      for (const line of checkoutModelMatrixSummary(checkoutModelMatrix, modelPairLimit)) console.log(`    ${line}`);
+      liveModelMatrix = selectLiveModelMatrix(r.agents, modelPairLimit, modelMatrixScope);
+      const scopeSummary = modelMatrixSummary(liveModelMatrix, modelPairLimit);
+      for (const line of scopeSummary) console.log(`    ${line}`);
+      writeModelMatrixScope(scopeSummary, process.env.GITHUB_STEP_SUMMARY);
     });
   });
 
@@ -517,20 +521,25 @@ describe("ProPR CLI E2E", {
       assert.ok(pending.length >= pairs.length, `Expected ${pairs.length} pending issues for the selected model pairs, got ${pending.length}`);
       console.log(`    ${pairs.length}/${pairs.length} models`);
 
-      // Track each attempt even if its POST refuses the model; the message is more useful than a discovery timeout.
+      const accepted: ModelTestResult[] = [];
+      const refused: string[] = [];
       for (let i = 0; i < pairs.length; i++) {
         const p = pairs[i], iss = pending[i];
         const entry = newModelResult(p, iss.issue_number, "single");
         modelTestResults.push(entry);
         const result = await implementIssue(iss.draft_id, iss.issue_number, { models: [p] }, client);
-        if (!result.success) entry.failureReason = result.message;
-        assert.ok(result.success, `${p.agent_alias}/${p.model_name}: ${result.message}`);
+        if (result.success) accepted.push(entry);
+        else {
+          entry.failureReason = result.message;
+          refused.push(`${p.agent_alias}/${p.model_name}: ${result.message}`);
+        }
       }
 
-      const sr = modelTestResults.filter((r) => r.testMode === "single");
-      await waitForTasks(sr, REPO!, client);
-      await pollTasksToCompletion(sr, client);
-      assertModelTasksSucceeded(sr);
+      // Find accepted sibling tasks first so a refusal still leaves them eligible for cleanup.
+      await waitForTasks(accepted, REPO!, client);
+      assert.equal(refused.length, 0, `Selected model dispatch refused: ${refused.join("; ")}`);
+      await pollTasksToCompletion(accepted, client);
+      assertModelTasksSucceeded(accepted);
     }, planDeadline(MODEL_PHASE_BUDGET_MS)));
 
     it("every model has execution history", { timeout: MODEL_MATRIX_FOLLOWUP_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => withE2EWork(client, t.signal, async (client) => {
@@ -569,7 +578,7 @@ describe("ProPR CLI E2E", {
       ];
       const p = await writeReport({
         repo: REPO!, apiUrl: API_URL!, client, planEntries, modelResults: modelTestResults,
-        modelMatrixScope: checkoutModelMatrixSummary(checkoutModelMatrix, modelPairLimit),
+        modelMatrixScope: modelMatrixSummary(liveModelMatrix, modelPairLimit),
       });
       console.log(`    Report: ${p}`);
     });

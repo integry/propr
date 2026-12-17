@@ -4,7 +4,7 @@ import type { ConfigManager } from "../packages/cli/src/config/index.js";
 import assert from "node:assert";
 import { describe, test } from "node:test";
 import { isProviderAuthenticationFailure } from "./e2e/providerAuthentication.js";
-import { requireCheckoutModelPairs, selectCheckoutModelMatrix } from "./e2e/modelMatrix.js";
+import { requireModelMatrixPairs, selectLiveModelMatrix } from "./e2e/modelMatrix.js";
 import {
   assertModelTasksSucceeded, withE2EWork, triggerSequentialImplementation,
   waitForPlanIssueCondition, waitForTasks, pollTasksToCompletion,
@@ -25,12 +25,12 @@ describe("E2E model task completion", () => {
   const expiredSession = "Task failed: Failed to authenticate: OAuth session expired and could not be refreshed";
 
   test("a missing selected stock model still fails discovery even when newer types were outside the matrix", async () => {
-    const matrix = selectCheckoutModelMatrix([
+    const matrix = selectLiveModelMatrix([
       { alias: "claude", type: "claude", enabled: true, supportedModels: ["claude-fixture"] },
       { alias: "dot", type: "dot", enabled: true, supportedModels: ["dot-fixture"] },
       { alias: "grok", type: "grok", enabled: true, supportedModels: ["grok-fixture"] },
-    ], 2);
-    const results = requireCheckoutModelPairs(matrix).map(pair => newModelResult(pair, 42, "parallel"));
+    ], 2, "stock-checkout");
+    const results = requireModelMatrixPairs(matrix).map(pair => newModelResult(pair, 42, "parallel"));
     results[0].taskId = "fixture-known-existing-task";
     const noRequests = Object.create(null) as ApiClient; // zero polls exercises the failure without any request
     await assert.rejects(waitForTasks(results, "owner/repo", noRequests, 0), /1\/2 model task\(s\): grok\/grok-fixture/);

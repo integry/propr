@@ -16,37 +16,49 @@ export interface AgentCatalogMatrixEntry extends AgentModelMatrixEntry {
   enabled: boolean;
 }
 
-export interface CheckoutModelMatrix {
+export type ModelMatrixScope = "live-catalog" | "stock-checkout";
+
+export interface LiveModelMatrix {
+  scope: ModelMatrixScope;
   pairs: SelectedAgentModelPair[];
-  supportedConfiguredCount: number;
+  inScopeConfiguredCount: number;
   outsideScope: { alias: string; type: string; modelCount: number }[];
 }
 
 const checkoutAgentTypes: ReadonlySet<string> = new Set(AGENT_TYPES);
 
-/** The live target can run a different build; its management catalog is not this checkout's launch contract. */
-export function selectCheckoutModelMatrix(agents: readonly AgentCatalogMatrixEntry[], maxPairs: number): CheckoutModelMatrix {
+export function parseModelMatrixScope(raw: string | undefined): ModelMatrixScope {
+  if (!raw || raw === "live-catalog") return "live-catalog";
+  if (raw === "stock-checkout") return raw;
+  throw new Error("PROPR_E2E_MODEL_MATRIX_SCOPE must be live-catalog or stock-checkout");
+}
+
+/** Direct runs validate the target catalog; scheduled stock nightlies exercise only the checkout's types. */
+export function selectLiveModelMatrix(
+  agents: readonly AgentCatalogMatrixEntry[], maxPairs: number, scope: ModelMatrixScope = "live-catalog",
+): LiveModelMatrix {
   const enabled = agents.filter((agent) => agent.enabled);
-  const supported = enabled.filter((agent) => checkoutAgentTypes.has(agent.type));
-  const outsideScope = enabled.filter((agent) => !checkoutAgentTypes.has(agent.type))
-    .map(({ alias, type, supportedModels }) => ({ alias, type, modelCount: supportedModels.length }));
+  const inScope = enabled.filter((agent) => scope === "live-catalog" || checkoutAgentTypes.has(agent.type));
+  const outsideScope = scope === "stock-checkout" ? enabled.filter((agent) => !checkoutAgentTypes.has(agent.type))
+    .map(({ alias, type, supportedModels }) => ({ alias, type, modelCount: supportedModels.length })) : [];
   return {
-    pairs: selectAgentModelPairs(supported, maxPairs),
-    supportedConfiguredCount: supported.reduce((total, agent) => total + agent.supportedModels.length, 0),
+    scope,
+    pairs: selectAgentModelPairs(inScope, maxPairs),
+    inScopeConfiguredCount: inScope.reduce((total, agent) => total + agent.supportedModels.length, 0),
     outsideScope,
   };
 }
 
-export function requireCheckoutModelPairs(matrix: CheckoutModelMatrix): SelectedAgentModelPair[] {
-  if (matrix.pairs.length === 0) throw new Error("No enabled model for a coding agent type supported by this test checkout");
+export function requireModelMatrixPairs(matrix: LiveModelMatrix): SelectedAgentModelPair[] {
+  if (matrix.pairs.length === 0) throw new Error(`No enabled model eligible under the ${matrix.scope} model matrix policy`);
   return matrix.pairs;
 }
 
-export function checkoutModelMatrixSummary(matrix: CheckoutModelMatrix, maxPairs: number): string[] {
+export function modelMatrixSummary(matrix: LiveModelMatrix, maxPairs: number): string[] {
   return [
-    `Selected ${matrix.pairs.length}/${matrix.supportedConfiguredCount} configured agent/model pairs supported by this checkout (limit=${maxPairs || "all"})`,
+    `Selected ${matrix.pairs.length}/${matrix.inScopeConfiguredCount} configured agent/model pairs (scope=${matrix.scope}; limit=${maxPairs || "all"})`,
     ...matrix.outsideScope.map(({ alias, type, modelCount }) =>
-      `Not exercised: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)). This test checkout does not support that agent type.`),
+      `Not exercised by the scheduled checkout policy: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)).`),
   ];
 }
 
