@@ -122,6 +122,80 @@ test('a stale local branch with unpushed commits fails the run with a message na
     assert.doesNotMatch(await git.raw(['worktree', 'list', '--porcelain']), new RegExp(`branch refs/heads/${BRANCH}`));
 });
 
+test('a follow-up restarts a former remote tip after a force-push and preserves the old tip', async () => {
+    const published = await commitIn(author, authorDir, 'tracked', 'published');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin');
+    await staleLocalBranch();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    const result = await followup('rewritten');
+    assert.equal(await head(result.worktreePath), rewritten);
+    assert.equal(await branchTip(), rewritten);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), published);
+});
+
+const trackingRef = `refs/remotes/origin/${BRANCH}`;
+
+/** Model a tracking ref created before reflog recording was enabled. */
+async function trackingRefWithoutHistory(): Promise<void> {
+    await git.raw(['update-ref', '-d', trackingRef]);
+    await git.addConfig('core.logAllRefUpdates', 'false');
+    await git.fetch('origin', `+refs/heads/${BRANCH}:${trackingRef}`);
+    assert.equal((await git.raw(['reflog', 'show', '--format=%H', trackingRef])).trim(), '');
+}
+
+test('a follow-up recognizes the old side of the first recorded remote rewrite', async () => {
+    await trackingRefWithoutHistory();
+    await staleLocalBranch();
+    const published = await branchTip();
+    await git.addConfig('core.logAllRefUpdates', 'true');
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    const result = await followup('first-recorded-rewrite');
+    assert.equal((await git.raw(['reflog', 'show', '--format=%H', trackingRef])).trim(), rewritten,
+        'the former tip is only the oldest entry’s previous value');
+    assert.equal(await head(result.worktreePath), rewritten);
+    assert.equal(await branchTip(), rewritten);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), published);
+});
+
+test('a follow-up with no reflog evidence does not move or expose the old branch', async () => {
+    await trackingRefWithoutHistory();
+    await staleLocalBranch();
+    const originalTip = await branchTip();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+
+    await assert.rejects(followup('rewrite-with-no-reflog'), refusesNamingBranch);
+    assert.equal(await branchTip(), originalTip);
+    assert.equal(await supersededBackups(), '');
+    assert.equal(await fs.pathExists(path.join(root, 'worktrees', 'owner', repoName, 'rewrite-with-no-reflog')), false);
+});
+
+test('a caller pinning an explicit start commit cannot reset a former remote tip', async () => {
+    const published = await commitIn(author, authorDir, 'tracked', 'published');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin');
+    await staleLocalBranch();
+    await author.raw(['commit', '--amend', '-m', 'rewritten']);
+    const rewritten = await head(authorDir);
+    await author.push(['--force', 'origin', `HEAD:refs/heads/${BRANCH}`]);
+    await git.fetch('origin');
+
+    const checkout = path.join(root, `explicit-start-${serial}`);
+    await assert.rejects(addWorktreeWithoutTracking(git, checkout, BRANCH, {
+        startPoint: rewritten, resetBranch: true, refuseLocalOnlyCommits: true,
+    }), /refusing to reuse or reset/);
+    assert.equal(await branchTip(), published);
+    assert.equal(await supersededBackups(), '');
+    assert.equal(await fs.pathExists(checkout), false);
+});
+
 test('a stale branch diverged from a force-pushed remote fails the run naming the branch instead of being reset', async () => {
     await staleLocalBranch();
     const scratch = path.join(root, `scratch-${serial}`);
