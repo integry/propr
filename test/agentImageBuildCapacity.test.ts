@@ -156,8 +156,9 @@ test('agent image disk pressure detection recognizes Docker ENOSPC failures', ()
 
 test('capacity is measured in the daemon namespace even when its root is absent locally', async () => {
     const root = '/daemon-only/docker-storage';
-    const measured = await readAgentImageBuildDiskSpace(root, async (command, args) => {
+    const measured = await readAgentImageBuildDiskSpace(root, async (command, args, options) => {
         assert.strictEqual(command, 'docker');
+        assert.strictEqual(options?.costCapExempt, true);
         assert.deepStrictEqual(args.slice(0, 6), ['run', '--rm', '--network=none', '--read-only', '--mount',
             'type=bind,"source=/daemon-only/docker-storage",target=/docker-root,readonly,bind-recursive=disabled']);
         assert.match(args[6], /^busybox:1\.37\.0@sha256:[a-f0-9]{64}$/);

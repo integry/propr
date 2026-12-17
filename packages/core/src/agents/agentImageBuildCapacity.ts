@@ -71,7 +71,7 @@ export async function readAgentImageBuildDiskSpace(
         'run', '--rm', '--network=none', '--read-only',
         '--mount', `type=bind,${source},target=/docker-root,readonly,bind-recursive=disabled`,
         image, 'stat', '-f', '-c', '%a %S %c %d', '/docker-root',
-    ], { timeout: 60_000 });
+    ], { timeout: 60_000, costCapExempt: true });
     const values = result.stdout.trim().split(/\s+/);
     if (result.exitCode !== 0 || values.length !== 4 || values.some(value => !/^\d+$/.test(value))) {
         throw new Error(`Docker storage measurement failed: ${result.stderr.trim() || result.stdout.trim()}`);

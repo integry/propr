@@ -7,7 +7,7 @@ export interface DockerRootCommandResult {
 export type DockerRootExecutor = (
     command: string,
     args: string[],
-    options?: { timeout?: number },
+    options?: { timeout?: number; costCapExempt?: boolean },
 ) => Promise<DockerRootCommandResult>;
 
 export async function getDockerRootDir(executor?: DockerRootExecutor): Promise<string> {
