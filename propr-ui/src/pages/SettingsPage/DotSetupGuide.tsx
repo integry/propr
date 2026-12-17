@@ -2,13 +2,15 @@ import type { ReactNode } from 'react';
 import { Check, ChevronDown, CircleHelp, Minus } from 'lucide-react';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
 import type { AgentHealthState } from './useAgentHealth';
+import { DotWorkerEndpointCopy } from './DotWorkerEndpointCopy';
 
 const DOT_SETUP_DOCS = 'https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once';
 
 type SetupState = 'verified' | 'not_configured' | 'not_verified' | 'unknown';
 type DotSetupChecks = NonNullable<AgentHealthResult['dotSetupChecks']>;
-type SetupCheck = { key: keyof DotSetupChecks; label: string; next: string; description: ReactNode };
-const SETUP_CHECKS: SetupCheck[] = [
+type CheckCopy = { label: string; next: string; description: ReactNode; verifiedText?: string; setupText?: string; extra?: ReactNode };
+type DisplayCheck = CheckCopy & { state: SetupState };
+const LEGACY_CHECKS: Array<CheckCopy & { key: keyof DotSetupChecks }> = [
   { key: 'mcpHttps', label: 'HTTPS MCP endpoint', next: 'enable HTTPS MCP',
     description: 'Enable this instance’s MCP endpoint over HTTPS.' },
   { key: 'workerRegistration', label: 'Worker registration', next: 'register a worker for an enabled repository',
@@ -24,7 +26,7 @@ const appearances = {
   unknown: { text: 'Could not verify', icon: CircleHelp, color: 'text-slate-600' },
 } satisfies Record<SetupState, { text: string; icon: typeof Check; color: string }>;
 
-function setupChecks(health?: AgentHealthState): DotSetupChecks {
+function legacySetupChecks(health?: AgentHealthState): DotSetupChecks {
   if (health && 'dotSetupChecks' in health && health.dotSetupChecks) return health.dotSetupChecks;
   // Older instances can report registration and repository coverage, but not HTTPS or a client poll.
   const legacy = health && 'dotSetupStatus' in health ? health.dotSetupStatus : undefined;
@@ -33,13 +35,58 @@ function setupChecks(health?: AgentHealthState): DotSetupChecks {
   return { mcpHttps: 'unknown', workerRegistration, workerPolling: 'unknown' };
 }
 
-function setupSummary(checks: DotSetupChecks, checking: boolean, hasResult: boolean, canRecheck: boolean) {
+/** Only offer the advertised HTTPS worker resource, never an auth URL or a value carrying credentials. */
+function trustedDotWorkerEndpoint(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 2048) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && url.pathname === '/api/mcp/dot'
+      && !url.username && !url.password && !url.search && !url.hash) return url.href;
+  } catch {
+    // Older servers omit this field; malformed metadata won't turn into an action.
+  }
+  return undefined;
+}
+
+function authorizationCheck(setup: AgentHealthResult['dotWorkerSetup']): DisplayCheck {
+  const authorization = setup?.oauthAuthorization;
+  const disabled = authorization === 'disabled';
+  return {
+    label: 'Worker authorization',
+    next: disabled ? 'check MCP Execute access' : 'authorize worker access',
+    state: authorization === 'authorized' ? 'verified' : authorization === 'unknown' || !authorization ? 'unknown' : 'not_configured',
+    verifiedText: 'Authorized', setupText: disabled ? 'Unavailable' : 'Needs authorization',
+    description: disabled
+      ? 'Worker OAuth is unavailable under the instance MCP settings. Check that the instance allows Execute.'
+      : 'Use your existing ProPR sign-in. An instance administrator assigned in Settings → Access must explicitly allow Dot worker access. By default Dot is eligible for all enabled repositories and supported workflow steps. ProPR still decides what work to assign.',
+  };
+}
+
+function displayChecks(health?: AgentHealthState): { checks: DisplayCheck[]; usingOAuth: boolean } {
+  const result = health && 'agentId' in health ? health : undefined;
+  const endpoint = trustedDotWorkerEndpoint(result?.dotWorkerSetup?.endpointUrl);
+  const legacy = legacySetupChecks(health);
+  if (!endpoint) {
+    return { checks: LEGACY_CHECKS.map(check => ({ ...check, state: legacy[check.key] })), usingOAuth: false };
+  }
+  return { usingOAuth: true, checks: [
+    { label: 'Dot worker endpoint', next: 'enable HTTPS MCP', state: 'verified', verifiedText: 'Configured',
+      description: 'Add this HTTPS URL as a separate MCP connection in ChatGPT or another compatible client.',
+      extra: <DotWorkerEndpointCopy endpoint={endpoint} /> },
+    authorizationCheck(result?.dotWorkerSetup),
+    { label: 'Worker polling', next: 'start the loop in an open chat', state: legacy.workerPolling,
+      verifiedText: 'Worker seen recently',
+      description: <>Keep the Dot chat open and say <code>start propr loop</code>. Say <code>stop propr loop</code> to stop taking new work. A recent worker check confirms activity on this instance, not that this chat is still connected.</> },
+  ] };
+}
+
+function setupSummary(checks: DisplayCheck[], checking: boolean, hasResult: boolean, canRecheck: boolean) {
   if (checking) return 'Checking setup…';
-  const verified = SETUP_CHECKS.filter(({ key }) => checks[key] === 'verified').length;
-  const count = `${verified} of ${SETUP_CHECKS.length} verified`;
-  const unfinished = SETUP_CHECKS.find(({ key }) => checks[key] === 'not_configured' || checks[key] === 'not_verified');
+  const verified = checks.filter(check => check.state === 'verified').length;
+  const count = `${verified} of ${checks.length} verified`;
+  const unfinished = checks.find(check => check.state === 'not_configured' || check.state === 'not_verified');
   if (unfinished) return `${count}. Next: ${unfinished.next}.`;
-  if (verified === SETUP_CHECKS.length) return count;
+  if (verified === checks.length) return count;
   if (!hasResult && canRecheck) return count + '. Run a setup check.';
   return hasResult ? `${count}. Some steps could not be verified.` : `${count}. Checks are not available yet.`;
 }
@@ -49,7 +96,7 @@ export function DotSetupGuide({ health, onRecheck, readOnly }: {
   onRecheck?: () => void;
   readOnly?: boolean;
 }) {
-  const checks = setupChecks(health);
+  const { checks, usingOAuth } = displayChecks(health);
   const checking = health?.status === 'checking';
   return (
     <details className="group min-w-0 rounded-md border border-slate-200 bg-slate-50/60 px-3 text-xs text-slate-700">
@@ -60,20 +107,22 @@ export function DotSetupGuide({ health, onRecheck, readOnly }: {
       </summary>
       <div className="space-y-2 border-t border-slate-200 py-3">
         <ol className="space-y-2.5">
-          {SETUP_CHECKS.map(({ key, label, description }) => {
-            const { icon: Icon, text, color } = appearances[checks[key]] ?? appearances.unknown;
+          {checks.map(({ label, description, state, verifiedText, setupText, extra }) => {
+            const { icon: Icon, text, color } = appearances[state] ?? appearances.unknown;
+            const status = (state === 'verified' ? verifiedText : state === 'not_configured' ? setupText : undefined) ?? text;
             return (
-              <li key={key} className="flex min-w-0 gap-2">
+              <li key={label} className="flex min-w-0 gap-2">
                 <Icon className={`mt-px size-3.5 shrink-0 ${color}`} aria-hidden="true" />
                 <div className="min-w-0">
-                  <p className="flex flex-wrap gap-x-2"><span className="font-medium text-slate-900">{label}</span><span className={color}>{text}</span></p>
+                  <p className="flex flex-wrap gap-x-2"><span className="font-medium text-slate-900">{label}</span><span className={color}>{status}</span></p>
                   <p className="mt-0.5 text-slate-600">{description}</p>
+                  {extra}
                 </div>
               </li>
             );
           })}
         </ol>
-        <p>Registration alone does not confirm that the client is polling.</p>
+        {!usingOAuth && <p>Registration alone does not confirm that the client is polling.</p>}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <a href={DOT_SETUP_DOCS} target="_blank" rel="noopener noreferrer"
             className="inline-flex min-h-9 items-center rounded font-medium text-primary-700 underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600">Dot worker setup guide</a>

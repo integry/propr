@@ -14,6 +14,11 @@ export interface AgentHealthResult {
     workerRegistration: 'verified' | 'not_configured' | 'unknown';
     workerPolling: 'verified' | 'not_verified' | 'unknown';
   };
+  /** Dedicated worker OAuth setup; does not report whether a particular chat is active. */
+  dotWorkerSetup?: {
+    endpointUrl?: string;
+    oauthAuthorization: 'authorized' | 'not_authorized' | 'disabled' | 'unknown';
+  };
   /** Remote agent runtime (`sprites`, `fly-machines`) the check reported on; absent for Docker. */
   runtime?: string;
   /** What a remote run uses, e.g. "Sprites, claude CLI 2.1.330". */
