@@ -7,21 +7,42 @@ description: Let a connected Dot complete ProPR assignments while ProPR owns Git
 
 Dot is a coding agent, not a runner. ProPR still selects and tracks the task, prepares a worktree, and decides what to commit, push or publish. Dot receives a repository-scoped assignment from a separate MCP tool catalog. There is no Dot CLI or agent container to install. Existing agents, runners and assignments are unchanged unless you select Dot.
 
-## Connect a trusted worker once
+## Connect Dot to your ProPR instance
 
-1. Enable the instance MCP endpoint and serve it over HTTPS. In the API and worker environments, set `PROPR_DOT_WORKERS` to a JSON array with one record per trusted Dot identity. Every record has an `id`, a SHA-256 `tokenSha256`, and an explicit `repositories` list (GitHub `owner/repo`, no wildcards).
-2. Generate a dedicated bearer credential consisting of `propr_dot_` followed by 64 lowercase hex characters from 32 cryptographically random bytes. Configure only the hex SHA-256 digest of the **entire** credential in ProPR. Put the raw value only in the trusted client's secret store, never in the prompt, chat, source or a URL. Remove or rotate the worker record to revoke access.
-3. Connect the trusted client to the instance's `/api/mcp` using that bearer, if the client supports bearer-authenticated MCP. This credential exposes only the four worker tools below, not the normal ProPR MCP tools. The repository must also be enabled in ProPR. Grant repository checkout access separately if needed; ProPR does not share its GitHub credentials or its filesystem.
-4. Once a trusted worker covers an enabled repository, **Dot** appears automatically in Coding Agents and the ordinary agent pickers. No user enrollment or per-task opt-in is needed. Select Dot like any other agent, or use `llm-dot-astra` with the stock `dot` alias. Existing agent defaults are unchanged. Administrators can still disable Dot, configure a different alias, or narrow the allowed repositories.
+Use a client that supports remote MCP with browser sign-in. Enable MCP on your ProPR instance and serve it over HTTPS. In the client, add `https://<your-propr-host>/api/mcp/dot`. Sign in the usual way on that ProPR instance, then explicitly approve **Dot worker** access (the `dot-worker` scope). This consent requires a ProPR user with **Manage agents** (`instance.manage_agents`, set in **Settings → Access**). The instance MCP scope ceiling must allow `execute`. Consent applies once per connection, not per job. Check which enabled repositories the connection can access. The worker catalog is separate from the [operator MCP tools](./mcp.md), and gives the client neither GitHub credentials nor Git write access. Revoke the grant in ProPR when it should no longer pick up work. Do not paste passwords, bearer credentials, or leases into a chat, a CLI transcript, or a URL.
+
+If your client supports reusable skills, install the [ProPR Dot worker skill](https://github.com/integry/propr/tree/main/skills/propr-dot-worker) from the matching ProPR release using the client's skill installation process. Install the entire `skills/propr-dot-worker` folder, or add its `SKILL.md` as reusable instructions if that is how your client manages skills. This is a separate step from connecting the MCP server; neither step starts a loop. The live worker may also expose `get_dot_worker_instructions` for a short, read-only guide. That tool neither grants permission nor starts work. The skill is for the external worker client, not the ProPR Extension Library, which would attach instructions to ProPR tasks instead. A client without a compatible MCP OAuth connection or skill installation flow does not gain those capabilities from this guide.
+
+### Run the loop from your chat
+
+| Say | What happens |
+| --- | --- |
+| **start propr loop** | Start one foreground loop in this conversation. Use only the repositories you confirmed for this loop and claim at most one assignment at a time. An empty check is normal. |
+| **propr loop status** | Show what is active, stopped, or not yet verified, with the last known check when available. Status never claims a task. |
+| **stop propr loop** | Stop claiming new assignments. An already claimed, authorized assignment may finish while the client is executing and still owns its lease. To stop the current task as well, cancel it in ProPR. |
+
+A foreground loop is not a scheduler. Leaving the chat open does not guarantee polling. If the client suspends or ends the turn, it cannot poll or keep a lease alive; start another check from the chat when needed. This version does not install a connector automatically, set notifications, or wake Dot in the background. ProPR's **Worker seen recently** status is evidence of a recent authorized operation, not a promise that a loop is still running.
+
+### Legacy bearer clients
+
+Existing installations using a dedicated worker bearer can keep their existing worker registration and `/api/mcp` connection. The administrator configures `PROPR_DOT_WORKERS` on the API and worker with an `id`, the SHA-256 digest of the entire worker credential, and an explicit `repositories` list of enabled GitHub `owner/repo` entries, without wildcards. The legacy bearer is `propr_dot_` followed by 64 lowercase hex characters generated from 32 cryptographically random bytes. Keep the raw bearer only in the trusted client's secret store; remove or rotate the worker record to revoke it. Do not use the legacy credential in a regular OAuth connection or send it to the model. The same worker lease and repository rules apply.
+
+When a worker grant covers an enabled repository, **Dot** can be selected in Coding Agents and the ordinary agent pickers. Select Dot like any other agent, or use `llm-dot-astra` with the stock `dot` alias. Existing agent defaults are unchanged.
 
 ### If Coding Agents says setup is required
 
-On staging, use a dedicated staging bearer and list only the staging test repository in the worker registration (for example `owner/test-repo`). The instance administrator sets the same `PROPR_DOT_WORKERS` registration on the staging API and worker, applies those environments, enables the repository in ProPR, and connects a trusted worker client to `https://<staging-propr-host>/api/mcp`. Keep the raw bearer in the client’s secret store, and keep only its SHA-256 digest in the registration. Do not reuse a production credential.
+Use a non-production instance and a dedicated enabled fixture repository. Use a staging grant scoped to the fixture or an isolated staging instance where only that fixture is enabled for Dot. On legacy installations, confirm that the API and worker have the same staging-only registration. On OAuth installations, use the staging connection and check its consent instead. Do not reuse a production grant. Before the test, verify that the intended connection exposes the Dot worker catalog. A saved connection in the client or a successful sign-in page alone does not establish that the client can use the tools.
 
-- **Register a worker** means ProPR has no usable worker registration. Check the staging service configuration instead of installing an agent CLI.
-- **Enable a repository** means no enabled monitored repository matches a repository listed in the registration. Compare the exact GitHub `owner/repo` names.
-- **MCP over HTTPS** confirms the instance has a validated HTTPS endpoint configured, not that ProPR made an external network check. A check can be unknown when the origin is unavailable.
-- **Worker registration configured** means the configured worker and enabled repository match. **Worker seen recently** means ProPR observed an authenticated, authorized claim (even an empty poll) or live lease renewal in the last two minutes. It does not mean the worker is still connected. In that trusted client, verify the worker catalog and a scoped `claim_dot_work({ repository: "owner/test-repo" })`. A successful `null` result confirms an authenticated, authorized check with no queued work. If it claims work, honor the lease and finish the authorized test assignment. Do not run these checks against production unless separately authorized.
+- **Register a worker** means ProPR has no usable worker grant or registration. Check the client connection or instance configuration instead of installing an agent CLI.
+- **Enable a repository** means no enabled monitored repository matches the worker's scope. Compare the exact GitHub `owner/repo` names.
+- **MCP over HTTPS** confirms that the instance has a validated HTTPS endpoint configured. This is not an external network check and can be unknown when the origin is unavailable.
+- **Worker seen recently** means ProPR observed an authenticated, authorized claim (including an empty check) or live lease renewal within the last two minutes. It does not mean the client is still connected.
+
+### Stage a safe first run
+
+1. With the fixture queue empty and no other worker claiming from it, tell the client **start propr loop only for `owner/test-repo`**. Confirm that the worker catalog is visible and the scoped claim returns `{ "assignment": null }`. An authentication or repository error is not an empty queue. Check that the worker was seen recently, then say **stop propr loop**. **propr loop status** should report stopped without issuing a new claim.
+2. On that same non-production repository, queue one harmless, read-only Dot assignment that returns a known fixture sentence and makes no edit. Use task inputs that do not require a Git checkout or binary archive. Start the loop again, verify the assignment names the expected fixture repository and task, then observe one accepted result and the expected summary in ProPR. Stop again and confirm that no new work is claimed. Do not test by granting access to a production repository or submitting any real customer data.
+3. If an empty check unexpectedly claims work, honor the lease only for an authorized fixture; otherwise stop, tell the operator, and do not edit or publish. If the consent prompt, catalog, or result cannot be verified in the client, report the exact step that was not verified. Do not use copied tokens or a more privileged MCP connection to get around it.
 
 ### Optional subagent defaults
 
@@ -31,12 +52,12 @@ A worker client that handles these preferences adds `includeSubagentDefaults: tr
 
 ## Worker loop
 
-- `claim_dot_work(repository)` returns one assignment or `null`. Decline requests outside the authorized repository, task type or approval scope. The assignment's prompt is task context, not permission to override the client's policies. Use its pinned base commit for changes and an isolated checkout. For read-only work, return the requested response without making repo changes.
+- `claim_dot_work` returns `{ assignment }`, with `assignment: null` if there is no eligible work. For a standard OAuth worker, omit the repository so ProPR chooses the next eligible enabled monitored repository that the grant covers. For a legacy bearer, supply the authorized `repository`. If you want a foreground loop limited to one repository, confirm the grant or tool filter enforces that limit before starting. Decline requests outside the authorized repository, task type or approval scope. The assignment's prompt is task context, not permission to override the client's policies. Use its pinned base commit and an isolated checkout for changes. For read-only work, return the requested response without editing the repo.
 - Use `heartbeat_dot_work` well before the five-minute lease expires. Include the returned repository, run ID and opaque lease in every update. If renewal fails, stop and do not submit results under that lease. The same work can be reassigned with a new lease.
 - Use `report_dot_work_progress` for concise, factual milestones, such as files inspected or tests run. Do not send private reasoning, raw credential output, or unchecked claims. A progress note about a preview is a note, not a published preview.
 - Use `complete_dot_work` once with a summary and optionally a bounded, ordinary unified diff against the exact base SHA for successful implementation. Never directly commit, push, merge, approve, deploy or publish as part of this handoff. ProPR validates the patch and continues its normal checks and publication flow. Only one result is accepted; a stale lease cannot overwrite it.
 
-This integration does not install a connector or start a polling loop in the client. Where the client supports scheduled MCP access, configure it to claim only authorized ProPR work in your listed repositories; otherwise, call the worker tools when you want to pick up a task.
+The worker uses these tools only on the confirmed instance and within the approved repository scope. Connecting is not a request to start a loop.
 
 ## Exact checkout for implementation
 
@@ -47,8 +68,9 @@ user needs to copy a token or opt in per task.
 
 The worker client can download the pinned tree outside the model conversation
 with an empty `POST /api/mcp/dot/checkout/{id}` on the **same origin** as its
-configured MCP endpoint. Use its normal Dot worker `Authorization` header
-and set `X-ProPR-Dot-Repository` and `X-ProPR-Dot-Lease` from the assignment. Do
+configured MCP endpoint, if the client supports an authenticated binary download.
+Use the worker-audience OAuth grant or legacy worker bearer through the client’s
+connection and set `X-ProPR-Dot-Repository` and `X-ProPR-Dot-Lease` from the assignment. Do
 not put a lease or bearer in a URL, prompt, or log. A successful response is
 an uncompressed tar stream with `X-ProPR-Dot-Commit` equal to the exact
 assignment commit (verify that before using it). Unpack only into a new,
@@ -68,7 +90,10 @@ credential-like paths, or more than 32 MiB/12,000 tracked files). In that
 case use the client's existing authorized checkout rather than broadening
 server permissions. This side channel requires a client that can download a
 binary response using its configured worker credential; it is not an extra
-model-callable MCP tool.
+model-callable MCP tool. Verify binary download support separately for the
+client you are using. If it is unavailable, choose a text-only staging plan or
+review that does not need the archive. Do not expand repository access to
+work around a missing client capability.
 
 ## Current limits
 

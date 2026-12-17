@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+
+const read = file => readFile(new URL(`../${file}`, import.meta.url), 'utf8');
+
+test('Dot worker onboarding points to a discoverable skill and separates worker from operator MCP', async () => {
+    const [skill, guide, operator] = await Promise.all([
+        read('skills/propr-dot-worker/SKILL.md'), read('docs/docs/features/dot-agent.md'), read('docs/docs/features/mcp.md'),
+    ]);
+    assert.match(skill, /^---\nname: propr-dot-worker\ndescription: [^\n]+\n---\n/u);
+    assert.match(operator, /\(\.\/dot-agent\.md#connect-dot-to-your-propr-instance\)/u);
+    assert.match(guide, /\/integry\/propr\/tree\/main\/skills\/propr-dot-worker/u);
+    assert.match(guide, /\/api\/mcp\/dot`/u);
+    assert.match(guide, /`dot-worker` scope/u);
+    assert.match(guide, /`instance\.manage_agents`[\s\S]*?scope ceiling must allow `execute`/u);
+    assert.match(guide, /`get_dot_worker_instructions`[\s\S]*?neither grants permission nor starts work/u);
+    assert.match(guide, /### Legacy bearer clients[\s\S]*?`\/api\/mcp` connection/u);
+});
+
+test('the skill uses worker tools and does not turn status or stop into a claim', async () => {
+    const [skill, worker] = await Promise.all([
+        read('skills/propr-dot-worker/SKILL.md'), read('packages/api/mcp/dotWorker.ts'),
+    ]);
+    for (const name of ['claim_dot_work', 'heartbeat_dot_work', 'report_dot_work_progress', 'complete_dot_work']) {
+        assert.ok(worker.includes(`registerTool('${name}'`), `worker catalog implements ${name}`);
+        assert.ok(skill.includes('`' + name + '`'), `skill documents ${name}`);
+    }
+    const mode = label => skill.split('\n').find(line => line.startsWith('- **`' + label + '`**:')) ?? '';
+    assert.match(mode('start propr loop'), /at most one loop/u);
+    assert.match(mode('propr loop status'), /Never use a claim as a status probe/u);
+    assert.match(mode('stop propr loop'), /do not claim a replacement/u);
+    assert.match(skill, /Leaving a chat open is not a background schedule|leaving a chat open is not a background schedule/u);
+});
