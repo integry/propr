@@ -7,6 +7,8 @@ export interface InstanceSprites {
   count: number;
   busy: number;
   capacity?: SpriteCapacity;
+  version?: 1 | 2;
+  versionUnavailable?: true;
   sprites: Array<{ name: string; status: string | null; createdAt: string | null }>;
 }
 
@@ -57,6 +59,17 @@ export async function updateSpriteCapacity(poolSize: number): Promise<SpriteCapa
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ poolSize }),
+  });
+  await handle(response);
+  return response.json();
+}
+
+export async function updateSpriteVersion(version: 1 | 2): Promise<{ version: 1 | 2 }> {
+  const response = await apiFetch(`${API_BASE_URL}/api/admin/sprites/version`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version }),
   });
   await handle(response);
   return response.json();

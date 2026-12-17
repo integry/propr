@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 384
-    documented: 144
+    total: 385
+    documented: 145
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -835,7 +835,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "503":
-          description: The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          description: The agent pool activity or Sprite capacity could not be read.
           content:
             application/json:
               schema:
@@ -945,6 +945,59 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The agent pool activity could not be read; nothing is deleted. Code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/version:
+    put:
+      operationId: updateSpriteVersion
+      summary: Set the Sprites protocol for new runs and logins
+      description: |-
+        Does not change the Fly organization default or migrate existing Sprites.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpriteVersion"
+      responses:
+        "200":
+          description: The saved protocol version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpriteVersion"
+        "400":
+          description: Expected version 1 or 2.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: No Sprites token is configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The version could not be saved.
           content:
             application/json:
               schema:
@@ -15826,6 +15879,16 @@ components:
         busy:
           type: integer
           description: Pool Sprites running an agent or being provisioned; these block removal.
+        version:
+          anyOf:
+            - type: number
+              const: 1
+            - type: number
+              const: 2
+        versionUnavailable:
+          description: The version could not be read. `version` is omitted; do not assume Sprites 1.
+          type: boolean
+          const: true
         capacity:
           $ref: "#/components/schemas/SpriteCapacity"
         sprites:
@@ -19686,6 +19749,19 @@ components:
         - poolSize
       additionalProperties: false
       description: New maximum number of task Sprites.
+    SpriteVersion:
+      type: object
+      properties:
+        version:
+          anyOf:
+            - type: number
+              const: 1
+            - type: number
+              const: 2
+      required:
+        - version
+      additionalProperties: false
+      description: Protocol for new Sprite tasks and logins. Defaults to Sprites 1.
     TaskAssignees:
       type: object
       properties:

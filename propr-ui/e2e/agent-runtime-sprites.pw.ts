@@ -1,18 +1,35 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 const PREFIX = 'propr-a21b1d274add47ba-';
 
-async function mockApi(page: Page) {
+/** The Sprites version radio; its accessible name starts with its label. */
+function versionRadio(versions: Locator, version: 1 | 2) {
+  return versions.getByRole('radio', { name: new RegExp(`^Sprites ${version}(?!\\d)`) });
+}
+
+/** The radio for the version the instance currently uses, which carries the "in use" mark. */
+function inUseRadio(versions: Locator, version: 1 | 2) {
+  return versions.getByRole('radio', { name: new RegExp(`^Sprites ${version}\\s*in use`) });
+}
+
+async function mockApi(page: Page, { versionUnavailable = false } = {}) {
   const removals: unknown[] = [];
   const capacity = { poolSize: 2, maxPoolSize: 2, workerConcurrency: 2 };
+  let version = 1;
   let sprites = [
     { name: `${PREFIX}7f3c9e2a`, status: 'cold', createdAt: '2026-11-27T22:56:00.000Z' },
   ];
   await page.routeWebSocket('**/socket.io/**', socket => socket.close());
   await page.route('**/api/**', async route => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/admin/sprites/version' && route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON();
+      expect(body).toEqual({ version: version === 1 ? 2 : 1 });
+      version = body.version;
+      return route.fulfill({ json: { version } });
+    }
     if (pathname === '/api/admin/sprites/capacity' && route.request().method() === 'PUT') {
       capacity.poolSize = route.request().postDataJSON().poolSize;
       return route.fulfill({ json: capacity });
@@ -39,7 +56,8 @@ async function mockApi(page: Page) {
       '/api/instance/catalog': { agents: [], repositories: [] },
       '/api/notifications/config': { push: { configured: false, vapidPublicKey: null } },
       '/api/notifications/unread-count': { unreadCount: 0 },
-      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity },
+      '/api/admin/sprites': { configured: true, prefix: PREFIX, count: sprites.length, busy: 0, sprites, capacity,
+        ...(versionUnavailable ? { versionUnavailable: true } : { version }) },
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 503, json: { error: 'Unavailable in isolated UI fixture' } });
   });
@@ -92,4 +110,77 @@ test('Settings → Agent runtime shows capacity and saves a smaller task pool', 
   await expect(poolSize).toHaveValue('1');
   await section.getByRole('button', { name: 'Refresh' }).click();
   await expect(poolSize).toHaveValue('1');
+});
+
+test('Settings → Agent runtime saves the Sprites version without removing Sprites', async ({ page }) => {
+  const removals = await mockApi(page);
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  const versions = section.getByRole('group', { name: 'Sprites version' });
+  const save = section.getByRole('button', { name: 'Save version' });
+  await expect(versionRadio(versions, 1)).toBeChecked();
+  await expect(inUseRadio(versions, 1)).toHaveCount(1);
+  await expect(save).toBeDisabled();
+  await expect(versions.getByText(/as your Fly organization’s default says/)).toBeVisible();
+  await versionRadio(versions, 2).check();
+  await expect(inUseRadio(versions, 1)).toHaveCount(1);
+  await save.click();
+  await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
+  await page.reload();
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  await expect(versionRadio(versions, 2)).toBeChecked();
+  await expect(inUseRadio(versions, 2)).toHaveCount(1);
+  await expect(save).toBeDisabled();
+  await versionRadio(versions, 1).check();
+  await save.click();
+  await expect(section.getByText('Sprites 1 saved for new runs and logins.')).toBeVisible();
+  await section.getByRole('button', { name: 'Refresh' }).click();
+  await expect(section.getByText('Sprites 1 saved for new runs and logins.')).toHaveCount(0);
+  await expect(versions.getByRole('radio')).toHaveCount(2);
+  await expect(versionRadio(versions, 1)).toBeChecked();
+  await expect(section.getByRole('spinbutton', { name: 'Task pool size' })).toHaveValue('2');
+  expect(removals).toEqual([]);
+});
+
+test('An unreadable Sprites version does not hide inventory or suggest a default', async ({ page }) => {
+  const removals = await mockApi(page, { versionUnavailable: true });
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  await expect(section.getByRole('alert')).toHaveText('Could not read the Sprites version. Refresh to try again.');
+  await expect(section.getByRole('group', { name: 'Sprites version' })).toHaveCount(0);
+  await expect(section.getByRole('radio')).toHaveCount(0);
+  await expect(section.getByText(`${PREFIX}7f3c9e2a`)).toBeVisible();
+  await section.getByRole('button', { name: 'Remove all Sprites of this instance' }).click();
+  await expect(page.getByRole('dialog', { name: 'Remove 1 Sprite?' })).toBeVisible();
+  expect(removals).toEqual([]);
+});
+
+test('A failed Sprites version save keeps the draft for retry without changing the current version', async ({ page }) => {
+  const removals = await mockApi(page);
+  const error = 'Could not save the Sprites version. Try again.';
+  await page.route('**/api/admin/sprites/version', route => {
+    expect(route.request().method()).toBe('PUT');
+    expect(route.request().postDataJSON()).toEqual({ version: 2 });
+    return route.fulfill({ status: 503, json: { error, code: 'SPRITES_SETTINGS_UNAVAILABLE' } });
+  }, { times: 1 });
+  await page.goto('/settings?tab=maintenance');
+  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
+  const versions = section.getByRole('group', { name: 'Sprites version' });
+  const save = section.getByRole('button', { name: 'Save version' });
+  await versionRadio(versions, 2).check();
+  await save.click();
+  await expect(section.getByRole('alert')).toHaveText(error);
+  await expect(inUseRadio(versions, 1)).toHaveCount(1);
+  await expect(versionRadio(versions, 2)).toBeChecked();
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
+  await expect(inUseRadio(versions, 2)).toHaveCount(1);
+  await expect(inUseRadio(versions, 1)).toHaveCount(0);
+  await expect(section.getByRole('alert')).toHaveCount(0);
+  await expect(save).toBeDisabled();
+  expect(removals).toEqual([]);
 });
