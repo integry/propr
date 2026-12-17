@@ -10,7 +10,7 @@ const DOT_SETUP_DOCS = 'https://docs.propr.dev/docs/features/dot-agent#connect-a
 
 type SetupState = 'verified' | 'not_configured' | 'not_verified' | 'unknown';
 type DotSetupChecks = NonNullable<AgentHealthResult['dotSetupChecks']>;
-type CheckCopy = { label: string; next: string; description: ReactNode; verifiedText?: string; setupText?: string; notSeenText?: string; extra?: ReactNode };
+type CheckCopy = { label: string; next?: string; description: ReactNode; verifiedText?: string; setupText?: string; notSeenText?: string; extra?: ReactNode };
 type DisplayCheck = CheckCopy & { state: SetupState };
 const LEGACY_CHECKS: Array<CheckCopy & { key: keyof DotSetupChecks }> = [
   { key: 'mcpHttps', label: 'HTTPS MCP endpoint', next: 'enable HTTPS MCP',
@@ -76,7 +76,7 @@ function oauthPollingCheck(setup: AgentHealthResult['dotWorkerSetup'], lastCheck
   }
   return {
     label: 'Worker polling',
-    next: 'check for work in an open chat',
+    next: lastCheck ? undefined : 'check for work in an open chat',
     state, verifiedText: 'OAuth worker seen recently', setupText: 'Requires authorization',
     notSeenText: lastCheck ? 'No recent worker activity' : undefined,
     description: <>For a work check in this chat, say <code>start propr loop in foreground</code>. A scheduled watch without verified review-only support checks connectivity only. Recent OAuth activity does not prove this chat is still connected.</>,
@@ -109,7 +109,7 @@ function setupSummary(checks: DisplayCheck[], checking: boolean, hasResult: bool
   const verified = checks.filter(check => check.state === 'verified').length;
   const count = `${verified} of ${checks.length} verified`;
   const unfinished = checks.find(check => check.state === 'not_configured' || check.state === 'not_verified');
-  if (unfinished) return `${count}. Next: ${unfinished.next}.`;
+  if (unfinished) return unfinished.next ? `${count}. Next: ${unfinished.next}.` : count;
   if (verified === checks.length) return count;
   if (!hasResult && canRecheck) return count + '. Run a setup check.';
   return hasResult ? `${count}. Some steps could not be verified.` : `${count}. Checks are not available yet.`;

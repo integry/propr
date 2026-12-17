@@ -44,6 +44,15 @@ filter before leasing; the foreground flags alone do not exclude implementation
 work. If no eligible review is found, finish the check without claiming anything
 else. The same review-only filter also applies to an immediate one-off check.
 
+On a server advertising the 45-minute review claim window, waiting for the
+first claim holds the existing ProPR job/PR reservation and a worker slot for
+up to 45 minutes. After the first claim, the review has up to 30 minutes to
+finish. The worker lease still lasts only five minutes at a time and must be
+renewed during active work; a 30-minute watch is not a heartbeat schedule.
+The wait and review budgets are not guarantees: an early cancellation,
+failure, or refusal can end the job sooner. Use the task's recorded reason
+rather than elapsed time alone to determine what stopped it.
+
 Foreground checks require an executing chat. Leaving the chat open does not
 guarantee polling or make it a background schedule. In **Coding Agents → Dot
 worker setup**, **Last checked for work** shows the latest successful OAuth

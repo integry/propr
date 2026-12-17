@@ -81,7 +81,8 @@ describe('Dot worker OAuth setup', () => {
     const time = within(summary).getByText('Last checked for work: 3h ago');
     expect(time).toHaveAttribute('datetime', lastOAuthPollAt);
     expect(time).toHaveAttribute('title');
-    expect(within(summary).getByText(/^2 of 3 verified/)).toBeInTheDocument();
+    expect(within(summary).getByText('2 of 3 verified')).toBeInTheDocument();
+    expect(within(summary).queryByText(/Next: check for work/)).not.toBeInTheDocument();
     fireEvent.click(within(summary).getByText('Dot worker setup'));
     const [, , check] = screen.getAllByRole('listitem');
     expect(within(check).getByText('No recent worker activity')).toBeInTheDocument();
@@ -93,6 +94,7 @@ describe('Dot worker OAuth setup', () => {
     }} />);
     expect(container.querySelector('time')).toBeNull();
     expect(screen.getByText('No check for new work recorded in the last 7 days.')).toBeInTheDocument();
+    expect(within(summary).getByText('2 of 3 verified. Next: check for work in an open chat.')).toBeInTheDocument();
 
     rerender(<DotSetupGuide health={{
       ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'not_authorized', oauthPolling: 'not_seen', lastOAuthPollAt },
