@@ -5,13 +5,13 @@
  * `propr runner status` reports the stored identity and the live connection;
  * `propr runner install` writes a service definition that starts it at boot.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { probeRestrictedNetwork } from "../runner/egress.js";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { Command } from "commander";
 import {
-  DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_AGENT_IMAGE_PLATFORM, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
+  AGENT_RUNNER_ID_PATTERN, DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_AGENT_IMAGE_PLATFORM, RUNNER_ENROLMENT_TOKEN_PREFIX, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
   type RemoteRunnerEnrolmentResult, type RunnerImageProbe,
 } from "@propr/shared";
 import { ProcessRunnerBackend } from "../runner/processBackend.js";
@@ -33,6 +33,7 @@ import {
   runnerStatusPath,
   writePrivateFile,
   writeRunnerConfig,
+  writeRunnerKey,
   type RunnerJoinConfig,
   type RunnerKey,
 } from "../runner/joinConfig.js";
@@ -252,9 +253,19 @@ export async function probeJoinedAgentImage(
   return result;
 }
 
+/** The runner an enrolment token was issued for (`prre_<runner id>.<secret>`), or null. */
+function enrolmentTokenRunnerId(token: string): string | null {
+  if (!token.startsWith(RUNNER_ENROLMENT_TOKEN_PREFIX)) return null;
+  const body = token.slice(RUNNER_ENROLMENT_TOKEN_PREFIX.length);
+  const separator = body.indexOf(".");
+  const runnerId = separator > 0 ? body.slice(0, separator) : "";
+  return AGENT_RUNNER_ID_PATTERN.test(runnerId) ? runnerId : null;
+}
+
 /**
  * Enrols this machine on first use, or returns the stored identity when it
- * already joined the same instance. A token is needed only for the first join.
+ * already joined the same instance. A token is needed only for the first join;
+ * a token passed later enrols the machine again (see `reenrol`).
  */
 export async function joinInstance(input: {
   configDir: string;
@@ -273,6 +284,49 @@ export async function joinInstance(input: {
     writeRunnerConfig(input.configDir, config);
     input.log(config.restrictedNetwork ? "Restricted network enforced through the egress proxy." : "Restricted network unavailable. Restricted runs will be refused.");
   }
+  /**
+   * A token passed to a machine that already joined is a new enrolment: typically the old
+   * runner was revoked or removed and the operator added the machine again. Enrol with a fresh
+   * key first and replace the stored identity only once the instance accepts the token, so a
+   * stale or already-used token (for example one left in PROPR_RUNNER_TOKEN) keeps a working identity.
+   */
+  async function reenrol(existing: RunnerJoinConfig, token: string) {
+    const named = enrolmentTokenRunnerId(token);
+    const key = ephemeralRunnerKey();
+    let result: Awaited<ReturnType<typeof enrolRunner>>;
+    try {
+      result = await enrolRunner(existing.instanceUrl, token, key.publicKeyPem, input.fetchImpl);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (named === null || named === existing.runnerId) {
+        input.log(`Already joined ${existing.instanceUrl} as runner ${existing.runnerId}; the token was not accepted (${reason}), so this identity is kept.`);
+        return null;
+      }
+      throw new Error(`Could not enrol this machine as runner ${named}: ${reason}. Its stored identity (runner ${existing.runnerId}) is unchanged.`);
+    }
+    const archive = join(input.configDir, "replaced", `${existing.runnerId}-${Date.now()}`);
+    mkdirSync(archive, { recursive: true, mode: 0o700 });
+    for (const path of [runnerConfigPath(input.configDir), runnerKeyPath(input.configDir)]) {
+      if (existsSync(path)) renameSync(path, join(archive, basename(path)));
+    }
+    writeRunnerKey(input.configDir, key);
+    const config: RunnerJoinConfig = {
+      version: RUNNER_CONFIG_VERSION,
+      instanceUrl: existing.instanceUrl,
+      runnerId: result.runnerId,
+      hostKey: result.hostKey,
+      hostKeyFingerprint: result.hostKeyFingerprint,
+      instanceHash: instanceHashFromHostKey(result.hostKeyFingerprint),
+      publicKeyFingerprint: key.fingerprint,
+      enrolledAt: new Date().toISOString(),
+      ...(result.agentImage ? { agentImage: result.agentImage } : {}),
+    };
+    writeRunnerConfig(input.configDir, config);
+    input.log(`Enrolled as runner ${config.runnerId}, replacing runner ${existing.runnerId} (its identity was moved to ${archive}); pinned instance host key ${config.hostKeyFingerprint}`);
+    const probe = result.agentImage && input.probe ? await probeJoinedAgentImage(result.agentImage, input.probe, input.log) : undefined;
+    await checkNetwork(config);
+    return { config, key, enrolled: true, ...(probe ? { probe } : {}) };
+  }
   const existing = readRunnerConfig(input.configDir);
   if (input.ephemeral && existing) throw new Error("Ephemeral enrolment requires fresh state");
   const instanceUrl = input.instanceUrl ? normalizeInstanceUrl(input.instanceUrl) : undefined;
@@ -280,8 +334,11 @@ export async function joinInstance(input: {
     if (instanceUrl && instanceUrl !== existing.instanceUrl) {
       throw new Error(`This runner already joined ${existing.instanceUrl}. Use another --config-dir (or PROPR_RUNNER_HOME) to join ${instanceUrl}, or remove ${runnerConfigPath(input.configDir)} to leave.`);
     }
+    if (input.token) {
+      const replaced = await reenrol(existing, input.token);
+      if (replaced) return replaced;
+    }
     const { key } = loadJoinedRunner(input.configDir);
-    if (input.token) input.log(`Already joined ${existing.instanceUrl} as runner ${existing.runnerId}; the token is not needed and was not used.`);
     const probe = existing.agentImage && input.probe ? await probeJoinedAgentImage(existing.agentImage, input.probe, input.log) : undefined;
     await checkNetwork(existing);
     return { config: existing, key, enrolled: false, ...(probe ? { probe } : {}) };

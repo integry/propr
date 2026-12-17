@@ -80,6 +80,11 @@ export function ephemeralRunnerKey(): RunnerKey {
   return { privateKey, publicKeyPem: String(publicKey.export({ type: "spki", format: "pem" })), fingerprint: fingerprint(publicKey) };
 }
 
+/** Stores `key` as this runner's key (owner-only), replacing any key file there. */
+export function writeRunnerKey(configDir: string, key: RunnerKey): void {
+  writePrivateFile(runnerKeyPath(configDir), String(key.privateKey.export({ type: "pkcs8", format: "pem" })));
+}
+
 /** Loads the runner key, creating it on first use. A key file others can read has its permissions narrowed. */
 export function loadOrCreateRunnerKey(configDir: string): RunnerKey & { created: boolean } {
   const path = runnerKeyPath(configDir);

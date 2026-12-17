@@ -8,7 +8,7 @@ import { ApiClient } from "../api/client.js";
 import type { ConfigManager } from "../config/index.js";
 import { createRunnerCommand } from "./runnerCommands.js";
 import {
-  RUNNER_LIST_HEADERS, addRunnerAdminCommands, buildProviderRunnerRequest, buildRunnerRate, coerceSettingValue, formatRunnerRow, formatRunnerTable,
+  RUNNER_LIST_HEADERS, addRunnerAdminCommands, buildProviderRunnerRequest, buildRemoteRunnerRequest, runnerIdFromName, buildRunnerRate, coerceSettingValue, formatRunnerRow, formatRunnerTable,
   buildProviderSettingsRequest, parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke,
   runRunnerSet, runRunnerToken, type RunnerSetOptions,
 } from "./runnerAdminCommands.js";
@@ -196,7 +196,7 @@ test("runner add prints the join command, the SSH command and the token's expiry
   const { code, out } = await capture(() => runRunnerAdd("build-box", { label: ["linux", "gpu"], expiresIn: "3600", ssh: "ci@build-box" }, deps()));
   assert.equal(code, 0);
   assert.deepEqual(requests.map(r => [`${r.method} ${r.url}`, r.body]), [
-    ["POST /api/admin/runners/remote", { name: "build-box", labels: ["linux", "gpu"], expiresInSeconds: 3600, sshTarget: "ci@build-box" }],
+    ["POST /api/admin/runners/remote", { name: "build-box", id: "build-box", labels: ["linux", "gpu"], expiresInSeconds: 3600, sshTarget: "ci@build-box" }],
   ]);
   const text = out.join("\n");
   assert.match(text, /Runner build-box added\. Its one-time join token expires at 2026-12-13T13:00:00\.000Z\./);
@@ -234,6 +234,18 @@ test("runner token without a configured instance URL prints the bare token; an e
   result = await capture(() => runRunnerToken("missing", {}, deps()));
   assert.equal(result.code, 1);
   assert.match(result.err[0], /No runner missing/);
+});
+
+test("runner add derives the runner id from the name, as --id's help says, unless --id is given", () => {
+  assert.equal(buildRemoteRunnerRequest("suse2", {}).id, "suse2");
+  assert.equal(buildRemoteRunnerRequest("My Mac Mini", {}).id, "my-mac-mini");
+  assert.equal(buildRemoteRunnerRequest("2nd box!", {}).id, "nd-box");
+  assert.equal(buildRemoteRunnerRequest("a".repeat(40), {}).id, "a".repeat(32));
+  assert.equal(buildRemoteRunnerRequest("suse2", { id: "other" }).id, "other");
+  // Nothing usable, or a built-in id: the instance picks one.
+  assert.equal(buildRemoteRunnerRequest("123", {}).id, undefined);
+  assert.equal(buildRemoteRunnerRequest("docker", {}).id, undefined);
+  assert.equal(runnerIdFromName("Build Box"), "build-box");
 });
 
 test("runner add rejects provider-only flags without --provider and needs a name", async () => {

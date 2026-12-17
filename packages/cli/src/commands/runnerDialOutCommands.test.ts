@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Duplex, PassThrough } from "node:stream";
@@ -67,6 +67,46 @@ test("`propr runner join` takes the instance URL and token from the environment 
   writePrivateFile(runnerStatusPath(configDir), JSON.stringify({ pid: process.pid, state: "connected", since: Date.now(), failures: 0 }));
   assert.equal(readRunnerStatus(configDir).process.running, true);
   assert.equal(readRunnerStatus(configDir).connection?.state, "connected");
+});
+
+test("a new token re-enrols a machine whose runner was revoked, and a stale token keeps the identity", async t => {
+  const configDir = mkdtempSync(join(tmpdir(), "propr-runner-rejoin-"));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const lines: string[] = [];
+  const log = (line: string) => lines.push(line);
+  const enrol = (runnerId: string) => (async () => Response.json({ runnerId, hostKey, hostKeyFingerprint: "SHA256:host" })) as typeof fetch;
+  const refuse = (async () => Response.json({ error: "The enrolment token is invalid or has already been used" }, { status: 401 })) as typeof fetch;
+  await joinInstance({ configDir, instanceUrl: "https://propr.example.com", token: "prre_old-box.secret", log, fetchImpl: enrol("old-box") });
+  const oldKey = readFileSync(runnerKeyPath(configDir), "utf8");
+
+  // A stale or used token for the same runner keeps the stored identity.
+  const kept = await joinInstance({ configDir, token: "prre_old-box.used", log, fetchImpl: refuse });
+  assert.equal(kept.enrolled, false);
+  assert.equal(readRunnerConfig(configDir)?.runnerId, "old-box");
+  assert.match(lines.at(-1)!, /token was not accepted \(Enrolment refused \(HTTP 401\).*\), so this identity is kept/);
+
+  // A refused token for another runner fails and leaves the identity alone.
+  await assert.rejects(joinInstance({ configDir, token: "prre_new-box.bad", log, fetchImpl: refuse }), /Could not enrol this machine as runner new-box: .*unchanged/);
+  assert.equal(readRunnerConfig(configDir)?.runnerId, "old-box");
+  assert.equal(readFileSync(runnerKeyPath(configDir), "utf8"), oldKey);
+
+  // A valid token re-enrols with a fresh key and sets the old identity aside.
+  const calls: Array<{ url: string; body: { token: string; publicKey: string } }> = [];
+  const fresh = await joinInstance({ configDir, token: "prre_new-box.secret", log, fetchImpl: (async (url: string | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+    return Response.json({ runnerId: "new-box", hostKey, hostKeyFingerprint: "SHA256:host" });
+  }) as typeof fetch });
+  assert.equal(fresh.enrolled, true);
+  assert.equal(calls[0].url, "https://propr.example.com/api/runners/enrol");
+  assert.equal(readRunnerConfig(configDir)?.runnerId, "new-box");
+  assert.notEqual(readFileSync(runnerKeyPath(configDir), "utf8"), oldKey);
+  assert.equal(statSync(runnerKeyPath(configDir)).mode & 0o777, 0o600);
+  assert.match(lines.at(-1)!, /Enrolled as runner new-box, replacing runner old-box/);
+  const archived = readdirSync(join(configDir, "replaced"));
+  assert.equal(archived.length, 1);
+  assert.match(archived[0], /^old-box-\d+$/);
+  assert.deepEqual(readdirSync(join(configDir, "replaced", archived[0])).sort(), ["config.json", "runner-key.pem"]);
+  assert.equal(readFileSync(join(configDir, "replaced", archived[0], "runner-key.pem"), "utf8"), oldKey);
 });
 
 test("join records the socket probe per runner and a failed recheck clears support", async t => {

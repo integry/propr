@@ -249,13 +249,24 @@ export function buildProviderRunnerRequest(name: string | undefined, options: Ru
 }
 
 /** The request body of `propr runner add <name>`. */
+/**
+ * The runner id `--id` defaults to: the name in lowercase with other characters turned into
+ * hyphens, starting with a letter and at most 32 characters. Undefined when nothing usable is
+ * left (or it is a built-in id), so the instance picks one.
+ */
+export function runnerIdFromName(name: string): string | undefined {
+  const id = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+/, "").slice(0, 32).replace(/-+$/, "");
+  return AGENT_RUNNER_ID_PATTERN.test(id) && !isBuiltInAgentRunnerId(id) ? id : undefined;
+}
+
 export function buildRemoteRunnerRequest(name: string | undefined, options: RunnerAddOptions): AddRemoteRunnerRequest {
   const misplaced = PROVIDER_ONLY.filter(key => given(options[key]));
   if (misplaced.length) throw new RunnerUsageError(`${misplaced.map(key => FLAG[key]).join(", ")} only apply with --provider <plugin>/<provider>`);
   if (!name?.trim()) throw new RunnerUsageError("a remote runner needs a name: propr runner add <name>");
+  const id = options.id ?? runnerIdFromName(name);
   return {
     name: name.trim(),
-    ...(options.id ? { id: options.id } : {}),
+    ...(id ? { id } : {}),
     ...(options.label?.length ? { labels: options.label } : {}),
     ...(options.expiresIn !== undefined ? { expiresInSeconds: parseInteger(options.expiresIn, "--expires-in", 1) } : {}),
     ...(options.ssh ? { sshTarget: options.ssh } : {}),
