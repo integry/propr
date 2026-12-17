@@ -5,6 +5,9 @@
  * `AgentRunSpec` the renderer reads, so core's spec is passed as is.
  */
 
+import { claudeCodeConnectorEnvironment } from './claudeCodeConnectors.js';
+import type { AgentType } from './modelDefinitions.js';
+
 /**
  * Inner launcher (`$0` of the clone workspace transport wrapper) of a run
  * without the repository setup wrapper. Nothing trusted between that wrapper
@@ -78,7 +81,7 @@ export interface DockerRunWorkspaceClone {
 
 /** What {@link renderDockerRunArgs} reads of an agent run spec. */
 export interface DockerRenderableRunSpec {
-    profile: { image: string };
+    profile: { image: string; agentType?: AgentType };
     name: string;
     args: string[];
     entrypoint?: string;
@@ -130,10 +133,11 @@ export function renderDockerMountArgs(mount: DockerRunMount): string[] {
 }
 
 /** Mounts, variables and env files in the order the provider declared them. */
-function renderOrderedContainerOptions(spec: DockerRenderableRunSpec): string[] {
+function renderOrderedContainerOptions(spec: DockerRenderableRunSpec, fixedEnv: Readonly<Record<string, string>>): string[] {
     const entries: Array<{ order: number; args: string[] }> = [
         ...spec.mounts.map(mount => ({ order: mount.order, args: renderDockerMountArgs(mount) })),
-        ...spec.env.map(variable => ({ order: variable.order, args: renderDockerEnvArgs([variable]) })),
+        ...spec.env.filter(variable => !Object.hasOwn(fixedEnv, variable.name))
+            .map(variable => ({ order: variable.order, args: renderDockerEnvArgs([variable]) })),
         ...spec.envFiles.map(file => ({ order: file.order, args: ['--env-file', file.path] })),
     ];
     return entries.sort((a, b) => a.order - b.order).flatMap(entry => entry.args);
@@ -178,6 +182,7 @@ export function renderAgentEntrypoint(spec: DockerRenderableRunSpec): { entrypoi
 export function renderDockerRunArgs(spec: DockerRenderableRunSpec): string[] {
     const { security, repoSetup } = spec;
     const { entrypoint, wrapperArgs } = renderAgentEntrypoint(spec);
+    const fixedEnv = claudeCodeConnectorEnvironment(spec.profile.agentType);
     return [
         'run',
         ...(spec.pull ? [`--pull=${spec.pull}`] : []),
@@ -195,7 +200,10 @@ export function renderDockerRunArgs(spec: DockerRenderableRunSpec): string[] {
         ...(spec.user ? ['--user', spec.user] : []),
         ...(security.readOnlyRootFilesystem ? ['--read-only'] : []),
         ...security.capDrop.map(capability => `--cap-drop=${capability}`),
-        ...renderOrderedContainerOptions(spec),
+        ...renderOrderedContainerOptions(spec, fixedEnv),
+        // Trusted provider policy is explicit and takes precedence over the
+        // image, an env file, inherited names and provider/task environment.
+        ...renderDockerEnvArgs(Object.entries(fixedEnv).map(([name, value]) => ({ name, value }))),
         ...(spec.workspace.mode === 'none' ? [] : ['-w', spec.workdir]),
         ...(entrypoint ? ['--entrypoint', entrypoint] : []),
         spec.profile.image,

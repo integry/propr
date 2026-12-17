@@ -81,7 +81,7 @@ export interface FlyLoginOptions {
  * input through the Machines exec API; Machines have no interactive console
  * over the public API.
  */
-export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories' | 'files' | 'timeLimitMs'>): string {
+export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories' | 'files' | 'timeLimitMs'> & Partial<Pick<RemoteLoginRequest, 'agentType'>>): string {
     const { commandSeconds, collectSeconds } = flyLoginLimits(request);
     const directories = request.directories.map(assertRemoteLoginPath);
     // Uploaded files arrive root-owned with the Machine; hand them and the directories Fly created for them to the agent user.

@@ -1,3 +1,4 @@
+import { claudeCodeConnectorEnvironment } from '@propr/shared';
 import type { AgentType } from '../types.js';
 
 /**
@@ -114,12 +115,14 @@ export function assertRemoteLoginPath(value: string): string {
 /** POSIX single-quoting for a shell word. */
 export const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
-/** `env` assignments for the login CLI: a fixed agent-user baseline plus the provider's login environment. */
-export function remoteLoginEnvironment(request: Pick<RemoteLoginRequest, 'environment'>, path: string): string[] {
+type LoginEnvironmentRequest = Pick<RemoteLoginRequest, 'environment'> & Partial<Pick<RemoteLoginRequest, 'agentType'>>;
+
+/** `env` assignments for the login CLI: its fixed baseline and trusted provider policy win. */
+export function remoteLoginEnvironment(request: LoginEnvironmentRequest, path: string): string[] {
     const fixed: Record<string, string> = {
         HOME: REMOTE_LOGIN_HOME, USER: 'node', LOGNAME: 'node', PATH: path, TERM: 'xterm-256color', LANG: 'C.UTF-8',
     };
-    const entries = Object.entries({ ...request.environment, ...fixed });
+    const entries = Object.entries({ ...request.environment, ...fixed, ...claudeCodeConnectorEnvironment(request.agentType) });
     for (const [name] of entries) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`Invalid login environment variable ${name}`);
     }

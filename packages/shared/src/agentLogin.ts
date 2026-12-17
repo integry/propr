@@ -1,6 +1,7 @@
 import type { AgentType } from './modelDefinitions.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './antigravityKeyringLogin.js';
 import { isPiKeyOnlyProvider } from './piProviders.js';
+import { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from './claudeCodeConnectors.js';
 
 /**
  * Portable prefix used for credential directories created by ProPR.
@@ -107,13 +108,16 @@ export const AGENT_LOGIN_DESCRIPTORS = {
   claude: {
     type: 'claude',
     containerConfigPath: '/home/node/.claude',
-    command: ['claude', 'auth', 'login'],
+    // Use the root option before the auth subcommand. The pinned CLI loads
+    // inline settings before auth dispatch; an env-only denial is insufficient.
+    command: ['claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, 'auth', 'login'],
     // Claude Code 2.1+ prints a compacted `oauth/authorize?<scopes><challenge>`
     // sign-in link by default; ask for the full URL (client_id, redirect_uri,
     // code_challenge and state) so the link in the session output is the one
     // the CLI's own OAuth flow is waiting on, on every runtime.
     environment: {
       CLAUDE_CODE_FULL_SIGN_IN_LINK: '1',
+      ...claudeCodeConnectorEnvironment('claude'),
     },
   },
   codex: {

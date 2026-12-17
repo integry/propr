@@ -6,7 +6,7 @@ import { agentOwnsGit, buildAgentGitCredentialArgs, buildAgentGitMountArgs } fro
  * it to the `docker run` arguments.
  */
 
-import { currentClaudeModel } from '@propr/shared';
+import { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, currentClaudeModel } from '@propr/shared';
 import logger from '../../../utils/logger.js';
 import type { AgentConfig, AgentToolPolicy } from '../../types.js';
 import { claudeToolPolicyArgs } from '../../agentToolPolicy.js';
@@ -189,10 +189,11 @@ function buildBaseRunSpec(options: {
     addEnvironmentVariables(builder, options.environmentSources, true);
     for (const name of options.policyEnvNames) builder.env(name);
     builder.dockerOptions(buildAgentGitCredentialArgs(), 'credential');
+    Object.entries(claudeCodeConnectorEnvironment('claude')).forEach(([name, value]) => builder.env(name, value));
     // Goal sessions keep stdin open as a stream-json control channel, so
     // `/goal` and later steering arrive as real user messages.
     return builder.command(
-        'claude', '-p', ...(goal ? ['--input-format', 'stream-json'] : ['-']),
+        'claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, '-p', ...(goal ? ['--input-format', 'stream-json'] : ['-']),
         ...(goal ? [] : ['--no-session-persistence']),
         ...(goal && resumeSessionId ? ['--resume', resumeSessionId] : []),
         ...(goal && !resumeSessionId && sessionId ? ['--session-id', sessionId] : []),

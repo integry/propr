@@ -285,7 +285,7 @@ describe('interactive login on a remote runtime (no Docker socket)', () => {
     const running = await until(manager, 'remote-1', session => session.status === 'running');
     assert.match(running.output, /No local Docker daemon: running the claude login on Sprites/);
     assert.match(running.output, /Visit https:\/\/example.test\/device/);
-    assert.deepEqual(calls.requests[0].command, ['claude', 'auth', 'login']);
+    assert.deepEqual(calls.requests[0].command, ['claude', '--settings', '{"disableClaudeAiConnectors":true}', 'auth', 'login']);
     assert.deepEqual(calls.requests[0].directories, ['/home/node/.claude']);
     manager.write('remote-1', 'alice', 'code\r');
     const done = await until(manager, 'remote-1', session => session.status !== 'running');
