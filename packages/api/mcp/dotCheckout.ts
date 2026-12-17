@@ -8,11 +8,19 @@ import { authenticateDotWorker } from './dotWorker.js';
 type CheckoutQueue = Pick<DotAgentQueue, 'checkoutPin'>;
 type CheckoutStore = Pick<DotCheckoutStore, 'worktree'>;
 interface CheckoutDependencies {
-  authenticate: typeof authenticateDotWorker;
+  authenticate: DotCheckoutAuthenticate;
   monitored(repository: string): Promise<boolean>;
   queue: CheckoutQueue;
   store: CheckoutStore;
 }
+export interface DotCheckoutWorker {
+  id: string;
+  /** Absent only for the dedicated OAuth worker grant; monitored policy is checked below. */
+  repositories?: readonly string[];
+  /** A long-lived stream must not keep reading after the OAuth grant is invalidated. */
+  current?: () => Promise<boolean>;
+}
+type DotCheckoutAuthenticate = (bearer: string) => DotCheckoutWorker | undefined | Promise<DotCheckoutWorker | undefined>;
 interface CheckoutRequest { bearer: string; id: string; repository: string; lease: string }
 const DOWNLOAD_LIMIT_MS = 30_000;
 
@@ -28,29 +36,30 @@ function requestPin(req: Request): CheckoutRequest | null {
 }
 
 /** This binary side channel never sends broker tokens, local paths or content through MCP. */
-export function createDotCheckoutHandler(db: Knex, deps: CheckoutDependencies = {
-  authenticate: authenticateDotWorker,
-  monitored: async repo => (await loadMonitoredReposRaw({ fresh: true }))
-    .some(config => config.enabled && config.name.toLowerCase() === repo),
-  queue: new DotAgentQueue(db),
-  store: new DotCheckoutStore(),
-}): RequestHandler {
+export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, authenticate: DotCheckoutAuthenticate = authenticateDotWorker): RequestHandler {
+  const { queue, store, monitored, authenticate: authorize } = deps ?? {
+    authenticate,
+    monitored: async (repo: string) => (await loadMonitoredReposRaw({ fresh: true }))
+      .some(config => config.enabled && config.name.toLowerCase() === repo),
+    queue: new DotAgentQueue(db),
+    store: new DotCheckoutStore(),
+  };
   const active = new Set<string>();
 
-  async function sendCheckout(request: CheckoutRequest, worker: string, res: Response): Promise<void> {
+  async function sendCheckout(request: CheckoutRequest, worker: DotCheckoutWorker, res: Response): Promise<void> {
     const disconnect = new AbortController();
     const close = () => disconnect.abort();
     res.once('close', close);
     const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(DOWNLOAD_LIMIT_MS)]);
-    const readPin = async () => await deps.monitored(request.repository)
-      ? deps.queue.checkoutPin(request.repository, worker, request.id, request.lease) : null;
+    const readPin = async () => (!worker.current || await worker.current()) && await monitored(request.repository)
+      ? queue.checkoutPin(request.repository, worker.id, request.id, request.lease) : null;
     try {
       const pin = await readPin();
-      const worktree = pin && await deps.store.worktree(pin, signal);
+      const worktree = pin && await store.worktree(pin, signal);
       if (!pin || !worktree) { res.status(404).end(); return; }
       const tar = await makeDotCheckoutTar(worktree, pin.baseSha, signal);
       // Recheck the live lease, repository policy and HEAD after reading before writing any bytes.
-      if (!(await readPin()) || !(await deps.store.worktree(pin, signal))) { res.status(404).end(); return; }
+      if (!(await readPin()) || !(await store.worktree(pin, signal))) { res.status(404).end(); return; }
       signal.throwIfAborted();
       res.set({ 'Content-Type': 'application/x-tar', 'Content-Length': String(tar.size),
         'Content-Disposition': 'attachment; filename="checkout.tar"', 'X-ProPR-Dot-Commit': pin.baseSha });
@@ -76,12 +85,14 @@ export function createDotCheckoutHandler(db: Knex, deps: CheckoutDependencies = 
   return async (req, res) => {
     res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
     const request = requestPin(req);
-    const worker = request && deps.authenticate(request.bearer);
+    let worker: DotCheckoutWorker | undefined;
+    try { if (request) worker = await authorize(request.bearer); }
+    catch { /* A missing or no-longer-valid access token is not authorized. */ }
     if (!request || !worker) { res.status(401).end(); return; }
-    if (!worker.repositories.includes(request.repository)) { res.status(404).end(); return; }
+    if (worker.repositories && !worker.repositories.includes(request.repository)) { res.status(404).end(); return; }
     if (active.size >= 2 || active.has(request.id)) { res.set('Retry-After', '3').status(429).end(); return; }
     active.add(request.id);
-    try { await sendCheckout(request, worker.id, res); }
+    try { await sendCheckout(request, worker, res); }
     finally { active.delete(request.id); }
   };
 }

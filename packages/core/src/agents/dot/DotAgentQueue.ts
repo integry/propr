@@ -249,12 +249,21 @@ export class DotAgentQueue {
     }
 
     async claim(repository: string, holder: string, includePlanning = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
+        return this.claimFrom([repository], holder, includePlanning, includeMergeConflicts);
+    }
+
+    /** One oldest work item among the exact monitored repositories supplied by the control plane. */
+    async claimFrom(repositories: readonly string[], holder: string, includePlanning = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
         checkHolder(holder);
-        const scope = repositoryKey(repository);
+        if (!repositories.length) return null;
+        const scope = repositories.map(repositoryKey);
         const now = this.now();
         const lease = randomBytes(32).toString('hex');
-        const candidate = this.db<WorkRow>(TABLE).select('id').where({ repository: scope })
-            .where('work_expires_at', '>', now).andWhere(q => {
+        const candidate = this.db<WorkRow>(TABLE).select('id');
+        if (scope.length === 1) candidate.where({ repository: scope[0] });
+        // One bound JSON parameter avoids SQLite variable-count limits on large instances.
+        else candidate.whereRaw('repository IN (SELECT value FROM json_each(?))', [JSON.stringify(scope)]);
+        candidate.where('work_expires_at', '>', now).andWhere(q => {
                 q.where('state', 'pending').orWhere(q => q.where('state', 'leased').where('lease_expires_at', '<=', now));
             }).orderBy('enqueued_at', 'asc').orderBy('id', 'asc').limit(1);
         if (!includePlanning) candidate.whereNot('kind', 'plan');

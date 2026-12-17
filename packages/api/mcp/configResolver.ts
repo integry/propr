@@ -13,7 +13,7 @@ const MCP_ENCRYPTION_CONTEXT = 'propr:mcp:v1';
 const CACHE_TTL_MS = 5_000;
 
 type DotMcpEndpoint = Pick<McpConfig, 'instanceId' | 'resource'>;
-export type DotMcpSetup = { status: 'verified'; endpoint: DotMcpEndpoint } | { status: 'not_configured' | 'unknown' };
+export type DotMcpSetup = { status: 'verified'; endpoint: DotMcpEndpoint; config?: McpConfig } | { status: 'not_configured' | 'unknown' };
 
 export interface McpAdminSettings {
   enabled: boolean;
@@ -56,6 +56,7 @@ let _cachedEnabled = false;
 let _cachedScopeCeiling: McpScope[] | undefined = undefined;
 let _tunnelSetupError: string | undefined = undefined;
 let _resolvedDotEndpoint: DotMcpEndpoint | undefined = undefined;
+let _resolvedDotConfig: McpConfig | undefined;
 
 // Only drop the resolved config, forcing the next resolve to re-read. The
 // derived values below stay at their last resolved state: the synchronous
@@ -68,6 +69,7 @@ export function invalidateMcpConfigCache(): void {
   _cachedConfig = undefined;
   _cacheTimestamp = 0;
   _resolvedDotEndpoint = undefined;
+  _resolvedDotConfig = undefined;
 }
 
 /** Synchronous reads for middleware and CORS setup. Reflects last resolved state. */
@@ -85,6 +87,7 @@ function cacheResolved(config: McpConfig | null, now: number, origin?: string): 
   _cachedEnabled = config !== null;
   _cachedScopeCeiling = config?.scopeCeiling;
   _resolvedDotEndpoint = config ? { instanceId: config.instanceId, resource: config.resource } : undefined;
+  _resolvedDotConfig = config ?? undefined;
   return config;
 }
 
@@ -235,6 +238,7 @@ async function resolveForcedHostedTunnelMcpConfig(database: Knex, env: NodeJS.Pr
   _cachedEnabled = true;
   _cachedScopeCeiling = config.scopeCeiling;
   _resolvedDotEndpoint = { instanceId: config.instanceId, resource: config.resource };
+  _resolvedDotConfig = config;
   return config;
 }
 
@@ -349,7 +353,7 @@ export async function resolveMcpStatus(database: Knex = db, env: NodeJS.ProcessE
   };
 }
 
-async function readTunnelDotMcpSetup(database: Knex, env: NodeJS.ProcessEnv): Promise<DotMcpSetup> {
+async function readTunnelDotMcpSetup(database: Knex, env: NodeJS.ProcessEnv, withConfig: boolean): Promise<DotMcpSetup> {
   if (env.MCP_ENABLED !== 'true' && !(await loadMcpAdminSettings(database)).connectEnabled) return { status: 'not_configured' };
   // Resolving this config itself can mint a tunnel key. Use only the public
   // identity already validated by the normal MCP bootstrap/request path.
@@ -357,19 +361,19 @@ async function readTunnelDotMcpSetup(database: Knex, env: NodeJS.ProcessEnv): Pr
   const origin = new URL(declared.MCP_PUBLIC_ORIGIN || 'invalid').origin;
   const endpoint = _resolvedDotEndpoint;
   if (endpoint && endpoint.resource === `${origin}/api/mcp` && endpoint.instanceId === declared.MCP_INSTANCE_ID) {
-    return { status: 'verified', endpoint };
+    return { status: 'verified', endpoint, ...(withConfig && _resolvedDotConfig && { config: _resolvedDotConfig }) };
   }
   return { status: 'unknown' };
 }
 
 /** Read configured HTTPS setup without a request/forwarded header, active probe, or key initialization. */
-export async function readDotMcpSetup(database: Knex = db, env: NodeJS.ProcessEnv = process.env): Promise<DotMcpSetup> {
+export async function readDotMcpSetup(database: Knex = db, env: NodeJS.ProcessEnv = process.env, withConfig = false): Promise<DotMcpSetup> {
   if (isDemoMode() || env.MCP_ENABLED === 'false') return { status: 'not_configured' };
   try {
-    if (isHostedTunnelMode(env)) return await readTunnelDotMcpSetup(database, env);
+    if (isHostedTunnelMode(env)) return await readTunnelDotMcpSetup(database, env, withConfig);
     if (env.MCP_ENABLED === 'true') {
       const config = loadMcpConfig(env);
-      return config ? { status: 'verified', endpoint: { instanceId: config.instanceId, resource: config.resource } } : { status: 'unknown' };
+      return config ? { status: 'verified', endpoint: { instanceId: config.instanceId, resource: config.resource }, ...(withConfig && { config }) } : { status: 'unknown' };
     }
     const admin = await loadMcpAdminSettings(database);
     if (!admin.enabled) return { status: 'not_configured' };
@@ -378,7 +382,9 @@ export async function readDotMcpSetup(database: Knex = db, env: NodeJS.ProcessEn
     const instanceId = env.MCP_INSTANCE_ID || admin.instanceId;
     if (!origin || !key || !instanceId || !/^[a-zA-Z0-9_-]{8,128}$/.test(instanceId)) return { status: 'unknown' };
     if (admin.keyCheckValue && admin.keyCheckValue !== deriveKeyCheckValue(key)) return { status: 'unknown' };
-    return { status: 'verified', endpoint: { instanceId, resource: `${origin}/api/mcp` } };
+    const endpoint = { instanceId, resource: `${origin}/api/mcp` };
+    const config: McpConfig = { ...endpoint, origin, encryptionKey: key, scopeCeiling: admin.scopeCeiling };
+    return { status: 'verified', endpoint, ...(withConfig && { config }) };
   } catch {
     return { status: 'unknown' };
   }

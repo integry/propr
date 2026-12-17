@@ -7,6 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { getActiveRunCostGuard } from '../../budget/runCostGuard.js';
 import { loadInstanceNetworkPolicy } from '../../config/configManagerAgentNetwork.js';
 import { hasConfiguredDotWorkerRepository } from '../../config/configManagerAgents.js';
+import { hasActiveDotOAuthRegistration } from '../dot/dotOAuthRegistration.js';
+import { loadMonitoredReposRaw } from '../../config/configManager.js';
 import { db } from '../../db/connection.js';
 import { closeAbortRedis, createAbortRedis, plannerAbortSignalKeyForTask, readTaskStopRequest } from '../../claude/docker/dockerAbortController.js';
 import { resolveAgentRunNetworkPolicy } from '../../network/egressExecution.js';
@@ -73,7 +75,7 @@ function snapshotPlanForDot(input: DotPlanInput, prompt: string, credential: str
 
 interface DotAgentDependencies {
     queue: Pick<DotAgentQueue, 'enqueue' | 'read' | 'cancel'>;
-    workerConfigured(repository: string): boolean;
+    workerConfigured(repository: string): boolean | Promise<boolean>;
     now(): number;
     checkout?: Pick<DotCheckoutStore, 'publish' | 'remove'>;
     stopCheck?: (taskId?: string) => DotStopCheck;
@@ -81,8 +83,11 @@ interface DotAgentDependencies {
     wait(signal?: AbortSignal): Promise<void>;
 }
 
-function configured(repository: string): boolean {
-    return readDotWorkerConfig().some(worker => worker.repositories.includes(repository));
+async function configured(repository: string): Promise<boolean> {
+    if (readDotWorkerConfig().some(worker => worker.repositories.includes(repository))) return true;
+    if (!await hasActiveDotOAuthRegistration()) return false;
+    return (await loadMonitoredReposRaw({ fresh: true }))
+        .some(repo => repo.enabled && repo.name.toLowerCase() === repository);
 }
 
 type WorkRequest = Omit<DotAgentWork, 'model' | 'id' | 'expiresAt' | 'dotSubagentDefaults'>;
@@ -125,7 +130,7 @@ export class DotAgent implements Agent {
 
     private async dispatch(request: WorkRequest, model: string, stop: DotStopCheck,
         { timeout = DEFAULT_TIMEOUT_MS, checkoutPath }: { timeout?: number; checkoutPath?: string } = {}): Promise<DotAgentWorkState> {
-        if (!this.config.enabled || !this.dependencies.workerConfigured(request.repository)) {
+        if (!this.config.enabled || !await this.dependencies.workerConfigured(request.repository)) {
             throw new Error('No Dot worker is configured for this repository.');
         }
         const dotSubagentDefaults = normalizeDotSubagentDefaults(this.config.dotSubagentDefaults);

@@ -350,7 +350,7 @@ export function buildOpenApiDocument(routes: RegisteredRoute[] = listRegisteredR
           description: 'A GitHub token (when `ENABLE_BEARER_AUTH` is not `false`) or a desktop/CLI instance token (`propr_it_…`).',
         },
         extensionBearer: { type: 'http', scheme: 'bearer', description: 'Ephemeral, run-scoped extension gateway token. Not a GitHub, Connect or MCP OAuth grant.' },
-        dotWorkerBearer: { type: 'http', scheme: 'bearer', description: 'A dedicated registered ProPR Dot worker bearer. Browser, GitHub, instance and MCP OAuth credentials do not authorize a Dot checkout.' },
+        dotWorkerBearer: { type: 'http', scheme: 'bearer', description: 'A Dot worker OAuth access token with dedicated /api/mcp/dot audience and dot-worker scope, or a legacy registered worker bearer. Browser, GitHub, instance and ordinary MCP credentials do not authorize Dot checkout.' },
         mcpOAuth: {
           type: 'oauth2',
           description: 'OAuth 2.1 access token issued to MCP clients by `/authorize` and `/token` (PKCE, public clients). Every token carries `read`, which is all `/api/mcp` itself requires; each MCP tool then checks its own scope, as listed in the MCP guide (docs/features/mcp).',

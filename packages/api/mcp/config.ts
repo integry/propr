@@ -3,6 +3,18 @@ import { redactDetails, redactSecrets, type McpErrorEnvelope, type McpErrorStage
 export const MCP_SCOPES = ['read', 'plan', 'publish', 'execute', 'review', 'merge', 'deploy', 'manage'] as const;
 export type McpScope = typeof MCP_SCOPES[number];
 
+/** A separate protected resource. This is deliberately not an ordinary MCP scope. */
+export const DOT_WORKER_MCP_PATH = '/api/mcp/dot';
+export const DOT_WORKER_RESOURCE_METADATA_PATH = '/.well-known/oauth-protected-resource/api/mcp/dot';
+export const DOT_WORKER_SCOPE = 'dot-worker' as const;
+export type DotWorkerScope = typeof DOT_WORKER_SCOPE;
+
+export function dotWorkerResource(origin: string): string { return `${origin}${DOT_WORKER_MCP_PATH}`; }
+export function dotWorkerPolicyEnabled(config: Pick<McpConfig, 'scopeCeiling'>): boolean {
+  return config.scopeCeiling === undefined || config.scopeCeiling.includes('execute');
+}
+
+
 export interface McpConfig {
   origin: string;
   resource: string;

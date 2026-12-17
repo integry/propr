@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 387
-    documented: 147
-    undocumented: 240
+    total: 391
+    documented: 149
+    undocumented: 242
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -109,6 +109,31 @@ paths:
       responses:
         "200":
           description: RFC 9728 metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "404":
+          description: MCP is disabled on this instance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-legacy-error: true
+  /.well-known/oauth-protected-resource/api/mcp/dot:
+    get:
+      operationId: getDotWorkerProtectedResourceMetadata
+      summary: Discover the separate Dot worker OAuth resource
+      description: RFC 9728 metadata for the dedicated Dot worker endpoint. ProPR reuses the same OAuth issuer with an explicitly approved dot-worker scope and exact worker audience.
+      tags:
+        - MCP
+      security: []
+      responses:
+        "200":
+          description: Protected resource metadata.
           content:
             application/json:
               schema:
@@ -7790,11 +7815,84 @@ paths:
       x-propr-auth: mcp
       x-undocumented: true
       x-legacy-error: true
+  /api/mcp/dot:
+    get:
+      operationId: getApiMcpDot
+      summary: GET /api/mcp/dot
+      description: This route is registered but not documented yet.
+      tags:
+        - MCP
+      security:
+        - dotWorkerBearer: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: dotWorker
+      x-undocumented: true
+      x-legacy-error: true
+    post:
+      operationId: dotWorkerMcpRequest
+      summary: Call the dedicated Dot worker transport
+      description: The worker can only access ProPR-dispatched work through its live assignment lease. Normal MCP grants cannot claim work. Git publication and administrative tools are not exposed.
+      tags:
+        - MCP
+      security:
+        - dotWorkerBearer: []
+      requestBody:
+        required: true
+        description: An MCP JSON-RPC request or notification.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: JSON-RPC response.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonObject"
+        "202":
+          description: Notification accepted.
+        "401":
+          description: Missing, expired, revoked or wrong-audience worker access token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: MCP is disabled on this instance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: dotWorker
+      x-legacy-error: true
+    delete:
+      operationId: deleteApiMcpDot
+      summary: DELETE /api/mcp/dot
+      description: This route is registered but not documented yet.
+      tags:
+        - MCP
+      security:
+        - dotWorkerBearer: []
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: dotWorker
+      x-undocumented: true
+      x-legacy-error: true
   /api/mcp/dot/checkout/{id}:
     post:
       operationId: postApiMcpDotCheckoutId
       summary: Download the pinned checkout for a live Dot assignment
-      description: Use an empty POST on the same origin as the configured MCP endpoint. Only the assigned registered Dot worker with the current lease for a monitored repository can download the archive. Before using it, verify `X-ProPR-Dot-Commit` equals the assignment commit. Keep the bearer and lease out of URLs and logs.
+      description: Use an empty POST on the same origin as the configured MCP endpoint. Only the assigned Dot worker, authenticated with a worker-only OAuth token or an explicitly configured legacy bearer, may download the archive using its current lease for an enabled monitored repository. Before using it, verify `X-ProPR-Dot-Commit` equals the assignment commit. Keep the bearer and lease out of URLs and logs.
       tags:
         - MCP
       security:
@@ -20790,7 +20888,7 @@ components:
     dotWorkerBearer:
       type: http
       scheme: bearer
-      description: A dedicated registered ProPR Dot worker bearer. Browser, GitHub, instance and MCP OAuth credentials do not authorize a Dot checkout.
+      description: A Dot worker OAuth access token with dedicated /api/mcp/dot audience and dot-worker scope, or a legacy registered worker bearer. Browser, GitHub, instance and ordinary MCP credentials do not authorize Dot checkout.
     mcpOAuth:
       type: oauth2
       description: OAuth 2.1 access token issued to MCP clients by `/authorize` and `/token` (PKCE, public clients). Every token carries `read`, which is all `/api/mcp` itself requires; each MCP tool then checks its own scope, as listed in the MCP guide (docs/features/mcp).

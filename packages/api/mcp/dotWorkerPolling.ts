@@ -21,20 +21,38 @@ function pollKey(endpoint: Endpoint, worker: PollIdentity, repo: string): string
   return `propr:dot:poll:v1:{${instance}}:${registration}`;
 }
 
-/** Call only after a successful authenticated and repository-authorized claim/heartbeat. */
-export async function recordDotWorkerPoll(redis: DotPollRedis, endpoint: Endpoint, worker: PollIdentity, repo: string): Promise<void> {
-  if (!redis.isReady || !worker.repositories.includes(repo)) return;
+function oauthPollKey(endpoint: Endpoint, grantId: string): string {
+  const publicMcp = endpoint.resource.replace(/\/api\/mcp\/dot$/, '/api/mcp');
+  const instance = digest([endpoint.instanceId, publicMcp]);
+  return `propr:dot:poll:v1:{${instance}}:${digest(['oauth', grantId])}`;
+}
+
+/** Successful eligible claims (including empty) and live heartbeats, never registration alone. */
+export async function recordDotOAuthWorkerPoll(redis: DotPollRedis, endpoint: Endpoint, grantId: string): Promise<void> {
+  if (redis.isReady) await recordPoll(redis, oauthPollKey(endpoint, grantId));
+}
+
+async function recordPoll(redis: DotPollRedis, key: string): Promise<void> {
   try {
     const expiresAt = Date.now() + DOT_WORKER_POLL_TTL_SECONDS * 1000;
-    await redis.sendCommand(['SET', pollKey(endpoint, worker, repo), '1', 'PXAT', String(expiresAt)],
+    await redis.sendCommand(['SET', key, '1', 'PXAT', String(expiresAt)],
       { abortSignal: AbortSignal.timeout(COMMAND_BUDGET_MS) });
   } catch { /* Evidence is best-effort; never break the worker's lease or alter its response. */ }
 }
 
-export async function readDotWorkerPolling(redis: DotPollRedis, endpoint: Endpoint, eligible: readonly EligibleDotWorker[]): Promise<WorkerPollingStatus> {
-  if (!eligible.length) return 'not_verified';
-  if (!redis.isReady) return 'unknown';
+/** Call only after a successful authenticated and repository-authorized claim/heartbeat. */
+export async function recordDotWorkerPoll(redis: DotPollRedis, endpoint: Endpoint, worker: PollIdentity, repo: string): Promise<void> {
+  if (!redis.isReady || !worker.repositories.includes(repo)) return;
+  await recordPoll(redis, pollKey(endpoint, worker, repo));
+}
+
+export async function readDotWorkerPolling(
+  redis: DotPollRedis, endpoint: Endpoint, eligible: readonly EligibleDotWorker[], oauthGrantIds: readonly string[] = [],
+): Promise<WorkerPollingStatus> {
   const keys = eligible.flatMap(({ worker, repositories }) => repositories.map(repo => pollKey(endpoint, worker, repo)));
+  keys.push(...oauthGrantIds.map(id => oauthPollKey(endpoint, id)));
+  if (!keys.length) return 'not_verified';
+  if (!redis.isReady) return 'unknown';
   const signal = AbortSignal.timeout(COMMAND_BUDGET_MS);
   // Redis can stop an offline queued command, but an already sent command
   // may not abort. The read-only health request never waits beyond this budget.

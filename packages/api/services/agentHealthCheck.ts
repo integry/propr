@@ -1,4 +1,4 @@
-import type { DotSetupChecks } from './dotSetupChecklist.js';
+import type { DotSetupChecks, DotWorkerSetup } from './dotSetupChecklist.js';
 import type { Agent, AgentConfig, AgentCredentialCheckResult, DotWorkerSetupStatus, RemoteRuntimeReadiness } from '@propr/core';
 import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
@@ -37,6 +37,7 @@ export interface AgentHealthResult {
   dotSetupStatus?: DotWorkerSetupStatus;
   /** Last authenticated poll evidence is recent, not a persistent connection check. */
   dotSetupChecks?: DotSetupChecks;
+  dotWorkerSetup?: DotWorkerSetup;
   /** The remote runtime the agent runs on (`sprites`, `fly-machines`); absent for Docker. */
   runtime?: string;
   /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
@@ -64,8 +65,8 @@ function dotHealthResult(agentId: string, dotSetupStatus: DotWorkerSetupStatus):
     return { agentId, dotSetupStatus, status: 'ready', detail: 'Dot worker registration is configured. ProPR has not verified a live worker connection.' };
   }
   const descriptions = {
-    worker_not_configured: 'Register a trusted Dot worker in PROPR_DOT_WORKERS on the API and worker, then connect a client that supports bearer-authenticated MCP.',
-    repository_not_configured: 'Enable a repository in ProPR that is also listed in the trusted Dot worker registration.',
+    worker_not_configured: 'Authorize a Dot worker from a compatible MCP client, or configure PROPR_DOT_WORKERS for a trusted bearer worker.',
+    repository_not_configured: 'Enable a repository monitored by this instance and authorized for the Dot worker.',
     unavailable: 'Could not check the repository configuration for Dot. Check the ProPR instance and try again.',
   };
   return { agentId, dotSetupStatus, status: 'error', errorCode: 'runtime_unavailable', error: descriptions[dotSetupStatus] };
@@ -108,7 +109,7 @@ function credentialCheckResult(agentId: string, model: string, credentials: Agen
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
   readDotWorkerSetupStatus?: () => Promise<DotWorkerSetupStatus>;
-  readDotSetup?: () => Promise<{ dotSetupStatus: DotWorkerSetupStatus; dotSetupChecks: DotSetupChecks }>;
+  readDotSetup?: () => Promise<{ dotSetupStatus: DotWorkerSetupStatus; dotSetupChecks: DotSetupChecks; dotWorkerSetup?: DotWorkerSetup }>;
   createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
   imageExists?: (image: string) => Promise<boolean>;
   prepareImage?: (image: string) => Promise<void>;
@@ -206,11 +207,11 @@ export function createAgentHealthCheck(dependencies: {
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
     if (config.type === 'dot' && dependencies.readDotSetup) {
-      const { dotSetupStatus, dotSetupChecks } = await dependencies.readDotSetup().catch(() => ({
-        dotSetupStatus: 'unavailable' as const, dotSetupChecks: { mcpHttps: 'unknown', workerRegistration: 'unknown', workerPolling: 'unknown' } as const,
+      const { dotSetupStatus, dotSetupChecks, dotWorkerSetup } = await dependencies.readDotSetup().catch(() => ({
+        dotSetupStatus: 'unavailable' as const, dotWorkerSetup: { oauthAuthorization: 'unknown' as const }, dotSetupChecks: { mcpHttps: 'unknown', workerRegistration: 'unknown', workerPolling: 'unknown' } as const,
       }));
-      if (!config.enabled) return { agentId, status: 'disabled', dotSetupChecks };
-      return { ...dotHealthResult(agentId, dotSetupStatus), dotSetupChecks,
+      if (!config.enabled) return { agentId, status: 'disabled', dotSetupChecks, ...(dotWorkerSetup && { dotWorkerSetup }) };
+      return { ...dotHealthResult(agentId, dotSetupStatus), dotSetupChecks, ...(dotWorkerSetup && { dotWorkerSetup }),
         ...(dotSetupChecks.workerPolling === 'verified' ? { detail: 'Recent authenticated Dot worker activity verified.' } : {}) };
     }
     if (!config.enabled) return { agentId, status: 'disabled' };

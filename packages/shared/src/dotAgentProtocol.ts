@@ -28,3 +28,7 @@ export interface DotMergeOutputPayload {
     readonly snapshotId: string;
     readonly files: readonly DotMergeFile[];
 }
+
+/** Non-secret registration index in the existing MCP OAuth record store. */
+export const DOT_OAUTH_REGISTRATION_KIND = 'dot_worker_registration';
+export const MAX_DOT_OAUTH_REGISTRATIONS = 32;
