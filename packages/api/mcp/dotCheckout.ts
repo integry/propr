@@ -1,9 +1,10 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DotAgentQueue, DotCheckoutStore, getConfigWithClient, makeDotCheckoutTar, type RepoToMonitor } from '@propr/core';
+import { DotAgentQueue, type DotCheckoutStore, getConfigWithClient, makeDotCheckoutTar, type RepoToMonitor } from '@propr/core';
 import type { Request, RequestHandler, Response } from 'express';
 import type { Knex } from 'knex';
 import { authenticateDotWorker } from './dotWorker.js';
+import { DotCheckoutAdmission } from './dotCheckoutAdmission.js';
 
 type CheckoutQueue = Pick<DotAgentQueue, 'checkoutPin'>;
 type CheckoutStore = Pick<DotCheckoutStore, 'worktree'>;
@@ -36,8 +37,9 @@ function requestPin(req: Request): CheckoutRequest | null {
 }
 
 /** This binary side channel never sends broker tokens, local paths or content through MCP. */
-export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, authenticate: DotCheckoutAuthenticate = authenticateDotWorker): RequestHandler {
-  const { queue, store, monitored, authenticate: authorize } = deps ?? {
+export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, authenticate: DotCheckoutAuthenticate = authenticateDotWorker,
+  admission = new DotCheckoutAdmission(deps?.store)): RequestHandler {
+  const { queue, monitored, authenticate: authorize } = deps ?? {
     authenticate,
     monitored: async (repo: string) => {
       const repos = await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], db, true);
@@ -45,9 +47,7 @@ export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, 
         && entry.name.toLowerCase() === repo);
     },
     queue: new DotAgentQueue(db),
-    store: new DotCheckoutStore(),
   };
-  const active = new Set<string>();
 
   async function sendCheckout(request: CheckoutRequest, worker: DotCheckoutWorker, res: Response): Promise<void> {
     const disconnect = new AbortController();
@@ -57,12 +57,10 @@ export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, 
     const readPin = async () => (!worker.current || await worker.current()) && await monitored(request.repository)
       ? queue.checkoutPin(request.repository, worker.id, request.id, request.lease) : null;
     try {
-      const pin = await readPin();
-      const worktree = pin && await store.worktree(pin, signal);
-      if (!pin || !worktree) { res.status(404).end(); return; }
+      const { pin, worktree, stillAuthorized, stillPinned } = await admission.open({ readPin, signal });
       const tar = await makeDotCheckoutTar(worktree, pin.baseSha, signal);
       // Recheck the live lease, repository policy and HEAD after reading before writing any bytes.
-      if (!(await readPin()) || !(await store.worktree(pin, signal))) { res.status(404).end(); return; }
+      if (!await stillPinned()) { res.status(404).end(); return; }
       signal.throwIfAborted();
       res.set({ 'Content-Type': 'application/x-tar', 'Content-Length': String(tar.size),
         'Content-Disposition': 'attachment; filename="checkout.tar"', 'X-ProPR-Dot-Commit': pin.baseSha });
@@ -71,7 +69,7 @@ export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, 
         for (const chunk of tar.chunks) {
           signal.throwIfAborted();
           if (Date.now() >= nextCheck) {
-            if (!(await readPin())) throw new Error('Checkout no longer authorized');
+            if (!await stillAuthorized()) throw new Error('Checkout no longer authorized');
             nextCheck = Date.now() + 500;
           }
           yield chunk;
@@ -93,9 +91,9 @@ export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, 
     catch { /* A missing or no-longer-valid access token is not authorized. */ }
     if (!request || !worker) { res.status(401).end(); return; }
     if (worker.repositories && !worker.repositories.includes(request.repository)) { res.status(404).end(); return; }
-    if (active.size >= 2 || active.has(request.id)) { res.set('Retry-After', '3').status(429).end(); return; }
-    active.add(request.id);
+    const release = admission.reserve(request.id);
+    if (!release) { res.set('Retry-After', '3').status(429).end(); return; }
     try { await sendCheckout(request, worker, res); }
-    finally { active.delete(request.id); }
+    finally { release(); }
   };
 }

@@ -127,7 +127,8 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   });
   const list = await call(f, token.access_token, 'tools/list');
   assert.deepEqual(list.json.result.tools.map((entry: { name: string }) => entry.name).sort(), [
-    'claim_dot_work', 'complete_dot_work', 'get_dot_worker_instructions', 'heartbeat_dot_work', 'report_dot_work_progress',
+    'claim_dot_work', 'complete_dot_work', 'get_dot_worker_instructions', 'heartbeat_dot_work',
+    'list_dot_checkout_files', 'read_dot_checkout_file', 'report_dot_work_progress',
   ]);
   assert.match(toolValue(await tool(f, token.access_token, 'get_dot_worker_instructions')).instructions, /Never push/);
   assert.equal(f.marked.size, 0);

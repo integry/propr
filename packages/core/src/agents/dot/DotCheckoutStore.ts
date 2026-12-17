@@ -10,10 +10,10 @@ const ASSIGNMENT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const REPOSITORY = /^[a-z0-9-]+\/(?!\.{1,2}$)[a-z0-9_.-]+$/;
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 
-interface CheckoutPin { id: string; repository: string; baseSha: string; expiresAt: number }
-interface Manifest extends CheckoutPin { worktree: string }
+export interface DotCheckoutPin { id: string; repository: string; baseSha: string; expiresAt: number }
+interface Manifest extends DotCheckoutPin { worktree: string }
 
-function validPin(value: CheckoutPin): boolean {
+function validPin(value: DotCheckoutPin): boolean {
     return ASSIGNMENT.test(value.id) && REPOSITORY.test(value.repository) && SHA.test(value.baseSha) &&
         Number.isSafeInteger(value.expiresAt);
 }
@@ -33,7 +33,7 @@ export class DotCheckoutStore {
         private readonly worktrees = process.env.GIT_WORKTREES_BASE_PATH || '/tmp/git-processor/worktrees',
         private readonly clones = process.env.GIT_CLONES_BASE_PATH || '/tmp/git-processor/clones') {}
 
-    async publish(pin: CheckoutPin, worktree: string, signal: AbortSignal): Promise<boolean> {
+    async publish(pin: DotCheckoutPin, worktree: string, signal: AbortSignal): Promise<boolean> {
         const now = Date.now();
         if (!validPin(pin) || pin.expiresAt <= now || pin.expiresAt > now + MAX_MANIFEST_AGE_MS) return false;
         const exact = await this.resolveWorktree(pin, worktree, signal);
@@ -46,7 +46,7 @@ export class DotCheckoutStore {
         return true;
     }
 
-    async worktree(pin: CheckoutPin, signal: AbortSignal): Promise<string | null> {
+    async worktree(pin: DotCheckoutPin, signal: AbortSignal): Promise<string | null> {
         if (!validPin(pin) || pin.expiresAt <= Date.now()) return null;
         const dir = await this.privateRoot(false);
         const manifest = await open(join(dir, `${pin.id}.json`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -66,7 +66,7 @@ export class DotCheckoutStore {
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
 
-    private async resolveWorktree(pin: CheckoutPin, worktree: string, signal: AbortSignal): Promise<string> {
+    private async resolveWorktree(pin: DotCheckoutPin, worktree: string, signal: AbortSignal): Promise<string> {
         const root = await realpath(this.worktrees);
         const candidate = await realpath(worktree);
         childPath(root, candidate);

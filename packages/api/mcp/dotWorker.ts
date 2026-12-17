@@ -9,6 +9,8 @@ import { z } from 'zod';
 import { MCP_MAX_REQUEST_BODY_BYTES, type McpConfig } from './config.js';
 import { recordDotOAuthWorkerPoll, recordDotWorkerPoll, type DotPollRedis } from './dotWorkerPolling.js';
 import { authenticateDotOAuthWorker, type DotOAuthProvider } from './dotOAuth.js';
+import { DotCheckoutAdmission } from './dotCheckoutAdmission.js';
+import { registerDotCheckoutTools } from './dotCheckoutTools.js';
 
 const repositoryPattern = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
 const repository = z.string().max(255).regex(repositoryPattern).transform(value => value.toLowerCase());
@@ -35,7 +37,7 @@ type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'
 type AuthorizedWork<T> = (queue: Queue, eligible: readonly string[]) => Promise<T>;
 type WorkerAccess = <T>(repo: string | undefined, action: AuthorizedWork<T>, observe?: (result: T) => boolean) => Promise<T>;
 type Endpoint = Pick<McpConfig, 'instanceId' | 'resource'>;
-type WorkerEndpointDeps = { db: Knex; redis: DotPollRedis; endpoint: Endpoint };
+type WorkerEndpointDeps = { db: Knex; redis: DotPollRedis; endpoint: Endpoint; checkout?: DotCheckoutAdmission };
 
 export function authenticateDotWorker(bearer: string, raw?: string): Worker | undefined {
   if (!/^propr_dot_[a-f0-9]{64}$/.test(bearer)) return;
@@ -83,7 +85,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     description: 'Read worker workflow instructions without claiming or revealing work.',
     inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
   }, () => invoke(undefined, async () => ({
-    instructions: 'Only start polling when the operator explicitly starts this worker. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Read only the assigned context and stop on lost authorization or lease. If the operator asks to stop, stop claiming work; to invalidate authorization, revoke this worker in ProPR Connected apps. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
+    instructions: 'Only start polling when the operator explicitly starts this worker. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. If the operator asks to stop, stop claiming work; to invalidate authorization, revoke this worker in ProPR Connected apps. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
   })));
   server.registerTool('claim_dot_work', {
     description: oauth
@@ -144,8 +146,10 @@ async function monitoredRepositories(database: Knex): Promise<string[]> {
 
 type DotOAuthAccess = { id: string; grantId: string; provider: DotOAuthProvider; bearer: string };
 
-export function buildDotOAuthWorkerServer(worker: DotOAuthAccess, { db, redis, endpoint }: WorkerEndpointDeps) {
-  return workerTools(worker.id, true, async (repo, action, observe) => {
+export function buildDotOAuthWorkerServer(worker: DotOAuthAccess, { db, redis, endpoint, checkout = new DotCheckoutAdmission() }: WorkerEndpointDeps,
+  disconnected?: AbortSignal) {
+  async function access<T>(repo: string | undefined, action: (queue: DotAgentQueue, eligible: readonly string[]) => Promise<T>,
+    observe?: (result: T) => boolean): Promise<T> {
     // All reads and the exact lease operation share SQLite's transaction,
     // serialized with same-DB revocation and repository policy writes.
     const { result, eligible } = await db.transaction(async tx => {
@@ -157,10 +161,21 @@ export function buildDotOAuthWorkerServer(worker: DotOAuthAccess, { db, redis, e
     });
     if (eligible && observe?.(result)) void recordDotOAuthWorkerPoll(redis, endpoint, worker.grantId);
     return result;
+  }
+  const server = workerTools(worker.id, true, access);
+  registerDotCheckoutTools(server, { admission: checkout, disconnected,
+    // Read the OAuth/repository/lease fence in short transactions before and
+    // after Git I/O, never hold SQLite's write lock while reading a file.
+    readPin: ({ repository, id, lease }) => access(repository, queue => queue.checkoutPin(repository, worker.id, id, lease)),
   });
+  return server;
 }
 
 export async function serveDotOAuthWorkerRequest(worker: DotOAuthAccess, req: Request, res: Response,
   deps: WorkerEndpointDeps): Promise<void> {
-  return serve(() => buildDotOAuthWorkerServer(worker, deps), req, res);
+  const disconnected = new AbortController();
+  const close = () => { if (!res.writableEnded) disconnected.abort(); };
+  res.once('close', close);
+  try { await serve(() => buildDotOAuthWorkerServer(worker, deps, disconnected.signal), req, res); }
+  finally { res.off('close', close); }
 }
