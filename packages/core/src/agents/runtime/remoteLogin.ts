@@ -70,6 +70,14 @@ export interface RemoteLoginProcess {
     close(): Promise<void>;
 }
 
+/** Teardown did not complete. Retry only the known resource, never the login. */
+export class RemoteLoginCleanupError extends Error {
+    constructor(readonly retry: () => Promise<void>) {
+        super('The previous login could not be removed. Check the runtime and try again.');
+        this.name = 'RemoteLoginCleanupError';
+    }
+}
+
 /** No Sprite or Machine slot is free for the login within the wait; the message names the cap. */
 export class RemoteLoginCapacityError extends Error {
     constructor(message: string) {

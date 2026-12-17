@@ -8,8 +8,8 @@ import {
   type RunnerRunSpec, type TarFileEntry,
 } from "@propr/shared";
 import {
-  normalizeArchitecture, type BackendAttachment, type BackendContainer, type BackendOutputHandlers,
-  type BackendProcess, type RunnerExecutionBackend,
+  INTERACTIVE_STDIN, normalizeArchitecture, type BackendAttachment, type BackendContainer, type BackendOutputHandlers,
+  type BackendProcess, type BackendStdin, type RunnerExecutionBackend,
 } from "./backend.js";
 
 const PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -99,7 +99,7 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
     }
   }
 
-  async start(name: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment> {
+  async start(name: string, handlers: BackendOutputHandlers, stdin?: BackendStdin): Promise<BackendAttachment> {
     const spec = this.spec;
     const state = this.state;
     if (!spec || !state || state.name !== name || this.child) throw new Error("No pending direct process");
@@ -121,7 +121,8 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
     child.stdout.on("data", handlers.onStdout);
     child.stderr.on("data", handlers.onStderr);
     child.stdin.on("error", () => {}); // The provider may close stdin early.
-    child.stdin.end(stdin);
+    const interactive = stdin === INTERACTIVE_STDIN;
+    if (!interactive) child.stdin.end(stdin);
     const ended = new Promise<void>(resolve => {
       let drainTimer: NodeJS.Timeout | undefined;
       child.once("exit", code => {
@@ -144,7 +145,7 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
     this.ended = ended;
     await once(child, "spawn");
     state.running = state.started = true;
-    return { ended, detach() {} };
+    return { ended, detach() {}, ...(interactive ? { input: child.stdin } : {}) };
   }
 
   async stop(_name: string, signal: string, timeoutSeconds: number) {

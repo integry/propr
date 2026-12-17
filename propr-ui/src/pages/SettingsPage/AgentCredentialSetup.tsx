@@ -62,10 +62,16 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = ({
             <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900">
               ProPR will keep this account isolated at{' '}
               <code className="break-all font-mono">{configPath}</code> and write the pasted credential there. It works on
-              Docker, Sprites and Fly Machines, without an interactive login.
+              every runner, without an interactive login.
             </div>
           )}
         </div>
+      )}
+
+      {isEditing && supportsLogin && (
+        <p className="rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900" data-testid="agent-edit-login-hint">
+          To sign in again or to another account, choose <strong>Log in</strong> in this agent&apos;s menu (⋯) on its card.
+        </p>
       )}
 
       {(isEditing || !supportsLogin || credentialSetup === 'existing') && (

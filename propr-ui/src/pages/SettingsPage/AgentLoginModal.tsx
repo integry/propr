@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentConfig } from '../../api/proprApi';
 import {
+  AgentLoginActiveError,
   cancelAgentLogin,
   getAgentLogin,
   sendAgentLoginInput,
@@ -10,19 +11,11 @@ import {
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import type { AgentLoginOptions } from '@propr/shared';
 import PiLoginOptionsDialog from './PiLoginOptionsDialog';
+import { LinkifiedOutput, LoginNotices, TerminalKeys } from './AgentLoginModalParts';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 const POLL_INTERVAL_MS = 750;
-const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
 const ACTIVE_STATUSES = new Set(['starting', 'running']);
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(',');
-
 interface AgentLoginModalProps {
   agent: AgentConfig;
   onClose: () => void;
@@ -53,46 +46,20 @@ function loginSubtitle(agent: AgentConfig, session?: AgentLoginSession): string 
   return session?.provider ? `${session.provider} · ${target}` : target;
 }
 
-function trimUrlPunctuation(value: string): { url: string; suffix: string } {
-  const match = value.match(/^(.*?)([),.;]+)?$/);
-  return { url: match?.[1] || value, suffix: match?.[2] || '' };
-}
-
-function LinkifiedOutput({ output }: { output: string }) {
-  const parts = useMemo(() => output.split(URL_RE), [output]);
-  return (
-    <>
-      {parts.map((part, index) => {
-        if (!/^https?:\/\//.test(part)) return <React.Fragment key={index}>{part}</React.Fragment>;
-        const { url, suffix } = trimUrlPunctuation(part);
-        return (
-          <React.Fragment key={index}>
-            <a
-              href={url}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="text-cyan-300 underline decoration-cyan-500 underline-offset-2 hover:text-cyan-200"
-            >
-              {url}
-            </a>
-            {suffix}
-          </React.Fragment>
-        );
-      })}
-    </>
-  );
-}
-
 const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, onClose, loginOptions, onPiLoginSucceeded }) => {
   const [session, setSession] = useState<AgentLoginSession>();
   const status = (session && LOGIN_STATUS[session.status]) || STARTING_STATUS;
   const [input, setInput] = useState('');
   const [requestError, setRequestError] = useState<string>();
+  /** A login for this agent is open elsewhere: offer to take it over. */
+  const [takeoverToken, setTakeoverToken] = useState<string>();
+  const openElsewhere = Boolean(takeoverToken);
+  const [takingOver, setTakingOver] = useState(false);
   const [sending, setSending] = useState(false);
   const sessionRef = useRef<AgentLoginSession | undefined>(undefined);
   const startPromiseRef = useRef<Promise<AgentLoginSession> | undefined>(undefined);
-  const startAgentIdRef = useRef<string | undefined>(undefined);
-  const cancelTimerRef = useRef<{ id: number; agentId: string } | undefined>(undefined);
+  const mountedRef = useRef(false);
+  const cancelTimerRef = useRef<number | undefined>(undefined);
   const cancelledSessionIdsRef = useRef(new Set<string>());
   const closingRef = useRef(false);
   const outputRef = useRef<HTMLDivElement>(null);
@@ -100,6 +67,8 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   const inputRef = useRef<HTMLInputElement>(null);
   const { id: sessionId, status: sessionStatus, output, error: sessionError } = session ?? {};
   const loginError = requestError || sessionError;
+  const canTakeOver = openElsewhere && !session;
+  const canSend = sessionStatus === 'running' && !sending;
   // Antigravity and Grok raw terminals treat LF as Ctrl+J and expect CR for Enter.
   const enterKey = agent.type === 'antigravity' || agent.type === 'grok' ? '\r' : '\n';
 
@@ -108,6 +77,30 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     && output.lastIndexOf('Select login method:') > output.lastIndexOf('https://')
     ? 'Google OAuth is selected by default. Click the Enter button to continue.'
     : 'Use these for provider and login-method menus.';
+
+  const takeOver = useCallback(async () => {
+    if (!takeoverToken || closingRef.current) return;
+    setTakingOver(true);
+    // Register the replacement before awaiting it, so even a pending login is
+    // cancelled if this dialog closes or switches agents.
+    const request = startAgentLogin(agent.id, { ...loginOptions, takeoverToken });
+    startPromiseRef.current = request;
+    const current = () => mountedRef.current && !closingRef.current && startPromiseRef.current === request;
+    try {
+      const next = await request;
+      if (!current()) return;
+      sessionRef.current = next;
+      setSession(next);
+      setTakeoverToken(undefined);
+      setRequestError(undefined);
+    } catch (error) {
+      if (!current()) return;
+      setTakeoverToken(error instanceof AgentLoginActiveError ? error.takeoverToken : undefined);
+      setRequestError((error as Error).message || 'Could not take the login over');
+    } finally {
+      if (current()) setTakingOver(false);
+    }
+  }, [agent.id, loginOptions, takeoverToken]);
 
   const close = useCallback(async () => {
     if (closingRef.current) return;
@@ -141,43 +134,33 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
 
   useEffect(() => {
     const cancelledSessionIds = cancelledSessionIdsRef.current;
-    if (cancelTimerRef.current?.agentId === agent.id) {
-      window.clearTimeout(cancelTimerRef.current.id);
-      cancelTimerRef.current = undefined;
-    }
-    const agentChanged = startAgentIdRef.current !== undefined
-      && startAgentIdRef.current !== agent.id;
-    if (agentChanged) {
-      startPromiseRef.current = undefined;
-      sessionRef.current = undefined;
-      setSession(undefined);
-      setInput('');
-      setRequestError(undefined);
-      closingRef.current = false;
-    }
-    startAgentIdRef.current = agent.id;
-
+    mountedRef.current = true;
+    if (cancelTimerRef.current !== undefined) window.clearTimeout(cancelTimerRef.current);
     let disposed = false;
     startPromiseRef.current ??= loginOptions ? startAgentLogin(agent.id, loginOptions) : startAgentLogin(agent.id);
     const startPromise = startPromiseRef.current;
     void startPromise
       .then(next => {
-        sessionRef.current = next;
-        if (!disposed) {
+        if (!disposed && !closingRef.current) {
+          sessionRef.current = next;
           setSession(next);
           setRequestError(undefined);
         }
       })
       .catch(error => {
-        if (!disposed) setRequestError((error as Error).message || 'Could not start agent login');
+        if (disposed) return;
+        setTakeoverToken(error instanceof AgentLoginActiveError ? error.takeoverToken : undefined);
+        setRequestError((error as Error).message || 'Could not start agent login');
       });
     return () => {
       disposed = true;
+      mountedRef.current = false;
+      const latestRequest = startPromiseRef.current ?? startPromise;
       // React StrictMode immediately re-runs effects in development. Deferring
       // cancellation lets that second setup clear this timer, while a real
       // dialog unmount still cleans up the remote session.
       const timerId = window.setTimeout(() => {
-        void startPromise
+        void latestRequest
           .then(current => {
             const latest = sessionRef.current;
             const alreadyFinished = latest?.id === current.id && !isActive(latest);
@@ -195,7 +178,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
           })
           .catch(() => undefined);
       }, 0);
-      cancelTimerRef.current = { id: timerId, agentId: agent.id };
+      cancelTimerRef.current = timerId;
     };
     // Options are chosen once, before this modal mounts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -240,38 +223,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
     if (sessionStatus === 'running') inputRef.current?.focus();
   }, [sessionStatus]);
 
-  useEffect(() => {
-    dialogRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        void close();
-        return;
-      }
-      if (event.key !== 'Tab' || !dialogRef.current) return;
-      const focusable = [...dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)]
-        .filter(element => !element.hasAttribute('disabled'));
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialogRef.current.focus();
-        return;
-      }
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (!dialogRef.current.contains(document.activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [close]);
+  useDialogFocusTrap(dialogRef, close);
 
   const sendTerminalInput = async (value: string, clearTextInput = false) => {
     if (!session || session.status !== 'running') return;
@@ -337,21 +289,17 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
             className="min-h-52 flex-1 overflow-auto rounded-md bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200"
           >
             <pre className="whitespace-pre-wrap break-words font-inherit">
-              {output ? <LinkifiedOutput output={output} /> : 'Starting login container…'}
+              {output ? <LinkifiedOutput output={output} /> : canTakeOver ? 'This login is open elsewhere.' : 'Starting the login…'}
             </pre>
           </div>
 
-          {loginError && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-              {loginError}
-            </div>
-          )}
-
-          {sessionStatus === 'succeeded' && (
-            <div className="rounded-md border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-700">
-              Login completed. New jobs can now use these credentials.
-            </div>
-          )}
+          <LoginNotices
+            loginError={loginError}
+            canTakeOver={canTakeOver}
+            takingOver={takingOver}
+            onTakeOver={() => { void takeOver(); }}
+            succeeded={sessionStatus === 'succeeded'}
+          />
 
           <form onSubmit={submitInput} className="flex gap-2">
             <label htmlFor="agent-login-input" className="sr-only">Login response or confirmation code</label>
@@ -360,7 +308,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
               id="agent-login-input"
               value={input}
               onChange={event => setInput(event.target.value)}
-              disabled={sessionStatus !== 'running' || sending}
+              disabled={!canSend}
               autoComplete="off"
               spellCheck={false}
               placeholder="Confirmation code, response, or blank for Enter"
@@ -368,33 +316,19 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
             />
             <button
               type="submit"
-              disabled={sessionStatus !== 'running' || sending}
+              disabled={!canSend}
               className="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300"
             >
               {sending ? 'Sending…' : 'Send'}
             </button>
           </form>
 
-          <div className="flex items-center gap-2 text-xs text-gray-500">
-            <span>Terminal keys:</span>
-            {[
-              { label: '↑', value: '\u001b[A', title: 'Up arrow' },
-              { label: '↓', value: '\u001b[B', title: 'Down arrow' },
-              { label: 'Enter', value: enterKey, title: 'Enter' },
-            ].map(key => (
-              <button
-                key={key.title}
-                type="button"
-                aria-label={key.title}
-                onClick={() => void sendTerminalInput(key.value)}
-                disabled={sessionStatus !== 'running' || sending}
-                className="rounded border border-gray-300 bg-white px-2 py-1 font-mono text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
-              >
-                {key.label}
-              </button>
-            ))}
-            <span className="ml-1">{terminalKeysHint}</span>
-          </div>
+          <TerminalKeys
+            enterKey={enterKey}
+            disabled={!canSend}
+            hint={terminalKeysHint}
+            onSend={value => void sendTerminalInput(value)}
+          />
         </div>
 
         <div className="flex justify-end border-t border-gray-200 px-5 py-3">
@@ -429,7 +363,7 @@ const AgentLoginModal: React.FC<AgentLoginModalProps> = ({ agent, onClose, onPiL
       />
     );
   }
-  return <AgentLoginSessionModal agent={agent} onClose={onClose} loginOptions={loginOptions} onPiLoginSucceeded={onPiLoginSucceeded} />;
+  return <AgentLoginSessionModal key={agent.id} agent={agent} onClose={onClose} loginOptions={loginOptions} onPiLoginSucceeded={onPiLoginSucceeded} />;
 };
 
 export default AgentLoginModal;

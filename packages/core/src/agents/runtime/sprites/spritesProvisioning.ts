@@ -148,6 +148,15 @@ export class SpritePool {
         await this.inventory?.finish(sprite.name, 'gone');
     }
 
+    /** A failed shared deletion abandons the lease. Leave deletion to the inventory
+     * sweeper: a stale owner may only check the exact name, never retry a delete. */
+    async recheckLoginRemoval(sprite: Sprite): Promise<void> {
+        if (!this.inventory) return this.discard(sprite);
+        if (!this.client.getSprite) throw new Error('Cannot confirm login Sprite removal');
+        const gone = await startupStep(AbortSignal.timeout(30_000), () => this.client.getSprite!(sprite.name)).then(() => false, spriteGone);
+        if (!gone) throw new Error('The previous login Sprite is still being removed');
+    }
+
     private provisionForPool(name: string, packages: readonly string[], servers: RemotePackageInstall | undefined) {
         const lease = this.inventory?.signal(name);
         // Agent setup (20m), runtime packages (15m) and package MCP servers (10m + npm bounds), with headroom.

@@ -74,6 +74,7 @@ export const AGENT_BUNDLE_CONTENT_FILES = [
     'packages/cli/src/runner/serviceInstall.ts',
     'packages/cli/src/runner/spool.ts',
     'packages/cli/src/runner/stdioChannel.ts',
+    'packages/cli/src/runner/transientSpool.ts',
     'packages/cli/src/utils/positiveInteger.ts',
     'packages/shared/src/agentRunDocker.ts',
     'packages/shared/src/computeUsageParsers.ts',

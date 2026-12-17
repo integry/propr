@@ -25,6 +25,8 @@ export interface CredentialManifestEntry {
      * authenticates with an API key, whether or not the CLI may refresh it.
      */
     login?: boolean;
+    /** A file larger than this is left out of the run (skipped as `oversized`) instead of failing the store's copy. */
+    maxBytes?: number;
 }
 
 /** A dotenv-style file whose listed variables are supplied to the run as secrets instead of as a file. */
@@ -45,6 +47,9 @@ export interface ProviderCredentialManifest {
      */
     apiKeyEnv?: readonly string[];
 }
+
+/** The returned-file bound (MAX_RETURNED_CREDENTIAL_BYTES in broker.ts): a compacted login database is far below it. */
+export const OPENCODE_LOGIN_DATABASE_MAX_BYTES = 1024 * 1024;
 
 const file = (path: string, refresh = false): CredentialManifestEntry => ({ path, type: 'file', ...(refresh ? { refresh } : {}) });
 const loginFile = (path: string): CredentialManifestEntry => ({ path, type: 'file', login: true });
@@ -114,9 +119,13 @@ const MANIFESTS: readonly ProviderCredentialManifest[] = Object.freeze([
         ],
     },
     {
-        // OpenCode keeps provider logins in its data directory.
+        // OpenCode keeps provider logins in its data directory: 1.x in auth.json, 2.x as rows of
+        // opencode.db (a remote login returns it compacted to the credential store; see
+        // scripts/opencode-credentials.py `compact`). The entrypoint seeds a run from either.
         provider: 'opencode', store: 'data',
-        entries: [file('auth.json', true), file('account.json', true)],
+        // A user's own OpenCode 2 database also holds sessions and can be large: past the returned-file
+        // bound it is left out of runs, as before this entry existed, rather than failing them.
+        entries: [file('auth.json', true), file('account.json', true), { ...file('opencode.db', true), maxBytes: OPENCODE_LOGIN_DATABASE_MAX_BYTES }],
     },
     {
         // Mounted read-only: Vibe never refreshes through ProPR. Its `.env`

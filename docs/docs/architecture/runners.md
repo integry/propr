@@ -131,8 +131,20 @@ abstract duplex channel:
 | both | `forward` | Bytes of one connection through a run's loopback forward. |
 
 Operations: `capabilities`, `prepare-image`, `probe-image`,
-`build-runtime-image`, `start`, `renew-lease`, `stop`, `inspect`, `collect`,
-`remove`, `open-forward` and `close-forward`.
+`build-runtime-image`, `start`, `renew-lease`, `write-stdin`, `stop`, `inspect`,
+`collect`, `remove`, `open-forward` and `close-forward`.
+
+**Interactive stdin.** A `start` with `interactiveStdin` keeps the run's stdin
+open; `write-stdin` writes to it (at most 64 KiB per call) or ends it. Runners
+report the `interactiveStdin` and `transientInteractiveOutput` capabilities.
+Interactive output uses a small memory-only buffer and disables Docker
+container logging; normal runs still use the durable event spool. The
+instance refuses a login if either capability is missing. Input belongs to
+the first attachment, so restart the login if the attachment is lost. After
+a runner process restarts, it removes interrupted interactive sessions
+rather than adopting them. Agent logins run this way on instances without
+Docker (see
+[Interactive login without Docker](../features/agents-and-models.md#interactive-login-without-docker)).
 
 **Versions.** The current protocol is **v2**: `probe-image` and
 `build-runtime-image` are required, so a v1 runner cannot safely start runs.

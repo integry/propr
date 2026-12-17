@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createTarArchive, extractSingleFileFromTar, extractTarFiles, renderDockerRunArgs, type RunnerRunSpec } from "@propr/shared";
-import { normalizeArchitecture } from "./backend.js";
+import { INTERACTIVE_STDIN, normalizeArchitecture } from "./backend.js";
 import {
   DockerRunnerBackend, dockerAttachmentSpawner, parseDockerInfo, parseDockerInspect,
   type DockerAttachSpawner, type DockerClientAttachment, type DockerCommandOptions, type DockerCommandResult,
@@ -417,4 +417,14 @@ test("the Docker runner uses no Linux-only host facilities", () => {
       assert.doesNotMatch(content, forbidden, `${source} uses ${forbidden}`);
     }
   }
+});
+
+test("an interactive attachment keeps the client's stdin open as its input", async () => {
+  let out = "";
+  const attachment = dockerAttachmentSpawner("/bin/sh")(["-c", "cat"], { onStdout: chunk => { out += chunk.toString("utf8"); }, onStderr: () => undefined }, INTERACTIVE_STDIN);
+  assert.ok(attachment.input, "the open stdin is exposed");
+  attachment.input.write("first\n");
+  attachment.input.end("second\n");
+  assert.equal((await attachment.outcome).code, 0);
+  assert.equal(out, "first\nsecond\n");
 });

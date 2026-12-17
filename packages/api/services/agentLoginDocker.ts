@@ -225,10 +225,11 @@ export function buildAgentLoginCreateArgs(
 type RunDocker = (args: string[]) => Promise<DockerCommandResult>;
 
 /** Make the agent image available to the local Docker daemon, pulling it when it is missing. */
-export async function ensureAgentLoginImage(runDocker: RunDocker, image: string, output: (chunk: string) => void): Promise<void> {
+export async function ensureAgentLoginImage(runDocker: RunDocker, image: string, output: (chunk: string) => void, cancelled?: () => boolean): Promise<void> {
   try {
     await runDocker(['image', 'inspect', image]);
   } catch {
+    if (cancelled?.()) return;
     output(`Agent image ${image} is not available locally; pulling it now…\n`);
     try {
       await runDocker(['pull', image]);

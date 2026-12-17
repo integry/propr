@@ -399,6 +399,7 @@ export {
   AGENT_LOGIN_DESCRIPTORS,
   LOGINABLE_AGENT_TYPES,
   MANAGED_AGENT_CREDENTIALS_PREFIX,
+  OPENCODE_LOGIN_COMPACT_ENV,
   buildAgentLoginCommand,
   getAgentLoginDescriptor,
   getPiLoginProviders,

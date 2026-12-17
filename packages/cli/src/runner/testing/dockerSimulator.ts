@@ -16,8 +16,10 @@ import type {
   BackendImage,
   BackendOutputHandlers,
   BackendProcess,
+  BackendStdin,
   RunnerExecutionBackend,
 } from "../backend.js";
+import { INTERACTIVE_STDIN } from "../backend.js";
 
 export interface SimulatedFile {
   data: Buffer;
@@ -40,6 +42,8 @@ export interface SimulatedContainer {
   exitCode: number | null;
   files: Map<string, SimulatedFile>;
   stdin?: Buffer;
+  /** The open stdin of a container started interactively: what `write-stdin` wrote arrives here. */
+  input?: PassThrough;
   cpuSeconds: number;
 }
 
@@ -206,16 +210,17 @@ export class DockerSimulator implements RunnerExecutionBackend {
     }
   }
 
-  async start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment> {
+  async start(container: string, handlers: BackendOutputHandlers, stdin?: BackendStdin): Promise<BackendAttachment> {
     await this.beforeStart?.();
     const target = this.require(container);
     if (target.state !== "created") throw new Error(`docker start failed: ${container} already started`);
     if (this.startError) throw new Error(`docker start failed: ${this.startError}`);
     target.state = "running";
-    if (stdin) target.stdin = Buffer.from(stdin);
+    if (stdin === INTERACTIVE_STDIN) target.input = new PassThrough();
+    else if (stdin) target.stdin = Buffer.from(stdin);
     const attachment = this.attachTo(container, handlers);
     queueMicrotask(() => this.program?.(target, this));
-    return attachment;
+    return target.input ? { ...attachment, input: target.input } : attachment;
   }
 
   async attach(container: string, handlers: BackendOutputHandlers): Promise<BackendAttachment> {
