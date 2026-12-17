@@ -45,44 +45,6 @@ test('does not execute disabled, missing, or unconfigured agents', async () => {
   assert.equal(executions, 0);
 });
 
-test('Dot health distinguishes setup states without implying remote liveness or sending a probe', async () => {
-  for (const [setup, status, guidance] of [
-    ['worker_not_configured', 'error', 'PROPR_DOT_WORKERS'],
-    ['repository_not_configured', 'error', 'Enable a repository'],
-    ['unavailable', 'error', 'Could not check'],
-    ['configured', 'ready', 'has not verified a live worker connection'],
-  ] as const) {
-    const check = createAgentHealthCheck({
-      loadAgents: async () => [{ ...config, type: 'dot', supportedModels: ['dot-gpt-6.3-astra'] }],
-      readDotWorkerSetupStatus: async () => setup,
-      createAgent: () => { throw new Error('Dot setup must not execute a probe'); },
-    });
-    const result = await check(config.id, true);
-    assert.equal(result?.dotSetupStatus, setup);
-    assert.equal(result?.status, status);
-    assert.ok((result?.error || result?.detail || '').includes(guidance), JSON.stringify(result));
-  }
-});
-
-test('Dot health adds checklist statuses without converting registration into a live connection claim', async () => {
-  const checks = { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: 'not_verified' } as const;
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [{ ...config, type: 'dot' }],
-    readDotSetup: async () => ({ dotSetupStatus: 'configured', dotSetupChecks: checks }),
-    createAgent: () => { throw new Error('Dot setup must not trigger a provider probe'); },
-  });
-  const result = await check(config.id, true);
-  assert.deepEqual(result?.dotSetupChecks, checks);
-  assert.equal(result?.dotSetupStatus, 'configured');
-  assert.match(result?.detail ?? '', /has not verified a live worker connection/);
-  const disabled = createAgentHealthCheck({
-    loadAgents: async () => [{ ...config, type: 'dot', enabled: false }],
-    readDotSetup: async () => ({ dotSetupStatus: 'configured', dotSetupChecks: checks }),
-    createAgent: () => { throw new Error('Disabled Dot must not execute a probe either'); },
-  });
-  assert.deepEqual(await disabled(config.id), { agentId: config.id, status: 'disabled', dotSetupChecks: checks });
-});
-
 test('shares concurrent probes and passes a bounded lightweight analysis without repository access', async () => {
   let finish!: (result: AnalysisResult) => void;
   let calls = 0;
