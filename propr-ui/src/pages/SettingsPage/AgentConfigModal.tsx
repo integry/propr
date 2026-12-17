@@ -162,6 +162,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const handleTypeChange = (newType: AgentType) => {
     if (newType === formData.type) return;
+    setErrors(current => ({ ...current, dotSubagentModel: '' }));
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);

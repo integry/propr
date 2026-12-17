@@ -13,19 +13,24 @@ describe('Dot defaults are not ordinary agent model settings', () => {
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
     const dot = screen.getByRole('button', { name: /^Dot$/ });
     fireEvent.click(dot);
-    fireEvent.change(screen.getByRole('combobox', { name: 'Subagent model', exact: true }), { target: { value: 'gpt-6.3-astra' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Subagent model' }), { target: { value: 'gpt-6.3-astra' } });
     fireEvent.change(screen.getByRole('combobox', { name: 'Subagent reasoning effort' }), { target: { value: 'medium' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Subagent model' }), { target: { value: ':custom' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Custom subagent model ID' }), { target: { value: 'not a model' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a lowercase model ID');
     fireEvent.click(screen.getByRole('button', { name: 'claude' }));
     expect(screen.queryByRole('group', { name: 'Subagent defaults' })).not.toBeInTheDocument();
     fireEvent.click(dot);
-    expect(screen.getByRole('combobox', { name: 'Subagent model', exact: true })).toHaveValue('');
+    expect(screen.getByRole('combobox', { name: 'Subagent model' })).toHaveValue('');
     expect(screen.getByRole('combobox', { name: 'Subagent reasoning effort' })).toHaveValue('');
+    expect(screen.queryByText(/Enter a lowercase model ID/)).not.toBeInTheDocument();
   });
 
   it('offers known model-specific efforts and explains when changing models clears an incompatible effort', () => {
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Dot', exact: true }));
-    const model = screen.getByRole('combobox', { name: 'Subagent model', exact: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Dot' }));
+    const model = screen.getByRole('combobox', { name: 'Subagent model' });
     const effort = screen.getByRole('combobox', { name: 'Subagent reasoning effort' });
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
     fireEvent.change(model, { target: { value: 'gpt-6.3-astra' } });
