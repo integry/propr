@@ -392,7 +392,8 @@ COPY packages/cli/src/runner/attach.ts \
     packages/cli/src/runner/runtimeImages.ts \
     packages/cli/src/runner/serviceInstall.ts \
     packages/cli/src/runner/spool.ts \
-    packages/cli/src/runner/stdioChannel.ts ./packages/cli/src/runner/
+    packages/cli/src/runner/stdioChannel.ts \
+    packages/cli/src/runner/transientSpool.ts ./packages/cli/src/runner/
 COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/
 COPY packages/shared/src/agentRunDocker.ts \
     packages/shared/src/computeUsageParsers.ts \

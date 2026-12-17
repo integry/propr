@@ -19,6 +19,7 @@ import { FORWARD_FRAME, encodeForwardFrame } from "./forwardSidecar.js";
 import {
   ProprRunner, RunnerRefusedError, acquireStateDir, admissionTokenDigest, releaseStateDir, runnerContainerName, uploadShadowingMount, type ProprRunnerOptions,
 } from "./runner.js";
+import { TransientRunSpool } from "./transientSpool.js";
 import { DockerSimulator } from "./testing/dockerSimulator.js";
 import { TestInstance, eventually } from "./testing/testInstance.js";
 
@@ -750,6 +751,89 @@ test("stop signals the run and reports its exit code; inspect reflects it", asyn
   assert.equal(inspection.running, false);
   assert.equal(inspection.exitCode, 143);
   assert.ok(h.instance.runEvents("run-1").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 143));
+});
+
+test("an interactive stdin stays open for write-stdin until the instance ends it (an agent login)", async (t) => {
+  const h = await harness(t);
+  const typed: string[] = [];
+  h.simulator.program = (container, simulator) => {
+    container.input!.on("data", (chunk: Buffer) => {
+      typed.push(chunk.toString("utf8"));
+      simulator.emit(container.name, "stdout", `echo ${chunk.toString("utf8")}`);
+    });
+    container.input!.on("end", () => simulator.exit(container.name, 0));
+  };
+  const capabilities = await h.instance.request<"capabilities">({ op: "capabilities" });
+  assert.equal(capabilities.interactiveStdin, true);
+  assert.equal(capabilities.transientInteractiveOutput, true);
+  await h.instance.request<"start">({ op: "start", runId: "login-1", spec: cloneSpec({ stdin: true }), files: [], interactiveStdin: true });
+  assert.ok(h.simulator.containers.get(containerOf("login-1"))?.createArgs.includes("--log-driver=none"));
+  assert.deepEqual(readdirSync(join(h.stateDir, "runs", "login-1")), ["run.json"]);
+  assert.deepEqual(await h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", dataBase64: Buffer.from("1\n").toString("base64") }), { written: 2 });
+  await h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", dataBase64: Buffer.from("code-123\n").toString("base64") });
+  await h.instance.waitFor(() => typed.join("") === "1\ncode-123\n", 3000, "stdin");
+  await h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", end: true });
+  await h.instance.waitFor(() => h.instance.runEvents("login-1").some(event => event.kind === "lifecycle" && event.state === "exited" && event.exitCode === 0), 3000, "exit");
+  const output = h.instance.runEvents("login-1").flatMap(event => event.kind === "output" ? [Buffer.from(event.dataBase64, "base64").toString("utf8")] : []).join("");
+  assert.equal(output, "echo 1\necho code-123\n");
+  assert.deepEqual(readdirSync(join(h.stateDir, "runs", "login-1")), ["run.json"]);
+  await assert.rejects(h.instance.request<"write-stdin">({ op: "write-stdin", runId: "login-1", dataBase64: "eA==" }), /no open stdin/);
+});
+
+test("login output is replayable on a channel reconnect in memory, but a runner restart never adopts it", async (t) => {
+  const h = await harness(t);
+  const marker = "plain fixture terminal prompt";
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "login-volatile", spec: cloneSpec({ stdin: true }), files: [], interactiveStdin: true });
+  const held = h.instance.received.get("login-volatile")!;
+  h.drop();
+  h.simulator.emit(containerOf("login-volatile"), "stdout", marker);
+  const replay = await h.reconnect({ resume: { "login-volatile": held } });
+  await replay.waitFor(() => replay.runEvents("login-volatile").some(event => event.kind === "output"
+    && Buffer.from(event.dataBase64, "base64").toString("utf8") === marker), 2000, "transient replay");
+  assert.deepEqual(replay.violations, []);
+  const dir = join(h.stateDir, "runs", "login-volatile");
+  assert.deepEqual(readdirSync(dir), ["run.json"]);
+  const state = readFileSync(join(dir, "run.json"), "utf8");
+  assert.ok(!state.includes(marker) && !state.includes(Buffer.from(marker).toString("base64")));
+  assert.equal(JSON.parse(state).interactiveStdin, true);
+  await h.runner.shutdown();
+  const successor = new ProprRunner(h.options);
+  try {
+    await successor.start();
+    assert.deepEqual(successor.activeRunIds, []);
+    assert.equal(h.simulator.containers.has(containerOf("login-volatile")), false);
+    assert.equal(existsSync(dir), false, "restart removes metadata and never creates a disk transcript");
+  } finally { await successor.shutdown(); }
+});
+
+test("bounded transient buffering drops old output, preserves ordered recent feedback, and clears on close", () => {
+  const spool = new TransientRunSpool(512, 2);
+  const terminalEvent = (text: string) => ({ kind: "output" as const, stream: "stdout" as const, streamOffset: 0, dataBase64: Buffer.from(text).toString("base64") });
+  spool.append(terminalEvent("oversized fixture " + "x".repeat(900)));
+  const start = spool.endOffset;
+  spool.append(terminalEvent("new prompt"));
+  const promptEnd = spool.endOffset;
+  spool.append(terminalEvent("new feedback"));
+  const frames = spool.readFrom(0, 4096);
+  assert.deepEqual(frames.map(x => x.event.kind), ["truncated", "output", "output"]);
+  assert.deepEqual(frames[0], { offset: 0, end: start, event: { kind: "truncated", droppedBytes: start } });
+  assert.deepEqual(frames[1], { offset: start, end: promptEnd, event: terminalEvent("new prompt") });
+  spool.ack(promptEnd);
+  assert.deepEqual(spool.readFrom(0, 4096).map(x => x.event), [terminalEvent("new feedback")]);
+  spool.close();
+  assert.deepEqual(spool.readFrom(0, 4096), []);
+});
+
+test("write-stdin is refused for a run without an interactive stdin, and interactiveStdin needs spec.stdin", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "login-2", spec: cloneSpec(), files: [], interactiveStdin: true }), /does not keep stdin open/);
+  await h.instance.request<"start">({ op: "start", runId: "run-3", spec: cloneSpec({ stdin: true }), files: [], stdinBase64: "eA==" });
+  assert.ok(existsSync(join(h.stateDir, "runs", "run-3", "spool")), "ordinary run output is still durable");
+  assert.equal(h.simulator.containers.get(containerOf("run-3"))?.createArgs.includes("--log-driver=none"), false);
+  await assert.rejects(h.instance.request<"write-stdin">({ op: "write-stdin", runId: "run-3", dataBase64: "eA==" }), /no open stdin/);
+  await assert.rejects(h.instance.request<"write-stdin">({ op: "write-stdin", runId: "missing", dataBase64: "eA==" }), /Unknown run/);
 });
 
 test("a missing image is pulled at start with its progress as startup steps", async (t) => {

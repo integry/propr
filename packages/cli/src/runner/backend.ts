@@ -27,7 +27,13 @@ export interface BackendAttachment {
   /** Settles when the attachment ends (the container exited, or it was detached). */
   readonly ended: Promise<void>;
   detach(): void;
+  /** The run's open stdin, when it was started with {@link INTERACTIVE_STDIN}. */
+  readonly input?: Writable;
 }
+
+/** Passed as `start`'s stdin: keep the run's stdin open and expose it as the attachment's `input`. */
+export const INTERACTIVE_STDIN = "interactive";
+export type BackendStdin = Uint8Array | typeof INTERACTIVE_STDIN;
 
 /** A process started inside a container (`docker exec -i`). */
 export interface BackendProcess {
@@ -82,8 +88,11 @@ export interface RunnerExecutionBackend {
   create(args: string[]): Promise<void>;
   /** Extracts a tar archive at the container's root before it starts (no host bind mount involved). */
   copyIn(container: string, archive: Uint8Array): Promise<void>;
-  /** Starts a created container attached to its output from the first byte, writing `stdin` to it and closing it. */
-  start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment>;
+  /**
+   * Starts a created container attached to its output from the first byte, writing `stdin` to it and closing it,
+   * or (with {@link INTERACTIVE_STDIN}) keeping it open as the attachment's `input`.
+   */
+  start(container: string, handlers: BackendOutputHandlers, stdin?: BackendStdin): Promise<BackendAttachment>;
   /** Attaches to the output of a running container from now on. */
   attach(container: string, handlers: BackendOutputHandlers): Promise<BackendAttachment>;
   /** Sends `signal` once, waits up to `timeoutSeconds` for the container to exit, and only then kills it. */

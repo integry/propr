@@ -6,6 +6,7 @@
 import { spawn } from "node:child_process";
 import { CONTAINER_CGROUP_REPORT_SCRIPT, RUNNER_AGENT_IMAGE_PLATFORM, parseCgroupReport, parseDockerStatsLine, type ComputeUsageSample } from "@propr/shared";
 import {
+  INTERACTIVE_STDIN,
   normalizeArchitecture,
   type BackendAttachment,
   type BackendContainer,
@@ -13,6 +14,7 @@ import {
   type BackendImage,
   type BackendOutputHandlers,
   type BackendProcess,
+  type BackendStdin,
   type RunnerExecutionBackend,
 } from "./backend.js";
 
@@ -79,7 +81,7 @@ export interface DockerClientAttachment extends BackendAttachment {
 }
 
 /** Spawns an attached Docker client (`docker start --attach`, `docker attach`); injectable for tests. */
-export type DockerAttachSpawner = (args: string[], handlers: BackendOutputHandlers, stdin?: Uint8Array) => DockerClientAttachment;
+export type DockerAttachSpawner = (args: string[], handlers: BackendOutputHandlers, stdin?: BackendStdin) => DockerClientAttachment;
 
 /**
  * An attachment spawner running `command` (the Docker CLI unless a test substitutes it).
@@ -93,22 +95,23 @@ export function dockerAttachmentSpawner(command = "docker"): DockerAttachSpawner
   return (args, handlers, stdin) => spawnAttachedClient(command, args, handlers, stdin);
 }
 
-function spawnAttachedClient(command: string, args: string[], handlers: BackendOutputHandlers, stdin?: Uint8Array): DockerClientAttachment {
+function spawnAttachedClient(command: string, args: string[], handlers: BackendOutputHandlers, stdin?: BackendStdin): DockerClientAttachment {
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const interactive = stdin === INTERACTIVE_STDIN;
   let stderrTail = "";
   child.stdout.on("data", (chunk: Buffer) => handlers.onStdout(chunk));
   child.stderr.on("data", (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-CLIENT_STDERR_TAIL_BYTES);
+    // A login's transcript is for the session owner, not a generic startup error.
+    if (!interactive) stderrTail = (stderrTail + chunk.toString("utf8")).slice(-CLIENT_STDERR_TAIL_BYTES);
     handlers.onStderr(chunk);
   });
   child.stdin.on("error", () => undefined);
-  if (stdin) child.stdin.end(Buffer.from(stdin));
-  else child.stdin.end();
+  if (!interactive) child.stdin.end(stdin === undefined ? undefined : Buffer.from(stdin));
   const outcome = new Promise<{ code: number | null; error?: string; stderrTail: string }>((resolve) => {
     child.on("close", (code) => resolve({ code, stderrTail }));
     child.on("error", (error) => resolve({ code: null, error: error.message, stderrTail }));
   });
-  return { ended: outcome.then(() => undefined), outcome, detach: () => { child.kill("SIGKILL"); } };
+  return { ended: outcome.then(() => undefined), outcome, detach: () => { child.kill("SIGKILL"); }, ...(interactive ? { input: child.stdin } : {}) };
 }
 
 export const spawnDockerAttachment: DockerAttachSpawner = dockerAttachmentSpawner();
@@ -268,7 +271,7 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
    * client ended (or carrying the engine's start error) did not start: that
    * rejects with the engine's error or the client's stderr.
    */
-  async start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment> {
+  async start(container: string, handlers: BackendOutputHandlers, stdin?: BackendStdin): Promise<BackendAttachment> {
     const attachment = this.spawnAttached(["start", "--attach", ...(stdin ? ["--interactive"] : []), container], handlers, stdin);
     let clientEnded = false;
     void attachment.ended.then(() => { clientEnded = true; });

@@ -3,13 +3,15 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentLoginModal from './AgentLoginModal';
 import {
+  AgentLoginActiveError,
   cancelAgentLogin,
   getAgentLogin,
   sendAgentLoginInput,
   startAgentLogin,
 } from '../../api/agentLoginApi';
 
-vi.mock('../../api/agentLoginApi', () => ({
+vi.mock('../../api/agentLoginApi', async importOriginal => ({
+  AgentLoginActiveError: (await importOriginal<typeof import('../../api/agentLoginApi')>()).AgentLoginActiveError,
   startAgentLogin: vi.fn(),
   getAgentLogin: vi.fn(),
   sendAgentLoginInput: vi.fn(),
@@ -65,6 +67,42 @@ describe('AgentLoginModal', () => {
     await waitFor(() => {
       expect(sendAgentLoginInput).toHaveBeenCalledWith(agent.id, runningSession.id, 'ABCD-1234\n');
     });
+  });
+
+  it('offers to take over a login open elsewhere instead of only failing', async () => {
+    vi.mocked(startAgentLogin)
+      .mockRejectedValueOnce(new AgentLoginActiveError('A login for this agent is already open, in another window or tab.', undefined, 'attempt-a'))
+      .mockResolvedValueOnce(runningSession);
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+
+    expect(await screen.findByText(/already open, in another window or tab/)).toBeInTheDocument();
+    expect(screen.getByText('This login is open elsewhere.')).toBeInTheDocument();
+    expect(screen.queryByText(/container/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Take over' }));
+
+    expect(await screen.findByRole('link', { name: 'https://example.test/device' })).toBeInTheDocument();
+    expect(startAgentLogin).toHaveBeenLastCalledWith(agent.id, { takeoverToken: 'attempt-a' });
+    expect(screen.queryByRole('button', { name: 'Take over' })).not.toBeInTheDocument();
+  });
+
+  it.each(['dismiss', 'switch'])('cancels a pending takeover on %s without changing another login', async action => {
+    let finish!: (session: typeof runningSession) => void;
+    const replacement = new Promise<typeof runningSession>(resolve => { finish = resolve; });
+    const another = { ...agent, id: 'another-agent' };
+    vi.mocked(startAgentLogin)
+      .mockRejectedValueOnce(new AgentLoginActiveError('Login active', undefined, 'attempt-a'))
+      .mockReturnValueOnce(replacement)
+      .mockResolvedValueOnce({ ...runningSession, agentId: another.id, id: 'another', output: 'Other login' });
+    const view = render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Take over' }));
+    if (action === 'dismiss') view.unmount();
+    else {
+      view.rerender(<AgentLoginModal agent={another} onClose={vi.fn()} />);
+      await screen.findByText('Other login');
+    }
+    finish({ ...runningSession, id: 'replacement' });
+    await waitFor(() => expect(cancelAgentLogin).toHaveBeenCalledWith(agent.id, 'replacement'));
+    if (action === 'switch') expect(screen.getByText('Other login')).toBeInTheDocument();
   });
 
   it('keeps the status badge on one line when the subtitle is long', async () => {

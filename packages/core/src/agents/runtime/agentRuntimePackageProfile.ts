@@ -81,13 +81,6 @@ export async function publishWorkerAgentRuntime(environment: NodeJS.ProcessEnv =
     await saveConfig(WORKER_AGENT_RUNTIME_CONFIG_KEY, { runtime: selectedAgentRuntimeName(null, environment), publishedAt: new Date().toISOString() });
 }
 
-/** This process's environment, with the worker's published default when this process selects none itself. */
-async function runtimeEnvironment(environment: NodeJS.ProcessEnv, published: PublishedAgentRuntime): Promise<NodeJS.ProcessEnv> {
-    if (environment[AGENT_RUNTIME_ENV]?.trim()) return environment;
-    const runtime = await published().catch(() => undefined);
-    return runtime ? { ...environment, [AGENT_RUNTIME_ENV]: runtime } : environment;
-}
-
 async function agentSelections(configs?: ReadonlyArray<Pick<AgentConfig, 'runtime' | 'enabled'>>) {
     if (configs) return configs;
     const { getConfig } = await import('../../config/configStore.js');
@@ -99,6 +92,16 @@ export interface RemoteAgentRuntimeOptions {
     published?: PublishedAgentRuntime;
 }
 
+/** The environment for runner selection, with the worker's published default when this process selects none itself. */
+export async function effectiveAgentRuntimeEnvironment(
+    environment: NodeJS.ProcessEnv = process.env,
+    { published = readPublishedWorkerAgentRuntime }: RemoteAgentRuntimeOptions = {},
+): Promise<NodeJS.ProcessEnv> {
+    if (environment[AGENT_RUNTIME_ENV]?.trim()) return environment;
+    const runtime = await published().catch(() => undefined);
+    return runtime ? { ...environment, [AGENT_RUNTIME_ENV]: runtime } : environment;
+}
+
 /**
  * The runtime kinds the enabled agents (or the default, without any) select, whether any of them is
  * Docker-based, and the runners themselves (each keeps its own runtime package list).
@@ -108,9 +111,9 @@ export interface AgentRuntimeUsage { runtimes: string[]; docker: boolean; runner
 /** The runtime one agent's runs select, with the worker's published default when this process (the API) sets none. */
 export async function effectiveAgentRuntimeName(
     config: Pick<AgentConfig, 'runtime'> | null, environment: NodeJS.ProcessEnv = process.env,
-    { published = readPublishedWorkerAgentRuntime }: RemoteAgentRuntimeOptions = {},
+    options: RemoteAgentRuntimeOptions = {},
 ): Promise<string> {
-    return selectedAgentRuntimeName(config, await runtimeEnvironment(environment, published));
+    return selectedAgentRuntimeName(config, await effectiveAgentRuntimeEnvironment(environment, options));
 }
 
 /** The runtime kind of the runner `effectiveAgentRuntimeName` selects, for callers that branch on kind. */
@@ -139,10 +142,10 @@ export async function effectiveAgentRunner(
  */
 export async function agentRuntimeUsage(
     configs?: ReadonlyArray<Pick<AgentConfig, 'runtime' | 'enabled'>>, environment: NodeJS.ProcessEnv = process.env,
-    { published = readPublishedWorkerAgentRuntime }: RemoteAgentRuntimeOptions = {},
+    options: RemoteAgentRuntimeOptions = {},
 ): Promise<AgentRuntimeUsage> {
     const agents = await agentSelections(configs);
-    const effective = await runtimeEnvironment(environment, published);
+    const effective = await effectiveAgentRuntimeEnvironment(environment, options);
     const enabled = agents.filter(config => config.enabled !== false);
     // Every listed runner: placement can put a run on any of them.
     const ids = [...new Set((enabled.length > 0 ? enabled : [null]).flatMap(config => selectedAgentRuntimeNames(config, effective)))].sort();

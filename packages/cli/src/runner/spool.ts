@@ -23,6 +23,17 @@ export interface SpoolRecord {
   event: RunnerRunEvent;
 }
 
+/** Common ordered/acknowledged buffer used by durable runs and private interactive sessions. */
+export interface RunEventBuffer {
+  readonly ackedOffset: number;
+  readonly endOffset: number;
+  append(event: RunnerRunEvent): void;
+  ack(offset: number): void;
+  readFrom(offset: number, maxBytes: number): SpoolRecord[];
+  close(): void;
+  destroy(): void;
+}
+
 export interface RunSpoolOptions {
   capBytes?: number;
   segmentBytes?: number;
@@ -54,7 +65,7 @@ function writeFileAtomic(path: string, content: string): void {
   renameSync(temporary, path);
 }
 
-export class RunSpool {
+export class RunSpool implements RunEventBuffer {
   readonly capBytes: number;
   private readonly segmentBytes: number;
   private readonly segmentsDir: string;

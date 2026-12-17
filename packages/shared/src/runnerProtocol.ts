@@ -176,6 +176,13 @@ export interface RunnerCapabilities {
     restrictedNetwork: boolean;
     /** A disposable container accepts exactly one run. */
     limit?: 1;
+    /**
+     * The runner keeps a run's stdin open on request (`start` with `interactiveStdin`) and writes to it
+     * (`write-stdin`): an interactive agent login runs this way. Absent on runners built before it.
+     */
+    interactiveStdin?: boolean;
+    /** Interactive output is buffered only in memory and excluded from container logging. */
+    transientInteractiveOutput?: boolean;
 }
 
 /**
@@ -315,10 +322,17 @@ export interface RunnerRequestMap {
             admissionToken?: string;
             /** Written to the run's stdin, which is then closed (needs `spec.stdin`). */
             stdinBase64?: string;
+            /**
+             * Keep the run's stdin open for `write-stdin` instead (needs `spec.stdin`; not with `stdinBase64`).
+             * Only a runner whose capabilities report `interactiveStdin` accepts it.
+             */
+            interactiveStdin?: boolean;
         };
         result: { runId: string; container: string; leaseExpiresAt: number };
     };
     'renew-lease': { request: { op: 'renew-lease'; runId: string; leaseMs?: number }; result: { leaseExpiresAt: number } };
+    /** Bytes for the stdin of a run started with `interactiveStdin`, in order; `end` closes it. */
+    'write-stdin': { request: { op: 'write-stdin'; runId: string; dataBase64?: string; end?: boolean }; result: { written: number } };
     stop: { request: { op: 'stop'; runId: string; signal?: string; timeoutMs?: number }; result: { exitCode: number | null } };
     inspect: { request: { op: 'inspect'; runId: string }; result: RunnerInspection };
     collect: {

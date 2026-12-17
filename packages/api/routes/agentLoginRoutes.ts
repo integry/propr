@@ -41,7 +41,7 @@ function sendRouteError(res: Response, error: unknown): void {
     return;
   }
   if (error instanceof AgentLoginConflictError) {
-    res.status(409).json({ error: error.message });
+    res.status(409).json({ error: error.message, code: error.code, startedAt: error.startedAt, takeoverToken: error.takeoverToken });
     return;
   }
   if (error instanceof AgentLoginInputError) {
@@ -81,12 +81,22 @@ export function createAgentLoginRoutes(deps: AgentLoginRoutesDeps = {}) {
         res.status(400).json({ error: 'apiKey must be a boolean' });
         return;
       }
+      const takeOver = req.body?.takeOver;
+      if (takeOver !== undefined && typeof takeOver !== 'boolean') {
+        res.status(400).json({ error: 'takeOver must be a boolean' });
+        return;
+      }
+      const takeoverToken = req.body?.takeoverToken;
+      if (takeOver && (typeof takeoverToken !== 'string' || !takeoverToken)) {
+        res.status(400).json({ error: 'Confirm the open login before taking it over' });
+        return;
+      }
       // Disabled agents may be authenticated intentionally before they are
       // enabled, so login resolution does not filter on agent.enabled.
       const session = await sessions.start(agent, owner, {
         ...(provider && { provider }),
         ...(apiKey && { apiKey: true }),
-      });
+      }, takeOver ? { takeOver: true, takeoverToken } : {});
       res.status(202).json(session);
     } catch (error) {
       sendRouteError(res, error);
