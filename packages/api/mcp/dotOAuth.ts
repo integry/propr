@@ -1,5 +1,5 @@
 import { activeDotOAuthRegistrationIds, isGithubUserWhitelisted } from '@propr/core';
-import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { readDotWorkerRuntimePolicy } from '@propr/core/mcp';
 import type { Knex } from 'knex';
 import { resolveDurableInstanceAuthorization } from '../authorization.js';
 import { DOT_WORKER_SCOPE, dotWorkerPolicyEnabled, dotWorkerResource, type DotWorkerScope, type McpConfig, type McpScope } from './config.js';
@@ -21,6 +21,11 @@ export function createDotWorkerOAuth(
   return new McpOAuthProvider(store, { ...config, resource: dotWorkerResource(config.origin) }, scopeCeiling, {
     scope: DOT_WORKER_SCOPE,
     enabled: () => dotWorkerPolicyEnabled({ scopeCeiling: scopeCeiling() }),
+    current: async database => {
+      const current = await readDotWorkerRuntimePolicy(database).catch(() => null);
+      return !!current && current.origin === config.origin && current.instanceId === config.instanceId
+        && current.encryptionKey.equals(config.encryptionKey);
+    },
     canAuthorize: canAuthorizeDotWorker,
   });
 }
@@ -37,14 +42,13 @@ export async function authenticateDotOAuthWorker(provider: DotOAuthProvider, bea
 
 /** Authenticated grant state only; no connection or work observation is inferred. */
 export async function validDotOAuthGrantIds(provider: DotOAuthProvider): Promise<string[]> {
-  const candidates = await activeDotOAuthRegistrationIds(provider.store.db);
-  const validated = await Promise.all(candidates.map(async id => {
-    try { return (await provider.grant(id)).id; }
-    catch (error) {
-      // Invalid rows and former administrators are not registrations.
-      if (error instanceof InvalidTokenError) return null;
-      throw error;
-    }
-  }));
-  return validated.filter((id): id is string => id !== null);
+  return provider.store.db.transaction(async tx => {
+    const ids = await activeDotOAuthRegistrationIds(tx);
+    // Only the current instance policy can validate the registered grants.
+    // If this provider captured an older issuer or key, don't advertise them.
+    const current = await readDotWorkerRuntimePolicy(tx);
+    return current && dotWorkerResource(current.origin) === provider.config.resource &&
+      current.instanceId === provider.config.instanceId && current.encryptionKey.equals(provider.config.encryptionKey)
+      ? ids : [];
+  });
 }

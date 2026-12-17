@@ -8,7 +8,9 @@ import { getActiveRunCostGuard } from '../../budget/runCostGuard.js';
 import { loadInstanceNetworkPolicy } from '../../config/configManagerAgentNetwork.js';
 import { hasConfiguredDotWorkerRepository } from '../../config/configManagerAgents.js';
 import { hasActiveDotOAuthRegistration } from '../dot/dotOAuthRegistration.js';
-import { loadMonitoredReposRaw } from '../../config/configManager.js';
+import { getConfigWithClient } from '../../config/configStore.js';
+import type { RepoToMonitor } from '../../config/configManager.js';
+import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
 import { closeAbortRedis, createAbortRedis, plannerAbortSignalKeyForTask, readTaskStopRequest } from '../../claude/docker/dockerAbortController.js';
 import { resolveAgentRunNetworkPolicy } from '../../network/egressExecution.js';
@@ -83,11 +85,28 @@ interface DotAgentDependencies {
     wait(signal?: AbortSignal): Promise<void>;
 }
 
-async function configured(repository: string): Promise<boolean> {
+async function configured(repository: string, database: Knex = db): Promise<boolean> {
     if (readDotWorkerConfig().some(worker => worker.repositories.includes(repository))) return true;
-    if (!await hasActiveDotOAuthRegistration()) return false;
-    return (await loadMonitoredReposRaw({ fresh: true }))
-        .some(repo => repo.enabled && repo.name.toLowerCase() === repository);
+    if (!await hasActiveDotOAuthRegistration(database)) return false;
+    const repos = await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], database, true);
+    return Array.isArray(repos) && repos.some(repo => repo?.enabled === true && typeof repo.name === 'string'
+        && repo.name.toLowerCase() === repository);
+}
+
+function authorizedQueue(database: Knex): DotAgentDependencies['queue'] {
+    const queue = new DotAgentQueue(database);
+    return {
+        read: id => queue.read(id),
+        cancel: id => queue.cancel(id),
+        async enqueue(work) {
+            // Changes to the durable grant, monitored repos and settings are
+            // serialized with enqueue, including after checkout preparation.
+            await database.transaction(async tx => {
+                if (!await configured(work.repository, tx)) throw new Error('No Dot worker is configured for this repository.');
+                await new DotAgentQueue(tx).enqueue(work);
+            });
+        },
+    };
 }
 
 type WorkRequest = Omit<DotAgentWork, 'model' | 'id' | 'expiresAt' | 'dotSubagentDefaults'>;
@@ -97,7 +116,7 @@ export class DotAgent implements Agent {
     readonly readOnlyRepositoryInspection = false;
 
     constructor(readonly config: AgentConfig, private readonly dependencies: DotAgentDependencies = {
-        queue: new DotAgentQueue(db),
+        queue: authorizedQueue(db),
         workerConfigured: configured,
         now: Date.now,
         checkout: new DotCheckoutStore(),

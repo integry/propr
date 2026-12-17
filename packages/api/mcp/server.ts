@@ -288,7 +288,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
       authorization_response_iss_parameter_supported: true,
     });
     authRouter = mcpAuthRouter(authOptions);
-    workerOAuth = createDotWorkerOAuth(store, config, () => getMcpScopeCeilingSync() ?? config.scopeCeiling);
+    workerOAuth = createDotWorkerOAuth(store, config, () => undefined);
     workerAuthRouter = mcpAuthRouter({ ...authOptions, provider: workerOAuth,
       resourceServerUrl: new URL(workerOAuth.config.resource), scopesSupported: [DOT_WORKER_SCOPE] });
     mountMcpBrowser(browserRouter, oauth, { dotWorker: workerOAuth });

@@ -15,6 +15,7 @@ type OAuthScope = McpScope | DotWorkerScope;
 export interface WorkerOAuthProfile<S extends OAuthScope> {
   scope: S;
   enabled: () => boolean;
+  current: (database: Knex) => Promise<boolean>;
   canAuthorize: (ownerId: string, database: Knex) => Promise<boolean>;
 }
 
@@ -62,7 +63,7 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
     if (!/^[A-Za-z0-9_-]{43}$/.test(params.codeChallenge)) throw new InvalidRequestError('A valid S256 PKCE challenge is required');
     const scopes = params.scopes?.length ? params.scopes : [this.requiredScope()];
     if (!this.scopesValid(scopes)) throw new InvalidScopeError('Unknown scope for this resource');
-    if (this.worker && !this.worker.enabled()) throw new InvalidScopeError('Instance policy disables Dot worker authorization');
+    if (this.worker && (!this.worker.enabled() || !await this.worker.current(this.store.db))) throw new InvalidScopeError('Instance policy disables Dot worker authorization');
     // Requests above the ceiling are narrowed rather than rejected, so a client
     // asking for more than this instance permits still gets a usable grant.
     const allowed = this.allowedScopes();
@@ -91,8 +92,13 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
         createdAt: Date.now(), expiresAt: Date.now() + 30 * 86400_000, revoked: false, membershipSource,
       };
       const code = secret();
-      if (this.worker) await this.registerWorkerGrant(grant, tx);
-      else await this.store.put('credential', user.id, user, { database: tx });
+      if (this.worker) {
+        if (!await this.worker.current(tx) || !await this.worker.canAuthorize(grant.ownerId, tx)) {
+          throw new InvalidGrantError('Only a saved instance administrator may authorize a Dot worker under the current MCP policy');
+        }
+      } else {
+        await this.store.put('credential', user.id, user, { database: tx });
+      }
       await this.store.put('grant', grant.id, grant, { database: tx });
       await this.store.put('code', digest(code), {
         grantId: grant.id, clientId: grant.clientId, challenge: pending.params.codeChallenge,
@@ -104,20 +110,6 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
       if (pending.params.state) redirect.searchParams.set('state', pending.params.state);
       return redirect.href;
     });
-  }
-
-  private async registerWorkerGrant(grant: McpGrant<S>, tx: Knex): Promise<void> {
-    if (!this.worker || !await this.worker.canAuthorize(grant.ownerId, tx)) {
-      throw new InvalidGrantError('Only a saved instance administrator may authorize a Dot worker');
-    }
-    const { activeDotOAuthRegistrationIds } = await import('@propr/core');
-    const active = await activeDotOAuthRegistrationIds(tx);
-    if (active.length >= MAX_DOT_OAUTH_REGISTRATIONS) throw new InvalidGrantError('Revoke an existing Dot worker connection before adding another');
-    // Keep an expiring registration marker for core scheduling, not a second
-    // authentication record. A worker grant never stores the GitHub session token.
-    await this.store.put(DOT_OAUTH_REGISTRATION_KIND, grant.id, {
-      ownerId: grant.ownerId, instanceId: grant.instanceId, resource: grant.resource,
-    }, { database: tx, expiresAt: grant.expiresAt });
   }
 
   /**
@@ -164,14 +156,22 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
         || !verifier || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)
         || createHash('sha256').update(verifier).digest('base64url') !== record.challenge) throw new InvalidGrantError('Invalid code, PKCE, redirect or resource');
       if (!await this.store.take('code', digest(code), tx)) throw new InvalidGrantError('Code already consumed');
-      return this.issue(await this.grant(record.grantId, tx), tx);
+      const grant = await this.grant(record.grantId, tx);
+      if (this.worker) {
+        const { countDotOAuthRegistrations } = await import('@propr/core');
+        if (await countDotOAuthRegistrations(tx) >= MAX_DOT_OAUTH_REGISTRATIONS) {
+          throw new InvalidGrantError('Revoke an existing Dot worker connection before adding another');
+        }
+      }
+      return this.issue(grant, tx);
     });
   }
 
   async grant(id: string, tx: Knex = this.store.db): Promise<McpGrant<S>> {
     const grant = await this.store.get<McpGrant<S>>('grant', id, tx);
     if (!grant || grant.revoked || grant.expiresAt <= Date.now() || grant.instanceId !== this.config.instanceId || grant.resource !== this.config.resource) throw new InvalidTokenError('Grant expired or revoked');
-    if (this.worker && (!this.worker.enabled() || !this.scopesValid(grant.scopes) || !await this.worker.canAuthorize(grant.ownerId, tx))) {
+    if (this.worker && (!this.worker.enabled() || !this.scopesValid(grant.scopes) ||
+      !await this.worker.current(tx) || !await this.worker.canAuthorize(grant.ownerId, tx))) {
       throw new InvalidTokenError('Dot worker authorization is no longer available');
     }
     return grant;
@@ -187,7 +187,15 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
     const refresh = secret();
     const access = await this.putAccessToken(grant, tx, scopes, Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000);
     // Retain spent refresh tokens until the grant expires, to detect reuse.
-    await this.store.put('refresh', digest(refresh), { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt: grant.expiresAt, used: false }, { expiresAt: grant.expiresAt, database: tx });
+    const refreshId = digest(refresh);
+    await this.store.put('refresh', refreshId, { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt: grant.expiresAt, used: false }, { expiresAt: grant.expiresAt, database: tx });
+    if (this.worker) {
+      if (!this.scopesValid(scopes)) throw new InvalidScopeError('Dot worker token requires worker scope');
+      // Consent alone is not a renewable connection. Create/rotate this
+      // linkage only in the same commit that issues the worker credentials.
+      await this.store.put(DOT_OAUTH_REGISTRATION_KIND, grant.id, { ownerId: grant.ownerId, refreshId },
+        { database: tx, expiresAt: grant.expiresAt });
+    }
     return { access_token: access, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: refresh, scope: scopes.join(' ') };
   }
 

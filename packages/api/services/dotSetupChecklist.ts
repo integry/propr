@@ -1,6 +1,7 @@
 import { db, getConfigWithClient, getDotWorkerSetupSnapshot, type DotWorkerSetupStatus, type RepoToMonitor } from '@propr/core';
 import type { Knex } from 'knex';
-import { dotWorkerPolicyEnabled, dotWorkerResource } from '../mcp/config.js';
+import { readDotWorkerRuntimePolicy } from '@propr/core/mcp';
+import { dotWorkerResource } from '../mcp/config.js';
 import { readDotMcpSetup, type DotMcpSetup } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
 import { readDotWorkerPolling, type DotPollRedis, type WorkerPollingStatus } from '../mcp/dotWorkerPolling.js';
@@ -31,9 +32,13 @@ export async function observeOAuthSetup(mcp: DotMcpSetup, database: Knex = db): 
   if (!mcp.config) return absent;
   const config = mcp.config;
   const endpointUrl = dotWorkerResource(config.origin);
-  if (!dotWorkerPolicyEnabled(config)) return { ...absent, setup: { endpointUrl, oauthAuthorization: 'disabled' } };
   try {
-    const ids = await validDotOAuthGrantIds(createDotWorkerOAuth(new McpStore(database, config.encryptionKey), config));
+    const current = await readDotWorkerRuntimePolicy(database);
+    if (!current) return { ...absent, setup: { endpointUrl, oauthAuthorization: 'disabled' } };
+    if (current.origin !== config.origin || current.instanceId !== config.instanceId) {
+      return { ...absent, setup: { oauthAuthorization: 'unknown' } };
+    }
+    const ids = await validDotOAuthGrantIds(createDotWorkerOAuth(new McpStore(database, current.encryptionKey), current));
     const isAuthorized = ids.length > 0;
     const repos = isAuthorized ? await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], database, true) : [];
     const monitored = Array.isArray(repos) && repos.some(repo => repo?.enabled === true && typeof repo.name === 'string');

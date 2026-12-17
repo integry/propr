@@ -2,12 +2,17 @@ import { observeOAuthSetup, readDotSetupChecklist } from '../services/dotSetupCh
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { after, test, type TestContext } from 'node:test';
 import express from 'express';
 import knex from 'knex';
-import { activeDotOAuthRegistrationIds, closeConnection, DotAgentQueue } from '@propr/core';
+import { activeDotOAuthRegistrationIds, closeConnection, DotAgentQueue, DotCheckoutStore } from '@propr/core';
 import { up as createMcpTables } from '../../core/src/db/migrations/20260910220000_add_mcp.js';
+import { up as createMcpAdmin } from '../../core/src/db/migrations/20260911000000_add_mcp_admin_settings.js';
 import { up as createAccessLog } from '../../core/src/db/migrations/20260923010000_add_mcp_access_log.js';
 import { up as createWork } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlan } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
@@ -16,11 +21,12 @@ import { up as addDefaults } from '../../core/src/db/migrations/20261216030000_a
 import { configureDemoMode } from '../demoMode.js';
 import type { GitHubUser } from '../authTypes.js';
 import { DOT_WORKER_MCP_PATH, DOT_WORKER_RESOURCE_METADATA_PATH, DOT_WORKER_SCOPE, type McpConfig } from '../mcp/config.js';
-import { invalidateMcpConfigCache } from '../mcp/configResolver.js';
+import { invalidateMcpConfigCache, saveMcpAdminSettingRows } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
 import { readDotWorkerPolling } from '../mcp/dotWorkerPolling.js';
 import { McpOAuthProvider } from '../mcp/oauth.js';
 import { mountMcp } from '../mcp/server.js';
+import { createAdminMcpRoutes } from '../routes/adminMcpRoutes.js';
 import { digest, McpStore } from '../mcp/store.js';
 
 after(closeConnection);
@@ -37,11 +43,11 @@ const admin: GitHubUser = {
 };
 type Tokens = { access_token: string; refresh_token: string; scope: string; expires_in: number };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, extraEnv = {}) {
   const key = randomBytes(32);
   const config: McpConfig = { origin, instanceId: 'fixture-dot-oauth', resource: ordinary, encryptionKey: key };
   const environment = { MCP_ENABLED: 'true', MCP_CONNECT_TRUST: 'false', MCP_PUBLIC_ORIGIN: origin,
-    MCP_INSTANCE_ID: config.instanceId, MCP_ENCRYPTION_KEY: key.toString('base64'), PROPR_ADMIN_USERS: 'bootstrap-fixture' };
+    MCP_INSTANCE_ID: config.instanceId, MCP_ENCRYPTION_KEY: key.toString('base64'), PROPR_ADMIN_USERS: 'bootstrap-fixture', ...extraEnv };
   const previous = Object.fromEntries(Object.keys(environment).map(name => [name, process.env[name]]));
   Object.assign(process.env, environment);
   configureDemoMode(false);
@@ -75,6 +81,7 @@ async function fixture(t: TestContext) {
   });
   await database.schema.createTable('system_configs', table => { table.string('key').primary(); table.text('value'); });
   await createMcpTables(database);
+  await createMcpAdmin(database);
   await createAccessLog(database);
   await createWork(database);
   for (const up of [addPlan, addMerge, addDefaults]) await up(database);
@@ -91,6 +98,11 @@ async function fixture(t: TestContext) {
     next();
   });
   mountMcp(app, { db: database, taskQueue: {} as never, redisClient: redis as never, runtimeBuildQueue: {} as never });
+  // Invoke the production bulk-revocation handler as the fixture owner only.
+  app.post('/api/admin/mcp/revoke-all', (req, res, next) => {
+    if (req.user?.id !== admin.id) { res.status(403).end(); return; }
+    next();
+  }, createAdminMcpRoutes({ database }).revokeAll);
   await new Promise<void>(resolve => local.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(local.address() as AddressInfo).port}`;
   const store = new McpStore(database, key);
@@ -292,4 +304,87 @@ test('OAuth can claim each supported work kind without separate flags, and expli
     assert.ok(assignment.planWorkspace?.inputDigest || assignment.mergeSnapshot?.snapshotId);
   }
   assert.deepEqual(new Set(matches), new Set([id.plan, id.merge]));
+});
+
+test('unexchanged consent is not a worker, while current instance policy fences exchange and claims', async t => {
+  const f = await fixture(t);
+  const approved = await f.approve(await f.pending());
+  const code = f.redirectValue(approved).searchParams.get('code')!;
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  await saveMcpAdminSettingRows({ scope_ceiling: '["read"]' }, f.database);
+  assert.equal((await f.exchange(code)).status, 400, 'fresh execute ceiling applies despite cached endpoint config');
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  await f.database('mcp_admin_settings').where({ key: 'scope_ceiling' }).update({ value: '["read","execute"]' });
+  const result = await f.exchange(code);
+  assert.equal(result.status, 200, await result.clone().text());
+  const tokens: Tokens = await result.json();
+  const id = (await f.workerOAuth.verifyAccessToken(tokens.access_token)).extra.grantId;
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), [id]);
+  const settings = { key: 'scope_ceiling' };
+  await f.database('mcp_admin_settings').where(settings).update({ value: '["read"]' });
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  assert.equal((await f.refresh(tokens)).status, 400);
+  assert.equal((await call(f, tokens.access_token, 'tools/list')).status, 401);
+  await f.database('mcp_admin_settings').where(settings).update({ value: '["read","execute"]' });
+  process.env.MCP_ENABLED = 'false';
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  process.env.MCP_ENABLED = 'true';
+  process.env.MCP_INSTANCE_ID = 'different-fixture-id';
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  process.env.MCP_INSTANCE_ID = f.config.instanceId;
+  process.env.MCP_PUBLIC_ORIGIN = 'https://other.invalid';
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  process.env.MCP_PUBLIC_ORIGIN = f.config.origin;
+  process.env.MCP_ENCRYPTION_KEY = randomBytes(32).toString('base64');
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  process.env.MCP_ENCRYPTION_KEY = f.config.encryptionKey.toString('base64');
+  delete process.env.MCP_ENABLED;
+  await saveMcpAdminSettingRows({ enabled: 'false' }, f.database);
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  await saveMcpAdminSettingRows({ enabled: 'true' }, f.database);
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), [id]);
+  const refresh = f.database('mcp_records').where({ kind: 'refresh', id: digest(tokens.refresh_token) });
+  await refresh.update({ expires_at: Date.now() - 1 });
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  const other = await f.connect();
+  assert.equal((await activeDotOAuthRegistrationIds(f.database)).length, 1);
+  assert.equal((await f.request('/api/admin/mcp/revoke-all', { method: 'POST' })).status, 200);
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
+  assert.equal((await call(f, other.access_token, 'tools/list')).status, 401);
+  assert.equal((await f.database('mcp_records').select('id')).length, 0);
+});
+
+test('exchanged OAuth worker can retrieve only the exact pinned local archive from the mounted route', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dot-oauth-archive-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const clones = join(root, 'clones');
+  const worktrees = join(root, 'worktrees');
+  const clone = join(clones, repo);
+  const worktree = join(worktrees, repo, 'task');
+  const f = await fixture(t, { DATA_DIR: join(root, 'data'), GIT_CLONES_BASE_PATH: clones, GIT_WORKTREES_BASE_PATH: worktrees });
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: clone, encoding: 'utf8' }).trim();
+  mkdirSync(clone, { recursive: true });
+  git('init', '-q');
+  writeFileSync(join(clone, 'example.md'), 'Pinned synthetic bytes.\n');
+  git('add', 'example.md');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture');
+  git('worktree', 'add', '--detach', worktree, 'HEAD');
+  const pin = { id: randomUUID(), repository: repo, baseSha: git('rev-parse', 'HEAD'), expiresAt: Date.now() + 60_000 };
+  assert.equal(await new DotCheckoutStore().publish(pin, worktree, AbortSignal.timeout(10_000)), true);
+  await f.queue.enqueue({ ...pin, kind: 'execute', model: 'synthetic-model', prompt: 'Read one synthetic file.' });
+  const { access_token: token } = await f.connect();
+  const { assignment } = toolValue(await tool(f, token, 'claim_dot_work'));
+  const checkout = (bearer: string) => f.request(`${DOT_WORKER_MCP_PATH}/checkout/${pin.id}`, { method: 'POST', headers: {
+    Authorization: `Bearer ${bearer}`, 'X-ProPR-Dot-Repository': repo, 'X-ProPR-Dot-Lease': assignment.lease,
+  } });
+  assert.equal((await checkout((await f.connect()).access_token)).status, 404);
+  const response = await checkout(token);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-propr-dot-commit'), pin.baseSha);
+  assert.equal(response.headers.get('content-type'), 'application/x-tar');
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(bytes.subarray(0, 100).toString().replace(/\0.*$/su, ''), 'example.md');
+  assert.equal(bytes.subarray(512, 512 + 24).toString().replace(/\0.*$/su, ''), 'Pinned synthetic bytes.\n');
+  await f.workerOAuth.revokeGrant((await f.workerOAuth.verifyAccessToken(token)).extra.grantId);
+  assert.equal((await checkout(token)).status, 401);
 });

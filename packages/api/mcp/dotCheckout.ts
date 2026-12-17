@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DotAgentQueue, DotCheckoutStore, loadMonitoredReposRaw, makeDotCheckoutTar } from '@propr/core';
+import { DotAgentQueue, DotCheckoutStore, getConfigWithClient, makeDotCheckoutTar, type RepoToMonitor } from '@propr/core';
 import type { Request, RequestHandler, Response } from 'express';
 import type { Knex } from 'knex';
 import { authenticateDotWorker } from './dotWorker.js';
@@ -39,8 +39,11 @@ function requestPin(req: Request): CheckoutRequest | null {
 export function createDotCheckoutHandler(db: Knex, deps?: CheckoutDependencies, authenticate: DotCheckoutAuthenticate = authenticateDotWorker): RequestHandler {
   const { queue, store, monitored, authenticate: authorize } = deps ?? {
     authenticate,
-    monitored: async (repo: string) => (await loadMonitoredReposRaw({ fresh: true }))
-      .some(config => config.enabled && config.name.toLowerCase() === repo),
+    monitored: async (repo: string) => {
+      const repos = await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], db, true);
+      return Array.isArray(repos) && repos.some(entry => entry?.enabled === true && typeof entry.name === 'string'
+        && entry.name.toLowerCase() === repo);
+    },
     queue: new DotAgentQueue(db),
     store: new DotCheckoutStore(),
   };

@@ -1,27 +1,27 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import { db } from '@propr/core';
-import { loadMcpConfig, type McpConfig, type McpScope, MCP_SCOPES } from './config.js';
+import { loadMcpConfig, type McpConfig, type McpScope } from './config.js';
 import { isDemoMode } from '../demoMode.js';
 import {
   deriveTunnelMcpEnvironment, getConnectMcpState, isHostedTunnelMode, loadTunnelMcpEncryptionKey,
   McpSetupError, type ConnectMcpState,
 } from './tunnelMode.js';
 
-export const DEFAULT_UI_SCOPE_CEILING: McpScope[] = ['read', 'plan', 'review'];
-const MCP_ENCRYPTION_CONTEXT = 'propr:mcp:v1';
+import {
+  DEFAULT_UI_SCOPE_CEILING, deriveEncryptionKey, deriveKeyCheckValue, derivePublicOrigin,
+  loadMcpAdminSettings as readMcpAdminSettings, type McpAdminSettings,
+} from '@propr/core/mcp';
+
+export { DEFAULT_UI_SCOPE_CEILING, derivePublicOrigin, type McpAdminSettings };
+export function loadMcpAdminSettings(database: Knex = db): Promise<McpAdminSettings> {
+  return readMcpAdminSettings(database);
+}
+
 const CACHE_TTL_MS = 5_000;
 
 type DotMcpEndpoint = Pick<McpConfig, 'instanceId' | 'resource'>;
 export type DotMcpSetup = { status: 'verified'; endpoint: DotMcpEndpoint; config?: McpConfig } | { status: 'not_configured' | 'unknown' };
-
-export interface McpAdminSettings {
-  enabled: boolean;
-  instanceId?: string;
-  keyCheckValue?: string;
-  scopeCeiling: McpScope[];
-  connectEnabled: boolean;
-}
 
 export interface McpStatus {
   enabled: boolean;
@@ -96,27 +96,6 @@ function freshCachedConfig(now: number): McpConfig | null | undefined {
   return _cachedConfig !== undefined && now - _cacheTimestamp < CACHE_TTL_MS ? _cachedConfig : undefined;
 }
 
-export async function loadMcpAdminSettings(database: Knex = db): Promise<McpAdminSettings> {
-  const rows = await database('mcp_admin_settings').select<Array<{ key: string; value: string }>>();
-  const settings: McpAdminSettings = { enabled: false, scopeCeiling: DEFAULT_UI_SCOPE_CEILING, connectEnabled: true };
-  for (const row of rows) {
-    switch (row.key) {
-      case 'enabled': settings.enabled = row.value === 'true'; break;
-      case 'instance_id': settings.instanceId = row.value; break;
-      case 'key_check_value': settings.keyCheckValue = row.value; break;
-      case 'scope_ceiling': {
-        try {
-          const parsed: unknown = JSON.parse(row.value);
-          if (Array.isArray(parsed)) settings.scopeCeiling = (parsed as string[]).filter(s => (MCP_SCOPES as readonly string[]).includes(s)) as McpScope[];
-        } catch { /* ignore */ }
-        break;
-      }
-      case 'connect_enabled': settings.connectEnabled = row.value !== 'false'; break;
-    }
-  }
-  return settings;
-}
-
 /**
  * Forget the encryption-key fingerprint so a rotated secret can be adopted.
  * Only meaningful once the records encrypted under the previous key are gone
@@ -148,39 +127,6 @@ export async function saveMcpAdminSettingRows(updates: Record<string, string>, d
   const now = Date.now();
   const rows = Object.entries(updates).map(([key, value]) => ({ key, value, updated_at: now }));
   if (rows.length > 0) await database('mcp_admin_settings').insert(rows).onConflict('key').merge();
-}
-
-function deriveEncryptionKey(env: NodeJS.ProcessEnv): Buffer | undefined {
-  if (env.MCP_ENCRYPTION_KEY) {
-    const raw = Buffer.from(env.MCP_ENCRYPTION_KEY, 'base64');
-    return raw.length === 32 ? raw : undefined;
-  }
-  const secret = env.PROPR_CREDENTIAL_ENCRYPTION_KEY?.trim()
-    || env.SYSTEM_TASK_SECRET?.trim()
-    || env.SESSION_SECRET?.trim();
-  if (!secret) return undefined;
-  return createHash('sha256').update(MCP_ENCRYPTION_CONTEXT).update('\0').update(secret).digest();
-}
-
-function deriveKeyCheckValue(key: Buffer): string {
-  return createHash('sha256').update('propr:mcp:key-check').update('\0').update(key).digest('hex');
-}
-
-/** The instance's public HTTPS API origin: MCP_PUBLIC_ORIGIN, API_PUBLIC_URL or GH_OAUTH_CALLBACK_URL, first HTTPS one. */
-export function derivePublicOrigin(env: NodeJS.ProcessEnv): string | undefined {
-  const candidates = [
-    env.MCP_PUBLIC_ORIGIN,
-    env.API_PUBLIC_URL ? (() => { try { return new URL(env.API_PUBLIC_URL!).origin; } catch { return undefined; } })() : undefined,
-    env.GH_OAUTH_CALLBACK_URL ? (() => { try { return new URL(env.GH_OAUTH_CALLBACK_URL!).origin; } catch { return undefined; } })() : undefined,
-  ];
-  for (const c of candidates) {
-    if (!c) continue;
-    try {
-      const u = new URL(c);
-      if (u.protocol === 'https:') return u.origin;
-    } catch { /* skip */ }
-  }
-  return undefined;
 }
 
 /**
