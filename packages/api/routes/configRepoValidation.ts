@@ -5,7 +5,7 @@ import { normalizeOptionalBranchName } from './branchNameValidation.js';
 import { normalizeContextRepositories } from './configRepoContext.js';
 import { normalizeRepoAutoAssign, preserveRepoAutoAssign, withDefaultRepoAutoAssign } from './configRepoAutoAssign.js';
 import { preserveRepoPrTitleStatus } from './configRepoPrTitleStatus.js';
-import { isValidAutoResolveMergeConflicts, normalizeStoredAutoResolveMergeConflicts, preserveRepoAutoResolveMergeConflicts, withAutoResolveMergeConflicts } from './configRepoAutoResolve.js';
+import { isValidBranchOverride, normalizeBranchOverride, preserveRepoBranchOverride, withBranchOverride } from './configRepoAutoResolve.js';
 
 const MAX_VISUAL_PREVIEW_INSTRUCTIONS_LENGTH = 4000;
 
@@ -57,11 +57,7 @@ function parseRepoObject(repo: unknown): ValidationResult<Partial<RepoToMonitor>
 
 function validateRepoIdentity(candidate: Partial<RepoToMonitor>): ValidationResult<{ name: string; enabled: boolean }> {
   const { name, enabled } = candidate;
-  if (
-    typeof name !== 'string' ||
-    !isValidRepoName(name) ||
-    typeof enabled !== 'boolean'
-  ) {
+  if (typeof name !== 'string' || !isValidRepoName(name) || typeof enabled !== 'boolean') {
     return failure('Invalid repository format: name must be owner/repo and enabled must be a boolean');
   }
   return success({ name, enabled });
@@ -77,7 +73,7 @@ export function withDefaultRepoAutoFollowup(repo: RepoToMonitor): RepoToMonitor 
 
 export function withDefaultRepoOptions(repo: RepoToMonitor): RepoToMonitor {
   return {
-    ...withAutoResolveMergeConflicts(withDefaultRepoAutoAssign(withDefaultRepoAutoFollowup(repo)), normalizeStoredAutoResolveMergeConflicts(repo.autoResolveMergeConflicts)),
+    ...withBranchOverride(withDefaultRepoAutoAssign(withDefaultRepoAutoFollowup(repo)), normalizeBranchOverride(repo.autoResolveMergeConflicts)),
     cancelCiDuringFollowup: repo.cancelCiDuringFollowup === true,
     cancelCiDuringFollowupWorkflows: normalizeStoredWorkflowSelection(repo.cancelCiDuringFollowupWorkflows),
     nonBlockingChecks: normalizeStoredWorkflowSelection(repo.nonBlockingChecks),
@@ -380,7 +376,8 @@ function validateOptionalBooleans(candidate: Partial<RepoToMonitor>, repoName: s
       return failure(`Invalid ${field} format for ${repoName}: must be a boolean`);
     }
   }
-  if (!isValidAutoResolveMergeConflicts(candidate.autoResolveMergeConflicts)) return failure(`Invalid autoResolveMergeConflicts format for ${repoName}: must be a boolean or null`);
+  if (!isValidBranchOverride(candidate.autoUpdateCleanBranches)) return failure(`Invalid autoUpdateCleanBranches for ${repoName}: must be a boolean or null`);
+  if (!isValidBranchOverride(candidate.autoResolveMergeConflicts)) return failure(`Invalid autoResolveMergeConflicts format for ${repoName}: must be a boolean or null`);
   return success(undefined);
 }
 
@@ -414,7 +411,8 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
   const autoAssign = normalizeRepoAutoAssign(candidate, name);
   if (!autoAssign.ok) return autoAssign;
 
-  return success(withAutoResolveMergeConflicts({
+  return success(withBranchOverride({
+    ...(candidate.autoUpdateCleanBranches != null ? { autoUpdateCleanBranches: candidate.autoUpdateCleanBranches } : {}),
     id: candidate.id?.trim() || randomUUID(),
     name,
     enabled,
@@ -431,7 +429,7 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
     alias: alias.value,
     baseBranch: baseBranch.value,
     defaultBranch: defaultBranch.value
-  }, normalizeStoredAutoResolveMergeConflicts(candidate.autoResolveMergeConflicts)));
+  }, normalizeBranchOverride(candidate.autoResolveMergeConflicts)));
 }
 
 /**
@@ -478,7 +476,8 @@ export function preserveRepoSettings(
   repos = preserveRepoCancelCiDuringFollowup(previousRepos, repos, incomingRepos);
   repos = preserveRepoCancelCiWorkflows(previousRepos, repos, incomingRepos);
   repos = preserveRepoNonBlockingChecks(previousRepos, repos, incomingRepos);
-  repos = preserveRepoAutoResolveMergeConflicts(previousRepos, preserveRepoNotifications(previousRepos, repos, incomingRepos), incomingRepos);
+  repos = preserveRepoBranchOverride(previousRepos, repos, incomingRepos, 'autoUpdateCleanBranches');
+  repos = preserveRepoBranchOverride(previousRepos, preserveRepoNotifications(previousRepos, repos, incomingRepos), incomingRepos);
   repos = preserveRepoAutoAssign(previousRepos, preserveRepoGitHubPrTemplateFallback(previousRepos, repos, incomingRepos), incomingRepos);
   repos = preserveRepoPrTitleStatus(previousRepos, repos, incomingRepos);
   return preserveRepoVisualPreview(previousRepos, repos, incomingRepos);

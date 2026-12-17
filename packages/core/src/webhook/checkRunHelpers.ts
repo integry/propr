@@ -674,6 +674,7 @@ export interface PRAutoMergeInfo {
     ultrafixStateUnavailable?: boolean;
     isDraft: boolean;
     baseBranch: string;
+    baseSha?: string;
     headBranch: string;
     mergeable: boolean | null;
     mergeableState: string;
@@ -908,6 +909,7 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
             ultrafixStateUnavailable: ultrafixState?.unavailable === true,
             isDraft,
             baseBranch,
+            baseSha: prResponse.data.base.sha,
             headBranch,
             ...(headSha ? { headSha } : {}),
             mergeable,

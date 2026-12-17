@@ -4,6 +4,7 @@ import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, M
 interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>> {
   usage_tips_enabled?: unknown;
   auto_followup_score_threshold?: unknown;
+  clean_branch_update_mode?: unknown;
   auto_resolve_merge_conflicts?: unknown;
   auto_resolve_merge_conflicts_max_attempts?: unknown;
   dashboard_summary_enabled?: unknown;
@@ -46,6 +47,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
 export type SettingSaveName =
   | 'usage_tips_enabled'
   | 'auto_followup_score_threshold'
+  | 'clean_branch_update_mode'
   | 'auto_resolve_merge_conflicts'
   | 'auto_resolve_merge_conflicts_max_attempts'
   | 'dashboard_summary_enabled'
@@ -134,11 +136,23 @@ function extractUsageTipSettingSaves(fields: SettingFields): SettingSavesResult 
   return { saves, normalized };
 }
 
+function isCleanBranchUpdateMode(value: unknown) {
+  return value === 'off' || value === 'failing_or_active' || value === 'all_open';
+}
+
 export async function extractSettingSaves(fields: SettingFields): Promise<SettingSavesResult> {
   const result = extractUsageTipSettingSaves(fields);
   if (result.error) return result;
   const { saves, normalized } = result;
 
+  if (fields.clean_branch_update_mode !== undefined) {
+    const mode = fields.clean_branch_update_mode;
+    if (!isCleanBranchUpdateMode(mode)) {
+      return { error: 'Invalid clean_branch_update_mode', saves: [], normalized };
+    }
+    normalized.clean_branch_update_mode = mode;
+    saves.push({ name: 'clean_branch_update_mode' });
+  }
   if (fields.auto_followup_score_threshold !== undefined) {
     const v = validateStrictInt(fields.auto_followup_score_threshold, 0, 9);
     if (v === null) return { error: 'auto_followup_score_threshold must be an integer between 0 and 9', saves: [], normalized };

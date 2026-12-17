@@ -20,6 +20,7 @@ interface Fixture {
     pr: Record<string, unknown>;
     checkRuns: Array<{ name: string; status: string; conclusion: string | null }>;
     status: { state: string; total_count: number; statuses: Array<{ context: string; state: string }> };
+    commits?: Record<string, unknown>;
     checkRunsError?: boolean;
     reviews: Array<{ state: string; user: { login: string } }>;
     reviewsError?: boolean;
@@ -69,6 +70,7 @@ function fakeGitHub(state: Fixture) {
                 case 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs':
                     if (state.checkRunsError) throw Object.assign(new Error('checks down'), { status: 502 });
                     return { data: { check_runs: state.checkRuns } };
+                case 'GET /repos/{owner}/{repo}/commits/{ref}': return { data: state.commits?.[String(params.ref)] };
                 case 'GET /repos/{owner}/{repo}/commits/{ref}/status': return { data: state.status };
                 case 'GET /repos/{owner}/{repo}/issues/{issue_number}':
                     if (state.issueError) throw Object.assign(new Error('issues down'), { status: 502 });
@@ -109,6 +111,7 @@ async function evaluate(state: Fixture, deps: Partial<Deps> = {}, spelling: [own
     const result = await evaluatePullRequestReadiness(spelling[0], spelling[1], 7, {
         octokit: github.octokit,
         observations: observations.store,
+        loadCleanBranchDispatch: async () => false,
         loadReviewScores: async () => [score()],
         loadNonBlockingChecks: async () => [],
         loadUltrafixState: async () => null,
@@ -260,6 +263,49 @@ test('human_review gate: a change request on page one is superseded by the same 
     const truncated = (await evaluate(fixture({ reviews: endless }))).result;
     assert.deepEqual(gateOf(truncated, 'human_review'), { gate: 'human_review', status: 'unknown', reason: 'review_state_unavailable' });
     assert.notEqual(truncated.verdict, 'ready');
+});
+
+test('a manually updated reviewed branch remains stale but eligible without a clean-sweep dispatch', async () => {
+    for (const { committer, verified } of [{ committer: { login: 'web-flow' }, verified: true }, { committer: null, verified: false }]) {
+        const base = 'c'.repeat(40);
+        const state = fixture({
+            pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+            commits: { [HEAD]: {
+                sha: HEAD, committer, parents: [{ sha: OLD_HEAD }, { sha: base }],
+                commit: { verification: { verified }, tree: { sha: 'd'.repeat(40) } },
+            } },
+        });
+        const checked = await evaluate(state, { loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })] });
+        const aiReview = gateOf(checked.result, 'ai_review');
+        assert.equal(aiReview.status, 'waiting');
+        assert.equal(aiReview.reason, 'review_stale_head');
+        assert.equal(checked.result.review?.matchesCurrentHead, false);
+        assert.equal(checked.result.autoMerge.eligible, 'eligible');
+        assert.equal(checked.result.autoMerge.reason, 'pr_label');
+        assert.deepEqual(checked.observations.writes, []);
+    }
+});
+
+test('readiness holds a signed update when the prior review proof expired', async () => {
+    const base = 'c'.repeat(40);
+    const state = fixture({
+        pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+        commits: {
+            [HEAD]: {
+                sha: HEAD, committer: { login: 'web-flow' }, parents: [{ sha: OLD_HEAD }, { sha: base }],
+                commit: { verification: { verified: true }, tree: { sha: 'd'.repeat(40) } },
+            },
+        },
+    });
+    const checked = await evaluate(state, {
+        loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })],
+        loadCleanBranchDispatch: async (repository, prNumber, parent) => repository === 'acme/app' && prNumber === 7 && parent === OLD_HEAD,
+    });
+    assert.deepEqual(gateOf(checked.result, 'ai_review'), { gate: 'ai_review', status: 'unknown', reason: 'review_scores_unavailable' });
+    assert.equal(checked.result.autoMerge.eligible, 'transient');
+    assert.equal(checked.result.autoMerge.reason, 'review_unavailable');
+    assert.notEqual(checked.result.verdict, 'ready');
+    assert.deepEqual(checked.observations.writes, []);
 });
 
 test('ai_review gate: no review, stale head, below goal and goal reached', async () => {

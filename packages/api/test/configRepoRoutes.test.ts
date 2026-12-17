@@ -70,31 +70,16 @@ test('POST repository config persists an enabled option without enabling other r
 
   assert.equal(response.statusCode, 200);
   assert.equal(saveMonitoredRepos.mock.calls.length, 1);
+  const defaults = {
+    enabled: true, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
+    notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false,
+    autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
+    visualPreview: { enabled: false, types: ['image'] },
+    alias: undefined, baseBranch: undefined, defaultBranch: undefined, contextRepositories: undefined
+  };
   assert.deepEqual(saveMonitoredRepos.mock.calls[0]?.arguments[0], [
-    {
-      id: 'repo-1',
-      name: 'integry/propr',
-      enabled: true,
-      autoFollowupOnFailedCi: true, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
-      notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false, autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
-      visualPreview: { enabled: false, types: ['image'] },
-      alias: undefined,
-      baseBranch: undefined,
-      defaultBranch: undefined,
-      contextRepositories: undefined
-    },
-    {
-      id: 'repo-2',
-      name: 'integry/other',
-      enabled: true,
-      autoFollowupOnFailedCi: false, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
-      notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false, autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
-      visualPreview: { enabled: false, types: ['image'] },
-      alias: undefined,
-      baseBranch: undefined,
-      defaultBranch: undefined,
-      contextRepositories: undefined
-    }
+    { ...defaults, id: 'repo-1', name: 'integry/propr', autoFollowupOnFailedCi: true },
+    { ...defaults, id: 'repo-2', name: 'integry/other', autoFollowupOnFailedCi: false }
   ]);
 });
 
@@ -416,4 +401,37 @@ test('repository read failures retain tolerant defaults but strict launch policy
   assert.deepEqual(await loadMonitoredRepos(), []);
   assert.deepEqual(await loadMonitoredReposRaw(), []);
   await assert.rejects(loadMonitoredReposStrict(), /DB unavailable/);
+});
+
+test('add-only repository setup preserves existing disabled entries and their stored options', async () => {
+  const stored: RepoToMonitor[] = [{
+    id: 'kept', name: 'integry/propr', enabled: false, baseBranch: 'release', nonBlockingChecks: ['Preview'],
+  }];
+  const save = mock.fn(async () => true);
+  const routes = createRepoPostRoutes(stored, save);
+  const response = createResponse();
+  await routes.postRepos({ body: { addOnly: true, repos_to_monitor: [
+    { id: 'ignored', name: 'Integry/Propr', enabled: true },
+    { id: 'new', name: 'integry/fixture', enabled: true },
+  ] } } as never, response as never);
+
+  assert.equal(response.statusCode, 200);
+  const written = save.mock.calls[0]?.arguments[0] as RepoToMonitor[];
+  assert.deepEqual(written[0], stored[0]);
+  assert.equal(written[1].name, 'integry/fixture');
+  assert.equal(written[1].enabled, true);
+});
+
+test('clean branch update override survives legacy saves, synchronizes branches and can return to inherit', async () => {
+  const legacy = ['main', 'release'].map(baseBranch => ({ id: baseBranch, name: 'org/repo', enabled: true, baseBranch }));
+  const previous = legacy.map(entry => ({ ...entry, autoUpdateCleanBranches: false }));
+  for (const [patch, expected] of [[{}, false], [{ autoUpdateCleanBranches: true }, true],
+    [{ autoUpdateCleanBranches: null }, undefined]] as const) {
+    const save = mock.fn<(repos: RepoToMonitor[]) => Promise<boolean>>(async () => true);
+    const routes = createRepoPostRoutes(previous, save);
+    const response = createResponse();
+    await routes.postRepos({ body: { repos_to_monitor: [legacy[0], { ...legacy[1], ...patch }] } } as never, response as never);
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(save.mock.calls[0].arguments[0].map(entry => entry.autoUpdateCleanBranches), [expected, expected]);
+  }
 });

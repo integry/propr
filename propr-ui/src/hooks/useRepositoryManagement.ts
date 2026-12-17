@@ -36,8 +36,9 @@ import {
   resolveRepositoryNotificationsEnabled,
   toggleRepositoryCancelCiDuringFollowup,
   toggleRepositoryNotifications,
-  updateRepositoryAutoResolveMergeConflicts,
+  updateRepositoryBranchOverride,
   updateRepositoryVisualPreview,
+  type RepositoryBranchOverride,
   type ManagedRepo,
   type VisualPreviewSettings
 } from './repositoryVisualPreview';
@@ -84,7 +85,7 @@ export interface UseRepositoryManagementResult {
   handleUpdateCancelCiWorkflows: (repoId: string, workflows: string[]) => void;
   handleUpdateNonBlockingChecks: (repoId: string, checks: string[]) => void;
   handleToggleNotifications: (repoId: string) => void;
-  handleUpdateAutoResolveMergeConflicts: (repoId: string, value: boolean | null) => void;
+  handleUpdateBranchOverride: (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => void;
   handleToggleAutoAssign: (repoId: string) => void;
   handleUpdateAutoAssignTarget: (repoId: string, login: string | null) => void;
   handleToggleAutoAssignReview: (repoId: string) => void;
@@ -162,7 +163,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
             const baseBranch = repoObj.baseBranch as string | undefined;
             const userPref = name ? (prefs[name] || {}) : {};
             if (name) {
-              return { id, name, enabled, autoFollowupOnFailedCi, cancelCiDuringFollowup, cancelCiDuringFollowupWorkflows, nonBlockingChecks, notificationsEnabled, autoResolveMergeConflicts, autoAssignPullRequests, autoAssignDefaultAssignee, autoAssignRequestReview, prTitleStatus, visualPreview, alias, baseBranch, starred: userPref.starred, hidden: userPref.hidden };
+              return { id, name, enabled, autoUpdateCleanBranches: typeof repoObj.autoUpdateCleanBranches === 'boolean' ? repoObj.autoUpdateCleanBranches : null, autoFollowupOnFailedCi, cancelCiDuringFollowup, cancelCiDuringFollowupWorkflows, nonBlockingChecks, notificationsEnabled, autoResolveMergeConflicts, autoAssignPullRequests, autoAssignDefaultAssignee, autoAssignRequestReview, prTitleStatus, visualPreview, alias, baseBranch, starred: userPref.starred, hidden: userPref.hidden };
             }
           }
           return null;
@@ -470,9 +471,9 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     performAutoSave(newRepos);
   };
 
-  const handleUpdateAutoResolveMergeConflicts = (repoId: string, value: boolean | null) => {
+  const handleUpdateBranchOverride = (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => {
     if (!canManageRepositories) return;
-    const newRepos = updateRepositoryAutoResolveMergeConflicts(repos, repoId, value);
+    const newRepos = updateRepositoryBranchOverride(repos, repoId, value, field);
     if (newRepos === repos) return;
     setRepos(newRepos);
     performAutoSave(newRepos);
@@ -558,7 +559,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   return {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, loadRepos, handleStopIndexing, handleReindexRepo, handleAddRepo,
-    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateAutoResolveMergeConflicts, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
+    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
     handleRetry, setError
   };
 }

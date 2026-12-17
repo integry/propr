@@ -143,6 +143,7 @@ export function useSettingsState() {
         planner_context_model: settingsToSave.planner_context_model,
         planner_generation_model: settingsToSave.planner_generation_model,
         default_agent_alias: settingsToSave.default_agent_alias,
+        clean_branch_update_mode: settingsToSave.clean_branch_update_mode,
         auto_resolve_merge_conflicts: settingsToSave.auto_resolve_merge_conflicts,
         followup_requires_assignment: settingsToSave.followup_requires_assignment,
         review_status_check_enabled: settingsToSave.review_status_check_enabled, plan_dependency_links_readback: settingsToSave.plan_dependency_links_readback, epic_tracking_issue_enabled: settingsToSave.epic_tracking_issue_enabled,
