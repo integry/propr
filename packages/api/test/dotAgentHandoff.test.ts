@@ -15,6 +15,7 @@ import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent
 import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addSubagentDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+import { up as addReviewWindow } from '../../core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
 import { performConflictResolution } from '../../core/src/git/conflictResolution.js';
 import { captureDotMergeSnapshot, bindDotMergeCarrier } from '../../core/src/agents/dot/dotMergeSnapshot.js';
 
@@ -27,6 +28,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   await addPlanWorkspace(a);
   await addMergeSnapshot(a);
   await addSubagentDefaults(a);
+  await addReviewWindow(a);
   git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
   writeFileSync(join(temp, 'notes.txt'), 'Before\n');
   git('add', 'notes.txt'); git('commit', '-qm', 'Fixture');
@@ -73,9 +75,9 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
     assert.ok(!json.error && !json.result.isError, data);
     return JSON.parse(json.result.content[0].text);
   };
-  const claim = async (includePlanning = false, includeMergeConflicts = false, includeSubagentDefaults = true) => {
+  const claim = async (includePlanning = false, includeMergeConflicts = false, includeSubagentDefaults = true, reviewsOnly = false) => {
     for (let attempt = 0; attempt < 300; attempt += 1) {
-      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts, ...(includeSubagentDefaults && { includeSubagentDefaults }) });
+      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts, ...(reviewsOnly && { reviewsOnly }), ...(includeSubagentDefaults && { includeSubagentDefaults }) });
       if (assignment) return assignment;
       await sleep(10);
     }
@@ -104,7 +106,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.equal(git('diff', '--cached'), '');
   assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Retry.' } })).accepted, false);
   const analyzing = agent.analyze('Review the PR diff.', { repository, taskId: 'task-23', prNumber: 15, executionType: 'pr-review', repositoryRevision: head, timeoutMs: 3000 });
-  const readOnly = await claim();
+  const readOnly = await claim(false, false, true, true);
   assert.deepEqual(readOnly.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(readOnly.kind, 'analyze');
   assert.equal(readOnly.prNumber, 15);

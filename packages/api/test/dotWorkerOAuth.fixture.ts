@@ -13,6 +13,7 @@ import { up as createWork } from '../../core/src/db/migrations/20261216000000_cr
 import { up as addPlan } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMerge } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+import { up as addReviewWindow } from '../../core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
 import { configureDemoMode } from '../demoMode.js';
 import type { GitHubUser } from '../authTypes.js';
 import { DOT_WORKER_MCP_PATH, DOT_WORKER_SCOPE, type McpConfig } from '../mcp/config.js';
@@ -91,7 +92,7 @@ export async function fixture(t: TestContext, extraEnv = {}) {
   await createMcpAdmin(database);
   await createAccessLog(database);
   await createWork(database);
-  for (const up of [addPlan, addMerge, addDefaults]) await up(database);
+  for (const up of [addPlan, addMerge, addDefaults, addReviewWindow]) await up(database);
   await database('instance_members').insert([admin, secondAdmin].map(user => ({
     github_user_id: user.id, github_username: user.username, role: 'admin', source: 'local',
   })));

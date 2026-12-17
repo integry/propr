@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
     DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
-    normalizeDotSubagentDefaults, type DotSubagentDefaults,
+    normalizeDotSubagentDefaults, DOT_REVIEW_CLAIM_WINDOW_MS, type DotSubagentDefaults,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
 } from '@propr/shared';
 import type { DotMergeSnapshot } from './dotMergeSnapshot.js';
@@ -10,6 +10,7 @@ import type { DotPlanSnapshot } from '../../services/taskPlanning/dotPlanWorkspa
 
 const TABLE = 'dot_agent_work';
 const LEASE_MS = 5 * 60_000;
+export const DOT_MAX_RESULT_TIMEOUT_MS = 60 * 60_000;
 const MAX_PROGRESS = 64;
 const PAYLOAD_RETENTION_MS = 24 * 60 * 60_000;
 const PURGE_LIMIT = 100;
@@ -34,6 +35,13 @@ export interface DotAgentWork {
     expiresAt: number;
 }
 
+/** Only ProPR's pinned PR review adapter submits a relative result budget. */
+export type DotAgentWorkSubmission =
+    | (DotAgentWork & { reviewResultTimeoutMs?: undefined })
+    | (Omit<DotAgentWork, 'expiresAt'> & { reviewResultTimeoutMs: number; expiresAt?: undefined });
+
+type DotClaimLanes = { includePlanning?: boolean; includeMergeConflicts?: boolean; reviewsOnly?: boolean };
+
 export interface DotAgentClaim extends DotAgentWork {
     lease: string;
     leaseExpiresAt: number;
@@ -52,7 +60,8 @@ export interface DotAgentResult {
     mergeResult?: DotMergeOutputPayload;
 }
 
-type State = 'pending' | 'leased' | 'completed' | 'cancelled';
+// 'awaiting' is invisible to old claimers during rolling upgrades.
+type State = 'pending' | 'awaiting' | 'leased' | 'completed' | 'cancelled';
 interface WorkRow {
     id: string;
     repository: string;
@@ -69,6 +78,7 @@ interface WorkRow {
     prompt: string;
     model: string;
     work_expires_at: number;
+    review_result_timeout_ms: number | null;
     enqueued_at: number;
     state: State;
     lease_holder: string | null;
@@ -84,7 +94,7 @@ interface WorkRow {
 
 type ProgressEntry = DotAgentProgress & { at: number };
 export interface DotAgentWorkState extends DotAgentWork {
-    state: State | 'expired';
+    state: Exclude<State, 'awaiting'> | 'expired';
     attempts: number;
     progress: ProgressEntry[];
     result: DotAgentResult | null;
@@ -113,7 +123,7 @@ function checkHolder(holder: string): void {
     checkText(holder, 'holder', 260);
 }
 
-function checkWork(work: DotAgentWork): string {
+function checkWork(work: DotAgentWorkSubmission): string {
     const repository = repositoryKey(work.repository);
     checkId(work.id);
     checkText(work.model, 'model', 260);
@@ -122,18 +132,27 @@ function checkWork(work: DotAgentWork): string {
     for (const number of [work.issueNumber, work.prNumber]) {
         if (number !== undefined && (!Number.isSafeInteger(number) || number < 1)) throw new TypeError('Invalid Dot work reference');
     }
-    if (!Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1 ||
-        !['execute', 'analyze', 'plan', 'merge'].includes(work.kind) ||
+    if (!['execute', 'analyze', 'plan', 'merge'].includes(work.kind) ||
         (work.responseFormat !== undefined && work.responseFormat !== 'text' && work.responseFormat !== 'json') ||
         (work.baseSha !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(work.baseSha))) {
         throw new TypeError('Invalid Dot work request');
     }
+    checkWorkTiming(work);
     checkPlanWork(work);
     checkMergeWork(work);
     return repository;
 }
 
-function checkPlanWork(work: DotAgentWork): void {
+function checkWorkTiming(work: DotAgentWorkSubmission): void {
+    if (work.reviewResultTimeoutMs === undefined) {
+        if (!Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1) throw new TypeError('Invalid Dot work request');
+    } else if (work.expiresAt !== undefined || work.kind !== 'analyze' || !work.prNumber || !work.baseSha || work.responseFormat !== 'text'
+        || !Number.isSafeInteger(work.reviewResultTimeoutMs) || work.reviewResultTimeoutMs < 1_000 || work.reviewResultTimeoutMs > DOT_MAX_RESULT_TIMEOUT_MS) {
+        throw new TypeError('Invalid scheduled Dot PR review');
+    }
+}
+
+function checkPlanWork(work: Omit<DotAgentWork, 'expiresAt'>): void {
     if (((work.kind === 'plan') !== (work.planWorkspace !== undefined)) ||
         (work.kind === 'plan' && [work.baseSha, work.issueNumber, work.prNumber, work.responseFormat].some(value => value !== undefined)) ||
         (work.planWorkspace && !validPlanEnvelope(work.planWorkspace, 3))) {
@@ -141,7 +160,7 @@ function checkPlanWork(work: DotAgentWork): void {
     }
 }
 
-function checkMergeWork(work: DotAgentWork): void {
+function checkMergeWork(work: Omit<DotAgentWork, 'expiresAt'>): void {
     if (((work.kind === 'merge') !== (work.mergeSnapshot !== undefined)) ||
         (work.mergeSnapshot && (!work.prNumber || work.baseSha || work.responseFormat || work.issueNumber ||
             !/^[0-9a-f]{64}$/.test(work.mergeSnapshot.snapshotId) || !Array.isArray(work.mergeSnapshot.files) ||
@@ -218,16 +237,21 @@ function toWork(row: WorkRow): DotAgentWork {
 export class DotAgentQueue {
     constructor(private readonly db: Knex, private readonly now = Date.now) {}
 
-    async enqueue(work: DotAgentWork): Promise<void> {
+    async supportsScheduledReviews(): Promise<boolean> {
+        return this.db.schema.hasColumn(TABLE, 'review_result_timeout_ms');
+    }
+
+    async enqueue(work: DotAgentWorkSubmission): Promise<void> {
         const repository = checkWork(work);
         const dotSubagentDefaults = normalizeDotSubagentDefaults(work.dotSubagentDefaults);
         const now = this.now();
-        if (work.expiresAt <= now) throw new TypeError('Dot work deadline is already past');
+        const resultBudget = work.reviewResultTimeoutMs;
+        if (work.expiresAt !== undefined && work.expiresAt <= now) throw new TypeError('Dot work deadline is already past');
         const payload = {
             id: work.id, repository, kind: work.kind, base_sha: work.baseSha ?? null,
             task_id: work.taskId ?? null, issue_number: work.issueNumber ?? null,
             pr_number: work.prNumber ?? null, response_format: work.responseFormat ?? null,
-            prompt: work.prompt, model: work.model, work_expires_at: work.expiresAt,
+            prompt: work.prompt, model: work.model,
         };
         const planWorkspace = work.planWorkspace;
         // Keep v1 idempotency digests unchanged when there is no plan payload.
@@ -235,28 +259,37 @@ export class DotAgentQueue {
         const merge_snapshot_json = work.mergeSnapshot ? JSON.stringify(work.mergeSnapshot) : null;
         const subagent_defaults_json = dotSubagentDefaults ? JSON.stringify(dotSubagentDefaults) : null;
         const identity = {
-            ...payload, ...(plan_workspace_json && { plan_workspace_json }), ...(merge_snapshot_json && { merge_snapshot_json }),
+            ...payload, ...(resultBudget === undefined ? { work_expires_at: work.expiresAt } : { review_result_timeout_ms: resultBudget }),
+            ...(plan_workspace_json && { plan_workspace_json }), ...(merge_snapshot_json && { merge_snapshot_json }),
             ...(subagent_defaults_json && { subagent_defaults_json }),
         };
         const work_digest = createHash('sha256')
             .update(JSON.stringify(identity)).digest('hex');
         await this.purgeOldPayloads(now);
-        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest, enqueued_at: now })
+        const admittedAt = work.reviewResultTimeoutMs === undefined ? now : this.now();
+        const timing = work.reviewResultTimeoutMs === undefined ? { work_expires_at: work.expiresAt } : {
+            review_result_timeout_ms: work.reviewResultTimeoutMs, state: 'awaiting' as const,
+            work_expires_at: admittedAt + DOT_REVIEW_CLAIM_WINDOW_MS,
+        };
+        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, ...timing, enqueued_at: admittedAt, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest })
             .onConflict('id').ignore().returning('id');
         if (written.length > 0) return;
         const existing = await this.db<WorkRow>(TABLE).where({ id: work.id }).first('work_digest');
         if (!existing || existing.work_digest !== work_digest) throw new Error('Dot work id is already in use');
     }
 
-    async claim(repository: string, holder: string, includePlanning = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
-        return this.claimFrom([repository], holder, includePlanning, includeMergeConflicts);
+    async claim(repository: string, holder: string, lanes: boolean | DotClaimLanes = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
+        return this.claimFrom([repository], holder, lanes, includeMergeConflicts);
     }
 
     /** One oldest work item among the exact monitored repositories supplied by the control plane. */
-    async claimFrom(repositories: readonly string[], holder: string, includePlanning = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
+    async claimFrom(repositories: readonly string[], holder: string, lanes: boolean | DotClaimLanes = false, includeMergeConflicts = false): Promise<DotAgentClaim | null> {
         checkHolder(holder);
         if (!repositories.length) return null;
         const scope = repositories.map(repositoryKey);
+        const filter = typeof lanes === 'boolean' ? { includePlanning: lanes, includeMergeConflicts, reviewsOnly: false } : lanes;
+        const reviewSupported = await this.supportsScheduledReviews();
+        if (filter.reviewsOnly && !reviewSupported) throw new Error('Scheduled Dot review claims are not available');
         const now = this.now();
         const lease = randomBytes(32).toString('hex');
         const candidate = this.db<WorkRow>(TABLE).select('id');
@@ -264,15 +297,22 @@ export class DotAgentQueue {
         // One bound JSON parameter avoids SQLite variable-count limits on large instances.
         else candidate.whereRaw('repository IN (SELECT value FROM json_each(?))', [JSON.stringify(scope)]);
         candidate.where('work_expires_at', '>', now).andWhere(q => {
-                q.where('state', 'pending').orWhere(q => q.where('state', 'leased').where('lease_expires_at', '<=', now));
+                q.whereIn('state', reviewSupported ? ['pending', 'awaiting'] : ['pending'])
+                    .orWhere(q => q.where('state', 'leased').where('lease_expires_at', '<=', now));
             }).orderBy('enqueued_at', 'asc').orderBy('id', 'asc').limit(1);
-        if (!includePlanning) candidate.whereNot('kind', 'plan');
-        if (!includeMergeConflicts) candidate.whereNot('kind', 'merge');
+        if (!filter.includePlanning) candidate.whereNot('kind', 'plan');
+        if (!filter.includeMergeConflicts) candidate.whereNot('kind', 'merge');
+        // No inference from PR numbers, hashes, or prompts: old generic analyses have no review budget.
+        if (filter.reviewsOnly) candidate.where('kind', 'analyze').whereNotNull('review_result_timeout_ms');
+        // Only the first successful claim converts the wait deadline into a result deadline.
+        const expiry = reviewSupported ? "case when state = 'awaiting' then ? + review_result_timeout_ms else work_expires_at end" : 'work_expires_at';
+        const expiryBindings = reviewSupported ? [now] : [];
         // Keep the search and update in one SQLite statement. Reclaiming
         // changes the token even if the same authenticated Dot is polling.
         const [row] = await this.db<WorkRow>(TABLE).where('id', candidate).update({
             state: 'leased', lease_holder: holder, lease_hash: leaseDigest(lease),
-            lease_expires_at: this.db.raw('min(work_expires_at, ?)', [now + LEASE_MS]),
+            ...(reviewSupported && { work_expires_at: this.db.raw(expiry, expiryBindings) }),
+            lease_expires_at: this.db.raw(`min(${expiry}, ?)`, [...expiryBindings, now + LEASE_MS]),
             attempts: this.db.raw('attempts + 1'), progress_json: '[]',
         }).returning('*');
         return row ? { ...toWork(row), lease, leaseExpiresAt: row.lease_expires_at! } : null;
@@ -327,7 +367,7 @@ export class DotAgentQueue {
     async cancel(id: string): Promise<boolean> {
         checkId(id);
         const now = this.now();
-        const updated = await this.db<WorkRow>(TABLE).where({ id }).whereIn('state', ['pending', 'leased'])
+        const updated = await this.db<WorkRow>(TABLE).where({ id }).whereIn('state', ['pending', 'awaiting', 'leased'])
             .where('work_expires_at', '>', now).update({
                 state: 'cancelled', settled_at: now, lease_holder: null, lease_hash: null, lease_expires_at: null,
             });
@@ -338,9 +378,10 @@ export class DotAgentQueue {
         checkId(id);
         const row = await this.db<WorkRow>(TABLE).where({ id }).first();
         if (!row) return null;
-        const expired = row.work_expires_at <= this.now() && (row.state === 'pending' || row.state === 'leased');
+        const state = row.state === 'awaiting' ? 'pending' : row.state;
+        const expired = row.work_expires_at <= this.now() && (state === 'pending' || state === 'leased');
         return {
-            ...toWork(row), state: expired ? 'expired' : row.state, attempts: row.attempts,
+            ...toWork(row), state: expired ? 'expired' : state, attempts: row.attempts,
             progress: JSON.parse(row.progress_json) as ProgressEntry[],
             result: row.result_json ? JSON.parse(row.result_json) as DotAgentResult : null,
             resultStatus: row.result_status, payloadPurged: row.payload_purged_at !== null,
@@ -351,7 +392,7 @@ export class DotAgentQueue {
         const cutoff = now - PAYLOAD_RETENTION_MS;
         const old = this.db<WorkRow>(TABLE).select('id').whereNull('payload_purged_at').andWhere(q => {
             q.where('settled_at', '<=', cutoff)
-                .orWhere(q => q.whereIn('state', ['pending', 'leased']).where('work_expires_at', '<=', cutoff));
+                .orWhere(q => q.whereIn('state', ['pending', 'awaiting', 'leased']).where('work_expires_at', '<=', cutoff));
         }).limit(PURGE_LIMIT);
         await this.db<WorkRow>(TABLE).whereIn('id', old).update({
             prompt: '', plan_workspace_json: null, merge_snapshot_json: null, subagent_defaults_json: null,

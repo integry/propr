@@ -10,6 +10,7 @@ import { down, up } from '../src/db/migrations/20261216000000_create_dot_agent_w
 import { up as addPlanWorkspace } from '../src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMergeSnapshot } from '../src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addSubagentDefaults } from '../src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+import { up as addReviewWindow, down as dropReviewWindow } from '../src/db/migrations/20261217233000_add_dot_review_claim_window.js';
 
 const NOW = 1_798_000_000_000;
 const MINUTE = 60_000;
@@ -31,6 +32,7 @@ async function fixture(t: TestContext) {
     await addPlanWorkspace(coordinatorDb);
     await addMergeSnapshot(coordinatorDb);
     await addSubagentDefaults(coordinatorDb);
+    await addReviewWindow(coordinatorDb);
     let time = NOW;
     const advance = (delta: number) => { time += delta; };
     const coax = new DotAgentQueue(coordinatorDb, () => time);
@@ -258,4 +260,66 @@ test('merge claims require an independent opt-in; sets and receipts are lane-spe
     const ordinary = await worker.claim(REPO, 'merge-worker', false, true);
     assert.ok(ordinary);
     assert.equal(await worker.complete(REPO, 'merge-worker', 'plain', ordinary.lease, { status: 'succeeded', summary: 'Wrong type', mergeResult }), false);
+});
+
+const scheduledReview = (id: string) => ({ id, repository: REPO, kind: 'analyze' as const, model: 'dot', prompt: 'Review this pinned commit',
+    responseFormat: 'text' as const, prNumber: 17, baseSha: BASE, reviewResultTimeoutMs: 30 * MINUTE });
+
+test('a Dot review waits for the 30-minute poll, then gets one result budget and bounded five-minute leases', async t => {
+    const { coax, worker, advance, coordinatorDb } = await fixture(t);
+    const work = scheduledReview('late-claim');
+    await coax.enqueue(work);
+    assert.equal((await coax.read(work.id))?.state, 'pending');
+    assert.equal((await coax.read(work.id))?.expiresAt, NOW + 45 * MINUTE);
+    const previousReleaseCandidate = await coordinatorDb('dot_agent_work').whereIn('state', ['pending', 'leased']).first();
+    assert.equal(previousReleaseCandidate, undefined, 'old binaries cannot take an unacknowledged scheduled work item');
+    advance(30 * MINUTE + 1);
+    await coax.enqueue(work);
+    assert.equal((await coax.read(work.id))?.expiresAt, NOW + 45 * MINUTE, 'duplicate enqueue cannot rearm the claim deadline');
+    await assert.rejects(coax.enqueue({ ...work, reviewResultTimeoutMs: MINUTE }), /already in use/);
+    const [first, competing] = await Promise.all([worker.claim(REPO, 'one', { reviewsOnly: true }), coax.claim(REPO, 'two', { reviewsOnly: true })]);
+    const owned = first ?? competing;
+    const holder = first ? 'one' : 'two';
+    assert.ok(owned && !(first && competing));
+    assert.equal(owned.expiresAt, NOW + 60 * MINUTE + 1);
+    assert.equal(owned.leaseExpiresAt, NOW + 35 * MINUTE + 1);
+    advance(5 * MINUTE);
+    assert.equal(await worker.heartbeat(REPO, holder, work.id, owned.lease), null);
+    const replacement = await worker.claim(REPO, 'replacement', { reviewsOnly: true });
+    assert.ok(replacement && replacement.lease !== owned.lease);
+    assert.equal(replacement.expiresAt, owned.expiresAt, 'reclaim cannot rearm the execution deadline');
+    assert.equal(await worker.complete(REPO, holder, work.id, owned.lease, { status: 'succeeded', summary: 'Stale' }), false);
+    for (let index = 1; index <= 6; index += 1) {
+        advance(4 * MINUTE);
+        assert.equal(await worker.heartbeat(REPO, 'replacement', work.id, replacement.lease), Math.min(owned.expiresAt, NOW + (40 + 4 * index) * MINUTE + 1));
+    }
+    advance(MINUTE);
+    assert.equal(await worker.complete(REPO, 'replacement', work.id, replacement.lease, { status: 'succeeded', summary: 'Too late' }), false);
+    assert.equal((await coax.read(work.id))?.state, 'expired');
+    assert.equal(await worker.claim(REPO, 'another', { reviewsOnly: true }), null);
+});
+
+test('review-only filters before leasing and retains legacy timing and rollback compatibility', async t => {
+    const { coax, worker, advance, make, coordinatorDb } = await fixture(t);
+    const maybeReview = make('legacy-analysis', { kind: 'analyze', prNumber: 17, responseFormat: 'text' });
+    await coax.enqueue(maybeReview);
+    await coax.enqueue(make('unrelated-implementation'));
+    await coax.enqueue({ ...scheduledReview('other-repository'), repository: 'example/out-of-scope' });
+    await coax.enqueue(scheduledReview('eligible-review'));
+    const review = await worker.claimFrom([REPO, 'example/another'], 'scheduled', { reviewsOnly: true, includePlanning: true, includeMergeConflicts: true });
+    assert.equal(review?.id, 'eligible-review');
+    assert.equal((await coax.read('legacy-analysis'))?.attempts, 0);
+    assert.equal((await coax.read('unrelated-implementation'))?.attempts, 0);
+    assert.equal((await worker.claim(REPO, 'old-general-worker'))?.expiresAt, maybeReview.expiresAt);
+    advance(45 * MINUTE);
+    assert.equal((await coax.read('other-repository'))?.state, 'expired');
+    assert.equal(await worker.claim('example/out-of-scope', 'scheduled', { reviewsOnly: true }), null);
+
+    await coax.enqueue(scheduledReview('awaiting-rollback'));
+    await dropReviewWindow(coordinatorDb);
+    assert.equal((await coax.read('awaiting-rollback'))?.state, 'cancelled');
+    assert.equal(await worker.supportsScheduledReviews(), false);
+    await assert.rejects(worker.claim(REPO, 'scheduled', { reviewsOnly: true }), /not available/);
+    await coax.enqueue(make('legacy-after-rollback'));
+    assert.equal((await worker.claim(REPO, 'general'))?.id, 'legacy-after-rollback');
 });

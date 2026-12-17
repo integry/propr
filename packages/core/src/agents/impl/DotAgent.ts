@@ -1,6 +1,6 @@
 import { applyDotMergeResolutions } from '../dot/dotMergeApply.js';
 import { randomUUID } from 'node:crypto';
-import { normalizeDotSubagentDefaults } from '@propr/shared';
+import { DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE, normalizeDotSubagentDefaults } from '@propr/shared';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -18,14 +18,13 @@ import type { InstanceNetworkPolicy } from '../../network/networkPolicy.js';
 import { createDotPlanSnapshot, type DotPlanInput } from '../../services/taskPlanning/dotPlanWorkspace.js';
 import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js';
 import { ExecutionAbortedError, getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
-import { DotAgentQueue, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
+import { DotAgentQueue, DOT_MAX_RESULT_TIMEOUT_MS, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
 import { readDotWorkerConfig } from '../dot/dotWorkerConfig.js';
 import { DotCheckoutStore } from '../dot/DotCheckoutStore.js';
 import { applyDotWorktreePatch, assertCleanDotWorktree, worktreeRevision } from '../dot/dotWorktreePatch.js';
 import type { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalyzeOptions, AnalysisResult } from '../types.js';
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
-const MAX_TIMEOUT_MS = 60 * 60 * 1000;
 const DOT_MODEL = 'dot-gpt-6.3-astra';
 
 interface DotStopCheck {
@@ -111,6 +110,15 @@ function authorizedQueue(database: Knex): DotAgentDependencies['queue'] {
 
 type WorkRequest = Omit<DotAgentWork, 'model' | 'id' | 'expiresAt' | 'dotSubagentDefaults'>;
 
+function analysisRepositoryPin(options: AnalyzeOptions): string | undefined {
+    if (options.executionType === 'pr-review') {
+        if (!options.repositoryRevision || !options.prNumber) throw new Error('Dot reviews require the exact pull request commit.');
+        return options.repositoryRevision;
+    }
+    return options.repositoryRevision ?? (options.readOnlyWorkspacePath ? worktreeRevision(options.readOnlyWorkspacePath) : undefined);
+}
+
+
 export class DotAgent implements Agent {
     readonly goalCapable = false;
     readonly readOnlyRepositoryInspection = false;
@@ -148,14 +156,15 @@ export class DotAgent implements Agent {
     }
 
     private async dispatch(request: WorkRequest, model: string, stop: DotStopCheck,
-        { timeout = DEFAULT_TIMEOUT_MS, checkoutPath }: { timeout?: number; checkoutPath?: string } = {}): Promise<DotAgentWorkState> {
+        { timeout = DEFAULT_TIMEOUT_MS, checkoutPath, scheduledReview }: { timeout?: number; checkoutPath?: string; scheduledReview?: boolean } = {}): Promise<DotAgentWorkState> {
         if (!this.config.enabled || !await this.dependencies.workerConfigured(request.repository)) {
             throw new Error('No Dot worker is configured for this repository.');
         }
         const dotSubagentDefaults = normalizeDotSubagentDefaults(this.config.dotSubagentDefaults);
         const id = randomUUID();
         const signal = getExecutionOwnershipContext()?.signal;
-        const expiresAt = this.dependencies.now() + Math.min(MAX_TIMEOUT_MS, Math.max(1000, timeout));
+        const budget = Math.min(DOT_MAX_RESULT_TIMEOUT_MS, Math.max(1_000, timeout));
+        const expiresAt = this.dependencies.now() + budget;
         await stop.check();
         let received = false;
         let enqueued = false;
@@ -164,24 +173,34 @@ export class DotAgent implements Agent {
             await this.stageCheckout(request, { id, expiresAt }, checkoutPath, signal);
             await stop.check();
             await this.dependencies.queue.enqueue({
-                ...request, model: model.replace(/^dot-/, ''), id, expiresAt, ...(dotSubagentDefaults && { dotSubagentDefaults }),
+                ...request, model: model.replace(/^dot-/, ''), id, ...(scheduledReview ? { reviewResultTimeoutMs: budget } : { expiresAt }),
+                ...(dotSubagentDefaults && { dotSubagentDefaults }),
             });
             enqueued = true;
-            while (this.dependencies.now() < expiresAt) {
-                await stop.check();
-                const run = await this.dependencies.queue.read(id);
-                if (run?.result) {
-                    received = true;
-                    return run;
-                }
-                if (!run || run.state === 'cancelled' || run.state === 'expired') break;
-                await this.dependencies.wait(signal);
-            }
-            throw new Error('The Dot worker did not report a result before the deadline.');
+            // A waiting review uses its existing PR lock and worker slot. The queue
+            // owns both phase deadlines; this adapter also has a fixed outer ceiling.
+            const ceiling = scheduledReview ? this.dependencies.now() + DOT_REVIEW_CLAIM_WINDOW_MS + budget : expiresAt;
+            const run = await this.awaitResult(id, stop, { ceiling, signal, scheduledReview });
+            received = true;
+            return run;
         } finally {
             if (enqueued && !received) await this.dependencies.queue.cancel(id).catch(() => undefined);
             if (checkoutPath && checkout) await checkout.remove(id).catch(() => undefined);
         }
+    }
+
+    private async awaitResult(id: string, stop: DotStopCheck,
+        { ceiling, scheduledReview, signal }: { ceiling: number; scheduledReview?: boolean; signal?: AbortSignal },
+    ): Promise<DotAgentWorkState> {
+        while (this.dependencies.now() < ceiling) {
+            await stop.check();
+            const run = await this.dependencies.queue.read(id);
+            if (run?.result) return run;
+            if (scheduledReview && run?.state === 'expired' && run.attempts === 0) throw new Error(DOT_REVIEW_UNCLAIMED_MESSAGE);
+            if (!run || run.state === 'cancelled' || run.state === 'expired') break;
+            await this.dependencies.wait(signal);
+        }
+        throw new Error('The Dot worker did not report a result before the deadline.');
     }
 
     private async executeMerge(options: AgentTaskOptions, repository: string, model: string, stop: DotStopCheck): Promise<AgentExecutionResult> {
@@ -261,17 +280,16 @@ export class DotAgent implements Agent {
             if (!options?.repository || options.allowReadOnlyCommands) {
                 throw new Error('Dot analysis requires an explicitly assigned repository and does not provide repository scout tools.');
             }
-            if (options.executionType === 'pr-review' && !options.repositoryRevision) {
-                throw new Error('Dot reviews require the exact pull request commit.');
-            }
+            const scheduledReview = options.executionType === 'pr-review';
+            const baseSha = analysisRepositoryPin(options);
             await this.dependencies.assertPolicy?.();
             const run = await this.dispatch({
                 repository: options.repository.toLowerCase(), kind: 'analyze',
                 prompt: options.context ? `${options.context}\n\n${prompt}` : prompt, taskId: options.taskId,
                 issueNumber: options.taskNumber && options.taskNumber > 0 ? options.taskNumber : undefined,
-                prNumber: options.prNumber, responseFormat: options.responseFormat,
-                baseSha: options.repositoryRevision ?? (options.readOnlyWorkspacePath ? worktreeRevision(options.readOnlyWorkspacePath) : undefined),
-            }, model, stop, { timeout: options.timeoutMs });
+                prNumber: options.prNumber, responseFormat: scheduledReview ? 'text' : options.responseFormat,
+                baseSha,
+            }, model, stop, { timeout: options.timeoutMs, scheduledReview });
             await stop.check();
             const result = run.result!;
             return { response: result.summary, success: result.status === 'succeeded', modelUsed: model, executionTimeMs: elapsed(),

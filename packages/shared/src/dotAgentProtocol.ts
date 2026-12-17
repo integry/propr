@@ -32,3 +32,7 @@ export interface DotMergeOutputPayload {
 /** Non-secret registration index in the existing MCP OAuth record store. */
 export const DOT_OAUTH_REGISTRATION_KIND = 'dot_worker_registration';
 export const MAX_DOT_OAUTH_REGISTRATIONS = 32;
+
+/** First claim deadline for a server-authored, exact-head Dot PR review. */
+export const DOT_REVIEW_CLAIM_WINDOW_MS = 45 * 60_000;
+export const DOT_REVIEW_UNCLAIMED_MESSAGE = `The Dot worker did not claim this review within ${DOT_REVIEW_CLAIM_WINDOW_MS / 60_000} minutes.`;

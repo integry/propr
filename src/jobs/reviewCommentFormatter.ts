@@ -12,7 +12,7 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  */
 
 import { getModelName, type AnalysisResult } from '@propr/core';
-import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
+import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
@@ -408,6 +408,7 @@ export function describeInvalidReviewOutput(response: string): string {
 export function reviewFailureDetail(errorMessage: string | undefined): string | undefined {
     const text = errorMessage?.slice(0, 2000).trim();
     if (!text || /^unknown error\.?$/i.test(text)) return undefined;
+    if (text === DOT_REVIEW_UNCLAIMED_MESSAGE) return DOT_REVIEW_UNCLAIMED_MESSAGE;
     if (isClaudeLoginExpiredFailure(text)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     const status = /\b(?:HTTP|API Error:)\s*(?:HTTP\s+)?([45]\d{2})\b/i.exec(stripUpstreamPageTitles(text))?.[1];
     if (status) return `API Error: HTTP ${status}`;
