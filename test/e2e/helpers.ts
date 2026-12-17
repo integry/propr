@@ -4,6 +4,7 @@
 
 import { execSync } from "node:child_process";
 import { ApiClient } from "../../packages/cli/src/api/client.js";
+import { ApiError } from "../../packages/cli/src/api/errors.js";
 import type { ApiResponse, RequestOptions } from "../../packages/cli/src/api/types.js";
 import { abortableSleep, E2E_JOB_DEADLINE, PlanDeadlineError } from "./planGeneration.js";
 import { ConfigManager } from "../../packages/cli/src/config/ConfigManager.js";
@@ -184,6 +185,57 @@ export {
 // ---------------------------------------------------------------------------
 // Task tracking helpers
 // ---------------------------------------------------------------------------
+
+export interface SingleModelAttempt {
+  draftId: string;
+  result: ModelTestResult;
+}
+
+/** A refusal is a failing result; an uncertain reply also needs normal, bounded task discovery. */
+export async function dispatchSingleModelAttempts(
+  attempts: readonly SingleModelAttempt[],
+  client: ApiClient,
+  onAttempt?: (result: ModelTestResult) => void,
+): Promise<{
+  possiblyDispatched: ModelTestResult[];
+  dispatchFailures: string[];
+}> {
+  const possiblyDispatched: ModelTestResult[] = [];
+  const dispatchFailures: string[] = [];
+  const signal = workSignals.get(client);
+  for (const { draftId, result } of attempts) {
+    signal?.throwIfAborted();
+    onAttempt?.(result);
+    let failure: string;
+    let uncertain = false;
+    try {
+      const pair = { agent_alias: result.agent_alias, model_name: result.model_name };
+      const reply = await implementIssue(draftId, result.issueNumber, { models: [pair] }, client);
+      signal?.throwIfAborted();
+      if (reply?.success === true) {
+        possiblyDispatched.push(result);
+        continue;
+      }
+      uncertain = reply?.success !== false;
+      failure = uncertain ? "No conclusive planner acknowledgement" : "Planner refused to dispatch";
+    } catch (error) {
+      // The scoped client can report deadline expiry while a response is still unwinding.
+      signal?.throwIfAborted();
+      if (error instanceof PlanDeadlineError) throw error;
+      const status = error instanceof ApiError ? error.status : 0;
+      // These authenticated API rejections occur before a task is admitted. Treat all other
+      // responses (including timeout, conflict, unavailable or non-API replies) as ambiguous.
+      const refused = [400, 401, 403, 404, 422].includes(status);
+      uncertain = !refused;
+      failure = refused ? `Planner refused to dispatch (HTTP ${status})` : "Planner dispatch outcome was not confirmed";
+    }
+    if (uncertain) possiblyDispatched.push(result);
+    // Do not copy raw replies, response bodies, or exception text into reports or Actions logs.
+    result.failureReason = failure;
+    dispatchFailures.push(`issue #${result.issueNumber}: ${failure}`);
+  }
+  return { possiblyDispatched, dispatchFailures };
+}
 
 export async function waitForTasks(
   results: ModelTestResult[],
