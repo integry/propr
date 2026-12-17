@@ -1,58 +1,12 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { installSettingsFixture } from './settings-layout.fixture';
+import { allowAll, bundleId, catalogAgents, emptyLibrary, instanceId, libraryApi, openExtensions, reviewBundle } from './agent-extensions.fixture';
 
-const instanceId = 'c63a25da-fd5e-4a46-8fe1-566136e12289';
-const allowAll = { repositories: [] as string[], agents: [] as string[], autoApply: true };
-const emptyLibrary = { version: 1, instanceId, revision: 0, servers: [], skills: [], secrets: {}, skillBundles: [], createdAt: 0, updatedAt: 0, auditActor: '' };
-const bundleId = '075bb20e-4156-4f6c-a7e2-20fd6c8ba84e';
-const reviewBundle = { id: bundleId, instanceId, name: 'documentation-review', digest: 'd853bea9e15d14bc3881f84dd19a2cb940624fda943e677e6b6ac9cc31ff1009', files: 3, bytes: 8120, requirements: ['documentation.search'], source: { kind: 'github', repository: 'example/skills', commit: 'd66d0ad62a789374f81f7e1c4f5dbcc43319e1a6', directory: 'skills/documentation-review' }, createdAt: 1791907200000, auditActor: '1' };
-const catalogAgents = {
-  agents: [{ alias: 'claude-main', kind: 'direct', type: 'claude', enabled: true, supportedModels: [] }, { alias: 'codex-main', kind: 'direct', type: 'codex', enabled: true, supportedModels: [] }],
-  repositories: [{ name: 'example/docs', enabled: true }, { name: 'example/app', enabled: true }],
-};
-type Library = Omit<typeof emptyLibrary, 'servers' | 'skills' | 'secrets' | 'skillBundles'> & { servers: Record<string, unknown>[]; skills: Record<string, unknown>[]; secrets: Record<string, unknown>; skillBundles: unknown[] };
-
-/**
- * A stateful library API: reads return the last saved revision, saves and the
- * single-item enable switch create the next one, so a reload shows what was saved.
- */
-async function libraryApi(page: Page, initial: Library, extra: { bundles?: unknown[]; catalog?: unknown[]; usage?: unknown } = {}) {
-  const state = { library: initial, saves: [] as Record<string, unknown>[], toggles: [] as Record<string, unknown>[] };
-  await page.route('**/api/instance/extensions/v1**', route => {
-    const request = route.request(); const url = new URL(request.url());
-    if (url.pathname.endsWith('/history')) return route.fulfill({ json: { revisions: [state.library] } });
-    if (url.pathname.endsWith('/validate')) return route.fulfill({ json: { results: [{ name: 'documentation', reachable: true, status: 'reachable' }] } });
-    if (request.method() === 'POST') {
-      expect(request.headers()['x-propr-extensions']).toBe('1');
-      const body = request.postDataJSON();
-      if (url.pathname.endsWith('/items/enabled')) {
-        state.toggles.push(body);
-        const flip = (item: Record<string, unknown>) => ((body.item.kind === 'server' ? item.name === body.item.name : item.bundleId === body.item.bundleId) ? { ...item, enabled: body.enabled } : item);
-        state.library = { ...state.library, revision: state.library.revision + 1, servers: state.library.servers.map(flip), skills: state.library.skills.map(flip) };
-        return route.fulfill({ json: { library: state.library } });
-      }
-      if (url.pathname.endsWith('/library')) {
-        state.saves.push(body);
-        expect(body.expectedRevision).toBe(state.library.revision);
-        const secrets = { ...state.library.secrets };
-        // Package secret variables are keyed server/VARIABLE; their status belongs to the server.
-        for (const [server, variable] of Object.keys(body.secrets).map(name => name.split('/'))) secrets[server] = variable ? { count: 1, configured: true, configuredEnv: [variable] } : { fields: ['bearerToken'], configured: true };
-        const skillBundles = body.input.skills.map((skill: { bundleId: string }) => [reviewBundle, ...(extra.bundles ?? [])].find(b => (b as { id: string }).id === skill.bundleId));
-        state.library = { ...state.library, ...body.input, secrets, skillBundles, revision: state.library.revision + 1, updatedAt: 1791907200000, auditActor: '1' };
-        return route.fulfill({ json: { library: state.library } });
-      }
-      return route.fallback();
-    }
-    return route.fulfill({ json: { instanceId, library: state.library, bundles: extra.bundles ?? [], catalog: extra.catalog ?? [], usage: extra.usage } });
-  });
-  return state;
-}
-const sectionOf = (page: Page) => page.getByRole('region', { name: 'Skills & MCP servers', exact: true });
+test.beforeEach(async ({ page }) => { await installSettingsFixture(page); });
 
 test('the library lists servers and skills as rows with provenance, write-only authentication, validation and history', async ({ page }) => {
-  await installSettingsFixture(page);
   await page.route('**/api/instance/catalog', route => route.fulfill({ json: catalogAgents }));
   const library = {
     ...emptyLibrary, revision: 3, createdAt: 1791907200000, updatedAt: 1791907200000, auditActor: '1',
@@ -65,9 +19,8 @@ test('the library lists servers and skills as rows with provenance, write-only a
     catalog: [{ id: 'operator-documentation', digest: 'a'.repeat(64), tools: ['lookup', 'update_document'], capability: 'write', secrets: { count: 1, configured: true } }],
     usage: { automations: [{ id: 'a1', name: 'Weekly docs audit', servers: ['documentation'], skills: [] }], importedFrom: { servers: {}, skills: { [bundleId]: ['Docs profile'] } } },
   });
-  await page.setViewportSize({ width: 1280, height: 1000 });
-  await page.goto('/settings?tab=agent-extensions');
-  const section = sectionOf(page);
+
+  const section = await openExtensions(page, 1000);
   await expect(section.getByText(/MCP servers give agents extra tools/)).toContainText('Skills are folders of instructions');
   await expect(section.getByTestId('extension-library-status')).toHaveAttribute('data-revision', '3');
   const server = section.getByTestId('extension-server');
@@ -110,7 +63,6 @@ test('the library lists servers and skills as rows with provenance, write-only a
 });
 
 test('New Task shows the library items that apply, offers the write opt-in and the disable switch, and never reads the admin library', async ({ page }) => {
-  await installSettingsFixture(page);
   let libraryRequests = 0;
   const previews: string[] = [];
   const submissions: { payload: Record<string, unknown>; header?: string }[] = [];
@@ -154,12 +106,10 @@ test('New Task shows the library items that apply, offers the write opt-in and t
 
 test('a server and a skill are added in one flow each, switched off and on with one click, and survive a reload', async ({ page }) => {
   test.setTimeout(60_000);
-  await installSettingsFixture(page);
   await page.route('**/api/instance/catalog', route => route.fulfill({ json: catalogAgents }));
   const api = await libraryApi(page, { ...emptyLibrary, servers: [], skills: [], skillBundles: [] }, { bundles: [reviewBundle] });
-  await page.setViewportSize({ width: 1280, height: 1100 });
-  await page.goto('/settings?tab=agent-extensions');
-  const section = sectionOf(page);
+
+  const section = await openExtensions(page, 1100);
   await expect(section.getByTestId('extension-library-status')).toHaveText('Changes apply to new runs.');
   await section.getByRole('button', { name: 'Add server' }).click();
   const form = section.getByTestId('extension-server-form');
@@ -247,7 +197,6 @@ test('a server and a skill are added in one flow each, switched off and on with 
 });
 
 test('a local package server is checked, acknowledged and saved with an exact version, and listed as Local with its version', async ({ page }) => {
-  await installSettingsFixture(page);
   await page.route('**/api/instance/catalog', route => route.fulfill({ json: catalogAgents }));
   const api = await libraryApi(page, { ...emptyLibrary, servers: [], skills: [], skillBundles: [] });
   const integrity = `sha512-${'Lq3'.repeat(28)}Aw==`; const checks: Record<string, unknown>[] = [];
@@ -255,8 +204,9 @@ test('a local package server is checked, acknowledged and saved with an exact ve
     const body = route.request().postDataJSON(); checks.push(body);
     return route.fulfill({ json: { package: { ecosystem: 'npm', package: body.package, version: body.version, integrity, bin: 'browser-mcp', bins: ['browser-mcp'] } } });
   });
-  await page.setViewportSize({ width: 1280, height: 1600 }); await page.goto('/settings?tab=agent-extensions');
-  const section = sectionOf(page); const previews = process.env.PROPR_CAPTURE_PREVIEWS ? path.resolve('../.propr/previews') : null;
+
+  const section = await openExtensions(page, 1600);
+  const previews = process.env.PROPR_CAPTURE_PREVIEWS ? path.resolve('../.propr/previews') : null;
   await section.getByRole('button', { name: 'Add server' }).click(); const form = section.getByTestId('extension-server-form');
   await form.getByLabel('Server type').selectOption({ label: 'Local package (npm)' });
   await expect(form.getByLabel('HTTPS endpoint', { exact: true })).toHaveCount(0);
@@ -295,7 +245,6 @@ test('a local package server is checked, acknowledged and saved with an exact ve
 });
 
 test('the agent limit offers eligible agents and a rename or endpoint change never moves a stored token', async ({ page }) => {
-  await installSettingsFixture(page);
   await page.route('**/api/instance/catalog', route => route.fulfill({ json: {
     agents: [
       { alias: 'claude-main', kind: 'direct', type: 'claude', enabled: true, supportedModels: [] },
@@ -308,9 +257,8 @@ test('the agent limit offers eligible agents and a rename or endpoint change nev
   } }));
   const docs = { kind: 'https', name: 'docs', url: 'https://tools.example.com/mcp', enabled: true, tools: ['search'], capability: 'read', authentication: 'bearer', ...allowAll };
   const api = await libraryApi(page, { ...emptyLibrary, revision: 1, servers: [docs], skills: [], secrets: { docs: { fields: ['bearerToken'], configured: true } }, skillBundles: [] });
-  await page.setViewportSize({ width: 1280, height: 1400 });
-  await page.goto('/settings?tab=agent-extensions');
-  const section = sectionOf(page);
+
+  const section = await openExtensions(page, 1400);
   await section.getByTestId('extension-server').getByRole('button', { name: 'Edit' }).click();
   const form = section.getByTestId('extension-server-form');
   await form.getByText('Advanced', { exact: true }).click();
@@ -345,14 +293,12 @@ test('the agent limit offers eligible agents and a rename or endpoint change nev
 });
 
 test('a refused removal names the automations that add the item', async ({ page }) => {
-  await installSettingsFixture(page);
   const docs = { kind: 'https', name: 'docs', url: 'https://tools.example.com/mcp', enabled: true, tools: ['search'], capability: 'read', authentication: 'none', ...allowAll };
   await page.route('**/api/instance/extensions/v1**', route => {
     if (route.request().method() === 'POST') return route.fulfill({ status: 409, json: { error: 'Automations add these extensions explicitly; remove them from "Weekly docs audit" (docs) before removing or renaming them' } });
     return route.fulfill({ json: { instanceId, library: { ...emptyLibrary, revision: 2, servers: [docs] }, bundles: [], catalog: [] } });
   });
-  await page.goto('/settings?tab=agent-extensions');
-  const section = sectionOf(page);
+  const section = await openExtensions(page);
   await section.getByTestId('extension-server').getByRole('button', { name: 'Remove' }).click();
   await section.getByTestId('extension-server').getByRole('button', { name: 'Remove' }).click();
   await expect(section.getByRole('alert')).toContainText('"Weekly docs audit" (docs)');
@@ -360,7 +306,6 @@ test('a refused removal names the automations that add the item', async ({ page 
 });
 
 test('new HTTPS tools and GitHub branch imports can be selected with immutable confirmation', async ({ page }) => {
-  await installSettingsFixture(page);
   await page.route('**/api/instance/catalog', route => route.fulfill({ json: { agents: [], repositories: [{ name: 'example/docs', enabled: true }, { name: 'example/app', enabled: true }] } }));
   const sha = 'b'.repeat(40);
   let imported: unknown;
@@ -386,9 +331,8 @@ test('new HTTPS tools and GitHub branch imports can be selected with immutable c
     }
     return route.fulfill({ json: { instanceId, library: emptyLibrary, bundles: [], catalog: [] } });
   });
-  await page.setViewportSize({ width: 1280, height: 1500 });
-  await page.goto('/settings?tab=agent-extensions');
-  const section = sectionOf(page);
+
+  const section = await openExtensions(page, 1500);
   await section.getByRole('button', { name: 'Add server' }).click();
   const endpoint = section.getByLabel('HTTPS endpoint', { exact: true });
   await endpoint.fill('https://tools.example.com/slow');
@@ -409,8 +353,9 @@ test('new HTTPS tools and GitHub branch imports can be selected with immutable c
   await section.getByRole('combobox', { name: 'Branch or tag', exact: true }).selectOption('refs/heads/main');
   await expect(section.getByText('Confirmed import commit:')).toContainText(sha);
   await section.getByLabel('Relative skill directory', { exact: true }).fill('skills/review');
-  await section.getByRole('button', { name: 'Import pinned skill' }).click();
-  expect(imported).toEqual({ repository: 'example/docs', commit: sha, directory: 'skills/review' });
+  await section.getByLabel('Track branch main').check();
+  await section.getByRole('button', { name: 'Import & track main' }).click();
+  expect(imported).toEqual({ trackingBranch: 'main', repository: 'example/docs', commit: sha, directory: 'skills/review' });
   const skillForm = section.getByTestId('extension-skill-form');
   await expect(skillForm.getByText('Review skill', { exact: true })).toBeVisible();
   await skillForm.getByRole('button', { name: 'Choose another bundle' }).click();
@@ -422,5 +367,60 @@ test('new HTTPS tools and GitHub branch imports can be selected with immutable c
   const staleRefReply = page.waitForResponse(r => r.url().endsWith('/skills/github-source') && r.request().postDataJSON().ref === 'refs/tags/v1');
   releaseRef!(); await staleRefReply;
   await expect(section.getByText('Confirmed import commit:')).toHaveCount(0);
-  await expect(section.getByRole('button', { name: 'Import pinned skill' })).toBeDisabled();
+  await expect(section.getByRole('button', { name: 'Import locked commit' })).toBeDisabled();
+});
+
+test('a locked skill can track a branch, sync and lock again in place', async ({ page }) => {
+  const skill = { bundleId, ...allowAll, enabled: false };
+  await libraryApi(page, { ...emptyLibrary, skills: [skill], skillBundles: [reviewBundle] });
+  await page.route('**/skills/github-source', route => route.fulfill({ json: { refs: [{ kind: 'branch', name: 'main', ref: 'refs/heads/main' }] } }));
+  let revision = 0;
+  let activeId = bundleId;
+  let sha = 'a'.repeat(40);
+  let attempts = 0;
+  await page.route('**/skills/github/update-source', route => {
+    const body = route.request().postDataJSON();
+    expect(body.bundleId).toBe(activeId);
+    expect(body.expectedRevision).toBe(revision);
+    if (revision === 0) expect(body.trackingBranch).toBe('main');
+    else {
+      expect(body.trackingBranch).toBeUndefined();
+      expect(body.commit).toBe(sha);
+    }
+    revision++;
+    activeId = 'bundle-' + revision;
+    const bundle = { ...reviewBundle, id: activeId, source: { ...reviewBundle.source, trackingBranch: body.trackingBranch, commit: sha } };
+    return route.fulfill({ json: { status: 'updated', commit: sha, bundle, library: { ...emptyLibrary, revision, skills: [{ ...skill, bundleId: activeId, ...body.limits }], skillBundles: [bundle] } } });
+  });
+  await page.route('**/skills/github/sync', route => {
+    expect(route.request().postDataJSON()).toEqual({ bundleId: activeId });
+    attempts++;
+    if (attempts === 1) return route.fulfill({ status: 400, json: { error: 'Repository unavailable' } });
+    if (attempts === 2) return route.fulfill({ json: { status: 'up_to_date', commit: sha, bundle: reviewBundle } });
+    revision++;
+    sha = 'b'.repeat(40);
+    activeId = 'bundle-' + revision;
+    const bundle = { ...reviewBundle, id: activeId, source: { ...reviewBundle.source, trackingBranch: 'main', commit: sha } };
+    return route.fulfill({ json: { status: 'updated', commit: sha, bundle, library: { ...emptyLibrary, revision, skills: [{ ...skill, bundleId: activeId }], skillBundles: [bundle] } } });
+  });
+  const section = await openExtensions(page);
+  const row = section.getByTestId('extension-skill');
+  await expect(row).toContainText('Locked @ d66d0ad');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await section.getByRole('combobox', { name: 'GitHub source', exact: true }).selectOption('refs/heads/main');
+  await section.getByRole('button', { name: 'Save skill' }).click();
+  await expect(row).toContainText('Tracking main @ aaaaaaa');
+  await row.getByRole('button', { name: 'Sync' }).click();
+  await expect(row.getByRole('alert')).toContainText('Repository unavailable');
+  await row.getByRole('button', { name: 'Sync' }).click();
+  await expect(section.getByRole('status')).toContainText('already up to date at aaaaaaa');
+  await row.getByRole('button', { name: 'Sync' }).click();
+  await expect(section.getByRole('status')).toContainText('synced to bbbbbbb');
+  await expect(row).toContainText('Tracking main @ bbbbbbb');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await section.getByRole('combobox', { name: 'GitHub source', exact: true }).selectOption('');
+  await section.getByRole('button', { name: 'Save skill' }).click();
+  await expect(row).toContainText('Locked @ bbbbbbb');
+  await expect(row.getByRole('button', { name: 'Sync' })).toHaveCount(0);
+  await expect(row.getByRole('checkbox')).not.toBeChecked();
 });
