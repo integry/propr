@@ -22,7 +22,7 @@ export function normalizeAgentAlias(alias: string): string {
  * and as an array for several; blank leaves it unset (PROPR_AGENT_RUNTIME).
  * Values of another type are kept for validation to refuse.
  */
-function normalizeAgentRuntime(runtime: unknown): unknown {
+export function normalizeAgentRuntime(runtime: unknown): unknown {
   if (runtime === undefined || runtime === null) return undefined;
   const entries = typeof runtime === 'string' ? runtime.split(',') : Array.isArray(runtime) && runtime.every(entry => typeof entry === 'string') ? runtime as string[] : undefined;
   if (!entries) return runtime;

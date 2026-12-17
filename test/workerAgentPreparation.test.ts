@@ -12,7 +12,7 @@ const ensureBundle = mock.fn(async (_versions: unknown, contentHash: string) => 
     return { success: true, error: undefined as string | undefined };
 });
 const recover = mock.fn(async () => {});
-const refresh = mock.fn(async () => {
+const refresh = mock.fn(async (_options?: { afterConfigWrite?: boolean; runtimeOnly?: boolean }) => {
     initialized = true;
     ready = builtImage === 'required';
 });
@@ -40,6 +40,7 @@ await mock.module('@propr/core', {
         AgentRegistry: { getInstance: () => registry },
         ensureAgentBundleImage: ensureBundle,
         logger: { info: () => {}, error: () => {} },
+        revalidateAgentRunAdmissionPolicy: () => {},
     },
 });
 await mock.module('node:timers/promises', {
@@ -51,7 +52,7 @@ await mock.module('node:timers/promises', {
         }),
     },
 });
-const { prepareAgentRegistryAtStartup, processAgentImagePreparationJob, startAgentImageWatchdog } = await import('../src/workerAgentPreparation.js');
+const { prepareAgentRegistryAtStartup, processAgentImagePreparationJob, refreshAgentRegistryForConfigUpdate, startAgentImageWatchdog } = await import('../src/workerAgentPreparation.js');
 
 beforeEach(() => {
     ready = false;
@@ -59,6 +60,15 @@ beforeEach(() => {
     builtImage = undefined;
     failure = { status: 'unavailable', error: 'ENOSPC', retryCount: 1, circuitBreakerOpen: true, operatorActionRequired: true };
     for (const fn of [prepare, recover, refresh, ensureBundle, inspect]) fn.mock.resetCalls();
+});
+
+test('runtime preference event refreshes the registry without requesting image preparation', async () => {
+    builtImage = 'required';
+    await refreshAgentRegistryForConfigUpdate('agent_runtime_update');
+    assert.deepEqual(refresh.mock.calls[0].arguments, [{ afterConfigWrite: true, runtimeOnly: true }]);
+    assert.equal(prepare.mock.callCount(), 0);
+    assert.equal(ensureBundle.mock.callCount(), 0);
+    assert.equal(recover.mock.callCount(), 0);
 });
 
 test('shutdown aborts the startup wait for an agent image that never becomes ready', async () => {

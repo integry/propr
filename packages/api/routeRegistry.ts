@@ -9,6 +9,7 @@ import { SUMMARY_PATH_ROUTE_PATH, SUMMARY_TREE_ROUTE_PATH } from './routes/summa
 import { createTaskDeleteRouteEntries } from './taskDeleteRouteRegistry.js';
 import { createIntegrationSignalRouteEntries, type IntegrationSignalRouteDeps } from './integrationSignalRouteRegistry.js';
 import { createEpicQueueRouteEntries } from './epicQueueRouteRegistry.js';
+import { createAgentConfigRouteEntries } from './agentConfigRouteRegistry.js';
 import { createAgentLoginRouteEntries } from './agentLoginRouteRegistry.js';
 import {
   requireAgentTankUsageAccess, requireManageAgents, requireManageMembers,
@@ -108,10 +109,7 @@ export function createManagementRouteEntries({
     ['post', '/api/config/ai-primary-tag', requireManageSettings, configRoutes.postAiPrimaryTag],
     ['get', '/api/config/primary-processing-labels', requireManageSettings, configRoutes.getPrimaryProcessingLabels],
     ['post', '/api/config/primary-processing-labels', requireManageSettings, configRoutes.postPrimaryProcessingLabels],
-    ['get', '/api/config/agents', requireManageAgents, configRoutes.getAgents],
-    ['post', '/api/config/agents', requireManageAgents, configRoutes.postAgents],
-    ['get', '/api/config/synthetic-agents', requireManageAgents, configRoutes.getSyntheticAgents],
-    ['post', '/api/config/synthetic-agents', requireManageAgents, configRoutes.postSyntheticAgents],
+    ...createAgentConfigRouteEntries(configRoutes),
     ['get', '/api/config/summarization', requireManageSettings, configRoutes.getSummarizationSettings],
     ['post', '/api/config/summarization', requireManageSettings, configRoutes.postSummarizationSettings],
     ['get', '/api/config/repos/indexing-status', requireManageSettings, configRoutes.getRepositoriesIndexingStatus],

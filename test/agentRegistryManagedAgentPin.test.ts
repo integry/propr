@@ -152,6 +152,25 @@ after(async () => {
     fs.rmSync(testDataDir, { recursive: true, force: true });
 });
 
+test('runtime-only refresh applies the preference without preparing images or migrating unrelated saved fields', async () => {
+    desktopRuntimeEnv(PIN);
+    engine.set(PIN, publishedPinImage());
+    const rows = configuredRows().map((row, index) => ({
+        ...row,
+        dockerImage: 'propr/agent:legacy-fixture',
+        ...(index === 0 && { runtime: ['flym4', 'docker'] }),
+    }));
+    // The old image field would normally be rewritten by migrateAgentConfigs().
+    await configManager.saveAgents(rows);
+    const registry = freshRegistry(true);
+    await registry.refresh({ afterConfigWrite: true, runtimeOnly: true });
+    assert.deepEqual(registry.getAgentByAlias('claude')?.config.runtime, ['flym4', 'docker']);
+    assert.deepEqual(await configManager.loadAgents({ fresh: true }), JSON.parse(JSON.stringify(rows)));
+    assert.equal(builtOrPulledBundle(), 0);
+    assert.equal(enqueuePreparation.mock.callCount(), 0);
+    assert.ok(dockerCalls.every(args => args[0] === 'image' && args[1] === 'inspect'));
+});
+
 for (const owner of [true, false]) {
     test(`configured default-version agents run the cached published pin without a bundle (${owner ? 'worker' : 'api'})`, async () => {
         desktopRuntimeEnv(PIN);

@@ -74,13 +74,13 @@ export class AgentRegistry {
      * work; first-use initialization and missing-image recovery use the
      * preparation path below so execution cannot remain permanently degraded.
      */
-    refresh({ afterConfigWrite = false }: { afterConfigWrite?: boolean } = {}): Promise<void> {
+    refresh({ afterConfigWrite = false, runtimeOnly = false }: { afterConfigWrite?: boolean; runtimeOnly?: boolean } = {}): Promise<void> {
         if (afterConfigWrite && this.pendingRefresh) {
             // A refresh already in flight may have read the config before the commit.
-            const refreshCommittedConfig = () => this.requestRefresh(false);
+            const refreshCommittedConfig = () => this.requestRefresh(false, runtimeOnly);
             return this.pendingRefresh.then(refreshCommittedConfig, refreshCommittedConfig);
         }
-        return this.requestRefresh(false);
+        return this.requestRefresh(false, runtimeOnly);
     }
 
     /**
@@ -104,14 +104,14 @@ export class AgentRegistry {
      */
     setImagePreparationOwner(owner = true): void { this.imagePreparationOwner = owner; }
 
-    private requestRefresh(prepareImages: boolean): Promise<void> {
+    private requestRefresh(prepareImages: boolean, runtimeOnly = false): Promise<void> {
         if (this.pendingRefresh) {
             if (!prepareImages || this.pendingRefreshPreparesImages) return this.pendingRefresh;
             return this.pendingRefresh.then(() => this.requestRefresh(true));
         }
 
         this.pendingRefreshPreparesImages = prepareImages;
-        const refresh = this.refreshRegistry(prepareImages)
+        const refresh = this.refreshRegistry(prepareImages, runtimeOnly)
             .finally(() => {
                 this.pendingRefresh = null;
                 this.pendingRefreshPreparesImages = false;
@@ -120,12 +120,12 @@ export class AgentRegistry {
         return refresh;
     }
 
-    private async refreshRegistry(prepareImages: boolean): Promise<void> {
+    private async refreshRegistry(prepareImages: boolean, runtimeOnly: boolean): Promise<void> {
         logger.info('Refreshing agent registry...');
 
         try {
-            // Run migration to ensure all agents have version config
-            await configManager.migrateAgentConfigs();
+            // A runner preference update must not persist unrelated version or image config.
+            if (!runtimeOnly) await configManager.migrateAgentConfigs();
 
             const configs = await configManager.loadAgents({ fresh: true });
 

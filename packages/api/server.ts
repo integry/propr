@@ -885,7 +885,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         void connectMcpRegistration?.trigger();
         await reloadConfigs();
       }, console, subtype => {
-        if (subtype === 'agents_update' || subtype === 'synthetic_agents_update') {
+        if (subtype === 'agents_update' || subtype === 'synthetic_agents_update' || subtype === 'agent_runtime_update') {
           invalidateStatusAgentCache?.();
           void import('@propr/core').then(core => core.revalidateAgentRunAdmissionPolicy());
         }

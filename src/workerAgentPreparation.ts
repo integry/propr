@@ -107,7 +107,7 @@ export async function refreshAgentRegistryForConfigUpdate(subtype: string): Prom
         if (subtype === 'agents_update') {
             await registry.prepareImagesAndRefresh();
         } else {
-            await registry.refresh();
+            await registry.refresh(subtype === 'agent_runtime_update' ? { afterConfigWrite: true, runtimeOnly: true } : undefined);
         }
         const imageStatus = registry.getOperationalStatus().unifiedAgentImage;
         if (imageStatus.status !== 'ready') {

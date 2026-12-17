@@ -141,9 +141,10 @@ test('API config subscription exposes agent updates for status-cache invalidatio
 
   subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'agents_update' }));
   subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'synthetic_agents_update' }));
+  subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'agent_runtime_update' }));
   await subscription.close();
 
-  assert.deepEqual(updates, ['agents_update', 'synthetic_agents_update']);
+  assert.deepEqual(updates, ['agents_update', 'synthetic_agents_update', 'agent_runtime_update']);
 });
 
 test('a failed API settings reload does not block the next notification', async () => {
