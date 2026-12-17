@@ -75,6 +75,7 @@ function getSettingDescription(key: SettingKey): string {
     analysis_model_fast: "Used by /review to gather repository context before the review",
     planner_context_model: "Model for planner context generation",
     planner_generation_model: "Model for planner generation",
+    clean_branch_update_mode: "Automatically update cleanly behind PR branches: off (default), failing_or_active or all_open",
     auto_resolve_merge_conflicts: "Automatically resolve merge conflicts",
     auto_resolve_merge_conflicts_max_attempts: "Maximum automatic merge-conflict resolution attempts per PR in 24h (1-50, default 3)",
     dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",

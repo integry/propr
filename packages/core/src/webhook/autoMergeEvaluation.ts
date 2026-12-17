@@ -4,13 +4,15 @@
  * decide. A deferred candidate may get no further event, so the sweep keeps its
  * retry entry unless the evaluation resolved it.
  */
+import { matchCleanBranchReview } from './cleanBranchReview.js';
+import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
 import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epicReviewContext.js';
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { db } from '../db/connection.js';
 import { loadPullRequestScoreHistory } from '../services/reviewScoreStore.js';
-import { readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
+import { getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 import { headReviewVerdict, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
 
 /**
@@ -56,10 +58,17 @@ export interface AutoMergeEligibilityContext {
 }
 
 /** The newest stored review of the head, judged against its own goal or the instance `ultrafix_rating_goal`. */
-export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string): Promise<HeadReview | null> {
-    const scores = (await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[])
-        .filter(row => row.head_sha === headSha);
-    if (scores.length === 0) return null;
+export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string, baseSha?: string): Promise<HeadReview | null> {
+    const scores = await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[];
+    const previous = scores.at(-1)?.head_sha;
+    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)) {
+        const match = await matchCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), {
+            repository, prNumber, reviewed: previous, head: headSha, base: baseSha,
+        });
+        if (match === 'unavailable') throw new Error('Clean branch review provenance is unavailable');
+        if (match === 'inherited') headSha = previous;
+    }
+    if (!scores.some(row => row.head_sha === headSha)) return null;
     // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
     const { loadUltrafixRatingGoal } = await import('../config/configManagerUltrafix.js');
     return headReviewVerdict(scores, headSha, await loadUltrafixRatingGoal());
@@ -134,7 +143,9 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
     const readHeadReview = () => headReview ??= (async () => {
         if (!prInfo.headSha) return 'unavailable' as const;
         try {
-            return await (ctx.readHeadReview ?? readHeadReviewFromScores)(`${owner}/${repoName}`, prNumber, prInfo.headSha);
+            if (ctx.readHeadReview) return await ctx.readHeadReview(`${owner}/${repoName}`, prNumber, prInfo.headSha);
+            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha,
+                prInfo.ultrafixCompletionStatus === 'failed' ? undefined : prInfo.baseSha);
         } catch (error) {
             log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
             return 'unavailable' as const;

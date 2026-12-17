@@ -7,6 +7,7 @@ import { DEFAULT_PLAN_UNATTENDED_MAX_ISSUES, MAX_PLAN_UNATTENDED_MAX_ISSUES } fr
 interface WorkflowSettings {
   worker_concurrency: string;
   max_provider_replacements: number;
+  clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;
   review_status_check_enabled: boolean;
@@ -150,6 +151,15 @@ const WorkflowSettingsSection: React.FC<WorkflowSettingsSectionProps> = ({
     </SettingsSection>
 
     <SettingsSection title="Repository defaults">
+      <SettingsField label="Update cleanly behind PR branches" htmlFor="clean_branch_update_mode"
+        helperText="Refresh CI by merging the latest base into eligible branches. Each PR can update once per hour.">
+        <select id="clean_branch_update_mode" name="clean_branch_update_mode" className={SETTINGS_CONTROL}
+          value={settings.clean_branch_update_mode ?? 'off'} onChange={onSettingChange} onBlur={onBlur}>
+          <option value="off">Off</option>
+          <option value="failing_or_active">Failing checks, active Ultrafix, or ProPR-managed (recommended)</option>
+          <option value="all_open">All eligible open pull requests</option>
+        </select>
+      </SettingsField>
       <SettingsCheckboxField
         id="auto_resolve_merge_conflicts"
         name="auto_resolve_merge_conflicts"
