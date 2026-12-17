@@ -289,11 +289,12 @@ checks on a real task:
    reconnect, the live log fills in the missed output in order, with no gap
    and no repeated line, and the task completes.
 2. **Grace expiry.** Cut the network for longer than the grace window. The
-   task fails with a transport error. On the runner,
-   `docker ps --filter label=propr.runner.id=<id>` shows the container removed
-   once the lease lapsed. `propr admission` shows the slot still held until
-   then. After reconnecting, the runner reports the run as `lease-expired`,
-   and a new task takes the slot only afterwards.
+   task fails with a transport error. While the runner is disconnected,
+   `propr admission` still counts the attached run even if the lease has
+   elapsed or a local `docker ps` no longer shows the container. After
+   reconnecting, the runner reports the run as `lease-expired` or confirms
+   removal. An authenticated removal acknowledgement or reap report, not
+   the passage of time, permits that charged slot to be reused.
 
 **Outcome:** Not performed live. The reason is in the table above. The same
 checks are automated in A0 against a second daemon.
@@ -309,15 +310,24 @@ propr admission
 **Checks.**
 
 1. The task fails, and the revocation is on its timeline.
-2. `propr admission` shows the holder fenced, then released once the runner
-   removed the container (`docker ps` on the runner shows it gone).
-3. The runner's log shows the refusal (close code 4403). The service stays
+2. `propr admission` shows the unconfirmed holder as `recovering`, still
+   counted against instance, agent and runner limits. With spare capacity,
+   a new task can start on a different healthy runner; if the held charge
+   fills an applicable limit, that task must wait instead. No definition of
+   the revoked machine can take new work.
+3. Lease expiry and an operator observing the container gone on the revoked
+   machine are not acknowledgements received by ProPR. The closed runner
+   session cannot provide a new removal acknowledgement, so no automatic
+   release is expected in this case.
+4. The runner's log shows the refusal (close code 4403). The service stays
    stopped after its runs are removed: exit code 78 on systemd,
    `systemctl --user status propr-runner` shows it inactive, and launchd does
    not restart it.
-4. Joining again with the old identity is refused.
+5. Joining again with the old identity is refused.
 
-**Outcome:** Not performed. The reason is in the table above.
+**Outcome:** Not performed live. The reason is in the table above. Disposable
+Redis and fake-runner tests cover the retained charge, spare healthy capacity,
+and the requirement for confirmed removal.
 
 ## A9. Compute cost and its source per runner kind
 
