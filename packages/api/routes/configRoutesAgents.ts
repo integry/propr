@@ -1,5 +1,5 @@
 import { assertConfigRevision } from './configRevision.js';
-import { preserveOmittedDotSubagentDefaults } from './configDotSubagentDefaults.js';
+import { reconcileDotSubagentDefaults } from './configDotSubagentDefaults.js';
 import { Request, Response } from 'express';
 import { db, isStockDotAgent, logger, planStockDotAgentSave, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from '@propr/core';
 import * as configManager from '@propr/core';
@@ -280,7 +280,9 @@ export async function applyAgentsUpdate({
   // Clients only ever see redacted env values; resolve unchanged markers under the lock.
   const restored = restoreRedactedAgentEnvVars(preparedAgents.processedAgents, previousAgents);
   if (restored.error !== undefined) return { status: 400, body: { error: restored.error } };
-  const processedAgents = preserveOmittedDotSubagentDefaults(restored.agents, agents, previousAgents);
+  const dotDefaults = reconcileDotSubagentDefaults(restored.agents, agents, previousAgents);
+  if (dotDefaults.error !== undefined) return { status: 400, body: { error: dotDefaults.error } };
+  const processedAgents = dotDefaults.agents;
   const stockError = disableRemovedStockDotAgent(previousAgents, processedAgents);
   if (stockError) return stockError;
   const syntheticAgents = await loadSyntheticAgents(configStore);

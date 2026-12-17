@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentConfig } from '@propr/core';
-import { DOT_MODEL_ID } from '@propr/shared';
+import { DOT_MODEL_ID, DOT_SUBAGENT_MODELS, DOT_SUBAGENT_REASONING_EFFORTS, getDotSubagentReasoningEfforts } from '@propr/shared';
 
 process.env.NODE_ENV = 'test';
 process.env.PROPR_DEMO_MODE = 'true';
@@ -41,6 +41,21 @@ test('rejects a runner, local credentials, CLI, or Codex model on Dot', async ()
   }
 });
 
+test('Dot model catalog includes only verified request IDs and exact reasoning caps', () => {
+  assert.deepEqual(DOT_SUBAGENT_MODELS.map(({ id }) => id), [
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol',
+    'gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.5',
+  ]);
+  assert.deepEqual(DOT_SUBAGENT_REASONING_EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.ok(DOT_SUBAGENT_MODELS.every(({ id, name }) => id !== name && name.startsWith('GPT-')));
+  for (const { id, reasoningEfforts } of DOT_SUBAGENT_MODELS) {
+    const cap = id === 'gpt-5.5' ? 4 : id.endsWith('-luna') ? 5 : 6;
+    assert.deepEqual(reasoningEfforts, DOT_SUBAGENT_REASONING_EFFORTS.slice(0, cap));
+    assert.deepEqual(getDotSubagentReasoningEfforts(id), reasoningEfforts);
+  }
+  assert.deepEqual(getDotSubagentReasoningEfforts('custom-fixture'), DOT_SUBAGENT_REASONING_EFFORTS);
+});
+
 test('Dot subagent fields are normalized, optional, bounded and only valid on Dot agents', async () => {
   const { prepareAgentsUpdate } = await import('../routes/configRoutesAgentsPreparation.js');
   const prepared = await prepareAgentsUpdate([{ ...dot, dotSubagentDefaults: { model: ' fixture-model-v2 ', reasoningEffort: 'xhigh' } }]);
@@ -50,7 +65,7 @@ test('Dot subagent fields are normalized, optional, bounded and only valid on Do
   assert.ok(cleared.processedAgents && !('dotSubagentDefaults' in cleared.processedAgents[0]));
   const credential = 'sk-fixture-not-a-real-secret';
   for (const value of [null, [], { command: 'pretend' }, { model: 'Wrong-Case' }, { model: 'a'.repeat(65) },
-    { model: 'https://example.invalid' }, { model: credential }, { reasoningEffort: 'ultra' }]) {
+    { model: 'https://example.invalid' }, { model: credential }, { reasoningEffort: 'maximum' }]) {
     const rejected = await prepareAgentsUpdate([{ ...dot, dotSubagentDefaults: value as never }]);
     assert.equal(rejected.status, 400);
     assert.ok(!rejected.error?.includes(credential));
@@ -94,7 +109,7 @@ test('agent settings save and reload keeps the stock Dot projected and leaves re
     },
   });
   const [stock] = await readAgents();
-  const defaults = { model: 'fixture-v1', reasoningEffort: 'high' as const };
+  const defaults = { model: 'gpt-6.3-astra', reasoningEffort: 'ultra' as const };
   assert.ok(stock?.type === 'dot');
   assert.equal((await update([{ ...stock, dotSubagentDefaults: defaults }])).status, 200);
   assert.deepEqual(await getConfig('agents', [], { fresh: true }), []);
@@ -102,6 +117,11 @@ test('agent settings save and reload keeps the stock Dot projected and leaves re
   assert.deepEqual(registryRead[0].dotSubagentDefaults, defaults);
   assert.deepEqual((await readAgents())[0].dotSubagentDefaults, defaults);
   assert.equal(appliedDefault, null);
+  const invalid = await update([{ ...stock, dotSubagentDefaults: { model: 'gpt-6-luna', reasoningEffort: 'ultra' } }]);
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.body.error ?? '', /reasoning effort is not supported/);
+  assert.deepEqual(await getConfig(stockKey, null, { fresh: true }), defaults);
+  assert.equal(registryRead[0].defaultModel, DOT_MODEL_ID);
 
   // Registry refresh failure must restore both the persisted preference and provenance.
   failRefresh = true;
@@ -143,6 +163,19 @@ test('agent settings save and reload keeps the stock Dot projected and leaves re
   assert.equal(cleared.status, 200);
   assert.ok(!('dotSubagentDefaults' in (cleared.body.agents ?? [])[0]));
   assert.ok(!('dotSubagentDefaults' in (await readAgents())[0]));
+
+  const customDefaults = { model: 'fixture-child-v1', reasoningEffort: 'ultra' as const };
+  assert.equal((await update([{ ...custom, dotSubagentDefaults: customDefaults }])).status, 200);
+  assert.deepEqual((await readAgents())[0].dotSubagentDefaults, customDefaults);
+  const legacyDefaults = { model: 'gpt-5.5', reasoningEffort: 'max' as const };
+  await saveConfig('agents', [{ ...custom, dotSubagentDefaults: legacyDefaults }]);
+  assert.equal((await update([custom])).status, 200);
+  assert.equal((await update([{ ...custom, dotSubagentDefaults: legacyDefaults }])).status, 200);
+  assert.equal((await update([{ ...custom, dotSubagentDefaults: { ...legacyDefaults, reasoningEffort: 'ultra' } }])).status, 400);
+  assert.equal((await update([{ ...custom, id: 'another-id', dotSubagentDefaults: legacyDefaults }])).status, 400);
+  assert.deepEqual((await readAgents())[0].dotSubagentDefaults, legacyDefaults);
+  assert.equal((await update([{ ...custom, dotSubagentDefaults: { model: 'gpt-5.5', reasoningEffort: 'xhigh' } }])).status, 200);
+  assert.deepEqual((await readAgents())[0].dotSubagentDefaults, { model: 'gpt-5.5', reasoningEffort: 'xhigh' });
 
   // Neither another agent type with the same id nor a different id inherits this preference.
   await saveConfig('agents', [{ ...custom, dotSubagentDefaults: defaults }]);

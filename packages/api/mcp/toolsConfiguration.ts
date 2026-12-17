@@ -21,7 +21,7 @@ const agentPatch = {
   modelCustomLabels: z.record(configurationId, z.string().max(100)).optional(),
   modelReasoningLevels: z.record(configurationId, z.enum(REASONING_LEVELS)).optional(),
   dotSubagentDefaults: z.object({ model: z.string().max(64).optional(), reasoningEffort: z.enum(DOT_SUBAGENT_REASONING_EFFORTS).optional() })
-    .strict().optional().describe('Dot only. Advisory preferences for subagents, not the root Dot model. Send {} to clear. Never include a credential.'),
+    .strict().optional().describe('Dot only. Advisory preferences for subagents, not the root Dot model. Known model IDs limit available efforts; custom IDs require worker support. Send {} to clear. Never include a credential.'),
   cliVersionType: z.enum(['default', 'tag', 'specific']).optional(), cliVersion: z.string().regex(/^[a-zA-Z0-9.+_-]{1,100}$/).optional(),
 };
 const safeAgent = (agent: Awaited<ReturnType<typeof loadAgents>>[number]) => Object.fromEntries(

@@ -36,7 +36,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const queue = new DotAgentQueue(a);
   const repository = 'owner/notes';
   const model = 'dot-gpt-6.3-astra';
-  const dotSubagentDefaults = { model: 'fixture-child-model', reasoningEffort: 'high' } as const;
+  const dotSubagentDefaults = { model: 'gpt-6.2-sol', reasoningEffort: 'ultra' } as const;
   let stopped = false;
   let restrictPlanner: boolean | 'unknown' = false;
   const agent = new DotAgent({ id: 'dot-id', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',

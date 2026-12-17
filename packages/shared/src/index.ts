@@ -744,6 +744,7 @@ export {
 } from './dotAgentProtocol.js';
 
 export {
-    DOT_SUBAGENT_REASONING_EFFORTS, isDotSubagentModelId, normalizeDotSubagentDefaults,
-    type DotSubagentDefaults, type DotSubagentReasoningEffort,
+    DOT_SUBAGENT_MODELS, DOT_SUBAGENT_REASONING_EFFORTS, getDotSubagentReasoningEfforts,
+    isDotSubagentModelId, normalizeDotSubagentDefaults,
+    type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
 } from './dotSubagentDefaults.js';
