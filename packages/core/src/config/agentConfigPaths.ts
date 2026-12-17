@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getManagedAgentConfigRelativePath, isManagedAgentConfigPath, runtimeLabel, type AgentType } from '@propr/shared';
 import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../agents/runtime/runtimeSelection.js';
+import type { AgentConfig } from '../agents/types.js';
 
 /* Pure agent credential path resolution, shared by provider launchers and
  * managed diagnostics. Deliberately free of logger and database imports so the
@@ -212,7 +213,7 @@ export function remoteExistingConfigRefusal(
 
 /** Remote runners copy available worker credentials, not host bind mounts. Keep Docker's original advice. */
 export function resolveAgentLaunchConfigPath(
-    config: { type: AgentType; configPath: string; runtime?: string }, configPath = config.configPath,
+    config: { type: AgentType; configPath: string; runtime?: AgentConfig['runtime'] }, configPath = config.configPath,
     environment: ConfigPathEnvironment = process.env,
 ): string {
     try {
@@ -229,7 +230,7 @@ export function resolveAgentLaunchConfigPath(
 
 /** Vibe health and launch read the same optional store; API-key fallback does not require this path. */
 export function resolveVibeExecutionConfigPath(
-    config: { configPath: string; runtime?: string }, environment: ConfigPathEnvironment = process.env,
+    config: { configPath: string; runtime?: AgentConfig['runtime'] }, environment: ConfigPathEnvironment = process.env,
 ): string {
     return resolveAgentLaunchConfigPath(
         { ...config, type: 'vibe' }, environment.VIBE_CONFIG_PATH || config.configPath || DEFAULT_CONFIG_PATHS.vibe, environment,
