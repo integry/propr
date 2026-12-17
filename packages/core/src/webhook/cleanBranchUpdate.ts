@@ -107,8 +107,9 @@ async function releaseUpdateLease(redis: CleanUpdateRedis, lease: CleanUpdateLea
     `, 2, lease.pr, lease.repository, lease.token);
 }
 
-async function recordTrialBeforeUpdate(redis: CleanUpdateRedis, lease: CleanUpdateLease, pr: Candidate,
-    marker: { key: string; value: string }) {
+interface TrialMarker { key: string; value: string }
+
+async function recordTrialBeforeUpdate(redis: CleanUpdateRedis, lease: CleanUpdateLease, pr: Candidate, marker: TrialMarker) {
     // Store provenance before GitHub can emit a head-change event. Both
     // leases and the turn must still allow the update after the work read.
     return Number(await redis.eval(`
@@ -119,6 +120,17 @@ async function recordTrialBeforeUpdate(redis: CleanUpdateRedis, lease: CleanUpda
         return 1
     `, 5, lease.pr, lease.repository, lease.turn, lease.cooldown, marker.key,
         lease.token, String(pr.number), pr.headRefOid, marker.value, 90 * 86400)) === 1;
+}
+
+async function discardUnsentAttempt(redis: CleanUpdateRedis, marker: TrialMarker, discardWitness: () => Promise<void>) {
+    // An unacknowledged write may have reached Redis. The token is part of the
+    // marker value, so a newer attempt's proof is never removed.
+    const confirmed = Number(await redis.eval(`
+        if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+        return 1
+    `, 1, marker.key, marker.value)) === 1;
+    if (!confirmed) throw new Error('Clean branch trial cleanup was not confirmed');
+    await discardWitness();
 }
 
 function observedCleanTrial(pr: Candidate) {
@@ -134,13 +146,24 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
     const { client, redis, deps, lease, trial } = context;
     const work = await deps.readActiveTasksForPR(repository, pr.number);
     if (work.activeTasks.length || work.queuedJobs.length) return 'work_active';
-    const key = cleanMergeTreeKey(repository, pr.number, pr.headRefOid);
-    const value = JSON.stringify({ ...trial, attemptId: lease.token });
+    const marker = {
+        key: cleanMergeTreeKey(repository, pr.number, pr.headRefOid),
+        value: JSON.stringify({ ...trial, attemptId: lease.token }),
+    };
+    const discardWitness = () => deps.discardCleanBranchDispatch(lease.token);
     // Record a durable witness before the final (Redis) ownership and tree-proof
     // check. A lost Redis marker cannot make one of our updates look manual.
     await deps.recordCleanBranchDispatch({ attemptId: lease.token, repository, prNumber: pr.number, parent: pr.headRefOid, base: trial.base });
-    if (!await recordTrialBeforeUpdate(redis, lease, pr, { key, value })) {
-        await deps.discardCleanBranchDispatch(lease.token);
+    const ready = await recordTrialBeforeUpdate(redis, lease, pr, marker).catch(async error => {
+        // No GitHub request has started. Clear the SQL witness only after Redis
+        // confirms our trial is absent; otherwise the result must stay unknown.
+        await discardUnsentAttempt(redis, marker, discardWitness).catch(err => {
+            logger.warn({ repository, prNumber: pr.number, err }, 'Could not confirm cleanup of unsent clean branch trial');
+        });
+        throw error;
+    });
+    if (!ready) {
+        await discardWitness();
         return 'turn_or_cooldown';
     }
     const [owner, repo] = repository.split('/');
@@ -156,11 +179,7 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
         if (status !== 422 && status !== 403) throw error;
         // These responses did not accept the request. Delete only our own cached
         // proof and witness; an ambiguous transport failure must retain them.
-        await redis.eval(`
-            if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
-            return 1
-        `, 1, key, value);
-        await deps.discardCleanBranchDispatch(lease.token);
+        await discardUnsentAttempt(redis, marker, discardWitness);
         return status === 422 ? 'stale_or_conflicted' : 'forbidden';
     }
 }
@@ -187,11 +206,14 @@ export async function updateCleanCandidate(requestedRepository: string, pr: Cand
     };
     const acquired = await acquireUpdateLease(redis, lease, pr.number);
     if (acquired !== 1) return acquired === -1 ? 'work_active' : 'turn_or_cooldown';
-    try {
-        return await updateWhileIdle(pr, repository, { client, redis, deps, lease, trial });
-    } finally {
-        await releaseUpdateLease(redis, lease);
-    }
+    const outcome = await updateWhileIdle(pr, repository, { client, redis, deps, lease, trial }).catch(async error => {
+        await releaseUpdateLease(redis, lease).catch(err => {
+            logger.warn({ repository, prNumber: pr.number, err }, 'Could not release clean branch update leases after failure');
+        });
+        throw error;
+    });
+    await releaseUpdateLease(redis, lease);
+    return outcome;
 }
 
 export async function sweepCleanBranchUpdates(repositories: readonly string[], redis: MergeConflictRedis) {

@@ -60,6 +60,10 @@ interface FixtureOptions {
     mergeLease?: boolean;
     replaceLeaseWhileReading?: boolean;
     failDispatchRecord?: boolean;
+    failFinalFence?: 'before_write' | 'ack_lost';
+    failCleanup?: 'throws' | 'unacknowledged';
+    failRelease?: boolean;
+    replacementProof?: string;
     resolveContinuation?: (repository: string, pr: Candidate) => Promise<boolean>;
 }
 
@@ -67,6 +71,7 @@ function setup(options: FixtureOptions = {}) {
     const values = new Map<string, string>();
     const processingLock = 'lock:pr:test:repo:1';
     const marker = cleanMergeTreeKey('test/repo', 1, 'head');
+    const fenceError = Error('fixture final Redis EVAL failed');
     if (options.turn) values.set('turn', '1');
     if (options.activeLease) values.set(processingLock, 'follow-up');
     if (options.mergeLease) values.set('merging', 'another-merge');
@@ -98,12 +103,20 @@ function setup(options: FixtureOptions = {}) {
             } else if (keyCount === 5) {
                 const [processing, merging, turn, cooldown, proof, token, pr, head, trial] = args;
                 if (values.get(processing) !== token || values.get(merging) !== token || values.get(turn) === pr || values.has(cooldown)) return 0;
+                if (options.failFinalFence === 'before_write') throw fenceError;
                 values.set(cooldown, head); values.set(proof, trial);
+                if (options.failFinalFence === 'ack_lost') {
+                    if (options.replacementProof) values.set(proof, options.replacementProof);
+                    throw fenceError;
+                }
             } else if (keyCount === 1) {
                 const [proof, value] = args;
+                if (options.failCleanup === 'throws') throw Error('fixture Redis cleanup unavailable');
                 if (values.get(proof) === value) values.delete(proof);
+                if (options.failCleanup === 'unacknowledged') return 0;
             } else {
                 const [processing, merging, token] = args;
+                if (options.failRelease) throw Error('fixture Redis lease cleanup unavailable');
                 assert.equal(keyCount, 2);
                 for (const key of [processing, merging]) if (values.get(key) === token) values.delete(key);
             }
@@ -121,7 +134,7 @@ function setup(options: FixtureOptions = {}) {
         if (options.replaceLeaseWhileReading) values.set(processingLock, 'replacement');
         return { activeTasks: options.busy ? [{}] : [], queuedJobs: [] };
     }, getCheckRunsStatusForRepo: async () => ({ anyFailed: options.failed }), getUltrafixLoopState: async () => ({ active: options.active }) };
-    return { writes, values, processingLock, marker, dispatches, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
+    return { writes, values, processingLock, marker, dispatches, fenceError, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
         updateCleanCandidate('test/repo', pr, mode, 'propr', client as never, redis as never, deps as never) };
 }
 
@@ -248,6 +261,40 @@ test('new dispatches fail closed when the durable store is down; feature off wri
     assert.equal(fault.values.has(fault.marker), false);
     assert.equal(await fault.run(candidate, 'off'), 'ineligible');
     assert.equal(fault.dispatches.size, 0);
+});
+
+test('a definitely unsent attempt does not hold a later manual update after confirmed Redis cleanup', async () => {
+    for (const failFinalFence of ['before_write', 'ack_lost'] as const) {
+        const attempt = setup({ failFinalFence });
+        await assert.rejects(attempt.run(), error => error === attempt.fenceError);
+        assert.deepEqual(attempt.writes, []);
+        assert.equal(attempt.values.has(attempt.marker), false);
+        assert.equal(attempt.dispatches.size, 0);
+        const match = await matchCleanBranchReview({ request: async () => ({ data: merge('manual', 'head', 'base', 'tree') }) },
+            { get: async key => attempt.values.get(key) ?? null },
+            { repository: 'test/repo', prNumber: 1, reviewed: 'head', head: 'manual', base: 'base' },
+            async (_repo, _pr, parent) => [...attempt.dispatches.values()].some(entry => entry.parent === parent));
+        assert.equal(match, 'unrelated');
+    }
+});
+
+test('Redis cleanup uncertainty keeps the witness without replacing the original failure', async () => {
+    for (const failCleanup of ['throws', 'unacknowledged'] as const) {
+        const attempt = setup({ failFinalFence: 'ack_lost', failCleanup, failRelease: true });
+        await assert.rejects(attempt.run(), error => error === attempt.fenceError);
+        assert.deepEqual(attempt.writes, []);
+        assert.equal(attempt.dispatches.size, 1);
+        assert.equal(attempt.values.has(attempt.marker), failCleanup === 'throws');
+    }
+});
+
+test('an unsent attempt never erases a different attempt’s proof', async () => {
+    const replacementProof = JSON.stringify({ base: 'base', tree: 'tree', attemptId: 'other-attempt' });
+    const attempt = setup({ failFinalFence: 'ack_lost', replacementProof });
+    await assert.rejects(attempt.run(), error => error === attempt.fenceError);
+    assert.deepEqual(attempt.writes, []);
+    assert.equal(attempt.values.get(attempt.marker), replacementProof);
+    assert.equal(attempt.dispatches.size, 0);
 });
 
 test('an ambiguous GitHub response retains the scoped witness and tree proof', async () => {
