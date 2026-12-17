@@ -11,7 +11,7 @@ import {
 import { getEventPublisher } from './eventPublisher.js';
 import {
     buildTaskStateTransition, buildTaskStateMutation, compareAndSetTaskStateData,
-    compareAndSetTaskState, publishTaskStateTransition, journalTaskStateCreation,
+    compareAndSetTaskState, publishTaskStateTransition, journalTaskStateCreation, buildTaskHistoryMetadataMutation, type TaskHistoryMetadataMarker,
 } from './workerStateTransition.js';
 import { scanNonTerminalTaskStates } from './workerStateScan.js';
 
@@ -351,7 +351,7 @@ export class WorkerStateManager {
      */
     async updateHistoryMetadata(
         taskId: string, historyState: TaskState, metadata: Record<string, unknown> = {},
-        expectedLatestMarker?: { key: string; value: string },
+        expectedLatestMarker?: TaskHistoryMetadataMarker,
     ): Promise<TaskStateData> {
         const key = this.getTaskKey(taskId);
         for (let attempt = 0; attempt < MAX_ATOMIC_UPDATE_ATTEMPTS; attempt++) {
@@ -359,23 +359,13 @@ export class WorkerStateManager {
             if (!stateJson) throw new Error(`Task state not found for taskId: ${taskId}`);
 
             const current = JSON.parse(stateJson) as TaskStateData;
-            if (expectedLatestMarker) {
-                const latest = current.history.at(-1);
-                if (current.state !== historyState || latest?.state !== historyState
-                    || latest.metadata?.[expectedLatestMarker.key] !== expectedLatestMarker.value) return current;
-            }
-            const historyIndex = current.history.findLastIndex(h => h.state === historyState);
-            if (historyIndex < 0) {
+            const state = buildTaskHistoryMetadataMutation(current, historyState, metadata, expectedLatestMarker);
+            if (state === 'missing_history') {
                 logger.warn({ taskId, historyState }, 'Could not find history entry to update metadata');
                 return current;
             }
+            if (!state) return current;
 
-            const state = buildTaskStateMutation(current, next => {
-                next.history[historyIndex].metadata = {
-                    ...next.history[historyIndex].metadata,
-                    ...metadata,
-                };
-            });
             const updated = await compareAndSetTaskStateData(this.redis, {
                 key,
                 stateExpiry: this.stateExpiry,

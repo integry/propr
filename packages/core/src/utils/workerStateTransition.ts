@@ -66,6 +66,29 @@ export function buildTaskStateMutation(
     return state;
 }
 
+export interface TaskHistoryMetadataMarker {
+    key: string;
+    value: string;
+}
+
+export function buildTaskHistoryMetadataMutation(
+    current: TaskStateData,
+    historyState: TaskState,
+    metadata: Record<string, unknown>,
+    expectedLatestMarker?: TaskHistoryMetadataMarker,
+): TaskStateData | 'missing_history' | null {
+    if (expectedLatestMarker) {
+        const latest = current.history.at(-1);
+        if (current.state !== historyState || latest?.state !== historyState
+            || latest.metadata?.[expectedLatestMarker.key] !== expectedLatestMarker.value) return null;
+    }
+    const index = current.history.findLastIndex(entry => entry.state === historyState);
+    if (index < 0) return 'missing_history';
+    return buildTaskStateMutation(current, next => {
+        next.history[index].metadata = { ...next.history[index].metadata, ...metadata };
+    });
+}
+
 function resolveTerminalReason(taskId: string, newState: TaskState, metadata: UpdateMetadata): TaskTerminalReason | undefined {
     // Jobs queued before the rename still report the legacy `user_cancelled`.
     const rawReason = metadata.historyMetadata?.cancellationReason;
