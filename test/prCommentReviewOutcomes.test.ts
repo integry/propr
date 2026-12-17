@@ -80,7 +80,7 @@ await mock.module('../src/jobs/ultrafixLoopContinuation.js', { namedExports: {
 
 const { executeReviewProcessing } = await import('../src/jobs/prCommentReviewJob.js');
 const { attachPRCommentTaskStateFinalizers } = await import('../src/jobs/prCommentTaskStateFinalizers.js');
-const { REVIEW_PROCESSOR_SETTLES, REVIEW_SETTLEMENT_ID } = await import('../src/jobs/reviewTaskSettlement.js');
+const { REVIEW_SETTLEMENT_ID } = await import('../src/jobs/reviewTaskSettlement.js');
 before(async () => {
     await core.db.schema.createTable('task_history', table => {
         table.increments('history_id');
@@ -210,7 +210,7 @@ test('all failed reviewers fail the job and task, preserving failure evidence, n
 
 test('mixed results complete with the failed reviewer named and preserve the usable review score and recap', async () => {
     const { result, terminal } = await run([good('gpt-6-astra', 300), bad('claude-opus-5-5', 'Runner refused the request')]);
-    assert.deepEqual(result, { status: 'complete', taskStateFinalization: REVIEW_PROCESSOR_SETTLES, pullRequestNumber: 42, reviewsPosted: 1, reviewsFailed: 1 });
+    assert.deepEqual(result, { status: 'complete', taskStateFinalization: 'review_processor', pullRequestNumber: 42, reviewsPosted: 1, reviewsFailed: 1 });
     assert.equal(terminal?.state, 'completed');
     assert.equal(terminal!.metadata.reason, '1 of 2 reviews posted; claude:claude-opus-5-5 failed: Runner refused the request');
     assert.equal(terminal!.metadata.historyMetadata?.notificationRecap, 'Score 9/10 · 0 issues found · 1 reviewer failed');
@@ -222,7 +222,7 @@ test('mixed results complete with the failed reviewer named and preserve the usa
 
 test('all posted job keeps its existing successful result and reason', async () => {
     const { result, terminal } = await run([good('gpt-6-astra', 300), good('gpt-6-sol', 301)]);
-    assert.deepEqual(result, { status: 'complete', taskStateFinalization: REVIEW_PROCESSOR_SETTLES, pullRequestNumber: 42, reviewsPosted: 2, reviewsFailed: 0 });
+    assert.deepEqual(result, { status: 'complete', taskStateFinalization: 'review_processor', pullRequestNumber: 42, reviewsPosted: 2, reviewsFailed: 0 });
     assert.equal(terminal?.state, 'completed');
     assert.equal(terminal!.metadata.reason, 'Review processing completed successfully');
     assert.equal(scoreRows[0].length, 2);
@@ -247,7 +247,7 @@ test('provider-success output rejected by review publication is failed for the t
 
 test('empty, skipped, and cancelled jobs never turn into provider failure', async () => {
     const empty = await run([]);
-    assert.deepEqual(empty.result, { status: 'complete', taskStateFinalization: REVIEW_PROCESSOR_SETTLES, pullRequestNumber: 42, reviewsPosted: 0, reviewsFailed: 0 });
+    assert.deepEqual(empty.result, { status: 'complete', taskStateFinalization: 'review_processor', pullRequestNumber: 42, reviewsPosted: 0, reviewsFailed: 0 });
     assert.equal(empty.terminal?.state, 'completed');
     assert.equal(empty.terminal!.metadata.reason, 'No review results were recorded');
     const skipped = await run([], { skipped: true });
@@ -263,7 +263,7 @@ test('empty, skipped, and cancelled jobs never turn into provider failure', asyn
 
 test('cancellation winning the final state update still wins the result and skips continuation', async () => {
     const { result } = await run([bad('claude-opus-5-5', 'Review interrupted')], { ultrafix: true, winner: 'cancelled' });
-    assert.deepEqual(result, { status: 'cancelled', reason: 'cancelled_by_user', taskStateFinalization: REVIEW_PROCESSOR_SETTLES });
+    assert.deepEqual(result, { status: 'cancelled', reason: 'cancelled_by_user', taskStateFinalization: 'review_processor' });
     assert.equal(continuations.length, 0);
 });
 

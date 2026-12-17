@@ -1,4 +1,4 @@
-import { formatGitHubActor, formatTaskTerminalReason } from '@propr/shared';
+import { formatGitHubActor, formatTaskTerminalReason, reviewProcessorReceipt } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
 import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getBotUsername, getModelName, RepositoryWorkflowPolicyError, retryConfigs, TaskStates, withRetry } from '@propr/core';
@@ -21,7 +21,7 @@ import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, ty
 import { recordReviewMetrics } from './reviewResultMetrics.js';
 import { buildReviewCompletionCommentBody } from './reviewCompletionComment.js';
 import { settleReviewTask } from './reviewTaskOutcome.js';
-import { ownsReviewTaskSettlement, reviewProcessorReceipt, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
+import { ownsReviewTaskSettlement, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
 import { taskPageUrl } from './taskPageUrl.js';
 import { persistReviewScores, type ReviewScoreContext } from './reviewScorePersistence.js';
 import { publishReviewOutcomeStatus } from './proprReviewVerdict.js';

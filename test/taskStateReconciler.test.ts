@@ -193,6 +193,56 @@ test('recovers completed and failed BullMQ outcomes for all durable task types',
     assert.match(JSON.stringify(transitions[1].transition.metadata), /agent crashed/);
 });
 
+test('does not settle a newer stale review from a processor-owned BullMQ completion receipt', async () => {
+    for (const status of ['complete', 'failed', 'review_settlement_unconfirmed']) {
+        const candidate = makeCandidate('review-retry', { jobId: 'reused-review-job', taskType: 'pr-comment' });
+        const current = makeRedisState(candidate, { version: 6, attempts: 2 });
+        const stateManager = createStateManager(new Map([[candidate.taskId, current]]));
+        const { store, transitions } = createStore([candidate]);
+        const getJob = mock.fn(async (_jobId: string) => ({
+            returnvalue: { status, taskStateFinalization: 'review_processor' },
+            getState: async () => 'completed',
+        }));
+        const result = await reconcileStaleTaskStates({ queue: { getJob }, stateManager, store, now: NOW });
+
+        assert.deepEqual(getJob.mock.calls.map(call => call.arguments), [[candidate.jobId]]);
+        assert.equal(result.summary.skipped, 1, status);
+        assert.equal(result.summary.recovered, 0, status);
+        assert.equal(stateManager.updateTaskStateIfCurrentDetailed.mock.callCount(), 0, status);
+        assert.deepEqual(transitions, [], status);
+    }
+});
+
+test('replays the current terminal review from Redis before consulting its marked BullMQ receipt', async () => {
+    const candidate = makeCandidate('review-sqlite-lag', { jobId: 'existing-review-job', taskType: 'pr-comment' });
+    const updatedAt = new Date(NOW - 1_000).toISOString();
+    const terminal = makeRedisState(candidate, {
+        state: TaskStates.FAILED,
+        updatedAt,
+        history: [{
+            state: TaskStates.FAILED,
+            timestamp: updatedAt,
+            reason: 'No requested reviewers posted a review',
+            metadata: { finalizedBy: 'review_processor', reviewSettlementId: 'review-terminal-1' },
+        }],
+    });
+    const stateManager = createStateManager(new Map([[candidate.taskId, terminal]]));
+    const { store, transitions } = createStore([candidate]);
+    const getJob = mock.fn(async () => ({
+        returnvalue: { status: 'failed', taskStateFinalization: 'review_processor' },
+        getState: async () => 'completed',
+    }));
+    const result = await reconcileStaleTaskStates({ queue: { getJob }, stateManager, store, now: NOW });
+
+    assert.equal(result.summary.recovered, 1);
+    assert.equal(getJob.mock.callCount(), 0);
+    assert.equal(stateManager.updateTaskStateIfCurrentDetailed.mock.callCount(), 0);
+    assert.equal(transitions[0].transition.state, TaskStates.FAILED);
+    assert.equal(transitions[0].transition.reason, terminal.history[0].reason);
+    assert.equal(transitions[0].transition.metadata.reviewSettlementId, 'review-terminal-1');
+    assert.equal(transitions[0].transition.metadata.finalizedBy, 'redis_terminal_reconciliation');
+});
+
 test('leaves live queue jobs, fresh Redis states, recent rows, and future rows untouched', async () => {
     const queued = makeCandidate('queued');
     const freshRedis = makeCandidate('fresh-redis');

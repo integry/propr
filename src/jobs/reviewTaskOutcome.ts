@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { reviewProcessorReceipt } from '@propr/shared';
 import { TaskStates, taskStateExpectation, type TaskStateData, type WorkerStateManager } from '@propr/core';
 import type { JobResult, ReviewResult } from './prCommentReviewJob.js';
 import { isPostedReview } from './reviewCompletionComment.js';
 import { reviewFailureDetail } from './reviewCommentFormatter.js';
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
-import { ownsReviewTaskSettlement, reviewProcessorReceipt, REVIEW_SETTLEMENT_ID, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
+import { ownsReviewTaskSettlement, REVIEW_SETTLEMENT_ID, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
 
 const TERMINAL_STATES = new Set<TaskStateData['state']>([TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED]);
 

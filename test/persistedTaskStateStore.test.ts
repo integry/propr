@@ -3,6 +3,7 @@ import { mock, test } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { up as createObservations } from '../packages/core/src/db/migrations/20260925010000_create_task_reconciliation_observations.js';
 import { createPersistedTaskStateStore } from '../src/persistedTaskStateStore.js';
+import { reconcileStaleTaskStates } from '../src/taskStateReconciler.js';
 
 async function createDatabase(): Promise<Knex> {
     const database = knex({
@@ -56,6 +57,39 @@ async function seedCandidate(database: Knex, taskId = 'task-1'): Promise<void> {
         },
     ]);
 }
+
+test('periodic reconciliation leaves durable retry state untouched by a stale owned review receipt', async () => {
+    const database = await createDatabase();
+    try {
+        const taskId = 'retry-review';
+        await seedCandidate(database, taskId);
+        await database('tasks').where({ task_id: taskId }).update({ task_type: 'pr-comment' });
+        const publishTaskUpdate = mock.fn(async () => true);
+        const store = createPersistedTaskStateStore(database, { publishTaskUpdate });
+        const getJob = mock.fn(async (_jobId: string) => ({
+            returnvalue: { status: 'review_settlement_unconfirmed', taskStateFinalization: 'review_processor' },
+            getState: async () => 'completed',
+        }));
+        const updateTaskStateIfCurrentDetailed = mock.fn(async () => null);
+
+        const result = await reconcileStaleTaskStates({
+            queue: { getJob },
+            stateManager: { getTaskState: async () => null, updateTaskStateIfCurrentDetailed },
+            store,
+            now: Date.parse('2026-09-25T12:00:00.000Z'),
+        });
+
+        assert.deepEqual(getJob.mock.calls.map(call => call.arguments), [['bull-1']]);
+        assert.equal(result.summary.skipped, 1);
+        assert.equal(result.summary.recovered, 0);
+        const history = await database('task_history').where({ task_id: taskId }).orderBy('history_id');
+        assert.deepEqual(history.map(row => row.state), ['pending', 'processing']);
+        assert.equal(updateTaskStateIfCurrentDetailed.mock.callCount(), 0);
+        assert.equal(publishTaskUpdate.mock.callCount(), 0);
+    } finally {
+        await database.destroy();
+    }
+});
 
 test('scans latest durable nonterminal states and records repeatable absence evidence', async () => {
     const database = await createDatabase();

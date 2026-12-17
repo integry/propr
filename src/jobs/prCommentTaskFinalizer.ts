@@ -1,4 +1,4 @@
-import { formatTaskTerminalReason } from '@propr/shared';
+import { formatTaskTerminalReason, isReviewProcessorReceipt } from '@propr/shared';
 import {
     TaskStates,
     taskStateExpectation,
@@ -10,7 +10,6 @@ import {
     type WorkerStateManager,
 } from '@propr/core';
 import { sanitizeErrorMessage } from './errorSanitizer.js';
-import { REVIEW_PROCESSOR_SETTLES } from './reviewTaskSettlement.js';
 
 const MAX_FINALIZATION_RETRY_DELAY_MS = 1_000;
 const TERMINAL_STATES = new Set<TaskState>([
@@ -186,7 +185,7 @@ export async function finalizeCompletedPRCommentTask(
     stateManager: TaskStateStore,
     options?: PRCommentTaskFinalizationOptions,
 ): Promise<PRCommentTaskFinalizationResult> {
-    if (result?.taskStateFinalization === REVIEW_PROCESSOR_SETTLES) {
+    if (isReviewProcessorReceipt(result)) {
         return { outcome: 'owned_by_review_processor', stateChanged: false };
     }
     return applyFinalTransition(taskId, completedTransition(result), stateManager, options);
