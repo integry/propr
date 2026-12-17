@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { AntigravityAgent, closeConnection, shutdownQueue, type AgentConfig, type AnalysisResult } from '@propr/core';
+import { AntigravityAgent, checkRemoteRuntimeReadiness, closeConnection, shutdownQueue, type AgentConfig, type AnalysisResult } from '@propr/core';
 import { agentHealthModel, createAgentHealthCheck } from '../services/agentHealthCheck.js';
 
 const config: AgentConfig = {
@@ -366,4 +366,23 @@ test('an API-key Antigravity agent without an OAuth file token reaches the provi
     else process.env.ANTIGRAVITY_CONFIG_PATH = previousConfigPath;
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('Coding Agents health reports an unmapped OpenCode configuration before checking Sprites', async () => {
+  const opencode: AgentConfig = {
+    ...config, id: 'existing-opencode', type: 'opencode', runtime: 'sprites', configPath: '~/.config/opencode',
+    defaultModel: 'opencode-big-pickle', supportedModels: ['opencode-big-pickle'],
+  };
+  const rejectProbe = () => { throw new Error('Unexpected runtime/provider probe'); };
+  const check = createAgentHealthCheck({
+    loadAgents: async () => [opencode], createAgent: rejectProbe,
+    remoteReadiness: configured => checkRemoteRuntimeReadiness(configured, 'sprites', {
+      PROPR_CONTAINERIZED: '1', PROPR_SPRITES_TOKEN: 'synthetic-sprites-token',
+    }, { listSprites: async () => rejectProbe() }),
+  });
+  const result = await check(opencode.id);
+  assert.equal(result?.status, 'error');
+  assert.equal(result?.errorCode, 'runtime_unavailable');
+  assert.match(result?.error ?? '', /Sprites.*managed OpenCode login/);
+  assert.doesNotMatch(result?.error ?? '', /HOST_OPENCODE/);
 });

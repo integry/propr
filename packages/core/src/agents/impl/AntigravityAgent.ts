@@ -15,7 +15,8 @@ import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.
 import { applyAgentRunLaunchWrapper } from '../../claude/docker/repoSetupWrapper.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
-import { resolveConfigPath, loadModelReasoningLevel, resolveAgentModelReasoningLevel } from '../../config/configManager.js';
+import { resolveAgentLaunchConfigPath } from '../../config/agentConfigPaths.js';
+import { loadModelReasoningLevel, resolveAgentModelReasoningLevel } from '../../config/configManager.js';
 import { persistLlmLog, createLlmLogFromAnalysis, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import { attachComputeUsage, buildAnalysisSafetySuffix, executeWithUsageTracking, type UsageTrackingMetrics } from './utils/index.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
@@ -69,7 +70,7 @@ export class AntigravityAgent implements Agent {
     }
 
     private getHostConfigPath(): string {
-        return antigravityCredentialRoot(this.config.configPath, resolveConfigPath);
+        return antigravityCredentialRoot(this.config.configPath, root => resolveAgentLaunchConfigPath(this.config, root));
     }
 
     /** The capability map decides whether library items reach this runtime; skipped ones are recorded. */

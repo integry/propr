@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, runtimeLabel, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, getManagedAgentConfigPath, runtimeLabel, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
 import { mkdir } from 'node:fs/promises';
 import { capture, installSettingsFixture } from './settings-layout.fixture';
 import { attention, dashboardResponses, fixture as dashboardFixture, running } from './dashboard-sections.fixture';
@@ -285,4 +285,63 @@ test('Sprites limits the CLI picker and Docker displays no runtime restrictions 
   await expect(page.getByRole('combobox', { name: 'CLI Version' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeEnabled();
   await capture(page, 'docker-cli-version', page.getByRole('combobox', { name: 'CLI Version' }));
+});
+
+const openCodeRefusal = 'ProPR cannot access the default OpenCode config from the worker on Sprites. Use a ProPR-managed OpenCode login.';
+
+for (const mapped of [false, true]) {
+  test(`Sprites OpenCode add existing-config option is ${mapped ? 'available when worker-mapped' : 'disabled when unmapped'}`, async ({ page }) => {
+    await installSettingsFixture(page);
+    await runtimeFixture(page, { ...sprites, existingConfigRefusals: mapped ? {} : { opencode: openCodeRefusal } });
+    await page.route('**/api/config/agents', route => route.fulfill({ json: { agents: [] } }));
+    await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+    await page.goto('/ai-agents');
+    await page.getByRole('button', { name: 'Add first agent' }).click();
+    const modal = page.getByRole('dialog', { name: 'Add new agent' });
+    await expect(modal.getByLabel('Agent runtime')).toBeVisible();
+    await modal.getByRole('button', { name: 'OpenCode', exact: true }).click();
+    const existing = modal.getByRole('button', { name: 'Use existing config' });
+    if (mapped) {
+      await expect(existing).toBeEnabled();
+      await existing.click();
+      await expect(modal.getByLabel('Config path')).toHaveValue(AGENT_DEFAULTS.opencode.configPath);
+    } else {
+      await expect(existing).toBeDisabled();
+      await expect(modal.getByText(openCodeRefusal)).toBeVisible();
+      await expect(modal.getByRole('button', { name: 'Add Agent & Log In' })).toBeEnabled();
+    }
+  });
+}
+
+test('Sprites shows an unmapped OpenCode agent as unavailable and can switch it to managed login on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installSettingsFixture(page);
+  await runtimeFixture(page, { ...sprites, existingConfigRefusals: { opencode: openCodeRefusal } });
+  const openCode = {
+    ...agent, id: 'existing-opencode', type: 'opencode', alias: 'opencode',
+    configPath: AGENT_DEFAULTS.opencode.configPath, supportedModels: AGENT_DEFAULTS.opencode.defaultModels,
+    defaultModel: AGENT_DEFAULTS.opencode.defaultModels[0],
+  };
+  let savedPath: string | undefined;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') savedPath = route.request().postDataJSON().agents[0].configPath;
+    return route.fulfill({ json: { agents: [{ ...openCode, configPath: savedPath ?? openCode.configPath }] } });
+  });
+  await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+  await page.route('**/api/agents/existing-opencode/health**', route => route.fulfill({ json: {
+    agentId: openCode.id, status: 'error', errorCode: 'runtime_unavailable', error: openCodeRefusal,
+  } }));
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  const unavailable = page.getByRole('alert').filter({ hasText: openCodeRefusal });
+  await expect(unavailable).toContainText('Agent runtime unavailable');
+  await page.getByRole('button', { name: 'More actions for opencode' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Edit agent' });
+  await expect(dialog.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Use managed login' }).click();
+  await expect(dialog.getByLabel('Config path')).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Save & Log In' }).click();
+  await expect(page.getByRole('dialog', { name: 'Log in to opencode' })).toBeVisible();
+  expect(savedPath).toBe(getManagedAgentConfigPath(openCode.id, 'opencode'));
 });

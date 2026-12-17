@@ -1,6 +1,7 @@
 import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
 import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
+import { DEFAULT_CONFIG_PATHS, remoteExistingConfigRefusal } from '../../config/agentConfigPaths.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
 import type { AgentNetworkMode } from '../../network/networkPolicy.js';
 import type { AgentConfig } from '../types.js';
@@ -51,6 +52,11 @@ export function describeAgentExecutionRuntime(
     const sprites = kind === SPRITES_AGENT_RUNTIME;
     const fly = kind === FLY_MACHINES_AGENT_RUNTIME;
     const goalAgentTypes = goalRuntimeAgentTypes(kind, environment);
+    const agentTypes = sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES;
+    const existingConfigRefusals = bindMounts ? [] : agentTypes.flatMap(type => {
+        const reason = remoteExistingConfigRefusal(DEFAULT_CONFIG_PATHS[type], kind, environment);
+        return reason ? [[type, reason] as const] : [];
+    });
     return {
         runtime: kind,
         bindMounts,
@@ -67,7 +73,8 @@ export function describeAgentExecutionRuntime(
         reattach: capabilities.reattach,
         workspaceTransports,
         extensions: runtimeExtensionCapabilities(runtime),
-        agentTypes: sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES,
+        agentTypes,
+        ...(existingConfigRefusals.length && { existingConfigRefusals: Object.fromEntries(existingConfigRefusals) }),
         cliVersion: sprites ? 'pinned' : fly ? 'image' : 'selectable',
     };
 }

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getManagedAgentConfigRelativePath, isManagedAgentConfigPath, type AgentType } from '@propr/shared';
+import { getManagedAgentConfigRelativePath, isManagedAgentConfigPath, runtimeLabel, type AgentType } from '@propr/shared';
+import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../agents/runtime/runtimeSelection.js';
 
 /* Pure agent credential path resolution, shared by provider launchers and
  * managed diagnostics. Deliberately free of logger and database imports so the
@@ -182,6 +183,44 @@ export function assertCodexConfigPathAvailable(configPath: string): void {
         'ensure HOST_CODEX_DIR points to an existing mounted directory and restart ProPR, ' +
         'or use a ProPR-managed Codex login'
     );
+}
+
+function unavailableRemoteDefaultConfig(configPath: string, runtime: string): string | undefined {
+    if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) return undefined;
+    const provider = defaultConfigPathProvider(configPath);
+    if (!provider) return undefined;
+    const name = PROVIDER_NAMES[provider];
+    return `ProPR cannot access the default ${name} config from the worker on ${runtimeLabel(runtime)}. Use a ProPR-managed ${name} login.`;
+}
+
+/** No credential files are read: the launcher's portable path either resolves or it does not. */
+export function remoteExistingConfigRefusal(
+    configPath: string, runtime: string, environment: ConfigPathEnvironment = process.env,
+): string | undefined {
+    const message = unavailableRemoteDefaultConfig(configPath, runtime);
+    if (!message) return undefined;
+    try { resolveConfigPath(configPath, environment); }
+    catch (error) {
+        if (error instanceof AgentConfigPathUnavailableError) return message;
+        throw error;
+    }
+}
+
+/** Remote runners copy available worker credentials, not host bind mounts. Keep Docker's original advice. */
+export function resolveAgentLaunchConfigPath(
+    config: { type: AgentType; configPath: string; runtime?: string }, configPath = config.configPath,
+    environment: ConfigPathEnvironment = process.env,
+): string {
+    try {
+        return config.type === 'codex' ? resolveCodexConfigPath(configPath, environment) : resolveConfigPath(configPath, environment);
+    } catch (error) {
+        if (error instanceof AgentConfigPathUnavailableError) {
+            const configured = configPath || (config.type === 'codex' ? DEFAULT_CONFIG_PATHS.codex : '');
+            const message = unavailableRemoteDefaultConfig(configured, selectedAgentRuntimeName(config, environment));
+            if (message) throw new AgentConfigPathUnavailableError(message);
+        }
+        throw error;
+    }
 }
 
 /** Only infer a sibling data store for OpenCode's standard config layout. */

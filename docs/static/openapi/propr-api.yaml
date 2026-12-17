@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 385
-    documented: 145
+    total: 386
+    documented: 146
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -12306,6 +12306,13 @@ components:
                   - selectable
                   - pinned
                   - image
+              existingConfigRefusals:
+                description: By agent type, why the portable existing-config path cannot resolve on this runtime.
+                type: object
+                propertyNames:
+                  type: string
+                additionalProperties:
+                  type: string
             required:
               - runtime
               - bindMounts

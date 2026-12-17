@@ -1,8 +1,9 @@
 import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
-  isAgentLoginSupported,
+  isAgentLoginSupported, isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
+  type AgentExecutionRuntimeCapability,
   type ReasoningLevel,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
@@ -13,6 +14,21 @@ import {
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
 export type CredentialSetup = 'login' | 'paste' | 'existing';
+
+export function credentialSetupState(
+  form: AgentFormData, runtime: AgentExecutionRuntimeCapability | undefined,
+  { agent, setup, modelsOnly }: { agent: AgentConfig | null; setup: CredentialSetup; modelsOnly?: boolean },
+) {
+  const refusal = runtime?.existingConfigRefusals?.[form.type];
+  // On Edit, login is only explicit once the operator changes to a different managed path.
+  const repairing = agent && setup === 'login' && isManagedAgentConfigPath(form.configPath) && form.configPath !== agent.configPath;
+  const activeSetup = agent && !repairing ? 'existing' : setup;
+  const existingRequired = agent ? form.enabled && form.type !== 'pi' && form.type !== 'vibe'
+    : activeSetup === 'existing' && isAgentLoginSupported(form.type);
+  const invalidExistingConfig = !modelsOnly && !!refusal && existingRequired
+    && form.configPath.trim() === AGENT_DEFAULTS[form.type].configPath;
+  return { existingConfigRefusal: refusal, activeSetup, invalidExistingConfig };
+}
 
 /** The pasted-credential section shows on every edit and on a new agent set up by pasting. */
 export function showsPastedCredentials(type: AgentType, isEditing: boolean, credentialSetup: CredentialSetup): boolean {
@@ -112,14 +128,8 @@ export function createNewAgentFormData(): AgentFormData {
   };
 }
 
-export function shouldLoginAfterSave(
-  isEditing: boolean,
-  credentialSetup: CredentialSetup,
-  type: AgentType,
-): boolean {
-  return !isEditing
-    && credentialSetup === 'login'
-    && isAgentLoginSupported(type);
+export function shouldLoginAfterSave(credentialSetup: CredentialSetup, type: AgentType): boolean {
+  return credentialSetup === 'login' && isAgentLoginSupported(type);
 }
 
 export function getAgentSubmitLabel(
@@ -129,8 +139,7 @@ export function getAgentSubmitLabel(
   type: AgentType,
 ): string {
   if (saving) return 'Saving…';
-  if (isEditing) return 'Save Changes';
-  return shouldLoginAfterSave(false, credentialSetup, type)
-    ? 'Add Agent & Log In'
-    : 'Add Agent';
+  const login = shouldLoginAfterSave(credentialSetup, type);
+  if (isEditing) return login ? 'Save & Log In' : 'Save Changes';
+  return login ? 'Add Agent & Log In' : 'Add Agent';
 }

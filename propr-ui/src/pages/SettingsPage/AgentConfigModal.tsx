@@ -23,6 +23,7 @@ import {
   shouldLoginAfterSave,
   showsPastedCredentials, storedCredentialAgentId,
   updateModelReasoningLevel,
+  credentialSetupState,
   validateAgentFormData,
   type AgentFormData,
   type CredentialSetup,
@@ -278,7 +279,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     return Object.keys(newErrors).length === 0;
   };
 
-  const submitDisabled = saving || (!isEditing && typeUnsupported);
+  const { existingConfigRefusal, activeSetup, invalidExistingConfig }
+    = credentialSetupState(formData, runtime, { agent, setup: credentialSetup, modelsOnly });
+  const submitDisabled = saving || (!isEditing && typeUnsupported) || invalidExistingConfig;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -288,7 +291,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       ? pendingCredential
       : undefined;
     onSave(buildAgentConfig(formData), {
-      loginAfterSave: shouldLoginAfterSave(isEditing, credentialSetup, formData.type),
+      loginAfterSave: shouldLoginAfterSave(activeSetup, formData.type),
       ...(credential ? { credential } : {}),
     });
   };
@@ -322,7 +325,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       getReturnFocusFallback={getReturnFocusFallback}
       saving={saving}
       submitDisabled={Boolean(submitDisabled)}
-      submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, credentialSetup, formData.type)}
+      submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, activeSetup, formData.type)}
     >
       <form id={formId} onSubmit={handleSubmit} className="min-h-0 flex-1 overflow-y-auto p-4 space-y-4">
         {!modelsOnly && <>
@@ -334,8 +337,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             isEditing={isEditing}
             type={formData.type}
             configPath={formData.configPath}
-            credentialSetup={credentialSetup}
+            credentialSetup={activeSetup}
             configPathError={errors.configPath}
+            existingConfigRefusal={existingConfigRefusal}
             onCredentialSetupChange={handleCredentialSetupChange}
             onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
           />
