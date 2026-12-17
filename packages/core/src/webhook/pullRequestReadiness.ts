@@ -1,4 +1,4 @@
-import { matchCleanBranchReview } from './cleanBranchReview.js';
+import { matchCleanBranchReview, type CleanBranchDispatchLookup } from './cleanBranchReview.js';
 /**
  * Read-only pull request readiness: one verdict, with a coded reason per gate,
  * from the same signals the auto-merge path evaluates (`processPRAutoMerge`).
@@ -43,6 +43,7 @@ export interface PullRequestReadinessDeps {
     octokit?: ReadinessOctokit;
     /** Read-only view of the head-observation store; defaults to the shared Ultrafix state Redis. */
     observations?: Pick<Redis, 'get'>;
+    loadCleanBranchDispatch?: CleanBranchDispatchLookup;
     loadNonBlockingChecks?: (owner: string, repo: string) => Promise<string[]>;
     loadUltrafixState?: typeof getUltrafixLoopState;
     /** Must throw when the work cannot be read; an error is reported as `active_work_unavailable`. */
@@ -239,14 +240,17 @@ interface ReadReviewProvenance {
     prInfo: PRAutoMergeInfo;
     octokit: ReadinessOctokit;
     observations: PullRequestReadinessDeps['observations'];
+    loadCleanBranchDispatch: PullRequestReadinessDeps['loadCleanBranchDispatch'];
     repository: string;
     prNumber: number;
 }
 
-async function inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit, observations, repository, prNumber }: ReadReviewProvenance) {
+async function inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit, observations, loadCleanBranchDispatch, repository, prNumber }: ReadReviewProvenance) {
     if (!review || review.matchesCurrentHead || !pr.baseSha || scores?.some(row => row.head_sha === pr.head)
         || ultrafixState?.active || ultrafixState?.unavailable || prInfo.ultrafixCompletionStatus === 'failed') return 'unrelated';
-    return matchCleanBranchReview(octokit, observations ?? getUltrafixStateRedis(), repository, prNumber, review.reviewedHead, pr.head, pr.baseSha);
+    return matchCleanBranchReview(octokit, observations ?? getUltrafixStateRedis(), {
+        repository, prNumber, reviewed: review.reviewedHead, head: pr.head, base: pr.baseSha,
+    }, loadCleanBranchDispatch);
 }
 
 const isUnsettled = (item: ReadinessGate) => item.status === 'waiting' || item.status === 'unknown';
@@ -291,7 +295,7 @@ export async function evaluatePullRequestReadiness(
     const { review, scoresUnavailable } = reviewFacts(scores, ratingGoal, pr.head);
     const prInfo = autoMergeInfo(pr, ultrafixState);
     const match = await inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit,
-        observations: deps.observations, repository, prNumber });
+        observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, repository, prNumber });
     if (review && match === 'inherited') review.matchesCurrentHead = true;
     // The review of the head comes from the scores already read, judged as the auto-merge path judges it.
     const readHeadReview = async () => {

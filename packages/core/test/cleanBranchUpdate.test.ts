@@ -5,10 +5,13 @@ import knex from 'knex';
 
 const getClient = mock.fn<() => Promise<unknown>>();
 const readMarker = mock.fn<(key: string) => Promise<string | null>>();
+const readDispatch = mock.fn(async (_where: { repository: string; pr_number: number; parent_sha: string }) => false);
 const loadScores = mock.fn<() => Promise<{ head_sha: string; score?: number; task_id?: string; goal?: number; blocker_count?: number }[]>>(async () => [{ head_sha: 'previous' }]);
 const loadGoal = mock.fn(async () => 8);
 await mock.module('../src/config/configManagerUltrafix.js', { namedExports: { loadUltrafixRatingGoal: loadGoal } });
-await mock.module('../src/db/connection.js', { namedExports: { db: {} } });
+await mock.module('../src/db/connection.js', { namedExports: { db: () => ({
+    where: (where: Parameters<typeof readDispatch>[0]) => ({ first: async () => await readDispatch(where) ? { attempt_id: 'witness' } : undefined }),
+}) } });
 await mock.module('../src/services/reviewScoreStore.js', { namedExports: {
     loadPullRequestScoreHistory: loadScores, latestReviewRound: (rows: { score: number; blocker_count: number }[]) => rows.length
         ? { rows, score: Math.min(...rows.map(row => row.score)), blockerCount: Math.max(...rows.map(row => row.blocker_count)) } : null,
@@ -56,6 +59,7 @@ interface FixtureOptions {
     activeLease?: boolean;
     mergeLease?: boolean;
     replaceLeaseWhileReading?: boolean;
+    failDispatchRecord?: boolean;
     resolveContinuation?: (repository: string, pr: Candidate) => Promise<boolean>;
 }
 
@@ -67,6 +71,7 @@ function setup(options: FixtureOptions = {}) {
     if (options.activeLease) values.set(processingLock, 'follow-up');
     if (options.mergeLease) values.set('merging', 'another-merge');
     const writes: string[] = [];
+    const dispatches = new Map<string, { repository: string; prNumber: number; parent: string; base: string }>();
     const client = { async request(route: string, params: Record<string, string>) {
         if (route.startsWith('GET')) {
             assert.equal(params.basehead, 'base...head');
@@ -74,7 +79,9 @@ function setup(options: FixtureOptions = {}) {
         }
         assert.equal(values.get(processingLock), values.get('merging'));
         assert.ok(values.get(processingLock));
-        assert.equal(values.get(marker), JSON.stringify({ base: 'base', tree: 'tree' }), 'proof precedes the request');
+        const attemptId = values.get(processingLock)!;
+        assert.deepEqual(JSON.parse(values.get(marker)!), { base: 'base', tree: 'tree', attemptId }, 'proof precedes the request');
+        assert.deepEqual(dispatches.get(attemptId), { repository: 'test/repo', prNumber: 1, parent: 'head', base: 'base' });
         writes.push(params.expected_head_sha);
         if (options.status) throw Object.assign(Error(), { status: options.status });
         return { data: {} };
@@ -92,6 +99,9 @@ function setup(options: FixtureOptions = {}) {
                 const [processing, merging, turn, cooldown, proof, token, pr, head, trial] = args;
                 if (values.get(processing) !== token || values.get(merging) !== token || values.get(turn) === pr || values.has(cooldown)) return 0;
                 values.set(cooldown, head); values.set(proof, trial);
+            } else if (keyCount === 1) {
+                const [proof, value] = args;
+                if (values.get(proof) === value) values.delete(proof);
             } else {
                 const [processing, merging, token] = args;
                 assert.equal(keyCount, 2);
@@ -100,12 +110,18 @@ function setup(options: FixtureOptions = {}) {
             return 1;
         },
     };
-    const deps = { isManagedContinuation: options.resolveContinuation ?? (async () => false), readActiveTasksForPR: async () => {
+    const deps = {
+        recordCleanBranchDispatch: async ({ attemptId, ...attempt }: { attemptId: string; repository: string; prNumber: number; parent: string; base: string }) => {
+            if (options.failDispatchRecord) throw Error('dispatch storage unavailable');
+            dispatches.set(attemptId, attempt);
+        },
+        discardCleanBranchDispatch: async (id: string) => { dispatches.delete(id); },
+        isManagedContinuation: options.resolveContinuation ?? (async () => false), readActiveTasksForPR: async () => {
         assert.ok(values.get(processingLock));
         if (options.replaceLeaseWhileReading) values.set(processingLock, 'replacement');
         return { activeTasks: options.busy ? [{}] : [], queuedJobs: [] };
     }, getCheckRunsStatusForRepo: async () => ({ anyFailed: options.failed }), getUltrafixLoopState: async () => ({ active: options.active }) };
-    return { writes, values, processingLock, marker, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
+    return { writes, values, processingLock, marker, dispatches, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
         updateCleanCandidate('test/repo', pr, mode, 'propr', client as never, redis as never, deps as never) };
 }
 
@@ -170,10 +186,12 @@ test('targeted mode accepts failed checks, active loop, managed label or author'
 
 test('parallel sweeps reserve once, send the observed SHA and debounce refused writes', async () => {
     for (const [status, expected] of [[undefined, 'updated'], [422, 'stale_or_conflicted'], [403, 'forbidden']] as const) {
-        const { run, writes } = setup({ status });
+        const { run, writes, dispatches, values, marker } = setup({ status });
         assert.deepEqual(await Promise.all([run(), run()]), [expected, 'turn_or_cooldown']);
         assert.deepEqual(writes, ['head']);
         assert.equal(await run(), 'cooldown');
+        assert.equal(dispatches.size, status ? 0 : 1);
+        assert.equal(values.has(marker), !status);
     }
 });
 
@@ -190,12 +208,16 @@ test('real in-memory Redis Lua permits one update and never interferes with acti
     const github = { request: async (route: string, args: Record<string, unknown>) => {
         if (route.startsWith('GET')) return { data: { behind_by: 1 } };
         trialReady(route, args);
-        assert.equal(await redis.get(proof), trial('base', 'tree'));
+        const marker = JSON.parse((await redis.get(proof))!);
+        assert.deepEqual(marker, { base: 'base', tree: 'tree', attemptId: await redis.get(processing) });
         assert.ok(await redis.get(processing));
         writes++;
         return { data: {} };
     } };
-    const deps = { isManagedContinuation: async () => false, readActiveTasksForPR: async () => ({ activeTasks: [], queuedJobs: [] }) };
+    const deps = {
+        recordCleanBranchDispatch: async () => {}, discardCleanBranchDispatch: async () => {},
+        isManagedContinuation: async () => false, readActiveTasksForPR: async () => ({ activeTasks: [], queuedJobs: [] }),
+    };
     const run = () => updateCleanCandidate('test/repo', candidate, 'all_open', 'propr', github as never, redis, deps as never);
     await redis.set(processing, 'fixture-followup', 'EX', 60);
     assert.equal(await run(), 'work_active');
@@ -209,12 +231,30 @@ test('real in-memory Redis Lua permits one update and never interferes with acti
 });
 
 test('a replaced processing lease refuses the send and is never deleted by cleanup', async () => {
-    const { run, writes, values, processingLock, marker } = setup({ replaceLeaseWhileReading: true });
+    const { run, writes, values, processingLock, marker, dispatches } = setup({ replaceLeaseWhileReading: true });
     assert.equal(await run(), 'turn_or_cooldown');
     assert.deepEqual(writes, []);
     assert.equal(values.get(processingLock), 'replacement');
     assert.equal(values.has('merging'), false);
     assert.equal(values.has(marker), false);
+    assert.equal(dispatches.size, 0);
+});
+
+test('new dispatches fail closed when the durable store is down; feature off writes nothing', async () => {
+    const fault = setup({ failDispatchRecord: true });
+    await assert.rejects(fault.run(), /dispatch storage unavailable/);
+    assert.deepEqual(fault.writes, []);
+    assert.equal(fault.values.has(fault.processingLock), false);
+    assert.equal(fault.values.has(fault.marker), false);
+    assert.equal(await fault.run(candidate, 'off'), 'ineligible');
+    assert.equal(fault.dispatches.size, 0);
+});
+
+test('an ambiguous GitHub response retains the scoped witness and tree proof', async () => {
+    const attempt = setup({ status: 503 });
+    await assert.rejects(attempt.run());
+    assert.equal(attempt.dispatches.size, 1);
+    assert.equal(attempt.values.has(attempt.marker), true);
 });
 
 const merge = (sha: string, before: string, base: string, tree: string) => ({
@@ -229,13 +269,16 @@ function reviewFixture() {
         ['merge-2', merge('merge-2', 'merge-1', 'base-2', 'tree-2')],
     ]);
     const markers = new Map([['reviewed', trial('base-1', 'tree-1')], ['merge-1', trial('base-2', 'tree-2')]]);
+    const dispatches = new Set(['reviewed', 'merge-1']);
     const github = { request: async (route: string, input: Record<string, unknown>) => {
         assert.equal(input.owner, 'test'); assert.equal(input.repo, 'repo');
         if (route.includes('/compare/')) return { data: { behind_by: input.basehead === 'base-1...base-2' ? 0 : 1 } };
         return { data: commits.get(String(input.ref)) };
     } };
-    return { github, commits, markers, match: () => matchCleanBranchReview(github,
-        { get: async key => markers.get(key.split(':').at(-1)!) ?? null }, 'test/repo', 1, 'reviewed', 'merge-2', 'base-2') };
+    return { github, commits, markers, dispatches, match: (lookup: (repo: string, pr: number, parent: string) => Promise<boolean> =
+        async (_repository, _pr, parent) => dispatches.has(parent)) => matchCleanBranchReview(github,
+        { get: async key => markers.get(key.split(':').at(-1)!) ?? null },
+        { repository: 'test/repo', prNumber: 1, reviewed: 'reviewed', head: 'merge-2', base: 'base-2' }, lookup) };
 }
 
 test('every hop must have an exact verified GitHub merge tree and base', async () => {
@@ -256,12 +299,30 @@ test('every hop must have an exact verified GitHub merge tree and base', async (
     assert.equal(await good.match(), 'unrelated');
 });
 
+test('a later signed manual hop cannot hide an expired known update or turn missing proof into approval', async () => {
+    const chain = reviewFixture();
+    chain.markers.clear();
+    chain.dispatches.delete('merge-1');
+    assert.equal(await chain.match(), 'unavailable');
+    chain.dispatches.clear();
+    assert.equal(await chain.match(), 'unrelated');
+    assert.equal(await chain.match(async () => { throw Error('database offline'); }), 'unavailable');
+});
+
+test('a dispatched parent with a different actual base stays held', async () => {
+    const chain = reviewFixture();
+    chain.markers.clear();
+    chain.commits.set('merge-2', merge('merge-2', 'merge-1', 'new-base', 'unproven-tree'));
+    assert.equal(await chain.match(), 'unavailable');
+});
+
 test('actual auto-merge decision does not drop a failing review after repeated clean updates', async () => {
     const { evaluateAutoMergeEligibilityWithReason } = await import('../src/webhook/autoMergeEvaluation.js');
     const fixture = reviewFixture();
     loadScores.mock.mockImplementation(async () => [{ head_sha: 'reviewed', task_id: 'review-1', score: 4, goal: 8, blocker_count: 1 }]);
     readMarker.mock.mockImplementation(async key => fixture.markers.get(key.split(':').at(-1)!) ?? null);
     getClient.mock.mockImplementation(async () => fixture.github);
+    readDispatch.mock.mockImplementation(async where => fixture.dispatches.has(where.parent_sha));
     const log = { info() {}, warn() {}, debug() {} };
     const context = {
         owner: 'test', repoName: 'repo', prNumber: 1, log,
@@ -272,12 +333,15 @@ test('actual auto-merge decision does not drop a failing review after repeated c
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'transient', reason: 'review_unavailable' });
     fixture.markers.clear();
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'transient', reason: 'review_unavailable' });
+    fixture.dispatches.clear();
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     const newest = merge('merge-2', 'merge-1', 'base-2', 'tree-2');
     fixture.commits.set('merge-2', { ...newest, committer: { login: 'user' } });
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     fixture.commits.set('merge-2', { ...newest, parents: newest.parents.slice(0, 1) });
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     loadScores.mock.mockImplementation(async () => [{ head_sha: 'previous' }]);
+    readDispatch.mock.mockImplementation(async () => false);
 });
 
 test('the sweep reads only enabled repositories and advances the bounded page cursor', async () => {

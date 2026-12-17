@@ -111,6 +111,7 @@ async function evaluate(state: Fixture, deps: Partial<Deps> = {}, spelling: [own
     const result = await evaluatePullRequestReadiness(spelling[0], spelling[1], 7, {
         octokit: github.octokit,
         observations: observations.store,
+        loadCleanBranchDispatch: async () => false,
         loadReviewScores: async () => [score()],
         loadNonBlockingChecks: async () => [],
         loadUltrafixState: async () => null,
@@ -264,6 +265,25 @@ test('human_review gate: a change request on page one is superseded by the same 
     assert.notEqual(truncated.verdict, 'ready');
 });
 
+test('a manually updated reviewed branch remains stale but eligible without a clean-sweep dispatch', async () => {
+    const base = 'c'.repeat(40);
+    const state = fixture({
+        pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+        commits: { [HEAD]: {
+            sha: HEAD, committer: { login: 'web-flow' }, parents: [{ sha: OLD_HEAD }, { sha: base }],
+            commit: { verification: { verified: true }, tree: { sha: 'd'.repeat(40) } },
+        } },
+    });
+    const checked = await evaluate(state, { loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })] });
+    const aiReview = gateOf(checked.result, 'ai_review');
+    assert.equal(aiReview.status, 'waiting');
+    assert.equal(aiReview.reason, 'review_stale_head');
+    assert.equal(checked.result.review?.matchesCurrentHead, false);
+    assert.equal(checked.result.autoMerge.eligible, 'eligible');
+    assert.equal(checked.result.autoMerge.reason, 'pr_label');
+    assert.deepEqual(checked.observations.writes, []);
+});
+
 test('readiness holds a signed update when the prior review proof expired', async () => {
     const base = 'c'.repeat(40);
     const state = fixture({
@@ -275,7 +295,10 @@ test('readiness holds a signed update when the prior review proof expired', asyn
             },
         },
     });
-    const checked = await evaluate(state, { loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })] });
+    const checked = await evaluate(state, {
+        loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })],
+        loadCleanBranchDispatch: async (repository, prNumber, parent) => repository === 'acme/app' && prNumber === 7 && parent === OLD_HEAD,
+    });
     assert.deepEqual(gateOf(checked.result, 'ai_review'), { gate: 'ai_review', status: 'unknown', reason: 'review_scores_unavailable' });
     assert.equal(checked.result.autoMerge.eligible, 'transient');
     assert.equal(checked.result.autoMerge.reason, 'review_unavailable');

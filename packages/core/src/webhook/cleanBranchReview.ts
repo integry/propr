@@ -1,3 +1,6 @@
+import type { Knex } from 'knex';
+import { wasCleanBranchUpdateDispatched } from './cleanBranchDispatchStore.js';
+
 interface GitHubReader {
     request(route: string, params: Record<string, unknown>): Promise<{ data: unknown }>;
 }
@@ -17,6 +20,7 @@ export const cleanMergeTreeKey = (repository: string, prNumber: number, head: st
 // turn an unknown result after a known update into “no review on this head”.
 const MAX_INHERITED_UPDATES = 16;
 export type CleanBranchReviewMatch = 'inherited' | 'unrelated' | 'unavailable';
+export type CleanBranchDispatchLookup = (repository: string, prNumber: number, parent: string) => Promise<boolean>;
 
 function readExpectedMerge(raw: string | null): ExpectedMerge | null {
     if (!raw) return null;
@@ -39,16 +43,23 @@ async function useCurrentBase(github: GitHubReader, repo: { owner: string; repo:
 type ReviewProvenance = {
     head: string;
     reviewed: string;
-    expectedReviewed: ExpectedMerge | null;
     github: GitHubReader;
     project: { owner: string; repo: string };
     marker: (head: string) => Promise<string | null>;
+    wasDispatched: (parent: string) => Promise<boolean>;
 };
 
-async function readCleanMergeChain({ head, reviewed, expectedReviewed, github, project, marker }: ReviewProvenance) {
+function verifyMerge(commit: GitHubCommit, base: string, expected: ExpectedMerge | null) {
+    const signed = commit.committer?.login === 'web-flow' && commit.commit.verification?.verified === true;
+    return { signed, matches: signed && expected?.base === base && expected.tree === commit.commit.tree.sha };
+}
+
+async function readCleanMergeChain({ head, reviewed, github, project, marker, wasDispatched }: ReviewProvenance) {
     const mergedBases = new Set<string>();
     let next = head;
-    let valid = true;
+    let allSigned = true;
+    let completeProof = true;
+    let sawDispatch = false;
     for (let count = 0; count < MAX_INHERITED_UPDATES; ++count) {
         const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...project, ref: next });
         const commit = data as GitHubCommit;
@@ -57,10 +68,18 @@ async function readCleanMergeChain({ head, reviewed, expectedReviewed, github, p
         if ((actor && actor !== 'web-flow') || commit.parents.length !== 2) return false;
         const [parent, base] = commit.parents.map(entry => entry.sha);
         if (!parent || !base || parent === next) return null;
-        const expected = parent === reviewed ? expectedReviewed : readExpectedMerge(await marker(parent));
-        if (actor !== 'web-flow' || !commit.commit.verification?.verified || expected?.base !== base || expected?.tree !== commit.commit.tree.sha) valid = false;
+        const expected = readExpectedMerge(await marker(parent));
+        const { signed, matches } = verifyMerge(commit, base, expected);
+        // Keep walking manual-looking hops: a later manual update must not hide a
+        // known dispatch or unavailable proof farther back on the same chain.
+        if (expected || await wasDispatched(parent)) sawDispatch = true;
+        allSigned &&= signed;
+        completeProof &&= matches;
         mergedBases.add(base);
-        if (parent === reviewed) return valid ? mergedBases : null;
+        if (parent === reviewed) {
+            if (completeProof) return mergedBases;
+            return sawDispatch || !allSigned ? null : false;
+        }
         next = parent;
     }
     return null;
@@ -68,21 +87,21 @@ async function readCleanMergeChain({ head, reviewed, expectedReviewed, github, p
 
 /** A known clean update can inherit only a fully verified, current-base merge chain. */
 export async function matchCleanBranchReview(
-    client: GitHubReader | (() => Promise<GitHubReader>), redis: MarkerReader | null | undefined, repository: string,
-    ...[prNumber, reviewed, head, base]: [prNumber: number, reviewed: string | null | undefined, head: string, base: string | undefined]
+    client: GitHubReader | (() => Promise<GitHubReader>), redis: MarkerReader | null | undefined,
+    target: { repository: string; prNumber: number; reviewed: string | null | undefined; head: string; base?: string },
+    lookupDispatch: CleanBranchDispatchLookup = wasCleanBranchUpdateDispatched,
 ): Promise<CleanBranchReviewMatch> {
+    const { repository, prNumber, reviewed, head, base } = target;
     if (!reviewed || !base || reviewed === head) return 'unrelated';
     if (!redis) return 'unavailable';
     const [owner, repo] = repository.split('/');
     const marker = (parent: string) => redis.get(cleanMergeTreeKey(repository, prNumber, parent));
     try {
-        // An expired/evicted marker is not evidence that the head is unrelated.
-        // Inspect the pinned chain so signed merges missing proof remain unknown,
-        // while a genuine intervening non-update commit still ends inheritance.
-        const expectedReviewed = readExpectedMerge(await marker(reviewed));
         const github = typeof client === 'function' ? await client() : client;
         const project = { owner, repo };
-        const merged = await readCleanMergeChain({ head, reviewed, expectedReviewed, github, project, marker });
+        const merged = await readCleanMergeChain({
+            head, reviewed, github, project, marker, wasDispatched: parent => lookupDispatch(repository, prNumber, parent),
+        });
         if (merged === false) return 'unrelated';
         return merged && await useCurrentBase(github, project, base, merged) ? 'inherited' : 'unavailable';
     } catch {
@@ -91,11 +110,12 @@ export async function matchCleanBranchReview(
 }
 
 export async function effectiveReviewHead(
-    sources: { github: GitHubReader; redis?: MarkerReader | null },
+    sources: { github: GitHubReader; redis?: MarkerReader | null; db: Knex },
     pr: { repository: string; prNumber: number; head: string; base?: string },
     reviewed: string | null | undefined, waitingForCi?: boolean,
 ) {
     if (waitingForCi || !reviewed) return reviewed || null;
-    const match = await matchCleanBranchReview(sources.github, sources.redis, pr.repository, pr.prNumber, reviewed, pr.head, pr.base);
+    const match = await matchCleanBranchReview(sources.github, sources.redis, { ...pr, reviewed },
+        (repository, prNumber, parent) => wasCleanBranchUpdateDispatched(repository, prNumber, parent, sources.db));
     return match === 'inherited' ? pr.head : reviewed;
 }

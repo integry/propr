@@ -8,6 +8,7 @@ import { getCheckRunsStatusForRepo, getUltrafixLoopState, readActiveTasksForPR }
 import { isSystemBotLogin } from './followupAssignmentGate.js';
 import { autoMergeRepositoryOwnershipKey, autoMergeUpdateTurnKey, MERGE_OWNERSHIP_TTL_SECONDS } from './autoMergeUpToDate.js';
 import type { MergeConflictRedis } from './mergeConflictAutoResolve.js';
+import { discardCleanBranchDispatch, recordCleanBranchDispatch } from './cleanBranchDispatchStore.js';
 import { cleanMergeTreeKey } from './cleanBranchReview.js';
 
 interface Candidate {
@@ -37,7 +38,10 @@ const QUERY = `query CleanBranchUpdates($owner: String!, $repo: String!, $after:
 }`;
 
 type Client = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
-const defaults = { readActiveTasksForPR, getCheckRunsStatusForRepo, getUltrafixLoopState, isManagedContinuation };
+const defaults = {
+    readActiveTasksForPR, getCheckRunsStatusForRepo, getUltrafixLoopState, isManagedContinuation,
+    recordCleanBranchDispatch, discardCleanBranchDispatch,
+};
 
 type CandidateUpdateOptions = [
     label: string,
@@ -131,7 +135,14 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
     const work = await deps.readActiveTasksForPR(repository, pr.number);
     if (work.activeTasks.length || work.queuedJobs.length) return 'work_active';
     const key = cleanMergeTreeKey(repository, pr.number, pr.headRefOid);
-    if (!await recordTrialBeforeUpdate(redis, lease, pr, { key, value: JSON.stringify(trial) })) return 'turn_or_cooldown';
+    const value = JSON.stringify({ ...trial, attemptId: lease.token });
+    // Record a durable witness before the final (Redis) ownership and tree-proof
+    // check. A lost Redis marker cannot make one of our updates look manual.
+    await deps.recordCleanBranchDispatch({ attemptId: lease.token, repository, prNumber: pr.number, parent: pr.headRefOid, base: trial.base });
+    if (!await recordTrialBeforeUpdate(redis, lease, pr, { key, value })) {
+        await deps.discardCleanBranchDispatch(lease.token);
+        return 'turn_or_cooldown';
+    }
     const [owner, repo] = repository.split('/');
     // The local leases protect dispatch. GitHub accepts this operation
     // asynchronously; its expected head is the remote fence, not our locks.
@@ -142,9 +153,15 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
         return 'updated';
     } catch (error) {
         const status = (error as { status?: number }).status;
-        if (status === 422) return 'stale_or_conflicted';
-        if (status === 403) return 'forbidden';
-        throw error;
+        if (status !== 422 && status !== 403) throw error;
+        // These responses did not accept the request. Delete only our own cached
+        // proof and witness; an ambiguous transport failure must retain them.
+        await redis.eval(`
+            if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+            return 1
+        `, 1, key, value);
+        await deps.discardCleanBranchDispatch(lease.token);
+        return status === 422 ? 'stale_or_conflicted' : 'forbidden';
     }
 }
 

@@ -144,8 +144,9 @@ export interface MonitoredRepo {
   nonBlockingChecks?: string[];
   /** Whether Inbox and push notifications are generated for this repository. Missing values are on. */
   notificationsEnabled?: boolean;
-  /** Repository-wide merge-conflict auto-resolve override; missing or null inherits the instance default. */
+  /** Repository-wide clean branch update override; missing or null inherits the instance default. */
   autoUpdateCleanBranches?: boolean | null;
+  /** Repository-wide merge-conflict auto-resolve override; missing or null inherits the instance default. */
   autoResolveMergeConflicts?: boolean | null;
   /** Whether ProPR assigns its finished pull requests. Missing values are off. */
   autoAssignPullRequests?: boolean;
