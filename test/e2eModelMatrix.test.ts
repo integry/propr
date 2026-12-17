@@ -47,7 +47,7 @@ describe("E2E model matrix selection", () => {
     assert.equal(parseModelPairLimit("invalid", 6), 6);
     assert.equal(parseModelPairLimit("-1", 6), 6);
   });
-  test("does not spend a live nightly slot on a newer target-only agent type", () => {
+  test("does not spend a scheduled nightly slot on the external Dot worker", () => {
     const candidates = [
       { type: "antigravity", alias: "antigravity", enabled: true, supportedModels: ["antigravity-gemini-4-hydrogen"] },
       { type: "claude", alias: "claude", enabled: true, supportedModels: ["claude-opus-5-5"] },
@@ -59,7 +59,7 @@ describe("E2E model matrix selection", () => {
     ];
     const matrix = selectLiveModelMatrix(candidates, 4, "stock-checkout");
     assert.deepEqual(requireModelMatrixPairs(matrix).map((pair) => pair.agent_alias), ["antigravity", "claude", "codex", "grok"]);
-    assert.deepEqual(matrix.outsideScope, [{ alias: "dot", type: "dot", modelCount: 1 }]);
+    assert.deepEqual(matrix.outsideScope, [{ alias: "dot", type: "dot", modelCount: 1, reason: "external-worker" }]);
     assert.match(modelMatrixSummary(matrix, 4).join("\n"), /Selected 4\/5[^\n]*scope=stock-checkout; limit=4[^\n]*\nNot exercised by the scheduled checkout policy: "dot" \("dot", 1 configured model\(s\)\)/);
     const manual = selectLiveModelMatrix(candidates, 4);
     assert.deepEqual(requireModelMatrixPairs(manual).map(pair => pair.agent_alias), ["antigravity", "claude", "codex", "dot"]);
@@ -69,6 +69,27 @@ describe("E2E model matrix selection", () => {
     assert.deepEqual(all.map((pair) => pair.agent_alias), ["antigravity", "claude", "codex", "grok", "opencode"]);
   });
 
+  test("a future checkout that recognizes Dot still schedules only ordinary supported types", () => {
+    const candidates = [
+      { type: "claude", alias: "claude", enabled: true, supportedModels: ["stock-model"] },
+      { type: "dot", alias: "external", enabled: true, supportedModels: ["dot-model"] },
+      { type: "future-provider", alias: "future", enabled: true, supportedModels: ["future-model"] },
+    ];
+    const futureCheckout = new Set(["claude", "dot"]);
+    const scheduled = selectLiveModelMatrix(candidates, 0, "stock-checkout", futureCheckout);
+    assert.deepEqual(requireModelMatrixPairs(scheduled).map(pair => pair.agent_alias), ["claude"]);
+    assert.deepEqual(scheduled.outsideScope, [
+      { alias: "external", type: "dot", modelCount: 1, reason: "external-worker" },
+      { alias: "future", type: "future-provider", modelCount: 1, reason: "not-in-checkout" },
+    ]);
+    const [, external, unknown] = modelMatrixSummary(scheduled, 0);
+    assert.match(external, /External worker: scheduled coverage needs a separately verified worker and CI setup/);
+    assert.match(unknown, /Agent type is not in this checkout's supported catalog/);
+    const manual = selectLiveModelMatrix(candidates, 0, "live-catalog", futureCheckout);
+    assert.deepEqual(requireModelMatrixPairs(manual).map(pair => pair.agent_alias), ["claude", "external", "future"]);
+    assert.deepEqual(manual.outsideScope, []);
+  });
+
   test("uses agent type rather than alias; disabled entries stay excluded", () => {
     const matrix = selectLiveModelMatrix([
       { type: "dot", alias: "claude", enabled: true, supportedModels: ["dot-model"] },
@@ -76,7 +97,7 @@ describe("E2E model matrix selection", () => {
       { type: "codex", alias: "off", enabled: false, supportedModels: ["codex-model"] },
     ], 0, "stock-checkout");
     assert.deepEqual(requireModelMatrixPairs(matrix), [{ agent_alias: "dot", model_name: "stock-model" }]);
-    assert.deepEqual(matrix.outsideScope, [{ alias: "claude", type: "dot", modelCount: 1 }]);
+    assert.deepEqual(matrix.outsideScope, [{ alias: "claude", type: "dot", modelCount: 1, reason: "external-worker" }]);
   });
 
   test("fails when the only models belong to unavailable or disabled agent types", () => {

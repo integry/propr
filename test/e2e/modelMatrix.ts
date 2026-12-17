@@ -18,14 +18,18 @@ export interface AgentCatalogMatrixEntry extends AgentModelMatrixEntry {
 
 export type ModelMatrixScope = "live-catalog" | "stock-checkout";
 
+type ScheduledExclusion = "external-worker" | "not-in-checkout";
+
 export interface LiveModelMatrix {
   scope: ModelMatrixScope;
   pairs: SelectedAgentModelPair[];
   inScopeConfiguredCount: number;
-  outsideScope: { alias: string; type: string; modelCount: number }[];
+  outsideScope: { alias: string; type: string; modelCount: number; reason: ScheduledExclusion }[];
 }
 
 const checkoutAgentTypes: ReadonlySet<string> = new Set(AGENT_TYPES);
+// A recognized external worker is still not part of the stock schedule without its own verified CI setup.
+const externalWorkerAgentTypes: ReadonlySet<string> = new Set(["dot"]);
 
 export function parseModelMatrixScope(raw: string | undefined): ModelMatrixScope {
   if (!raw || raw === "live-catalog") return "live-catalog";
@@ -33,14 +37,21 @@ export function parseModelMatrixScope(raw: string | undefined): ModelMatrixScope
   throw new Error("PROPR_E2E_MODEL_MATRIX_SCOPE must be live-catalog or stock-checkout");
 }
 
-/** Direct runs validate the target catalog; scheduled stock nightlies exercise only the checkout's types. */
+/** Direct runs validate the target catalog; the stock schedule exercises ordinary checkout-supported types. */
 export function selectLiveModelMatrix(
   agents: readonly AgentCatalogMatrixEntry[], maxPairs: number, scope: ModelMatrixScope = "live-catalog",
+  supportedTypes: ReadonlySet<string> = checkoutAgentTypes,
 ): LiveModelMatrix {
-  const enabled = agents.filter((agent) => agent.enabled);
-  const inScope = enabled.filter((agent) => scope === "live-catalog" || checkoutAgentTypes.has(agent.type));
-  const outsideScope = scope === "stock-checkout" ? enabled.filter((agent) => !checkoutAgentTypes.has(agent.type))
-    .map(({ alias, type, supportedModels }) => ({ alias, type, modelCount: supportedModels.length })) : [];
+  const outsideScope: LiveModelMatrix["outsideScope"] = [];
+  const inScope = agents.filter((agent) => {
+    if (!agent.enabled) return false;
+    if (scope === "live-catalog") return true;
+    const { type, alias, supportedModels } = agent;
+    const reason = externalWorkerAgentTypes.has(type) ? "external-worker" : supportedTypes.has(type) ? undefined : "not-in-checkout";
+    if (!reason) return true;
+    outsideScope.push({ alias, type, modelCount: supportedModels.length, reason });
+    return false;
+  });
   return {
     scope,
     pairs: selectAgentModelPairs(inScope, maxPairs),
@@ -62,8 +73,12 @@ export function escapeModelMatrixControls(value: string): string {
 export function modelMatrixSummary(matrix: LiveModelMatrix, maxPairs: number): string[] {
   return [
     `Selected ${matrix.pairs.length}/${matrix.inScopeConfiguredCount} configured agent/model pairs (scope=${matrix.scope}; limit=${maxPairs || "all"})`,
-    ...matrix.outsideScope.map(({ alias, type, modelCount }) =>
-      escapeModelMatrixControls(`Not exercised by the scheduled checkout policy: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)).`)),
+    ...matrix.outsideScope.map(({ alias, type, modelCount, reason }) => {
+      const why = reason === "external-worker"
+        ? "External worker: scheduled coverage needs a separately verified worker and CI setup."
+        : "Agent type is not in this checkout's supported catalog.";
+      return escapeModelMatrixControls(`Not exercised by the scheduled checkout policy: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)). ${why}`);
+    }),
   ];
 }
 
