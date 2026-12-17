@@ -1,167 +1,20 @@
 import { observeOAuthSetup, readDotSetupChecklist } from '../services/dotSetupChecklist.js';
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { AddressInfo } from 'node:net';
-import { after, test, type TestContext } from 'node:test';
-import express from 'express';
-import knex from 'knex';
-import { activeDotOAuthRegistrationIds, closeConnection, DotAgentQueue, DotCheckoutStore } from '@propr/core';
-import { up as createMcpTables } from '../../core/src/db/migrations/20260910220000_add_mcp.js';
-import { up as createMcpAdmin } from '../../core/src/db/migrations/20260911000000_add_mcp_admin_settings.js';
-import { up as createAccessLog } from '../../core/src/db/migrations/20260923010000_add_mcp_access_log.js';
-import { up as createWork } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
-import { up as addPlan } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
-import { up as addMerge } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
-import { up as addDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
-import { configureDemoMode } from '../demoMode.js';
-import type { GitHubUser } from '../authTypes.js';
-import { DOT_WORKER_MCP_PATH, DOT_WORKER_RESOURCE_METADATA_PATH, DOT_WORKER_SCOPE, type McpConfig } from '../mcp/config.js';
-import { invalidateMcpConfigCache, saveMcpAdminSettingRows } from '../mcp/configResolver.js';
+import { after, test } from 'node:test';
+import { activeDotOAuthRegistrationIds, closeConnection, DotCheckoutStore } from '@propr/core';
+import { DOT_WORKER_MCP_PATH, DOT_WORKER_RESOURCE_METADATA_PATH, DOT_WORKER_SCOPE } from '../mcp/config.js';
+import { saveMcpAdminSettingRows } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
 import { readDotWorkerPolling } from '../mcp/dotWorkerPolling.js';
-import { McpOAuthProvider } from '../mcp/oauth.js';
-import { mountMcp } from '../mcp/server.js';
-import { createAdminMcpRoutes } from '../routes/adminMcpRoutes.js';
-import { digest, McpStore } from '../mcp/store.js';
+import { digest } from '../mcp/store.js';
+import { admin, call, csrf, fixture, ordinary, origin, repo, tool, toolValue, worker, type Tokens } from './dotWorkerOAuth.fixture.js';
 
 after(closeConnection);
-
-const origin = 'https://worker-fixture.invalid';
-const ordinary = `${origin}/api/mcp`;
-const worker = `${origin}${DOT_WORKER_MCP_PATH}`;
-const callback = 'http://127.0.0.1:8765/callback';
-const csrf = 'csrf-fixture';
-const repo = 'fixture/monitored';
-const admin: GitHubUser = {
-  id: '12345', username: 'admin-fixture', login: 'admin-fixture', displayName: 'Fixture',
-  email: null, avatarUrl: null, accessToken: 'synthetic-browser-only-credential',
-};
-type Tokens = { access_token: string; refresh_token: string; scope: string; expires_in: number };
-
-async function fixture(t: TestContext, extraEnv = {}) {
-  const key = randomBytes(32);
-  const config: McpConfig = { origin, instanceId: 'fixture-dot-oauth', resource: ordinary, encryptionKey: key };
-  const environment = { MCP_ENABLED: 'true', MCP_CONNECT_TRUST: 'false', MCP_PUBLIC_ORIGIN: origin,
-    MCP_INSTANCE_ID: config.instanceId, MCP_ENCRYPTION_KEY: key.toString('base64'), PROPR_ADMIN_USERS: 'bootstrap-fixture', ...extraEnv };
-  const previous = Object.fromEntries(Object.keys(environment).map(name => [name, process.env[name]]));
-  Object.assign(process.env, environment);
-  configureDemoMode(false);
-  invalidateMcpConfigCache();
-  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-  const marked = new Map<string, string>();
-  const redis = {
-    isReady: true,
-    async sendCommand(args: string[]) {
-      if (args[0] === 'SET') { marked.set(args[1], args[2]); return 'OK'; }
-      assert.equal(args[0], 'MGET');
-      return args.slice(1).map(id => marked.get(id) ?? null);
-    },
-  };
-  const app = express();
-  const local = createServer(app);
-  t.after(async () => {
-    if (local.listening) { local.closeAllConnections(); await new Promise<void>(resolve => local.close(() => resolve())); }
-    invalidateMcpConfigCache();
-    for (const [name, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[name]; else process.env[name] = value;
-    }
-    await database.destroy();
-  });
-  await database.schema.createTable('task_drafts', table => table.string('draft_id').primary());
-  await database.schema.createTable('instance_members', table => {
-    table.string('github_user_id').primary();
-    table.string('role');
-    table.string('github_username');
-    table.string('source');
-  });
-  await database.schema.createTable('system_configs', table => { table.string('key').primary(); table.text('value'); });
-  await createMcpTables(database);
-  await createMcpAdmin(database);
-  await createAccessLog(database);
-  await createWork(database);
-  for (const up of [addPlan, addMerge, addDefaults]) await up(database);
-  await database('instance_members').insert({ github_user_id: admin.id, github_username: admin.username, role: 'admin', source: 'local' });
-  await database('system_configs').insert({
-    key: 'repos_to_monitor',
-    value: JSON.stringify([{ name: repo, enabled: true }, { name: 'fixture/second', enabled: true }, { name: 'fixture/disabled', enabled: false }]),
-  });
-
-  app.use((req, _res, next) => {
-    req.user = req.get('X-Fixture-Role') === 'bootstrap'
-      ? { ...admin, id: '99999', username: 'bootstrap-fixture', login: 'bootstrap-fixture' } : admin;
-    Object.assign(req, { isAuthenticated: () => true, session: { mcpCsrf: csrf } });
-    next();
-  });
-  mountMcp(app, { db: database, taskQueue: {} as never, redisClient: redis as never, runtimeBuildQueue: {} as never });
-  // Invoke the production bulk-revocation handler as the fixture owner only.
-  app.post('/api/admin/mcp/revoke-all', (req, res, next) => {
-    if (req.user?.id !== admin.id) { res.status(403).end(); return; }
-    next();
-  }, createAdminMcpRoutes({ database }).revokeAll);
-  await new Promise<void>(resolve => local.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${(local.address() as AddressInfo).port}`;
-  const store = new McpStore(database, key);
-  const workerOAuth = createDotWorkerOAuth(store, config);
-  const oauth = new McpOAuthProvider(store, config);
-  const queue = new DotAgentQueue(database);
-  const request = (path: string, init?: RequestInit) => fetch(base + path, { redirect: 'manual', ...init });
-  const register = await request('/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ client_name: 'Synthetic worker client', redirect_uris: [callback], token_endpoint_auth_method: 'none',
-      grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] }) });
-  assert.equal(register.status, 201, await register.clone().text());
-  const client = await register.json();
-  const verifier = randomBytes(32).toString('base64url');
-  const redirectValue = (response: Response) => new URL(response.headers.get('Location')!);
-  const authorize = (resource = worker, scope: string = DOT_WORKER_SCOPE) => request('/authorize?' + new URLSearchParams({
-    response_type: 'code', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-    client_id: client.client_id, redirect_uri: callback, resource, scope, state: 'synthetic-state',
-  }));
-  const posted = (path: string, params: Record<string, string>, extra: Record<string, string> = {}) =>
-    request(path, { method: 'POST', headers: { Origin: origin, ...extra }, body: new URLSearchParams(params) });
-  const approve = (id: string, extra?: Record<string, string>) => posted('/mcp/consent', { request: id, csrf, decision: 'approve' }, extra);
-  const exchange = (code: string, resource = worker, codeVerifier = verifier) => posted('/token', {
-    grant_type: 'authorization_code', client_id: client.client_id, code, code_verifier: codeVerifier, redirect_uri: callback, resource,
-  });
-  const refresh = (tokens: Tokens, resource = worker, extras: Record<string, string> = {}) => posted('/token', {
-    grant_type: 'refresh_token', client_id: client.client_id, refresh_token: tokens.refresh_token, resource, ...extras,
-  });
-  const pending = async () => {
-    const response = await authorize();
-    assert.equal(response.status, 302);
-    const location = redirectValue(response);
-    assert.equal(location.pathname, '/mcp/consent');
-    return location.searchParams.get('request')!;
-  };
-  const connect = async () => {
-    const response = await approve(await pending());
-    assert.equal(response.status, 302);
-    const location = redirectValue(response);
-    assert.equal(location.searchParams.get('iss'), origin + '/');
-    assert.equal(location.searchParams.get('state'), 'synthetic-state');
-    const exchanged = await exchange(location.searchParams.get('code')!);
-    assert.equal(exchanged.status, 200, await exchanged.clone().text());
-    return await exchanged.json() as Tokens;
-  };
-  return { database, config, workerOAuth, oauth, redis, marked, client, queue, request, authorize, approve, exchange, refresh, pending, connect, redirectValue, posted };
-}
-
-const call = async (f: Awaited<ReturnType<typeof fixture>>, bearer: string, method: string, { params = {}, path = DOT_WORKER_MCP_PATH }: { params?: object; path?: string } = {}) => {
-  const response = await f.request(path, { method: 'POST',
-    headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-  const body = await response.text();
-  const event = body.split('\n').find(line => line.startsWith('data:'));
-  return { status: response.status, json: JSON.parse(event ? event.slice(5) : body), response };
-};
-const tool = (f: Awaited<ReturnType<typeof fixture>>, token: string, name: string, args: object = {}) =>
-  call(f, token, 'tools/call', { params: { name, arguments: args } });
-const toolValue = (r: Awaited<ReturnType<typeof tool>>) => JSON.parse(r.json.result.content[0].text);
 
 test('the dedicated worker is explicit, durable-admin-only and audience-bound over the real OAuth routes', async t => {
   const f = await fixture(t);
@@ -228,7 +81,7 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.deepEqual(await checklist(), {
     dotSetupStatus: 'configured',
     dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
-    dotWorkerSetup: { endpointUrl: worker, oauthAuthorization: 'authorized' },
+    dotWorkerSetup: { endpointUrl: worker, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
   });
   const list = await call(f, token.access_token, 'tools/list');
   assert.deepEqual(list.json.result.tools.map((entry: { name: string }) => entry.name).sort(), [
@@ -241,6 +94,7 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.deepEqual(toolValue(await tool(f, token.access_token, 'claim_dot_work')), { assignment: null });
   assert.equal(await readDotWorkerPolling(f.redis as never, f.config, [], grantIds), 'verified');
   assert.equal((await checklist()).dotSetupChecks.workerPolling, 'verified');
+  assert.equal((await checklist()).dotWorkerSetup?.oauthPolling, 'recent');
 
   const task = { id: randomUUID(), repository: 'fixture/second', kind: 'execute' as const, model: 'synthetic-model',
     baseSha: 'b'.repeat(40), prompt: 'Return the fixed harmless fixture marker.', expiresAt: Date.now() + 60_000 };
@@ -270,6 +124,7 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.equal((await call(f, rotated.access_token, 'tools/list')).status, 401);
   assert.equal(await readDotWorkerPolling(f.redis as never, f.config, [], await validDotOAuthGrantIds(f.workerOAuth)), 'not_verified');
   assert.equal((await checklist()).dotSetupChecks.workerPolling, 'not_verified');
+  assert.equal((await checklist()).dotWorkerSetup?.oauthPolling, 'not_seen');
   const noExecute = createDotWorkerOAuth(f.workerOAuth.store, f.config, () => ['read', 'review']);
   assert.ok(await f.workerOAuth.verifyAccessToken(other.access_token));
   await assert.rejects(() => noExecute.verifyAccessToken(other.access_token));
@@ -279,7 +134,7 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   await f.database('instance_members').where({ github_user_id: admin.id }).update({ role: 'member' });
   assert.equal((await f.refresh(other)).status, 400);
   assert.deepEqual(await validDotOAuthGrantIds(f.workerOAuth), []);
-  assert.deepEqual((await checklist()).dotWorkerSetup, { endpointUrl: worker, oauthAuthorization: 'not_authorized' });
+  assert.deepEqual((await checklist()).dotWorkerSetup, { endpointUrl: worker, oauthAuthorization: 'not_authorized', oauthPolling: 'not_seen' });
 });
 
 test('OAuth can claim each supported work kind without separate flags, and explicit narrowing still works', async t => {

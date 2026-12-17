@@ -5,7 +5,7 @@ import { InvalidGrantError, InvalidTokenError, InvalidRequestError, InvalidScope
 import type { Response, RequestHandler } from 'express';
 import type { Knex } from 'knex';
 import type { GitHubUser } from '../authTypes.js';
-import { DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS } from '@propr/shared';
+import { DOT_OAUTH_REGISTRATION_KIND } from '@propr/shared';
 import { DOT_WORKER_SCOPE, MCP_SCOPES, McpError, type McpConfig, type McpScope, type DotWorkerScope } from './config.js';
 import { McpStore, digest, secret } from './store.js';
 import { createClientsStore } from './clients.js';
@@ -157,12 +157,6 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
         || createHash('sha256').update(verifier).digest('base64url') !== record.challenge) throw new InvalidGrantError('Invalid code, PKCE, redirect or resource');
       if (!await this.store.take('code', digest(code), tx)) throw new InvalidGrantError('Code already consumed');
       const grant = await this.grant(record.grantId, tx);
-      if (this.worker) {
-        const { countDotOAuthRegistrations } = await import('@propr/core');
-        if (await countDotOAuthRegistrations(tx) >= MAX_DOT_OAUTH_REGISTRATIONS) {
-          throw new InvalidGrantError('Revoke an existing Dot worker connection before adding another');
-        }
-      }
       return this.issue(grant, tx);
     });
   }
@@ -184,16 +178,22 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
   }
 
   private async issue(grant: McpGrant<S>, tx: Knex, scopes = grant.scopes): Promise<OAuthTokens> {
+    let registrationKind: string | undefined;
+    if (this.worker) {
+      if (!this.scopesValid(scopes)) throw new InvalidScopeError('Dot worker token requires worker scope');
+      const { reserveDotOAuthRegistrationKind } = await import('@propr/core');
+      registrationKind = await reserveDotOAuthRegistrationKind(tx, this.config, grant.id);
+      if (!registrationKind) throw new InvalidGrantError('Dot worker registration is unavailable; review instance policy or revoke an existing connection');
+    }
     const refresh = secret();
     const access = await this.putAccessToken(grant, tx, scopes, Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000);
     // Retain spent refresh tokens until the grant expires, to detect reuse.
     const refreshId = digest(refresh);
     await this.store.put('refresh', refreshId, { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt: grant.expiresAt, used: false }, { expiresAt: grant.expiresAt, database: tx });
-    if (this.worker) {
-      if (!this.scopesValid(scopes)) throw new InvalidScopeError('Dot worker token requires worker scope');
+    if (registrationKind) {
       // Consent alone is not a renewable connection. Create/rotate this
       // linkage only in the same commit that issues the worker credentials.
-      await this.store.put(DOT_OAUTH_REGISTRATION_KIND, grant.id, { ownerId: grant.ownerId, refreshId },
+      await this.store.put(registrationKind, grant.id, { ownerId: grant.ownerId, refreshId },
         { database: tx, expiresAt: grant.expiresAt });
     }
     return { access_token: access, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: refresh, scope: scopes.join(' ') };
@@ -262,7 +262,8 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
   private async storeRevocation(grant: McpGrant<OAuthScope>, tx: Knex): Promise<void> {
     await this.store.put('grant', grant.id, { ...grant, revoked: true }, { database: tx });
     if (grant.scopes.includes(DOT_WORKER_SCOPE)) {
-      await tx('mcp_records').where({ kind: DOT_OAUTH_REGISTRATION_KIND, id: grant.id }).delete();
+      await tx('mcp_records').where('id', grant.id).andWhere(markers => markers
+        .where('kind', DOT_OAUTH_REGISTRATION_KIND).orWhereRaw('?? GLOB ?', ['kind', `${DOT_OAUTH_REGISTRATION_KIND}:*`])).delete();
     }
   }
 

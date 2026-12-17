@@ -269,6 +269,7 @@ export function createAdminMcpRoutes({ database = db, redisClient }: AdminMcpRou
       await database.transaction(async tx => {
         await tx('mcp_records')
           .whereIn('kind', ['grant', 'access', 'refresh', 'code', 'pending', 'credential', 'client', DOT_OAUTH_REGISTRATION_KIND])
+          .orWhereRaw('?? GLOB ?', ['kind', `${DOT_OAUTH_REGISTRATION_KIND}:*`])
           .delete();
         // Clear the key check atomically: a new exchange must see either the
         // old complete state or a completely invalidated authorization store.

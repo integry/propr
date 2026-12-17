@@ -49,10 +49,28 @@ export async function recordDotWorkerPoll(redis: DotPollRedis, endpoint: Endpoin
 export async function readDotWorkerPolling(
   redis: DotPollRedis, endpoint: Endpoint, eligible: readonly EligibleDotWorker[], oauthGrantIds: readonly string[] = [],
 ): Promise<WorkerPollingStatus> {
-  const keys = eligible.flatMap(({ worker, repositories }) => repositories.map(repo => pollKey(endpoint, worker, repo)));
-  keys.push(...oauthGrantIds.map(id => oauthPollKey(endpoint, id)));
-  if (!keys.length) return 'not_verified';
-  if (!redis.isReady) return 'unknown';
+  const evidence = await readDotWorkerPollingEvidence(redis, endpoint, eligible, oauthGrantIds);
+  return evidence.legacy === 'verified' || evidence.oauth === 'verified' ? 'verified'
+    : evidence.legacy === 'unknown' || evidence.oauth === 'unknown' ? 'unknown' : 'not_verified';
+}
+
+/** Read both kinds in one bounded Redis operation, keeping the evidence separate. */
+export async function readDotWorkerPollingEvidence(
+  redis: DotPollRedis | undefined, endpoint: Endpoint, eligible: readonly EligibleDotWorker[], oauthGrantIds: readonly string[],
+): Promise<{ legacy: WorkerPollingStatus; oauth: WorkerPollingStatus }> {
+  const legacyKeys = eligible.flatMap(({ worker, repositories }) => repositories.map(repo => pollKey(endpoint, worker, repo)));
+  const oauthKeys = oauthGrantIds.map(id => oauthPollKey(endpoint, id));
+  const keys = [...legacyKeys, ...oauthKeys];
+  const records = keys.length > 0 && redis?.isReady ? await readPollRecords(redis, keys) : null;
+  const status = (count: number, offset: number): WorkerPollingStatus => {
+    if (!count) return 'not_verified';
+    if (!records) return 'unknown';
+    return records.slice(offset, offset + count).includes('1') ? 'verified' : 'not_verified';
+  };
+  return { legacy: status(legacyKeys.length, 0), oauth: status(oauthKeys.length, legacyKeys.length) };
+}
+
+async function readPollRecords(redis: DotPollRedis, keys: string[]): Promise<Array<string | null> | null> {
   const signal = AbortSignal.timeout(COMMAND_BUDGET_MS);
   // Redis can stop an offline queued command, but an already sent command
   // may not abort. The read-only health request never waits beyond this budget.
@@ -62,8 +80,8 @@ export async function readDotWorkerPolling(
   signal.addEventListener('abort', onAbort, { once: true });
   try {
     const response = await Promise.race([unavailable, redis.sendCommand(['MGET', ...keys], { abortSignal: signal })]);
-    if (!Array.isArray(response) || response.length !== keys.length || response.some(value => value !== null && value !== '1')) return 'unknown';
-    return response.includes('1') ? 'verified' : 'not_verified';
-  } catch { return 'unknown'; }
+    if (!Array.isArray(response) || response.length !== keys.length || response.some(value => value !== null && value !== '1')) return null;
+    return response;
+  } catch { return null; }
   finally { signal.removeEventListener('abort', onAbort); }
 }

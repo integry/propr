@@ -4,7 +4,7 @@ import { readDotWorkerRuntimePolicy } from '@propr/core/mcp';
 import { dotWorkerResource } from '../mcp/config.js';
 import { readDotMcpSetup, type DotMcpSetup } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
-import { readDotWorkerPolling, type DotPollRedis, type WorkerPollingStatus } from '../mcp/dotWorkerPolling.js';
+import { readDotWorkerPollingEvidence, type DotPollRedis, type WorkerPollingStatus } from '../mcp/dotWorkerPolling.js';
 import { McpStore } from '../mcp/store.js';
 
 type SetupStatus = 'verified' | 'not_configured' | 'unknown';
@@ -17,6 +17,7 @@ export interface DotSetupChecks {
 export interface DotWorkerSetup {
   endpointUrl?: string;
   oauthAuthorization: 'authorized' | 'not_authorized' | 'disabled' | 'unknown';
+  oauthPolling?: 'recent' | 'not_seen' | 'unknown';
 }
 
 interface DotOAuthSetupEvidence {
@@ -49,6 +50,21 @@ export async function observeOAuthSetup(mcp: DotMcpSetup, database: Knex = db): 
   }
 }
 
+type PollEvidence = Awaited<ReturnType<typeof readDotWorkerPollingEvidence>>;
+function combinedPolling({
+  mcp, workerRegistration, oauthEligible, available, evidence,
+}: { mcp: SetupStatus; workerRegistration: SetupStatus; oauthEligible: boolean; available: boolean; evidence?: PollEvidence }): WorkerPollingStatus {
+  if (mcp === 'unknown' || (workerRegistration === 'unknown' && !oauthEligible)) return 'unknown';
+  if (!evidence) return 'not_verified';
+  if (evidence.legacy === 'verified' || evidence.oauth === 'verified') return 'verified';
+  return !available || evidence.legacy === 'unknown' || evidence.oauth === 'unknown' ? 'unknown' : 'not_verified';
+}
+
+function oauthPollingStatus(setup: DotWorkerSetup, evidence?: PollEvidence): NonNullable<DotWorkerSetup['oauthPolling']> {
+  if (setup.oauthAuthorization === 'unknown' || evidence?.oauth === 'unknown') return 'unknown';
+  return evidence?.oauth === 'verified' ? 'recent' : 'not_seen';
+}
+
 /** Expose only bounded state and the trusted configured public endpoint; no worker/repo identifiers or credentials. */
 export async function readDotSetupChecklist(
   redis?: DotPollRedis, readMcp = () => readDotMcpSetup(undefined, undefined, true),
@@ -59,9 +75,10 @@ export async function readDotSetupChecklist(
   const workerRegistration = registration.status === 'configured' ? 'verified' : registration.status === 'unavailable' ? 'unknown' : 'not_configured';
   const dotSetupStatus: DotWorkerSetupStatus = oauth.eligibleGrantIds.length > 0 ? 'configured'
     : oauth.isAuthorized && registration.status !== 'configured' ? 'repository_not_configured' : registration.status;
-  const workerPolling = mcp.status === 'unknown' || (workerRegistration === 'unknown' && !oauth.eligibleGrantIds.length) ? 'unknown'
-    : mcp.status !== 'verified' || dotSetupStatus !== 'configured' ? 'not_verified'
-    : redis ? await readDotWorkerPolling(redis, mcp.endpoint, registration.eligible, oauth.eligibleGrantIds) : 'unknown';
+  const evidence = mcp.status === 'verified' && dotSetupStatus === 'configured'
+    ? await readDotWorkerPollingEvidence(redis, mcp.endpoint, registration.eligible, oauth.eligibleGrantIds) : undefined;
+  const workerPolling = combinedPolling({ mcp: mcp.status, workerRegistration, oauthEligible: oauth.eligibleGrantIds.length > 0,
+    available: !!redis, evidence });
   return { dotSetupStatus, dotSetupChecks: { mcpHttps: mcp.status, workerRegistration, workerPolling },
-    ...(oauth.setup && { dotWorkerSetup: oauth.setup }) };
+    ...(oauth.setup && { dotWorkerSetup: { ...oauth.setup, oauthPolling: oauthPollingStatus(oauth.setup, evidence) } }) };
 }
