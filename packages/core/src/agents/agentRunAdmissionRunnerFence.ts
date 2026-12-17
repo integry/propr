@@ -38,7 +38,7 @@ export async function fenceAgentRunnerHolders(runnerId: string, options: RunnerF
             options.admittedUntil === undefined ? '' : String(Math.floor(options.admittedUntil)), '', '', '', '', '', '', '');
         const count = Number(fenced) || 0;
         logger.info({ instance: config.instance, runnerId, fenced: count }, options.admittedUntil === undefined
-            ? 'Fenced the admission holders of a revoked runner' : 'Fenced the admission holders of a runner disconnected past its lease window');
+            ? 'Fenced revoked runner holders; unconfirmed executions still count against capacity' : 'Fenced the admission holders of a runner disconnected past its lease window');
         return count;
     } finally { ownedClient?.disconnect(); }
 }

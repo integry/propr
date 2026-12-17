@@ -53,7 +53,7 @@ import {
   type RunnerToInstanceMessage,
   type RunnerUploadFile,
 } from "@propr/shared";
-import { INTERACTIVE_STDIN, normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
+import { INTERACTIVE_STDIN, RunnerCreateNotSubmittedError, normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
 import { ForwardRelay, forwardSidecarCommand } from "./forwardSidecar.js";
 import { RunSpool, type RunEventBuffer } from "./spool.js";
 import { TransientRunSpool } from "./transientSpool.js";
@@ -599,13 +599,13 @@ export class ProprRunner {
   /** Reaps committed to (by container) whose report is not durable yet; persisted in {@link REAPING_FILE}. */
   private readonly reapObligations = new Map<string, ReapObligation>();
   /**
-   * Containers (by name, with their run id) a failed `create` may have left behind: the engine can
-   * create the container and the client still fail (a lost connection, the command timeout), so a
-   * failed create proves nothing either way. Each is reconciled by its labels (removed when it is
-   * this runner's container for the run, left alone otherwise); until an inspection answered, the
-   * entry is persisted, the lease check retries it, and its run id stays reserved.
+   * Outstanding creates (by name and run id). A failed or vanished client can leave a Docker
+   * operation in flight; for that case, an empty inspection cannot unset the obligation.
+   * Each is reconciled by its labels, and its run id stays reserved while cleanup is owed.
    */
   private readonly unconfirmed = new Map<string, string>();
+  /** An engine create may still complete, including when its client failed or disappeared. */
+  private readonly unansweredCreates = new Set<string>();
   /** This process's ownership of the state directory. */
   private ownership?: string;
 
@@ -628,9 +628,11 @@ export class ProprRunner {
       mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
       this.pendingReaped = readJson<RunnerReapedRun[]>(join(options.stateDir, REAPED_FILE)) ?? [];
       for (const container of readJson<string[]>(join(options.stateDir, ORPHANS_FILE)) ?? []) this.orphans.add(container);
-      for (const entry of readJson<Array<{ container: string; runId: string }>>(join(options.stateDir, UNCONFIRMED_FILE)) ?? []) {
+      for (const entry of readJson<Array<{ container: string; runId: string; awaitingReply?: true }>>(join(options.stateDir, UNCONFIRMED_FILE)) ?? []) {
         if (entry && typeof entry.container === "string" && typeof entry.runId === "string" && RUN_ID_PATTERN.test(entry.runId)) {
+          if (entry.container !== this.containerName(entry.runId)) continue;
           this.unconfirmed.set(entry.container, entry.runId);
+          if (entry.awaitingReply === true) this.unansweredCreates.add(entry.container);
         }
       }
       for (const obligation of readJson<ReapObligation[]>(join(options.stateDir, REAPING_FILE)) ?? []) {
@@ -728,6 +730,7 @@ export class ProprRunner {
         // A container an earlier process dropped and still owed a removal (or left behind by a create
         // that failed, confirmed as this runner's by the labels checked above): removed, never reported as a reap.
         await this.removeOrRetry(container.name);
+        this.clearUnconfirmed(container.name);
         continue;
       }
       seen.add(runId);
@@ -738,6 +741,7 @@ export class ProprRunner {
         this.log(`Reaping run ${runId}: an earlier runner process was reaping it`);
         this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: committed.leaseExpiredAt, whileDown: committed.whileDown });
         await this.reapPending(container.name);
+        this.clearUnconfirmed(container.name);
         continue;
       }
       if (!persisted || persisted.leaseExpiresAt <= this.now()) {
@@ -772,7 +776,7 @@ export class ProprRunner {
     // made durable before the obligation and the run's state go.
     const present = new Set(containers.map(container => container.name));
     for (const [container, obligation] of [...this.reapObligations]) {
-      if (present.has(container) || this.pendingReapEntries.has(container)) continue;
+      if (present.has(container) || this.pendingReapEntries.has(container) || this.unansweredCreates.has(container)) continue;
       this.completeReap(obligation);
     }
     for (const entry of existsSync(this.runsDir) ? readdirSync(this.runsDir) : []) {
@@ -781,11 +785,10 @@ export class ProprRunner {
     // An owed removal whose container is gone is settled.
     for (const orphan of [...this.orphans]) if (!present.has(orphan)) this.orphans.delete(orphan);
     this.saveOrphans();
-    // The engine's list answered every reconciliation owed: a listed container was handled above
-    // (removed, or its removal is owed), and one not listed is absent or not this runner's.
-    if (this.unconfirmed.size > 0) {
-      this.unconfirmed.clear();
-      this.saveUnconfirmed();
+    // A listing settles completed creates, but an absent name does not settle a request
+    // that outlived its issuing process and whose reply was never observed.
+    for (const container of [...this.unconfirmed.keys()]) {
+      if (!this.unansweredCreates.has(container)) this.clearUnconfirmed(container);
     }
     const interval = this.options.leaseCheckMs ?? DEFAULT_LEASE_CHECK_MS;
     this.leaseTimer = setInterval(() => {
@@ -1147,14 +1150,24 @@ export class ProprRunner {
       const envFile = join(dir, "env");
       try {
         if (!this.backend.createProcess) writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
-        const created = this.backend.createProcess
-          ? this.backend.createProcess(container, labels, spec)
-          : this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount, run.interactiveStdin));
-        await created.catch(() => { createFailed = true; });
-        await created;
+        const args = this.backend.createProcess ? undefined : runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount, run.interactiveStdin);
+        this.reserveCreate(container, runId);
+        try {
+          if (args) await this.backend.create(args);
+          else await this.backend.createProcess!(container, labels, spec);
+        } catch (error) {
+          createFailed = true;
+          // Completion of the local Docker client alone does not settle a request on the engine.
+          if (error instanceof RunnerCreateNotSubmittedError) {
+            this.unansweredCreates.delete(container);
+            this.saveUnconfirmed();
+          }
+          throw error;
+        }
         run.containerOwned = true;
         // From here until it is removed the container is owed a removal, even across a crash.
         this.addOrphan(container);
+        this.clearUnconfirmed(container);
       } finally {
         rmSync(envFile, { force: true });
         releaseImage();
@@ -1501,16 +1514,22 @@ export class ProprRunner {
   private async removeRun(runId: string): Promise<RunnerRequestMap["remove"]["result"]> {
     const run = this.runs.get(runId);
     if (!run) {
-      // A container the runner no longer tracks is removed only when its labels show it is this runner's.
+      if (this.settling.has(runId)) throw this.unconfirmedRemoval(runId);
       const name = this.containerName(runId);
-      if (this.owns(await this.backend.inspect(name), runId) && !this.runs.has(runId)) {
-        await this.onContainer(name, () => this.backend.remove(name));
+      // Reserve the name across inspection and removal, so no start can race the absence check.
+      return this.onContainer(name, async () => {
+        if (this.owns(await this.backend.inspect(name), runId)) await this.backend.remove(name);
+        else if (this.unansweredCreates.has(name)) throw this.unconfirmedRemoval(runId);
+        // A successful reply (including removed:false) confirms this run no longer holds a container.
+        this.clearUnconfirmed(name);
+        if (this.orphans.delete(name)) this.saveOrphans();
         this.settleReapOfRemoved(name);
-      }
-      return { removed: false };
+        return { removed: false };
+      });
     }
     if (run.ending) throw new Error(`Run ${runId} is already being stopped and removed`);
     run.ending = true;
+    const creating = !run.containerOwned && this.unconfirmed.has(run.container);
     // A start that has not created its container yet owns nothing under the name (a container
     // already holding it is someone else's): the removal only cancels the start, and the start's
     // own cleanup removes the container should its `create` still succeed.
@@ -1525,7 +1544,12 @@ export class ProprRunner {
     }
     run.attachment?.detach();
     await this.closeEgress(run);
-    this.recordExit(run, run.exitCode, "removed");
+    this.recordExit(run, run.exitCode, creating ? "startup-cancelled" : "removed");
+    if (creating) {
+      // Cancel now; only the start or a subsequent ownership-checked removal can prove cleanup.
+      this.discard(run);
+      throw this.unconfirmedRemoval(runId);
+    }
     // A run whose lapsed lease committed the runner to reaping it (a reap whose own removal failed)
     // is reaped by this removal: its report is durable before the obligation and the run's state go.
     const obligation = this.reapObligations.get(run.container);
@@ -1539,6 +1563,10 @@ export class ProprRunner {
     this.discard(run);
     if (owed) this.dropReapObligation(run.container);
     return { removed: true };
+  }
+
+  private unconfirmedRemoval(runId: string): Error {
+    return new Error(`Run ${runId} removal is not confirmed: container creation is unconfirmed; retry removal after cleanup`);
   }
 
   private async openForward(runId: string, forwardId: string, port: number): Promise<RunnerRequestMap["open-forward"]["result"]> {
@@ -1641,7 +1669,13 @@ export class ProprRunner {
         // or remove (a container already holding it is someone else's): the lapse only cancels the
         // start, whose own cleanup removes the container should its `create` still succeed.
         this.recordExit(run, run.exitCode, "lease-expired");
-        this.recordReaped({ runId: run.runId, reason: "lease-expired", leaseExpiredAt: run.doomed.leaseExpiredAt ?? run.leaseExpiresAt, reapedAt: this.now(), whileDown: false });
+        const leaseExpiredAt = run.doomed.leaseExpiredAt ?? run.leaseExpiresAt;
+        if (this.unconfirmed.has(run.container)) {
+          // A cancelled in-flight create can still produce a container. Report only after actual cleanup.
+          this.commitReap({ runId: run.runId, container: run.container, leaseExpiredAt, whileDown: false });
+        } else {
+          this.recordReaped({ runId: run.runId, reason: "lease-expired", leaseExpiredAt, reapedAt: this.now(), whileDown: false });
+        }
         this.discard(run);
         continue;
       }
@@ -1678,7 +1712,7 @@ export class ProprRunner {
     }
     for (const [container, runId] of [...this.unconfirmed]) {
       // A reconciliation already outstanding (an overlapping check, or the failed start's own) is not issued again.
-      if (this.nameOperations.has(container)) continue;
+      if (this.settling.has(runId) || this.nameOperations.has(container)) continue;
       await this.reconcileCreate(container, runId);
     }
     for (const container of [...this.orphans]) {
@@ -1827,17 +1861,38 @@ export class ProprRunner {
     if (this.unconfirmed.get(container) !== runId) return;
     // The removal is owed durably before the reconciliation is settled.
     const owned = this.owns(found, runId);
+    if (!owned && this.unansweredCreates.has(container)) return;
     if (owned) this.addOrphan(container);
-    this.unconfirmed.delete(container);
-    this.saveUnconfirmed();
+    this.clearUnconfirmed(container);
     if (owned) {
       this.log(`Run ${runId}: its failed create left ${container} behind; removing it`);
       await this.removeOrRetry(container);
+    } else {
+      this.settleReapOfRemoved(container);
     }
   }
 
+  /** Do not send create until its uncertainty can survive the issuing process. */
+  private reserveCreate(container: string, runId: string): void {
+    this.unconfirmed.set(container, runId);
+    this.unansweredCreates.add(container);
+    try {
+      this.saveUnconfirmed();
+    } catch (error) {
+      this.unconfirmed.delete(container);
+      this.unansweredCreates.delete(container);
+      throw error;
+    }
+  }
+
+  private clearUnconfirmed(container: string): void {
+    this.unansweredCreates.delete(container);
+    if (this.unconfirmed.delete(container)) this.saveUnconfirmed();
+  }
+
   private saveUnconfirmed(): void {
-    writeJsonAtomic(join(this.options.stateDir, UNCONFIRMED_FILE), [...this.unconfirmed].map(([container, runId]) => ({ container, runId })));
+    writeJsonAtomic(join(this.options.stateDir, UNCONFIRMED_FILE), [...this.unconfirmed].map(([container, runId]) =>
+      ({ container, runId, ...(this.unansweredCreates.has(container) ? { awaitingReply: true } : {}) })));
   }
 
   /** Records durably that the runner owes a container's removal. */

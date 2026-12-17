@@ -295,6 +295,12 @@ export class RemoteRunnerConnection {
         }
     }
 
+    /** A matching authenticated remove reply confirms physical absence; errors never do. */
+    async confirmRemoval(runId: string): Promise<void> {
+        const result = await this.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 });
+        if (typeof result?.removed !== 'boolean') throw new RemoteRunnerProtocolError(`Runner ${this.runnerId} gave no removal confirmation`);
+    }
+
     /** Registers a run before its start request, so none of its events is missed. */
     register(runId: string, listener: RunnerRunListener): void {
         this.runs.set(runId, listener);

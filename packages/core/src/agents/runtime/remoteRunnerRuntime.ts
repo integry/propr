@@ -21,8 +21,9 @@
  *   list digest (see `remote/remoteRunnerImage.ts`). CLI versions other than
  *   the image's own are refused.
  * - Restricted networking: available only after the runner reports a successful enrolment probe.
- * - Admission: dispatch boundary; an execution is removed only once the runner
- *   confirms it, or once its lease lapsed (the runner then removes it itself).
+ * - Admission: dispatch boundary; genuine removal is confirmed by the runner.
+ *   A live owner can settle a task on the ordinary disconnect estimate, but
+ *   releasing its attached slot requires confirmation from the runner.
  *   While the connection is lost the runner keeps its runs for its own grace
  *   window, so the runner's grace (`propr runner run --grace-seconds`) must not exceed
  *   this runtime's (`PROPR_REMOTE_RUNNER_GRACE_MS`, both 3 minutes by default).
@@ -59,7 +60,6 @@ export const REMOTE_RUNNER_GRACE_SETTING = 'PROPR_REMOTE_RUNNER_GRACE_MS';
 export const REMOTE_RUNNER_CATALOG_MCP_SETTING = 'PROPR_REMOTE_RUNNER_CATALOG_MCP';
 
 const RUN_HANDLE = /^propr-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const UNKNOWN_RUN = /Unknown run/;
 
 export interface RemoteRunnerRuntimeOptions {
     /** The enrolled runner this runtime drives. */
@@ -73,7 +73,7 @@ export interface RemoteRunnerRuntimeOptions {
     /** Lease given to each run, and the grace window a run survives a lost connection (default 3 minutes). */
     graceMs?: number;
     timeline?: RemoteRunTimelineRecorder;
-    /** Waited past a run's estimated lease lapse before its slot is released without the runner's confirmation (default 30 s). */
+    /** Margin on the existing ordinary disconnect estimate; never authorizes quarantine release. */
     leaseMarginMs?: number;
     reconnectDelayMs?: number;
     maxReconnectDelayMs?: number;
@@ -216,7 +216,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     /** Probe outcomes by image, with when they were taken. */
     private readonly probes = new Map<string, { at: number; hello: RemoteRunnerConnection['hello']; status: Promise<RemoteRunnerAgentImageStatus> }>();
 
-    /** Admitted at dispatch: the run id is attached before the start request, and the slot is freed only once the runner confirms removal or the lease lapsed. */
+    /** Admitted at dispatch: the run id is attached before the start request, and the slot is freed only once removal is confirmed. */
     readonly admission: AgentRuntimeAdmission = {
         boundary: 'dispatch',
         identity: async () => `remote:${this.runnerId}`,
@@ -400,39 +400,30 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         const record = this.records.get(handle);
         if (record?.removed || this.connection.reapedRun(handle)) return;
         try {
-            await this.connection.request<'remove'>({ op: 'remove', runId: handle }, { timeoutMs: 60_000 });
+            await this.connection.confirmRemoval(handle);
         } catch (error) {
-            if (!UNKNOWN_RUN.test((error as Error).message) && !this.connection.reapedRun(handle)) throw error;
+            if (!this.connection.reapedRun(handle)) throw error;
         }
         if (record) record.removed = true;
     }
 
-    /**
-     * Before a settled run's slot is reused: the runner confirms the run
-     * removed, or, while it cannot be reached, the run's lease lapses (the
-     * runner removes a run whose lease lapsed on its own), unless the runner
-     * was revoked.
-     */
-    async confirmExecutionGone(handle: string): Promise<void> {
+    /** A lease estimate can end the wait, but never confirms removal. */
+    async confirmExecutionGone(handle: string): Promise<void | 'lease_elapsed'> {
         const record = this.records.get(handle);
-        if (record && (!record.mayExist || record.removed)) { this.records.delete(handle); return; }
         try {
+            if (record && (!record.mayExist || record.removed)) return;
             await this.removeExecution(handle);
-            this.records.delete(handle);
-            return;
         } catch (error) {
-            if (!record) throw error;
-            // A revoked (or deleted, so revoked first) runner gets no run again, and revocation fenced its holders:
-            // waiting for the lease to lapse would only hold the task open for the grace window.
-            if (await this.runnerRevoked(this.runnerId).catch(() => false)) {
-                logger.info({ runner: this.runnerId, run: handle }, 'Remote runner revoked or removed; its run slot is released without waiting for the lease');
-                this.records.delete(handle);
-                return;
-            }
+            if (!record || await this.runnerRevoked(this.runnerId)) throw error;
             const wait = record.leaseExpiresAt + this.leaseMarginMs - Date.now();
-            logger.warn({ runner: this.runnerId, run: handle, waitMs: Math.max(0, wait), error: (error as Error).message },
-                'Remote runner unreachable; the run slot is released once the run lease lapses');
+            logger.warn({ runner: this.runnerId, run: handle, waitMs: Math.max(0, wait) },
+                'Remote runner unreachable; waiting out the ordinary lease grace period without confirming removal');
             if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+            if (record.removed || this.connection.reapedRun(handle)) return;
+            if (await this.runnerRevoked(this.runnerId)) throw error;
+            return 'lease_elapsed';
+        } finally {
+            // An unconfirmed attached run stays charged in the durable admission ledger.
             this.records.delete(handle);
         }
     }

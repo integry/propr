@@ -429,14 +429,17 @@ function executionAdmissionOf(hold: AgentExecutionHold): AgentExecutionAdmission
  * until recovery removes the execution through the runner's own hook.
  */
 async function settleDispatchedRun(runtime: ProviderAgentRuntime, hold: AgentExecutionHold): Promise<void> {
+    let confirmed = false;
     try {
-        if (hold.handle) await runtime.admission?.confirmExecutionGone?.(hold.handle);
+        if (hold.handle && runtime.admission?.confirmExecutionGone) {
+            confirmed = (await runtime.admission.confirmExecutionGone(hold.handle)) !== 'lease_elapsed';
+        }
     } catch (error) {
         logger.error({ runner: hold.runner, error: (error as Error).message }, 'Agent runner could not confirm the execution gone; its admission holder stays charged for recovery');
         hold.abandon();
         return;
     }
-    await hold.finish().catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
+    await hold.finish(confirmed).catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
 }
 
 /**

@@ -435,9 +435,11 @@ export interface AgentRuntimeAdmission {
     removeExecution(handle: string): Promise<void>;
     /**
      * The owner's own confirmation once its run settled, before its capacity is
-     * released. Absent: a settled run is gone (the runtime's wait observed its exit).
+     * released. An absent hook provides no affirmative cleanup proof for an attached execution.
+     * An ordinary disconnect estimate is not confirmed removal and may not
+     * release an attached enrolled remote holder.
      */
-    confirmExecutionGone?(handle: string): Promise<void>;
+    confirmExecutionGone?(handle: string): Promise<void | 'lease_elapsed'>;
 }
 
 /** The admission holder a `dispatch`-boundary run executes under (taken by `runAgent`). */

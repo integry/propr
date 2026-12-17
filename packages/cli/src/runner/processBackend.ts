@@ -8,7 +8,7 @@ import {
   type RunnerRunSpec, type TarFileEntry,
 } from "@propr/shared";
 import {
-  INTERACTIVE_STDIN, normalizeArchitecture, type BackendAttachment, type BackendContainer, type BackendOutputHandlers,
+  INTERACTIVE_STDIN, RunnerCreateNotSubmittedError, normalizeArchitecture, type BackendAttachment, type BackendContainer, type BackendOutputHandlers,
   type BackendProcess, type BackendStdin, type RunnerExecutionBackend,
 } from "./backend.js";
 
@@ -83,8 +83,8 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
   async attach(): Promise<never> { throw new Error("A disposable process cannot be adopted"); }
 
   async createProcess(name: string, labels: Record<string, string>, spec: RunnerRunSpec) {
-    if (this.spec) throw new Error("Ephemeral runner already used");
-    if (spec.network.mode === "none" || spec.network.name === "none") throw new Error("A direct process cannot disable networking");
+    if (this.spec) throw new RunnerCreateNotSubmittedError("Ephemeral runner already used");
+    if (spec.network.mode === "none" || spec.network.name === "none") throw new RunnerCreateNotSubmittedError("A direct process cannot disable networking");
     this.spec = spec;
     this.state = { name, labels, running: false, exitCode: null };
   }

@@ -65,6 +65,9 @@ export interface BackendImage {
   labels: Record<string, string>;
 }
 
+/** This backend can positively establish that its create cannot produce an execution. */
+export class RunnerCreateNotSubmittedError extends Error {}
+
 export interface RunnerExecutionBackend {
   /** A disposable sandbox receives the structured spec instead of Docker flags. */
   createProcess?(name: string, labels: Record<string, string>, spec: RunnerRunSpec): Promise<void>;
@@ -84,7 +87,7 @@ export interface RunnerExecutionBackend {
   listImages(labels: Record<string, string>): Promise<BackendImage[]>;
   /** Removes a local image; a missing one (or one a container still uses) is not an error. */
   removeImage(reference: string): Promise<void>;
-  /** Creates a container from `docker create` arguments (everything after `create`). */
+  /** Creates a container from `docker create` arguments. A generic rejection leaves engine completion unknown. */
   create(args: string[]): Promise<void>;
   /** Extracts a tar archive at the container's root before it starts (no host bind mount involved). */
   copyIn(container: string, archive: Uint8Array): Promise<void>;

@@ -260,8 +260,9 @@ Revocation is immediate:
 - The runner's state becomes `revoked`, and its session is closed in whichever
   API process holds it.
 - Every admission holder on the runner is fenced. A run in flight fails on the
-  instance at once, with the revocation on its task timeline, and its slot is
-  released. The runner itself removes the run once its lease lapses.
+  instance, with the revocation on its task timeline. Its slot stays charged
+  unless ProPR already has confirmed cleanup; revocation and an elapsed lease
+  cannot release it. The runner still tries to remove runs once their leases lapse.
 - The runner's reconnects are refused (close code 4403). The process keeps
   supervising its runs until their leases lapse and they are removed, then
   exits with code 78, or 0 under launchd. Its service manager does not restart
@@ -274,7 +275,10 @@ with a new token, after removing `~/.propr/runner/config.json`.
 
 ## Upgrade the runner process
 
-Upgrade the instance and its runners together.
+Upgrade the instance and its runners together. Keep work drained when switching
+between pre-release builds that change cleanup confirmation, even when the
+wire protocol number stays the same: do not mix old and new workers or
+runner supervisors during that rollout.
 
 1. **Drain** the runner: run `propr runner disable <id>` and wait until
    `propr admission` shows nothing running on it. For an upgrade that crosses
@@ -302,10 +306,35 @@ destroy idle ones to roll them over.
 | What crashed | What happens | What to do |
 | --- | --- | --- |
 | The runner process | Containers keep running. The restarted process (the service manager restarts it) finds them by label, adopts runs whose lease is still valid, and removes and reports those whose lease lapsed while it was down. A second `propr runner run` started while the first still supervises runs relays through its attach endpoint instead of being refused. | Nothing. Output written while no process was attached is not replayed, and the stream marks the gap. |
-| The runner machine (reboot) | Leases lapse during the outage. On boot, the runner removes the lapsed runs and reports them. The instance fails those runs and frees their slots once removal is confirmed or the leases lapse. | Check that the service started: `propr runner status`. |
+| The runner machine (reboot) | Leases lapse during the outage. On boot, the runner removes the lapsed runs and reports them. The instance fails those runs and frees their slots only once removal is confirmed. An owning worker's ordinary grace estimate is not removal proof. | Check that the service started: `propr runner status`. |
 | The network (NAT timeout, Wi-Fi) | The runner reconnects with backoff (1 s doubling to 1 min). Within the grace window, runs continue and missed output is replayed in order. Past it, the run fails and the runner removes it. | Nothing. Raise both grace values together if outages are longer than 3 minutes. |
 | An API process holding sessions | Runners reconnect to another API process. The pending disconnect fence is kept in Redis and carried out by a surviving or restarted API process. | Nothing. |
-| A worker | Holders stop renewing. Recovery removes their executions through the runner, and admission waits with `recovering` until that is confirmed. | Restart the worker. Holders on a runner no process can reach stay `recovering` until it reconnects or is revoked. |
+| A worker | Holders stop renewing. Recovery removes their executions through the runner, and admission waits with `recovering` until that is confirmed. | Restart the worker. Unconfirmed holders stay charged as `recovering`; revocation cannot free them. |
+
+An attached standalone remote execution with unconfirmed removal can be isolated
+in the same admission generation. Permanent revocation quarantines it instead. A
+transient disconnect permits confirmed cleanup after reconnect when an acquire needs the
+slot. Permanent revocation does not reopen that channel. The enrolled runner cannot take
+new work, but healthy runners may use spare capacity. The execution still
+counts against the instance limit, its agent alias and its runner. If it fills an
+applicable limit (for example one charged execution on an instance with limit
+one), work waiting on that limit stays blocked. Nested and generation recovery
+also continue to block new starts until cleanup is confirmed. For a runner
+revoked before this behavior was available, repeating revocation can apply the
+fence again if the enrolled runner record still exists. Do not delete admission
+keys or assume a stopped supervisor or expired lease stopped its containers.
+If cleanup cannot be confirmed through the runner, involve the instance operator
+for verified infrastructure cleanup and a coordinated admission drain. The
+quarantine does not provide an automatic slot release in that case.
+
+A runner can also be connected but still unable to confirm removal. If a
+container creation lost its Docker client reply, or the supervisor died while
+create was outstanding, a negative engine listing does not prove that the request
+cannot complete later. A generic Docker CLI failure cannot distinguish an
+engine refusal from a lost reply. The runner keeps the run charged until it can
+confirm cleanup; if that evidence never arrives, involve the instance operator
+to verify the engine's state and coordinate a drain. Do not clear the runner's
+state files or admission records to recover a slot.
 
 ## Clean up machines a provider left behind
 

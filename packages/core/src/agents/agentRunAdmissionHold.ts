@@ -21,8 +21,11 @@ export interface AgentExecutionHold {
      * makes it reject, so a late start never runs uncharged. Rejects when the holder was lost.
      */
     confirmHeld(): Promise<void>;
-    /** Fences the holder, confirms its execution (and every nested one fenced with it) gone, and releases its capacity. Idempotent. */
-    finish(): Promise<void>;
+    /**
+     * Fences and releases the holder; idempotent. Only a caller that received
+     * positive confirmation of removal may pass true for a caller-owned run.
+     */
+    finish(removalConfirmed?: boolean): Promise<void>;
     /**
      * Stops renewing without releasing anything, for an owner that cannot confirm its execution
      * gone: the lease expires and recovery removes the execution through its runner before the

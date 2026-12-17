@@ -6,7 +6,7 @@
 import { spawn } from "node:child_process";
 import { CONTAINER_CGROUP_REPORT_SCRIPT, RUNNER_AGENT_IMAGE_PLATFORM, parseCgroupReport, parseDockerStatsLine, type ComputeUsageSample } from "@propr/shared";
 import {
-  INTERACTIVE_STDIN,
+  INTERACTIVE_STDIN, RunnerCreateNotSubmittedError,
   normalizeArchitecture,
   type BackendAttachment,
   type BackendContainer,
@@ -58,7 +58,11 @@ export const runDockerCommand: DockerCommandRunner = (args, options = {}) => new
     stdout.push(chunk);
   });
   child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8"); });
-  child.on("error", (error) => { clearTimeout(timer); reject(error); });
+  child.on("error", (error) => {
+    clearTimeout(timer);
+    reject(args[0] === "create" && child.pid === undefined
+      ? new RunnerCreateNotSubmittedError(error.message, { cause: error }) : error);
+  });
   child.on("close", (code) => {
     clearTimeout(timer);
     if (options.onStdoutLine && pendingLine.trim()) options.onStdoutLine(pendingLine);
@@ -69,6 +73,13 @@ export const runDockerCommand: DockerCommandRunner = (args, options = {}) => new
 });
 
 const notFound = (stderr: string): boolean => /No such (container|object|image)|Could not find the file|no such file/i.test(stderr);
+
+/** Accept only the engine's complete not-found diagnostic for this container, not transport stderr. */
+function containerMissing(result: DockerCommandResult, container: string): boolean {
+  if (result.code !== 1) return false;
+  const message = result.stderr.trim().replace(/^Error(?: response from daemon)?: /, "");
+  return message === `No such container: ${container}` || message === `No such object: ${container}`;
+}
 
 function failure(args: string[], result: DockerCommandResult): Error {
   return new Error(`docker ${args[0]} failed: ${result.stderr.trim() || `exit ${result.code}`}`);
@@ -336,7 +347,7 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
     const args = ["inspect", "--type", "container", "--format", "{{json .}}", container];
     const result = await this.docker(args);
     if (result.code !== 0) {
-      if (notFound(result.stderr)) return null;
+      if (containerMissing(result, container)) return null;
       throw failure(args, result);
     }
     return parseDockerInspect(result.stdout.toString("utf8"));
@@ -388,6 +399,6 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
   async remove(container: string): Promise<void> {
     const args = ["rm", "--force", "--volumes", container];
     const result = await this.docker(args);
-    if (result.code !== 0 && !notFound(result.stderr)) throw failure(args, result);
+    if (result.code !== 0 && !containerMissing(result, container)) throw failure(args, result);
   }
 }
