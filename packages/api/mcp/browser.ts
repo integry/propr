@@ -218,7 +218,9 @@ export function renderConnectedApp(grant: ConnectedAppGrant, csrfField: string, 
 /** The session's GitHub token was rejected (revoked or expired); only a fresh browser sign-in can replace it. */
 export class GitHubReauthRequired extends Error {}
 
-function renderDotConsent(pending: PendingAuthorization, requestId: string, csrfField: string, instance: string): string {
+function renderDotConsent(
+  pending: PendingAuthorization, requestId: string, csrfField: string, { instance, nonce }: { instance: string; nonce: string },
+): string {
   return renderMcpPage('Authorize a Dot worker', `
     <p><strong>${escape(pending.client.client_name || pending.client.client_id)}</strong> requests a separate worker connection for ${escape(instance)}.</p>
     <p>This worker may claim ProPR-assigned work for all enabled monitored repositories, including repositories enabled later.
@@ -226,10 +228,11 @@ function renderDotConsent(pending: PendingAuthorization, requestId: string, csrf
     <p>Only approve a worker you trust to see assigned task context. You can revoke access under Connected apps.
     Signing in to an ordinary ChatGPT or Codex connector does not authorize a worker.</p>
     <p><small>Return address: ${escape(pending.params.redirectUri)}</small></p>
-    <form method="post">${csrfField}<input type="hidden" name="request" value="${escape(requestId)}">
-      <button name="decision" value="approve">Allow Dot worker access</button>
-      <button name="decision" class="secondary" value="deny">Deny</button>
-    </form>`);
+    <form method="post" action="/mcp/consent" data-consent-form>${csrfField}<input type="hidden" name="request" value="${escape(requestId)}">
+      <button type="submit" name="decision" value="approve">Allow Dot worker access</button>
+      <button type="submit" name="decision" class="secondary" value="deny">Deny</button>
+      <p class="consent-status" role="status" data-consent-status hidden></p>
+    </form><script nonce="${nonce}">${consentScript}</script>`, nonce);
 }
 
 export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides: {
@@ -300,8 +303,9 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
       if (!await canAuthorizeDotWorker(req.user!.id, oauth.store.db)) {
         res.status(403).send(renderMcpPage('Instance administrator required', '<p>Use a saved administrator account from Settings → Access. A bootstrap-only administrator cannot authorize an unattended worker.</p>')); return;
       }
-      setConsentPageCsp(res, callbackOrigin);
-      res.type('html').send(renderDotConsent(pending, id, csrf(req), oauth.config.instanceId));
+      const nonce = secret();
+      setConsentPageCsp(res, callbackOrigin, nonce);
+      res.type('html').send(renderDotConsent(pending, id, csrf(req), { instance: oauth.config.instanceId, nonce }));
       return;
     }
     const repos = await repositories(req);
