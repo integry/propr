@@ -16,7 +16,7 @@
  * unique token.
  *
  * Holder record fields: `state` (reserved | running | draining | recovering),
- * `deadline`, `admitted` (Redis TIME of admission), `generation`, `id` (the execution handle on its runner: an immutable Docker
+ * `deadline`, `admitted` (Redis TIME of admission), `generation` (enrolled remote only), `id` (the execution handle on its runner: an immutable Docker
  * container ID, a Sprite, a Fly Machine name), `runner` (the runner id the
  * execution runs on), `alias`, and for nesting: `parent` (the parent's token),
  * `depth`, `shared` (charged under the parent's slot of the same alias),
@@ -151,7 +151,7 @@ if op == 'acquire' then
     if c.usage then n = n + redis.call('ZCARD', c.usage) end
     return n
   end
-  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', admitted=now, generation=generation}
+  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', admitted=now}
   if alias ~= '' then record.alias = alias end
   local result, chosen, quarantinedCandidate = 1, nil, false
   if parent then
@@ -182,6 +182,7 @@ if op == 'acquire' then
     if not chosen then return reply(quarantinedCandidate and 0 or 8) end
   end
   record.runner = candidates[chosen].id
+  if string.sub(candidates[chosen].identity, 1, 7) == 'remote:' then record.generation = generation end
   if register ~= '' then
     local current = redis.call('HGET', KEYS[3], register)
     local holder = current and redis.call('HGET', KEYS[1], current)

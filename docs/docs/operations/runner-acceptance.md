@@ -296,8 +296,9 @@ checks on a real task:
    removal. An authenticated removal acknowledgement or reap report, not
    the passage of time, permits that charged slot to be reused.
 
-**Outcome:** Not performed live. The reason is in the table above. The same
-checks are automated in A0 against a second daemon.
+**Outcome:** Not performed live. The reason is in the table above. A0 covers
+transport and reaping against a second daemon. Disposable Redis tests cover
+admission proof and continuing on healthy runners without reusing the charge.
 
 ## A8. Revoke a runner with a run in flight
 
