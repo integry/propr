@@ -1,5 +1,6 @@
 import { submittedDotSubagentDefaults, validateDotSubagentModel } from './dotSubagentDefaults';
 import {
+  DOT_MODEL_ID,
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
   isAgentLoginSupported,
@@ -61,21 +62,23 @@ export function validateAgentFormData(
   }
   if (formData.type !== 'dot' && !formData.configPath) errors.configPath = 'Config path is required';
   Object.assign(errors, validateDotSubagentModel(formData));
-  if (!allowEmptyModels && formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
+  if (!allowEmptyModels && formData.type !== 'dot' && formData.supportedModels.length === 0) errors.supportedModels = 'At least one model is required';
   return errors;
 }
 
 export function buildAgentConfig(formData: AgentFormData): AgentConfig {
+  const primaryDotRoute = formData.type === 'dot' ? { supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID } : undefined;
+  const supportedModels = primaryDotRoute?.supportedModels ?? formData.supportedModels;
   const modelCustomLabels = Object.fromEntries(
     Object.entries(formData.modelCustomLabels || {})
       .map(([modelId, label]) => [modelId, label?.trim()])
-      .filter(([modelId, label]) => label && formData.supportedModels.includes(
+      .filter(([modelId, label]) => label && supportedModels.includes(
         formData.type === 'antigravity' ? getAntigravityCompatibilityRoute(modelId)?.model ?? modelId : modelId,
       )),
   );
   const modelReasoningLevels = Object.fromEntries(
     Object.entries(formData.modelReasoningLevels || {})
-      .filter(([modelId, level]) => level && formData.supportedModels.includes(modelId)),
+      .filter(([modelId, level]) => level && supportedModels.includes(modelId)),
   );
   const envVars = Object.fromEntries(
     Object.entries(formData.envVars || {})
@@ -85,6 +88,7 @@ export function buildAgentConfig(formData: AgentFormData): AgentConfig {
   const cliVersionType = formData.cliVersionType || 'default';
   return {
     ...formData,
+    ...primaryDotRoute,
     id: formData.id || crypto.randomUUID(),
     dotSubagentDefaults: submittedDotSubagentDefaults(formData),
     modelCustomLabels: Object.keys(modelCustomLabels).length > 0 ? modelCustomLabels : undefined,

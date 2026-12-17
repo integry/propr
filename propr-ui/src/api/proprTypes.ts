@@ -1,6 +1,7 @@
 import type { SpritePoolStatus } from '@propr/shared';
 import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
-import type { AuthenticatedInstanceUser, ReasoningLevel } from '@propr/shared';
+import type { AuthenticatedInstanceUser, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
+export type { DotSubagentDefaults } from '@propr/shared';
 
 export type CurrentUser = AuthenticatedInstanceUser;
 export type {
@@ -203,11 +204,6 @@ export interface DeleteTaskResponse {
   error?: string;
   message?: string;
   currentState?: string;
-}
-
-export interface DotSubagentDefaults {
-  model?: string;
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }
 
 export interface AgentConfig {

@@ -26,7 +26,8 @@ describe('AgentConfigModal', () => {
     const onSave = vi.fn();
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
     fireEvent.click(screen.getByRole('button', { name: /^dot$/i }));
-    expect(screen.getByText(/Dot uses an external MCP worker/)).toBeInTheDocument();
+    expect(screen.getByText('Dot worker setup', { exact: true })).toBeInTheDocument();
+    expect(screen.getByText(/Chosen by the worker/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
       type: 'dot', alias: 'dot', enabled: false, configPath: '', dockerImage: '',

@@ -3,6 +3,7 @@ import React, { useState, useEffect, useCallback, useId } from 'react';
 import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
+  DOT_MODEL_ID,
   getManagedAgentConfigPath,
   isAgentLoginSupported, isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
@@ -11,7 +12,8 @@ import {
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';
 import { AgentConfigDialog } from './AgentConfigDialog';
-import { DotSubagentFields } from './DotSubagentFields';
+import { DotConfigFields } from './DotConfigFields';
+import type { AgentHealthState } from './useAgentHealth';
 import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPastedCredentials';
 import AgentEnabledToggle from './AgentEnabledToggle';
 import MistralApiKeyField from './MistralApiKeyField';
@@ -45,6 +47,8 @@ interface AgentConfigModalProps {
   modelsOnly?: boolean;
   refreshPiModels?: boolean;
   onStoredCredentialRemoved?: (agentId: string) => void;
+  dotHealth?: AgentHealthState;
+  onDotRecheck?: () => void;
 }
 
 const getCliVersionType = (agent: AgentFormData): CliVersionType => agent.cliVersionType || 'default';
@@ -70,8 +74,9 @@ function getDialogTitle(agent: AgentConfig | null, modelsOnly?: boolean) {
   return agent ? 'Edit agent' : 'Add new agent';
 }
 
-function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
-  if (pi) return isEditing ? 'pi' : undefined;
+function getModelFields(type: AgentType, isEditing: boolean, modelsOnly?: boolean) {
+  if (type === 'dot') return;
+  if (type === 'pi') return isEditing ? 'pi' : undefined;
   if (!modelsOnly) return 'standard';
 }
 
@@ -85,7 +90,7 @@ function getAvailableModelIds(agent: AgentConfig | null, type: AgentType, discov
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels,
+  agent, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels, dotHealth, onDotRecheck,
 }) => {
   const isEditing = agent !== null;
   const formId = useId();
@@ -104,7 +109,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
   const [explicitDefaultModel, setExplicitDefaultModel] = useState(() => savedDefaultChoice(agent));
   const pi = formData.type === 'pi';
-  const modelFields = getModelFields(pi, isEditing, modelsOnly);
+  const dot = formData.type === 'dot';
+  const modelFields = getModelFields(formData.type, isEditing, modelsOnly);
   const { agentId: piAgentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors } =
     getPiDiscoveryFormState(formData, agent, piDiscovery, errors);
   const defaultModelContext = { agent, discovery, explicitDefault: explicitDefaultModel };
@@ -346,7 +352,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
             />
           )}
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div data-agent-type={formData.type} className="grid gap-3 sm:grid-cols-2 data-[agent-type=dot]:sm:grid-cols-1">
             <div>
               <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
                 ID / Alias
@@ -366,13 +372,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 Unique identifier using lowercase letters, numbers, and hyphens only.
               </p>
             </div>
-            {formData.type === 'dot'
-              ? <DotSubagentFields value={formData.dotSubagentDefaults} error={errors.dotSubagentModel}
-                onChange={dotSubagentDefaults => {
-                  setFormData(prev => ({ ...prev, dotSubagentDefaults }));
-                  setErrors(prev => ({ ...prev, dotSubagentModel: '' }));
-                }} />
-              : <CliVersionSelector
+            {!dot && <CliVersionSelector
               agentType={formData.type}
               restriction={cliRestriction}
               pinnedVersion={pinnedVersion}
@@ -387,6 +387,15 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             />}
           </div>
         </>}
+
+        <DotConfigFields type={formData.type} alias={formData.alias} defaults={formData.dotSubagentDefaults}
+          customLabels={formData.modelCustomLabels} modelError={errors.dotSubagentModel}
+          health={dotHealth} onRecheck={onDotRecheck}
+          onDefaultsChange={dotSubagentDefaults => {
+            setFormData(prev => ({ ...prev, dotSubagentDefaults }));
+            setErrors(prev => ({ ...prev, dotSubagentModel: '' }));
+          }}
+          onTriggerChange={label => selector.onCustomLabelChange(DOT_MODEL_ID, label)} />
 
         {modelFields === 'pi' && (
           <PiModelEditor
