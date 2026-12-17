@@ -149,6 +149,8 @@ const ExecutionRuntimeCapability = z.object({
   }),
   agentTypes: z.array(z.string()),
   cliVersion: z.enum(['selectable', 'pinned', 'image']),
+  existingConfigRefusals: z.record(z.string(), z.string()).optional()
+    .describe('By agent type, why the portable existing-config path cannot resolve on this runtime.'),
 });
 
 export const AgentExecutionCapabilitySummary = component('AgentExecutionCapabilitySummary', z.object({

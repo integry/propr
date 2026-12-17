@@ -32,6 +32,8 @@ export interface AgentExecutionRuntimeCapability {
   extensions: { skills: boolean; remoteMcp: boolean; packageMcp: boolean; catalogMcp: boolean };
   agentTypes: readonly AgentType[];
   cliVersion: 'selectable' | 'pinned' | 'image';
+  /** Reasons a provider's portable existing-config path cannot be resolved by this runner. */
+  existingConfigRefusals?: Partial<Record<AgentType, string>>;
 }
 
 /** What goals need from a runtime, for "Unavailable on …" notes. */

@@ -33,6 +33,10 @@ export interface AgentExecutionCapabilitySummary {
     };
     agentTypes: string[];
     cliVersion: "selectable" | "pinned" | "image";
+    /** By agent type, why the portable existing-config path cannot resolve on this runtime. */
+    existingConfigRefusals?: {
+      [key: string]: string;
+    };
   }>;
   agents: {
     id: string;

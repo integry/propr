@@ -1,8 +1,9 @@
 import {
   getManagedAgentConfigPath,
   getAntigravityCompatibilityRoute,
-  isAgentLoginSupported,
+  isAgentLoginSupported, isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
+  type AgentExecutionRuntimeCapability,
   type ReasoningLevel,
 } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
@@ -12,7 +13,61 @@ import {
 } from '../../config/modelDefinitions';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
-export type CredentialSetup = 'login' | 'paste' | 'existing';
+export type CredentialSetup = 'login' | 'paste' | 'existing' | 'custom';
+
+/** A custom remote path names a directory visible to the worker, not a local browser path. */
+export function validCustomConfigPath(input: string): boolean {
+  const path = input.trim();
+  if (!path.startsWith('/') || /[:\r\n\0]/.test(path)) return false;
+  const depth = path.split('/').reduce((count, segment) =>
+    segment === '..' ? Math.max(0, count - 1) : !segment || segment === '.' ? count : count + 1, 0,
+  );
+  return depth > 0;
+}
+
+function requiresExistingConfig(form: AgentFormData, setup: CredentialSetup, editing: boolean): boolean {
+  if (editing) return form.enabled && form.type !== 'pi' && form.type !== 'vibe';
+  return setup === 'existing' && isAgentLoginSupported(form.type);
+}
+
+export function credentialSetupState(
+  form: AgentFormData, runtime: AgentExecutionRuntimeCapability | undefined,
+  { agent, setup, modelsOnly }: { agent: AgentConfig | null; setup: CredentialSetup; modelsOnly?: boolean },
+) {
+  const refusal = runtime?.existingConfigRefusals?.[form.type];
+  // On Edit, login is only explicit once the operator changes to a different managed path.
+  const repairing = agent && setup === 'login' && isManagedAgentConfigPath(form.configPath) && form.configPath !== agent.configPath;
+  const activeSetup = agent && !repairing ? 'existing' : setup;
+  const existingRequired = requiresExistingConfig(form, activeSetup, Boolean(agent));
+  const invalidDefault = !!refusal && existingRequired && form.configPath.trim() === AGENT_DEFAULTS[form.type].configPath;
+  const invalidCustom = activeSetup === 'custom' && !validCustomConfigPath(form.configPath);
+  // A changed type/runtime may make a stock Add choice unavailable. Do not
+  // accept a prior path while the modal resets; custom mode is an explicit choice.
+  const resetRefusedAddSetup = !agent && existingRequired && !!refusal;
+  return {
+    existingConfigRefusal: refusal, activeSetup, resetRefusedAddSetup,
+    invalidExistingConfig: !modelsOnly && (invalidDefault || invalidCustom || resetRefusedAddSetup),
+  };
+}
+
+export function setupNeedsManagedPath(setup: CredentialSetup): boolean {
+  return setup === 'login' || setup === 'paste';
+}
+
+export function setupAfterAgentTypeChange(current: CredentialSetup, type: AgentType): CredentialSetup {
+  if (current === 'custom') return 'login';
+  return current === 'paste' && !supportsPastedAgentCredentials(type) ? 'login' : current;
+}
+
+export function credentialSetupConfigPath(form: AgentFormData, setup: CredentialSetup): string {
+  if (setup === 'custom') return validCustomConfigPath(form.configPath) ? form.configPath : '';
+  if (setupNeedsManagedPath(setup) && isAgentLoginSupported(form.type)) return getManagedAgentConfigPath(form.id!, form.type);
+  return AGENT_DEFAULTS[form.type].configPath;
+}
+
+export function applyCredentialSetup(form: AgentFormData, setup: CredentialSetup): AgentFormData {
+  return setup === 'custom' ? { ...form, configPath: form.configPath.trim() } : form;
+}
 
 /** The pasted-credential section shows on every edit and on a new agent set up by pasting. */
 export function showsPastedCredentials(type: AgentType, isEditing: boolean, credentialSetup: CredentialSetup): boolean {
@@ -112,14 +167,8 @@ export function createNewAgentFormData(): AgentFormData {
   };
 }
 
-export function shouldLoginAfterSave(
-  isEditing: boolean,
-  credentialSetup: CredentialSetup,
-  type: AgentType,
-): boolean {
-  return !isEditing
-    && credentialSetup === 'login'
-    && isAgentLoginSupported(type);
+export function shouldLoginAfterSave(credentialSetup: CredentialSetup, type: AgentType): boolean {
+  return credentialSetup === 'login' && isAgentLoginSupported(type);
 }
 
 export function getAgentSubmitLabel(
@@ -129,8 +178,7 @@ export function getAgentSubmitLabel(
   type: AgentType,
 ): string {
   if (saving) return 'Saving…';
-  if (isEditing) return 'Save Changes';
-  return shouldLoginAfterSave(false, credentialSetup, type)
-    ? 'Add Agent & Log In'
-    : 'Add Agent';
+  const login = shouldLoginAfterSave(credentialSetup, type);
+  if (isEditing) return login ? 'Save & Log In' : 'Save Changes';
+  return login ? 'Add Agent & Log In' : 'Add Agent';
 }

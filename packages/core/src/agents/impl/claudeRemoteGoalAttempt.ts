@@ -1,6 +1,7 @@
 import logger from '../../utils/logger.js';
 import { prepareAgentGitAccess } from '../agentGitAccess.js';
-import { resolveConfigPath, type ClaudeRuntimeReasoningLevel } from '../../config/configManager.js';
+import { resolveAgentLaunchConfigPath } from '../../config/agentConfigPaths.js';
+import type { ClaudeRuntimeReasoningLevel } from '../../config/configManager.js';
 import { verifyWorktreePostExecution } from '../../claude/claudeHelpers.js';
 import { GoalSessionStateError, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
 import type { AgentConfig, AgentExecutionResult, AgentTaskOptions } from '../types.js';
@@ -48,7 +49,7 @@ export async function runClaudeRemoteGoalAttempt(options: AgentTaskOptions, atte
     try {
         response = await executeClaudeRemoteGoal({ ...options, resumeSessionId: attempt.resumable ? sessionId : undefined }, {
             step: {
-                config, storeDir: prepareClaudeGoalSessionStore(resolveConfigPath(config.configPath)), layout: claudeGoalSessionLayout(sessionId),
+                config, storeDir: prepareClaudeGoalSessionStore(resolveAgentLaunchConfigPath(config)), layout: claudeGoalSessionLayout(sessionId),
                 runOptions: { agentAlias: config.alias, diagnostics, timeout: attempt.timeoutMs, model, cwd: worktreePath, worktreePath, taskId },
             },
             buildRunSpec, sessionId, transcriptPath: attempt.transcriptPath, model, timeoutMs: attempt.timeoutMs, questions, runtime: config.runtime,

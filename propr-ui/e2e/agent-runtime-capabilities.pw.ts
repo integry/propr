@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, runtimeLabel, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { AGENT_DEFAULTS, AGENT_MODELS, AGENT_TYPES, getManagedAgentConfigPath, runtimeLabel, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
 import { mkdir } from 'node:fs/promises';
 import { capture, installSettingsFixture } from './settings-layout.fixture';
 import { attention, dashboardResponses, fixture as dashboardFixture, running } from './dashboard-sections.fixture';
@@ -285,4 +285,107 @@ test('Sprites limits the CLI picker and Docker displays no runtime restrictions 
   await expect(page.getByRole('combobox', { name: 'CLI Version' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeEnabled();
   await capture(page, 'docker-cli-version', page.getByRole('combobox', { name: 'CLI Version' }));
+});
+
+const openCodeRefusal = 'ProPR cannot access the default OpenCode config from the worker on Sprites. Use a ProPR-managed OpenCode login.';
+
+for (const mapped of [false, true]) {
+  test(`Sprites OpenCode add existing-config option is ${mapped ? 'available when worker-mapped' : 'disabled when unmapped'}`, async ({ page }) => {
+    await installSettingsFixture(page);
+    await runtimeFixture(page, { ...sprites, existingConfigRefusals: mapped ? {} : { opencode: openCodeRefusal } });
+    await page.route('**/api/config/agents', route => route.fulfill({ json: { agents: [] } }));
+    await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+    await page.goto('/ai-agents');
+    await page.getByRole('button', { name: 'Add first agent' }).click();
+    const modal = page.getByRole('dialog', { name: 'Add new agent' });
+    await expect(modal.getByLabel('Agent runtime')).toBeVisible();
+    await modal.getByRole('button', { name: 'OpenCode', exact: true }).click();
+    const existing = modal.getByRole('button', { name: 'Use existing config' });
+    if (mapped) {
+      await expect(existing).toBeEnabled();
+      await existing.click();
+      await expect(modal.getByLabel('Config path')).toHaveValue(AGENT_DEFAULTS.opencode.configPath);
+    } else {
+      await expect(existing).toBeDisabled();
+      await expect(modal.getByText(openCodeRefusal)).toBeVisible();
+      await expect(modal.getByRole('button', { name: 'Add Agent & Log In' })).toBeEnabled();
+    }
+  });
+}
+
+test('Sprites shows an unmapped OpenCode agent as unavailable and can switch it to managed login on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installSettingsFixture(page);
+  await runtimeFixture(page, { ...sprites, existingConfigRefusals: { opencode: openCodeRefusal } });
+  const openCode = {
+    ...agent, id: 'existing-opencode', type: 'opencode', alias: 'opencode',
+    configPath: AGENT_DEFAULTS.opencode.configPath, supportedModels: AGENT_DEFAULTS.opencode.defaultModels,
+    defaultModel: AGENT_DEFAULTS.opencode.defaultModels[0],
+  };
+  let savedPath: string | undefined;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') savedPath = route.request().postDataJSON().agents[0].configPath;
+    return route.fulfill({ json: { agents: [{ ...openCode, configPath: savedPath ?? openCode.configPath }] } });
+  });
+  await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+  await page.route('**/api/agents/existing-opencode/health**', route => route.fulfill({ json: {
+    agentId: openCode.id, status: 'error', errorCode: 'runtime_unavailable', error: openCodeRefusal,
+  } }));
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  const unavailable = page.getByRole('alert').filter({ hasText: openCodeRefusal });
+  await expect(unavailable).toContainText('Agent runtime unavailable');
+  await page.getByRole('button', { name: 'More actions for opencode' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Edit agent' });
+  await expect(dialog.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Use managed login' }).click();
+  await expect(dialog.getByLabel('Config path')).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Save & Log In' }).click();
+  await expect(page.getByRole('dialog', { name: 'Log in to opencode' })).toBeVisible();
+  expect(savedPath).toBe(getManagedAgentConfigPath(openCode.id, 'opencode'));
+});
+
+const vibeConfigHelp = 'ProPR cannot access the default Vibe config from the worker on Sprites. If a Mistral API key is not already configured, add one in the agent settings or choose a Vibe config directory the worker can read.';
+
+test('Sprites Vibe Add and Edit offer an API key or worker config, never managed login', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installSettingsFixture(page);
+  await runtimeFixture(page, { ...sprites, existingConfigRefusals: { vibe: vibeConfigHelp } });
+  const vibe = {
+    ...agent, id: 'existing-vibe', type: 'vibe', alias: 'vibe',
+    configPath: AGENT_DEFAULTS.vibe.configPath, supportedModels: AGENT_DEFAULTS.vibe.defaultModels,
+    defaultModel: AGENT_DEFAULTS.vibe.defaultModels[0],
+  };
+  let saved: { configPath: string; envVars?: Record<string, string> } | undefined;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') saved = route.request().postDataJSON().agents.at(-1);
+    return route.fulfill({ json: { agents: [vibe] } });
+  });
+  await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+  await page.route('**/api/agents/existing-vibe/health**', route => route.fulfill({ json: {
+    agentId: vibe.id, status: 'error', errorCode: 'auth_required', error: vibeConfigHelp,
+  } }));
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions for vibe' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
+  const edit = page.getByRole('dialog', { name: 'Edit agent' });
+  await expect(edit.getByText(vibeConfigHelp)).toBeVisible();
+  await expect(edit.getByRole('button', { name: /managed login|save & log in/i })).toHaveCount(0);
+  await expect(edit.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+  await edit.getByLabel('Config path').fill('/fixture/mapped-vibe');
+  await expect(edit.getByText(vibeConfigHelp)).toHaveCount(0);
+  await edit.getByRole('button', { name: 'Close agent configuration' }).click();
+
+  await page.getByRole('button', { name: '+ Add', exact: true }).click();
+  const add = page.getByRole('dialog', { name: 'Add new agent' });
+  await add.getByRole('button', { name: 'vibe', exact: true }).click();
+  await expect(add.getByText(vibeConfigHelp)).toBeVisible();
+  await expect(add.getByRole('button', { name: /log in/i })).toHaveCount(0);
+  await add.getByLabel('ID / Alias').fill('vibe-key-test');
+  await add.getByLabel('Mistral API Key').fill('synthetic-browser-key');
+  await add.getByRole('button', { name: 'Add Agent', exact: true }).click();
+  await expect.poll(() => saved?.configPath).toBe(AGENT_DEFAULTS.vibe.configPath);
+  expect(saved?.envVars?.MISTRAL_API_KEY).toBe('synthetic-browser-key');
 });
