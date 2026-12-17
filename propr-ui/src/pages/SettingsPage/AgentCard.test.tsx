@@ -32,6 +32,23 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
+  it('does not show local image preparation for Dot even with a stale API status', () => {
+    const dot: AgentConfig = {
+      ...agent, id: 'dot-1', alias: 'my-dot-worker', type: 'dot',
+      supportedModels: ['dot-gpt-6.3-astra'], defaultModel: 'dot-gpt-6.3-astra',
+    };
+    renderCard({
+      agent: dot,
+      health: { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' },
+      cliVersionState: {
+        agentId: dot.id, alias: dot.alias, type: 'dot', status: 'preparing',
+        configuredVersion: null, effectiveVersion: null,
+      },
+    });
+    expect(screen.getByText('Dot worker setup', { exact: true })).toBeVisible();
+    expect(screen.queryByTestId('agent-cli-version-status')).not.toBeInTheDocument();
+  });
+
   it('folds the legacy Pi GPT-6.2 Astra preset below Pi GPT-6.3 Astra', () => {
     const astra63 = 'pi-openai-codex/gpt-6.3-astra';
     const astra62 = 'pi-openai-codex/gpt-6.2-astra';
