@@ -314,14 +314,16 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     // parent's slot back: the reply names it, and it is removed and released here.
     const release = async (owner: string, removalConfirmed = true) => {
         let reply = await call('release', owner, removalConfirmed ? 'removed' : '');
-        if (reply) await writeDetail(owner);
+        const released = Boolean(reply);
+        if (released) await writeDetail(owner);
         while (Array.isArray(reply)) {
             const [, parentToken, parentId, parentAlias, parentRunner] = reply as [number, string, string, string, string];
-            if (!await removeOn(parentRunner, parentId)) return;
+            if (!await removeOn(parentRunner, parentId)) return released;
             reply = await call('release', parentToken, 'removed');
             if (reply) await writeDetail(parentToken);
             if (parentAlias) wake(parentAlias);
         }
+        return released;
     };
     const checkCancelled = async () => {
         checkAdmissionAbort(signal);
@@ -369,16 +371,17 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             if (coordinationError) throw coordinationError;
             // Fenced nested executions are released before the parent they are charged under;
             // one on a runner this process cannot reach keeps the parent charged for recovery.
+            let released = false;
             if (acquired && !draining) {
                 for (let i = 0; i < nestedHolders.length; i += 3) if (!unreachable.has(nestedHolders[i])) await release(nestedHolders[i]);
-                if (!unreachable.size) await release(token, !id || !callerRemoves || removalConfirmed);
+                if (!unreachable.size) released = await release(token, !id || !callerRemoves || removalConfirmed);
             }
             await client.zrem(waiting, token);
-            // A draining parent stays a holder: its detail stays with it until its release.
-            if (!draining) await writeDetail(token);
+            // Retained holders keep their detail until actual removal releases them.
+            if (!acquired) await writeDetail(token);
             if (draining) logger.info({ instance: config.instance, containerId: id, ...log }, 'Physical agent finished; its reservation stays charged until its nested executions end');
             // Released capacity goes to the oldest job deferred for this alias.
-            else if (acquired && ceiling) wake(alias);
+            else if (released && ceiling) wake(alias);
         } finally { ownedClient?.disconnect(); }
     };
     const renew = () => {

@@ -101,11 +101,6 @@ if op == 'acquire' then
   -- Each runner's own identity (a Docker daemon, a Sprites organization) is
   -- fenced separately, so runners on different daemons share one ledger.
   if #candidates == 0 or candidates[1].id == '' then return redis.error_reply('Agent admission requires a runner id') end
-  for index,c in ipairs(candidates) do
-    local runnerIdentity = redis.call('HGET', KEYS[4], c.id)
-    if not runnerIdentity then return reply(-2, index) end
-    if runnerIdentity ~= c.identity then return redis.error_reply('Agent admission runner identity mismatch for runner ' .. c.id .. '; drain that runner before reconfiguration') end
-  end
   -- ARGV[6] is the direct agent alias ('' when unattributed) and ARGV[7] its
   -- ceiling ('' when none). Holders without an alias (written before alias
   -- support, or exempt launches) count toward the global limit only.
@@ -137,6 +132,12 @@ if op == 'acquire' then
     if alias ~= '' and r.alias == alias and not r.shared then same = same + 1 end
     if r.runner and not r.runnerShared then onRunner[r.runner] = (onRunner[r.runner] or 0) + 1 end
   end
+  for index,c in ipairs(candidates) do
+    local runnerIdentity = redis.call('HGET', KEYS[4], c.id)
+    -- Do not try to contact a revoked physical runner to register another alias.
+    if not runnerIdentity and not quarantinedRunner[c.identity] then return reply(-2, index) end
+    if runnerIdentity and runnerIdentity ~= c.identity then return redis.error_reply('Agent admission runner identity mismatch for runner ' .. c.id .. '; drain that runner before reconfiguration') end
+  end
   local function used(c)
     local n = onRunner[c.id] or 0
     if c.usage then n = n + redis.call('ZCARD', c.usage) end
@@ -156,11 +157,12 @@ if op == 'acquire' then
     elseif ceiling and same >= ceiling then return reply(7) end
     -- Same runner: charged under the parent's runner slot. Another runner: its limit applies, refused at once.
     for index,c in ipairs(candidates) do
-      if quarantinedRunner[c.identity] then quarantinedCandidate = true
-      elseif parent.runner == c.id then record.runnerShared = true; result = 10; chosen = index; break
-      elseif not c.limit or used(c) < c.limit then result = 4; chosen = index; break end
+      if not quarantinedRunner[c.identity] then
+        if parent.runner == c.id then record.runnerShared = true; result = 10; chosen = index; break end
+        if not c.limit or used(c) < c.limit then result = 4; chosen = index; break end
+      end
     end
-    if not chosen then return reply(quarantinedCandidate and 0 or 9) end
+    if not chosen then return reply(9) end
   else
     if top >= tonumber(ARGV[5]) then return reply(2) end
     if ceiling and same >= ceiling then return reply(3) end

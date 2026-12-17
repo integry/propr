@@ -241,15 +241,17 @@ can be reattached. Keep the runner's grace no longer than the worker's.
 - **Revocation fence.** Revoking a runner fences every holder on it at once.
 - **What a fence does.** A fenced holder's next renew fails, so its worker
   stops the run. Recovery then removes the execution through the runner's own
-  hook (`removeExecution`, then `confirmExecutionGone`) before the slot is
-  released. A holder whose runner cannot be reached stays `recovering`, and
-  new admissions wait with reason `recovering`. They are not admitted on a
-  guess.
+  hook (`removeExecution`) before the slot is released. An unreachable holder
+  normally blocks new starts until recovery works. A standalone attached
+  holder of a permanently revoked enrolled runner can instead be quarantined:
+  its capacity remains charged, while healthy runners can use spare capacity.
 
-Together, these mean a run past its grace window fails on the instance with a
-transport error. The runner removes the container once its lease lapses, and
-the slot is freed only after that removal is confirmed or the lease has
-lapsed.
+A run past its grace window fails on the instance with a transport error. A
+live owner can still finish an ordinary disconnect after the lease grace
+period, but that is not removal proof. When revocation has fenced the holder
+in Redis, an ordinary lease estimate cannot release its quarantine. Recovery
+after a worker crash has no owner estimate and requires evidence that the run
+is gone before releasing its charge.
 
 ## Trust
 

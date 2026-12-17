@@ -47,8 +47,8 @@ export interface RemoteExecutionRecord {
     mayExist: boolean;
     /** The runner confirmed the run removed (or reported it reaped, or does not hold it). */
     removed: boolean;
+    /** Local estimate for ordinary disconnect handling, never proof of removal. */
     leaseExpiresAt: number;
-    /** Local time by which the runner's lease has surely lapsed without a renewal. */
     settled: boolean;
 }
 
@@ -435,7 +435,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 record.removed = true;
             } catch (error) {
                 logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run removal could not be confirmed');
-
             }
         }
         connection.unregister(runId);

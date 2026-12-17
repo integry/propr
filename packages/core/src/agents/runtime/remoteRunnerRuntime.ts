@@ -21,8 +21,9 @@
  *   list digest (see `remote/remoteRunnerImage.ts`). CLI versions other than
  *   the image's own are refused.
  * - Restricted networking: available only after the runner reports a successful enrolment probe.
- * - Admission: dispatch boundary; an execution is removed only once the runner
- *   confirms it; a lease lapse lets the runner attempt reaping, not free capacity.
+ * - Admission: dispatch boundary; genuine removal is confirmed by the runner.
+ *   A live owner keeps the ordinary disconnect estimate, but it never clears
+ *   a quarantined revoked run; a lost owner has no lease estimate to use.
  *   While the connection is lost the runner keeps its runs for its own grace
  *   window, so the runner's grace (`propr runner run --grace-seconds`) must not exceed
  *   this runtime's (`PROPR_REMOTE_RUNNER_GRACE_MS`, both 3 minutes by default).

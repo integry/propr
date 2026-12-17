@@ -746,8 +746,13 @@ test('an already recovering revoked remote holder stays charged but healthy capa
     assert.equal(await deniedPhysical.reason, 'recovering', 'a second definition cannot put work on the same machine');
     deniedPhysical.cancel(); await assert.rejects(deniedPhysical.admission, /cancelled/);
 
-    const healthy = (await admitRemote({ id: 'healthy' }, alternate.hooks, { config, agentAlias: 'other', runners }))!;
-    assert.equal(healthy.runner, 'healthy');
+    const healthy = (await admitRemote({ id: 'dead-secondary' }, remote.hooks, { config, agentAlias: 'other', runners,
+        candidates: [
+            { runner: { id: 'dead-secondary' }, hooks: remote.hooks },
+            { runner: { id: 'healthy' }, hooks: alternate.hooks },
+        ],
+    }))!;
+    assert.equal(healthy.runner, 'healthy', 'placement skips the unregistered alias of the revoked runner');
     assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
     assert.ok(remote.alive.has('synthetic-orphan'), 'no expiry, revocation, or attempt on another runner removed the orphan');
     assert.deepEqual(remote.removed, []);
@@ -764,8 +769,8 @@ test('revoked work occupying the full global limit is not treated as spare capac
     const config = { instance: 'revoked-orphan-full', limit: 1 };
     const active = (await admitRemote({ id: 'dead-full' }, remote.hooks, { config }))!;
     await active.attach('synthetic-full-orphan');
-    active.abandon();
     await fenceAgentRunnerHolders('dead-full', { enrolled: true, client: redis, config });
+    await active.finish(false); // The live owner has an ordinary lease estimate, not proof.
     const waiting = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-full' }, healthy.hooks, { config, signal, onWaiting, pollMs: 10 }));
     assert.equal(await waiting.reason, 'global_limit');
     waiting.cancel(); await assert.rejects(waiting.admission, /cancelled/);
