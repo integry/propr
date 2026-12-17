@@ -168,7 +168,7 @@ export function createAgentHealthCheck(dependencies: {
           error: redactSecrets(error instanceof Error ? error.message : 'Agent check failed.').slice(0, 2000) };
       }
     }
-    const credentialProblem = await dependencies.remoteCredentialProblem?.(config);
+    const credentialProblem = await dependencies.remoteCredentialProblem?.({ ...config, runtime: readiness.runtime });
     if (credentialProblem) return { ...base, ...detail, status: 'error', errorCode: 'auth_required', error: credentialProblem };
     return { ...base, ...detail, status: 'ready', ...(model ? { model } : {}) };
   }

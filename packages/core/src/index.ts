@@ -690,6 +690,8 @@ export { getDotWorkerSetupSnapshot, getDotWorkerSetupStatus, hasConfiguredDotWor
 export { isStockDotAgent, omitUnmodifiedStockDotAgent, planStockDotAgentSave, STOCK_DOT_AGENT_ID, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './config/stockDotAgent.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
+export { resolveVibeExecutionConfigPath } from './config/agentConfigPaths.js';
+
 // Agent version management
 export * from './agents/version/index.js';
 export { effectiveAgentBaseImage } from './agents/managedAgentPin.js';

@@ -11,7 +11,8 @@ import logger from '../../../utils/logger.js';
 import type { AgentConfig, AgentToolPolicy } from '../../types.js';
 import { claudeToolPolicyArgs } from '../../agentToolPolicy.js';
 import { agentContainerNetwork } from '../../agentContainerNetwork.js';
-import { resolveConfigPath, type ClaudeRuntimeReasoningLevel } from '../../../config/configManager.js';
+import { resolveAgentLaunchConfigPath } from '../../../config/agentConfigPaths.js';
+import type { ClaudeRuntimeReasoningLevel } from '../../../config/configManager.js';
 import { applyAgentRunLaunchWrapper } from '../../../claude/docker/repoSetupWrapper.js';
 import { addClaudeConfigSeed } from '../../../claude/docker/claudeConfigSeed.js';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../../runtime/agentRunSpec.js';
@@ -253,7 +254,7 @@ export function buildClaudeRunSpec(
         taskId, executionType, reasoningLevel, readOnlyWorkspace = false, repositoryInspection = false,
         executionMode = 'task', resumeSessionId, sessionId, toolPolicy, remoteGoalSession,
     } = params;
-    const configPath = resolveConfigPath(config.configPath);
+    const configPath = resolveAgentLaunchConfigPath(config);
     const goalSessionId = resumeSessionId ?? sessionId;
     if (remoteGoalSession && !goalSessionId) throw new Error('A remote Claude goal step needs its session ID');
     if (repositoryInspection && !readOnlyWorkspace) {

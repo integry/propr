@@ -12365,6 +12365,13 @@ components:
                   - selectable
                   - pinned
                   - image
+              existingConfigRefusals:
+                description: By agent type, why the portable existing-config path cannot resolve on this runtime.
+                type: object
+                propertyNames:
+                  type: string
+                additionalProperties:
+                  type: string
             required:
               - runtime
               - bindMounts

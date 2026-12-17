@@ -2,8 +2,7 @@ import { buildAgentGitCredentialArgs, buildAgentGitMountArgs } from '../agentGit
 import fs from 'fs';
 import { currentOpenCodeModel, isManagedAgentConfigPath } from '@propr/shared';
 import logger from '../../utils/logger.js';
-import { inferOpenCodeDataPath } from '../../config/agentConfigPaths.js';
-import { resolveConfigPath } from '../../config/configManager.js';
+import { inferOpenCodeDataPath, resolveAgentLaunchConfigPath } from '../../config/agentConfigPaths.js';
 import { applyAgentRunLaunchWrapper } from '../../claude/docker/repoSetupWrapper.js';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../runtime/agentRunSpec.js';
 import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
@@ -106,7 +105,7 @@ export function buildOpenCodePrompt(options: BuildOpenCodePromptOptions): string
 export function buildOpenCodeRunSpec(params: OpenCodeDockerArgsParams): AgentRunSpec {
     const { config, worktreePath, githubToken, modelName, issueNumber, taskId, executionType, readOnlyWorkspace, repositoryInspection = false, dataPath, ensureConfigPath = ensureDirectory, toolPolicy } = params;
     assertRepositoryInspectionMode(repositoryInspection, readOnlyWorkspace);
-    const configPath = params.configPath || resolveConfigPath(config.configPath);
+    const configPath = params.configPath || resolveAgentLaunchConfigPath(config);
     const managedCredentials = isManagedAgentConfigPath(config.configPath);
     ensureConfigPath(configPath);
     const dataMount = resolveOpenCodeDataMount(configPath, config.envVars, dataPath, managedCredentials);

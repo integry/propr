@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
-import { closeConnection, shutdownQueue, type AgentConfig } from '@propr/core';
+import { checkRemoteRuntimeReadiness, closeConnection, shutdownQueue, type AgentConfig } from '@propr/core';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import { remoteCredentialProblem } from '../services/agentCredentialStore.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
@@ -13,7 +13,7 @@ import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
 
 after(async () => { await shutdownQueue(); await closeConnection(); });
 
-const ENV_NAMES = ['PROPR_MANAGED_CREDENTIALS_DIR', 'VIBE_CONFIG_PATH', 'MISTRAL_API_KEY', 'HOME'] as const;
+const ENV_NAMES = ['PROPR_MANAGED_CREDENTIALS_DIR', 'VIBE_CONFIG_PATH', 'HOST_VIBE_DIR', 'PROPR_CONTAINERIZED', 'MISTRAL_API_KEY', 'HOME'] as const;
 let root: string;
 let saved: Partial<Record<(typeof ENV_NAMES)[number], string>>;
 
@@ -22,6 +22,7 @@ beforeEach(() => {
   saved = Object.fromEntries(ENV_NAMES.map(name => [name, process.env[name]]));
   process.env.PROPR_MANAGED_CREDENTIALS_DIR = path.join(root, 'managed');
   delete process.env.VIBE_CONFIG_PATH;
+  delete process.env.HOST_VIBE_DIR;
   delete process.env.MISTRAL_API_KEY;
 });
 
@@ -130,4 +131,40 @@ describe('remote health check with file-based credentials', () => {
     fs.rmSync(path.join(dir, '.env'));
     assert.equal((await check('vibe-1', true))?.errorCode, 'auth_required');
   });
+});
+
+test('remote Vibe health explains an inaccessible default and is ready with any valid key or mapped store', async () => {
+  process.env.PROPR_CONTAINERIZED = '1';
+  let config = vibe('~/.vibe');
+  let settings: Record<string, unknown> = {};
+  const neverDocker = async () => { throw new Error('Docker must not be used for a remote agent'); };
+  const check = createAgentHealthCheck({
+    loadAgents: async () => [config],
+    createAgent: () => ({ analyze: neverDocker }) as never,
+    imageExists: neverDocker,
+    prepareImage: neverDocker,
+    // Use the effective runtime here as production does when the instance default
+    // is Sprites, even though no runtime override is saved on the agent.
+    remoteReadiness: current => checkRemoteRuntimeReadiness(current, 'sprites', {
+      PROPR_CONTAINERIZED: '1', PROPR_SPRITES_TOKEN: 'synthetic-sprites-token',
+    }, { listSprites: async () => [] }),
+    remoteCredentialProblem: current => remoteCredentialProblem(current, { loadSettings: async () => settings }),
+  });
+  const result = await check(config.id, true);
+  assert.equal(result?.status, 'error');
+  assert.equal(result?.errorCode, 'auth_required');
+  assert.match(result?.error ?? '', /Sprites.*Mistral API key.*directory the worker can read/);
+  assert.doesNotMatch(result?.error ?? '', /HOST_VIBE_DIR|managed .*login/);
+  config = { ...config, envVars: { MISTRAL_API_KEY: 'synthetic-agent-key' } };
+  assert.equal((await check(config.id, true))?.status, 'ready');
+  config = { ...config, envVars: undefined };
+  process.env.MISTRAL_API_KEY = 'synthetic-process-key';
+  assert.equal((await check(config.id, true))?.status, 'ready');
+  delete process.env.MISTRAL_API_KEY;
+  settings = { mistral_api_key: 'synthetic-settings-key' };
+  assert.equal((await check(config.id, true))?.status, 'ready');
+  settings = {};
+  process.env.VIBE_CONFIG_PATH = path.join(root, 'mapped-vibe');
+  write(process.env.VIBE_CONFIG_PATH, '.env', 'MISTRAL_API_KEY=synthetic-mapped-key\n');
+  assert.equal((await check(config.id, true))?.status, 'ready');
 });
