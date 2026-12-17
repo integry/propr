@@ -17,6 +17,26 @@ async function request(sprite: Sprite, path: string, signal: AbortSignal, body?:
     return response;
 }
 
+const SPRITES_1_ON_2 = 'This Sprite was created on Sprites 2, but Agent runtime settings select Sprites 1. '
+    + 'Choose Sprites 2 in Settings → Maintenance → Agent runtime, or set your Fly organization’s default for new Sprites back to Sprites 1';
+
+/**
+ * With Sprites 1 selected, refuse a Sprite the organization created on Sprites 2 before any
+ * setup runs on it (v1 provisioning would otherwise fail late on a v1-only call). Only an
+ * explicit `sprites_2` backend counts: a failed or unversioned read keeps the Sprites 1 behaviour.
+ */
+export async function refuseSprites2(sprite: Sprite, signal: AbortSignal) {
+    let backend: unknown;
+    try {
+        const response = await request(sprite, '', signal);
+        backend = (await response.json().catch(() => null) as { backend?: unknown } | null)?.backend;
+    } catch {
+        signal.throwIfAborted();
+        return;
+    }
+    if (backend === 'sprites_2') throw new Error(SPRITES_1_ON_2);
+}
+
 export async function verifySprites2(sprite: Sprite, signal: AbortSignal) {
     const response = await request(sprite, '', signal);
     const data = await response.json().catch(() => null) as { backend?: string; name?: string } | null;

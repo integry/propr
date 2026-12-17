@@ -159,6 +159,16 @@ test('v2 restricted clone reads binary results, cold restores before reuse and n
     await second.release!();
 });
 
+test('Sprites 1 selected refuses a Sprite created on Sprites 2 before setup, with what to change', async t => {
+    const { client, runtime, responses, calls } = fixture(t, async () => 1);
+    responses.backend = 'sprites_2';
+    await assert.rejects(runtime.start(spec).wait(), (error: Error) =>
+        /created on Sprites 2, but Agent runtime settings select Sprites 1/.test(error.message) && !error.message.includes(token));
+    assert.deepEqual(client.deleted, [client.created[0].name]);
+    assert.equal(client.created[0].launches.length, 0);
+    assert.deepEqual(calls, []);
+});
+
 for (const [step, response] of [
     ['backend', 'sprites_1'], ['checkpoint', '{"type":"info"}'], ['checkpoint', '{"type":"info","data":"  ID: v5"}\n{"type":"complete"}'],
     ['checkpoint', '{"type":"info","data":"  ID: v1"}\n{'], ['checkpoint', '{"type":"info","data":"  ID: v1"}'],

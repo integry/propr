@@ -753,7 +753,7 @@ for (const login of [false, true]) {
             t.mock.method(globalThis, 'fetch', async (url: string) => {
                 if (url.endsWith('/checkpoint')) return new Response('{"type":"info","data":"  ID: v1"}\n{"type":"complete","data":"checkpoint created"}\n');
                 if (url.endsWith('/restore')) return Response.json({ type: 'complete' });
-                return Response.json({ name: provider.created[0].name, backend: 'sprites_2' });
+                return Response.json({ name: provider.created[0].name, backend: version === 2 ? 'sprites_2' : 'sprites_1' });
             });
             const pool = new SpritePool(provider, inventory);
             t.after(() => pool.close());

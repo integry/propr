@@ -15,7 +15,7 @@ import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIn
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
 import { createCleanCheckpoint, restoreCleanCheckpoint } from './spritesCheckpoint.js';
-import { privateDirectoryV2, stopV2, verifySprites2 } from './spritesV2.js';
+import { privateDirectoryV2, refuseSprites2, stopV2, verifySprites2 } from './spritesV2.js';
 import { loadSpriteVersion, type SpriteVersion } from './spritesVersion.js';
 import { reportSpriteSetupOutput } from './spritesSetupOutput.js';
 
@@ -89,7 +89,7 @@ export class SpritePool {
         logger.info({ sprite: sprite.name }, 'Worker created Sprite');
         try {
             const step = <T>(operation: () => Promise<T>) => startupStep(signal, operation);
-            if (version === 2) await step(() => verifySprites2(sprite, signal));
+            await step(() => version === 2 ? verifySprites2(sprite, signal) : refuseSprites2(sprite, signal));
             const fs = sprite.filesystem();
             const dir = '/var/tmp/propr-setup';
             await step(() => version === 2 ? privateDirectoryV2(sprite, dir, signal) : fs.mkdir(dir, { mode: 0o700 }));
