@@ -398,6 +398,7 @@ COPY packages/cli/src/runner/attach.ts \
 COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/
 COPY packages/shared/src/agentRunDocker.ts \
     packages/shared/src/agentRunners.ts \
+    packages/shared/src/claudeCodeConnectors.ts \
     packages/shared/src/computeUsageParsers.ts \
     packages/shared/src/egressAllowlist.ts \
     packages/shared/src/egressBridge.ts \

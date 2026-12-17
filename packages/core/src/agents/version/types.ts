@@ -78,6 +78,7 @@ export const AGENT_BUNDLE_CONTENT_FILES = [
     'packages/cli/src/utils/positiveInteger.ts',
     'packages/shared/src/agentRunDocker.ts',
     'packages/shared/src/agentRunners.ts',
+    'packages/shared/src/claudeCodeConnectors.ts',
     'packages/shared/src/computeUsageParsers.ts',
     'packages/shared/src/egressAllowlist.ts',
     'packages/shared/src/egressBridge.ts',

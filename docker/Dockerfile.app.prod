@@ -219,6 +219,7 @@ COPY packages/cli/src/runner/transientSpool.ts ./packages/cli/src/runner/transie
 COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/positiveInteger.ts
 COPY packages/shared/src/agentRunDocker.ts ./packages/shared/src/agentRunDocker.ts
 COPY packages/shared/src/agentRunners.ts ./packages/shared/src/agentRunners.ts
+COPY packages/shared/src/claudeCodeConnectors.ts ./packages/shared/src/claudeCodeConnectors.ts
 COPY packages/shared/src/computeUsageParsers.ts ./packages/shared/src/computeUsageParsers.ts
 COPY packages/shared/src/egressAllowlist.ts ./packages/shared/src/egressAllowlist.ts
 COPY packages/shared/src/egressBridge.ts ./packages/shared/src/egressBridge.ts
