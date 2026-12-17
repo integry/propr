@@ -61,14 +61,11 @@ function CredentialSetupChoices({
         ))}
       </div>
       {existingConfigRefusal && <p id={refusalId} className="mt-1.5 text-xs text-slate-600">{existingConfigRefusal}</p>}
-      {(existingConfigRefusal || customPath || credentialSetup === 'api-key') && (
-        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+      {(existingConfigRefusal || customPath) && (
+        <div className="mt-2">
           <button type="button" aria-pressed={customPath}
             className="text-sm font-medium text-primary-700 underline"
             onClick={() => onCredentialSetupChange('custom')}>Use a custom config path</button>
-          {type === 'pi' && <button type="button" aria-pressed={credentialSetup === 'api-key'}
-            className="text-sm font-medium text-primary-700 underline"
-            onClick={() => onCredentialSetupChange('api-key')}>Use an API key</button>}
         </div>
       )}
       {credentialSetup === 'login' && (

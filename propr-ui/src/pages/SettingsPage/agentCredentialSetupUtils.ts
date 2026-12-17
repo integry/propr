@@ -1,6 +1,6 @@
 import {
   getManagedAgentConfigPath,
-  getAntigravityCompatibilityRoute, PI_PROVIDERS,
+  getAntigravityCompatibilityRoute,
   isAgentLoginSupported, isManagedAgentConfigPath,
   supportsPastedAgentCredentials,
   type AgentExecutionRuntimeCapability,
@@ -13,12 +13,7 @@ import {
 } from '../../config/modelDefinitions';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
-export type CredentialSetup = 'login' | 'paste' | 'existing' | 'custom' | 'api-key';
-export type PiApiKeyDraft = { name: string; value: string };
-
-function usablePiApiKey(key: PiApiKeyDraft | undefined): key is PiApiKeyDraft {
-  return Boolean(key?.value.trim()) && PI_PROVIDERS.some(provider => provider.apiKeyEnv === key?.name);
-}
+export type CredentialSetup = 'login' | 'paste' | 'existing' | 'custom';
 
 /** A custom remote path names a directory visible to the worker, not a local browser path. */
 export function validCustomConfigPath(input: string): boolean {
@@ -37,7 +32,7 @@ function requiresExistingConfig(form: AgentFormData, setup: CredentialSetup, edi
 
 export function credentialSetupState(
   form: AgentFormData, runtime: AgentExecutionRuntimeCapability | undefined,
-  { agent, setup, modelsOnly, key }: { agent: AgentConfig | null; setup: CredentialSetup; modelsOnly?: boolean; key?: PiApiKeyDraft },
+  { agent, setup, modelsOnly }: { agent: AgentConfig | null; setup: CredentialSetup; modelsOnly?: boolean },
 ) {
   const refusal = runtime?.existingConfigRefusals?.[form.type];
   // On Edit, login is only explicit once the operator changes to a different managed path.
@@ -46,20 +41,21 @@ export function credentialSetupState(
   const existingRequired = requiresExistingConfig(form, activeSetup, Boolean(agent));
   const invalidDefault = !!refusal && existingRequired && form.configPath.trim() === AGENT_DEFAULTS[form.type].configPath;
   const invalidCustom = activeSetup === 'custom' && !validCustomConfigPath(form.configPath);
-  const piKeySetup = !agent && form.type === 'pi' && activeSetup === 'api-key';
+  // A changed type/runtime may make a stock Add choice unavailable. Do not
+  // accept a prior path while the modal resets; custom mode is an explicit choice.
+  const resetRefusedAddSetup = !agent && existingRequired && !!refusal;
   return {
-    existingConfigRefusal: refusal, activeSetup, piKeySetup,
-    invalidExistingConfig: !modelsOnly && (invalidDefault || invalidCustom),
-    needsPiApiKey: piKeySetup && !usablePiApiKey(key),
+    existingConfigRefusal: refusal, activeSetup, resetRefusedAddSetup,
+    invalidExistingConfig: !modelsOnly && (invalidDefault || invalidCustom || resetRefusedAddSetup),
   };
 }
 
 export function setupNeedsManagedPath(setup: CredentialSetup): boolean {
-  return setup === 'login' || setup === 'paste' || setup === 'api-key';
+  return setup === 'login' || setup === 'paste';
 }
 
 export function setupAfterAgentTypeChange(current: CredentialSetup, type: AgentType): CredentialSetup {
-  if (current === 'custom' || current === 'api-key') return 'login';
+  if (current === 'custom') return 'login';
   return current === 'paste' && !supportsPastedAgentCredentials(type) ? 'login' : current;
 }
 
@@ -69,10 +65,8 @@ export function credentialSetupConfigPath(form: AgentFormData, setup: Credential
   return AGENT_DEFAULTS[form.type].configPath;
 }
 
-export function applyCredentialSetup(form: AgentFormData, setup: CredentialSetup, key: PiApiKeyDraft | undefined): AgentFormData {
-  if (setup === 'custom') return { ...form, configPath: form.configPath.trim() };
-  if (setup === 'api-key' && form.type === 'pi' && usablePiApiKey(key)) return { ...form, envVars: { ...form.envVars, [key.name]: key.value } };
-  return form;
+export function applyCredentialSetup(form: AgentFormData, setup: CredentialSetup): AgentFormData {
+  return setup === 'custom' ? { ...form, configPath: form.configPath.trim() } : form;
 }
 
 /** The pasted-credential section shows on every edit and on a new agent set up by pasting. */

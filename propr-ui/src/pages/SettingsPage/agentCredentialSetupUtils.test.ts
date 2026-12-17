@@ -33,13 +33,12 @@ describe('remote existing config setup', () => {
     const draft = { ...defaults, configPath: '   /srv/opencode   ' };
     expect(credentialSetupConfigPath(draft, 'custom')).toBe(draft.configPath);
     expect(credentialSetupState(draft, runtime, { agent: null, setup: 'custom' }).invalidExistingConfig).toBe(false);
-    expect(applyCredentialSetup(draft, 'custom', undefined).configPath).toBe('/srv/opencode');
+    expect(applyCredentialSetup(draft, 'custom').configPath).toBe('/srv/opencode');
   });
 
   it('resets a provider-specific Add setup without changing an existing-config mode', () => {
     expect(setupAfterAgentTypeChange('custom', 'pi')).toBe('login');
     expect(setupAfterAgentTypeChange('custom', 'vibe')).toBe('login');
-    expect(setupAfterAgentTypeChange('api-key', 'opencode')).toBe('login');
     expect(setupAfterAgentTypeChange('existing', 'opencode')).toBe('existing');
   });
 
@@ -53,12 +52,21 @@ describe('remote existing config setup', () => {
     expect(check({ ...agent, configPath: '/srv/opencode' })).toBe(false);
   });
 
-  it('preserves Pi optional-store edits and never carries an unselected new key', () => {
-    const pi = { ...config('pi'), id: 'existing-pi', envVars: { OPENROUTER_API_KEY: 'synthetic-saved-key' } };
-    expect(credentialSetupState(pi, runtime, { agent: pi, setup: 'login' }).invalidExistingConfig).toBe(false);
-    const draftKey = { name: 'ANTHROPIC_API_KEY', value: 'synthetic-draft-key' };
-    expect(applyCredentialSetup(pi, 'existing', draftKey)).toBe(pi);
-    expect(applyCredentialSetup(pi, 'api-key', { name: 'UNRECOGNIZED_VAR', value: 'synthetic' })).toBe(pi);
-    expect(applyCredentialSetup(pi, 'api-key', draftKey).envVars).toEqual({ ...pi.envVars, [draftKey.name]: draftKey.value });
+  it('holds a refused Add draft until it falls back to login or the user explicitly chooses custom', () => {
+    const form = { ...config('opencode'), configPath: '/srv/previous-provider' };
+    expect(credentialSetupState(form, runtime, { agent: null, setup: 'existing' })).toMatchObject({
+      invalidExistingConfig: true, resetRefusedAddSetup: true,
+    });
+    expect(credentialSetupState(form, runtime, { agent: null, setup: 'custom' })).toMatchObject({
+      invalidExistingConfig: false, resetRefusedAddSetup: false,
+    });
+  });
+
+  it('preserves the pre-existing optional Pi store on Edit', () => {
+    const pi = { ...config('pi'), id: 'existing-pi' };
+    expect(credentialSetupState(pi, runtime, { agent: pi, setup: 'login' })).toMatchObject({
+      invalidExistingConfig: false, resetRefusedAddSetup: false,
+    });
+    expect(applyCredentialSetup(pi, 'existing')).toBe(pi);
   });
 });
