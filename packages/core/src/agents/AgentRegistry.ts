@@ -1,6 +1,8 @@
 import logger from '../utils/logger.js';
 import { Agent, AgentConfig } from './types.js';
 import { ClaudeAgent } from './impl/ClaudeAgent.js';
+import { applyRegisteredAgentRuntimePreferences } from './agentRegistryRuntimePreferences.js';
+import { AgentRegistryRefreshQueue } from './agentRegistryRefreshQueue.js';
 import * as configManager from '../config/configManager.js';
 import { closeConnection } from '../db/connection.js';
 import { shutdownQueue } from '../queue/taskQueue.js';
@@ -41,8 +43,9 @@ export class AgentRegistry {
     private runtimePackagesUpdatedAt: string | undefined;
     private runtimePackageStateCheckAfter = 0;
     private runtimePackageStateUnavailable = false;
-    private pendingRefresh: Promise<void> | null = null;
-    private pendingRefreshPreparesImages = false;
+    private refreshQueue = new AgentRegistryRefreshQueue(mode =>
+        mode === 'runtime' ? this.refreshRuntimePreferences() : this.refreshRegistry(mode === 'prepare'));
+    private configuredDirectAgents = new WeakSet<Agent>();
     private pendingBackgroundRefresh: Promise<void> | null = null;
     private unavailableUnifiedAgentImage: UnavailableUnifiedAgentImage | null = null;
     private unifiedBaseImage = new UnifiedBaseImageState();
@@ -75,12 +78,7 @@ export class AgentRegistry {
      * preparation path below so execution cannot remain permanently degraded.
      */
     refresh({ afterConfigWrite = false, runtimeOnly = false }: { afterConfigWrite?: boolean; runtimeOnly?: boolean } = {}): Promise<void> {
-        if (afterConfigWrite && this.pendingRefresh) {
-            // A refresh already in flight may have read the config before the commit.
-            const refreshCommittedConfig = () => this.requestRefresh(false, runtimeOnly);
-            return this.pendingRefresh.then(refreshCommittedConfig, refreshCommittedConfig);
-        }
-        return this.requestRefresh(false, runtimeOnly);
+        return this.refreshQueue.request(runtimeOnly ? 'runtime' : 'inspect', afterConfigWrite);
     }
 
     /**
@@ -89,7 +87,7 @@ export class AgentRegistry {
      * API and analysis processes use the worker-owned preparation queue when an
      * image is missing. Ordinary configuration reloads use refresh().
      */
-    prepareImagesAndRefresh(): Promise<void> { return this.requestRefresh(true); }
+    prepareImagesAndRefresh(): Promise<void> { return this.refreshQueue.request('prepare'); }
 
     /** Runs automatic preparation through this registry's backoff and circuit. */
     async recoverImagesAndRefresh(): Promise<void> {
@@ -104,28 +102,19 @@ export class AgentRegistry {
      */
     setImagePreparationOwner(owner = true): void { this.imagePreparationOwner = owner; }
 
-    private requestRefresh(prepareImages: boolean, runtimeOnly = false): Promise<void> {
-        if (this.pendingRefresh) {
-            if (!prepareImages || this.pendingRefreshPreparesImages) return this.pendingRefresh;
-            return this.pendingRefresh.then(() => this.requestRefresh(true));
-        }
-
-        this.pendingRefreshPreparesImages = prepareImages;
-        const refresh = this.refreshRegistry(prepareImages, runtimeOnly)
-            .finally(() => {
-                this.pendingRefresh = null;
-                this.pendingRefreshPreparesImages = false;
-            });
-        this.pendingRefresh = refresh;
-        return refresh;
+    private async refreshRuntimePreferences(): Promise<void> {
+        const persisted = await configManager.loadAgents({ fresh: true });
+        const changed = applyRegisteredAgentRuntimePreferences(persisted, {
+            agents: this.agents, aliases: this.agentsByAlias, configuredDirectAgents: this.configuredDirectAgents,
+        }, config => instrumentAgentRuntimeEvents(this.createAgentFromConfig(config)));
+        if (changed) this.goalCapabilityProbe.clear();
     }
 
-    private async refreshRegistry(prepareImages: boolean, runtimeOnly: boolean): Promise<void> {
+    private async refreshRegistry(prepareImages: boolean): Promise<void> {
         logger.info('Refreshing agent registry...');
 
         try {
-            // A runner preference update must not persist unrelated version or image config.
-            if (!runtimeOnly) await configManager.migrateAgentConfigs();
+            await configManager.migrateAgentConfigs();
 
             const configs = await configManager.loadAgents({ fresh: true });
 
@@ -208,6 +197,7 @@ export class AgentRegistry {
                     const agent = instrumentAgentRuntimeEvents(this.createAgentFromConfig(config));
                     this.agents.set(config.id, agent);
                     this.agentsByAlias.set(config.alias, agent);
+                    this.configuredDirectAgents.add(agent);
 
                     logger.info({
                         agentId: config.id,

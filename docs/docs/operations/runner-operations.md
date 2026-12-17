@@ -258,9 +258,15 @@ propr agent list
 ```
 
 The first runner is preferred; additional IDs are fallbacks in the order shown.
-Use the IDs in `propr runner list`. An unknown runner is refused, and
-`propr agent set` changes only that agent’s runtime for future placements.
-The command requires permission to manage agents, not to manage runners.
+Use configured placement runner IDs, or a built-in ID such as `docker`.
+If you have runner-management access, `propr runner list` shows the definitions;
+an enrollment alone is not a placement runner. Unknown runner IDs are refused.
+
+`propr agent set` updates only the selected agent’s runtime preference for
+future placements without resending the whole agent list or changing an active
+run. This command requires permission to manage agents, not runners. Use an
+updated API, daemon and all workers together for immediate propagation. Older
+processes do not recognize the runtime-only refresh notification.
 
 When adding with `--file`, use `"runtime": "flym4"` or
 `"runtime": ["flym4", "docker"]`. An explicit `--runtime` overrides the file.

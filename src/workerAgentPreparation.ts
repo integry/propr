@@ -112,9 +112,11 @@ export async function refreshAgentRegistryForConfigUpdate(subtype: string): Prom
         } else {
             await registry.refresh();
         }
-        const imageStatus = registry.getOperationalStatus().unifiedAgentImage;
-        if (imageStatus.status !== 'ready') {
-            throw new Error(imageStatus.error || `Agent image ${imageStatus.imageTag || 'unknown'} is unavailable`);
+        if (subtype !== 'agent_runtime_update') {
+            const imageStatus = registry.getOperationalStatus().unifiedAgentImage;
+            if (imageStatus.status !== 'ready') {
+                throw new Error(imageStatus.error || `Agent image ${imageStatus.imageTag || 'unknown'} is unavailable`);
+            }
         }
         const agents = registry.getAllAgents();
         logger.info({
