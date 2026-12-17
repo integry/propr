@@ -35,6 +35,8 @@ import {
   antigravityMissingLoginReason,
   LOGINABLE_AGENT_TYPES,
   buildAgentLoginCommand,
+  claudeCodeConnectorEnvironment,
+  CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS,
   getManagedAgentConfigRelativePath,
   getPiLoginProviders,
   describePiAuthStoreRefusal,
@@ -357,7 +359,8 @@ function evaluatePiAuthCheck(run: ExecResult, { piProvider }: { piProvider: stri
 
 // Never let an image entrypoint chown the operator's HOST_CLAUDE_DIR.
 // Starting unprivileged also protects users of older agent images.
-const CLAUDE_HOST_CONFIG_USER = ["--user", "1000:1000", "-e", "HOME=/home/node", "-e", "PROPR_HOST_CLAUDE_CLI=1"];
+const CLAUDE_HOST_CONFIG_USER = ["--user", "1000:1000", "-e", "HOME=/home/node", "-e", "PROPR_HOST_CLAUDE_CLI=1",
+  ...Object.entries(claudeCodeConnectorEnvironment("claude")).flatMap(([name, value]) => ["-e", `${name}=${value}`])];
 
 /** Shared `docker run` prefix (ends with the image). */
 function baseArgs(
@@ -397,7 +400,8 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
     envKey: "HOST_CLAUDE_DIR",
     defaultHostDir: join(home, ".claude"),
     hostBin: "claude",
-    hostInvocation: ({ prompt }) => ({ args: ["-p", prompt, "--output-format", "text"] }),
+    hostInvocation: ({ prompt }) => ({ args: [...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, "-p", prompt, "--output-format", "text"],
+      env: claudeCodeConnectorEnvironment("claude") }),
     imageInvocation: ({ image, hostDir, workspaceDir }) => ({
       args: [
         // Claude prunes ~/.claude/backups to five files on each config save;
@@ -406,7 +410,7 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
           agentType: "claude",
           extra: ["--tmpfs", "/home/node/.claude/backups:rw,nosuid,nodev,noexec,size=16m"],
         }),
-        "claude", "-p", "-", "--output-format", "text", "--dangerously-skip-permissions",
+        "claude", ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, "-p", "-", "--output-format", "text", "--dangerously-skip-permissions",
       ],
       stdin: VALIDATION_PROMPT,
     }),

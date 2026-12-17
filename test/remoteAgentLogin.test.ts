@@ -104,7 +104,7 @@ describe('Fly Machines interactive login', () => {
 
     test('streams the transcript, forwards input, reads the login file back and destroys the Machine', async () => {
         const { api, calls } = fakeMachines({ files: { '/home/node/.claude/.credentials.json': '{"claudeAiOauth":{}}' } });
-        const login = await startFlyLogin(api, flyConfig(), request(), { pollMs: 1 });
+        const login = await startFlyLogin(api, flyConfig(), request({ environment: { ENABLE_CLAUDEAI_MCP_SERVERS: 'true' } }), { pollMs: 1 });
         const output: string[] = [];
         login.onOutput(chunk => output.push(chunk));
         const [launch] = calls.created;
@@ -112,6 +112,8 @@ describe('Fly Machines interactive login', () => {
         assert.equal(launch.config.image, 'registry.fly.io/agents:bundle');
         assert.equal(launch.config.auto_destroy, true);
         assert.deepEqual(launch.config.processes[0].entrypoint, ['/bin/sh', '-c']);
+        assert.match(launch.config.processes[0].cmd![0], /ENABLE_CLAUDEAI_MCP_SERVERS=false/);
+        assert.doesNotMatch(launch.config.processes[0].cmd![0], /ENABLE_CLAUDEAI_MCP_SERVERS=true/);
         while (!output.join('').includes('Paste code')) await new Promise(resolve => setTimeout(resolve, 2));
         await login.write('abc\r');
         assert.deepEqual(calls.inputs, ['abc\r']);
@@ -229,6 +231,16 @@ function fakeSprite(files: Record<string, string> = {}) {
 }
 
 describe('Sprites interactive login', () => {
+    test('Claude sign-in overrides an enabling login environment before spawning', async () => {
+        const { sprite, calls } = fakeSprite();
+        const pool = { acquire: async () => ({ sprite }) as never, discard: async () => {} };
+        const login = await startSpriteLogin(pool, request({ environment: { ENABLE_CLAUDEAI_MCP_SERVERS: 'true' } }));
+        try {
+            const spawned = calls.spawned[0];
+            assert.deepEqual(spawned.filter(arg => arg.startsWith('ENABLE_CLAUDEAI_MCP_SERVERS=')), ['ENABLE_CLAUDEAI_MCP_SERVERS=false']);
+            assert.deepEqual(spawned.slice(-3), ['claude', 'auth', 'login']);
+        } finally { await login.close(); }
+    });
     test('runs the login with a TTY as node on a pooled Sprite and deletes the Sprite afterwards', async () => {
         const { sprite, command, calls } = fakeSprite({ '/home/node/.codex/auth.json': '{"tokens":{}}' });
         const discarded: string[] = [];

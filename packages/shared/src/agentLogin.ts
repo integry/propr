@@ -1,6 +1,7 @@
 import type { AgentType } from './modelDefinitions.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './antigravityKeyringLogin.js';
 import { isPiKeyOnlyProvider } from './piProviders.js';
+import { claudeCodeConnectorEnvironment } from './claudeCodeConnectors.js';
 
 /**
  * Portable prefix used for credential directories created by ProPR.
@@ -103,6 +104,7 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     // the CLI's own OAuth flow is waiting on, on every runtime.
     environment: {
       CLAUDE_CODE_FULL_SIGN_IN_LINK: '1',
+      ...claudeCodeConnectorEnvironment('claude'),
     },
   },
   codex: {
