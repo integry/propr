@@ -129,6 +129,8 @@ export interface AgentConflictResolverOptions {
     /** Branch merged into the head (the PR base, or the head's own remote when the remote advanced). */
     baseBranch: string;
     headBranch: string;
+    /** From the live PR target; absent for remote head integration or unknown provenance. */
+    expectedTargetBaseSha?: string;
     githubToken: string;
     stateManager: WorkerStateManager;
     taskId: string;
@@ -177,12 +179,13 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
         if (snapshotTools && context.conflictedFiles.length > 0) snapshot = snapshotTools.captureDotMergeSnapshot(context);
     };
 
-    const resolveConflicts = async ({ conflictedFiles, worktreePath }: ConflictResolverContext): Promise<ClaudeCodeResponse> => {
+    const resolveConflicts = async ({ conflictedFiles, worktreePath, baseCommit }: ConflictResolverContext): Promise<ClaudeCodeResponse> => {
         if (dot && !snapshot) throw new Error('Dot requires text conflicts from a ProPR merge snapshot; use a local agent for clean-merge verification.');
         const resolvedPath = dot ? worktreePath : worktreeInfo.worktreePath;
         const dotMergeCarrier = snapshot && snapshotTools ? snapshotTools.bindDotMergeCarrier(resolvedPath, snapshot) : undefined;
+        const verificationBaseSha = baseCommit === options.expectedTargetBaseSha ? baseCommit : undefined;
         const prompt = dot ? '' : buildConflictResolutionPrompt({
-            pullRequestNumber, baseBranch, headBranch, conflictedFiles, worktreeInfo, repoOwner, repoName,
+            pullRequestNumber, baseBranch, headBranch, conflictedFiles, worktreeInfo, repoOwner, repoName, verificationBaseSha,
         });
         correlatedLogger.info({
             agentAlias: resolvedAlias, agentType: agent.config.type, model: resolvedModel, pullRequestNumber, conflictedFiles,
@@ -230,6 +233,7 @@ export async function handleMergeWithAgent(options: {
     /** Owns the mutable destination and adopts an unpushable fork into a continuation. */
     publication: PullRequestPublication;
     baseBranch: string;
+    expectedTargetBaseSha?: string;
     pullRequestNumber: number;
     repoOwner: string;
     repoName: string;
@@ -249,7 +253,8 @@ export async function handleMergeWithAgent(options: {
 
     const { resolveConflicts, prepareConflicts, dot, resolvedModel } = await createAgentConflictResolver({
         worktreeInfo, dotSameRepository: publication.isOriginalSameRepository, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
-        githubToken: githubToken.token, stateManager, taskId, correlationId, correlatedLogger, redisClient,
+        githubToken: githubToken.token, expectedTargetBaseSha: options.expectedTargetBaseSha,
+        stateManager, taskId, correlationId, correlatedLogger, redisClient,
     });
 
     const expectedHeadSha = dot ? publication.originalHeadSha : undefined;

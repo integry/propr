@@ -68,6 +68,8 @@ export function attachPRCommentTaskStateFinalizers(
                     logger.info({ taskId }, 'PR comment task is waiting for its automatic retry');
                 } else if (result.outcome === 'retry_pending') {
                     logger.debug({ taskId }, 'PR comment job failure is retryable; task was not finalized');
+                } else if (result.outcome === 'owned_by_review_processor') {
+                    logger.debug({ taskId }, 'Review processor owns finalization; completion receipt will not settle the task');
                 } else {
                     logger.debug({ taskId }, 'PR comment task was already terminal during finalization');
                 }

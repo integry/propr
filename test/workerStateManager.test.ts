@@ -3257,3 +3257,29 @@ test('a failed task records withdrawal only when its live queued retry was remov
         assert.equal(withPR.state, TaskStates.FAILED);
     } finally { await manager.close(); }
 });
+
+test('a fenced history patch rechecks the marker after CAS loss even to another terminal row of the same state and timestamp', async () => {
+    const time = '2026-12-17T12:00:00.000Z';
+    const old: TaskStateData = {
+        taskId: 'review-fence', issueRef: { type: 'review', number: 42, repoOwner: 'fixture', repoName: 'repo' },
+        state: TaskStates.FAILED, version: 4, correlationId: 'review', createdAt: time, updatedAt: time, attempts: 0,
+        history: [{ state: TaskStates.FAILED, timestamp: time, reason: 'Old review', metadata: { reviewSettlementId: 'old' } }],
+    };
+    const replacement: TaskStateData = { ...old, version: 5, history: [...old.history,
+        { state: TaskStates.FAILED, timestamp: time, reason: 'New review', metadata: { reviewSettlementId: 'new' } }] };
+    mockRedisInstance.get.mock.mockImplementation(async () => JSON.stringify(replacement));
+    mockRedisInstance.get.mock.mockImplementationOnce(async () => JSON.stringify(old));
+    mockRedisInstance.eval.mock.resetCalls();
+    mockRedisInstance.eval.mock.mockImplementationOnce(async () => 0);
+    mockPublishTaskUpdate.mock.resetCalls();
+    const manager = new WorkerStateManager({ keyPrefix: TEST_KEY_PREFIX, stateExpiry: TEST_STATE_EXPIRY });
+    try {
+        const latest = await manager.updateHistoryMetadata(old.taskId, TaskStates.FAILED, { ultrafixOutcome: 'failed' },
+            { key: 'reviewSettlementId', value: 'old' });
+        assert.deepEqual(latest, replacement);
+        assert.equal(mockRedisInstance.eval.mock.calls.length, 1, 'no second CAS against the later terminal row');
+        assert.equal(mockPublishTaskUpdate.mock.calls.length, 0);
+    } finally {
+        mockRedisInstance.get.mock.mockImplementation(async () => null);
+    }
+});

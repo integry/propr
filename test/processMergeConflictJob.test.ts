@@ -4,13 +4,16 @@ import { sanitizeAgentReport } from '../packages/core/src/agents/agentReportSani
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
 
 // --- Mock Setup ---
+const VERIFIED_TARGET_SHA = 'a'.repeat(40);
+const liveTargetBase = { ref: 'main', sha: VERIFIED_TARGET_SHA, repo: { full_name: 'test-owner/test-repo' } };
+let mockPullRequestBase: typeof liveTargetBase | undefined = liveTargetBase;
 
 function defaultOctokitRequest(route: string) {
     if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
         return {
             data: {
                 head: mockPullRequestHead,
-                base: { ref: 'main' },
+                base: mockPullRequestBase,
                 title: 'Contribution',
                 body: 'PR body',
                 user: { login: 'contributor' },
@@ -477,6 +480,7 @@ function createMockJob(overrides: Partial<{
 function resetAllMocks() {
     mockOctokit.request.mock.resetCalls();
     mockOctokit.auth.mock.resetCalls();
+    mockPullRequestBase = liveTargetBase;
     mockStateManager.createTaskStateIfAbsent.mock.resetCalls();
     mockStateManager.updateTaskState.mock.resetCalls();
     mockMergeBaseIntoBranch.mock.resetCalls();
@@ -508,7 +512,7 @@ describe('processMergeConflictJob', () => {
     beforeEach(() => {
         resetAllMocks();
         // Default: clean merge
-        mockMergeResult = { outcome: 'clean', baseCommit: 'base-sha-456' };
+        mockMergeResult = { outcome: 'clean', baseCommit: VERIFIED_TARGET_SHA };
         mockMergeBaseIntoBranch.mock.mockImplementation(async () => mockMergeResult);
         mockStateManager.getTaskState.mock.mockImplementation(async () => null);
         mockOctokit.request.mock.mockImplementation(async (route: string) => defaultOctokitRequest(route));
@@ -549,11 +553,14 @@ describe('processMergeConflictJob', () => {
 
         // Clean merges still run through the agent path for verification and summary generation.
         assert.strictEqual(mockAgent.executeTask.mock.callCount(), 1);
+        const { prompt } = mockAgent.executeTask.mock.calls[0].arguments[0] as { prompt: string };
+        assert.ok(prompt.includes(`Verified pull request target commit: \`${VERIFIED_TARGET_SHA}\``));
+        assert.match(prompt, /Run the repository's lint and type checks/);
 
         // Verify commit and push were called
         assert.strictEqual(mockCommitChanges.mock.callCount(), 1);
         assert.strictEqual(mockAssertCommitIsAncestor.mock.callCount(), 1);
-        assert.strictEqual(mockAssertCommitIsAncestor.mock.calls[0].arguments[1], 'base-sha-456');
+        assert.strictEqual(mockAssertCommitIsAncestor.mock.calls[0].arguments[1], VERIFIED_TARGET_SHA);
         assert.strictEqual(mockPushBranch.mock.callCount(), 1);
 
         // Verify starting comment was posted and then updated
@@ -577,6 +584,25 @@ describe('processMergeConflictJob', () => {
         );
         assert.ok(completedCalls.length >= 1, 'Expected task state to be set to COMPLETED');
     });
+
+    for (const [scenario, target, fetched] of [
+        ['a moved fetch', liveTargetBase, 'b'.repeat(40)],
+        ['a different repository', { ...liveTargetBase, repo: { full_name: 'fork/test-repo' } }, VERIFIED_TARGET_SHA],
+        ['a retargeted pull request', { ...liveTargetBase, ref: 'other' }, VERIFIED_TARGET_SHA],
+        ['no live base evidence', undefined, VERIFIED_TARGET_SHA],
+        ['a malformed live base SHA', { ...liveTargetBase, sha: 'not-a-commit' }, VERIFIED_TARGET_SHA],
+    ] as const) {
+        test(`does not offer executable checks with ${scenario}`, async () => {
+            mockPullRequestBase = target;
+            mockMergeResult = { outcome: 'clean', baseCommit: fetched };
+
+            const result = await processMergeConflictJob(createMockJob());
+            assert.strictEqual(result.status, 'complete');
+            const { prompt } = mockAgent.executeTask.mock.calls[0].arguments[0] as { prompt: string };
+            assert.match(prompt, /Do not execute repository lint or type-check commands/);
+            assert.doesNotMatch(prompt, /Verified pull request target commit/);
+        });
+    }
 
     test('suspends obsolete PR validation once the destination is prepared, and releases it after the merge', async () => {
         mockMergeBaseIntoBranch.mock.mockImplementation(async () => { ciSuspensionEvents.push('merge'); return mockMergeResult; });
@@ -608,7 +634,7 @@ describe('processMergeConflictJob', () => {
     });
 
     test('conflict merge: invokes agent and pushes resolved conflicts', async () => {
-        mockMergeResult = { outcome: 'conflicts', baseCommit: 'base-sha-456', conflictedFiles: ['src/index.ts', 'src/app.ts'] };
+        mockMergeResult = { outcome: 'conflicts', baseCommit: VERIFIED_TARGET_SHA, conflictedFiles: ['src/index.ts', 'src/app.ts'] };
         mockMergeBaseIntoBranch.mock.mockImplementation(async () => mockMergeResult);
 
         const job = createMockJob();
@@ -627,6 +653,8 @@ describe('processMergeConflictJob', () => {
         assert.ok(prompt.includes('src/index.ts'), 'Prompt should include conflicted files');
         assert.ok(prompt.includes('src/app.ts'), 'Prompt should include conflicted files');
         assert.ok(prompt.includes('main'), 'Prompt should include base branch');
+        assert.ok(prompt.includes(`Verified pull request target commit: \`${VERIFIED_TARGET_SHA}\``));
+        assert.match(prompt, /Run the repository's lint and type checks/);
 
         // Verify commit and push were called
         assert.strictEqual(mockCommitChanges.mock.callCount(), 1);

@@ -1,3 +1,4 @@
+import { isReviewProcessorReceipt } from '@propr/shared';
 import { addTaskGitHubGrants } from './taskGitHubGrants.js';
 import { fetchUsageMetrics } from './taskHistoryUsage.js';
 import { loadAgentRunsByTask, taskModelIdentity } from './taskModelIdentity.js';
@@ -377,7 +378,7 @@ function buildHistoryFromJob(job: Job<JobData, JobReturnValue>): Array<Record<st
   }
   if (job.returnvalue?.claudeResult) addClaudeHistoryEntries(history, job);
   if (job.returnvalue?.postProcessing) addPostProcessingEntry(history, job);
-  if (job.finishedOn) addCompletionEntry(history, job);
+  if (job.finishedOn && !isReviewProcessorReceipt(job.returnvalue)) addCompletionEntry(history, job);
   return history;
 }
 

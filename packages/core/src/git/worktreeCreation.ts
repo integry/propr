@@ -17,6 +17,7 @@ import { createHooklessGit } from './hooklessGit.js';
 import { assertRepositoryClonePath, resolveRepositoryClonePath } from './repositoryPaths.js';
 import { configureGitRemoteAuthentication, redactAuthenticatedGitUrl } from './repoBranching.js';
 import { isRescueRef } from './rescueRefs.js';
+import { wasPreviousRemoteTip } from './worktreeRemoteHistory.js';
 
 const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || '/tmp/git-processor/clones';
 
@@ -65,9 +66,10 @@ export async function addWorktreeWithoutTracking(
         /**
          * Refuse, naming the branch, an existing branch with commits the start
          * point lacks instead of continuing on or resetting past them: a
-         * follow-up on a pull request branch (#3687). Without it a branch ahead
-         * is continued (a replacement resuming its lost attempt) and a diverged
-         * one restarts with a backup ref.
+         * follow-up on a pull request branch (#3687). An exact former tip of
+         * the same tracked branch is already-published work. With this flag
+         * unset an ahead branch is continued (a replacement resuming its lost
+         * attempt), and a diverged one restarts with a backup ref.
          */
         refuseLocalOnlyCommits?: boolean;
     },
@@ -118,9 +120,9 @@ async function addVerifiedWorktree(
  * Brings a reused local branch onto its start point (the pull request head)
  * without losing commits. A branch behind is fast-forwarded. With `refuseLocalOnlyCommits`
  * (a follow-up on a pull request branch), a branch carrying commits the start
- * point lacks, unpushed or diverged, is refused with an error naming it and
- * nothing changes: continuing would publish them with the next push and
- * resetting past them would discard them without anyone deciding (#3687).
+ * point lacks is refused unless its exact tip was recorded for the same
+ * remote-tracking branch. This protects unpushed work (#3687) while allowing
+ * follow-ups after the PR author rewrites published history.
  * Paths that know an attempt is over restart the branch explicitly first
  * (restartBranchFromRemoteHead). Otherwise a branch ahead keeps its unpushed
  * commits, and a diverged branch (the remote was rebased or force-pushed) is
@@ -147,6 +149,9 @@ async function realignDivergedLocalBranch(
     if (refuseLocalOnlyCommits) {
         const localOnly = Number((await git.raw(['rev-list', '--count', localCommit, '--not', target])).trim());
         if (localOnly !== 0) {
+            if (startLabel === `origin/${branchName}` && await wasPreviousRemoteTip(git, branchName, localCommit, target)) {
+                return await restartLocalBranch(git, branchName, { from: local, to: target, reason: `replace former origin/${branchName} tip` }) ? target : local;
+            }
             throw new Error(`Local branch '${branchName}' has ${localOnly} commit(s) that are not on ${startLabel} (local tip ${local}); `
                 + `refusing to reuse or reset it so that work is not discarded or published. Nothing was changed: push, back up or delete refs/heads/${branchName} in the clone, then retry`);
         }

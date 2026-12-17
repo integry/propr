@@ -352,6 +352,7 @@ export {
   formatTaskTerminalReason,
   type TaskLifecycleState,
 } from './taskLifecycle.js';
+export { isReviewProcessorReceipt, reviewProcessorReceipt } from './reviewProcessorReceipt.js';
 export {
   RUN_COST_CAP_SOURCE_LABELS,
   MAX_RUN_COST_CAP_USD,
