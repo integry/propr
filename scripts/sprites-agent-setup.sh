@@ -11,16 +11,48 @@ die() { log "$*"; exit 1; }
 # node user would have no node. Link the shim's real bin directory's node, npm
 # and npx into <target dir> (a directory on every PATH).
 link_sprite_node() {
-    local shim="$1" target_dir="$2" real_node real_dir bin
+    local shim="$1" target_dir="$2" real_node
     [ -x "$shim" ] || return 0
     real_node="$("$shim" -p 'process.execPath' 2>/dev/null || true)"
     if [ -z "$real_node" ] || [ ! -x "$real_node" ]; then return 0; fi
-    real_dir="$(dirname "$real_node")"
+    link_node_dir "$(dirname "$real_node")" "$target_dir"
+}
+
+# node is linked; npm and npx get wrappers that run them from their own
+# directory, because npm's launcher finds npm-cli.js relative to the path it was
+# started as (through a symlink in <target dir> it would look under <target dir>/../lib).
+link_node_dir() {
+    local real_dir="$1" target_dir="$2" bin
     log "linking node, npm and npx from $real_dir into $target_dir"
-    for bin in node npm npx; do
-        if [ -e "$real_dir/$bin" ]; then ln -sf "$real_dir/$bin" "$target_dir/$bin"; fi
+    if [ -e "$real_dir/node" ]; then ln -sf "$real_dir/node" "$target_dir/node"; fi
+    for bin in npm npx; do
+        if [ -e "$real_dir/$bin" ]; then
+            rm -f "$target_dir/$bin"
+            printf '#!/bin/sh\nexec %q "$@"\n' "$real_dir/$bin" > "$target_dir/$bin"
+            chmod 755 "$target_dir/$bin"
+        fi
     done
     hash -r
+}
+
+# Sprites 2 has no /.sprite/bin/node: it manages Node with a system-wide mise
+# (<mise>, installs under <installs dir>/node/<version>), whose shims are not on
+# sudo's secure_path either. When no node is on PATH, link mise's Node
+# (`mise which node`, else the newest installed version) into <target dir>.
+link_mise_node() {
+    local mise="$1" installs="$2" target_dir="$3" real_node=""
+    command -v node >/dev/null 2>&1 && return 0
+    if [ -x "$mise" ]; then real_node="$("$mise" which node 2>/dev/null || true)"; fi
+    if [ -z "$real_node" ] || [ ! -x "$real_node" ]; then
+        local candidate
+        real_node="$(for candidate in "$installs"/node/*/bin/node; do
+            if [ -x "$candidate" ]; then
+                printf '%s\t%s\n' "$(basename "$(dirname "$(dirname "$candidate")")")" "$candidate"
+            fi
+        done | sort -V -k1,1 | tail -n 1 | cut -f2)"
+    fi
+    if [ -z "$real_node" ] || [ ! -x "$real_node" ]; then return 0; fi
+    link_node_dir "$(dirname "$real_node")" "$target_dir"
 }
 
 installed_version() { "$@" --version 2>/dev/null | head -n 1 || true; }
@@ -39,12 +71,36 @@ pin_npm_cli() {
     installed_version "$bin_dir/$bin_name" | grep -qF "$version" || die "$bin_name is not at the pinned version $version"
 }
 
+# Locate npm's bundled node-gyp without treating our /usr/local/bin/npm wrapper
+# as the npm package. For wrapped npm, node is still linked to the installation
+# whose original npm launcher the wrapper executes; this works on later setups too.
+bundled_npm_node_gyp() {
+    local node_bin npm real_npm launcher cli gyp
+    npm="$(command -v npm)"
+    node_bin="$(readlink -f "$(command -v node)")"
+    real_npm="${node_bin%/*}/npm"
+    for launcher in "$npm" "$real_npm"; do
+        [ -x "$launcher" ] || continue
+        cli="$(readlink -f "$launcher")" || continue
+        if [ "${cli##*/}" = npm-cli.js ]; then
+            gyp="${cli%/*}/../node_modules/node-gyp/bin/node-gyp.js"
+        elif [ "$launcher" = "$real_npm" ]; then
+            # mise uses a regular launcher whose npm package lives beside bin/.
+            gyp="${node_bin%/*}/../lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"
+        else
+            continue
+        fi
+        if [ -f "$gyp" ] && [ -r "$gyp" ]; then printf '%s\n' "$gyp"; return 0; fi
+    done
+    return 1
+}
+
 # Installs Agent Tank <version> under $npm_prefix and applies <patch> (when
 # given), like Dockerfile.agent's agent-tank-cli stage. Its node-pty
 # dependency is native: npm's install-script allowlist covers agent-tank
 # only, so node-pty is built explicitly when it does not load.
 pin_agent_tank() {
-    local version="$1" patch="${2:-}" package_dir="$npm_prefix/lib/node_modules/agent-tank" marker pty npm_dir
+    local version="$1" patch="${2:-}" package_dir="$npm_prefix/lib/node_modules/agent-tank" marker pty node_gyp
     marker="$package_dir/.propr-installed"
     if [ "$(cat "$marker" 2>/dev/null)" != "$version $( [ -n "$patch" ] && sha256sum "$patch" | cut -d' ' -f1 )" ]; then
         log "installing agent-tank@$version"
@@ -58,8 +114,8 @@ pin_agent_tank() {
                 DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
                 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >&2
             fi
-            npm_dir="$(dirname "$(readlink -f "$(command -v npm)")")/.."
-            (cd "$pty" && node "$npm_dir/node_modules/node-gyp/bin/node-gyp.js" rebuild >&2) || die "could not build node-pty for Agent Tank"
+            node_gyp="$(bundled_npm_node_gyp)" || die "could not locate npm's bundled node-gyp for Agent Tank"
+            (cd "$pty" && node "$node_gyp" rebuild >&2) || die "could not build node-pty for Agent Tank"
         fi
         echo "$version $( [ -n "$patch" ] && sha256sum "$patch" | cut -d' ' -f1 )" > "$marker"
     fi
@@ -333,6 +389,7 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 
 [ "$(id -u)" = "0" ] || die "must run as root (sudo -n)"
 link_sprite_node /.sprite/bin/node /usr/local/bin
+link_mise_node /usr/local/bin/mise /usr/local/share/mise/installs /usr/local/bin
 for tool in node npm git curl tar sha512sum mkfifo tee stat install useradd sed readlink unshare mount find; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool $tool is missing on this Sprite"
 done

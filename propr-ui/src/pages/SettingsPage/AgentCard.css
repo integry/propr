@@ -31,7 +31,7 @@
    Names and paths share the available space; status and actions keep their rails. */
 @container (min-width: 460px) {
   .coding-agent-header {
-    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 5rem 4.75rem;
+    grid-template-columns: minmax(216px, 3fr) minmax(0, 2fr) 5rem 4.75rem;
   }
 
   .coding-agent-name {

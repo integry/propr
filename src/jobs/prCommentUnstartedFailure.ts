@@ -1,6 +1,7 @@
 import type { Job } from 'bullmq';
 import { formatGitHubActor } from '@propr/shared';
 import { getAuthenticatedOctokit, isWorktreeDiskPressureError, logger, worktreeDiskPressureDetails, type CommentJobData } from '@propr/core';
+import { PRCommentAdmissionError } from './prCommentModelAdmissionError.js';
 import { sanitizeErrorMessage } from './errorSanitizer.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 
@@ -28,6 +29,7 @@ function requestedComments(data: CommentJobData): Array<{ id: number; author: st
 }
 
 function explanation(error: Error, attempts: number): string {
+    if (error instanceof PRCommentAdmissionError) return error.message;
     if (isWorktreeDiskPressureError(error)) {
         const details = worktreeDiskPressureDetails(error);
         return 'The ProPR worker refused the job because the disk that holds its working copies is nearly full. '
@@ -39,7 +41,7 @@ function explanation(error: Error, attempts: number): string {
 }
 
 export function unstartedPRCommentFailureBody(job: UnstartedJob, error: Error): string {
-    const comments = requestedComments(job.data);
+    const comments = error instanceof PRCommentAdmissionError ? filterRealComments(error.requests) : requestedComments(job.data);
     const authors = [...new Set(comments.map(comment => comment.author))].map(formatGitHubActor).join(', ');
     const command = COMMAND_NAMES[job.data.commandMode ?? ''] ?? 'the follow-up';
     const ids = comments.map(comment => comment.id);

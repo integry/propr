@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   AGENT_DEFAULTS,
   buildAgentLoginCommand,
+  claudeCodeConnectorEnvironment,
   getAgentLoginDescriptor,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
@@ -191,7 +192,7 @@ export function buildAgentLoginCreateArgs(
   }
 
   const managedCredentials = isManagedAgentConfigPath(agent.configPath);
-  const environment = Object.entries(descriptor.environment ?? {})
+  const environment = Object.entries({ ...descriptor.environment, ...claudeCodeConnectorEnvironment(agent.type) })
     .flatMap(([key, value]) => ['-e', `${key}=${value}`]);
   const additionalMounts = descriptor.additionalCredentialStore === 'opencode-data'
     ? ['-v', `${resolveOpenCodeDataPath(credentialPath, managedCredentials)}:/home/node/.local/share/opencode:rw`]

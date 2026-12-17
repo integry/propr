@@ -9,6 +9,7 @@ import {
   createMemberCatalogRouteEntries,
   registerRouteEntries,
 } from '../routeRegistry.js';
+import { createInstanceSpritesRouteEntries } from '../instanceSpritesRouteRegistry.js';
 import { createOperatorRequestRateLimiter } from '../requestRateLimits.js';
 import { configureDemoMode, DEMO_VIEWER_PERMISSIONS, resetConfiguredDemoMode } from '../demoMode.js';
 import { SUMMARY_TREE_ROUTE_PATH } from '../routes/summaryBrowserRoutes.js';
@@ -47,6 +48,7 @@ function createAuthorizationTestApp(operatorRateLimiter: RequestHandler = create
   });
 
   const routes = [
+    ...createInstanceSpritesRouteEntries(handlerCollection()),
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes: handlerCollection() }),
     ...createManagementRouteEntries({
       adminRoutes: handlerCollection(),
@@ -82,6 +84,7 @@ async function withServer(
 }
 
 const managementRequests = [
+  ['PUT', '/api/admin/sprites/version'],
   ['GET', '/api/config/settings'],
   ['GET', '/api/config/agents'],
   ['GET', '/api/config/synthetic-agents'],

@@ -151,11 +151,8 @@ export const AgentRow: React.FC<AgentRowProps> = ({
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
   const quotaErrorDetail = rowQuotaErrorDetail(agent, stale, staleFailure);
-  // Every provider with usage data or a quota error is the same kind of node —
-  // an accordion parent — so every one of them gets a chevron, even with a
-  // single child. Clicking a failing provider reveals why its quota could not
-  // be fetched. A provider must never look like a parent yet lack the parent's
-  // affordance.
+  // Only metrics or a distinct error explanation make this an accordion
+  // parent. A provider with just a status label is a leaf.
   const expandable = collapsible && (metrics.length > 0 || Boolean(quotaErrorDetail));
   const fullTrack = expandable && !expanded && !agent.error && !quotaErrorDetail && agent.authError !== 'expired';
   const children = usageTreeRows(metrics);

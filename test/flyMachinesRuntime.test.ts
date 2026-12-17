@@ -705,11 +705,14 @@ test('the Claude Code and Codex task builders can launch their prepared clone sp
         const spec = type === 'claude' ? buildClaudeRunSpec(config, 5, options) : buildCodexRunSpec(config, options);
         spec.workspace = fixture().builder.spec.workspace;
         spec.mounts = spec.mounts.filter(m => m.purpose !== 'workspace');
-        const prepared = prepareLaunch(spec, { stdinData: 'prompt' }, flyConfig(env));
+        const key = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+        spec.env.push({ name: key, value: 'true', order: Number.MAX_SAFE_INTEGER });
+        const prepared = prepareLaunch(spec, { stdinData: 'prompt', extraEnvVars: { [key]: 'true' } }, flyConfig(env));
         const agent = prepared.launch.config.files.find(file => file.guest_path.endsWith('fly-agent.json'))!;
         const payload = JSON.parse(Buffer.from(agent.raw_value, 'base64').toString());
         assert.deepEqual(payload.argv, [spec.repoSetup!.providerEntrypoint, ...spec.args]);
         assert.equal(payload.env.GH_TOKEN, options.githubToken);
+        assert.equal(payload.env[key], type === 'claude' ? 'false' : 'true');
     }
 });
 

@@ -38,6 +38,7 @@ function sendBusy(res: Response, busy: number): void {
 const LIST_FAILED = 'Could not list Sprites with the configured Sprites token';
 
 export interface InstanceSpritesRouteDeps extends InstanceSpritesDeps {
+  versions?: Pick<typeof import('@propr/core'), 'loadSpriteVersion' | 'saveSpriteVersion'>;
   /** Busy pool Sprites (in use or provisioning); defaults to the worker's Redis inventory. */
   readBusy?: () => Promise<number>;
   redis: InstanceSpritesDeps['redis'] & { set(key: string, value: string): Promise<unknown> };
@@ -50,6 +51,8 @@ export interface InstanceSpritesResponse {
   prefix: string | null;
   count: number;
   busy: number;
+  version?: 1 | 2;
+  versionUnavailable?: true;
   capacity?: { poolSize: number; maxPoolSize: number; workerConcurrency: number };
   sprites: Array<{ name: string; status: string | null; createdAt: string | null }>;
 }
@@ -91,9 +94,42 @@ export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
   async function getSprites(_req: Request, res: Response): Promise<void> {
     try {
       const current = await describe();
-      res.json(current.configured ? { ...current, capacity: await capacity() } : current);
+      if (!current.configured) { res.json(current); return; }
+      // A broken version setting must not hide verified inventory or imply a default.
+      try {
+        current.version = await (deps.versions ?? await import('@propr/core')).loadSpriteVersion();
+      } catch {
+        current.versionUnavailable = true;
+      }
+      try {
+        current.capacity = await capacity();
+      } catch {
+        res.status(503).json({ error: 'Could not read the Sprite runtime settings. Try again.', code: 'SPRITES_SETTINGS_UNAVAILABLE' });
+        return;
+      }
+      res.json(current);
     } catch (error) {
       sendFailure(res, error, LIST_FAILED);
+    }
+  }
+
+  async function updateVersion(req: Request, res: Response): Promise<void> {
+    if (!spritesToken(env)) {
+      res.status(409).json({ error: 'No Sprites token is configured on this instance', code: 'SPRITES_NOT_CONFIGURED' });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    const version = body?.version;
+    if (!body || Array.isArray(body) || Object.keys(body).length !== 1 || (version !== 1 && version !== 2)) {
+      res.status(400).json({ error: 'Choose Sprites 1 or 2.', code: 'INVALID_INPUT' });
+      return;
+    }
+    try {
+      const store = deps.versions ?? await import('@propr/core');
+      if (!await store.saveSpriteVersion(version)) throw new Error('Save failed');
+      res.json({ version });
+    } catch {
+      res.status(503).json({ error: 'Could not save the Sprites version. Try again.', code: 'SPRITES_SETTINGS_UNAVAILABLE' });
     }
   }
 
@@ -172,5 +208,5 @@ export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
     await removeReserved(res, current.sprites.map(sprite => sprite.name));
   }
 
-  return { getSprites, removeSprites, updateCapacity };
+  return { getSprites, removeSprites, updateCapacity, updateVersion };
 }

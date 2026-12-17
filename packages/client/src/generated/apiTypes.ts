@@ -1268,6 +1268,9 @@ export interface InstanceSprites {
   count: number;
   /** Pool Sprites running an agent or being provisioned; these block removal. */
   busy: number;
+  version?: 1 | 2;
+  /** The version could not be read. `version` is omitted; do not assume Sprites 1. */
+  versionUnavailable?: true;
   capacity?: SpriteCapacity;
   sprites: Array<{
     /** Starts with the instance prefix `propr-<marker>-`. */
@@ -2524,6 +2527,11 @@ export interface SpriteCapacity {
 /** New maximum number of task Sprites. */
 export interface SpriteCapacityRequest {
   poolSize: number;
+}
+
+/** Protocol for new Sprite tasks and logins. Defaults to Sprites 1. */
+export interface SpriteVersion {
+  version: 1 | 2;
 }
 
 /** The assignees of a task's GitHub issue or pull request. */

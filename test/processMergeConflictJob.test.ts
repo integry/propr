@@ -72,6 +72,7 @@ await mock.module('bullmq', {
         },
         Job: class {},
         DelayedError: class DelayedError extends Error {},
+        UnrecoverableError: class UnrecoverableError extends Error {},
     }
 });
 

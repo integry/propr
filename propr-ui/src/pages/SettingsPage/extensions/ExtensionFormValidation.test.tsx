@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExtensionServerForm } from './ExtensionServerForm';
 import { ExtensionSkillForm } from './ExtensionSkillForm';
 import { PICKER_FILTER_THRESHOLD } from './ExtensionItemPicker';
-import { listGithubSkillRefs, resolveGithubSkillRef } from '../../../api/extensionProfilesApi';
+import { importGithubSkill, listGithubSkillRefs, resolveGithubSkillRef } from '../../../api/extensionProfilesApi';
 
 vi.mock('../../../api/extensionProfilesApi', () => ({
   discoverExtensionTools: vi.fn(), listGithubSkillRefs: vi.fn(), resolveGithubSkillRef: vi.fn(), importGithubSkill: vi.fn(), importArchiveSkill: vi.fn(),
@@ -243,6 +243,43 @@ describe('Add skill from GitHub', () => {
     vi.mocked(listGithubSkillRefs).mockResolvedValue({ refs: [{ name: 'main', ref: 'refs/heads/main', kind: 'branch' }] });
   });
 
+  it.each(['tracked branch', 'locked branch', 'tag'])('imports a %s at the resolved commit', async mode => {
+    vi.mocked(listGithubSkillRefs).mockResolvedValue({ refs: [
+      { kind: 'branch', name: 'main', ref: 'refs/heads/main' }, { kind: 'tag', name: 'v1', ref: 'refs/tags/v1' },
+    ] });
+    vi.mocked(resolveGithubSkillRef).mockResolvedValue({ commit });
+    vi.mocked(importGithubSkill).mockRejectedValue(new Error('Fixture import'));
+    const { form } = skillForm();
+    const ui = within(form);
+    fireEvent.change(ui.getByLabelText('Repository'), { target: { value: 'example/docs' } });
+    await ui.findByRole('option', { name: 'Tag: v1' });
+    fireEvent.change(ui.getByLabelText('Branch or tag'), { target: { value: mode === 'tag' ? 'refs/tags/v1' : 'refs/heads/main' } });
+    if (mode === 'tracked branch') fireEvent.click(ui.getByLabelText('Track branch main'));
+    if (mode === 'tag') expect(ui.queryByRole('radio')).toBeNull();
+    await ui.findByText(commit);
+    fireEvent.change(ui.getByLabelText('Relative skill directory'), { target: { value: 'skills/docs' } });
+    fireEvent.click(ui.getByRole('button', { name: mode === 'tracked branch' ? 'Import & track main' : 'Import locked commit' }));
+    expect(importGithubSkill).toHaveBeenCalledWith('example/docs', commit, 'skills/docs', mode === 'tracked branch' ? 'main' : undefined);
+    await ui.findByRole('alert');
+  });
+
+  it('locks a tracked skill to a resolved tag and saves edited limits together', async () => {
+    vi.mocked(listGithubSkillRefs).mockResolvedValue({ refs: [{ kind: 'tag', name: 'v1', ref: 'refs/tags/v1' }] });
+    vi.mocked(resolveGithubSkillRef).mockResolvedValue({ commit });
+    const bundle = { id: 'existing', instanceId: 'instance', name: 'Review', digest: 'd'.repeat(64), files: 1, bytes: 42,
+      source: { kind: 'github' as const, repository: 'example/docs', directory: 'skills/docs', commit: 'a'.repeat(40), trackingBranch: 'main' },
+      requirements: [], createdAt: 0, auditActor: '1' };
+    const initial = { bundleId: bundle.id, agents: [], repositories: [], enabled: false, autoApply: true };
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<ExtensionSkillForm initial={initial} bundle={bundle} choices={choices} available={[]} onSave={onSave} onImported={vi.fn()} onCancel={vi.fn()} />);
+    await screen.findByRole('option', { name: 'Lock to tag v1' });
+    fireEvent.change(screen.getByRole('combobox', { name: 'GitHub source' }), { target: { value: 'refs/tags/v1' } });
+    fireEvent.click(screen.getByLabelText(/Apply automatically/));
+    fireEvent.click(screen.getByRole('button', { name: 'Save skill' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ ...initial, autoApply: false }, { commit }));
+    expect(resolveGithubSkillRef).toHaveBeenCalledWith('example/docs', 'refs/tags/v1');
+  });
+
   it('never calls free text a confirmed commit', async () => {
     const { form } = skillForm();
     fireEvent.change(within(form).getByLabelText('Repository'), { target: { value: 'example/docs' } });
@@ -251,7 +288,7 @@ describe('Add skill from GitHub', () => {
     fireEvent.change(within(form).getByLabelText('Exact 40-character commit'), { target: { value: 'not-a-commit' } });
     expect(form).not.toHaveTextContent('Confirmed');
     expect(within(form).getByTestId('extension-skill-commit')).toHaveTextContent('Enter the full 40-character commit');
-    expect(within(form).getByRole('button', { name: 'Import pinned skill' })).toBeDisabled();
+    expect(within(form).getByRole('button', { name: 'Import locked commit' })).toBeDisabled();
     expect(resolveGithubSkillRef).not.toHaveBeenCalled();
   });
 
@@ -271,7 +308,7 @@ describe('Add skill from GitHub', () => {
       await act(async () => resolve({ commit }));
       expect(within(form).getByTestId('extension-skill-commit')).toHaveTextContent(`Confirmed import commit: ${commit}`);
       fireEvent.change(within(form).getByLabelText('Relative skill directory'), { target: { value: 'skills/review' } });
-      expect(within(form).getByRole('button', { name: 'Import pinned skill' })).toBeEnabled();
+      expect(within(form).getByRole('button', { name: 'Import locked commit' })).toBeEnabled();
     } finally { vi.useRealTimers(); }
   });
 
@@ -295,7 +332,7 @@ describe('Add skill from GitHub', () => {
     fireEvent.change(within(form).getByLabelText('Relative skill directory'), { target: { value: 'skills/review' } });
     expect(await within(form).findByText(/This commit could not be verified/)).toBeInTheDocument();
     expect(form).not.toHaveTextContent('Confirmed');
-    expect(within(form).getByRole('button', { name: 'Import pinned skill' })).toBeDisabled();
+    expect(within(form).getByRole('button', { name: 'Import locked commit' })).toBeDisabled();
     return form;
   };
 
@@ -304,7 +341,7 @@ describe('Add skill from GitHub', () => {
     fireEvent.click(within(form).getByRole('button', { name: 'Check again' }));
     await waitFor(() => expect(within(form).getByTestId('extension-skill-commit')).toHaveTextContent(`Confirmed import commit: ${commit}`));
     expect(resolveGithubSkillRef).toHaveBeenCalledTimes(2);
-    expect(within(form).getByRole('button', { name: 'Import pinned skill' })).toBeEnabled();
+    expect(within(form).getByRole('button', { name: 'Import locked commit' })).toBeEnabled();
   });
 
   it('checks the same commit again after a failed check once it is typed again', async () => {
@@ -315,7 +352,7 @@ describe('Add skill from GitHub', () => {
     await waitFor(() => expect(within(form).getByTestId('extension-skill-commit')).toHaveTextContent(`Confirmed import commit: ${commit}`));
     expect(resolveGithubSkillRef).toHaveBeenCalledTimes(2);
     expect(within(form).queryByRole('button', { name: 'Check again' })).toBeNull();
-    expect(within(form).getByRole('button', { name: 'Import pinned skill' })).toBeEnabled();
+    expect(within(form).getByRole('button', { name: 'Import locked commit' })).toBeEnabled();
   });
 
   it('shows a typed repository as the selected option only once it is a valid owner/name', async () => {

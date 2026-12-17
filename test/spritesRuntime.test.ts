@@ -255,6 +255,105 @@ test('a failed tmp wipe discards the Sprite before another lease', async () => {
     await next.release!();
 });
 
+test('Sprite setup links the Node that Sprites 2 manages with mise onto the root PATH', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mise-node-'));
+    try {
+        const installs = path.join(dir, 'installs');
+        const tools = path.join(dir, 'tools');
+        fs.mkdirSync(tools);
+        for (const command of ['dirname', 'basename', 'sort', 'tail', 'cut', 'ln', 'rm', 'chmod']) {
+            fs.symlinkSync(execFileSync('/bin/sh', ['-c', `command -v ${command}`], { encoding: 'utf8' }).trim(), path.join(tools, command));
+        }
+        for (const version of ['22.1.0', '26.10.0', '26']) {
+            fs.mkdirSync(path.join(installs, 'node', version, 'bin'), { recursive: true });
+            // Like npm's launcher, npm and npx locate their files relative to the path they were started as.
+            fs.writeFileSync(path.join(installs, 'node', version, 'bin', 'node'), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+            for (const bin of ['npm', 'npx']) fs.writeFileSync(path.join(installs, 'node', version, 'bin', bin), '#!/bin/sh\necho "$(dirname "$0")" "$@"\n', { mode: 0o755 });
+        }
+        const link = (mise: string, target: string, pathDirs = tools) => {
+            fs.mkdirSync(target);
+            const result = spawnSync('/bin/bash', ['-c', 'source scripts/sprites-agent-setup.sh; link_mise_node "$1" "$2" "$3"', 'test', mise, installs, target],
+                { env: { PATH: pathDirs }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            // node is a link; npm and npx run from their own directory, wherever they are started.
+            const run = (bin: string) => spawnSync(path.join(target, bin), ['install', 'x y'], { encoding: 'utf8' }).stdout.trim();
+            return Object.fromEntries(fs.readdirSync(target).map(bin => [bin, bin === 'node' ? fs.readlinkSync(path.join(target, bin)) : run(bin)]));
+        };
+        const bin = (version: string) => path.join(installs, 'node', version, 'bin');
+        fs.mkdirSync(bin('z-unusable'), { recursive: true });
+        fs.writeFileSync(path.join(bin('z-unusable'), 'node'), 'unusable', { mode: 0o644 });
+        // No usable mise: the newest installed version.
+        assert.deepEqual(link(path.join(dir, 'no-mise'), path.join(dir, 'a')),
+            { node: path.join(bin('26.10.0'), 'node'), npm: `${bin('26.10.0')} install x y`, npx: `${bin('26.10.0')} install x y` });
+        // mise names the version in use.
+        const mise = path.join(dir, 'mise');
+        fs.writeFileSync(mise, `#!/bin/sh\n[ "$1 $2" = "which node" ] && echo ${path.join(bin('22.1.0'), 'node')}\n`, { mode: 0o755 });
+        assert.deepEqual(link(mise, path.join(dir, 'b')),
+            { node: path.join(bin('22.1.0'), 'node'), npm: `${bin('22.1.0')} install x y`, npx: `${bin('22.1.0')} install x y` });
+        // A node already on PATH (Sprites 1 after link_sprite_node) is left alone.
+        assert.deepEqual(link(mise, path.join(dir, 'c'), `${path.join(installs, 'node', '26', 'bin')}:${tools}`), {});
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('Sprite setup rebuilds Agent Tank node-pty with the active npm tree through wrappers and direct links', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-agent-tank-'));
+    try {
+        const real = path.join(root, 'mise', 'node with spaces');
+        const target = path.join(root, 'shared', 'bin');
+        const npmPrefix = path.join(root, 'agent npm');
+        const bin = path.join(root, 'agent bin');
+        const npmBin = path.join(real, 'lib/node_modules/npm/bin');
+        const nodeGyp = path.join(real, 'lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js');
+        for (const dir of [path.join(real, 'bin'), target, npmBin, path.dirname(nodeGyp), path.join(npmPrefix, 'bin'), bin]) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(nodeGyp, 'synthetic bundled build tool');
+        fs.writeFileSync(path.join(npmBin, 'npm-cli.js'), `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --prefix ]; then shift; mkdir -p "$1/lib/node_modules/agent-tank/node_modules/node-pty"; exit; fi
+    shift
+done
+exit 1
+`, { mode: 0o755 });
+        const launcher = path.join(real, 'bin/npm');
+        fs.writeFileSync(launcher, '#!/bin/sh\nexec "$(dirname "$0")/../lib/node_modules/npm/bin/npm-cli.js" "$@"\n', { mode: 0o755 });
+        const misleading = path.join(target, '../node_modules/node-gyp/bin/node-gyp.js');
+        fs.mkdirSync(path.dirname(misleading), { recursive: true });
+        fs.writeFileSync(misleading, 'not part of the selected npm');
+        fs.writeFileSync(path.join(real, 'bin/node'), `#!/bin/sh
+[ "$1" != -e ] || exit 1
+[ "$(readlink -f "$1")" = "$FIXTURE_NODE_GYP" ] && [ "$2" = rebuild ] || exit 1
+printf 'rebuilt\n' > "$FIXTURE_TRACE"
+`, { mode: 0o755 });
+        fs.writeFileSync(path.join(npmPrefix, 'bin/agent-tank'), '#!/bin/sh\necho 1.2.3\n', { mode: 0o755 });
+        for (const tool of ['make', 'g++']) fs.writeFileSync(path.join(target, tool), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        const pathEnv = { PATH: `${target}:/usr/bin:/bin`, FIXTURE_NODE_GYP: nodeGyp, FIXTURE_TRACE: path.join(root, 'trace') };
+        const wrap = spawnSync('/bin/bash', ['-c', 'source scripts/sprites-agent-setup.sh; link_node_dir "$1" "$2"', 'test', path.join(real, 'bin'), target],
+            { env: pathEnv, timeout: 5000, encoding: 'utf8' });
+        assert.equal(wrap.status, 0, wrap.stderr);
+        assert.equal(fs.lstatSync(path.join(target, 'npm')).isSymbolicLink(), false);
+        const run = (runtimePath: string) => spawnSync('/bin/bash', ['-c', `
+            source scripts/sprites-agent-setup.sh
+            apt-get() { exit 91; }
+            ln() { [ "\${!#}" = /usr/local/bin/agent-tank ] || command ln "$@"; }
+            npm_prefix="$1"; bin_dir="$2"
+            pin_agent_tank 1.2.3
+        `, 'test', npmPrefix, bin], { env: { ...pathEnv, PATH: runtimePath }, timeout: 5000, encoding: 'utf8' });
+        const wrapped = run(pathEnv.PATH);
+        assert.equal(wrapped.status, 0, wrapped.stderr);
+        assert.equal(fs.readFileSync(pathEnv.FIXTURE_TRACE, 'utf8'), 'rebuilt\n');
+        fs.rmSync(path.join(npmPrefix, 'lib/node_modules/agent-tank/.propr-installed'));
+        fs.rmSync(pathEnv.FIXTURE_TRACE);
+        fs.rmSync(launcher);
+        fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', launcher);
+        const direct = run(`${path.join(real, 'bin')}:${pathEnv.PATH}`);
+        assert.equal(direct.status, 0, direct.stderr);
+        assert.equal(fs.readFileSync(pathEnv.FIXTURE_TRACE, 'utf8'), 'rebuilt\n');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown output', () => {
     const check = (listing: string, status: number) => spawnSync('bash', ['-c',
         'source scripts/sprites-agent-setup.sh; sudo() { echo "$listing"; return "$status"; }; verify_node_sudo',
@@ -704,6 +803,26 @@ test('launch delivers explicit extras with file and spec precedence and keeps tr
     assert.equal(agent.env.SPRITES_TOKEN, undefined);
     assert.equal(agent.env[WORKSPACE_TRANSPORT_TOKEN_ENV], undefined);
     assert.equal(transportEnv[WORKSPACE_TRANSPORT_TOKEN_ENV], 'repo-token');
+    await run.release!();
+});
+
+test('Claude Code receives the connector denial in the actual Sprite launch payload', async t => {
+    const { runtime, client, builder } = fixture();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-claude-connectors-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    t.after(() => runtime.close());
+    const key = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+    const config = path.join(root, 'agent.env');
+    fs.writeFileSync(config, `${key}=true\n`);
+    builder.spec.profile.agentType = 'claude';
+    builder.spec.args = ['claude', '--version'];
+    builder.envFile(config).env(key, 'true').env('PACKAGE_MCP_FIXTURE', 'preserved');
+    const run = runtime.start(builder.build(), { extraEnvVars: { [key]: 'true', PROPR_MCP_FIXTURE: 'preserved' } });
+    assert.equal((await run.wait()).exitCode, 0);
+    const { agent } = JSON.parse(client.created[0].launches[0]);
+    assert.equal(agent.env[key], 'false');
+    assert.equal(agent.env.PACKAGE_MCP_FIXTURE, 'preserved');
+    assert.equal(agent.env.PROPR_MCP_FIXTURE, 'preserved');
     await run.release!();
 });
 

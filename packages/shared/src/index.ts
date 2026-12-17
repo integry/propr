@@ -11,6 +11,7 @@ export {
   CLAUDE_RETAINED_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
+  currentVibeModel,
   GROK_MODELS,
   PI_MODELS,
   ALL_MODELS,
@@ -413,6 +414,7 @@ export {
   type AgentLoginOptions,
   type LoginableAgentType,
 } from './agentLogin.js';
+export { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from './claudeCodeConnectors.js';
 
 export {
   PASTED_AGENT_CREDENTIALS,

@@ -44,7 +44,7 @@ export { formatSubscriptionUsage } from './utils/github/formatSubscriptionUsage.
 export type { SubscriptionUsageRecord, SubscriptionUsageMetrics } from './utils/github/formatSubscriptionUsage.js';
 
 export { getGitHubInstallationToken, getAuthenticatedOctokit, validateGithubIntakePrerequisites } from './auth/githubAuth.js';
-export { readGitHubRateBudgets, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW, type GitHubRateBudget } from './auth/githubRateLimit.js';
+export { getGitHubPollingRetryAt, withGitHubCaller, readGitHubRateBudgets, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW, type GitHubRateBudget } from './auth/githubRateLimit.js';
 export type { PaginatedOctokitInstance } from './auth/githubAuth.js';
 export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, signAgentRunGrantRequest } from './auth/systemTaskAuth.js';
 
@@ -447,6 +447,7 @@ export {
 } from './agents/credentials/hostCredentialStaging.js';
 export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
+export { loadSpriteVersion, saveSpriteVersion } from './agents/runtime/sprites/spritesVersion.js';
 export {
     REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';

@@ -46,6 +46,8 @@ export interface UltrafixReviewPanelContext {
 
 export interface ResolveReviewAssignmentsOptions {
     pins?: UltrafixPins;
+    /** Let admission reject an unresolved inherited label instead of silently using the default. */
+    onInheritedModelError?: (error: unknown) => Promise<void>;
     ultrafixPanel?: UltrafixReviewPanelContext;
     /** Enables panel selection for plain `/review` when `pr_review_use_panel` is true. */
     reviewPanel?: UltrafixReviewPanelContext;
@@ -64,8 +66,9 @@ export function buildReviewPanelOptions(params: {
     headSha: string | null | undefined;
     ultrafixMeta?: { reviewPanelSize?: number; pins?: UltrafixPins };
     correlationId?: string;
+    onInheritedModelError?: ResolveReviewAssignmentsOptions['onInheritedModelError'];
 }): ResolveReviewAssignmentsOptions {
-    const { octokit, repoOwner, repoName, pullRequestNumber, headSha, ultrafixMeta, correlationId } = params;
+    const { octokit, repoOwner, repoName, pullRequestNumber, headSha, ultrafixMeta, correlationId, onInheritedModelError } = params;
     const panel: UltrafixReviewPanelContext = {
         repoOwner, repoName, pullRequestNumber,
         loadHeadCommitMessage: async () => {
@@ -78,8 +81,8 @@ export function buildReviewPanelOptions(params: {
         },
     };
     return ultrafixMeta
-        ? { ...(ultrafixMeta.pins && { pins: ultrafixMeta.pins }), ultrafixPanel: { ...panel, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
-        : { reviewPanel: panel };
+        ? { onInheritedModelError, ...(ultrafixMeta.pins && { pins: ultrafixMeta.pins }), ultrafixPanel: { ...panel, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
+        : { onInheritedModelError, reviewPanel: panel };
 }
 
 async function resolveAuthorFromLatestTask(
@@ -352,6 +355,7 @@ async function resolveUnpinnedReviewAssignments(
     };
 
     let modelsToReview: string[];
+    let inheritsPRModel = false;
     if (requestedModels && requestedModels.length > 0) {
         // Explicit model(s) specified in /review command
         modelsToReview = requestedModels;
@@ -370,6 +374,7 @@ async function resolveUnpinnedReviewAssignments(
         } else if (llm) {
             // Fall back to llm from labels only if no pr_review_model configured
             modelsToReview = [llm];
+            inheritsPRModel = true;
             correlatedLogger.info({ llm }, 'No pr_review_model configured, falling back to llm from labels');
         } else {
             modelsToReview = ['default'];
@@ -382,10 +387,11 @@ async function resolveUnpinnedReviewAssignments(
                 const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
                 addAssignment({ agentAlias: resolvedAlias, model: resolvedModel, label: resolvedModel });
             } else {
-                const resolution = await resolveLlmLabel(modelLabel);
+                const resolution = await resolveLlmLabel(modelLabel, { requireSelectedVibeModel: hasExplicitRequestedModels });
                 addAssignment({ agentAlias: resolution.agentAlias, model: resolution.model, label: modelLabel });
             }
         } catch (resolveError) {
+            if (inheritsPRModel) await options?.onInheritedModelError?.(resolveError);
             correlatedLogger.warn({ modelLabel, error: (resolveError as Error).message }, 'Failed to resolve review model, skipping');
         }
     }

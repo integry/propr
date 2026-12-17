@@ -98,7 +98,8 @@ for (const phase of ['inUse', 'provisioning'] as const) {
         assert.equal(await redis.exists(lease), 0);
         assert.equal(await redis.hget(key + ':runners', name), phase);
 
-        const routes = createInstanceSpritesRoutes({ env, redis: apiRedis, createProvider: () => sprites(organization) });
+        const routes = createInstanceSpritesRoutes({ env, redis: apiRedis, createProvider: () => sprites(organization),
+            versions: { loadSpriteVersion: async () => 1, saveSpriteVersion: async () => true } });
         const listed = await call(routes.getSprites, undefined);
         assert.equal(listed.status, 200);
         assert.equal(listed.json.count, 1);

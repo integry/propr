@@ -53,6 +53,47 @@ async function fixture(t: TestContext) {
   return { database, store: new ExtensionLibraryStore(database, { SYSTEM_TASK_SECRET: 'synthetic-private-custody-test-key' }) };
 }
 
+test('GitHub source swaps guard synthetic credentials and commit the bundle, scopes and automation together', async t => {
+  const { database, store } = await fixture(t);
+  const source = { kind: 'github', repository: 'team/repo', commit: 'a'.repeat(40), directory: 'skills/docs' } as const;
+  const original = await store.importSkill('1', skillFiles(), source);
+  await database.schema.alterTable('agent_definitions', table => {
+    table.integer('revision'); table.integer('updated_at');
+  });
+  await database('agent_definitions').insert({ id: 'editor', name: 'Editor', revision: 1, updated_at: 1, extensions: JSON.stringify({ servers: ['docs'], skills: [original.id] }) });
+  const marker = 'fixture-credential-marker';
+  const initial = await save(store, input([server()], [skill(original.id)]), { docs: marker });
+  const sealed = (await store.head()).secretsEncrypted;
+  const before = async () => ({ library: await store.readLibrary('1'), bundles: await store.listSkillBundles('1'), editor: await database('agent_definitions').first() });
+  const originalState = await before();
+  const change = { source: { ...source, commit: 'b'.repeat(40), trackingBranch: 'feature/docs' }, files: skillFiles(), expectedRevision: initial.revision };
+  const guarded = (error: unknown) => error instanceof Error && error.message === 'Secrets cannot appear in public library fields';
+  await assert.rejects(store.replaceGithubSkillSource('1', original.id, { ...change, limits: { repositories: [], agents: [marker], autoApply: false } }), guarded);
+  await assert.rejects(store.replaceGithubSkillSource('1', original.id, { ...change, source: { ...change.source, trackingBranch: marker } }), guarded);
+  await assert.rejects(store.replaceGithubSkillSource('1', original.id, { ...change, source: { ...change.source, directory: 'skills/other' } }), /Skill source changed/);
+  await assert.rejects(store.replaceGithubSkillSource('1', original.id, { ...change, expectedRevision: initial.revision - 1 }), /library changed/);
+  assert.deepEqual(await before(), originalState);
+
+  const rejected = new ExtensionLibraryStore(database, store.environment);
+  t.mock.method(rejected, 'writeRevision', async () => { throw new Error('injected write failure'); });
+  await assert.rejects(rejected.replaceGithubSkillSource('1', original.id, change), /injected write failure/);
+  assert.deepEqual(await before(), originalState);
+
+  const limits = { repositories: ['team/other'], agents: ['claude'], autoApply: false };
+  const { bundle, library } = await store.replaceGithubSkillSource('1', original.id, { ...change, limits });
+  assert.deepEqual(bundle.source, change.source);
+  assert.deepEqual(library.skills, [{ ...skill(bundle.id), ...limits }]);
+  assert.equal(library.revision, initial.revision + 1);
+  assert.equal(library.replacedSkills?.[original.id], bundle.id);
+  assert.equal((await store.listSkillBundles('1')).length, originalState.bundles.length + 1);
+  assert.equal((await store.head()).secretsEncrypted, `${initial.revision}:${sealed}`);
+  assert.deepEqual(library.secrets, initial.secrets);
+  assert.ok(!JSON.stringify({ library, bundle }).includes(marker));
+  const editor = await database('agent_definitions').first();
+  assert.equal(editor.revision, 2);
+  assert.deepEqual(JSON.parse(editor.extensions), { servers: ['docs'], skills: [bundle.id] });
+});
+
 test('library save requires the expected revision and refuses malformed input without mutations', async t => {
   const { database, store } = await fixture(t);
   assert.equal((await store.readLibrary('1')).revision, 0);

@@ -63,6 +63,10 @@ An `AgentRuntime` starts a spec and returns a handle with `stdout`/`stderr` stre
 
 Credential mounts in a spec are tagged with their provider store (`credentialStore`). Before a runtime with bind mounts starts the spec, `runAgent` asks the credential broker (`packages/core/src/agents/credentials/`) to stage a per-run copy of the files listed in that provider's manifest (`providerManifests.ts`). It then points the mount at the copy. When the run settles, refreshed token files are written back to the canonical store under a lock, and the newer copy wins. Specs that resume provider sessions from the store mark the mount `perRun: false` and keep the direct mount. `PROPR_AGENT_CREDENTIAL_BROKER=legacy` restores direct mounts everywhere. In clone mode, any provider credential mounts still require access to their host paths. A remote runtime can use `CredentialBroker.materialize()` to get the files to send and `commit()` with the files it gets back.
 
+### Claude Code account connectors
+
+ProPR-managed Claude Code starts with personal claude.ai account connector discovery blocked, including on interactive sign-in and restricted runs. This does not sign Claude Code out, edit the account's connector settings, or change the instance and package MCP servers explicitly configured for the run. The launch policy covers Claude Code fetching its own account connectors, not connectors delivered by a separate Claude host or an unsupported custom CLI.
+
 ### Workspace Transport
 
 How the task workspace reaches a run is a `WorkspaceTransport` (`packages/core/src/git/workspaceTransport.ts`), selected per run by `AgentRunSpec.workspace.mode`, then `PROPR_WORKSPACE_TRANSPORT` (`bind` or `clone`), then `bind` on a runtime that can bind-mount and `clone` on one that cannot. Runtimes list the transports they support in the `workspaceTransports` capability; `DockerRuntime` supports both and keeps `bind` as its default.

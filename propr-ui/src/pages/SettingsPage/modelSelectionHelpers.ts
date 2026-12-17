@@ -184,6 +184,16 @@ export function buildSelectableModels(agentType: AgentType, modelIds: string[], 
   return Array.from(modelMap.values());
 }
 
+/** The rows and the bulk-selection action must operate on the same inventory. */
+export function buildStandardSelectableModels(
+  agentType: AgentType,
+  availableModelIds: readonly string[],
+  supportedModels: readonly string[],
+  defaultModel?: string,
+): ModelInfo[] {
+  return buildSelectableModels(agentType, [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])]);
+}
+
 export function buildImplementationAgentOptions(enabledAgents: ModelSelectionAgent[]): AgentOption[] {
   return enabledAgents.map(agent => ({
     value: agent.alias,

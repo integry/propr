@@ -161,14 +161,15 @@ const realRecovery = await import('../src/jobs/prCommentCollisionRecovery.js');
 const realPending = await import('../src/jobs/prPendingComments.js');
 let realReentryHelpers = false;
 const combinedComments: unknown[][] = [];
+const admissionAgent = { agentAlias: 'claude', model: 'model' };
 // Deferral and timeline helpers are real; GitHub policy loading and admission are faked.
 const workflowJobs = await import('../src/jobs/repositoryWorkflow.js');
 const modules: Record<string, Record<string, unknown>> = {
     // The real agent-capacity helpers are covered by agentCapacityDeferral.test.ts; here only the follow-up's path.
     agentCapacityDeferral: {
-        checkJobAgentCapacity: async (_job: unknown, requests: () => Promise<unknown>) => {
+        checkJobAgentCapacity: async (_job: unknown, requests: unknown) => {
             observedParents.push(currentAgentAdmissionNesting()?.parent);
-            assert.equal(typeof requests, 'function', 'the agent is resolved only when a policy needs it');
+            assert.deepEqual(requests, [admissionAgent]);
             if (refuseAgentCapacity) throw Object.assign(new Error('Waiting for agent capacity'), { name: 'AgentCapacityError', aliases: ['claude'] });
             return undefined;
         },
@@ -229,6 +230,7 @@ const modules: Record<string, Record<string, unknown>> = {
     reviewScopeExclusions: { scopeExclusionsSectionForFix: async () => '' },
     prCommentAgentUtils: {
         generateSummaryTitle: noOp, resolvePRCommentModelName: async () => 'model',
+        resolvePRCommentAdmissionAgent: async () => admissionAgent,
         resolvePRCommentRuntime: async () => spriteRuntime ?? { kind: 'docker' },
         resolveAndExecuteAgent: async () => {
             observedParents.push(currentAgentAdmissionNesting()?.parent);

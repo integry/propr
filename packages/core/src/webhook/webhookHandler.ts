@@ -1,3 +1,4 @@
+import { cleanupClosedPullRequestBranch } from '../git/repoManager.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
@@ -18,7 +19,7 @@ import { handlePullRequestConflictDetection, handlePushConflictDetection } from 
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';
 import { classifyPullRequestStatusEdit, signalPullRequestStatusFromWebhook } from './pullRequestStatusWebhook.js';
 import type { IssuesEvent, IssueCommentEvent, PullRequestReviewCommentEvent, PullRequestEvent, CheckRunEvent } from '@octokit/webhooks-types';
-import { getRepositoryFullName, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
+import { getRepositoryFullName, getClosedSameRepoPullRequestHead, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
     isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent } from './webhookPayloadGuards.js';
 import { buildDeliveryInterest, type DeliveryInterest } from '../intake/routingDeliveryInterest.js';
 import type { Redis } from 'ioredis';
@@ -454,6 +455,9 @@ export async function processWebhookEvent(
             return { status: 'ignored', reason: 'repository_not_monitored' };
         }
     }
+
+    const closedPrHead = getClosedSameRepoPullRequestHead(eventType, payload);
+    if (closedPrHead) void cleanupClosedPullRequestBranch(closedPrHead);
 
     const blocker = await readIntakeBlocker?.();
     await waitForIntentWithdrawal(handleIntentWithdrawal(payload, eventType, Boolean(blocker)), repository, correlatedLogger);

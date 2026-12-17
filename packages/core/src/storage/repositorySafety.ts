@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import type { StorageProtection } from '@propr/shared';
 import { assertRealDirectory } from './lifecycle.js';
+import { REPOSITORY_PREPARATION_DIRECTORY } from '../git/repositoryPaths.js';
 
 const exec = promisify(execFile);
 const gitEnvironment = () => ({ PATH: process.env.PATH, HOME: os.tmpdir(), LANG: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' });
@@ -155,8 +156,19 @@ export async function auditRepository(directory: string, identity: RepositoryIde
 export async function repositoryMetadataFingerprint(directory: string): Promise<string> {
   const gitDir = path.join(directory, '.git');
   await assertRealDirectory(gitDir);
-  const allowed = new Set(['config', 'description', 'HEAD', 'index', 'packed-refs', 'FETCH_HEAD', 'ORIG_HEAD', 'COMMIT_EDITMSG', 'objects', 'refs', 'logs', 'info', 'hooks', 'branches']);
-  for (const name of await fs.readdir(gitDir)) if (!allowed.has(name)) throw new Error('unknown_git_state');
+  const allowed = new Set(['config', 'description', 'HEAD', 'index', 'packed-refs', 'FETCH_HEAD', 'ORIG_HEAD', 'COMMIT_EDITMSG', 'objects', 'refs', 'logs', 'info', 'hooks', 'branches', REPOSITORY_PREPARATION_DIRECTORY]);
+  for (const name of await fs.readdir(gitDir)) {
+    if (!allowed.has(name)) throw new Error('unknown_git_state');
+    if (name === REPOSITORY_PREPARATION_DIRECTORY) {
+      // The released preparation gate leaves only an empty readers directory.
+      // It is not Git metadata, but an active/unknown gate must block reclamation.
+      const directory = path.join(gitDir, name);
+      const readers = path.join(directory, 'readers');
+      await assertRealDirectory(readers);
+      const entries = await fs.readdir(directory);
+      if (entries.length !== 1 || entries[0] !== 'readers' || (await fs.readdir(readers)).length) throw new Error('unknown_git_state');
+    }
+  }
   if ((await fs.readdir(path.join(gitDir, 'branches')).catch(error => { if (error.code === 'ENOENT') return []; throw error; })).length) throw new Error('unknown_git_state');
   const hash = createHash('sha256');
   const collect = async (relative: string): Promise<void> => {

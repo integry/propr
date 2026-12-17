@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Octokit } from '@octokit/core';
-import { createGitHubRateMonitor, GitHubRateLimitError, readGitHubRateBudgets, withGitHubCaller } from '../src/auth/githubRateLimit.js';
+import { createGitHubRateMonitor, getGitHubPollingRetryAt, getInstallationRateMonitor, GitHubRateLimitError, readGitHubRateBudgets, withGitHubCaller } from '../src/auth/githubRateLimit.js';
 import { withRetry } from '../src/utils/retryHandler.js';
 
 test('GitHub rate-limit errors stop retries and block Octokit until the header deadline', async t => {
@@ -84,4 +84,31 @@ test('a GraphQL primary rate limit pauses GraphQL while REST remains available',
     }
     assert.deepEqual((await github.request('GET /installation')).data, { id: 123 });
     assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('daemon polling honors a shared REST cooldown but ignores GraphQL-only exhaustion', async t => {
+    const now = 1_800_000_000_000;
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const window = (resource: 'graphql' | 'core', resetAt: number) =>
+        JSON.stringify({ budget: { resource, remaining: 0, limit: 5000, resetAt } });
+    const monitor = getInstallationRateMonitor('polling-test');
+    const github = new Octokit({ auth: 'ghs_test', request: {
+        fetch: async () => Response.json({ id: 123 }),
+    } });
+    monitor.attach(github);
+    const windows = new Map<string, string>([
+        ['system:github-rate-budget:polling-test:graphql', window('graphql', now + 60_000)],
+    ]);
+    monitor.setStorage(async key => windows.get(key) ?? null, async () => {});
+    await github.request('GET /installation');
+    assert.equal(getGitHubPollingRetryAt(), 0);
+
+    const resetAt = now + 30_000;
+    windows.set('system:github-rate-budget:polling-test:core', window('core', resetAt));
+    t.mock.timers.tick(15_001);
+    await assert.rejects(github.request('GET /installation'), GitHubRateLimitError);
+    assert.equal(getGitHubPollingRetryAt(), resetAt);
+    t.mock.timers.tick(resetAt - Date.now());
+    await github.request('GET /installation');
+    assert.ok(getGitHubPollingRetryAt() <= Date.now());
 });
