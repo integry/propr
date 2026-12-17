@@ -20,7 +20,7 @@ info:
 
     ## Errors
 
-    New routes answer every error with the `ErrorEnvelope` (`code`, `message`, optional `hint`). Existing routes still return the ad-hoc `LegacyError` (`{ "error": "…" }`) and are marked `x-legacy-error: true`.
+    New JSON routes answer errors with the `ErrorEnvelope` (`code`, `message`, optional `hint`). Existing routes still return the ad-hoc `LegacyError` (`{ "error": "…" }`) and are marked `x-legacy-error: true`. Specialized non-JSON endpoints document their own response shapes.
 
     ## Coverage
 
@@ -30,8 +30,8 @@ info:
     identifier: Apache-2.0
   x-route-coverage:
     total: 385
-    documented: 144
-    undocumented: 241
+    documented: 145
+    undocumented: 240
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -7707,29 +7707,62 @@ paths:
   /api/mcp/dot/checkout/{id}:
     post:
       operationId: postApiMcpDotCheckoutId
-      summary: POST /api/mcp/dot/checkout/{id}
-      description: This route is registered but not documented yet.
+      summary: Download the pinned checkout for a live Dot assignment
+      description: Use an empty POST on the same origin as the configured MCP endpoint. Only the assigned registered Dot worker with the current lease for a monitored repository can download the archive. Before using it, verify `X-ProPR-Dot-Commit` equals the assignment commit. Keep the bearer and lease out of URLs and logs.
       tags:
         - MCP
       security:
-        - mcpOAuth:
-            - read
+        - dotWorkerBearer: []
       parameters:
         - name: id
           in: path
           required: true
+          description: UUID of the claimed Dot assignment.
           schema:
             type: string
+        - name: X-ProPR-Dot-Repository
+          in: header
+          required: true
+          description: Repository handle (`owner/repo`) from the assignment.
+          schema:
+            type: string
+            maxLength: 255
+        - name: X-ProPR-Dot-Lease
+          in: header
+          required: true
+          description: Current lease from the assignment.
+          schema:
+            type: string
+            pattern: ^[a-f0-9]{64}$
       responses:
         "200":
-          description: Success. The response body is not documented yet.
+          description: Uncompressed tar archive of tracked files at the pinned assignment commit.
+          headers:
+            X-ProPR-Dot-Commit:
+              required: true
+              description: Exact Git commit exported by the archive.
+              schema:
+                type: string
+            Content-Disposition:
+              required: true
+              description: Download attachment (`checkout.tar`).
+              schema:
+                type: string
+          content:
+            application/x-tar: {}
         "401":
-          $ref: "#/components/responses/LegacyUnauthorized"
-        default:
-          $ref: "#/components/responses/LegacyUnexpectedError"
-      x-propr-auth: mcp
-      x-undocumented: true
-      x-legacy-error: true
+          description: Missing or invalid worker authentication, request headers, or assignment ID. Empty body.
+        "404":
+          description: MCP is disabled, or the checkout is unavailable or not authorized for this worker and lease. Empty body.
+        "429":
+          description: There are too many checkout downloads in progress, or this assignment is already downloading. Empty body.
+          headers:
+            Retry-After:
+              required: true
+              description: How many seconds to wait before retrying.
+              schema:
+                type: string
+      x-propr-auth: dotWorker
   /api/metrics:
     get:
       operationId: getApiMetrics
@@ -20638,6 +20671,10 @@ components:
       type: http
       scheme: bearer
       description: Ephemeral, run-scoped extension gateway token. Not a GitHub, Connect or MCP OAuth grant.
+    dotWorkerBearer:
+      type: http
+      scheme: bearer
+      description: A dedicated registered ProPR Dot worker bearer. Browser, GitHub, instance and MCP OAuth credentials do not authorize a Dot checkout.
     mcpOAuth:
       type: oauth2
       description: OAuth 2.1 access token issued to MCP clients by `/authorize` and `/token` (PKCE, public clients). Every token carries `read`, which is all `/api/mcp` itself requires; each MCP tool then checks its own scope, as listed in the MCP guide (docs/features/mcp).
