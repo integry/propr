@@ -336,17 +336,25 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         const expired = await call('expired', token, identity) as string[];
         if (expired.length) recovering();
         for (let i = 0; i < expired.length; i += 3) {
-            if (await removeOn(expired[i + 2], expired[i + 1])) await release(expired[i]);
+            let removed: boolean;
+            try { removed = await removeOn(expired[i + 2], expired[i + 1]); }
+            catch (error) {
+                // A failed probe never releases capacity. Only isolation in the
+                // current ledger generation permits other runners to proceed.
+                if (await call('recovery-isolated', expired[i]) !== 1) throw error;
+                continue;
+            }
+            if (removed) await release(expired[i]);
         }
     };
     // Fence this owner, and with it every nested execution charged under it
     // (unless it finished normally while they run: then it is `draining`).
     // Executions are removed child first, each through its own runner: physical
     // nested work never outlives its fenced parent, on local cleanup as on external recovery.
-    const fenceAndStop = async () => {
+    const fenceAndStop = async (removalUnconfirmed = false) => {
         let coordinationError: unknown;
         let fenced: unknown;
-        try { fenced = await call('fence'); } catch (error) { coordinationError = error; }
+        try { fenced = await call('fence', token, removalUnconfirmed ? 'unconfirmed' : ''); } catch (error) { coordinationError = error; }
         const nestedHolders = Array.isArray(fenced) ? (fenced as string[]).slice(1) : [];
         const unreachable = new Set<string>();
         for (let i = 0; i < nestedHolders.length; i += 3) {
@@ -365,7 +373,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             // Stop physical work even while Redis is unavailable. Retain the
             // reservation if either coordination or the runner's removal failed.
             const { draining, nestedHolders, unreachable, coordinationError } = acquired
-                ? await fenceAndStop()
+                ? await fenceAndStop(Boolean(id) && callerRemoves && !removalConfirmed)
                 : { draining: false, nestedHolders: [], unreachable: new Set<string>(), coordinationError: undefined };
             if (!acquired) await removeOwn();
             if (coordinationError) throw coordinationError;

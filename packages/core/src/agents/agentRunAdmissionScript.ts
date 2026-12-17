@@ -23,9 +23,10 @@
  * `runnerShared` (charged under the parent's slot of the same runner) and
  * `scope` (the scope this holder registered).
  * A revocation matches the enrolled machine via each definition's recorded admission identity.
- * A standalone attached holder can be quarantined (`revokedIdentity`): it stays
- * charged, and that physical runner is excluded without blocking unrelated runners.
- * Releasing it requires a confirmed removal from the caller (ARGV[4] = 'removed').
+ * A standalone attached remote holder can be isolated during uncertain cleanup
+ * (`unconfirmedIdentity`) or quarantined after permanent revocation (`revokedIdentity`).
+ * It stays charged and its physical runner is excluded without blocking unrelated runners.
+ * Releasing any attached enrolled remote holder requires confirmed removal (ARGV[4] = 'removed').
  *
  * Acquire with several candidate runners (ARGV[15..] adds one id, limit,
  * identity triple per further candidate, KEYS[6..] their usage sets) admits on
@@ -72,10 +73,14 @@ local function children(list, parent)
 end
 -- Only a live holder can carry nested executions or keep its registered scope.
 local function live(r) return r.state ~= 'recovering' and r.state ~= 'draining' and r.deadline > now end
-local function quarantined(r, generation)
+local function isolatedIdentity(r, generation)
   -- An unstamped legacy holder is first-generation only: unknown holders of a
   -- subsequent generation must retain the full recovery barrier.
-  return r.revokedIdentity and (r.generation or 0) == generation
+  if (r.generation or 0) == generation then return r.revokedIdentity or r.unconfirmedIdentity end
+end
+local function enrolledIdentity(r)
+  local identity = r.runner and redis.call('HGET', KEYS[4], r.runner)
+  if identity and string.sub(identity, 1, 7) == 'remote:' then return identity end
 end
 local function forgetScope(r, owner)
   if r.scope and redis.call('HGET', KEYS[3], r.scope) == owner then redis.call('HDEL', KEYS[3], r.scope) end
@@ -120,12 +125,13 @@ if op == 'acquire' then
   local top, same, onRunner, quarantinedRunner = 0, 0, {}, {}
   for _,e in ipairs(list) do
     local r = e[2]
-    -- Recovery remains a global barrier except for confirmed permanent
-    -- revocation of a standalone remote holder in this generation. That holder
+    -- Recovery remains a global barrier except for isolated standalone
+    -- remote holders in their own admission generation. That holder
     -- still counts; all definitions of its physical runner stay unavailable.
     if r.state == 'recovering' then
-      if not quarantined(r, generation) then return reply(0) end
-      quarantinedRunner[r.revokedIdentity] = true
+      local isolated = isolatedIdentity(r, generation)
+      if not isolated then return reply(0) end
+      quarantinedRunner[isolated] = true
     end
     -- Nested executions are charged under their parent's global slot.
     if not r.parent then top = top + 1 end
@@ -215,7 +221,6 @@ if op == 'expired' then
     config = ARGV[4]
   end
   if not config and redis.call('HLEN', KEYS[1]) > 0 then return redis.error_reply('Agent admission configuration missing; drain before recovery') end
-  local generation = config and (cjson.decode(config).generation or 0)
   local list = records()
   local parents, fenced = {}, {}
   for _,e in ipairs(list) do if e[2].parent then parents[e[2].parent] = true end end
@@ -224,7 +229,7 @@ if op == 'expired' then
     -- A finished parent keeps its slot while its nested executions run.
     if r.state == 'draining' then
       if not parents[e[1]] then fenced[e[1]] = true end
-    elseif (r.deadline <= now or r.state == 'recovering') and not quarantined(r, generation) then
+    elseif (r.deadline <= now or r.state == 'recovering') and not r.revokedIdentity then
       fenced[e[1]] = true
     end
   end
@@ -287,7 +292,7 @@ if op == 'fence-runner' or op == 'fence-enrolment' then
       -- Durable revocation prohibits reconnect, not a still-running container.
       -- Only an independently charged holder can stop blocking healthy runners.
       if revokedIdentity and r.id and r.id ~= '' and r.runner and not r.parent and not parents[e[1]]
-        and (r.generation or 0) == generation and redis.call('HGET', KEYS[4], r.runner) == revokedIdentity
+        and (r.generation or 0) == generation and enrolledIdentity(r) == revokedIdentity
         and not r.revokedIdentity then
         r.revokedIdentity = revokedIdentity
         changed = true
@@ -300,8 +305,15 @@ end
 local value = redis.call('HGET', KEYS[1], token)
 if not value then return 0 end
 local r = cjson.decode(value)
+if op == 'recovery-isolated' then
+  local config = redis.call('GET', KEYS[2])
+  local generation = config and (cjson.decode(config).generation or 0)
+  return (r.state == 'recovering' and isolatedIdentity(r, generation)) and 1 or 0
+end
 if op == 'release' then
-  if r.state ~= 'recovering' or (r.revokedIdentity and ARGV[4] ~= 'removed') then return 0 end
+  -- A lease estimate is never sufficient even before the revocation fence
+  -- arrives: Redis and the runner enrollment database cannot commit together.
+  if r.state ~= 'recovering' or (r.id and enrolledIdentity(r) and ARGV[4] ~= 'removed') then return 0 end
   local list = records()
   -- The parent's reservation outlives every nested execution charged under it.
   if children(list, token) > 0 then return 0 end
@@ -323,7 +335,8 @@ if op == 'release' then
 end
 if op == 'fence' then
   local list = records()
-  if live(r) and children(list, token) > 0 then
+  local childCount = children(list, token)
+  if ARGV[4] ~= 'unconfirmed' and live(r) and childCount > 0 then
     -- Normal completion with nested executions still running: the slot stays
     -- charged (draining) and no further nested execution can join it.
     r.state = 'draining'
@@ -332,6 +345,11 @@ if op == 'fence' then
     return 2
   end
   r.state = 'recovering'
+  if ARGV[4] == 'unconfirmed' and r.id and not r.parent and childCount == 0 then
+    local config = redis.call('GET', KEYS[2])
+    local generation = config and (cjson.decode(config).generation or 0)
+    if (r.generation or 0) == generation then r.unconfirmedIdentity = enrolledIdentity(r) end
+  end
   -- Reply {1, nested token, nested handle, nested runner, ...}: the caller
   -- removes (through each one's runner) and releases those nested executions
   -- before its own execution.

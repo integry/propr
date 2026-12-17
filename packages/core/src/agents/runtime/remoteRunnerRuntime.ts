@@ -22,8 +22,8 @@
  *   the image's own are refused.
  * - Restricted networking: available only after the runner reports a successful enrolment probe.
  * - Admission: dispatch boundary; genuine removal is confirmed by the runner.
- *   A live owner keeps the ordinary disconnect estimate, but it never clears
- *   a quarantined revoked run; a lost owner has no lease estimate to use.
+ *   A live owner can settle a task on the ordinary disconnect estimate, but
+ *   releasing its attached slot requires confirmation from the runner.
  *   While the connection is lost the runner keeps its runs for its own grace
  *   window, so the runner's grace (`propr runner run --grace-seconds`) must not exceed
  *   this runtime's (`PROPR_REMOTE_RUNNER_GRACE_MS`, both 3 minutes by default).
@@ -216,7 +216,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     /** Probe outcomes by image, with when they were taken. */
     private readonly probes = new Map<string, { at: number; hello: RemoteRunnerConnection['hello']; status: Promise<RemoteRunnerAgentImageStatus> }>();
 
-    /** Admitted at dispatch: the run id is attached before the start request, and a quarantined slot is freed only once removal is confirmed. */
+    /** Admitted at dispatch: the run id is attached before the start request, and the slot is freed only once removal is confirmed. */
     readonly admission: AgentRuntimeAdmission = {
         boundary: 'dispatch',
         identity: async () => `remote:${this.runnerId}`,
@@ -407,7 +407,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         if (record) record.removed = true;
     }
 
-    /** The ordinary disconnect estimate is not positive proof and never releases quarantine. */
+    /** A lease estimate can end the wait, but never confirms removal. */
     async confirmExecutionGone(handle: string): Promise<void | 'lease_elapsed'> {
         const record = this.records.get(handle);
         try {
@@ -423,7 +423,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             if (await this.runnerRevoked(this.runnerId)) throw error;
             return 'lease_elapsed';
         } finally {
-            // An unconfirmed run stays charged in the durable ledger when it is quarantined.
+            // An unconfirmed attached run stays charged in the durable admission ledger.
             this.records.delete(handle);
         }
     }

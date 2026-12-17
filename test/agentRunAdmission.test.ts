@@ -762,6 +762,33 @@ test('an already recovering revoked remote holder stays charged but healthy capa
     await healthy.finish();
 });
 
+test('a live owner lease estimate cannot release before revocation, and confirmed reconnect can recover', integration, async () => {
+    const remote = remoteRunner('remote:disconnected');
+    const other = remoteRunner('remote:healthy-peer');
+    const config = { instance: 'ordinary-remote-no-proof', limit: 2 };
+    const run = (await admitRemote({ id: 'disconnected' }, remote.hooks, { config }))!;
+    await run.attach('synthetic-still-running');
+    remote.alive.add('synthetic-still-running');
+    remote.block(new Error('offline synthetic fixture'));
+    const [key] = agentAdmissionKeys(config.instance);
+    // DB revocation (if any) has not yet reached Redis. The attached physical
+    // charge must survive this ordinary lease completion regardless.
+    await run.finish(false);
+    const retained = JSON.parse((await redis.hget(key, run.token))!);
+    assert.equal(retained.unconfirmedIdentity, 'remote:disconnected');
+    assert.equal(retained.revokedIdentity, undefined);
+    const runners = (id: string) => id === 'disconnected' ? remote.hooks : undefined;
+    const healthy = (await admitRemote({ id: 'healthy-peer' }, other.hooks, { config, runners }))!;
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+    assert.ok(remote.alive.has('synthetic-still-running'), 'an unreachable runner is not physically cleaned up by an estimate');
+    await healthy.finish();
+    remote.block();
+    const afterReconnect = (await admitRemote({ id: 'healthy-peer' }, other.hooks, { config, runners }))!;
+    assert.deepEqual(remote.removed, ['synthetic-still-running'], 'a confirmed remove can reclaim the transient hold');
+    assert.equal(await redis.hget(key, run.token), null);
+    await afterReconnect.finish();
+});
+
 test('revoked work occupying the full global limit is not treated as spare capacity', integration, async () => {
     const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
     const remote = remoteRunner('remote:dead-full');

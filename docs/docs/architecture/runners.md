@@ -243,13 +243,14 @@ can be reattached. Keep the runner's grace no longer than the worker's.
   stops the run. Recovery then removes the execution through the runner's own
   hook (`removeExecution`) before the slot is released. An unreachable holder
   normally blocks new starts until recovery works. A standalone attached
-  holder of a permanently revoked enrolled runner can instead be quarantined:
-  its capacity remains charged, while healthy runners can use spare capacity.
+  holder with unconfirmed cleanup can instead be isolated (or quarantined
+  after permanent revocation). Its capacity remains charged, while healthy
+  runners can use spare capacity.
 
 A run past its grace window fails on the instance with a transport error. A
 live owner can still finish an ordinary disconnect after the lease grace
-period, but that is not removal proof. When revocation has fenced the holder
-in Redis, an ordinary lease estimate cannot release its quarantine. Recovery
+period, but that is not removal proof and cannot release an attached remote
+holder, even before a revocation fence reaches Redis. Recovery
 after a worker crash has no owner estimate and requires evidence that the run
 is gone before releasing its charge.
 
