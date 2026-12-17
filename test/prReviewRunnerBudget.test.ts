@@ -7,6 +7,7 @@ import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import knex from 'knex';
 import { DotAgent } from '../packages/core/src/agents/impl/DotAgent.js';
+import { closeConnection as closeAgentDatabase } from '../packages/core/src/db/connection.js';
 import { DotAgentQueue, type DotAgentClaim } from '../packages/core/src/agents/dot/DotAgentQueue.js';
 import { up as addDotWork } from '../packages/core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addDotPlan } from '../packages/core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
@@ -294,7 +295,7 @@ test('Dot receives the reviewed SHA and a fitting budget with whole-file omissio
 
 test('the real PR review runner waits for a scheduled Dot claim, then consumes a fenced result after the original wall-clock deadline', async t => {
     const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-    t.after(() => database.destroy());
+    t.after(() => Promise.all([database.destroy(), closeAgentDatabase()]));
     for (const up of [addDotWork, addDotPlan, addDotMerge, addDotDefaults, addDotReviewWindow]) await up(database);
     const minute = 60_000;
     const started = 1_798_000_000_000;
