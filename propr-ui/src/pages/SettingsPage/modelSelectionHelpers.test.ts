@@ -82,12 +82,14 @@ describe('Antigravity model recommendations', () => {
 
 
 describe('Vibe GLM selection', () => {
-  it('offers GLM in agent configuration, task, planning and review options', () => {
+  it('offers GLM 5.4 and 5.3 and excludes retired GLM 5.2 in agent configuration, task, planning and review options', () => {
     const models = buildSelectableModels('vibe', []);
     const agents = [{ alias: 'mistral-work', enabled: true, supportedModels: models.map(model => model.id) }];
+    expect(agents[0].supportedModels).not.toContain('zai-glm-5-2');
     for (const build of [buildAllModelOptions, buildPlanGenerationOptions, buildPrReviewOptions]) {
       const options = build(agents);
-      for (const minor of ['3', '2']) {
+      expect(options.some(option => option.value === 'mistral-work:zai-glm-5-2')).toBe(false);
+      for (const minor of ['4', '3']) {
         expect(options.find(option => option.value === `mistral-work:zai-glm-5-${minor}`)).toMatchObject({
           label: `mistral-work - GLM 5.${minor}`, enabled: true,
         });

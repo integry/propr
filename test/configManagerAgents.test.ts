@@ -439,7 +439,7 @@ describe('agent config migration', () => {
 
 
 test('Vibe migration preserves configured models, credentials, defaults and explicit CLI pins', () => {
-    for (const defaultModel of ['mistral-medium-3.5', 'local', 'my-private-model', 'zai-glm-5-2']) {
+    for (const defaultModel of ['mistral-medium-3.5', 'local', 'my-private-model', 'zai-glm-5-3']) {
         const agent = createAgent({ type: 'vibe', supportedModels: [defaultModel], defaultModel,
             configPath: '/srv/vibe-account', envVars: { MISTRAL_API_KEY: 'test-key' },
             cliVersionType: 'specific', cliVersion: '2.25.4', cliVersionResolved: '2.25.4' });
@@ -454,6 +454,19 @@ test('Vibe migration preserves configured models, credentials, defaults and expl
     }
 });
 
+
+test('Vibe upgrades GLM 5.2 once, preserving its default and custom label', () => {
+    const agent = createAgent({
+        type: 'vibe', supportedModels: ['zai-glm-5-2', 'zai-glm-5-3'], defaultModel: 'zai-glm-5-2',
+        offeredCatalogModels: ['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-2'],
+        modelCustomLabels: { 'zai-glm-5-2': 'work-glm' }
+    });
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, ['zai-glm-5-4', 'zai-glm-5-3']);
+    assert.equal(agent.defaultModel, 'zai-glm-5-3');
+    assert.deepEqual(agent.modelCustomLabels, { 'zai-glm-5-3': 'work-glm' });
+    assert.equal(migrateAgentConfig(agent), false);
+});
 
 test('retiring the only selected Vibe model does not re-enable a deselected successor', () => {
     const offered = ['devstral-small', ...AGENT_DEFAULTS.vibe.defaultModels];
@@ -480,7 +493,7 @@ test('retired Vibe defaults migrate to Medium even when it was already enabled',
             cliVersionType: 'default', cliVersionResolved: '2.25.4' });
         assert.equal(migrateAgentConfig(agent), true);
         assert.equal(agent.defaultModel, 'mistral-medium-3.5');
-        assert.equal(agent.cliVersionResolved, '3.2.3');
+        assert.equal(agent.cliVersionResolved, '3.2.4');
         assert.ok(!agent.supportedModels.includes(retired));
         assert.ok(agent.supportedModels.includes('zai-glm-5-3'));
         assert.equal(migrateAgentConfig(agent), false);

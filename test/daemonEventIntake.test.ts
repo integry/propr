@@ -9,9 +9,7 @@ import {
 
 // These tests exercise the central daemon mode switch in isolation. They never open
 // real Redis, GitHub, or WebSocket connections: every side-effecting dependency is a
-// node:test mock, and `scheduleInterval` is injected so no real timer is armed.
-
-const FAKE_INTERVAL = { __fake: 'interval' } as unknown as NodeJS.Timeout;
+// node:test mock, including the polling scheduler startup.
 
 /** Build a deps object where every dependency is a recording mock. */
 function makeDeps(overrides: Partial<EventIntakeStartupDeps> = {}): EventIntakeStartupDeps {
@@ -24,9 +22,8 @@ function makeDeps(overrides: Partial<EventIntakeStartupDeps> = {}): EventIntakeS
 
     return {
         prepareConfiguration: mock.fn(async () => {}),
-        safePoll: mock.fn(() => {}),
+        startPolling: mock.fn(() => {}),
         pollingIntervalMs: 60000,
-        scheduleInterval: mock.fn(() => FAKE_INTERVAL),
         initWebhookHandler: mock.fn(async () => {}),
         createRoutingService: mock.fn(() => routingService as never),
         startRoutingStatusPublisher: mock.fn(async () => statusPublisher as never),
@@ -34,20 +31,15 @@ function makeDeps(overrides: Partial<EventIntakeStartupDeps> = {}): EventIntakeS
     };
 }
 
-test('polling mode calls safePoll and schedules the interval, without webhook/routing setup', async () => {
-    const deps = makeDeps();
+test('polling mode starts once, after configuration catch-up, without webhook/routing setup', async () => {
+    const order: string[] = [];
+    const deps = makeDeps({
+        prepareConfiguration: async () => { order.push('configuration'); },
+        startPolling: () => { order.push('polling'); },
+    });
 
     const result = await startEventIntake('polling', deps);
-
-    const safePoll = deps.safePoll as ReturnType<typeof mock.fn>;
-    const scheduleInterval = deps.scheduleInterval as ReturnType<typeof mock.fn>;
-
-    // safePoll runs once immediately, then the recurring poll is scheduled.
-    assert.equal(safePoll.mock.calls.length, 1);
-    assert.equal(scheduleInterval.mock.calls.length, 1);
-    assert.equal(scheduleInterval.mock.calls[0].arguments[0], deps.safePoll);
-    assert.equal(scheduleInterval.mock.calls[0].arguments[1], 60000);
-    assert.equal(result.intervalId, FAKE_INTERVAL);
+    assert.deepEqual(order, ['configuration', 'polling']);
 
     // Polling does not touch the webhook handler or routing path.
     assert.equal((deps.initWebhookHandler as ReturnType<typeof mock.fn>).mock.calls.length, 0);
@@ -65,11 +57,9 @@ test('direct_webhook mode initializes the webhook handler and does not poll', as
     assert.equal((deps.initWebhookHandler as ReturnType<typeof mock.fn>).mock.calls.length, 1);
 
     // No polling and no routing service in direct webhook mode.
-    assert.equal((deps.safePoll as ReturnType<typeof mock.fn>).mock.calls.length, 0);
-    assert.equal((deps.scheduleInterval as ReturnType<typeof mock.fn>).mock.calls.length, 0);
+    assert.equal((deps.startPolling as ReturnType<typeof mock.fn>).mock.calls.length, 0);
     assert.equal((deps.createRoutingService as ReturnType<typeof mock.fn>).mock.calls.length, 0);
     assert.equal((deps.startRoutingStatusPublisher as ReturnType<typeof mock.fn>).mock.calls.length, 0);
-    assert.equal(result.intervalId, null);
     assert.equal(result.routingService, null);
 });
 
@@ -105,9 +95,7 @@ test('routing_websocket mode initializes the handler and starts the routing serv
     assert.deepEqual(order, ['configuration', 'handler', 'routing']);
 
     // Routing mode never polls.
-    assert.equal((deps.safePoll as ReturnType<typeof mock.fn>).mock.calls.length, 0);
-    assert.equal((deps.scheduleInterval as ReturnType<typeof mock.fn>).mock.calls.length, 0);
-    assert.equal(result.intervalId, null);
+    assert.equal((deps.startPolling as ReturnType<typeof mock.fn>).mock.calls.length, 0);
 });
 
 test('legacy ENABLE_GITHUB_WEBHOOKS alone resolves to routing mode, not direct webhook', async () => {
@@ -123,5 +111,5 @@ test('legacy ENABLE_GITHUB_WEBHOOKS alone resolves to routing mode, not direct w
     await startEventIntake(resolved.mode, deps);
 
     assert.equal((deps.createRoutingService as ReturnType<typeof mock.fn>).mock.calls.length, 1);
-    assert.equal((deps.safePoll as ReturnType<typeof mock.fn>).mock.calls.length, 0);
+    assert.equal((deps.startPolling as ReturnType<typeof mock.fn>).mock.calls.length, 0);
 });

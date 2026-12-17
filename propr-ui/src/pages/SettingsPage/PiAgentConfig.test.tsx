@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import AgentConfigModal from './AgentConfigModal';
 import AgentLoginModal from './AgentLoginModal';
-import { startAgentLogin } from '../../api/agentLoginApi';
+import { sendAgentLoginInput, startAgentLogin } from '../../api/agentLoginApi';
 import { getAgentCredentials } from '../../api/agentCredentialApi';
 import { buildPiModelId, describePiModel, piApiKeyEnvNames, piLoginProviderChoices } from './piAgentFieldsUtils';
 import { AGENT_DEFAULTS } from '../../config/modelDefinitions';
@@ -129,6 +129,7 @@ describe('AgentConfigModal type changes drop hidden provider keys', () => {
 describe('AgentLoginModal for Pi', () => {
   beforeEach(() => {
     localStorage.clear();
+    vi.mocked(sendAgentLoginInput).mockReset();
     vi.mocked(getAgentCredentials).mockResolvedValue({ agentId: piAgent.id, credentials: [], loginPresent: false });
     vi.mocked(startAgentLogin).mockReset().mockResolvedValue({
       id: 'login-1', agentId: piAgent.id, agentType: 'pi', provider: 'anthropic', apiKey: false, status: 'running',
@@ -148,7 +149,125 @@ describe('AgentLoginModal for Pi', () => {
 
     await waitFor(() => expect(startAgentLogin).toHaveBeenCalledWith(piAgent.id, { provider: 'anthropic' }));
     expect(await screen.findByRole('link', { name: 'https://example.test/oauth' })).toBeInTheDocument();
-    expect(screen.getByText(/^anthropic · Credentials are saved to/)).toBeInTheDocument();
+    expect(screen.getByText('anthropic')).toBeInTheDocument();
+  });
+
+  it.each([true, false])('guides OpenRouter when the exact callback matches: %s', async sameCallback => {
+    const callback = 'http://127.0.0.1:19876/oauth/callback/test-path';
+    const target = new URL('https://openrouter.ai/auth');
+    target.searchParams.set('callback_url', sameCallback ? callback : 'http://127.0.0.1:19877/oauth/callback/test-path');
+    target.searchParams.set('code_challenge', 'synthetic');
+    target.searchParams.set('code_challenge_method', 'S256');
+
+    const login = {
+      id: 'login-1', agentId: piAgent.id, agentType: 'pi' as const, provider: 'openrouter', status: 'running' as const,
+      output: [
+        `Listening for OpenRouter OAuth callback on ${callback}`,
+        'Open this URL to sign in:',
+        target.href,
+        'Complete sign-in in your browser. If the browser is on another machine, paste the final redirect URL here.',
+        'Complete sign-in in your browser, or paste the authorization code / redirect URL here:',
+        `(${callback})`,
+      ].join('\n'),
+      createdAt: '2026-11-27T00:00:00.000Z', updatedAt: '2026-11-27T00:00:00.000Z', expiresAt: '2026-11-27T00:10:00.000Z',
+    };
+    vi.mocked(startAgentLogin).mockResolvedValue(login);
+    vi.mocked(sendAgentLoginInput).mockResolvedValueOnce({ ...login, status: 'succeeded' });
+    render(<AgentLoginModal agent={piAgent} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with an account/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start login' }));
+
+    if (!sameCallback) {
+      expect(await screen.findByLabelText('Agent login output')).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: callback })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /Open OpenRouter sign-in/ })).not.toBeInTheDocument();
+      return;
+    }
+    const link = await screen.findByRole('link', { name: /Open OpenRouter sign-in/ });
+    expect(link).toHaveAttribute('href', target.href);
+    expect(screen.queryByText(callback)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Authorization code or redirect URL')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Paste a code or redirect URL instead' }));
+    fireEvent.change(screen.getByLabelText('Authorization code or redirect URL'), { target: { value: 'sample-auth-code' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit response' }));
+    expect(sendAgentLoginInput).toHaveBeenCalledWith(piAgent.id, login.id, 'sample-auth-code\n');
+    expect(await screen.findByRole('button', { name: 'Done' })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['openai-codex', 'Open ChatGPT sign-in', [
+      'Select OpenAI Codex login method: Device code login (headless)',
+      'Open https://auth.openai.com/codex/device and enter code: TEST-CODE',
+      'Waiting for authentication...',
+    ]],
+    ['anthropic', 'Open Anthropic sign-in', [
+      'Select Anthropic login method: Copy code login (headless)',
+      'Open this URL to sign in:',
+      'https://claude.ai/oauth/authorize?code=true&client_id=synthetic-client&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&code_challenge=test-challenge&code_challenge_method=S256&state=synthetic-state',
+      'Complete login in your browser, then copy the code Anthropic shows and paste it here.',
+      'Paste the code Anthropic shows after you sign in: (code#state):',
+    ]],
+  ])('guides Pi %s account sign-in without the raw terminal', async (provider, linkName, lines) => {
+    const login = {
+      id: 'login-1', agentId: piAgent.id, agentType: 'pi' as const, provider, status: 'running' as const,
+      output: lines.join('\n'),
+      createdAt: '2026-11-27T00:00:00.000Z', updatedAt: '2026-11-27T00:00:00.000Z', expiresAt: '2026-11-27T00:10:00.000Z',
+    };
+    vi.mocked(startAgentLogin).mockResolvedValue(login);
+    vi.mocked(sendAgentLoginInput).mockResolvedValueOnce({ ...login, status: 'succeeded' });
+
+    render(<AgentLoginModal agent={piAgent} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: provider } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with an account/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start login' }));
+    expect(await screen.findByRole('link', { name: new RegExp(linkName) })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+    if (provider === 'anthropic') {
+      fireEvent.change(screen.getByLabelText('Confirmation code'), { target: { value: 'sample-auth-code#sample-state' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Submit code' }));
+      expect(sendAgentLoginInput).toHaveBeenLastCalledWith(piAgent.id, login.id, 'sample-auth-code#sample-state\n');
+      expect(await screen.findByRole('button', { name: 'Done' })).toBeInTheDocument();
+    } else {
+      expect(screen.getByText('TEST-CODE')).toBeInTheDocument();
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    }
+  });
+
+  it.each(['', 'https://company.ghe.com/'])('guides Pi Copilot’s GitHub domain prompt: %s', async target => {
+    const login = {
+      id: 'login-1', agentId: piAgent.id, agentType: 'pi' as const, provider: 'github-copilot', status: 'running' as const,
+      output: 'GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):',
+      createdAt: '2026-11-27T00:00:00.000Z', updatedAt: '2026-11-27T00:00:00.000Z', expiresAt: '2026-11-27T00:10:00.000Z',
+    };
+    vi.mocked(startAgentLogin).mockResolvedValue(login);
+    vi.mocked(sendAgentLoginInput).mockResolvedValueOnce({
+      ...login,
+      output: 'Open https://github.com/login/device and enter code: TEST-CODE\nWaiting for authentication...',
+    });
+
+    render(<AgentLoginModal agent={piAgent} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'github-copilot' } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with an account/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start login' }));
+    const domain = await screen.findByLabelText('GitHub Enterprise domain (optional)');
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+
+    fireEvent.change(domain, { target: { value: 'https://trusted.ghe.com@elsewhere.example' } });
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    expect(domain).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(domain, { target: { value: target } });
+    fireEvent.click(screen.getByRole('button', { name: target ? /^Continue$/ : 'Continue with GitHub.com' }));
+    expect(sendAgentLoginInput).toHaveBeenLastCalledWith(piAgent.id, login.id, target ? 'company.ghe.com\n' : '\n');
+    if (!target) {
+      expect(await screen.findByRole('link', { name: /Open GitHub sign-in/ })).toHaveAttribute('href', 'https://github.com/login/device');
+      expect(screen.getByText('TEST-CODE')).toBeInTheDocument();
+      expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    } else {
+      expect(await screen.findByLabelText('Agent login output')).toHaveTextContent('TEST-CODE');
+      expect(screen.queryByRole('link', { name: /Open GitHub sign-in/ })).not.toBeInTheDocument();
+    }
   });
 
   it('presents the default model’s provider first and shows what each login unlocks', () => {
@@ -194,17 +313,17 @@ describe('AgentLoginModal for Pi', () => {
     fireEvent.change(screen.getByLabelText('Pi provider id'), { target: { value: 'google' } });
     expect(apiKeyButton()).toHaveAttribute('aria-pressed', 'true');
     expect(accountButton()).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('Pi provider id'), { target: { value: 'fireworks' } });
+    fireEvent.change(screen.getByLabelText('Pi provider id'), { target: { value: 'custom-fixture' } });
     expect(accountButton()).toHaveAttribute('aria-pressed', 'true');
 
     // A choice made for one provider applies to it only.
     fireEvent.click(apiKeyButton());
     fireEvent.change(screen.getByLabelText('Pi provider id'), { target: { value: 'anthropic' } });
     expect(accountButton()).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.change(screen.getByLabelText('Pi provider id'), { target: { value: 'fireworks' } });
+    fireEvent.change(screen.getByLabelText('Pi provider id'), { target: { value: 'custom-fixture' } });
     expect(apiKeyButton()).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(screen.getByRole('button', { name: 'Start login' }));
-    await waitFor(() => expect(startAgentLogin).toHaveBeenCalledWith(piAgent.id, { provider: 'fireworks', apiKey: true }));
+    await waitFor(() => expect(startAgentLogin).toHaveBeenCalledWith(piAgent.id, { provider: 'custom-fixture', apiKey: true }));
   });
 
   it('requests an API-key login for providers without an account sign-in', async () => {

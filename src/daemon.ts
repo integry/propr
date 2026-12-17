@@ -6,12 +6,10 @@ import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import { parseTruthyEnvValue, resolveGithubEventIntakeMode } from '@propr/shared';
 import {
-    getAuthenticatedOctokit,
     generateCorrelationId,
-    withErrorHandling,
+    getGitHubPollingRetryAt,
+    withGitHubCaller,
     handleError,
-    withRetry,
-    retryConfigs,
     shutdownQueue,
     getDefaultModel,
     initializeWebhookHandler,
@@ -31,20 +29,19 @@ import {
     setGitHubRateBudgetStorage,
     WRITE_GITHUB_RATE_WINDOW,
     runMigrations, installIssueDispatchPublication,
-    readAgentIntakeBlocker, readAgentIntakeSkipBlocker, agentIntakeSkipBlocker,
+    readAgentIntakeBlocker, readAgentIntakeSkipBlocker,
     logger,
     loadAllConfigs,
     reloadConfigs,
     getRepos,
     monitoredRepositoryFilter,
-    getBotUsername, detectVerifiedBotUsername,
+    getBotUsername,
     getUserWhitelist,
     getFollowupKeywords,
     getPrimaryProcessingLabels,
     loadSettingsFromConfig,
     type AgentIntakeBlocker, type CommentPayload, type CommentEventConfig, type CommentEventType, type DeliveryDisposition,
 } from '@propr/core';
-import { pollForPullRequestComments } from './polling/prCommentPolling.js';
 import { resetQueues, resetIssueLabels } from './daemon/queueReset.js';
 import { sweepDraftContext } from './daemon/draftContextSweep.js';
 import { sweepRepositoryEvents } from './daemon/repositoryEventRetention.js';
@@ -64,8 +61,11 @@ import { processDetectedIssue, fetchIssuesForRepo, type DetectedIssue } from './
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
-import { readSkippedIssuesByRepository, scanIssueRepository, scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
+import { scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
+import { createGitHubPollingScheduler } from './daemon/githubPollingScheduler.js';
+import { runGitHubPollingCycle } from './daemon/githubPollingCycle.js';
+import { resolveShutdownTimeoutMs } from './allInOneConfig.js';
 import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
 
 process.on('uncaughtException', (error: Error) => {
@@ -106,62 +106,12 @@ function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
 }
 
 
-async function pollForIssues(): Promise<DetectedIssue[]> {
-    const correlationId = generateCorrelationId();
-    const correlatedLogger: Logger = logger.withCorrelation(correlationId);
-
-    correlatedLogger.info('Starting GitHub issue polling cycle...');
-
-    let octokit;
-    try {
-        octokit = await withRetry(
-            () => getAuthenticatedOctokit(),
-            { ...retryConfigs.githubApi, correlationId },
-            'get_authenticated_octokit'
-        );
-    } catch (authError) {
-        handleError(authError, 'Failed to get authenticated Octokit instance', { correlationId });
-        return [];
-    }
-
-    const allDetectedIssues: DetectedIssue[] = [];
-    const repos = getRepos();
-    const intakeBlocker = await readAgentIntakeBlocker(redisClient);
-    // A worker that is still starting is no reason to skip: the work is queued.
-    const readBlocker = async () => agentIntakeSkipBlocker(intakeBlocker ?? await readAgentIntakeBlocker(redisClient));
-    const skipped = intakeBlocker ? undefined : await readSkippedIssuesByRepository(redisClient);
-    await reconcileTaskIntentsSafely(redisClient, repos, Boolean(intakeBlocker));
-
-    for (const repoFullName of repos) {
-        correlatedLogger.debug({ repository: repoFullName }, 'Polling repository');
-
-        try {
-            const issues = await scanIssueRepository(octokit, repoFullName, correlationId, {
-                redis: redisClient, readBlocker, skipped: skipped?.get(repoFullName.toLowerCase()),
-            });
-            allDetectedIssues.push(...issues);
-
-            if (ENABLE_PR_COMMENT_POLLING) {
-                await pollForPullRequestComments(octokit, repoFullName, correlationId, {
-                    redisClient,
-                    resolveReceiptAuthor: detectVerifiedBotUsername,
-                    PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
-                    MODEL_LABEL_PATTERN,
-                    readIntakeBlocker: readBlocker,
-                });
-            }
-
-        } catch (error) {
-            handleError(error, `Error polling repository ${repoFullName}`, { correlationId });
-        }
-    }
-
-    correlatedLogger.info({
-        totalIssues: allDetectedIssues.length,
-        repositories: repos.length
-    }, 'Polling cycle completed');
-
-    return allDetectedIssues;
+function pollForIssues(signal?: AbortSignal) {
+    return runGitHubPollingCycle({
+        redisClient,
+        enablePullRequestComments: ENABLE_PR_COMMENT_POLLING,
+        modelLabelPattern: MODEL_LABEL_PATTERN,
+    }, signal);
 }
 
 // Reclaim stale draft context (generated_context + cached file previews) past its TTL.
@@ -293,15 +243,27 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     producers.add('agent run sweeps', () => scheduleAgentRunSweeps());
     const stopManagedDiagnostics = scheduleManagedDiagnostics();
 
-    let intervalId: NodeJS.Timeout | null = null;
     let routingService: RoutingWebSocketIntakeService | null = null;
 
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const GITHUB_BOT_USERNAME = getBotUsername();
     const GITHUB_USER_WHITELIST = getUserWhitelist();
 
-    // Define safePoll function for polling mode (used for both regular polling and on-demand config updates)
-    const safePoll = withErrorHandling(pollForIssues, 'daemon polling');
+    const polling = createGitHubPollingScheduler({
+        intervalMs: POLLING_INTERVAL_MS,
+        rateLimitRetryAt: getGitHubPollingRetryAt,
+        poll: async signal => {
+            try {
+                await withGitHubCaller('daemon_poll', () => pollForIssues(signal));
+            } finally {
+                const retryAt = getGitHubPollingRetryAt();
+                if (retryAt > Date.now()) {
+                    logger.info({ retryAt: new Date(retryAt).toISOString() }, 'GitHub polling deferred by rate limit');
+                }
+            }
+        },
+        onError: error => { handleError(error, 'daemon polling'); },
+    });
 
     // Resolve how GitHub events are delivered. The new default is `routing_websocket`,
     // with explicit `polling` and `direct_webhook` opt-ins. The legacy boolean
@@ -317,6 +279,12 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         enableGithubWebhooks: process.env.ENABLE_GITHUB_WEBHOOKS,
     });
     const EVENT_INTAKE_MODE = eventIntakeModeResult.mode;
+    // Leave time in the process shutdown budget for the remaining services.
+    // The polling AbortSignal can stop further scans, but cannot bound an
+    // already-issued GitHub or Redis request.
+    const pollDrainTimeout = EVENT_INTAKE_MODE === 'polling'
+        ? Math.floor(resolveShutdownTimeoutMs(process.env.PROPR_SHUTDOWN_TIMEOUT_MS) / 2)
+        : 0;
 
     // Surface resolver warnings on startup (e.g. a still-present, deprecated
     // ENABLE_GITHUB_WEBHOOKS that no longer affects mode selection).
@@ -415,18 +383,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
                     }
                 }
 
-                // 3. If repos changed and we are in polling mode, trigger immediate poll
-                // This ensures new repos are picked up right away
-                if (event.subtype === 'repos_update' && EVENT_INTAKE_MODE === 'polling' && intervalId) {
-                    logger.info('Repository configuration changed, triggering immediate poll...');
-
-                    // Reset the interval to avoid double-polling immediately
-                    clearInterval(intervalId);
-
-                    // Run poll immediately, then restore the interval
-                    safePoll().finally(() => {
-                        intervalId = setInterval(safePoll, POLLING_INTERVAL_MS);
-                    });
+                // Coalesce updates while a pass is running; the next pass reads the latest config.
+                if (event.subtype === 'repos_update' && EVENT_INTAKE_MODE === 'polling') {
+                    polling.requestPoll();
                 }
             } catch (error) {
                 const err = error as Error;
@@ -447,7 +406,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
             logger.info({ channel: CONFIG_EVENT_CHANNEL }, 'Subscribed to config update events');
             await enqueueConfigReload();
         },
-        safePoll,
+        startPolling: polling.start,
         pollingIntervalMs: POLLING_INTERVAL_MS,
         initWebhookHandler: initSharedWebhookHandler,
         // Assigned on creation, not after startup resolves, so a config reload
@@ -459,7 +418,6 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         webhookSecretConfigured: !!process.env.GH_WEBHOOK_SECRET,
         routingUrl: process.env.PROPR_ROUTING_URL,
     });
-    intervalId = intakeStartup.intervalId;
     if (EVENT_INTAKE_MODE !== 'polling') {
         producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
     }
@@ -473,8 +431,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     let idleShutdown: DaemonIdleShutdown | null = null;
     const close = async (): Promise<void> => {
         closing = true;
+        const pollingStopped = polling.stop(pollDrainTimeout);
         await idleShutdown?.stop();
-        const intervals = [intervalId, configReloadInterval, heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval];
+        const intervals = [configReloadInterval, heartbeatInterval, draftContextSweepInterval, pushRescueSweepInterval, worktreeSweepInterval];
         for (const interval of intervals) if (interval) clearInterval(interval);
         stopManagedDiagnostics();
         await producers.stop();
@@ -482,6 +441,9 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         // send their ACKs while the connection is still up, THEN stop the publisher
         // (which clears the published routing state). Clearing first would report the
         // routing path as down in Redis while it is still actively draining.
+        if (!await pollingStopped) {
+            logger.warn({ timeoutMs: pollDrainTimeout }, 'GitHub polling did not drain before shutdown; continuing');
+        }
         if (routingService) await routingService.stop();
         await intakeStartup.routingStatusPublisher?.stop();
         await subscriberRedis.quit();

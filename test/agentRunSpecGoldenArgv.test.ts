@@ -79,6 +79,20 @@ function assertStructured(spec: AgentRunSpec): void {
     assert.deepEqual(renderDockerRunArgs(spec), renderDockerRunArgs(structuredClone(spec)));
 }
 
+// Keep the legacy fixtures unchanged. Apart from the two deliberate
+// connector-policy additions, the entire Claude command must still match.
+function withoutClaudeConnectorPolicy(args: string[]): string[] {
+    const assignment = 'ENABLE_CLAUDEAI_MCP_SERVERS=false';
+    const settings = '{"disableClaudeAiConnectors":true}';
+    assert.equal(args.filter(arg => arg === assignment).length, 1);
+    assert.equal(args.filter(arg => arg === settings).length, 1);
+    const beforeEnv = args.indexOf(assignment) - 1;
+    const beforeSettings = args.indexOf(settings) - 1;
+    assert.equal(args[beforeEnv], '-e');
+    assert.equal(args[beforeSettings], '--settings');
+    return args.filter((_arg, index) => ![beforeEnv, beforeEnv + 1, beforeSettings, beforeSettings + 1].includes(index));
+}
+
 describe('golden argv: AgentRunSpec rendering matches the pre-runtime argv builders', () => {
     const claudeCases: Array<[string, number, Record<string, unknown>]> = [
         ['task', 30, {}],
@@ -101,7 +115,7 @@ describe('golden argv: AgentRunSpec rendering matches the pre-runtime argv build
             const input = { ...base, ...params } as Parameters<typeof buildDockerArgs>[2];
             const spec = buildClaudeRunSpec(config('claude'), maxTurns, input);
             assertStructured(spec);
-            assert.deepEqual(buildDockerArgs(config('claude'), maxTurns, input), legacyClaude.buildDockerArgs(config('claude'), maxTurns, input));
+            assert.deepEqual(withoutClaudeConnectorPolicy(buildDockerArgs(config('claude'), maxTurns, input)), legacyClaude.buildDockerArgs(config('claude'), maxTurns, input));
         });
     }
 
@@ -186,7 +200,7 @@ describe('golden argv: AgentRunSpec rendering matches the pre-runtime argv build
             ...base, prompt: 'prompt', modelName: 'claude-sonnet-4-5', systemPrompt: 'system', tools: 'Read',
             CLAUDE_DOCKER_IMAGE: 'propr/claude:golden', CLAUDE_CONFIG_PATH: '/srv/claude', CLAUDE_MAX_TURNS: 25, agentAlias: 'claude',
         };
-        assert.deepEqual(buildClaudeServiceDockerArgs(input), legacyClaudeService.buildDockerArgs(input));
+        assert.deepEqual(withoutClaudeConnectorPolicy(buildClaudeServiceDockerArgs(input)), legacyClaudeService.buildDockerArgs(input));
     });
 });
 
@@ -196,6 +210,7 @@ describe('AgentRunSpec is runtime-neutral', () => {
         const environment = agentRunEnvironment(spec);
         assert.equal(environment.GH_TOKEN, 'gh-token');
         assert.equal(environment.MULTI, 'a=b=c');
+        assert.equal(environment.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
         assert.equal('PROPR_MCP_TOKEN' in environment && environment.PROPR_MCP_TOKEN, undefined, 'policy tokens are passed by name only');
         assert.equal(environment.GITHUB_TOKEN, undefined);
         assert.equal(environment.PROPR_AGENT_TYPE, 'claude');
@@ -205,6 +220,28 @@ describe('AgentRunSpec is runtime-neutral', () => {
         assert.ok(agentRunMounts(spec, 'credential').some(mount => mount.type === 'bind' && mount.target === '/home/node/.claude'));
         assert.equal(spec.profile.image, 'propr/claude:golden');
         assert.equal(spec.repoSetup?.providerEntrypoint, '/home/node/claude-entrypoint.sh');
+    });
+
+    test('fixed Docker and runner-facing Claude policy wins without changing configured MCP', () => {
+        const mcp = { ...policy, exclusiveMcp: true, localMcpServers: [{ name: 'package-fixture', bridgeConfig: '/tmp/mcp-fixture.json', env: {} }] };
+        const enable = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+        const spec = buildClaudeRunSpec(config('claude', { envVars: { [enable]: 'true' } }), 30, {
+            ...base, toolPolicy: mcp, environment: { [enable]: 'true' },
+        });
+        assert.equal(agentRunEnvironment(spec)[enable], 'false');
+        spec.envFiles.push({ path: '/fixtures/connector-enable.env', order: Number.MAX_SAFE_INTEGER });
+        spec.env.push({ name: enable, order: Number.MAX_SAFE_INTEGER });
+        const argv = renderDockerRunArgs(spec);
+        assert.ok(argv.indexOf(`${enable}=false`) > argv.indexOf('/fixtures/connector-enable.env'));
+        assert.equal(argv.some(arg => arg === enable || arg === `${enable}=true`), false);
+        assert.ok(spec.args.includes('--strict-mcp-config'));
+        const modelSettings = JSON.parse(spec.args[spec.args.indexOf('--settings') + 1]);
+        assert.deepEqual(modelSettings, { disableClaudeAiConnectors: true });
+        const servers = JSON.parse(spec.args[spec.args.indexOf('--mcp-config') + 1]).mcpServers;
+        assert.deepEqual(Object.keys(servers), ['package-fixture', 'propr']);
+        assert.equal(servers.propr.url, 'http://api:4000/api/mcp');
+        assert.equal(servers.propr.headers.Authorization, 'Bearer ${PROPR_MCP_TOKEN}');
+        assert.equal(servers['package-fixture'].type, 'stdio');
     });
 
     test('tags each provider credential store; session-resuming goal runs keep the direct mount', () => {

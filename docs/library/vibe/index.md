@@ -7,7 +7,7 @@ project context.
 > **Scope:** This file documents ProPR-specific integration behavior — how
 > ProPR installs, configures, and invokes the Vibe CLI. It is **not**
 > authoritative upstream documentation. Settings and config paths below were
-> observed against `mistral-vibe==3.1.5` (the version pinned in
+> observed against `mistral-vibe==3.2.4` (the version pinned in
 > `Dockerfile.agent`) and may differ in other releases. Always verify against
 > your installed version with `vibe --help`.
 
@@ -21,7 +21,7 @@ project context.
 Install from PyPI with uv:
 
 ```bash
-uv tool install --python 3.12 mistral-vibe==3.1.5
+uv tool install --python 3.12 mistral-vibe==3.2.4
 ```
 
 ## Get started
@@ -46,8 +46,7 @@ Or jump straight into a session:
 vibe
 ```
 
-Vibe will prompt for a Mistral API key on first run if one isn't already
-configured.
+Vibe 3.2 uses OIDC by default. ProPR sets `VIBE_CLI_OIDC_ENABLED=0` for headless runs using stored API keys.
 
 ## Authentication
 
@@ -70,14 +69,14 @@ export MISTRAL_API_KEY=your-api-key-here
 
 ## Models
 
-Vibe 3.1.5 bundles Mistral Large 4 and Mistral Medium 3.5. ProPR also supplies presets for Mistral-hosted GLM 5.3 and GLM 5.2.
-ProPR continues to select Mistral Medium by default.
+ProPR still requests Mistral Medium 3.5 by default. Vibe 3.2.4 uses it only if the account catalog includes it. Otherwise Vibe warns and falls back to Mistral Large 4.
+ProPR supplies presets for Mistral-hosted GLM 5.4 and GLM 5.3.
 
 | Model ID | Name | Context Window |
 |----------|------|----------------|
 | `mistral-medium-3.5` | Mistral Medium 3.5 | 256K |
-| `zai-glm-5-3` | GLM 5.3 | 1M |
-| `zai-glm-5-2` | GLM 5.2 | 1M |
+| `zai-glm-5-4` | GLM 5.4 | 1M |
+| `zai-glm-5-3` | GLM 5.3 (legacy) | 1M |
 
 ### Select a model
 
@@ -153,11 +152,10 @@ docker run -e PROPR_AGENT_TYPE=vibe -v ~/.vibe:/home/node/.vibe propr/agent:late
 ```
 
 
-## Research and runtime verification (2026-11-26)
+## Research and runtime verification (2026-12-16)
 
-- [PyPI](https://pypi.org/project/mistral-vibe/3.1.5/) lists 3.1.5 as the current release; all ProPR Vibe build and runtime defaults pin it.
-- The released wheel's `vibe/core/config/vibe_schema.py` bundles `mistral-medium-3.5` (API name `mistral-vibe-cli-latest`) and `mistral-large-4-0`. It does not bundle GLM presets.
-- Mistral documents [GLM 5.3](https://docs.mistral.ai/models/zai-glm-5-3) and [GLM 5.2](https://docs.mistral.ai/models/zai-glm-5-2), both with 1M context. They are Mistral-hosted third-party models in public preview.
+- ProPR pins [Mistral Vibe 3.2.4](https://pypi.org/project/mistral-vibe/3.2.4/). The image installs `tomli-w` explicitly so the extension entrypoint can edit the runtime configuration.
+- Mistral lists [GLM 5.4](https://docs.mistral.ai/models/zai-glm-5-4) and [GLM 5.3](https://docs.mistral.ai/models/zai-glm-5-3) as generally available with 1M context. It [deprecated GLM 5.2](https://docs.mistral.ai/models/zai-glm-5-2) on September 29, 2026 and recommends GLM 5.3 as its replacement. ProPR follows that recommendation for saved selections and historical labels.
 - ProPR supplies the selected GLM preset through Vibe's nested `VIBE_MODELS__<model-id>` environment setting and selects it with `VIBE_ACTIVE_MODEL`. Vibe merges it with the existing configuration. Execution and read-only analysis use the same mechanism; host configuration is not modified.
 - Task execution consumes Vibe's JSON Lines stream. Analysis uses its JSON history array.
 - `test/vibeAgent.test.ts` includes an optional contract check using the installed package, enabled by `PROPR_VIBE_PYTHON`. It verifies actual configuration resolution without inference calls. Live API inference requires an authorized Mistral account and is not covered by that offline check.

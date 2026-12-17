@@ -29,12 +29,10 @@ export interface EventIntakeStartupDeps {
      * any intake source can dispatch an event.
      */
     prepareConfiguration: () => Promise<void>;
-    /** Run a single polling cycle (already wrapped with error handling). */
-    safePoll: () => void;
+    /** Start the single daemon-owned polling scheduler. */
+    startPolling: () => void;
     /** Polling cadence in ms; the recurring poll is scheduled at this rate in polling mode. */
     pollingIntervalMs: number;
-    /** Schedules the recurring poll. Injectable so tests can assert scheduling without real timers. */
-    scheduleInterval?: (handler: () => void, ms: number) => NodeJS.Timeout;
     /** Initializes the shared webhook handler (used by both direct_webhook and routing_websocket). */
     initWebhookHandler: () => Promise<void>;
     /** Constructs the routing WebSocket intake service (routing_websocket only). */
@@ -52,8 +50,6 @@ export interface EventIntakeStartupDeps {
 }
 
 export interface EventIntakeStartupResult {
-    /** Polling interval handle (polling mode only), else null. */
-    intervalId: NodeJS.Timeout | null;
     /** Routing service instance (routing_websocket mode only), else null. */
     routingService: RoutingWebSocketIntakeService | null;
     /** Routing status publisher (routing_websocket mode only), else null. */
@@ -69,11 +65,9 @@ export async function startEventIntake(
     deps: EventIntakeStartupDeps,
 ): Promise<EventIntakeStartupResult> {
     const log = deps.logger ?? noopLogger;
-    const scheduleInterval = deps.scheduleInterval ?? setInterval;
     const baseLog = deps.startupLogContext ?? {};
 
     const result: EventIntakeStartupResult = {
-        intervalId: null,
         routingService: null,
         routingStatusPublisher: null,
     };
@@ -90,8 +84,7 @@ export async function startEventIntake(
                 pollingInterval: deps.pollingIntervalMs,
             }, 'GitHub Issue Detection Daemon starting in polling mode...');
 
-            deps.safePoll();
-            result.intervalId = scheduleInterval(deps.safePoll, deps.pollingIntervalMs);
+            deps.startPolling();
             break;
         }
 

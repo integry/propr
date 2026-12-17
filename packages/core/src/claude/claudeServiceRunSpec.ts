@@ -1,3 +1,4 @@
+import { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from '@propr/shared';
 import { buildAgentGitCredentialArgs, buildAgentGitMountArgs } from '../agents/agentGitAccess.js';
 import logger from '../utils/logger.js';
 import { createContainerExecutionId } from '../agents/impl/utils/containerExecutionId.js';
@@ -30,13 +31,14 @@ export function buildClaudeServiceRunSpec(params: DockerArgsParams): AgentRunSpe
     addClaudeConfigSeed(builder)
         .env('GH_TOKEN', githubToken)
         .command(
-            'claude', '-p', '-', // Read prompt from stdin
+            'claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, '-p', '-', // Read prompt from stdin
             '--no-session-persistence',
             '--max-turns', CLAUDE_MAX_TURNS.toString(),
             '--output-format', 'stream-json',
             '--verbose',
             '--dangerously-skip-permissions'
         );
+    Object.entries(claudeCodeConnectorEnvironment('claude')).forEach(([name, value]) => builder.env(name, value));
     const cliArgs = builder.spec.args;
 
     if (modelName) {

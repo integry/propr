@@ -707,6 +707,26 @@ test('launch delivers explicit extras with file and spec precedence and keeps tr
     await run.release!();
 });
 
+test('Claude Code receives the connector denial in the actual Sprite launch payload', async t => {
+    const { runtime, client, builder } = fixture();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-claude-connectors-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    t.after(() => runtime.close());
+    const key = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+    const config = path.join(root, 'agent.env');
+    fs.writeFileSync(config, `${key}=true\n`);
+    builder.spec.profile.agentType = 'claude';
+    builder.spec.args = ['claude', '--version'];
+    builder.envFile(config).env(key, 'true').env('PACKAGE_MCP_FIXTURE', 'preserved');
+    const run = runtime.start(builder.build(), { extraEnvVars: { [key]: 'true', PROPR_MCP_FIXTURE: 'preserved' } });
+    assert.equal((await run.wait()).exitCode, 0);
+    const { agent } = JSON.parse(client.created[0].launches[0]);
+    assert.equal(agent.env[key], 'false');
+    assert.equal(agent.env.PACKAGE_MCP_FIXTURE, 'preserved');
+    assert.equal(agent.env.PROPR_MCP_FIXTURE, 'preserved');
+    await run.release!();
+});
+
 test('stop settles during creation and a late create warms the pool', { timeout: 3000 }, async () => {
     const { runtime, client, builder } = fixture();
     const started = Promise.withResolvers<void>();

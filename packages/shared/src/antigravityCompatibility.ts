@@ -1,4 +1,4 @@
-import { ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, MODEL_INFO_MAP, type ModelInfo } from './modelDefinitions.js';
+import { currentVibeModel, ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, MODEL_INFO_MAP, type ModelInfo } from './modelDefinitions.js';
 import { currentOpenCodeModel } from './openCodeCompatibility.js';
 import { currentPiModel } from './piCompatibility.js';
 import { getDiscoveredModelInfo } from './piModelDiscovery.js';
@@ -50,20 +50,21 @@ export function getAntigravityCompatibilityRoute(id: string) {
 
 function savedModelBase(type: string, id: string): string {
     if (type === 'antigravity') return getAntigravityCompatibilityRoute(id)?.model ?? id;
+    if (type === 'vibe') return currentVibeModel(id);
     if (type === 'pi') return currentPiModel(id);
     return type === 'opencode' ? currentOpenCodeModel(id) : id;
 }
 
-/** Antigravity, OpenCode and Pi also accept saved IDs of retired models routed to one the agent supports. */
+/** Antigravity, OpenCode, Pi and Vibe also accept saved IDs of retired models routed to one the agent supports. */
 export function antigravitySupportedModel(config: { type: string; supportedModels: string[] }, id: string): boolean {
     const base = savedModelBase(config.type, id);
     return config.supportedModels.some(model => model.toLowerCase() === base.toLowerCase());
 }
 
-/** Exact for other agents; Antigravity, OpenCode and Pi also accept saved routes to a model they support. */
+/** Exact for other agents; Antigravity, OpenCode, Pi and Vibe also accept saved routes to a model they support. */
 export function agentSupportsSavedModel(config: { type: string; supportedModels: string[] }, id: string): boolean {
     return config.supportedModels.includes(id)
-        || ((config.type === 'antigravity' || config.type === 'opencode' || config.type === 'pi') && antigravitySupportedModel(config, id));
+        || ((config.type === 'antigravity' || config.type === 'opencode' || config.type === 'pi' || config.type === 'vibe') && antigravitySupportedModel(config, id));
 }
 
 /** A saved Antigravity base ID the CLI retired resolves to the model it now runs on; effort routes stay as saved. */
@@ -72,9 +73,9 @@ export function currentAntigravityModel(id: string): string {
     return route && !route.effort ? route.model : id;
 }
 
-/** Resolve metadata for current models and saved Antigravity execution routes. */
+/** Resolve metadata for current models and saved Antigravity or Vibe execution routes. */
 export function getModelInfoWithAntigravityCompatibility(id: string): ModelInfo | undefined {
-    const model = getAntigravityCompatibilityRoute(id)?.model ?? id;
+    const model = getAntigravityCompatibilityRoute(id)?.model ?? currentVibeModel(id);
     // Discovered Pi models (context window and limits from Pi) only fill catalog gaps.
     return MODEL_INFO_MAP[model] ?? ANTIGRAVITY_RETAINED_MODELS.find(candidate => candidate.id === model) ?? getDiscoveredModelInfo(model);
 }

@@ -344,7 +344,7 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
           ...(agentId === 'codex-config' && !codexReady
             ? { status: 'error', errorCode: 'auth_required', error: 'Your login session has expired. Please log in again.' }
             : agentId === 'antigravity-config'
-              ? { status: 'error', errorCode: 'rate_limit', error: 'Provider rate limit reached. Try again later.' }
+              ? { status: 'error', errorCode: 'rate_limit', error: 'Analysis failed: error: Individual quota reached. Resets in 93h37m0s.\nAGY_ERROR: {"error_id":"internal"}' }
               : { status: 'ready' }),
         } });
       }
@@ -361,7 +361,7 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     const rateLimitedCard = agentCard(configuration, 'antigravity');
     await expect(codexCard.getByRole('alert')).toContainText('Your login session has expired.');
     await expect(codexCard.getByRole('alert')).toContainText('Authentication expired');
-    await expect(rateLimitedCard.getByRole('alert')).toContainText('Rate limit exceeded');
+    await expect(rateLimitedCard.getByRole('alert').locator('p')).toHaveText(['Rate limit exceeded', 'Antigravity quota resets in 93h 37m.']);
     await expectHeaderRails(configuration);
     await expect(codexCard.getByRole('button', { name: 'Log in', exact: true })).toBeVisible();
     await expect(claudeCard.locator('.coding-agent-header').getByText('Ready', { exact: true })).toBeVisible();
@@ -388,9 +388,9 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await expect.poll(() => checked.filter(id => id === 'antigravity-config').length).toBe(2);
     await codexCard.getByRole('button', { name: 'Log in', exact: true }).click();
     await expect(page.getByRole('dialog')).toContainText('Log in to codex');
-    await expect(page.getByRole('dialog')).toContainText('Login completed. New jobs can now use these credentials.');
+    await expect(page.getByRole('dialog')).toContainText('Sign-in completed for this agent.');
     codexReady = true;
-    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(codexCard.getByText('Ready', { exact: true })).toBeVisible();
     await expect(codexCard.getByRole('alert')).toHaveCount(0);
     await expect(codexCard.locator('.coding-agent-name')).toHaveText(codexModelCount!);
@@ -419,8 +419,8 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await expect.poll(() => checks).toBe(1);
     await card.getByRole('button', { name: 'More actions for codex' }).click();
     await card.getByRole('menuitem', { name: 'Log in' }).click();
-    await expect(page.getByRole('dialog')).toContainText('Login completed. New jobs can now use these credentials.');
-    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(page.getByRole('dialog')).toContainText('Sign-in completed for this agent.');
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
     await expect.poll(() => checks).toBe(2);
     await initialProbe.fulfill({ json: { agentId: codex.id, status: 'error', errorCode: 'auth_required', error: 'Login expired' } });
     await expect(card.getByText('Checking agent…')).toBeVisible();

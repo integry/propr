@@ -504,7 +504,7 @@ describe('VibeAgent Docker args', () => {
             assert.ok(args.includes('PROPR_AGENT_TYPE=vibe'));
             // Vibe 3.2 defaults to OIDC sign-in; ProPR keeps the stored API-key flow.
             assert.ok(args.includes('VIBE_CLI_OIDC_ENABLED=0'));
-            // Vibe 3.2.3's built-in web_search stays off by default.
+            // Vibe 3.2.4's built-in web_search stays off by default.
             assert.ok(args.includes('VIBE_DISABLED_TOOLS=["web_search"]'));
 
             const imageIndex = args.indexOf('propr/agent:bundle-test');
@@ -786,9 +786,11 @@ describe('Docker command stdin delivery', () => {
 test('GLM selection supplies a Mistral preset for execution and read-only analysis', () => {
     withRestoredEnv(() => {
         process.env.MISTRAL_API_KEY = 'test-key';
-        for (const modelName of ['zai-glm-5-3', 'zai-glm-5-2']) {
+        for (const requested of ['zai-glm-5-4', 'zai-glm-5-3', 'zai-glm-5-2']) {
+            const modelName = requested === 'zai-glm-5-2' ? 'zai-glm-5-3' : requested;
             for (const mode of ['execute', 'analysis'] as const) {
-                const args = buildArgs(createAgent(), { modelName, mode });
+                const args = buildArgs(createAgent(), { modelName: requested, mode });
+                assert.ok(!args.some(arg => arg.startsWith('VIBE_') && arg.includes('zai-glm-5-2')));
                 assert.ok(args.includes(`VIBE_ACTIVE_MODEL=${modelName}`));
                 const prefix = `VIBE_MODELS__${modelName}=`;
                 const preset = JSON.parse(args.find(arg => arg.startsWith(prefix))!.slice(prefix.length));
@@ -806,7 +808,7 @@ test('GLM selection supplies a Mistral preset for execution and read-only analys
 
 // Optional contract check against the actual pinned PyPI package (no API calls).
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeAgent.test.ts
-// Install mistral-vibe==3.2.3 in that venv first.
+// Install mistral-vibe==3.2.4 in that venv first.
 test('installed Vibe resolves Docker model overrides and preserves user models', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {
@@ -816,7 +818,7 @@ test('installed Vibe resolves Docker model overrides and preserves user models',
         try {
             fs.writeFileSync(path.join(home, 'config.toml'),
                 'active_model = "private"\n[[models]]\nname = "private-model"\nprovider = "llamacpp"\nalias = "private"\n');
-            for (const modelName of ['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-2']) {
+            for (const modelName of ['mistral-medium-3.5', 'zai-glm-5-4', 'zai-glm-5-3']) {
                 const args = buildArgs(createAgent(), { modelName, mode: 'analysis' });
                 // Offline: no live plan catalog, only Vibe's built-in models and ProPR's presets.
                 const env = { ...process.env, VIBE_HOME: home, VIBE_ENABLE_MODEL_CATALOG: 'false' };
@@ -833,7 +835,7 @@ import asyncio, json
 from importlib.metadata import version
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.config.default_orchestrator import build_default_orchestrator
-assert version("mistral-vibe") == "3.2.3"
+assert version("mistral-vibe") == "3.2.4"
 init_harness_files_manager("user")
 async def main():
     config = (await build_default_orchestrator()).config

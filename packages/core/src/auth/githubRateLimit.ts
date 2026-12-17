@@ -8,7 +8,7 @@ const LOW_BUDGET_RATIO = 0.1;
 const BUDGET_RESOURCES = ['core', 'graphql'] as const;
 const RESOURCES = [...BUDGET_RESOURCES, 'secondary'] as const;
 type Resource = typeof RESOURCES[number];
-type Caller = 'merge_conflict_sweep' | 'pr_status_block' | 'pr_head' | 'pr_info' | 'commit_pr_lookup' | 'edited_comment' | 'label_sync';
+type Caller = 'daemon_poll' | 'merge_conflict_sweep' | 'pr_status_block' | 'pr_head' | 'pr_info' | 'commit_pr_lookup' | 'edited_comment' | 'label_sync';
 export interface GitHubRateBudget {
     resource: 'core' | 'graphql';
     remaining: number;
@@ -242,6 +242,7 @@ export function createGitHubRateMonitor(installationId: string | undefined, fetc
     return {
         attach,
         fetch: monitoredFetch,
+        retryAt,
         setStorage(readSnapshot: ReadSnapshot, writeSnapshot: WriteSnapshot): void {
             read = readSnapshot;
             write = writeSnapshot;
@@ -257,4 +258,11 @@ export function getInstallationRateMonitor(installationId: string | undefined) {
 
 export function setGitHubRateBudgetStorage(read: ReadSnapshot, write: WriteSnapshot): void {
     installationMonitor?.setStorage(read, write);
+}
+
+/** Cached REST/secondary deadline from the installation budget used by the Octokit hook.
+ * A GraphQL-only limit must not stop REST issue and comment intake.
+ */
+export function getGitHubPollingRetryAt(): number {
+    return installationMonitor?.retryAt('core', false) ?? 0;
 }
