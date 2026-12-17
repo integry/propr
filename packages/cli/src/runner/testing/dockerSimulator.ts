@@ -19,7 +19,7 @@ import type {
   BackendStdin,
   RunnerExecutionBackend,
 } from "../backend.js";
-import { INTERACTIVE_STDIN } from "../backend.js";
+import { INTERACTIVE_STDIN, RunnerCreateNotSubmittedError } from "../backend.js";
 
 export interface SimulatedFile {
   data: Buffer;
@@ -170,7 +170,6 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async create(args: string[]): Promise<void> {
-    await this.beforeCreate?.();
     this.operations.push(`create ${args.join(" ")}`);
     const labels: Record<string, string> = {};
     const env: Record<string, string> = {};
@@ -193,8 +192,10 @@ export class DockerSimulator implements RunnerExecutionBackend {
       } else if (arg === "-v" || arg === "--mount") binds.push(value);
     }
     const image = args[index];
-    if (!this.images.has(image)) throw new Error(`docker create failed: No such image: ${image}`);
-    if (!name || this.containers.has(name)) throw new Error(`docker create failed: name ${name} is in use`);
+    // An in-flight engine request already copied its arguments and env file from the client.
+    await this.beforeCreate?.();
+    if (!this.images.has(image)) throw new RunnerCreateNotSubmittedError(`docker create failed: No such image: ${image}`);
+    if (!name || this.containers.has(name)) throw new RunnerCreateNotSubmittedError(`docker create failed: name ${name} is in use`);
     this.containers.set(name, {
       name, image, labels, env, binds, createArgs: args, command: args.slice(index + 1),
       state: "created", exitCode: null, files: new Map(), cpuSeconds: 0,

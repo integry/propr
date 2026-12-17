@@ -18,6 +18,8 @@ import {
     currentAgentAdmissionNesting, type AgentAdmissionNesting,
 } from './agentRunNesting.js';
 
+import { recoverAgentExecutions } from './agentRunAdmissionRecovery.js';
+
 export { resolveAgentRunAdmission, type AdmissionConfig } from './agentRunAdmissionConfig.js';
 
 export interface AdmissionRedis {
@@ -307,21 +309,21 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         return true;
     };
     /** This holder's own execution: through its runner, unless the caller confirms it. */
-    const removeOwn = async () => {
-        if (id && !callerRemoves) await hooks.remove(id);
-    };
+    const removeOwn = async () => { if (id && !callerRemoves) await hooks.remove(id); };
     // The last nested execution of a finished (draining) parent also hands the
     // parent's slot back: the reply names it, and it is removed and released here.
-    const release = async (owner: string) => {
-        let reply = await call('release', owner);
-        if (reply) await writeDetail(owner);
+    const release = async (owner: string, removalConfirmed = true) => {
+        let reply = await call('release', owner, removalConfirmed ? 'removed' : '');
+        const released = Boolean(reply);
+        if (released) await writeDetail(owner);
         while (Array.isArray(reply)) {
             const [, parentToken, parentId, parentAlias, parentRunner] = reply as [number, string, string, string, string];
-            if (!await removeOn(parentRunner, parentId)) return;
-            reply = await call('release', parentToken);
+            if (!await removeOn(parentRunner, parentId)) return released;
+            reply = await call('release', parentToken, 'removed');
             if (reply) await writeDetail(parentToken);
             if (parentAlias) wake(parentAlias);
         }
+        return released;
     };
     const checkCancelled = async () => {
         checkAdmissionAbort(signal);
@@ -330,21 +332,18 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         }
         checkAdmissionAbort(signal);
     };
-    const recover = async (identity: string, recovering: () => void) => {
-        const expired = await call('expired', token, identity) as string[];
-        if (expired.length) recovering();
-        for (let i = 0; i < expired.length; i += 3) {
-            if (await removeOn(expired[i + 2], expired[i + 1])) await release(expired[i]);
-        }
-    };
+    const recover = async (identity: string, recovering: () => void, filter: 'hard' | 'isolated') => recoverAgentExecutions({
+        expired: await call('expired', token, identity, filter) as string[],
+        recovering, removeOn, release, recoveryDisposition: owner => call('recovery-isolated', owner, identity),
+    });
     // Fence this owner, and with it every nested execution charged under it
     // (unless it finished normally while they run: then it is `draining`).
     // Executions are removed child first, each through its own runner: physical
     // nested work never outlives its fenced parent, on local cleanup as on external recovery.
-    const fenceAndStop = async () => {
+    const fenceAndStop = async (removalUnconfirmed = false) => {
         let coordinationError: unknown;
         let fenced: unknown;
-        try { fenced = await call('fence'); } catch (error) { coordinationError = error; }
+        try { fenced = await call('fence', token, removalUnconfirmed ? 'unconfirmed' : ''); } catch (error) { coordinationError = error; }
         const nestedHolders = Array.isArray(fenced) ? (fenced as string[]).slice(1) : [];
         const unreachable = new Set<string>();
         for (let i = 0; i < nestedHolders.length; i += 3) {
@@ -353,7 +352,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         await removeOwn();
         return { draining: fenced === 2, nestedHolders, unreachable, coordinationError };
     };
-    const finish = async () => {
+    const finish = async (removalConfirmed = false) => {
         if (closed) return;
         closed = true;
         clearTimeout(timer);
@@ -363,22 +362,23 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             // Stop physical work even while Redis is unavailable. Retain the
             // reservation if either coordination or the runner's removal failed.
             const { draining, nestedHolders, unreachable, coordinationError } = acquired
-                ? await fenceAndStop()
+                ? await fenceAndStop(Boolean(id) && callerRemoves && !removalConfirmed)
                 : { draining: false, nestedHolders: [], unreachable: new Set<string>(), coordinationError: undefined };
             if (!acquired) await removeOwn();
             if (coordinationError) throw coordinationError;
             // Fenced nested executions are released before the parent they are charged under;
             // one on a runner this process cannot reach keeps the parent charged for recovery.
+            let released = false;
             if (acquired && !draining) {
                 for (let i = 0; i < nestedHolders.length; i += 3) if (!unreachable.has(nestedHolders[i])) await release(nestedHolders[i]);
-                if (!unreachable.size) await release(token);
+                if (!unreachable.size) released = await release(token, !id || !callerRemoves || removalConfirmed);
             }
             await client.zrem(waiting, token);
-            // A draining parent stays a holder: its detail stays with it until its release.
-            if (!draining) await writeDetail(token);
+            // Retained holders keep their detail until actual removal releases them.
+            if (!acquired) await writeDetail(token);
             if (draining) logger.info({ instance: config.instance, containerId: id, ...log }, 'Physical agent finished; its reservation stays charged until its nested executions end');
             // Released capacity goes to the oldest job deferred for this alias.
-            else if (acquired && ceiling) wake(alias);
+            else if (released && ceiling) wake(alias);
         } finally { ownedClient?.disconnect(); }
     };
     const renew = () => {
@@ -483,7 +483,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             while (true) {
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
-                await recover(identity, aliasWait.recovering);
+                const isolatedPending = await recover(identity, aliasWait.recovering, 'hard');
                 const among = [...candidates.keys()].slice(0, eligibleAdmissionCandidates(candidates.length, waitingSince, options.spillAfterMs));
                 for (const index of among) await limits[index].refresh();
                 await checkCancelled();
@@ -503,6 +503,9 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
                 if (result === -2) { await registerRunner(candidate); continue; }
                 waitingSince ??= Date.now();
                 await wait.observe(result);
+                // Do not wait on a remote cleanup RPC before using available
+                // healthy capacity. Probe isolated holders only after a refusal.
+                if (isolatedPending) await recover(identity, aliasWait.recovering, 'isolated');
                 await aliasWait.pause(options.pollMs ?? 250, signal);
             }
         } catch (error) { throw aliasWait.failure(error, signal); }

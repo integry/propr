@@ -60,8 +60,8 @@ interface Harness {
     drop(): void;
 }
 
-async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, environment = {}, ephemeral = false }: {
-    runner?: Partial<ProprRunnerOptions>; graceMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
+async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, leaseMarginMs = 0, environment = {}, ephemeral = false }: {
+    runner?: Partial<ProprRunnerOptions>; graceMs?: number; leaseMarginMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
 } = {}): Promise<Harness> {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-runtime-'));
     const simulator = new DockerSimulator();
@@ -80,7 +80,7 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
             loadPackages: async () => h.packages,
             recordImageStatus: async (_runnerId, status) => { h.imageStatuses.push(status); },
             runnerRevoked: async runnerId => { assert.equal(runnerId, 'laptop'); return h.revoked; },
-            runnerId: 'laptop', graceMs, leaseMarginMs: 0, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
+            runnerId: 'laptop', graceMs, leaseMarginMs, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
             environment: { ...process.env, PROPR_INTERNAL_API_URL: 'http://127.0.0.1:4000', ...environment },
             timeline: async (_taskId, _reason, entry) => { timeline.push(entry); },
             channel: async () => {
@@ -642,7 +642,7 @@ test('a disconnect inside the grace window keeps the run going, shows the runner
     await handle.release!();
 });
 
-test('past the grace window the run fails with a transport error, and its slot is released only once the lease lapsed', async t => {
+test('past the grace window the run fails with an explicitly unconfirmed ordinary lease outcome', async t => {
     const graceMs = 300;
     const h = await harness(t, { graceMs });
     h.simulator.program = (container, docker) => docker.emit(container.name, 'stdout', 'started\n');
@@ -656,11 +656,12 @@ test('past the grace window the run fails with a transport error, and its slot i
     await assert.rejects(handle.wait(), (error: unknown) => error instanceof RemoteRunnerTransportError && /grace window/.test(error.message));
     assert.ok(Date.now() - droppedAt >= graceMs - 20, 'the run survived the grace window');
     assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'lost'));
-    // The slot is confirmed free only after the lease lapsed; the runner removes the run on its own.
-    await h.runtime.admission.confirmExecutionGone!(runId);
-    assert.ok(Date.now() - droppedAt >= graceMs, 'not before the lease lapsed');
+    // The lease lapsed, but a worker still cannot confirm removal while offline.
+    assert.equal(await h.runtime.admission.confirmExecutionGone!(runId), 'lease_elapsed');
     await eventually(() => h.simulator.containers.size === 0, 5_000, 'the runner reaps the run');
+    await assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), 'a recovery worker has no lease estimate to infer');
     h.offline = false;
+    assert.equal(await h.runtime.admission.confirmExecutionGone!(runId), undefined, 'runner RPC provides positive evidence');
 });
 
 test('a run on a revoked runner fails as soon as the connection drops, without waiting out the grace window', async t => {
@@ -680,9 +681,60 @@ test('a run on a revoked runner fails as soon as the connection drops, without w
     assert.ok(Date.now() - droppedAt < 5_000, 'the run failed at once, not after the grace window');
     assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'revoked'), 'the revocation is on the timeline');
     assert.ok(!h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'lost'));
-    // The slot is released at once too: the task is not held open for the runner's lease.
-    await h.runtime.admission.confirmExecutionGone!(await runIdOf(handle));
-    assert.ok(Date.now() - droppedAt < 5_000, 'the slot was released without waiting for the lease');
+    // Revocation ends the task without pretending the container is gone.
+    await assert.rejects(h.runtime.admission.confirmExecutionGone!(await runIdOf(handle)));
+    assert.ok(Date.now() - droppedAt < 5_000, 'cleanup refusal does not hold the task open for the lease');
+});
+
+test('revocation during the ordinary cleanup grace does not infer a gone execution', async t => {
+    const h = await harness(t, { graceMs: 100, leaseMarginMs: 250 });
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    const runId = await runIdOf(handle);
+    h.offline = true;
+    h.drop();
+    await assert.rejects(handle.wait(), /grace window/);
+    let checked = false;
+    let revoked = false;
+    Object.defineProperty(h, 'revoked', { get() { checked = true; return revoked; } });
+    const result = assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), /offline/);
+    await eventually(() => checked, 5_000, 'the owner has decided it is an ordinary disconnect');
+    revoked = true;
+    await result;
+});
+
+test('a transport failure that says Unknown run is not physical removal evidence', async t => {
+    const h = await harness(t);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    const runId = await runIdOf(handle);
+    const request = h.runtime.connection.request.bind(h.runtime.connection);
+    t.mock.method(h.runtime.connection, 'request', (operation: Parameters<typeof request>[0], ...args: unknown[]) => {
+        if (operation.op === 'remove') return Promise.reject(new RemoteRunnerTransportError('Connection closed: Unknown run'));
+        return Reflect.apply(request, h.runtime.connection, [operation, ...args]);
+    });
+    h.revoked = true;
+    await assert.rejects(h.runtime.admission.removeExecution(runId), /Unknown run/);
+    await assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), /Unknown run/);
+    assert.equal(containerOf(h.simulator)?.state, 'running');
+    t.mock.restoreAll();
+    await handle.release!();
+});
+
+test('remove only accepts a typed success; even an authenticated Unknown run error is not proof', async t => {
+    const h = await harness(t);
+    const handle = 'propr-00000000-0000-0000-0000-000000000001';
+    const request = h.runtime.connection.request.bind(h.runtime.connection);
+    t.mock.method(h.runtime.connection, 'request', (operation: Parameters<typeof request>[0]) => {
+        if (operation.op === 'remove') return Promise.reject(new Error('Unknown run while removing a container'));
+        return request(operation);
+    });
+    await assert.rejects(h.runtime.admission.removeExecution(handle), /Unknown run/);
+    t.mock.restoreAll();
+    t.mock.method(h.runtime.connection, 'request', async () => ({}));
+    await assert.rejects(h.runtime.admission.removeExecution(handle), /gave no removal confirmation/);
+    t.mock.restoreAll();
+    await h.runtime.admission.removeExecution(handle); // Real runner returns a successful { removed: false }.
 });
 
 test('a dropped connection whose revocation check fails waits for the reconnect as before', async t => {

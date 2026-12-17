@@ -719,6 +719,169 @@ test('recovery removes an expired holder through its own runner\'s hook before t
     await replacement!.finish();
 });
 
+test('an already recovering revoked remote holder stays charged but healthy capacity still admits', integration, async () => {
+    const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
+    const remote = remoteRunner('remote:dead-machine');
+    const alternate = remoteRunner('remote:healthy-machine');
+    const config = { instance: 'revoked-orphan-capacity', limit: 3, aliasLimits: { reviewer: 1 } };
+    const first = (await admitRemote({ id: 'dead-main' }, remote.hooks, { config, agentAlias: 'reviewer', leaseMs: 60_000 }))!;
+    await first.attach('synthetic-orphan');
+    remote.alive.add('synthetic-orphan');
+    first.abandon();
+    remote.block(new Error('offline synthetic fixture'));
+    const [key, configKey, , parents] = agentAdmissionKeys(config.instance);
+    const [[token, raw]] = Object.entries(await redis.hgetall(key));
+    await redis.hset(key, token, JSON.stringify({ ...JSON.parse(raw), deadline: 0 }));
+    const runners = (id: string) => id.startsWith('dead-') ? remote.hooks : undefined;
+    await assert.rejects(admitRemote({ id: 'healthy' }, alternate.hooks, { config, agentAlias: 'other', runners }), /offline synthetic fixture/);
+    await fenceAgentRunnerHolders('dead-machine', { enrolled: true, client: redis, config });
+    assert.equal(JSON.parse((await redis.hget(key, token))!).revokedIdentity, 'remote:dead-machine');
+
+    const deniedAlias = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy' }, alternate.hooks,
+        { config, agentAlias: 'reviewer', signal, onWaiting, pollMs: 10, runners }));
+    assert.equal(await deniedAlias.reason, 'alias_limit', 'the original alias stays charged on a different physical runner');
+    deniedAlias.cancel(); await assert.rejects(deniedAlias.admission, /cancelled/);
+    const deniedPhysical = waitingFor((signal, onWaiting) => admitRemote({ id: 'dead-secondary' }, remote.hooks,
+        { config, agentAlias: 'other', signal, onWaiting, pollMs: 10, runners }));
+    assert.equal(await deniedPhysical.reason, 'recovering', 'a second definition cannot put work on the same machine');
+    deniedPhysical.cancel(); await assert.rejects(deniedPhysical.admission, /cancelled/);
+
+    const healthy = (await admitRemote({ id: 'dead-secondary' }, remote.hooks, { config, agentAlias: 'other', runners,
+        candidates: [
+            { runner: { id: 'dead-secondary' }, hooks: remote.hooks },
+            { runner: { id: 'healthy' }, hooks: alternate.hooks },
+        ],
+    }))!;
+    assert.equal(healthy.runner, 'healthy', 'placement skips the unregistered alias of the revoked runner');
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+    assert.ok(remote.alive.has('synthetic-orphan'), 'no expiry, revocation, or attempt on another runner removed the orphan');
+    assert.deepEqual(remote.removed, []);
+    const { ADMISSION_SCRIPT } = await import('../packages/core/src/agents/agentRunAdmissionScript.js');
+    assert.equal(await redis.eval(ADMISSION_SCRIPT, 4, key, configKey, parents, agentAdmissionRunnersKey(config.instance), 'release', token), 0);
+    assert.equal(await redis.hlen(key), 2, 'a bare release cannot clear a quarantined holder');
+    await healthy.finish();
+});
+
+test('a live owner lease estimate cannot release before revocation, and confirmed reconnect can recover', integration, async () => {
+    const remote = remoteRunner('remote:disconnected');
+    const other = remoteRunner('remote:healthy-peer');
+    const config = { instance: 'ordinary-remote-no-proof', limit: 2 };
+    const run = (await admitRemote({ id: 'disconnected' }, remote.hooks, { config }))!;
+    await run.attach('synthetic-still-running');
+    remote.alive.add('synthetic-still-running');
+    let attempted = 0;
+    let unreachable = true;
+    const remoteHooks = { ...remote.hooks, remove: async (handle: string) => {
+        attempted++;
+        if (unreachable) throw new Error('offline synthetic fixture');
+        await remote.hooks.remove(handle);
+    } };
+    const [key] = agentAdmissionKeys(config.instance);
+    // DB revocation (if any) has not yet reached Redis. The attached physical
+    // charge must survive this ordinary lease completion regardless.
+    await run.finish(false);
+    const retained = JSON.parse((await redis.hget(key, run.token))!);
+    assert.equal(retained.unconfirmedIdentity, 'remote:disconnected');
+    assert.equal(retained.revokedIdentity, undefined);
+    const runners = (id: string) => id === 'disconnected' ? remoteHooks : undefined;
+    const healthy = (await admitRemote({ id: 'healthy-peer' }, other.hooks, { config, runners }))!;
+    assert.equal(attempted, 0, 'work with healthy spare capacity is never queued behind an offline RPC');
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+    assert.ok(remote.alive.has('synthetic-still-running'), 'an unreachable runner is not physically cleaned up by an estimate');
+
+    const needed = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-peer' }, other.hooks,
+        { config, runners, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await needed.reason, 'global_limit');
+    await until(async () => attempted > 0);
+    assert.ok(await redis.hget(key, run.token), 'a failed cleanup probe retains the charge');
+    unreachable = false;
+    const afterReconnect = await needed.admission as AgentExecutionHoldLike;
+    assert.deepEqual(remote.removed, ['synthetic-still-running'], 'a confirmed remove can reclaim the transient hold');
+    assert.equal(await redis.hget(key, run.token), null);
+    await healthy.finish();
+    await afterReconnect.finish();
+});
+
+test('a late isolated probe error does not fail a waiter after another worker confirms removal', integration, async () => {
+    const remote = remoteRunner('remote:dead-rpc');
+    const other = remoteRunner('remote:healthy-rpc');
+    const config = { instance: 'ordinary-remote-concurrent-proof', limit: 1 };
+    const orphan = (await admitRemote({ id: 'dead-rpc' }, remote.hooks, { config }))!;
+    await orphan.attach('synthetic-concurrent-cleanup');
+    remote.alive.add('synthetic-concurrent-cleanup');
+    await orphan.finish(false);
+
+    let started!: () => void;
+    let lostReply!: () => void;
+    const slowStarted = new Promise<void>(resolve => { started = resolve; });
+    const resumeSlow = new Promise<void>(resolve => { lostReply = resolve; });
+    const slowHooks = { ...remote.hooks, remove: async () => {
+        started();
+        await resumeSlow;
+        throw new Error('synthetic late transport failure');
+    } };
+    const slow = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-rpc' }, other.hooks,
+        { config, signal, onWaiting, pollMs: 10, runners: () => slowHooks }));
+    assert.equal(await slow.reason, 'global_limit');
+    await slowStarted;
+    try {
+        const confirmed = (await admitRemote({ id: 'healthy-rpc' }, other.hooks,
+            { config, pollMs: 10, runners: () => remote.hooks }))!;
+        assert.deepEqual(remote.removed, ['synthetic-concurrent-cleanup']);
+        assert.equal(await redis.hget(agentAdmissionKeys(config.instance)[0], orphan.token), null);
+        await confirmed.finish();
+    } finally { lostReply(); }
+    const admitted = await slow.admission as AgentExecutionHoldLike;
+    await admitted.finish();
+});
+
+test('revoked work occupying the full global limit is not treated as spare capacity', integration, async () => {
+    const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
+    const remote = remoteRunner('remote:dead-full');
+    const healthy = remoteRunner('remote:healthy-full');
+    const config = { instance: 'revoked-orphan-full', limit: 1 };
+    const active = (await admitRemote({ id: 'dead-full' }, remote.hooks, { config }))!;
+    await active.attach('synthetic-full-orphan');
+    await fenceAgentRunnerHolders('dead-full', { enrolled: true, client: redis, config });
+    await active.finish(false); // The live owner has an ordinary lease estimate, not proof.
+    const waiting = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-full' }, healthy.hooks, { config, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await waiting.reason, 'global_limit');
+    waiting.cancel(); await assert.rejects(waiting.admission, /cancelled/);
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+});
+
+test('a generation drain or nested revocation retains the strict recovery barrier', integration, async () => {
+    const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
+    for (const withChild of [false, true]) {
+        const remote = remoteRunner('remote:dead-barrier');
+        const healthy = remoteRunner('remote:healthy-barrier');
+        const config = { instance: `revoked-barrier-${withChild}`, limit: 3, generation: 1 };
+        const parent = (await admitRemote({ id: 'dead-barrier' }, remote.hooks,
+            { config, nesting: withChild ? { register: 'goal:revoked-parent' } : undefined }))!;
+        await parent.attach('synthetic-parent');
+        if (withChild) {
+            const child = (await admitRemote({ id: 'dead-barrier' }, remote.hooks, { config, nesting: { parent: 'goal:revoked-parent' } }))!;
+            await child.attach('synthetic-child');
+            child.abandon();
+        }
+        parent.abandon();
+        await fenceAgentRunnerHolders('dead-barrier', { enrolled: true, client: redis, config });
+        const [key] = agentAdmissionKeys(config.instance);
+        const snapshot = Object.values(await redis.hgetall(key)).map(value => JSON.parse(value));
+        assert.equal(snapshot.some(record => record.revokedIdentity), !withChild, 'only a standalone execution is quarantined');
+        const nextConfig = withChild ? config : { ...config, generation: 2 };
+        const waiting = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-barrier' }, healthy.hooks,
+            { config: nextConfig, signal, onWaiting, pollMs: 10 }));
+        assert.equal(await waiting.reason, 'recovering');
+        waiting.cancel(); await assert.rejects(waiting.admission, /cancelled/);
+        await fenceAgentRunnerHolders('dead-barrier', { enrolled: true, client: redis, config: nextConfig });
+        const again = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-barrier' }, healthy.hooks,
+            { config: nextConfig, signal, onWaiting, pollMs: 10 }));
+        assert.equal(await again.reason, 'recovering', 'a renewed revocation cannot lift that barrier');
+        again.cancel(); await assert.rejects(again.admission, /cancelled/);
+    }
+});
+
 test('a holder recovered while its start was pending (no execution found) refuses that late start', integration, async () => {
     const remote = remoteRunner();
     const config = { instance: 'runners-late-start', limit: 1 };

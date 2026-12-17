@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createTarArchive, extractSingleFileFromTar, extractTarFiles, renderDockerRunArgs, type RunnerRunSpec } from "@propr/shared";
-import { INTERACTIVE_STDIN, normalizeArchitecture } from "./backend.js";
+import { INTERACTIVE_STDIN, RunnerCreateNotSubmittedError, normalizeArchitecture } from "./backend.js";
 import {
   DockerRunnerBackend, dockerAttachmentSpawner, parseDockerInfo, parseDockerInspect,
   type DockerAttachSpawner, type DockerClientAttachment, type DockerCommandOptions, type DockerCommandResult,
@@ -195,6 +195,40 @@ test("runner Docker commands: labelled listing, forced removal, signal then stop
   assert.deepEqual(stopCalls, ["kill --signal SIGINT propr-runner-a", "wait propr-runner-a"]);
   assert.equal(docker.calls.at(-1)?.options?.timeoutMs, 5000);
   assert.ok(!docker.calls.some(call => call.args[0] === "stop"), "`docker stop` would send the container's own stop signal at once");
+});
+
+test("container absence needs the exact named Docker diagnostic, not transport failures", async () => {
+  const backend = new DockerRunnerBackend(fakeDocker([
+    { match: /^inspect .* gone$/, code: 1, stderr: "Error: No such object: gone" },
+    { match: /^rm .* gone$/, code: 1, stderr: "Error response from daemon: No such container: gone" },
+    { match: /^inspect .* socket-down$/, code: 1, stderr: "Cannot connect to Docker socket: no such file or directory" },
+    { match: /^rm .* socket-down$/, code: 1, stderr: "Cannot connect to Docker socket: no such file or directory" },
+    { match: /^inspect .* wrong-target$/, code: 1, stderr: "Error: No such object: a-different-container" },
+    { match: /^rm .* timed-out$/, code: null, stderr: "Error: No such container: timed-out" },
+  ]).run);
+  assert.equal(await backend.inspect("gone"), null);
+  await backend.remove("gone");
+  await assert.rejects(backend.inspect("socket-down"), /Cannot connect/);
+  await assert.rejects(backend.remove("socket-down"), /Cannot connect/);
+  await assert.rejects(backend.inspect("wrong-target"), /a-different-container/);
+  await assert.rejects(backend.remove("timed-out"), /No such container/);
+});
+
+test("Docker create classifies a client that never started, not generic client or daemon text", async (t) => {
+  const local = mkdtempSync(join(tmpdir(), "propr-no-docker-"));
+  const path = process.env.PATH;
+  t.after(() => { rmSync(local, { recursive: true, force: true }); });
+  process.env.PATH = local; // no executable named docker can be dispatched
+  try {
+    await assert.rejects(new DockerRunnerBackend().create([]), RunnerCreateNotSubmittedError);
+  } finally {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+  }
+  for (const result of [{ code: null, stderr: "client disconnected" }, { code: 1, stderr: "Error response from daemon: refused" }]) {
+    const backend = new DockerRunnerBackend(fakeDocker([{ match: /^create$/, ...result }]).run);
+    await assert.rejects(backend.create([]), error => error instanceof Error && !(error instanceof RunnerCreateNotSubmittedError));
+  }
 });
 
 /**

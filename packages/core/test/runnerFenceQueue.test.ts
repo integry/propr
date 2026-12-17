@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import RedisMock from 'ioredis-mock';
 import { runnerSessionHolderKey } from '@propr/shared';
 import { createRedisRunnerFenceSchedule } from '../src/runners/runnerSessionDirectory.js';
+import { admissionConfigurationIdentity } from '../src/agents/agentRunAdmissionConfigState.js';
 import { ADMISSION_SCRIPT } from '../src/agents/agentRunAdmissionScript.js';
 import { fenceAgentRunnerHolders } from '../src/agents/agentRunAdmissionRunnerFence.js';
 import { agentAdmissionKeys, agentAdmissionRunnersKey } from '../src/agents/agentRunAdmissionLedger.js';
@@ -85,12 +86,13 @@ test('a runner fence with an admission cutoff leaves holders admitted after it a
     const config = { instance: 'fence-scope', limit: 4 };
     const [holders, configKey, , parents] = agentAdmissionKeys(config.instance);
     const runners = agentAdmissionRunnersKey(config.instance);
-    await redis.set(configKey, 'config-identity');
+    const identity = admissionConfigurationIdentity(config);
+    await redis.set(configKey, identity);
     await redis.hset(runners, 'laptop', 'daemon-a');
 
     // Admission stamps each holder with its admission time (Redis TIME).
     const acquired = await lua.eval(ADMISSION_SCRIPT, 4, holders, configKey, parents, runners,
-        'acquire', 'admitted-now', '60000', 'config-identity', '4', '', '', '', '', '3', '2', 'laptop', '', 'daemon-a');
+        'acquire', 'admitted-now', '60000', identity, '4', '', '', '', '', '3', '2', 'laptop', '', 'daemon-a');
     assert.equal(Number(acquired), 1);
     const stamped = JSON.parse(await redis.hget(holders, 'admitted-now') as string) as { admitted?: number };
     assert.ok(typeof stamped.admitted === 'number' && Math.abs(stamped.admitted - Date.now()) < 5_000);
@@ -128,14 +130,15 @@ test('an enrolled-machine fence covers every alias but not a same-named definiti
     const config = { instance: 'fence-alias', limit: 6 };
     const [holders, configKey, , parents] = agentAdmissionKeys(config.instance);
     const runners = agentAdmissionRunnersKey(config.instance);
-    await redis.set(configKey, 'config-identity');
+    const identity = admissionConfigurationIdentity(config);
+    await redis.set(configKey, identity);
     const state = async (token: string) => (JSON.parse(await redis.hget(holders, token) as string) as { state: string }).state;
     try {
         for (const [definition, machine] of [['gpu', 'mac-1'], ['gpu-backup', 'mac-1'], ['mac-1', 'other'], ['direct', 'direct']]) {
-            const identity = 'remote:' + machine;
-            await redis.hset(runners, definition, identity);
+            const runnerIdentity = 'remote:' + machine;
+            await redis.hset(runners, definition, runnerIdentity);
             assert.equal(Number(await lua.eval(ADMISSION_SCRIPT, 4, holders, configKey, parents, runners,
-                'acquire', definition, '60000', 'config-identity', '6', '', '', '', '', '3', '2', definition, '', identity)), 1);
+                'acquire', definition, '60000', identity, '6', '', '', '', '', '3', '2', definition, '', runnerIdentity)), 1);
         }
         const scope = { client: lua as never, config, enrolled: true };
         assert.equal(await fenceAgentRunnerHolders('mac-1', { ...scope, admittedUntil: 0 }), 0, 'later admissions survive a disconnect');
