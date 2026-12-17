@@ -7,6 +7,8 @@ description: Let a connected Dot complete ProPR assignments while ProPR owns Git
 
 Dot is a coding agent, not a runner. ProPR still selects and tracks the task, prepares a worktree, and decides what to commit, push or publish. Dot receives a repository-scoped assignment from a separate MCP tool catalog. There is no Dot CLI or agent container to install. Existing agents, runners and assignments are unchanged unless you select Dot.
 
+<a id="connect-a-trusted-worker-once" />
+
 ## Connect Dot to your ProPR instance
 
 Use a client that supports remote MCP with browser sign-in. Enable MCP on your ProPR instance and serve it over HTTPS. In the client, add `https://<your-propr-host>/api/mcp/dot`. Sign in the usual way on that ProPR instance, then explicitly approve **Dot worker** access (the `dot-worker` scope). This consent requires a ProPR user with **Manage agents** (`instance.manage_agents`, set in **Settings → Access**). The instance MCP scope ceiling must allow `execute`. Consent applies once per connection, not per job. Check which enabled repositories the connection can access. The worker catalog is separate from the [operator MCP tools](./mcp.md), and gives the client neither GitHub credentials nor Git write access. Revoke the grant in ProPR when it should no longer pick up work. Do not paste passwords, bearer credentials, or leases into a chat, a CLI transcript, or a URL.

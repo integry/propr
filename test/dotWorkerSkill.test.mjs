@@ -5,11 +5,14 @@ import { test } from 'node:test';
 const read = file => readFile(new URL(`../${file}`, import.meta.url), 'utf8');
 
 test('Dot worker onboarding points to a discoverable skill and separates worker from operator MCP', async () => {
-    const [skill, guide, operator] = await Promise.all([
+    const [skill, guide, operator, settings] = await Promise.all([
         read('skills/propr-dot-worker/SKILL.md'), read('docs/docs/features/dot-agent.md'), read('docs/docs/features/mcp.md'),
+        read('propr-ui/src/pages/SettingsPage/DotSetupGuide.tsx'),
     ]);
     assert.match(skill, /^---\nname: propr-dot-worker\ndescription: [^\n]+\n---\n/u);
     assert.match(operator, /\(\.\/dot-agent\.md#connect-dot-to-your-propr-instance\)/u);
+    assert.match(settings, /dot-agent#connect-a-trusted-worker-once/u);
+    assert.match(guide, /<a id="connect-a-trusted-worker-once" \/>\n\n## Connect Dot to your ProPR instance/u);
     assert.match(guide, /\/integry\/propr\/tree\/main\/skills\/propr-dot-worker/u);
     assert.match(guide, /\/api\/mcp\/dot`/u);
     assert.match(guide, /`dot-worker` scope/u);
