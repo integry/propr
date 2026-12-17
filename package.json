@@ -17,6 +17,9 @@
     "@electron/packager": "20.3.0",
     "@electron/rebuild": "4.2.0",
     "braces": "$braces",
+    "bullmq": {
+      "semver": "7.8.6"
+    },
     "engine.io-client": {
       "ws": "^8.23.1"
     },
