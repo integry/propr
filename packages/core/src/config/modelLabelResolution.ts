@@ -118,24 +118,23 @@ function resolveByGithubLabel(fullLabel: string, agents: { config: AgentConfig }
 }
 
 function resolveBySupportedModelId(label: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
-    const lowerLabel = label.toLowerCase();
+    function findSupportedModel(modelId: string, candidates: { config: AgentConfig }[]): LlmLabelResolution | null {
+        const lowerId = modelId.toLowerCase();
+        let disabledMatch: LlmLabelResolution | null = null;
 
-    for (const agent of agents) {
-        const model = agent.config.supportedModels.find(m => m.toLowerCase() === lowerLabel);
-        if (model) {
-            return { agentAlias: agent.config.alias, model };
-        }
-
-        if (agent.config.type === 'opencode') {
-            const proprOpenCodeModel = toProprOpenCodeModelId(label).toLowerCase();
-            const prefixedModel = agent.config.supportedModels.find(m => m.toLowerCase() === proprOpenCodeModel);
-            if (prefixedModel) {
-                return { agentAlias: agent.config.alias, model: prefixedModel };
+        for (const { config } of candidates) {
+            const model = config.supportedModels.find(m => m.toLowerCase() === lowerId);
+            if (model) {
+                const match = { agentAlias: config.alias, model };
+                if (config.enabled) return match;
+                disabledMatch ??= match;
             }
         }
+        return disabledMatch;
     }
 
-    return null;
+    return findSupportedModel(label, agents)
+        ?? findSupportedModel(toProprOpenCodeModelId(label), agents.filter(agent => agent.config.type === 'opencode'));
 }
 
 function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }[], requireModelMatch = false): LlmLabelResolution | null {
