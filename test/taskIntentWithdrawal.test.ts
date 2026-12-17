@@ -143,7 +143,7 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', { nam
     handlePullRequestConflictDetection: async () => {}, handlePushConflictDetection: async () => {},
 } });
 await mock.module('../packages/core/src/services/autoMergeGate.js', { namedExports: { handleAutoMergePolicyPullRequestEvent: async () => {} } });
-const cleanupClosedPullRequestBranch = mock.fn(async (..._args: string[]) => {});
+const cleanupClosedPullRequestBranch = mock.fn(async (..._args: unknown[]) => {});
 await mock.module('../packages/core/src/git/repoManager.js', { namedExports: { cleanupClosedPullRequestBranch } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
 const discovered: any[] = [];
@@ -647,13 +647,14 @@ test('closed PR delivery cancels active work while branch cleanup is pending', {
     cleanupClosedPullRequestBranch.mock.mockImplementationOnce(() => cleanup.promise);
     const repository = { full_name: 'acme/widgets' };
     const sha = 'a'.repeat(40);
+    const closedAt = '2026-12-17T00:00:00Z';
     tracker = { state: 'closed', merged: false };
     addJob('review', { ...target, pullRequestNumber: 42 }, 'active', 'processPullRequestComment');
     try {
         await processWebhookEvent({ repository, action: 'closed', pull_request: {
-            number: 42, state: 'closed', merged: false, head: { repo: repository, ref: 'topic', sha },
+            number: 42, state: 'closed', merged: false, closed_at: closedAt, head: { repo: repository, ref: 'topic', sha },
         } }, 'pull_request', 'closed');
-        assert.deepEqual(cleanupClosedPullRequestBranch.mock.calls.at(-1)?.arguments, ['acme', 'widgets', 'topic', sha]);
+        assert.deepEqual(cleanupClosedPullRequestBranch.mock.calls.at(-1)?.arguments, [{ owner: 'acme', repoName: 'widgets', ref: 'topic', sha, number: 42, closedAt }]);
         assert.equal(states.get('review').terminalReason, 'cancelled_pr_closed');
     } finally {
         cleanup.resolve();

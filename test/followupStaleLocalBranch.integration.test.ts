@@ -1,5 +1,4 @@
 import { test, beforeEach, after, mock } from 'node:test';
-import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'fs-extra';
 import path from 'node:path';
@@ -14,6 +13,7 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-followup-stale-branc
 process.env.GIT_CLONES_BASE_PATH = path.join(root, 'clones');
 process.env.GIT_WORKTREES_BASE_PATH = path.join(root, 'worktrees');
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
+process.env.DATA_DIR = path.join(root, 'data');
 delete process.env.SSH_ASKPASS;
 const bin = path.join(root, 'bin');
 await fs.ensureDir(bin);
@@ -21,13 +21,14 @@ await fs.writeFile(path.join(bin, 'sudo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => { throw new Error('no database in this suite'); } } });
-const getGitHubInstallationToken = mock.fn(async () => 'test-installation-token');
 const githubAuth = await import('../packages/core/src/auth/githubAuth.js');
+const remoteRequest = mock.fn(async (_route: string, _args?: unknown): Promise<{ data: unknown }> => { throw new Error('Unmocked GitHub request'); });
 await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
-    ...githubAuth, getGitHubInstallationToken,
+    ...githubAuth, getAuthenticatedOctokit: async () => ({ request: remoteRequest }),
 } });
 const { addWorktreeWithoutTracking } = await import('../packages/core/src/git/worktreeCreation.js');
 const { createWorktreeFromExistingBranch, cleanupClosedPullRequestBranch } = await import('../packages/core/src/git/repoManager.js');
+const { registerRepositoryCache } = await import('../packages/core/src/storage/registry.js');
 const { OBJECT_REPAIR_MARKER, RepositoryRepairRequiredError } = await import('../packages/core/src/git/repositoryPreparation.js');
 
 const BRANCH = '3621/claude-opus-5-5-stale-branch';
@@ -248,44 +249,127 @@ test('a branch Git refuses as already existing is refused, not reused, when it c
     assert.equal(await fs.pathExists(worktreePath), false);
 });
 
-test('closing a PR fetches its final head and deletes the contained local branch', async () => {
+const registered = async () => {
+    await git.remote(['set-url', 'origin', `https://github.com/owner/${repoName}.git`]);
+    await registerRepositoryCache(clone, 'owner', repoName);
+};
+const closedAt = () => new Date(Math.ceil(Date.now() / 1000) * 1000 + 1000).toISOString();
+const event = (sha: string, at = closedAt()) => ({ owner: 'owner', repoName, ref: BRANCH, sha, number: 42, closedAt: at });
+const provenGone = async () => true;
+const cleanup = (sha: string) => cleanupClosedPullRequestBranch(event(sha), { stillClosedAndGone: provenGone });
+
+function mockCurrentClose(details: ReturnType<typeof event>, state = 'closed', refs: Array<{ ref: string }> = []) {
+    remoteRequest.mock.mockImplementation(async route => {
+        if (route.includes('/pulls/')) return { data: { state, closed_at: details.closedAt, head: {
+            sha: details.sha, ref: details.ref, repo: { full_name: `${details.owner}/${details.repoName}` },
+        } } };
+        if (route.includes('/matching-refs/')) return { data: refs };
+        throw new Error('Unexpected mocked route');
+    });
+}
+
+test('removes a registered, contained branch only after the current close and absent exact remote ref are confirmed', async () => {
     await staleLocalBranch();
     const finalHead = await commitIn(author, authorDir, 'tracked', 'final PR commit');
     await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
-    const origin = `https://github.com/owner/${repoName}.git`;
-    await git.remote(['set-url', 'origin', origin]);
-    execFileSync('git', ['config', `url.${remote}.insteadOf`, origin], { cwd: clone });
-    const previousTokenRequests = getGitHubInstallationToken.mock.callCount();
-    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, finalHead);
-    assert.equal(getGitHubInstallationToken.mock.callCount(), previousTokenRequests + 1);
+    await git.fetch('origin', BRANCH);
+    await registered();
+    const details = event(finalHead);
+    // Matching-ref responses may contain a longer ref with this prefix.
+    mockCurrentClose(details, 'closed', [{ ref: `refs/heads/${BRANCH}-other` }]);
+    await cleanupClosedPullRequestBranch(details);
     assert.equal((await git.raw(['branch', '--list', BRANCH])).trim(), '');
+    await cleanupClosedPullRequestBranch(details); // Retry is a no-op.
+});
+
+test('a delayed close never deletes a live remote ref or a reopened PR, even with the same commit', async () => {
+    await registered();
+    await staleLocalBranch();
+    const tip = await branchTip();
+    const details = event(tip);
+    mockCurrentClose(details, 'closed', [{ ref: `refs/heads/${BRANCH}` }]);
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal(await branchTip(), tip);
+    mockCurrentClose(details, 'open');
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal(await branchTip(), tip);
+    remoteRequest.mock.mockImplementation(async () => { throw new Error('Permission failure'); });
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal(await branchTip(), tip);
+});
+
+test('a branch created after a delayed close is retained even when its tip is identical', async () => {
+    await registered();
+    const tip = await head(clone);
+    const details = event(tip, '2000-01-01T00:00:00Z');
+    await staleLocalBranch(tip);
+    const prove = mock.fn(provenGone);
+    await cleanupClosedPullRequestBranch(details, { stillClosedAndGone: prove });
+    assert.equal(await branchTip(), tip);
+    assert.equal(prove.mock.callCount(), 0);
+});
+
+test('an unregistered or symlinked clone is not mutated', async () => {
+    await staleLocalBranch();
+    const tip = await branchTip();
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
+    await registered();
+    const elsewhere = path.join(root, `different-cache-${repoName}`);
+    await fs.rename(clone, elsewhere);
+    await fs.symlink(elsewhere, clone, 'dir');
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
+});
+
+test('a registered clone whose origin points to a different repository is not mutated', async () => {
+    await registered();
+    await git.remote(['set-url', 'origin', 'https://github.com/owner/different.git']);
+    await staleLocalBranch();
+    const tip = await branchTip();
+    await cleanup(tip);
+    assert.equal(await branchTip(), tip);
 });
 
 test('closing a PR keeps a branch checked out in a linked worktree', async () => {
+    await registered();
     await staleLocalBranch();
     const tip = await branchTip();
     await git.raw(['worktree', 'add', path.join(root, 'active'), BRANCH]);
-    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, tip);
+    await cleanup(tip);
     assert.equal(await branchTip(), tip);
 });
 
 test('closing a PR keeps and backs up a branch ahead of its final head', async () => {
+    await registered();
     const prHead = await head(clone);
     const tip = await commitIn(git, clone, 'tracked', 'local-only');
     await staleLocalBranch(tip);
-    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, prHead);
+    await cleanup(prHead);
     assert.equal(await branchTip(), tip);
     assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);
 });
 
+test('closing a PR retains a contained tip whose reflog holds a private commit', async () => {
+    await registered();
+    const safeTip = await head(clone);
+    const privateTip = await commitIn(git, clone, 'tracked', 'private reflog commit');
+    await staleLocalBranch(privateTip);
+    await git.raw(['update-ref', `refs/heads/${BRANCH}`, safeTip, privateTip]);
+    await cleanup(safeTip);
+    assert.equal(await branchTip(), safeTip);
+    assert.match(await git.raw(['reflog', 'show', '--format=%H', `refs/heads/${BRANCH}`]), new RegExp(privateTip));
+});
+
 test('closing a PR backs up the unpushed tip of a checked-out branch', async () => {
+    await registered();
     await staleLocalBranch();
     const prHead = await branchTip();
     const worktree = path.join(root, 'active-ahead');
     await git.raw(['worktree', 'add', worktree, BRANCH]);
     const tip = await commitIn(simpleGit(worktree), worktree, 'tracked', 'unpushed');
 
-    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, prHead);
+    await cleanup(prHead);
 
     assert.equal(await branchTip(), tip);
     assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);

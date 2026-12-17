@@ -457,7 +457,7 @@ export async function processWebhookEvent(
     }
 
     const closedPrHead = getClosedSameRepoPullRequestHead(eventType, payload);
-    if (closedPrHead) void cleanupClosedPullRequestBranch(closedPrHead.owner, closedPrHead.repoName, closedPrHead.ref, closedPrHead.sha);
+    if (closedPrHead) void cleanupClosedPullRequestBranch(closedPrHead);
 
     const blocker = await readIntakeBlocker?.();
     await waitForIntentWithdrawal(handleIntentWithdrawal(payload, eventType, Boolean(blocker)), repository, correlatedLogger);
