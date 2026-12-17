@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
@@ -129,17 +129,17 @@ test('text tools require the current worker grant, monitored repository, execute
   const published = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const originalWorktree = DotCheckoutStore.prototype.worktree;
-  let intercept = true;
+  let checksUntilFinal = 2;
   t.mock.method(DotCheckoutStore.prototype, 'worktree', async function (this: DotCheckoutStore, pin: DotCheckoutPin, signal: AbortSignal) {
     const value = await originalWorktree.call(this, pin, signal);
-    if (intercept) { intercept = false; published.resolve(); await release.promise; }
+    if (--checksUntilFinal === 0) { published.resolve(); await release.promise; }
     return value;
   });
   const inFlight = tool(f, token, READ, { ...fence, path: 'a.txt' });
   const deadline = new AbortController();
   try {
     await Promise.race([published.promise, delay(5_000, undefined, { signal: deadline.signal })
-      .then(() => assert.fail('Expected to reach the pinned worktree.'))]);
+      .then(() => assert.fail('Expected to reach the final pinned-worktree check.'))]);
     const duplicate = await tool(f, token, LIST, fence);
     assert.equal(duplicate.json.result.isError, true);
     assert.match(duplicate.json.result.content[0].text, /Another checkout read is in progress/);
@@ -181,4 +181,25 @@ test('model fallback cannot bypass archive refusal for credential paths or symbo
   const withSymlink = await activate();
   reject(await tool(f, token, LIST, withSymlink.fence));
   reject(await tool(f, token, READ, { ...withSymlink.fence, path: 'a.txt' }));
+});
+
+test('large tracked assets do not block bounded text fallback, but the archive stays size-limited', async t => {
+  const { f, token, activate, clone, worktree, nextCommit } = await checkoutFixture(t);
+  const asset = join(clone, 'oversized-asset.bin');
+  writeFileSync(asset, Buffer.from([0, 255, 1, 2]));
+  truncateSync(asset, 33 * 1024 * 1024);
+  git(worktree, 'checkout', '--detach', nextCommit());
+  const { pin, fence } = await activate();
+  const listed = toolValue(await tool(f, token, LIST, fence));
+  assert.equal(listed.baseSha, pin.baseSha);
+  assert.ok(listed.files.some((file: { path: string }) => file.path === 'src/e.ts'));
+  assert.ok(!listed.files.some((file: { path: string }) => file.path === 'oversized-asset.bin'));
+  const source = toolValue(await tool(f, token, READ, { ...fence, path: 'src/e.ts' }));
+  assert.equal(source.text, 'export const fixture = true;\n');
+  reject(await tool(f, token, READ, { ...fence, path: 'oversized-asset.bin' }));
+  const binary = await f.request(`/api/mcp/dot/checkout/${pin.id}`, { method: 'POST', headers: {
+    Authorization: `Bearer ${token}`, 'X-ProPR-Dot-Repository': repo, 'X-ProPR-Dot-Lease': fence.lease,
+  } });
+  assert.equal(binary.status, 404);
+  assert.equal(await binary.text(), '');
 });

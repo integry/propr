@@ -27,7 +27,14 @@ export class DotCheckoutAdmission {
       return !!current && current.id === pin.id && current.repository === pin.repository &&
         current.baseSha === pin.baseSha && current.expiresAt === pin.expiresAt;
     };
-    const stillPinned = async () => await stillAuthorized() && await this.store.worktree(pin, signal) === worktree;
+    const stillPinned = async () => {
+      if (await this.store.worktree(pin, signal) !== worktree) return false;
+      // The Git/filesystem validation above can take time. Check authorization
+      // last, before any text or archive bytes are returned to the worker.
+      const authorized = await stillAuthorized();
+      signal.throwIfAborted();
+      return authorized;
+    };
     return { pin, worktree, stillAuthorized, stillPinned };
   }
 }

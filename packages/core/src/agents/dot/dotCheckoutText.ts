@@ -40,7 +40,7 @@ export async function listDotCheckoutTextFiles(worktree: string, baseSha: string
     if (!within(cursor, 0, DOT_CHECKOUT_TEXT_LIMITS.maxCursor) || !within(limit, 1, DOT_CHECKOUT_TEXT_LIMITS.maxPage)) {
         throw new Error('Invalid checkout page.');
     }
-    const { entries } = await readDotCheckoutTree(worktree, baseSha, signal);
+    const entries = await readDotCheckoutTree(worktree, baseSha, signal);
     if (cursor > entries.length) throw new Error('Invalid checkout page.');
     const end = Math.min(cursor + limit, entries.length);
     const candidates = entries.slice(cursor, end).filter(permittedFile);
@@ -62,7 +62,7 @@ export async function readDotCheckoutTextFile(worktree: string, baseSha: string,
         !within(maxBytes, DOT_CHECKOUT_TEXT_LIMITS.minSlice, DOT_CHECKOUT_TEXT_LIMITS.maxSlice)) {
         throw new Error('Invalid checkout file range.');
     }
-    const { entries } = await readDotCheckoutTree(worktree, baseSha, signal);
+    const entries = await readDotCheckoutTree(worktree, baseSha, signal);
     // Never send the input path to Git, a filesystem command, or the network.
     const entry = entries.find(candidate => candidate.path === path);
     if (!entry || !permittedFile(entry) || offset > entry.size) throw new Error('Checkout file unavailable.');

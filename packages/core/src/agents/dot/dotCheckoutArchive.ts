@@ -72,11 +72,10 @@ function allowedPath(path: string): boolean {
     return segments.every(allowedSegment) && !/(?:^|\/)(?:\.docker\/config\.json|\.kube\/config)(?:\/|$)/i.test(path);
 }
 
-function parseTree(raw: Buffer, limits: DotArchiveLimits): { entries: DotCheckoutTreeEntry[]; tarSize: number } {
+function parseTree(raw: Buffer, maxFiles: number): DotCheckoutTreeEntry[] {
     const fields = utf8.decode(raw).split('\0');
-    if (fields.pop() !== '' || fields.length > limits.maxFiles) throw new Error('Dot checkout exceeds the file limit.');
-    let tarSize = BLOCK_BYTES * 2;
-    const entries = fields.map(field => {
+    if (fields.pop() !== '' || fields.length > maxFiles) throw new Error('Dot checkout exceeds the file limit.');
+    return fields.map(field => {
         const match = /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\s+(\d+)\t(.+)$/s.exec(field);
         if (!match) throw new Error('Dot checkout contains a non-regular file.');
         const [, mode, oid, encodedSize, path] = match;
@@ -84,11 +83,8 @@ function parseTree(raw: Buffer, limits: DotArchiveLimits): { entries: DotCheckou
         if (!Number.isSafeInteger(size) || size < 0 || !allowedPath(path)) {
             throw new Error('Dot checkout contains an ineligible path or size.');
         }
-        tarSize += BLOCK_BYTES + Math.ceil(size / BLOCK_BYTES) * BLOCK_BYTES;
-        if (tarSize > limits.maxArchiveBytes) throw new Error('Dot checkout exceeds the export limit.');
         return { mode: mode === '100755' ? 0o755 : 0o644, oid, size, path };
     });
-    return { entries, tarSize };
 }
 
 function tarPath(path: string): [Buffer, Buffer] {
@@ -121,14 +117,15 @@ function tarHeader(file: DotCheckoutTreeEntry): Buffer {
     return header;
 }
 
-/** The exact archive admission rules also govern the model-callable reader. */
-export async function readDotCheckoutTree(worktree: string, sha: string, signal: AbortSignal, limits: DotArchiveLimits = limitsDefault) {
+/** Apply the same tree metadata, file-kind and path rules to binary and text checkout. */
+export async function readDotCheckoutTree(worktree: string, sha: string, signal: AbortSignal,
+    limits: Pick<DotArchiveLimits, 'maxTreeBytes' | 'maxFiles'> = limitsDefault): Promise<DotCheckoutTreeEntry[]> {
     if (!SHA.test(sha)) throw new Error('Dot checkout requires a pinned commit.');
     const raw = await readGit(worktree, ['ls-tree', '-r', '-l', '-z', sha], { maxBytes: limits.maxTreeBytes, signal });
-    const tree = parseTree(raw, limits);
+    const entries = parseTree(raw, limits.maxFiles);
     // Preserve the same bounded, portable path representation for every consumer.
-    for (const entry of tree.entries) tarPath(entry.path);
-    return tree;
+    for (const entry of entries) tarPath(entry.path);
+    return entries;
 }
 
 /** Read only object IDs and byte sizes returned from the validated immutable tree. */
@@ -158,16 +155,28 @@ export interface DotCheckoutTar { chunks: readonly Buffer[]; size: number }
 /** Export raw objects rather than `git archive`, whose attributes can rewrite or omit tracked data. */
 export async function makeDotCheckoutTar(worktree: string, sha: string, signal: AbortSignal,
     limits: DotArchiveLimits = limitsDefault): Promise<DotCheckoutTar> {
-    const tree = await readDotCheckoutTree(worktree, sha, signal, limits);
-    const headers = tree.entries.map(tarHeader);
-    const blobs = await readDotCheckoutBlobs(worktree, tree.entries, signal);
+    const entries = await readDotCheckoutTree(worktree, sha, signal, limits);
+    // The cumulative padded limit is for the whole binary export only. Text
+    // consumers read small admitted pages/files and never fetch the other blobs.
+    const size = archiveBytes(entries, limits.maxArchiveBytes);
+    const headers = entries.map(tarHeader);
+    const blobs = await readDotCheckoutBlobs(worktree, entries, signal);
     const chunks: Buffer[] = [];
-    for (const [index, entry] of tree.entries.entries()) {
+    for (const [index, entry] of entries.entries()) {
         chunks.push(headers[index]);
         if (entry.size > 0) chunks.push(blobs[index]);
         const padding = (BLOCK_BYTES - (entry.size % BLOCK_BYTES)) % BLOCK_BYTES;
         if (padding) chunks.push(Buffer.alloc(padding));
     }
     chunks.push(Buffer.alloc(BLOCK_BYTES * 2));
-    return { chunks, size: tree.tarSize };
+    return { chunks, size };
+}
+
+function archiveBytes(entries: readonly DotCheckoutTreeEntry[], maxBytes: number): number {
+    let size = BLOCK_BYTES * 2;
+    for (const entry of entries) {
+        size += BLOCK_BYTES + Math.ceil(entry.size / BLOCK_BYTES) * BLOCK_BYTES;
+        if (size > maxBytes) throw new Error('Dot checkout exceeds the export limit.');
+    }
+    return size;
 }

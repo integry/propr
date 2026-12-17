@@ -109,6 +109,11 @@ bearer worker do not expose these text tools.
    are unavailable, say what was blocked without quoting credentials, and
    do not claim an edit or test you could not verify.
 
+Large tracked assets need not block text reads: only eligible files in the
+requested page are opened. The text tools still enforce the 12,000-entry and
+2 MiB tree-metadata limits. The 32 MiB cumulative export limit applies to the
+binary archive.
+
 These tools do not expose history, binaries, untracked files, live worktree
 changes, or other repositories. They do not publish anything. If you return
 a patch, verify it against the exact originals in an isolated workspace;
