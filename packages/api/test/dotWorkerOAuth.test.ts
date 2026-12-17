@@ -12,7 +12,8 @@ import { saveMcpAdminSettingRows } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
 import { readDotWorkerPolling } from '../mcp/dotWorkerPolling.js';
 import { digest } from '../mcp/store.js';
-import { admin, call, csrf, fixture, ordinary, origin, repo, tool, toolValue, worker, type Tokens } from './dotWorkerOAuth.fixture.js';
+import type { PendingAuthorization } from '../mcp/oauth.js';
+import { admin, call, callback, csrf, fixture, ordinary, origin, repo, tool, toolValue, worker, type Tokens } from './dotWorkerOAuth.fixture.js';
 
 after(closeConnection);
 
@@ -36,7 +37,9 @@ test('the dedicated worker is explicit, durable-admin-only and audience-bound ov
   const consent = `/mcp/consent?request=${requestId}`;
   assert.equal((await f.request(consent, { headers: { 'X-Fixture-Role': 'bootstrap' } })).status, 403);
   assert.equal((await f.approve(requestId, { 'X-Fixture-Role': 'bootstrap' })).status, 403);
-  const page = await f.request(consent).then(r => r.text());
+  const response = await f.request(consent);
+  assert.match(response.headers.get('Content-Security-Policy') ?? '', /form-action 'self' http:\/\/127\.0\.0\.1:8765;/);
+  const page = await response.text();
   assert.match(page, /Allow Dot worker access/);
   assert.match(page, /all enabled monitored repositories/);
   assert.match(page, /cannot browse unrelated repositories/);
@@ -44,6 +47,10 @@ test('the dedicated worker is explicit, durable-admin-only and audience-bound ov
   const approved = await f.approve(requestId);
   assert.equal(approved.status, 302);
   const location = f.redirectValue(approved);
+  assert.equal(location.origin + location.pathname, callback);
+  const repeated = await f.approve(requestId);
+  assert.equal(repeated.status, 400);
+  assert.match(await repeated.text(), /<h1>Request expired<\/h1>/);
   const code = location.searchParams.get('code')!;
   assert.equal((await f.exchange(code, ordinary)).status, 400);
   assert.equal((await f.exchange(code, worker, 'x'.repeat(43))).status, 400);
@@ -67,6 +74,41 @@ test('the dedicated worker is explicit, durable-admin-only and audience-bound ov
   assert.equal((await call(f, token.access_token, 'tools/list')).status, 401);
   assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
   assert.equal((await f.refresh(token)).status, 400);
+});
+
+test('Dot consent denial retains the registered return and stale/mismatched consent never falls back to repositories', async t => {
+  const f = await fixture(t);
+  const id = await f.pending();
+  const denied = await f.posted('/mcp/consent', { request: id, csrf, decision: 'deny' });
+  assert.equal(denied.status, 302);
+  const returned = f.redirectValue(denied);
+  assert.equal(returned.origin + returned.pathname, callback);
+  assert.equal(returned.searchParams.get('error'), 'access_denied');
+  assert.equal(returned.searchParams.get('state'), 'synthetic-state');
+  assert.equal(returned.searchParams.get('iss'), origin + '/');
+  assert.ok(!returned.searchParams.has('code'));
+  const repeatedDeny = await f.posted('/mcp/consent', { request: id, csrf, decision: 'deny' });
+  assert.equal(repeatedDeny.status, 400);
+  assert.match(await repeatedDeny.text(), /<h1>Request expired<\/h1>/);
+
+  const stale = await f.pending();
+  const store = f.workerOAuth.store;
+  const record = await store.get<PendingAuthorization>('pending', digest(stale));
+  assert.ok(record);
+  for (const params of [
+    { ...record.params, resource: 'https://old-fixture.invalid/api/mcp/dot' },
+    { ...record.params, redirectUri: 'https://unregistered-fixture.invalid/callback' },
+  ]) {
+    await store.put('pending', digest(stale), { ...record, params }, { expiresAt: Date.now() + 60_000 });
+    const response = await f.request(`/mcp/consent?request=${stale}`);
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /<h1>Authorization unavailable<\/h1>/);
+    const approval = await f.approve(stale);
+    assert.equal(approval.status, 400);
+    assert.match(await approval.text(), /<h1>Authorization unavailable<\/h1>/);
+    assert.equal(approval.headers.get('Location'), null);
+  }
+  assert.deepEqual(await activeDotOAuthRegistrationIds(f.database), []);
 });
 
 test('worker instructions do not claim, empty polls are real evidence and a refreshed lease only serves the same grant', async t => {

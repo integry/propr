@@ -13,6 +13,7 @@ import { loadMcpGrantActivity, MCP_ACCESS_LOG_RECENT_MS, type McpGrantActivity }
 import { DOT_WORKER_SCOPE, MCP_SCOPES, type DotWorkerScope, type McpScope } from './config.js';
 import { canAuthorizeDotWorker, type DotOAuthProvider } from './dotOAuth.js';
 import { digest, secret } from './store.js';
+import { consentDestination, redirectConsentResponse, setConsentPageCsp } from './consentNavigation.js';
 import type { Artifact } from './toolsArtifacts.js';
 
 const escape = (text: unknown): string => String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -276,24 +277,37 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
     return allowed;
   }
 
+  const expired = (res: Response) => res.status(400).type('html').send(
+    renderMcpPage('Request expired', '<p>Return to your chat client and connect again.</p>'));
+  async function readConsent(id: string, res: Response) {
+    const pending = await oauth.store.get<PendingAuthorization>('pending', digest(id));
+    if (!pending) { expired(res); return; }
+    const destination = consentDestination(pending, oauth.config.resource, overrides.dotWorker);
+    if (!destination) res.status(400).type('html').send(renderMcpPage('Authorization unavailable',
+      '<p>This request no longer matches an available connection. Return to your chat client and connect again.</p>'));
+    return destination;
+  }
+
   app.get('/mcp/consent', async (req, res) => {
     const id = typeof req.query.request === 'string' ? req.query.request : '';
-    const pending = await oauth.store.get<PendingAuthorization>('pending', digest(id));
-    if (!pending) { res.status(400).send(renderMcpPage('Request expired', '<p>Return to your chat client and connect again.</p>')); return; }
-    if (pending.params.resource === overrides.dotWorker?.config.resource) {
-      if (!overrides.dotWorker.allowedScopes().has(DOT_WORKER_SCOPE)) {
+    const destination = await readConsent(id, res);
+    if (!destination) return;
+    const { pending, worker, callbackOrigin } = destination;
+    if (worker) {
+      if (!worker.allowedScopes().has(DOT_WORKER_SCOPE)) {
         res.status(403).send(renderMcpPage('Dot worker access is disabled', '<p>Allow Execute in this instance’s MCP scope settings before connecting a worker.</p>')); return;
       }
       if (!await canAuthorizeDotWorker(req.user!.id, oauth.store.db)) {
         res.status(403).send(renderMcpPage('Instance administrator required', '<p>Use a saved administrator account from Settings → Access. A bootstrap-only administrator cannot authorize an unattended worker.</p>')); return;
       }
+      setConsentPageCsp(res, callbackOrigin);
       res.type('html').send(renderDotConsent(pending, id, csrf(req), oauth.config.instanceId));
       return;
     }
     const repos = await repositories(req);
     const presentation = await (overrides.repositoryPresentation || ((names, userId) => loadConsentRepositories(names, userId, oauth.store.db)))(repos, req.user!.id);
     const nonce = secret();
-    res.set('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src https://raw.githubusercontent.com; form-action 'self' ${new URL(pending.params.redirectUri).origin}; frame-ancestors 'none'; base-uri 'none'`);
+    setConsentPageCsp(res, callbackOrigin, nonce, true);
     res.type('html').send(renderMcpPage('Connect an app', `
       <p><strong>${escape(pending.client.client_name || pending.client.client_id)}</strong> wants access to this ProPR instance as <strong>${escape(req.user!.username)}</strong>.</p>
       <p>Instance: ${escape(oauth.config.instanceId)}</p>
@@ -318,28 +332,31 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
   });
 
   app.post('/mcp/consent', async (req, res) => {
-    if (typeof req.body.request !== 'string') { res.status(400).send('Invalid request'); return; }
-    if (!['approve', 'deny'].includes(req.body.decision)) { res.status(400).send('Choose allow or deny.'); return; }
+    if (typeof req.body.request !== 'string') { expired(res); return; }
+    if (!['approve', 'deny'].includes(req.body.decision)) {
+      res.status(400).type('html').send(renderMcpPage('Choose allow or deny', '<p>Return to your chat client and connect again.</p>')); return;
+    }
+    const destination = await readConsent(req.body.request, res);
+    if (!destination) return;
     if (req.body.decision === 'deny') {
       const pending = await oauth.store.db.transaction(tx => oauth.store.take<PendingAuthorization>('pending', digest(req.body.request), tx));
-      if (!pending) { res.status(400).send('Request expired'); return; }
+      if (!pending) { expired(res); return; }
       const url = new URL(pending.params.redirectUri); url.searchParams.set('error', 'access_denied');
       url.searchParams.set('iss', `${oauth.config.origin}/`);
       if (pending.params.state) url.searchParams.set('state', pending.params.state);
-      res.set('Content-Security-Policy', `default-src 'none'; form-action 'self' ${url.origin}; frame-ancestors 'none'; base-uri 'none'`);
-      res.redirect(url.href); return;
+      redirectConsentResponse(res, url.href, destination.callbackOrigin); return;
     }
-    const pending = await oauth.store.get<PendingAuthorization>('pending', digest(req.body.request));
-    if (pending?.params.resource === overrides.dotWorker?.config.resource && overrides.dotWorker) {
-      if (!await canAuthorizeDotWorker(req.user!.id, oauth.store.db) || !overrides.dotWorker.allowedScopes().has(DOT_WORKER_SCOPE)) {
-        res.status(403).send('Dot worker authorization is not permitted.'); return;
+    if (destination.worker) {
+      if (!await canAuthorizeDotWorker(req.user!.id, oauth.store.db) || !destination.worker.allowedScopes().has(DOT_WORKER_SCOPE)) {
+        res.status(403).type('html').send(renderMcpPage('Dot worker authorization is not permitted',
+          '<p>Check your saved administrator role and this instance’s MCP permissions.</p>')); return;
       }
       try {
-        const url = await overrides.dotWorker.approve(req.body.request, req.user!, [], { membershipSource: 'dot-worker', selectedScopes: [DOT_WORKER_SCOPE] });
-        res.set('Content-Security-Policy', `default-src 'none'; form-action 'self' ${new URL(url).origin}; frame-ancestors 'none'; base-uri 'none'`);
-        res.redirect(url);
+        const url = await destination.worker.approve(req.body.request, req.user!, [], { membershipSource: 'dot-worker', selectedScopes: [DOT_WORKER_SCOPE] });
+        redirectConsentResponse(res, url, destination.callbackOrigin);
       } catch {
-        res.status(400).send('Dot worker authorization expired or cannot be saved. Reconnect from the client.');
+        res.status(400).type('html').send(renderMcpPage('Dot worker authorization could not be saved',
+          '<p>The request may have expired or the MCP permissions may have changed. Return to your chat client and connect again.</p>'));
       }
       return;
     }
@@ -351,8 +368,7 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
     let redirect: string;
     try { redirect = await oauth.approve(req.body.request, req.user!, [...new Set(selected)] as string[], { membershipSource: authorization.source, selectedScopes }); }
     catch { res.status(400).send('Request expired or invalid permission selection. Select only requested permissions, including read.'); return; }
-    res.set('Content-Security-Policy', `default-src 'none'; form-action 'self' ${new URL(redirect).origin}; frame-ancestors 'none'; base-uri 'none'`);
-    res.redirect(redirect);
+    redirectConsentResponse(res, redirect, destination.callbackOrigin);
   });
 
   app.get('/mcp/apps', async (req, res) => {
