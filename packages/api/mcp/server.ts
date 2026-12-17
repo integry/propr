@@ -396,7 +396,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
           res.status(401).json({ error: 'invalid_token' });
           return;
         }
-        try { await serveDotWorkerRequest(worker, services.db, req, res); }
+        try { await serveDotWorkerRequest(worker, req, res, { db: services.db, redis: services.redisClient, endpoint: { instanceId: config.instanceId, resource: config.resource } }); }
         catch { if (!res.headersSent) res.status(503).json({ error: 'MCP_UNAVAILABLE' }); else res.end(); }
         return;
       }

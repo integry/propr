@@ -1,3 +1,4 @@
+import type { DotSetupChecks } from './dotSetupChecklist.js';
 import type { Agent, AgentConfig, AgentCredentialCheckResult, DotWorkerSetupStatus, RemoteRuntimeReadiness } from '@propr/core';
 import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
@@ -34,6 +35,8 @@ export interface AgentHealthResult {
   errorCode?: 'auth_required' | 'rate_limit' | 'unknown' | 'preparation_failed' | 'runtime_unavailable';
   /** Registration prerequisites only; `configured` does not mean a worker is connected. */
   dotSetupStatus?: DotWorkerSetupStatus;
+  /** Last authenticated poll evidence is recent, not a persistent connection check. */
+  dotSetupChecks?: DotSetupChecks;
   /** The remote runtime the agent runs on (`sprites`, `fly-machines`); absent for Docker. */
   runtime?: string;
   /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
@@ -105,6 +108,7 @@ function credentialCheckResult(agentId: string, model: string, credentials: Agen
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
   readDotWorkerSetupStatus?: () => Promise<DotWorkerSetupStatus>;
+  readDotSetup?: () => Promise<{ dotSetupStatus: DotWorkerSetupStatus; dotSetupChecks: DotSetupChecks }>;
   createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
   imageExists?: (image: string) => Promise<boolean>;
   prepareImage?: (image: string) => Promise<void>;
@@ -201,6 +205,14 @@ export function createAgentHealthCheck(dependencies: {
     pruneUnusedPreparations(agents);
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
+    if (config.type === 'dot' && dependencies.readDotSetup) {
+      const { dotSetupStatus, dotSetupChecks } = await dependencies.readDotSetup().catch(() => ({
+        dotSetupStatus: 'unavailable' as const, dotSetupChecks: { mcpHttps: 'unknown', workerRegistration: 'unknown', workerPolling: 'unknown' } as const,
+      }));
+      if (!config.enabled) return { agentId, status: 'disabled', dotSetupChecks };
+      return { ...dotHealthResult(agentId, dotSetupStatus), dotSetupChecks,
+        ...(dotSetupChecks.workerPolling === 'verified' ? { detail: 'Recent authenticated Dot worker activity verified.' } : {}) };
+    }
     if (!config.enabled) return { agentId, status: 'disabled' };
     if (config.type === 'dot') {
       const setup = await (dependencies.readDotWorkerSetupStatus ?? (await import('@propr/core')).getDotWorkerSetupStatus)();

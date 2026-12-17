@@ -506,7 +506,7 @@ export function setupRoutes(): void {
   const llmLogsRoutes = createLlmLogsRoutes({ db });
   const plannerRoutes = createPlannerRoutes({ db });
   const relevanceRoutes = createRelevanceRoutes();
-  const agentRoutes = createAgentRoutes();
+  const agentRoutes = createAgentRoutes(redisClient);
   const agentLoginRoutes = createAgentLoginRoutes();
   // The all-time delivery and review-quality aggregations read every PR's history; both routes share one short-lived copy.
   const analyticsCache = createAnalyticsCache();

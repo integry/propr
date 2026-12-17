@@ -11,7 +11,7 @@ import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from '
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
 import { hasDotWorkerRepository, projectStockDotAgent, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './stockDotAgent.js';
-import { readDotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
+import { readDotWorkerConfig, type DotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
 import type { RepoToMonitor } from './configManager.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
 
@@ -81,17 +81,27 @@ export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConf
 
 export type DotWorkerSetupStatus = 'configured' | 'worker_not_configured' | 'repository_not_configured' | 'unavailable';
 
-/** Registration and repository setup, never a live connection or a provider check. */
-export async function getDotWorkerSetupStatus(): Promise<DotWorkerSetupStatus> {
+/** Internal registration scope. Consumer-facing status must not serialize worker identities or digests. */
+export interface EligibleDotWorker { worker: DotWorkerConfig; repositories: readonly string[] }
+
+export async function getDotWorkerSetupSnapshot(): Promise<{ status: DotWorkerSetupStatus; eligible: EligibleDotWorker[] }> {
     const workers = readDotWorkerConfig();
-    if (workers.length === 0) return 'worker_not_configured';
+    if (workers.length === 0) return { status: 'worker_not_configured', eligible: [] };
     try {
         const repos = await getConfigStrict<RepoToMonitor[]>('repos_to_monitor', []);
-        if (!Array.isArray(repos)) return 'unavailable';
-        return hasDotWorkerRepository(repos, workers) ? 'configured' : 'repository_not_configured';
+        if (!Array.isArray(repos)) return { status: 'unavailable', eligible: [] };
+        const monitored = new Set(repos.flatMap(repo => repo?.enabled === true && typeof repo.name === 'string' ? [repo.name.toLowerCase()] : []));
+        const eligible = workers.map(worker => ({ worker, repositories: worker.repositories.filter(repo => monitored.has(repo)) }))
+            .filter(entry => entry.repositories.length > 0);
+        return { status: eligible.length > 0 ? 'configured' : 'repository_not_configured', eligible };
     } catch {
-        return 'unavailable';
+        return { status: 'unavailable', eligible: [] };
     }
+}
+
+/** Registration and repository setup, never a live connection or a provider check. */
+export async function getDotWorkerSetupStatus(): Promise<DotWorkerSetupStatus> {
+    return (await getDotWorkerSetupSnapshot()).status;
 }
 
 /** Instance readiness needs a worker authorized for at least one monitored repository. */

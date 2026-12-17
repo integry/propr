@@ -685,7 +685,7 @@ export {
 } from './agents/agentToolPolicy.js';
 export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNetworkName } from './agents/agentContainerNetwork.js';
 export { getConfigWithClient, saveConfig } from './config/configStore.js';
-export { getDotWorkerSetupStatus, hasConfiguredDotWorkerRepository, type DotWorkerSetupStatus } from './config/configManagerAgents.js';
+export { getDotWorkerSetupSnapshot, getDotWorkerSetupStatus, hasConfiguredDotWorkerRepository, type DotWorkerSetupStatus, type EligibleDotWorker } from './config/configManagerAgents.js';
 export { isStockDotAgent, omitUnmodifiedStockDotAgent, planStockDotAgentSave, STOCK_DOT_AGENT_ID, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './config/stockDotAgent.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 

@@ -6,7 +6,8 @@ import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES } from '@propr/shared';
 import { z } from 'zod';
-import { MCP_MAX_REQUEST_BODY_BYTES } from './config.js';
+import { MCP_MAX_REQUEST_BODY_BYTES, type McpConfig } from './config.js';
+import { recordDotWorkerPoll, type DotPollRedis } from './dotWorkerPolling.js';
 
 const repository = z.string().max(255).regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).transform(value => value.toLowerCase());
 const progress = z.object({
@@ -47,7 +48,10 @@ function failure(message: string) {
   return { isError: true as const, content: [{ type: 'text' as const, text: message }] };
 }
 
-export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (repo: string) => Promise<boolean>) {
+export function buildDotWorkerServer(
+  worker: Worker, queue: Queue, monitored: (repo: string) => Promise<boolean>,
+  recordPoll?: (repo: string) => Promise<void>,
+) {
   const server = new McpServer({ name: 'propr-dot-worker', version: '1.0.0' });
   async function invoke(repo: string, action: () => Promise<object>) {
     try {
@@ -64,15 +68,19 @@ export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (r
       repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional(),
       includeSubagentDefaults: z.boolean().optional().describe('Set only if this client handles advisory subagent model and reasoning preferences. The root assignment model is unchanged.'),
     }).strict(),
-  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults }) => invoke(repo, async () => ({
-    assignment: assignmentForWorker(await queue.claim(repo, worker.id, includePlanning, includeMergeConflicts), includeSubagentDefaults),
-  })));
+  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults }) => invoke(repo, async () => {
+    const assignment = await queue.claim(repo, worker.id, includePlanning, includeMergeConflicts);
+    void recordPoll?.(repo).catch(() => undefined); // an authorized empty poll is evidence too
+    return { assignment: assignmentForWorker(assignment, includeSubagentDefaults) };
+  }));
   server.registerTool('heartbeat_dot_work', {
     description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
     inputSchema: z.object(leaseFields).strict(),
-  }, ({ repository: repo, id, lease }) => invoke(repo, async () => ({
-    leaseExpiresAt: await queue.heartbeat(repo, worker.id, id, lease),
-  })));
+  }, ({ repository: repo, id, lease }) => invoke(repo, async () => {
+    const leaseExpiresAt = await queue.heartbeat(repo, worker.id, id, lease);
+    if (leaseExpiresAt !== null && leaseExpiresAt > Date.now()) void recordPoll?.(repo).catch(() => undefined);
+    return { leaseExpiresAt };
+  }));
   server.registerTool('report_dot_work_progress', {
     description: 'Record a brief factual report of actions or checks, not private reasoning or credentials.',
     inputSchema: z.object({ ...leaseFields, progress }).strict(),
@@ -88,10 +96,12 @@ export function buildDotWorkerServer(worker: Worker, queue: Queue, monitored: (r
   return server;
 }
 
-export async function serveDotWorkerRequest(worker: Worker, db: Knex, req: Request, res: Response): Promise<void> {
+export async function serveDotWorkerRequest(worker: Worker, req: Request, res: Response,
+  { db, redis, endpoint }: { db: Knex; redis: DotPollRedis; endpoint: Pick<McpConfig, 'instanceId' | 'resource'> }): Promise<void> {
   const queue = new DotAgentQueue(db);
-  const handler = createMcpHandler(() => buildDotWorkerServer(worker, queue, async repo =>
-    (await loadMonitoredReposRaw({ fresh: true })).some(config => config.enabled && config.name.toLowerCase() === repo)),
+  const monitored = async (repo: string) => (await loadMonitoredReposRaw({ fresh: true })).some(config => config.enabled && config.name.toLowerCase() === repo);
+  const handler = createMcpHandler(() => buildDotWorkerServer(worker, queue, monitored,
+    repo => recordDotWorkerPoll(redis, endpoint, worker, repo)),
   { legacy: 'stateless', maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
   try { await toNodeHandler(handler)(req, res, req.body); }
   finally { await handler.close(); }

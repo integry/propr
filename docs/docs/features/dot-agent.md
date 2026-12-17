@@ -20,7 +20,8 @@ On staging, use a dedicated staging bearer and list only the staging test reposi
 
 - **Register a worker** means ProPR has no usable worker registration. Check the staging service configuration instead of installing an agent CLI.
 - **Enable a repository** means no enabled monitored repository matches a repository listed in the registration. Compare the exact GitHub `owner/repo` names.
-- **Worker registration configured** means those prerequisites match. It does not show whether a Dot client is online or polling. In that trusted client, verify the worker catalog and a scoped `claim_dot_work({ repository: "owner/test-repo" })`. A successful `null` result confirms an authenticated, authorized check with no queued work. If it claims work, honor the lease and finish the authorized test assignment. Do not run these checks against production unless separately authorized.
+- **MCP over HTTPS** confirms the instance has a validated HTTPS endpoint configured, not that ProPR made an external network check. A check can be unknown when the origin is unavailable.
+- **Worker registration configured** means the configured worker and enabled repository match. **Worker seen recently** means ProPR observed an authenticated, authorized claim (even an empty poll) or live lease renewal in the last two minutes. It does not mean the worker is still connected. In that trusted client, verify the worker catalog and a scoped `claim_dot_work({ repository: "owner/test-repo" })`. A successful `null` result confirms an authenticated, authorized check with no queued work. If it claims work, honor the lease and finish the authorized test assignment. Do not run these checks against production unless separately authorized.
 
 ### Optional subagent defaults
 

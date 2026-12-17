@@ -21,6 +21,8 @@ import {
 import { AGENT_DEFAULTS, isManagedAgentConfigPath } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
+import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
+import type { DotPollRedis } from '../mcp/dotWorkerPolling.js';
 import { remoteCredentialProblem } from '../services/agentCredentialStore.js';
 import { registerPiModelDiscoveryRoutes } from './piModelDiscoveryRoutes.js';
 
@@ -244,10 +246,11 @@ export async function resolveHealthCheckImage(
   return { error: 'Agent is not registered yet. Check again shortly.' };
 }
 
-export function createAgentRoutes() {
+export function createAgentRoutes(redis?: DotPollRedis) {
   const router = Router();
   const checkAgentHealth = createAgentHealthCheck({
     loadAgents,
+    readDotSetup: () => readDotSetupChecklist(redis),
     imageExists: agentDockerImageExists,
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
