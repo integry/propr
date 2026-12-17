@@ -1,6 +1,6 @@
 import {
   PluginDeliveryError, PluginSdkError, parsePluginRetryAfter,
-  type PluginConnectionCheckResult, type PluginContext, type PluginHttpRequestInit, type PluginJsonValue,
+  type PluginConnectionCheckResult, type PluginContext, type PluginHttpRequestInit, type PluginHttpResponse, type PluginJsonValue,
 } from '@propr/shared';
 
 /**
@@ -49,9 +49,9 @@ const codeOf = (value: unknown): string | null => (typeof value === 'string' && 
  * when the service cannot be reached or the connection is not set.
  */
 export async function providerRequest<T>(ctx: PluginContext, service: ProviderService, url: string, init: PluginHttpRequestInit = {}, accept: readonly number[] = []): Promise<ProviderResponse<T>> {
-  let status: number; let retryAfter: string | undefined; let text: string;
+  let response: PluginHttpResponse; let status: number; let retryAfter: string | undefined; let text: string;
   try {
-    const response = await ctx.http(service.connection)(url, { ...init, headers: { accept: 'application/json', ...(init.json !== undefined ? { 'content-type': 'application/json' } : {}), ...init.headers } });
+    response = await ctx.http(service.connection)(url, { ...init, headers: { accept: 'application/json', ...(init.json !== undefined ? { 'content-type': 'application/json' } : {}), ...init.headers } });
     status = response.status; retryAfter = response.headers['retry-after'];
     text = (await response.text()).slice(0, 2_000_000);
   } catch (error) {
@@ -69,7 +69,12 @@ export async function providerRequest<T>(ctx: PluginContext, service: ProviderSe
   // The service's own code (Hetzner: `forbidden` for a Read-only token) is kept, but never
   // replaces the step that fixes it.
   const refused = service.refused?.(status) ?? 'the API token was refused; set a token with read and write access under Connections';
-  if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ? `${reason}: ${refused}` : refused, { permanent: true, code: reason });
+  if (status === 401 || status === 403) {
+    const error = new ProviderApiError(service.name, status, reason ? `${reason}: ${refused}` : refused, { permanent: true, code: reason });
+    // The response object has no credential. Core matches its identity to the private request binding.
+    Object.defineProperty(error, 'cause', { value: response });
+    throw error;
+  }
   const transient = status >= 500 || status === 408 || status === 409 || status === 429;
   throw new ProviderApiError(service.name, status, reason, { permanent: !transient, retryAfterMs: parsePluginRetryAfter(retryAfter), code: reason });
 }

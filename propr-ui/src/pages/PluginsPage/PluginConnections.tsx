@@ -67,11 +67,30 @@ function CheckNote({ connection, checking, fieldId }: { connection: PluginConnec
   );
 }
 
+/** A stored token the service refused after it was saved (when a runner's machine was started or destroyed). */
+function RefusedNote({ connection, fieldId }: { connection: PluginConnectionView; fieldId: string }) {
+  const refused = connection.state === 'connected' ? connection.refused : undefined;
+  if (!refused) return null;
+  return (
+    <p id={`${fieldId}-provider-refused`} role="alert" data-refused="provider" className="text-xs text-red-700 [overflow-wrap:anywhere]">
+      <span className="font-medium">Refused after it was saved</span> · {formatWhen(refused.at)}, runner {refused.runner}: {refused.reason}.
+      {' '}Runs and logins on its runners fail until you replace it above.
+    </p>
+  );
+}
+
 /** What the empty field shows: the shape of a URL, or the token's first declared prefix. */
 function secretPlaceholder(declared: DeclaredConnection | undefined, webhookHosts?: string[]): string | undefined {
   if (webhookHosts) return 'https://…';
   const prefix = declaredPrefixes(declared)?.[0];
   return prefix ? `${prefix}…` : undefined;
+}
+
+function secretDescribedBy(fieldId: string, webhookHosts: string[] | undefined, problem: string | null) {
+  const ids = [];
+  if (webhookHosts) ids.push(`${fieldId}-hosts`);
+  if (problem) ids.push(`${fieldId}-problem`);
+  return ids.join(' ') || undefined;
 }
 
 /** A write-only secret: the field never shows a stored value, only whether one is set and by whom. */
@@ -100,7 +119,7 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
           <textarea id={fieldId} rows={3} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} data-1p-ignore data-lpignore="true"
             className={`${inputClass} resize-y font-mono text-xs [overflow-wrap:anywhere]`} value={value}
             aria-invalid={problem ? true : undefined}
-            aria-describedby={[webhookHosts ? `${fieldId}-hosts` : '', problem ? `${fieldId}-problem` : ''].filter(Boolean).join(' ') || undefined}
+            aria-describedby={secretDescribedBy(fieldId, webhookHosts, problem)}
             placeholder={secretPlaceholder(declared, webhookHosts)}
             onChange={event => setValue(event.target.value)} />
         </label>
@@ -112,6 +131,7 @@ function SecretField({ connection, declared, actions, locked, webhookHosts }: { 
       {problem && <p id={`${fieldId}-problem`} role="alert" className="text-xs text-red-700">{problem}</p>}
       {!problem && refusal && !checking && <p id={`${fieldId}-refused`} role="alert" className="text-xs text-red-700 [overflow-wrap:anywhere]">{refusal}</p>}
       <CheckNote connection={connection} checking={checking} fieldId={fieldId} />
+      {!checking && <RefusedNote connection={connection} fieldId={fieldId} />}
       {webhookHosts && <p id={`${fieldId}-hosts`} className="text-xs text-slate-600 [overflow-wrap:anywhere]">Accepted only on {webhookHosts.join(', ')}.</p>}
       {set && locked && <p className="text-xs text-slate-600">Disable the plugin before clearing this required connection.</p>}
     </div>

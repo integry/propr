@@ -1,8 +1,9 @@
+import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
   PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_CONNECTION_VALUE_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
-  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
+  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { DURABLE_ADMIN_REQUIRED } from '../extensions/extensionErrors.js';
@@ -14,7 +15,7 @@ import { discardOAuthConnectionsOf, oauthConnectionStates } from '../extensions/
 import { PluginContributions, oauthServersOf, pluginContributionViews, type PluginOAuthClient } from './pluginContributions.js';
 import { pluginTemplateIds } from './pluginTemplates.js';
 import { pluginSettingHostProblems } from './pluginSettingHosts.js';
-import { checkPluginConnection, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
+import { checkPluginConnection, providerTokenRefusals, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
@@ -28,8 +29,6 @@ import {
 
 export { PluginError } from './pluginState.js';
 
-/** Authenticated binding of a sealed connection secret: it opens only for this instance, plugin and connection. */
-export const pluginSecretIdentity = (instanceId: string, pluginId: string, connection: string) => `plugin/${instanceId}/${pluginId}/${connection}`;
 const AUDIT_LIMIT = 50;
 const SECRET_COLUMNS = ['plugin_id', 'connection_name', 'set_by', 'set_at'] as const;
 /** A pre-registered OAuth client id, as the extension library accepts it. */
@@ -133,20 +132,21 @@ export class PluginStore {
     await viaLibrary(() => this.contributions.sync(trx, { pluginId, manifest: loaded.manifest, record: loaded.row ? installationRecord(loaded.row) : null, connections, oauthClients, actor, resetRepositories: options.resetRepositories ?? false, deactivateOnly: options.deactivateOnly ?? false }));
   }
   /** The state view with OAuth connection states and the managed items and templates the plugin contributes. */
-  private async view(pluginId: string, loaded: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
-    const view = pluginView(pluginId, loaded.manifest, loaded.row, loaded.secrets);
-    const { manifest, row } = loaded;
+  private async view(pluginId: string, { manifest, row, secrets }: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
+    const view = pluginView(pluginId, manifest, row, secrets);
     if (!manifest) return view;
     // A disabled plugin whose command another enabled plugin has cannot be enabled: say so before the attempt.
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;
     const snapshot = library ?? (await this.library.head()).snapshot;
     const ids = templateIds ?? pluginTemplateIds(await this.manifests());
     const checks = row ? await storedConnectionChecks(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionCheckState>();
+    const refusals = row ? await providerTokenRefusals(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionRefusal>();
     const connections = [];
     for (const status of base.connections) {
       const servers = status.type === 'oauth' && row ? oauthServersOf(manifest, pluginId, snapshot, status.name) : [];
       const check = checks.get(status.name);
-      if (!servers.length) { connections.push(check ? { ...status, check } : status); continue; }
+      const refused = refusals.get(status.name);
+      if (!servers.length) { connections.push({ ...status, ...(check && { check }), ...(refused && { refused }) }); continue; }
       const states = Object.values(await oauthConnectionStates(this.database, snapshot.instanceId, servers));
       const state: PluginConnectionState = states.every(s => s === 'connected') ? 'connected' : states.includes('needs_sign_in') ? 'needs_sign_in' : 'not_connected';
       connections.push({ ...status, state });
@@ -432,10 +432,10 @@ export class PluginStore {
   }
 
   /** Core-internal: the stored secret of a connection, for applying contributions. Never exposed through the API. */
-  async connectionSecret(pluginId: string, connection: string, database: Knex = this.database): Promise<string | null> {
+  async connectionSecret(pluginId: string, connection: string, database: Knex = this.database, observe?: (generation: string) => void): Promise<string | null> {
     const row = await database('plugin_secrets').where({ plugin_id: pluginId, connection_name: connection }).first('sealed');
     if (!row) return null;
-    return unsealExtensionSecrets(row.sealed, pluginSecretIdentity(await this.instanceId(database), pluginId, connection), this.environment).value ?? null;
+    return unsealPluginCredential(row.sealed, pluginSecretIdentity(await this.instanceId(database), pluginId, connection), this.environment, observe);
   }
 
   /** Core-internal: the pre-registered client configured for an `oauth` connection, for applying contributions. Never exposed through the API. */

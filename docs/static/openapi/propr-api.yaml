@@ -18805,6 +18805,23 @@ components:
                       - status
                       - at
                     additionalProperties: false
+                  refused:
+                    description: "For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced."
+                    type: object
+                    properties:
+                      reason:
+                        type: string
+                        description: The provider error, never the token.
+                      at:
+                        type: number
+                      runner:
+                        type: string
+                        description: The provider-backed runner whose machine call was refused.
+                    required:
+                      - reason
+                      - at
+                      - runner
+                    additionalProperties: false
                 required:
                   - name
                   - type
@@ -19803,6 +19820,23 @@ components:
                 required:
                   - status
                   - at
+                additionalProperties: false
+              refused:
+                description: "For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced."
+                type: object
+                properties:
+                  reason:
+                    type: string
+                    description: The provider error, never the token.
+                  at:
+                    type: number
+                  runner:
+                    type: string
+                    description: The provider-backed runner whose machine call was refused.
+                required:
+                  - reason
+                  - at
+                  - runner
                 additionalProperties: false
             required:
               - name

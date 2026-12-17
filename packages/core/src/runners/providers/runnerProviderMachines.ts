@@ -1,3 +1,4 @@
+import type { PluginCredentialBinding } from '../../plugins/pluginCredentialGeneration.js';
 /**
  * The machines runner provider plugins provisioned, as stored in
  * `runner_provider_machines`, and the claims runs hold on them
@@ -109,6 +110,16 @@ export class ProviderMachineStore {
         const query = this.database<MachineRow>('runner_provider_machines').whereIn('state', LIVE_PROVIDER_MACHINE_STATES as ProviderMachineState[]);
         if (runner) query.where({ runner });
         return (await query.orderBy('requested_at', 'asc')).map(toProviderMachine);
+    }
+
+    /** Due cleanup, including retained runners whose rejected credential was replaced before backoff. */
+    async *dueDestroys(replaced: (plugin: string, binding: PluginCredentialBinding) => Promise<boolean>): AsyncGenerator<ProviderMachine> {
+        const now = this.now();
+        for (const machine of (await this.live()).filter(row => row.state === 'destroying')) {
+            if ((machine.nextAttemptAt ?? 0) <= now) { yield machine; continue; }
+            const binding = machine.lastErrorAt === null ? null : await this.errorCredential(machine.provisioningId);
+            if (binding && await replaced(machine.pluginId, binding)) yield machine;
+        }
     }
 
     /** Every machine, newest first (for the operator's view). */
@@ -244,15 +255,27 @@ export class ProviderMachineStore {
     }
 
     /** Only the current attempt may release its lease, handing a final failure straight to destroy. */
-    async failProvisionAttempt(provisioningId: string, attempt: number, error: string | null, retryAt: number | null): Promise<boolean> {
+    async failProvisionAttempt(provisioningId: string, attempt: number, failure: { error: string | null; retryAt: number | null; credential?: PluginCredentialBinding }): Promise<boolean> {
+        const { error, retryAt, credential } = failure;
         const now = this.now();
         const updated = await this.database('runner_provider_machines')
             .where({ provisioning_id: provisioningId, state: 'provisioning', provision_attempts: attempt })
             .update({
-                last_error: error, last_error_at: now, updated_at: now, next_attempt_at: retryAt,
+                last_error: error, last_error_at: now, last_error_credential: credential ? JSON.stringify(credential) : null, updated_at: now, next_attempt_at: retryAt,
                 ...(retryAt === null ? { state: 'destroying', destroy_reason: 'provision_failed' } : {}),
             });
         return updated === 1;
+    }
+
+    /** Internal persistence only; machine API views never include the credential binding. */
+    async errorCredential(provisioningId: string): Promise<PluginCredentialBinding | null> {
+        const row = await this.database('runner_provider_machines').where({ provisioning_id: provisioningId }).first('last_error_credential');
+        const binding = row?.last_error_credential;
+        if (typeof binding !== 'string') return null;
+        try {
+            const parsed = JSON.parse(binding) as PluginCredentialBinding;
+            return typeof parsed?.connection === 'string' && /^[a-f0-9]{64}$/.test(parsed.generation) ? parsed : null;
+        } catch { return null; }
     }
 
     /**

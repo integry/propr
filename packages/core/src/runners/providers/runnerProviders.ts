@@ -1,3 +1,4 @@
+import { currentPluginCredential, trackRunnerCredentialUse } from '../../plugins/pluginCredentialGeneration.js';
 /**
  * Runner providers in this process: the provisioning controller over the
  * instance database and the plugin runtime, the manifests of the plugins
@@ -17,7 +18,7 @@ import type { ComputeRate } from '../../agents/runtime/computeUsage.js';
 import type { PluginHandlerSource } from '../../plugins/pluginHandlerRunner.js';
 import type { PluginCatalogSource } from '../../plugins/pluginCatalog.js';
 import { RunnerProviderController } from './runnerProviderController.js';
-import type { RunnerProviderControllerDeps } from './runnerProviderTypes.js';
+import type { ProviderPluginHealth, RunnerProviderControllerDeps } from './runnerProviderTypes.js';
 import type { ProviderMachine } from './runnerProviderMachines.js';
 import { ProviderRunnerRuntime, providerMachineRuntime } from './runnerProviderRuntime.js';
 import { agentRunnerEnvironment, operatorAgentRunners } from '../../agents/runtime/runtimeSelection.js';
@@ -68,7 +69,7 @@ interface InstallationHealthRow { enabled: number | boolean; granted_permissions
  * enabled, granted `runners.provision`, and its deliveries neither paused
  * nor Degraded (the plugin runtime's health states).
  */
-export async function runnerProviderPluginHealth(database: Knex, pluginId: string): Promise<{ usable: boolean; reason?: string }> {
+export async function runnerProviderPluginHealth(database: Knex, pluginId: string): Promise<ProviderPluginHealth> {
     const row = await database('plugin_installations as i').leftJoin('plugin_dispatch as d', 'd.plugin_id', 'i.plugin_id')
         .where('i.plugin_id', pluginId).first('i.enabled', 'i.granted_permissions', 'd.paused_at', 'd.degraded_at') as InstallationHealthRow | undefined;
     if (!row) return { usable: false, reason: `plugin ${pluginId} is not installed` };
@@ -137,9 +138,15 @@ export async function defaultRunnerProviderControllerDeps(options: DefaultContro
         database, environment,
         definitions: options.definitions ?? operatorAgentRunners,
         manifest: async pluginId => (await catalog()).find(manifest => manifest.id === pluginId),
-        invoke: (pluginId, handler, input, secretInputs) => runPluginHandler(pluginId, handler, input, {
-            database, environment, catalog, handlers: options.handlers ?? officialPluginHandlers, ...(secretInputs ? { secretInputs } : {}),
-        }),
+        invoke: async (pluginId, handler, input, secretInputs) => {
+            const evidence = trackRunnerCredentialUse();
+            const run = await runPluginHandler(pluginId, handler, input, {
+                database, environment, catalog, handlers: options.handlers ?? officialPluginHandlers, secretInputs,
+                observeCredential: evidence.observeCredential, onErrorCause: evidence.onErrorCause,
+            });
+            return { ...run, ...evidence.result() };
+        },
+        credentialGeneration: (pluginId, connection) => currentPluginCredential(database, pluginId, connection),
         pluginHealth: pluginId => runnerProviderPluginHealth(database, pluginId),
         createMachineRunner: async ({ id, name, ephemeral, plugin, tokenTtlMs }) => {
             const { enrolment } = await service.provisionRunner({ id, name, kind: ephemeral ? 'ephemeral' : 'remote', providerPlugin: plugin, labels: ['provisioned'], tokenTtlMs });

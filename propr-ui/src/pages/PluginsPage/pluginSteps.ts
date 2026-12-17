@@ -34,11 +34,14 @@ function connectStep(view: PluginView): PluginStepStatus {
   const installed = Boolean(view.installation);
   const needed = neededConnections(view);
   const missing = needed.filter(c => c.state !== 'connected');
-  const done = installed && missing.length === 0;
+  // A stored token the service refused afterwards is not done: setup has to replace it.
+  const refused = view.connections.filter(c => c.state === 'connected' && c.refused);
+  const done = installed && missing.length === 0 && refused.length === 0;
   const summary = !installed ? 'Install the plugin first.'
     : view.connections.length === 0 ? 'No connections needed.'
       : missing.length ? `Set ${list(missing.map(c => c.label))}.`
-        : `${plural(view.connections.filter(c => c.state === 'connected').length, 'connection', 'connections')} set.`;
+        : refused.length ? `Replace ${list(refused.map(c => c.label))}: the service refused it after it was saved.`
+          : `${plural(view.connections.filter(c => c.state === 'connected').length, 'connection', 'connections')} set.`;
   return { key: 'connect', number: 2, title: 'Connect', done, summary };
 }
 

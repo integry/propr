@@ -62,6 +62,9 @@ const PluginConnectionStatus = z.object({
   check: z.object({
     status: z.enum(['verified', 'unverified']), reason: z.string().optional(), at: z.number(),
   }).optional().describe('For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored.'),
+  refused: z.object({
+    reason: z.string().describe('The provider error, never the token.'), at: z.number(), runner: z.string().describe('The provider-backed runner whose machine call was refused.'),
+  }).optional().describe('For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced.'),
 });
 const managedState = { enabled: z.boolean().describe('The library item\'s own enabled switch.'), active: z.boolean().describe('False while the plugin is disabled or a secret acknowledgement is pending: the item then never applies.') };
 const PluginContributions = z.object({

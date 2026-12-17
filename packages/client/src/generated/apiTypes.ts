@@ -2011,6 +2011,14 @@ export interface PluginDetailResponse {
         reason?: string;
         at: number;
       };
+      /** For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced. */
+      refused?: {
+        /** The provider error, never the token. */
+        reason: string;
+        at: number;
+        /** The provider-backed runner whose machine call was refused. */
+        runner: string;
+      };
     }>;
     /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
     needsApproval: boolean;
@@ -2342,6 +2350,14 @@ export interface PluginView {
       status: "verified" | "unverified";
       reason?: string;
       at: number;
+    };
+    /** For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced. */
+    refused?: {
+      /** The provider error, never the token. */
+      reason: string;
+      at: number;
+      /** The provider-backed runner whose machine call was refused. */
+      runner: string;
     };
   }>;
   /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */

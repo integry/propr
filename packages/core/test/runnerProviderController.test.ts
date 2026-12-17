@@ -1,3 +1,4 @@
+import { up as refusalMigration } from '../src/db/migrations/20261217000000_bind_runner_provider_refusals.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import knex, { type Knex } from 'knex';
@@ -9,7 +10,8 @@ import { up as machinesMigration } from '../src/db/migrations/20261213000000_cre
 import { up as handoffsMigration } from '../src/db/migrations/20261213100000_create_runner_bootstrap_handoffs.js';
 import { RunnerBootstrapHandoffs } from '../src/runners/runnerBootstrapHandoff.js';
 import { RunnerProviderController } from '../src/runners/providers/runnerProviderController.js';
-import { DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderTypes.js';
+import { ProviderCallFailures, RunnerAvailability } from '../src/runners/providers/runnerProviderFailures.js';
+import { DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner, type RunnerProviderCall } from '../src/runners/providers/runnerProviderTypes.js';
 import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
 import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
 import { setAgentRunnerDefinitions } from '../src/agents/runtime/runtimeSelection.js';
@@ -39,7 +41,7 @@ const definition = (settings: Record<string, string | number | boolean> = {}, id
 interface Harness {
   database: Knex; fake: FakeRunnerProvider; controller: RunnerProviderController; clock: { now: number };
   runners: Map<string, EnrolledMachineRunner>; tokens: string[]; retired: string[]; notices: ProviderMachine[];
-  health: { usable: boolean; reason?: string }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
+  health: { usable: boolean; reason?: string; generation?: string }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
   join(provisioningId?: string): Promise<void>;
   restart(): RunnerProviderController;
 }
@@ -58,6 +60,7 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
   const database = options.database ?? knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   if (!options.database) {
     await machinesMigration(database);
+    await refusalMigration(database);
     if (options.handoffs) await handoffsMigration(database);
   }
   const handoffs = options.handoffs ? new RunnerBootstrapHandoffs({ database, now: () => clock.now }) : undefined;
@@ -68,17 +71,23 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
   const runners = new Map<string, EnrolledMachineRunner>();
   const tokens: string[] = []; const retired: string[] = []; const notices: ProviderMachine[] = [];
   const invocations: Harness['invocations'] = [];
-  const health = { usable: true } as { usable: boolean; reason?: string };
+  const health = { usable: true, generation: 'a'.repeat(64) } as { usable: boolean; reason?: string; generation?: string };
   const definitions = options.definitions ?? [definition()];
   const build = () => new RunnerProviderController({
     database, now: () => clock.now, instanceId: 'test-instance', instanceUrl: INSTANCE_URL, environment: options.environment ?? {},
     definitions: () => definitions,
     manifest: async id => (id === manifest.id ? manifest : undefined),
-    invoke: async (_plugin, handler, input, secrets = []): Promise<PluginHandlerRun> => {
+    invoke: async (_plugin, handler, input, secrets = []): Promise<RunnerProviderCall> => {
       invocations.push({ handler, input, secrets });
-      return invokeFake(fake, handler, input, secrets);
+      const generation = health.generation;
+      const run = await invokeFake(fake, handler, input, secrets);
+      if (run.outcome === 'failed' && /answered HTTP 40[13]/.test(run.error ?? '') && generation) {
+        return { ...run, credentialRefusal: { connection: 'api-token', generation } };
+      }
+      return run;
     },
-    pluginHealth: async () => ({ ...health }),
+    pluginHealth: async () => ({ usable: health.usable, reason: health.reason }),
+    credentialGeneration: async (_plugin, connection) => connection === 'api-token' ? health.generation ?? null : null,
     createMachineRunner: async ({ id }) => { runners.set(id, { state: 'pending', connected: false }); const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
     mintMachineRunnerToken: async id => { const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
     machineRunner: async id => runners.get(id) ?? { state: 'missing', connected: false },
@@ -855,6 +864,168 @@ test('a paused plugin makes its runner unavailable to placement, so runs spill, 
   await h.controller.tick();
   assert.equal((await h.controller.store.get(running.machine.provisioningId))?.state, 'ready');
   assert.equal(h.fake.machines.size, 1);
+});
+
+test('replacing a refused token ends the runner\'s block at once, in a process that runs no pass too', async t => {
+  // A revoked token: Fly answers 403 when a run or login starts a machine. Saving a new token used to leave the
+  // runner blocked (and the plugin failing) for the cooldown, so the next login said no runner could take it.
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  const provision = h.fake.handlers.provision;
+  let calls = 0;
+  h.fake.handlers.provision = async () => { calls++; throw new PluginDeliveryError('Acme Cloud answered HTTP 403 (the API token was refused)', { permanent: true }); };
+  await h.controller.tick();
+  assert.equal(calls, 1);
+  assert.match(h.controller.availabilityOf('cloud').reason ?? '', /its last machine could not be provisioned \(Acme Cloud answered HTTP 403/);
+  // An administrator replaces the exact connection version.
+  h.fake.handlers.provision = provision;
+  h.clock.now += 1_000;
+  h.health.generation = 'b'.repeat(64);
+  h.clock.now += 1_000;
+  // The API process reads it at once (no tick there); the worker on its next pass.
+  await h.controller.pluginChanged('acme-cloud');
+  assert.equal(h.controller.availabilityOf('cloud').usable, true);
+  await h.controller.tick();
+  assert.equal(calls, 1, 'the refused provision is not repeated');
+  assert.equal(h.fake.machines.size, 1, 'a machine starts with the new token, well before the cooldown ends');
+});
+
+test('a destroy that failed before the token was replaced is retried at once, not after its backoff', async t => {
+  const h = await harness(t);
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(() => undefined);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  aborts.abort();
+  await acquiring;
+  h.fake.fail('destroy', 'Acme Cloud answered HTTP 403 (the API token was refused)');
+  h.clock.now += 301_000;
+  await h.controller.tick();
+  const [machine] = await h.controller.store.live();
+  assert.equal(machine.state, 'destroying');
+  h.fake.recover('destroy');
+  h.clock.now += 1_000;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroying', 'still in its backoff');
+  h.health.generation = 'b'.repeat(64);
+  h.definitions[0].enabled = false; // A retained cleanup is independent of placement eligibility.
+  h.clock.now += 1_000;
+  assert.ok(machine.nextAttemptAt! > h.clock.now);
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+});
+
+test('credential rotation drops matching old failures only', async () => {
+  const failures = new ProviderCallFailures(() => 1_000);
+  const failed = { outcome: 'failed', error: 'synthetic failure' } as const;
+  const binding = { connection: 'api-token', generation: 'a'.repeat(64) };
+  for (let i = 0; i < 2; i++) failures.note('acme-cloud', failed as never);
+  failures.note('acme-cloud', failed as never, binding);
+  assert.match(await failures.failingReason('acme-cloud', async () => false) ?? '', /provider calls are failing/);
+  assert.equal(await failures.failingReason('acme-cloud', async candidate => candidate.generation === binding.generation), null);
+  failures.note('acme-cloud', failed as never, { ...binding, generation: 'b'.repeat(64) });
+  assert.match(await failures.failingReason('acme-cloud', async candidate => candidate.generation === binding.generation) ?? '', /provider calls are failing/, 'old refusal removed but ordinary failures and the new refusal remain');
+});
+
+test('a deferred refusal from the previous credential cannot block the replacement or record a refusal', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  const originalProvision = h.fake.handlers.provision;
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
+  h.fake.handlers.provision = async () => {
+    entered.resolve();
+    await complete.promise;
+    throw new PluginDeliveryError('Acme Cloud answered HTTP 403 (old credential)', { permanent: true });
+  };
+  const pass = h.controller.tick();
+  await entered.promise;
+  // The actual version changes without advancing the clock at all.
+  h.health.generation = 'b'.repeat(64);
+  h.fake.handlers.provision = originalProvision;
+  await h.controller.pluginChanged('acme-cloud');
+  complete.resolve();
+  await pass;
+  await h.controller.pluginChanged('acme-cloud');
+  assert.equal(h.controller.availabilityOf('cloud').usable, true);
+  assert.ok((await h.controller.store.all()).every(machine => !machine.lastError?.includes('old credential')));
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 1, 'a machine launches with the replacement before cooldown');
+});
+
+test('an old provision result cannot overwrite the successful connection-save refresh while it stores the error', { timeout: 5000 }, async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  const persist = h.controller.store.failProvisionAttempt.bind(h.controller.store);
+  const oldFailureReadyToPersist = Promise.withResolvers<void>();
+  const continuePersistingOldFailure = Promise.withResolvers<void>();
+  t.mock.method(h.controller.store, 'failProvisionAttempt', async (...args: Parameters<typeof persist>) => {
+    oldFailureReadyToPersist.resolve();
+    await continuePersistingOldFailure.promise;
+    return persist(...args);
+  });
+  h.fake.handlers.provision = async () => { throw new PluginDeliveryError('Acme Cloud answered HTTP 403 (previous credential)', { permanent: true }); };
+  h.fake.fail('destroy', 'Acme Cloud answered HTTP 503 (temporary cleanup error)');
+  const pass = h.controller.tick();
+  try {
+    await oldFailureReadyToPersist.promise;
+    h.health.generation = 'b'.repeat(64);
+    await h.controller.pluginChanged('acme-cloud');
+    assert.equal(h.controller.availabilityOf('cloud').usable, true, 'the connection-save refresh succeeds');
+  } finally {
+    continuePersistingOldFailure.resolve();
+  }
+  await pass;
+  assert.equal(h.controller.availabilityOf('cloud').usable, true, 'an old credential must not re-block the cached worker/API admission');
+});
+
+test('an earlier refresh carrying a prior-credential snapshot cannot replace the latest admission', { timeout: 5000 }, async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  h.fake.handlers.provision = async () => { throw new PluginDeliveryError('Acme Cloud answered HTTP 403 (previous credential)', { permanent: true }); };
+  h.fake.fail('destroy', 'Acme Cloud answered HTTP 503 (temporary cleanup error)');
+  await h.controller.tick();
+  assert.equal(h.controller.availabilityOf('cloud').usable, false);
+  const oldReadInProgress = Promise.withResolvers<void>();
+  const releaseOldRead = Promise.withResolvers<void>();
+  const read = h.controller.deps.credentialGeneration;
+  let readCount = 0;
+  t.mock.method(h.controller.deps, 'credentialGeneration', async (...args: Parameters<typeof read>) => {
+    const snapshot = await read(...args);
+    if (++readCount === 2) {
+      oldReadInProgress.resolve();
+      await releaseOldRead.promise;
+    }
+    return snapshot;
+  });
+  const olderRefresh = h.controller.pluginChanged('acme-cloud');
+  try {
+    await oldReadInProgress.promise;
+    h.health.generation = 'b'.repeat(64);
+    await h.controller.pluginChanged('acme-cloud');
+    assert.equal(h.controller.availabilityOf('cloud').usable, true);
+  } finally {
+    releaseOldRead.resolve();
+  }
+  await olderRefresh;
+  assert.equal(h.controller.availabilityOf('cloud').usable, true, 'slow previous refresh must not re-block admission');
+});
+
+test('availability keeps the newest refresh, including a genuine new refusal', async () => {
+  const availability = new RunnerAvailability();
+  const old = Promise.withResolvers<{ usable: boolean; reason?: string }>();
+  const oldRead = availability.refresh('cloud', () => old.promise);
+  const refusal = { usable: false, reason: 'replacement refused' };
+  const fresh = await availability.refresh('cloud', async () => refusal);
+  old.resolve({ usable: true });
+  assert.deepEqual(fresh, refusal);
+  assert.deepEqual(await oldRead, refusal);
+  assert.deepEqual(availability.get('cloud'), refusal);
+});
+
+test('a plugin metadata update does not clear a noncredential provisioning refusal', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  h.fake.handlers.provision = async () => { throw new PluginDeliveryError('Acme Cloud answered HTTP 422 (bad size)', { permanent: true }); };
+  await h.controller.tick();
+  assert.match(h.controller.availabilityOf('cloud').reason ?? '', /bad size/);
+  h.clock.now += 1_000;
+  await h.controller.pluginChanged('acme-cloud');
+  assert.match(h.controller.availabilityOf('cloud').reason ?? '', /bad size/);
 });
 
 test('a failed destroy is retried with backoff and surfaced to the operators', async t => {

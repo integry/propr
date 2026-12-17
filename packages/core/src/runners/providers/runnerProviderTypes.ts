@@ -1,3 +1,4 @@
+import type { PluginCredentialBinding } from '../../plugins/pluginCredentialGeneration.js';
 /** Types, limits and errors of the runner provider controller (see `runnerProviderController.ts`). */
 import type { EventEmitter } from 'node:events';
 import type { Knex } from 'knex';
@@ -39,6 +40,11 @@ export async function resolveProviderTargets(deps: Pick<RunnerProviderController
 /** Whether a provider-backed runner may take new runs now, and why not. */
 export interface ProviderRunnerAvailability { usable: boolean; reason?: string }
 
+export type ProviderPluginHealth = ProviderRunnerAvailability;
+
+/** Internal transport evidence from the exact authenticated request that failed. */
+export type RunnerProviderCall = PluginHandlerRun & { credentialRefusal?: PluginCredentialBinding; acceptedCredentials?: PluginCredentialBinding[]; outdatedSuccess?: boolean };
+
 export interface EnrolledMachineRunner { state: 'pending' | 'active' | 'revoked' | 'missing'; connected: boolean }
 
 export interface RunnerProviderControllerDeps {
@@ -48,9 +54,13 @@ export interface RunnerProviderControllerDeps {
     /** The plugin's current manifest, if it is in the registry. */
     manifest(pluginId: string): Promise<PluginManifest | undefined>;
     /** Run one handler of the plugin; never throws. `secretInputs` are redacted from its logs and refused by its state. */
-    invoke(pluginId: string, handler: string, input: PluginHandlerInput, secretInputs?: readonly string[]): Promise<PluginHandlerRun>;
-    /** Whether the plugin can serve its providers: installed, enabled, granted `runners.provision`, deliveries not paused or degraded. */
-    pluginHealth(pluginId: string): Promise<ProviderRunnerAvailability>;
+    invoke(pluginId: string, handler: string, input: PluginHandlerInput, secretInputs?: readonly string[]): Promise<RunnerProviderCall>;
+    /**
+     * Whether the plugin can serve its providers: installed, enabled, granted `runners.provision`, deliveries not paused or
+     * degraded.
+     */
+    pluginHealth(pluginId: string): Promise<ProviderPluginHealth>;
+    credentialGeneration(pluginId: string, connection: string): Promise<string | null>;
     /** Create the pending runner a machine enrols as, with a one-time enrolment token. */
     createMachineRunner(input: { id: string; name: string; ephemeral: boolean; plugin: string; tokenTtlMs: number }): Promise<{ token: string }>;
     /** Mint a fresh one-time token for a machine runner that has not enrolled yet (a retried `provision`). */

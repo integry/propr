@@ -22,6 +22,8 @@ export const officialPluginHandlers: PluginHandlerSource = async pluginId => {
 };
 
 export interface RunPluginHandlerOptions extends PluginContextDeps {
+  /** Core-only: associate the rejected provider response with the actual terminal error. */
+  onErrorCause?: (cause: unknown) => void;
   /** Where handler modules come from; defaults to the official registry. */
   handlers?: PluginHandlerSource;
   /** The manifests, when the installation is given by plugin id; defaults to the official catalog. */
@@ -165,6 +167,8 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
     const output = result === undefined ? undefined : input.kind === 'connection_check' ? redactCheckResult(result, redact) : redact(result);
     return finish({ outcome: 'succeeded', timedOut: false, error: null, ...(output === undefined ? {} : { result: output }) });
   } catch (error) {
+    // A handler can throw any value; even inspecting it or its cause may throw.
+    if (options.onErrorCause) try { options.onErrorCause(error instanceof Error ? error.cause : undefined); } catch { /* no bound response */ }
     return finish({ outcome: 'failed', timedOut: isTimeout(error), error: message(error), ...deliveryHint(error) });
   }
 }

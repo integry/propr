@@ -361,6 +361,15 @@ runs on the worker and does all the scaling:
   to every machine. A provision block (no machine after a refused or
   exhausted `provision`) lasts until its cooldown ends or the provider settings
   change, so new settings are tried at once.
+- **Replaced token.** Saving a replacement clears only the failure window and
+  provisioning block tied to that connection's previous credential. General
+  provisioning and machine-start failures keep their cooldown. The API
+  rechecks availability after a save, and the worker retries cleanup refused
+  by the previous credential on its next pass, even for a disabled runner.
+  A late 401 or 403 from a request already using the previous credential
+  cannot refuse the replacement. The plugin page shows only refusals tied
+  to the currently saved credential, and keeps **Connect** unfinished while
+  that credential is refused.
 - **State.** Machines are stored in `runner_provider_machines`, so a restarted
   worker resumes where the last one stopped.
 

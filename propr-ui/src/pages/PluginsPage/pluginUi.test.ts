@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { PluginView } from '../../api/pluginsApi';
 import { describePluginContributions, neededConnections, pluginBadge, safeHttpsUrl, secretAcknowledgementText } from './pluginUi';
 import { exampleAt, examplePlugin } from './pluginFixtures.testUtils';
+import { pluginStepStatuses } from './pluginSteps';
 
 describe('plugin page helpers', () => {
   it('follows each step with the state badge', () => {
@@ -107,5 +108,13 @@ describe('plugin page helpers', () => {
   it('names the package, exact version and variables in the acknowledgement', () => {
     expect(secretAcknowledgementText({ package: 'pkg', version: '1.2.3', secretEnv: ['A', 'B'] }))
       .toBe('I understand that pkg@1.2.3 receives the secret variables A, B, and that they are readable by the agent CLI, its shell tools and repository setup scripts inside the task container.');
+  });
+
+  it('keeps Connect unfinished while a stored token was refused by the service after it was saved', () => {
+    const connected = exampleAt('connected');
+    const connect = (view: PluginView) => pluginStepStatuses(view, { runners: null, error: '' }).find(step => step.key === 'connect')!;
+    expect(connect(connected).done).toBe(true);
+    const refused = { ...connected, connections: connected.connections.map(c => (c.name === 'example-token' ? { ...c, refused: { reason: 'Example answered HTTP 403', at: 1, runner: 'r1' } } : c)) };
+    expect(connect(refused)).toMatchObject({ done: false, summary: 'Replace Example API token: the service refused it after it was saved.' });
   });
 });
