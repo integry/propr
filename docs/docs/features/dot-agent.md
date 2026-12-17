@@ -71,10 +71,60 @@ The worker uses these tools only on the confirmed instance and within the approv
 
 ## Exact checkout for implementation
 
-For an execute assignment, the Dot client may use its own authorized Git
-checkout at the stated commit. If that is not available, ProPR stages a
-private pointer to its existing task checkout automatically. No model or end
-user needs to copy a token or opt in per task.
+Use an existing, separately authorized Git checkout if it can read the
+assignment's exact `baseSha`. A named branch, PR's newest head, or nearby
+commit is not a substitute. When that access is unavailable, the worker can
+use a lease-scoped ProPR snapshot if this assignment has a staged checkout.
+A `baseSha` identifies the requested revision; by itself it does not prove a
+checkout is available. The worker does not need new GitHub permissions or
+a per-task client opt-in.
+
+### Read an assigned checkout over MCP
+
+The dedicated OAuth worker connection can read bounded text from a staged
+`execute` checkout even when the client cannot fetch an archive. Find both
+tools in the connected worker's catalog first. If you have an older cached
+catalog, refresh tool discovery (or reconnect to the same worker endpoint if
+your client requires that). The ordinary ProPR MCP connection and legacy
+bearer worker do not expose these text tools.
+
+1. Call `list_dot_checkout_files` with the assignment's `repository`, `id`,
+   `lease`, and `baseSha`. Omit `cursor` on the first page. The response is
+   `{ baseSha, files: [{ path, size }], nextCursor }`; the default page size is
+   32, and optional `limit` is capped at 64. Use each numeric `nextCursor`
+   unchanged as the next `cursor`, even when `files` is empty. Stop at
+   `nextCursor: null`.
+2. Read only the files needed for the task. Call `read_dot_checkout_file`
+   with those same assignment fields and one exact `path` from the listing.
+   Omit `offset` on the first read. The response is
+   `{ baseSha, path, offset, text, size, nextOffset }`. Optional `maxBytes`
+   is 4–16,384 (default 8192); eligible files are at most 128 KiB. Read chunks
+   at the returned `nextOffset` until it is `null`. Offsets and sizes are
+   bytes, not character counts; each returned chunk is complete UTF-8.
+3. Check every returned `baseSha` against the assignment. Listing omits
+   unsupported files, binary content and recognized credentials. A listed
+   file can still become unavailable if the checkout changes or the lease
+   expires. Treat an MCP error as blocked for that read, not as an empty file,
+   end of pagination, or permission to look elsewhere. If required files
+   are unavailable, say what was blocked without quoting credentials, and
+   do not claim an edit or test you could not verify.
+
+These tools do not expose history, binaries, untracked files, live worktree
+changes, or other repositories. They do not publish anything. If you return
+a patch, verify it against the exact originals in an isolated workspace;
+ProPR applies the patch, runs its checks, and owns any Git publication.
+The filters cannot rule out every kind of secret. Do not place a lease or any
+credentials in chat, logs, or summaries.
+
+After the first read-only staging check, you can separately verify this path
+with a benign `execute` assignment in the dedicated staging fixture repo:
+use a small tracked UTF-8 file with no sensitive content, ask the worker to
+read and report its known marker without returning a patch, then confirm
+the accepted summary in ProPR. A regular `analyze` task does not stage a
+checkout; it still works with its supplied context or an existing authorized
+checkout. Planning and merges use their own task packets, not these tools.
+
+### Binary download for supported clients
 
 The worker client can download the pinned tree outside the model conversation
 with an empty `POST /api/mcp/dot/checkout/{id}` on the **same origin** as its
@@ -97,12 +147,10 @@ repository authorization still applies. The implementation path returns
 unavailable if the worktree changed, the worker lost its lease, the project
 was disabled, or the tree is unsupported (for example symlinks, submodules,
 credential-like paths, or more than 32 MiB/12,000 tracked files). In that
-case use the client's existing authorized checkout rather than broadening
-server permissions. This side channel requires a client that can download a
-binary response using its configured worker credential; it is not an extra
-model-callable MCP tool. Verify binary download support separately for the
-client you are using. If it is unavailable, choose a text-only staging review
-(`analyze`) that does not need the archive. Do not expand repository access to
+case stop if the client cannot get the exact files through another supported
+path. This side channel requires a client that can download a binary response
+using its configured worker credential; not every remote MCP client supports
+it. Verify binary download separately. Do not expand repository access to
 work around a missing client capability.
 
 ## Current limits

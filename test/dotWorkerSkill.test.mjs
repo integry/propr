@@ -55,3 +55,23 @@ test('foreground claim examples opt out of unsupported OAuth work using the exac
     }
     assert.match(guide, /### Stage a safe first run[\s\S]*?harmless, read-only Dot `analyze` assignment/u);
 });
+
+test('checkout guidance preserves the exact revision and the worker lease across text pages', async () => {
+    const [skill, guide] = await Promise.all([
+        read('skills/propr-dot-worker/SKILL.md'), read('docs/docs/features/dot-agent.md'),
+    ]);
+    for (const [source, content] of [['skill', skill], ['guide', guide]]) {
+        const git = content.search(/authorized Git\s+checkout/u);
+        const list = content.indexOf('`list_dot_checkout_files`');
+        assert.ok(git >= 0 && list > git, `${source} prefers an existing exact Git checkout`);
+        assert.match(content, /`repository`,\s*`id`,\s*`lease`,\s*and\s*`baseSha`/u);
+        assert.match(content, /`nextCursor`[^.]*empty pages?|`nextCursor`[^.]*`files` is empty/u);
+        assert.match(content, /`nextCursor(?:: null)?`[\s\S]*?`(?:nextCursor: )?null`/u);
+        assert.match(content, /`read_dot_checkout_file`/u);
+        assert.match(content, /`nextOffset`[^.]*`null`/u);
+        assert.match(content, /staged\s+`execute` checkout/u);
+        assert.match(content, /blocked[^.]*not as\s+(an\s+)?empty/u);
+    }
+    assert.match(guide, /A regular `analyze` task does not stage a\s+checkout/u);
+    assert.match(guide, /\/api\/mcp\/dot\/checkout\/\{id\}/u, 'binary-capable clients retain the archive path');
+});
