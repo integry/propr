@@ -17,6 +17,7 @@ const refresh = mock.fn(async (_options?: { afterConfigWrite?: boolean; runtimeO
     ready = builtImage === 'required';
 });
 const inspect = mock.fn(async () => {});
+const loadRunnerDefinitions = mock.fn(async () => {});
 let initialized = false;
 let resumePoll: (() => void) | undefined;
 const prepare = mock.fn(async () => { initialized = true; });
@@ -39,6 +40,7 @@ await mock.module('@propr/core', {
     namedExports: {
         AgentRegistry: { getInstance: () => registry },
         ensureAgentBundleImage: ensureBundle,
+        loadAgentRunnerDefinitions: loadRunnerDefinitions,
         logger: { info: () => {}, error: () => {} },
         revalidateAgentRunAdmissionPolicy: () => {},
     },
@@ -59,13 +61,14 @@ beforeEach(() => {
     initialized = false;
     builtImage = undefined;
     failure = { status: 'unavailable', error: 'ENOSPC', retryCount: 1, circuitBreakerOpen: true, operatorActionRequired: true };
-    for (const fn of [prepare, recover, refresh, ensureBundle, inspect]) fn.mock.resetCalls();
+    for (const fn of [prepare, recover, refresh, ensureBundle, inspect, loadRunnerDefinitions]) fn.mock.resetCalls();
 });
 
 test('runtime preference event refreshes the registry without requesting image preparation', async () => {
     builtImage = 'required';
     await refreshAgentRegistryForConfigUpdate('agent_runtime_update');
     assert.deepEqual(refresh.mock.calls[0].arguments, [{ afterConfigWrite: true, runtimeOnly: true }]);
+    assert.equal(loadRunnerDefinitions.mock.callCount(), 1);
     assert.equal(prepare.mock.callCount(), 0);
     assert.equal(ensureBundle.mock.callCount(), 0);
     assert.equal(recover.mock.callCount(), 0);
