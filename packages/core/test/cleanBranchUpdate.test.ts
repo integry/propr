@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
+import Redis from 'ioredis-mock';
 
 const getClient = mock.fn<() => Promise<unknown>>();
-const readMarker = mock.fn<() => Promise<string | null>>();
+const readMarker = mock.fn<(key: string) => Promise<string | null>>();
+const loadScores = mock.fn<() => Promise<{ head_sha: string; score?: number; task_id?: string; goal?: number; blocker_count?: number }[]>>(async () => [{ head_sha: 'previous' }]);
 const loadGoal = mock.fn(async () => 8);
 await mock.module('../src/config/configManagerUltrafix.js', { namedExports: { loadUltrafixRatingGoal: loadGoal } });
 await mock.module('../src/db/connection.js', { namedExports: { db: {} } });
 await mock.module('../src/services/reviewScoreStore.js', { namedExports: {
-    loadPullRequestScoreHistory: async () => [{ head_sha: 'previous' }], latestReviewRound() {},
+    loadPullRequestScoreHistory: loadScores, latestReviewRound: (rows: { score: number; blocker_count: number }[]) => rows.length
+        ? { rows, score: Math.min(...rows.map(row => row.score)), blockerCount: Math.max(...rows.map(row => row.blocker_count)) } : null,
 } });
 await mock.module('../src/services/taskExecutionService.js', { namedExports: { isEpicBranch() {} } });
 await mock.module('../src/services/epicReviewContext.js', { namedExports: { readEpicPlanCompletion() {} } });
@@ -20,11 +23,11 @@ await mock.module('../src/webhook/checkRunHelpers.js', { namedExports: {
     getCheckRunsStatusForRepo() {}, getUltrafixLoopState() {}, readActiveTasksForPR() {},
 } });
 await mock.module('../src/webhook/followupAssignmentGate.js', { namedExports: { isSystemBotLogin: (login: string) => login === 'app[bot]' } });
-await mock.module('../src/webhook/autoMergeUpToDate.js', { namedExports: { autoMergeUpdateTurnKey: () => 'turn' } });
+await mock.module('../src/webhook/autoMergeUpToDate.js', { namedExports: { autoMergeUpdateTurnKey: () => 'turn', autoMergeRepositoryOwnershipKey: () => 'merging', MERGE_OWNERSHIP_TTL_SECONDS: 300 } });
 
 const { updateCleanCandidate, sweepCleanBranchUpdates } = await import('../src/webhook/cleanBranchUpdate.js');
 const { resolveCleanBranchUpdateMode, loadCleanBranchUpdateSettings } = await import('../src/config/cleanBranchUpdateSettings.js');
-const { inheritsCleanBranchReview } = await import('../src/webhook/cleanBranchReview.js');
+const { cleanMergeTreeKey, matchCleanBranchReview } = await import('../src/webhook/cleanBranchReview.js');
 
 test('repo enable defaults to targeted mode, explicit opt-out overrides all_open, strict reads fail closed', async () => {
     const repo = { id: '1', name: 'Test/Repo', enabled: true };
@@ -38,32 +41,70 @@ test('repo enable defaults to targeted mode, explicit opt-out overrides all_open
 });
 
 const candidate = { number: 1, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
-    headRepository: { nameWithOwner: 'test/repo' }, headRefOid: 'head', baseRefOid: 'base', author: null, labels: { nodes: [] } };
+    headRepository: { nameWithOwner: 'test/repo' }, headRefOid: 'head', baseRefOid: 'base', author: null, labels: { nodes: [] },
+    potentialMergeCommit: { tree: { oid: 'tree' }, parents: { nodes: [{ oid: 'base' }, { oid: 'head' }] } } };
 type Candidate = Parameters<typeof updateCleanCandidate>[1];
 
-function setup(options: { behind?: number; status?: number; busy?: boolean; failed?: boolean; active?: boolean; turn?: boolean } = {}) {
-    let reserved = false;
+interface FixtureOptions {
+    behind?: number;
+    status?: number;
+    busy?: boolean;
+    failed?: boolean;
+    active?: boolean;
+    turn?: boolean;
+    activeLease?: boolean;
+    mergeLease?: boolean;
+    replaceLeaseWhileReading?: boolean;
+}
+
+function setup(options: FixtureOptions = {}) {
+    const values = new Map<string, string>();
+    const processingLock = 'lock:pr:test:repo:1';
+    const marker = cleanMergeTreeKey('test/repo', 1, 'head');
+    if (options.turn) values.set('turn', '1');
+    if (options.activeLease) values.set(processingLock, 'follow-up');
+    if (options.mergeLease) values.set('merging', 'another-merge');
     const writes: string[] = [];
     const client = { async request(route: string, params: Record<string, string>) {
         if (route.startsWith('GET')) {
             assert.equal(params.basehead, 'base...head');
             return { data: { behind_by: options.behind ?? 1 } };
         }
+        assert.equal(values.get(processingLock), values.get('merging'));
+        assert.ok(values.get(processingLock));
+        assert.equal(values.get(marker), JSON.stringify({ base: 'base', tree: 'tree' }), 'proof precedes the request');
         writes.push(params.expected_head_sha);
         if (options.status) throw Object.assign(Error(), { status: options.status });
         return { data: {} };
     } };
-    const redis = { get: async () => reserved ? 'head' : null, set: async () => 'OK',
-        eval: async () => {
-            if (reserved || options.turn) return null;
-            reserved = true;
-            return 'OK';
-        } };
-    const deps = { readActiveTasksForPR: async () => ({ activeTasks: options.busy ? [{}] : [], queuedJobs: [] }),
-        getCheckRunsStatusForRepo: async () => ({ anyFailed: options.failed }),
-        getUltrafixLoopState: async () => ({ active: options.active }) };
-    return { writes, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
-        updateCleanCandidate('test/repo', pr, mode, 'propr', client as never, redis, deps as never) };
+    const redis = {
+        get: async (key: string) => values.get(key) ?? null,
+        set: async (key: string, value: string) => values.set(key, value),
+        eval: async (_script: string, keyCount: number, ...args: string[]) => {
+            if (keyCount === 4) {
+                const [turn, cooldown, processing, merging, pr, token] = args;
+                if (values.get(turn) === pr || values.has(cooldown) || values.has(merging)) return 0;
+                if (values.has(processing)) return -1;
+                values.set(processing, token); values.set(merging, token);
+            } else if (keyCount === 5) {
+                const [processing, merging, turn, cooldown, proof, token, pr, head, trial] = args;
+                if (values.get(processing) !== token || values.get(merging) !== token || values.get(turn) === pr || values.has(cooldown)) return 0;
+                values.set(cooldown, head); values.set(proof, trial);
+            } else {
+                const [processing, merging, token] = args;
+                assert.equal(keyCount, 2);
+                for (const key of [processing, merging]) if (values.get(key) === token) values.delete(key);
+            }
+            return 1;
+        },
+    };
+    const deps = { readActiveTasksForPR: async () => {
+        assert.ok(values.get(processingLock));
+        if (options.replaceLeaseWhileReading) values.set(processingLock, 'replacement');
+        return { activeTasks: options.busy ? [{}] : [], queuedJobs: [] };
+    }, getCheckRunsStatusForRepo: async () => ({ anyFailed: options.failed }), getUltrafixLoopState: async () => ({ active: options.active }) };
+    return { writes, values, processingLock, marker, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
+        updateCleanCandidate('test/repo', pr, mode, 'propr', client as never, redis as never, deps as never) };
 }
 
 test('eligibility requires an idle, same-repo, open, cleanly behind non-draft PR', async () => {
@@ -75,6 +116,9 @@ test('eligibility requires an idle, same-repo, open, cleanly behind non-draft PR
     assert.equal(await setup({ behind: 0 }).run(), 'up_to_date');
     assert.equal(await setup({ busy: true }).run(), 'work_active');
     assert.equal(await setup({ turn: true }).run(), 'turn_or_cooldown');
+    assert.equal(await setup({ mergeLease: true }).run(), 'turn_or_cooldown');
+    assert.equal(await setup({ activeLease: true }).run(), 'work_active');
+    assert.equal(await setup().run({ ...candidate, potentialMergeCommit: null }), 'trial_unavailable');
 });
 
 test('targeted mode accepts failed checks, active loop, managed label or author', async () => {
@@ -97,17 +141,102 @@ test('parallel sweeps reserve once, send the observed SHA and debounce refused w
     }
 });
 
-test('only the signed trial merge tree on the reviewed first parent inherits the review', async () => {
-    const commit = { sha: 'merge', committer: { login: 'web-flow' }, parents: [{ sha: 'head' }, { sha: 'base' }],
-        commit: { verification: { verified: true }, tree: { sha: 'tree' } } };
-    const verify = (value: unknown) => inheritsCleanBranchReview({ request: async () => ({ data: value }) },
-        { get: async () => JSON.stringify({ tree: 'tree', base: 'base' }) }, 'test/repo', 1, 'head', 'merge', 'base');
-    assert.equal(await verify(commit), true);
-    for (const patch of [{ parents: [{ sha: 'other' }, { sha: 'base' }] }, { committer: { login: 'user' } },
-        { commit: { verification: { verified: false }, tree: { sha: 'tree' } } },
-        { commit: { verification: { verified: true }, tree: { sha: 'edited' } } }]) {
-        assert.equal(await verify({ ...commit, ...patch }), false);
+test('real in-memory Redis Lua permits one update and never interferes with active processing', async t => {
+    const redis = new Redis({ port: 9432 });
+    t.after(() => redis.disconnect());
+    const processing = 'lock:pr:test:repo:1';
+    const proof = cleanMergeTreeKey('test/repo', 1, 'head');
+    let writes = 0;
+    const trialReady = (r: string, args: Record<string, unknown>) => {
+        assert.match(r, /update-branch$/);
+        assert.equal(args.expected_head_sha, 'head');
+    };
+    const github = { request: async (route: string, args: Record<string, unknown>) => {
+        if (route.startsWith('GET')) return { data: { behind_by: 1 } };
+        trialReady(route, args);
+        assert.equal(await redis.get(proof), trial('base', 'tree'));
+        assert.ok(await redis.get(processing));
+        writes++;
+        return { data: {} };
+    } };
+    const deps = { readActiveTasksForPR: async () => ({ activeTasks: [], queuedJobs: [] }) };
+    const run = () => updateCleanCandidate('test/repo', candidate, 'all_open', 'propr', github as never, redis, deps as never);
+    await redis.set(processing, 'fixture-followup', 'EX', 60);
+    assert.equal(await run(), 'work_active');
+    assert.equal(await redis.get(processing), 'fixture-followup');
+    await redis.del(processing);
+    const outcomes = await Promise.all([run(), run()]);
+    assert.deepEqual(outcomes.sort(), ['turn_or_cooldown', 'updated']);
+    assert.equal(writes, 1);
+    assert.equal(await redis.get(processing), null);
+    assert.equal(await redis.get('merging'), null);
+});
+
+test('a replaced processing lease refuses the send and is never deleted by cleanup', async () => {
+    const { run, writes, values, processingLock, marker } = setup({ replaceLeaseWhileReading: true });
+    assert.equal(await run(), 'turn_or_cooldown');
+    assert.deepEqual(writes, []);
+    assert.equal(values.get(processingLock), 'replacement');
+    assert.equal(values.has('merging'), false);
+    assert.equal(values.has(marker), false);
+});
+
+const merge = (sha: string, before: string, base: string, tree: string) => ({
+    sha, committer: { login: 'web-flow' }, parents: [{ sha: before }, { sha: base }],
+    commit: { verification: { verified: true }, tree: { sha: tree } },
+});
+const trial = (base: string, tree: string) => JSON.stringify({ base, tree });
+
+function reviewFixture() {
+    const commits = new Map<string, unknown>([
+        ['merge-1', merge('merge-1', 'reviewed', 'base-1', 'tree-1')],
+        ['merge-2', merge('merge-2', 'merge-1', 'base-2', 'tree-2')],
+    ]);
+    const markers = new Map([['reviewed', trial('base-1', 'tree-1')], ['merge-1', trial('base-2', 'tree-2')]]);
+    const github = { request: async (route: string, input: Record<string, unknown>) => {
+        assert.equal(input.owner, 'test'); assert.equal(input.repo, 'repo');
+        if (route.includes('/compare/')) return { data: { behind_by: input.basehead === 'base-1...base-2' ? 0 : 1 } };
+        return { data: commits.get(String(input.ref)) };
+    } };
+    return { github, commits, markers, match: () => matchCleanBranchReview(github,
+        { get: async key => markers.get(key.split(':').at(-1)!) ?? null }, 'test/repo', 1, 'reviewed', 'merge-2', 'base-2') };
+}
+
+test('every hop must have an exact verified GitHub merge tree and base', async () => {
+    const good = reviewFixture();
+    assert.equal(await good.match(), 'inherited');
+    for (const patch of [
+        { committer: undefined },
+        { commit: { verification: { verified: false }, tree: { sha: 'tree-2' } } },
+        { commit: { verification: { verified: true }, tree: { sha: 'edited' } } },
+    ]) {
+        const fixture = reviewFixture();
+        fixture.commits.set('merge-2', { ...merge('merge-2', 'merge-1', 'base-2', 'tree-2'), ...patch });
+        assert.equal(await fixture.match(), 'unavailable');
     }
+    good.markers.delete('merge-1');
+    assert.equal(await good.match(), 'unavailable');
+    good.commits.set('merge-2', { ...merge('merge-2', 'merge-1', 'base-2', 'tree-2'), committer: { login: 'user' } });
+    assert.equal(await good.match(), 'unrelated');
+});
+
+test('actual auto-merge decision does not drop a failing review after repeated clean updates', async () => {
+    const { evaluateAutoMergeEligibilityWithReason } = await import('../src/webhook/autoMergeEvaluation.js');
+    const fixture = reviewFixture();
+    loadScores.mock.mockImplementation(async () => [{ head_sha: 'reviewed', task_id: 'review-1', score: 4, goal: 8, blocker_count: 1 }]);
+    readMarker.mock.mockImplementation(async key => fixture.markers.get(key.split(':').at(-1)!) ?? null);
+    getClient.mock.mockImplementation(async () => fixture.github);
+    const log = { info() {}, warn() {}, debug() {} };
+    const context = {
+        owner: 'test', repoName: 'repo', prNumber: 1, log,
+        prInfo: { hasLabel: true, isDraft: false, baseBranch: 'main', headBranch: 'work', headSha: 'merge-2', baseSha: 'base-2' },
+    } as Parameters<typeof evaluateAutoMergeEligibilityWithReason>[0];
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'ineligible', reason: 'review_failed' });
+    fixture.markers.delete('merge-1');
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'transient', reason: 'review_unavailable' });
+    fixture.commits.set('merge-2', { ...merge('merge-2', 'merge-1', 'base-2', 'tree-2'), committer: { login: 'user' } });
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
+    loadScores.mock.mockImplementation(async () => [{ head_sha: 'previous' }]);
 });
 
 test('the sweep reads only enabled repositories and advances the bounded page cursor', async () => {
@@ -130,9 +259,10 @@ test('the sweep reads only enabled repositories and advances the bounded page cu
     assert.deepEqual(pages, [null, 'next-page']);
 });
 
-test('an unreviewed head skips auth without a marker and tolerates auth failure with a marker', async () => {
+test('an unreviewed head skips auth without a marker and holds when known provenance cannot be read', async () => {
     const { readHeadReviewFromScores } = await import('../src/webhook/autoMergeEvaluation.js');
     getClient.mock.resetCalls();
+    loadGoal.mock.resetCalls();
     getClient.mock.mockImplementation(async () => { throw Error('auth unavailable'); });
     const readReview = () => readHeadReviewFromScores('test/repo', 1, 'new', 'base');
 
@@ -141,7 +271,7 @@ test('an unreviewed head skips auth without a marker and tolerates auth failure 
     assert.equal(getClient.mock.callCount(), 0);
 
     readMarker.mock.mockImplementation(async () => JSON.stringify({ base: 'base', tree: 'tree' }));
-    assert.equal(await readReview(), null);
+    await assert.rejects(readReview, /Clean branch review provenance is unavailable/);
     assert.equal(getClient.mock.callCount(), 1);
     assert.equal(loadGoal.mock.callCount(), 0);
 });

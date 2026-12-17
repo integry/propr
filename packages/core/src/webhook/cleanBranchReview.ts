@@ -2,38 +2,91 @@ interface GitHubReader {
     request(route: string, params: Record<string, unknown>): Promise<{ data: unknown }>;
 }
 interface MarkerReader { get(key: string): Promise<string | null> }
+interface ExpectedMerge { base: string; tree: string }
+interface GitHubCommit {
+    sha: string;
+    committer?: { login: string };
+    parents: { sha: string }[];
+    commit: { verification?: { verified: boolean }; tree: { sha: string } };
+}
 
 export const cleanMergeTreeKey = (repository: string, prNumber: number, head: string) =>
     `clean-branch-update:tree:${repository.toLowerCase()}#${prNumber}:${head}`;
 
-/** Match the actual signed merge against GitHub's conflict-free trial merge.
- * Parent identities alone cannot rule out edits made during conflict resolution.
- */
-export async function inheritsCleanBranchReview(
+// Normal CI remediation can update the same reviewed branch repeatedly. Never
+// turn an unknown result after a known update into “no review on this head”.
+const MAX_INHERITED_UPDATES = 16;
+export type CleanBranchReviewMatch = 'inherited' | 'unrelated' | 'unavailable';
+
+function readExpectedMerge(raw: string | null): ExpectedMerge | null {
+    if (!raw) return null;
+    const parsed: Partial<ExpectedMerge> | null = JSON.parse(raw);
+    return typeof parsed?.base === 'string' && parsed.base && typeof parsed.tree === 'string' && parsed.tree
+        ? { base: parsed.base, tree: parsed.tree } : null;
+}
+
+async function useCurrentBase(github: GitHubReader, repo: { owner: string; repo: string }, base: string, mergedBases: Set<string>) {
+    mergedBases.delete(base);
+    for (const mergedBase of mergedBases) {
+        const { data } = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
+            ...repo, basehead: `${mergedBase}...${base}`, per_page: 1,
+        });
+        if ((data as { behind_by: number }).behind_by !== 0) return false;
+    }
+    return true;
+}
+
+type ReviewProvenance = {
+    head: string;
+    reviewed: string;
+    expectedReviewed: ExpectedMerge | null;
+    github: GitHubReader;
+    project: { owner: string; repo: string };
+    marker: (head: string) => Promise<string | null>;
+};
+
+async function readCleanMergeChain({ head, reviewed, expectedReviewed, github, project, marker }: ReviewProvenance) {
+    const mergedBases = new Set<string>();
+    let next = head;
+    let valid = true;
+    for (let count = 0; count < MAX_INHERITED_UPDATES; ++count) {
+        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...project, ref: next });
+        const commit = data as GitHubCommit;
+        if (commit.sha !== next) return null;
+        const actor = commit.committer?.login;
+        if ((actor && actor !== 'web-flow') || commit.parents.length !== 2) return false;
+        const [parent, base] = commit.parents.map(entry => entry.sha);
+        if (!parent || !base || parent === next) return null;
+        const expected = parent === reviewed ? expectedReviewed : readExpectedMerge(await marker(parent));
+        if (actor !== 'web-flow' || !commit.commit.verification?.verified || expected?.base !== base || expected?.tree !== commit.commit.tree.sha) valid = false;
+        mergedBases.add(base);
+        if (parent === reviewed) return valid ? mergedBases : null;
+        next = parent;
+    }
+    return null;
+}
+
+/** A known clean update can inherit only a fully verified, current-base merge chain. */
+export async function matchCleanBranchReview(
     client: GitHubReader | (() => Promise<GitHubReader>), redis: MarkerReader | null | undefined, repository: string,
     ...[prNumber, reviewed, head, base]: [prNumber: number, reviewed: string | null | undefined, head: string, base: string | undefined]
-): Promise<boolean> {
-    if (!redis || !reviewed || !base || reviewed === head) return false;
+): Promise<CleanBranchReviewMatch> {
+    if (!reviewed || !base || reviewed === head) return 'unrelated';
+    if (!redis) return 'unavailable';
     const [owner, repo] = repository.split('/');
+    const marker = (parent: string) => redis.get(cleanMergeTreeKey(repository, prNumber, parent));
     try {
-        const marker = await redis.get(cleanMergeTreeKey(repository, prNumber, reviewed));
-        if (!marker) return false;
-        const expected = JSON.parse(marker) as { base: string; tree: string };
+        // No proof on the reviewed origin: don't fetch commits or change the
+        // established behavior for ordinary user-authored follow-up commits.
+        const raw = await marker(reviewed);
+        if (!raw) return 'unrelated';
         const github = typeof client === 'function' ? await client() : client;
-        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { owner, repo, ref: head });
-        const commit = data as { sha: string; committer?: { login: string }; parents: { sha: string }[];
-            commit: { verification?: { verified: boolean }; tree: { sha: string } } };
-        if (commit.sha !== head || commit.committer?.login !== 'web-flow' || !commit.commit.verification?.verified
-            || commit.parents.length !== 2 || commit.parents[0].sha !== reviewed) return false;
-        const mergedBase = commit.parents[1].sha;
-        if (expected.base !== mergedBase || !expected.tree || expected.tree !== commit.commit.tree.sha) return false;
-        if (base === mergedBase) return true;
-        const compare = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
-            owner, repo, basehead: `${mergedBase}...${base}`, per_page: 1,
-        });
-        return (compare.data as { behind_by: number }).behind_by === 0;
+        const project = { owner, repo };
+        const merged = await readCleanMergeChain({ head, reviewed, expectedReviewed: readExpectedMerge(raw), github, project, marker });
+        if (merged === false) return 'unrelated';
+        return merged && await useCurrentBase(github, project, base, merged) ? 'inherited' : 'unavailable';
     } catch {
-        return false;
+        return 'unavailable';
     }
 }
 
@@ -43,6 +96,6 @@ export async function effectiveReviewHead(
     reviewed: string | null | undefined, waitingForCi?: boolean,
 ) {
     if (waitingForCi || !reviewed) return reviewed || null;
-    const inherited = await inheritsCleanBranchReview(sources.github, sources.redis, pr.repository, pr.prNumber, reviewed, pr.head, pr.base);
-    return inherited ? pr.head : reviewed;
+    const match = await matchCleanBranchReview(sources.github, sources.redis, pr.repository, pr.prNumber, reviewed, pr.head, pr.base);
+    return match === 'inherited' ? pr.head : reviewed;
 }

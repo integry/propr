@@ -1,10 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { loadCleanBranchUpdateSettings, type CleanBranchUpdateMode } from '../config/cleanBranchUpdateSettings.js';
 import { loadPrLabel } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { getCheckRunsStatusForRepo, getUltrafixLoopState, readActiveTasksForPR } from './checkRunHelpers.js';
 import { isSystemBotLogin } from './followupAssignmentGate.js';
-import { autoMergeUpdateTurnKey } from './autoMergeUpToDate.js';
+import { autoMergeRepositoryOwnershipKey, autoMergeUpdateTurnKey, MERGE_OWNERSHIP_TTL_SECONDS } from './autoMergeUpToDate.js';
 import type { MergeConflictRedis } from './mergeConflictAutoResolve.js';
 import { cleanMergeTreeKey } from './cleanBranchReview.js';
 
@@ -59,43 +60,108 @@ async function failingOrActive(pr: Candidate, label: string, repository: string,
         || (await deps.getCheckRunsStatusForRepo(owner, repo, pr.headRefOid)).anyFailed;
 }
 
-export async function updateCleanCandidate(requestedRepository: string, pr: Candidate, mode: CleanBranchUpdateMode,
-    ...[label, client, redis, deps = defaults]: CandidateUpdateOptions) {
-    const repository = eligibleRepository(requestedRepository, pr, mode);
-    if (!repository) return 'ineligible';
-    const [owner, repo] = repository.split('/');
-    const pull_number = pr.number;
-    const cooldown = `clean-branch-update:${repository.toLowerCase()}#${pull_number}`;
-    if (await redis.get(cooldown)) return 'cooldown';
-    const { data } = await client.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
-        owner, repo, basehead: `${pr.baseRefOid}...${pr.headRefOid}`, per_page: 1,
-    });
-    if (!(data.behind_by > 0)) return 'up_to_date';
-    if (mode === 'failing_or_active' && !await failingOrActive(pr, label, repository, deps)) return 'outside_mode';
-    const work = await deps.readActiveTasksForPR(repository, pull_number);
-    if (work.activeTasks.length || work.queuedJobs.length) return 'work_active';
+interface CleanUpdateLease {
+    pr: string;
+    repository: string;
+    turn: string;
+    cooldown: string;
+    token: string;
+}
 
-    // Reserve before the PUT. A lost response or permission failure also consumes
-    // the cooldown, so overlapping sweeps and retries cannot repeatedly kick CI.
-    const reserved = await redis.eval(`
-        if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
-        return redis.call('SET', KEYS[2], ARGV[2], 'EX', 3600, 'NX')
-    `, 2, autoMergeUpdateTurnKey(owner, repo), cooldown, String(pull_number), pr.headRefOid);
-    if (!reserved) return 'turn_or_cooldown';
+type CleanUpdateRedis = CandidateUpdateOptions[2];
+
+// Follow-ups and conflict jobs acquire this exact PR key; the repository key
+// is also used by mergeWhenUpToDate. Neither a cooldown nor expected_head_sha
+// alone protects the gap between the work snapshot and sending the request.
+async function acquireUpdateLease(redis: CleanUpdateRedis, lease: CleanUpdateLease, prNumber: number) {
+    return Number(await redis.eval(`
+        if redis.call('GET', KEYS[1]) == ARGV[1] or redis.call('EXISTS', KEYS[2], KEYS[4]) > 0 then return 0 end
+        if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
+        redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
+        redis.call('SET', KEYS[4], ARGV[2], 'EX', ARGV[3])
+        return 1
+    `, 4, lease.turn, lease.cooldown, lease.pr, lease.repository, String(prNumber), lease.token, MERGE_OWNERSHIP_TTL_SECONDS));
+}
+
+async function releaseUpdateLease(redis: CleanUpdateRedis, lease: CleanUpdateLease) {
+    await redis.eval(`
+        for i = 1, 2 do
+            if redis.call('GET', KEYS[i]) == ARGV[1] then redis.call('DEL', KEYS[i]) end
+        end
+        return 1
+    `, 2, lease.pr, lease.repository, lease.token);
+}
+
+async function recordTrialBeforeUpdate(redis: CleanUpdateRedis, lease: CleanUpdateLease, pr: Candidate,
+    marker: { key: string; value: string }) {
+    // Store provenance before GitHub can emit a head-change event. Both
+    // leases and the turn must still allow the update after the work read.
+    return Number(await redis.eval(`
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+        if redis.call('GET', KEYS[3]) == ARGV[2] or redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
+        redis.call('SET', KEYS[4], ARGV[3], 'EX', 3600)
+        redis.call('SET', KEYS[5], ARGV[4], 'EX', ARGV[5])
+        return 1
+    `, 5, lease.pr, lease.repository, lease.turn, lease.cooldown, marker.key,
+        lease.token, String(pr.number), pr.headRefOid, marker.value, 90 * 86400)) === 1;
+}
+
+function observedCleanTrial(pr: Candidate) {
+    const trial = pr.potentialMergeCommit;
+    return trial?.parents.nodes[0]?.oid === pr.baseRefOid && trial.parents.nodes[1]?.oid === pr.headRefOid && trial.tree.oid
+        ? { base: pr.baseRefOid, tree: trial.tree.oid } : null;
+}
+
+async function updateWhileIdle(pr: Candidate, repository: string, context: {
+    client: CandidateUpdateOptions[1]; redis: CleanUpdateRedis; deps: typeof defaults; lease: CleanUpdateLease;
+    trial: NonNullable<ReturnType<typeof observedCleanTrial>>;
+}) {
+    const { client, redis, deps, lease, trial } = context;
+    const work = await deps.readActiveTasksForPR(repository, pr.number);
+    if (work.activeTasks.length || work.queuedJobs.length) return 'work_active';
+    const key = cleanMergeTreeKey(repository, pr.number, pr.headRefOid);
+    if (!await recordTrialBeforeUpdate(redis, lease, pr, { key, value: JSON.stringify(trial) })) return 'turn_or_cooldown';
+    const [owner, repo] = repository.split('/');
+    // The local leases protect dispatch. GitHub accepts this operation
+    // asynchronously; its expected head is the remote fence, not our locks.
     try {
         await client.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
-            owner, repo, pull_number, expected_head_sha: pr.headRefOid,
+            owner, repo, pull_number: pr.number, expected_head_sha: pr.headRefOid,
         });
-        const trial = pr.potentialMergeCommit;
-        if (trial?.parents.nodes[0]?.oid === pr.baseRefOid && trial.parents.nodes[1]?.oid === pr.headRefOid) {
-            await redis.set(cleanMergeTreeKey(repository, pull_number, pr.headRefOid), JSON.stringify({ base: pr.baseRefOid, tree: trial.tree.oid }), 'EX', 90 * 86400);
-        }
         return 'updated';
     } catch (error) {
         const status = (error as { status?: number }).status;
         if (status === 422) return 'stale_or_conflicted';
         if (status === 403) return 'forbidden';
         throw error;
+    }
+}
+
+export async function updateCleanCandidate(requestedRepository: string, pr: Candidate, mode: CleanBranchUpdateMode,
+    ...[label, client, redis, deps = defaults]: CandidateUpdateOptions) {
+    const repository = eligibleRepository(requestedRepository, pr, mode);
+    if (!repository) return 'ineligible';
+    const [owner, repo] = repository.split('/');
+    const cooldown = `clean-branch-update:${repository.toLowerCase()}#${pr.number}`;
+    if (await redis.get(cooldown)) return 'cooldown';
+    const { data } = await client.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
+        owner, repo, basehead: `${pr.baseRefOid}...${pr.headRefOid}`, per_page: 1,
+    });
+    if (!(data.behind_by > 0)) return 'up_to_date';
+    if (mode === 'failing_or_active' && !await failingOrActive(pr, label, repository, deps)) return 'outside_mode';
+    const trial = observedCleanTrial(pr);
+    if (!trial) return 'trial_unavailable';
+
+    const lease = {
+        pr: `lock:pr:${owner}:${repo}:${pr.number}`, repository: autoMergeRepositoryOwnershipKey(owner, repo),
+        turn: autoMergeUpdateTurnKey(owner, repo), cooldown, token: `${pr.number}:clean-update-${randomUUID()}`,
+    };
+    const acquired = await acquireUpdateLease(redis, lease, pr.number);
+    if (acquired !== 1) return acquired === -1 ? 'work_active' : 'turn_or_cooldown';
+    try {
+        return await updateWhileIdle(pr, repository, { client, redis, deps, lease, trial });
+    } finally {
+        await releaseUpdateLease(redis, lease);
     }
 }
 

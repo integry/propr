@@ -4,7 +4,7 @@
  * decide. A deferred candidate may get no further event, so the sweep keeps its
  * retry entry unless the evaluation resolved it.
  */
-import { inheritsCleanBranchReview } from './cleanBranchReview.js';
+import { matchCleanBranchReview } from './cleanBranchReview.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
@@ -61,9 +61,10 @@ export interface AutoMergeEligibilityContext {
 export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string, baseSha?: string): Promise<HeadReview | null> {
     const scores = await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[];
     const previous = scores.at(-1)?.head_sha;
-    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)
-        && await inheritsCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), repository, prNumber, previous, headSha, baseSha)) {
-        headSha = previous;
+    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)) {
+        const match = await matchCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), repository, prNumber, previous, headSha, baseSha);
+        if (match === 'unavailable') throw new Error('Clean branch review provenance is unavailable');
+        if (match === 'inherited') headSha = previous;
     }
     if (!scores.some(row => row.head_sha === headSha)) return null;
     // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
@@ -141,7 +142,8 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         if (!prInfo.headSha) return 'unavailable' as const;
         try {
             if (ctx.readHeadReview) return await ctx.readHeadReview(`${owner}/${repoName}`, prNumber, prInfo.headSha);
-            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha, prInfo.baseSha);
+            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha,
+                prInfo.ultrafixCompletionStatus === 'failed' ? undefined : prInfo.baseSha);
         } catch (error) {
             log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
             return 'unavailable' as const;
