@@ -32,7 +32,8 @@ function fixture(t: TestContext, loadVersion: () => Promise<SpriteVersion> = asy
     t.after(() => runtime.close());
     const responses = {
         backend: 'sprites_2',
-        checkpoint: '{"type":"info","data":"  ID: v1"}\n',
+        // The shape the Sprites 2 API returned on 2026-12-17.
+        checkpoint: '{"type":"info","data":"  ID: v1"}\n{"type":"complete","data":"checkpoint created"}\n',
         restore: '{"type":"complete"}\n',
         stop: '{"type":"sprite_stopped","status":"stopped"}\n',
     };
@@ -159,8 +160,9 @@ test('v2 restricted clone reads binary results, cold restores before reuse and n
 });
 
 for (const [step, response] of [
-    ['backend', 'sprites_1'], ['checkpoint', '{"type":"info"}'], ['checkpoint', '{"type":"info","data":"  ID: v5"}'],
-    ['checkpoint', '{"type":"info","data":"  ID: v1"}\n{'], ['restore', '{"type":"info"}'],
+    ['backend', 'sprites_1'], ['checkpoint', '{"type":"info"}'], ['checkpoint', '{"type":"info","data":"  ID: v5"}\n{"type":"complete"}'],
+    ['checkpoint', '{"type":"info","data":"  ID: v1"}\n{'], ['checkpoint', '{"type":"info","data":"  ID: v1"}'],
+    ['checkpoint', '{"type":"complete","data":"checkpoint created"}'], ['restore', '{"type":"info"}'],
     ['restore', '{"type":"error","data":"worker-secret"}\n{"type":"complete"}'],
 ] as const) {
     test(`v2 rejects ${step} mismatch or truncation before use: ${response}`, async t => {

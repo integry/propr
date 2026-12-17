@@ -751,7 +751,7 @@ for (const login of [false, true]) {
             provider.loadVersion = async () => version;
             provider.setup = sprite => Object.assign(sprite, { client: { baseURL: 'https://test.invalid', token: 'fixture' } });
             t.mock.method(globalThis, 'fetch', async (url: string) => {
-                if (url.endsWith('/checkpoint')) return Response.json({ type: 'info', data: '  ID: v1' });
+                if (url.endsWith('/checkpoint')) return new Response('{"type":"info","data":"  ID: v1"}\n{"type":"complete","data":"checkpoint created"}\n');
                 if (url.endsWith('/restore')) return Response.json({ type: 'complete' });
                 return Response.json({ name: provider.created[0].name, backend: 'sprites_2' });
             });

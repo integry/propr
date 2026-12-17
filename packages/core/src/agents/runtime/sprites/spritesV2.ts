@@ -25,23 +25,34 @@ export async function verifySprites2(sprite: Sprite, signal: AbortSignal) {
     }
 }
 
+type ProgressEvent = { type: string; data?: string; status?: string };
+
 // Require a complete NDJSON response. Never surface provider bodies (including malformed lines).
-async function terminal(response: Response) {
-    let last: { type: string; data?: string; status?: string } | undefined;
+async function progress(response: Response) {
+    const events: ProgressEvent[] = [];
     for (const line of (await response.text()).split('\n')) {
         if (!line.trim()) continue;
-        try { last = JSON.parse(line); }
+        let event: ProgressEvent | undefined;
+        try { event = JSON.parse(line); }
         catch { throw new Error('Malformed Sprites 2 progress event'); }
-        if (typeof last?.type !== 'string' || last.type === 'error') throw new Error('Sprites 2 operation failed');
+        if (typeof event?.type !== 'string' || event.type === 'error') throw new Error('Sprites 2 operation failed');
+        events.push(event);
     }
-    return last;
+    return events;
 }
 
+async function terminal(response: Response) {
+    return (await progress(response)).at(-1);
+}
+
+// The checkpoint stream names the new checkpoint in an info event ("  ID: v1") and ends with
+// {"type":"complete","data":"checkpoint created"}; an ID without that end is a truncated stream.
 export async function checkpointV2(sprite: Sprite, comment: string, signal: AbortSignal) {
-    const event = await terminal(await request(sprite, '/checkpoint', signal, { comment }));
-    const id = event?.type === 'info' && event.data?.match(/^ {2}ID: (v[0-9]+)$/)?.[1];
-    if (!id) throw new Error('Missing Sprites 2 checkpoint ID');
-    return id;
+    const events = await progress(await request(sprite, '/checkpoint', signal, { comment }));
+    const ids = events.flatMap(event => event.type === 'info' ? [event.data?.match(/^ {2}ID: (v[0-9]+)$/)?.[1]].filter(Boolean) as string[] : []);
+    if (ids.length !== 1) throw new Error('Missing Sprites 2 checkpoint ID');
+    if (events.at(-1)?.type !== 'complete') throw new Error('Incomplete Sprites 2 checkpoint');
+    return ids[0];
 }
 
 export async function restoreV2(sprite: Sprite, id: string, signal: AbortSignal) {
