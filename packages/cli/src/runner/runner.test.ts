@@ -917,7 +917,9 @@ for (const step of ["image inspection", "image pull", "create"] as const) {
     assert.equal(inspected.exists, false);
     assert.equal(inspected.running, false);
     // ...and its removal cancels the start without a name-based operation.
-    assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "task-42" }), { removed: true });
+    const removing = h.instance.request<"remove">({ op: "remove", runId: "task-42" });
+    if (step === "create") await assert.rejects(removing, /creation.*unconfirmed/i);
+    else assert.deepEqual(await removing, { removed: true });
     assert.deepEqual(touching(h.simulator, name), []);
     assert.equal(h.simulator.containers.get(name)?.state, "running", "the foreign container still runs");
 
@@ -939,13 +941,19 @@ for (const step of ["image inspection", "image pull", "create"] as const) {
     const hold = holdStartAt(h.simulator, step);
     const starting = h.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [], leaseMs: 20 });
     await eventually(() => hold.reached, 2000, `${step} pending`);
-    await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "task-42"), 3000, "reap report");
+    if (step === "create") {
+      await eventually(() => h.runner.activeRunIds.length === 0, 3000, "lease cancelled the pending create");
+      assert.equal(h.instance.reaped.length, 0, "create still pending");
+    } else {
+      await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "task-42"), 3000, "reap report");
+    }
     assert.deepEqual(touching(h.simulator, name), []);
     assert.equal(h.simulator.containers.get(name)?.state, "running", "the foreign container still runs");
     assert.deepEqual(h.runner.activeRunIds, []);
 
     hold.release();
     await assert.rejects(starting, /removed while it was starting/);
+    await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "task-42"), 3000, "confirmed reap");
     // Later lease checks owe nothing under the name either.
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(touching(h.simulator, name), []);
@@ -1065,6 +1073,54 @@ test("a failed explicit removal keeps the run tracked and under lease enforcemen
   assert.equal(h.simulator.containers.has(containerOf("kept")), false);
 });
 
+test("remove retries after a reply is lost or the start was never delivered receive authenticated absence", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "lost-reply", spec: cloneSpec(), files: [] });
+  // Drop the channel in the engine's remove callback, after physical removal but before the runner can reply.
+  let dropped = false;
+  h.simulator.afterRemove = async () => { h.drop(); dropped = true; };
+  void h.instance.request<"remove">({ op: "remove", runId: "lost-reply" }).catch(() => undefined);
+  await eventually(() => dropped && !h.runner.activeRunIds.length, 2000, "removal settled on the disconnected runner");
+  h.simulator.afterRemove = undefined;
+  const connected = await h.reconnect();
+  assert.equal(connected.reaped.length, 0, "the original explicit removal produces no reap");
+  assert.deepEqual(await connected.request<"remove">({ op: "remove", runId: "lost-reply" }), { removed: false });
+  // The second handle was reserved by the instance but did not reach this runner in a start request.
+  assert.deepEqual(await connected.request<"remove">({ op: "remove", runId: "undelivered" }), { removed: false });
+});
+
+test("a restarted runner cannot attest to absence while a previously issued create is unaccounted for", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  const runId = "pending-at-crash";
+  const name = containerOf(runId);
+  let reached = false;
+  h.simulator.beforeCreate = () => { reached = true; return new Promise<void>(() => {}); };
+  void h.instance.request<"start">({ op: "start", runId, spec: cloneSpec(), files: [] }).catch(() => undefined);
+  await eventually(() => reached, 2000, "the first runner issued create");
+  await h.runner.shutdown();
+  const restarted = new ProprRunner(h.options);
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  const channel = createInProcessRunnerChannelPair();
+  const connected = new TestInstance(channel.instance);
+  await restarted.connect(channel.runner);
+  await assert.rejects(connected.request<"remove">({ op: "remove", runId }), /creation.*unconfirmed/i);
+  assert.deepEqual(restarted.pendingReconciliations, [name]);
+  assert.equal(connected.reaped.length, 0);
+
+  // The simulator then exposes the delayed result of the old request to the same engine.
+  h.simulator.beforeCreate = undefined;
+  await h.simulator.create(["--name", name,
+    "--label", `${RUNNER_CONTAINER_LABELS.runner}=runner-1`,
+    "--label", `${RUNNER_CONTAINER_LABELS.instance}=instance-abc`,
+    "--label", `${RUNNER_CONTAINER_LABELS.run}=${runId}`, IMAGE]);
+  // Label-checked physical removal settles the uncertainty, not the earlier empty listing.
+  assert.deepEqual(await connected.request<"remove">({ op: "remove", runId }), { removed: false });
+  assert.equal(h.simulator.containers.has(name), false);
+  assert.deepEqual(restarted.pendingReconciliations, []);
+});
+
 test("a run removed while its container is being created never starts, and its late container is removed", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;
@@ -1072,11 +1128,14 @@ test("a run removed while its container is being created never starts, and its l
   h.simulator.beforeCreate = () => new Promise(resolve => { release = resolve; });
   const starting = h.instance.request<"start">({ op: "start", runId: "racing", spec: cloneSpec(), files: [] });
   await eventually(() => release !== undefined, 2000, "create pending");
-  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "racing" }), { removed: true });
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "racing" }), /creation.*unconfirmed/i);
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "racing" }), /creation.*unconfirmed/i);
+  assert.ok(!h.instance.runEvents("racing").some(event => event.kind === "lifecycle" && event.state === "removed"));
   h.simulator.beforeCreate = undefined;
   release();
   await assert.rejects(starting, /removed while it was starting/);
-  await eventually(() => !h.simulator.containers.has(containerOf("racing")), 2000, "late container removed");
+  assert.equal(h.simulator.containers.has(containerOf("racing")), false, "late container removed");
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "racing" }), { removed: false });
   assert.ok(!h.simulator.operations.some(op => op.startsWith("cp ")));
   assert.deepEqual(h.runner.activeRunIds, []);
   assert.deepEqual(readdirSync(join(h.stateDir, "runs")), []);
@@ -1088,11 +1147,14 @@ test("a run whose lease lapses while its container is being created never starts
   let release!: () => void;
   h.simulator.beforeCreate = () => new Promise(resolve => { release = resolve; });
   const starting = h.instance.request<"start">({ op: "start", runId: "slow", spec: cloneSpec(), files: [], leaseMs: 20 });
-  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "slow"), 3000, "reap report");
+  await eventually(() => release !== undefined && h.runner.activeRunIds.length === 0, 3000, "lease cancelled the pending create");
+  assert.ok(!h.instance.reaped.some(report => report.runId === "slow"), "the still-pending create has not been reaped");
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "slow" }), /creation.*unconfirmed/i);
   h.simulator.beforeCreate = undefined;
   release();
   await assert.rejects(starting, /removed while it was starting/);
-  await eventually(() => !h.simulator.containers.has(containerOf("slow")), 2000, "late container removed");
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "slow"), 3000, "reap report after cleanup");
+  assert.equal(h.simulator.containers.has(containerOf("slow")), false, "late container removed");
   assert.deepEqual(h.runner.activeRunIds, []);
 });
 
@@ -1246,7 +1308,7 @@ test("a start whose create fails after a removal cancelled it leaves nothing reg
 
   // The start owns no container yet: the removal cancels it without asking the engine for anything.
   h.simulator.failRemovals = 1;
-  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "r" }), { removed: true });
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "r" }), /creation.*unconfirmed/i);
   assert.equal(h.simulator.failRemovals, 1, "no removal reached the engine");
   await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
   failCreate(new Error("engine refused the create"));
@@ -1341,8 +1403,9 @@ for (const cancel of ["removal", "lapsed lease"] as const) {
     start.catch(() => undefined);
     await eventually(() => failCreate !== undefined, 2000, "create pending");
     h.simulator.afterCreate = undefined;
-    if (cancel === "removal") assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "r" }), { removed: true });
-    else await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "r"), 3000, "reap report");
+    if (cancel === "removal") await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "r" }), /creation.*unconfirmed/i);
+    else await eventually(() => h.runner.activeRunIds.length === 0, 3000, "lease cancelled the pending create");
+    assert.equal(h.instance.reaped.length, 0, "no proof before the engine answers");
     assert.ok(h.simulator.containers.has(containerOf("r")), "the cancellation touched nothing under the name");
 
     failCreate(new Error("docker create failed: exit null"));
