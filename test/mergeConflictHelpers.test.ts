@@ -58,6 +58,35 @@ describe('buildConflictResolutionPrompt', () => {
         assert.ok(prompt.includes('conflict markers'));
     });
 
+    for (const [scenario, conflictedFiles] of [
+        ['known conflicts', ['src/index.ts']],
+        ['a clean merge', []],
+    ] as const) {
+        test(`requires actionable lint and type verification after ${scenario}`, () => {
+            const prompt = buildConflictResolutionPrompt({
+                pullRequestNumber: 42,
+                baseBranch: 'main',
+                headBranch: 'feature',
+                conflictedFiles: [...conflictedFiles],
+                worktreeInfo: { worktreePath: '/tmp/worktree/test', branchName: 'feature' },
+                repoOwner: 'test-owner',
+                repoName: 'test-repo',
+            });
+
+            assert.equal(prompt.includes('**Known Conflicted Files:**'), conflictedFiles.length > 0);
+            assert.match(prompt, /^3\. Run the repository's lint and type checks on the merged code, even when there were no conflict markers\./m);
+            assert.match(prompt, /scripts, Makefile, or contributing docs/);
+            assert.match(prompt, /Limit checks to changed files or affected projects only when this still catches cross-file errors/);
+            assert.match(prompt, /Fix only errors introduced by the merge or by combining the two branches/);
+            assert.match(prompt, /Rerun the affected checks after fixing those errors/);
+            assert.match(prompt, /Do not fix pre-existing problems/);
+            assert.match(prompt, /without installing or fetching dependencies, accessing the network, or using credentials/);
+            assert.match(prompt, /Any pre-existing problems and any check that could not run, with the reason/);
+            assert.match(prompt, /Keep edits limited to conflict resolution and fixes needed for merge-introduced lint or type errors/);
+            assert.doesNotMatch(prompt, /simply confirm the merge is clean/);
+        });
+    }
+
     test('instructs agent to preserve PR intent', () => {
         const prompt = buildConflictResolutionPrompt({
             pullRequestNumber: 10,

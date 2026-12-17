@@ -62,11 +62,15 @@ ${hasKnownConflicts ? `**Known Conflicted Files:**\n${fileList}\n` : ''}
    - Preserve the intent of the PR changes while incorporating updates from \`${baseBranch}\`.
    - If both sides modified the same logic, prefer the PR's intent but ensure compatibility.
    - Remove ALL conflict markers after resolving.
-3. Verify the code is syntactically correct after resolution.
+3. Run the repository's lint and type checks on the merged code, even when there were no conflict markers.
+   - Find the normal check commands in the repository's scripts, Makefile, or contributing docs. Inspect and run only safe local checks in the existing sandbox, without installing or fetching dependencies, accessing the network, or using credentials.
+   - Limit checks to changed files or affected projects only when this still catches cross-file errors. Otherwise run the normal project check.
+   - Fix only errors introduced by the merge or by combining the two branches. Rerun the affected checks after fixing those errors.
+   - Do not fix pre-existing problems or weaken checks to make them pass. If you cannot establish that a failure was introduced by the merge, report the uncertainty.
 4. **IMPORTANT:** Provide a detailed summary that includes:
-   - What each conflict was about (e.g., "Both branches modified the user validation logic")
-   - How you resolved it (e.g., "Combined both changes by keeping the new validation from main while preserving the error messages from the PR")
-   - Why you chose this resolution approach
+   - What conflicted and how and why you resolved it, or that no conflicts were found.
+   - Which lint and type checks you ran, their scope, and whether they passed.
+   - Any pre-existing problems and any check that could not run, with the reason. Report unresolved failures; do not treat an unavailable check as a pass.
 
 **CRITICAL INSTRUCTIONS:**
 - Work in /home/node/workspace, the writable repository mount inside your container. Use this directory for all file edits and verification commands.
@@ -75,8 +79,7 @@ ${hasKnownConflicts ? `**Known Conflicted Files:**\n${fileList}\n` : ''}
 - Do not inspect or repair .git permissions. In your final response, do not mention that changes are uncommitted or that you did not create a commit; ProPR creates and reports the commit after you finish.
 - DO NOT create a new pull request.
 - The repository is ${repoOwner}/${repoName}.
-- Focus ONLY on finding and resolving merge conflicts. Do not make unrelated changes.
-- If no conflict markers are found, simply confirm the merge is clean.`;
+- Keep edits limited to conflict resolution and fixes needed for merge-introduced lint or type errors. Do not make unrelated changes.`;
 }
 
 /**
