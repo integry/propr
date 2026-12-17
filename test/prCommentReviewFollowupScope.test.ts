@@ -6,6 +6,7 @@
  * persistence are stubbed.
  */
 import assert from 'node:assert/strict';
+import { createReviewTaskStateFixture } from './fixtures/reviewTaskState.js';
 import { after, mock, test } from 'node:test';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -117,7 +118,7 @@ test('a one-click review prompt amends the original objective with the completed
         context: { pullRequestNumber: 15, repoOwner: 'propr-ultrafix', repoName: 'propr-desktop-acceptance-20260909',
             correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: 'review-task', redisClient: {},
-        stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
+        stateManager: createReviewTaskStateFixture('review-task'),
         state: {},
         validatePRAndComments: async () => ({
             skip: false, prData, llm: null,

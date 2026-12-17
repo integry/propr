@@ -8,7 +8,6 @@
 import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
-import { redactSecrets } from '../packages/core/src/utils/secretRedaction.js';
 
 await mock.module('@propr/core', {
     namedExports: {
@@ -21,7 +20,6 @@ await mock.module('@propr/core', {
         getNonBlockingChecksForRepository: mock.fn(async () => []),
         isNonBlockingCheck: mock.fn(() => false),
         getModelName: (model: string) => model,
-        redactSecrets,
     },
 });
 await mock.module('../src/jobs/prCommentJobHelpers.js', {

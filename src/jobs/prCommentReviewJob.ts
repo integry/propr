@@ -15,7 +15,7 @@ import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitT
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
 import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
-import { getNextAuthenticatedReviewRecordNumbers, sanitizedReviewFailureDetail } from './reviewCommentFormatter.js';
+import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
 import { checkQueuedSubscriptionUsage } from './subscriptionUsageDeferral.js';
 import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
 import { recordReviewMetrics } from './reviewResultMetrics.js';
@@ -147,7 +147,7 @@ async function handleUltrafixContinuation(
         correlatedLogger.error({ error: (contErr as Error).message, pullRequestNumber }, `Ultrafix loop continuation failed after ${action}`);
         const state = await loadUltrafixState(redisClient, repoOwner, repoName, pullRequestNumber).catch(() => null);
         await patchUltrafixContinuationMeta(stateManager, { taskId, state: params.terminalState }, buildContinuationMeta({
-            continued: false, reason: sanitizedReviewFailureDetail((contErr as Error).message) ?? 'Review continuation failed', outcome: 'failed', cycleCount: state?.cycleCount,
+            continued: false, reason: 'Ultrafix review continuation failed', outcome: 'failed', cycleCount: state?.cycleCount,
             goal: state?.goal, maxCycles: state?.maxCycles,
         }, job.data.ultrafixMeta), correlatedLogger);
     }
@@ -446,7 +446,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext, redis: redisClient }, { logger: correlatedLogger });
 
     const { result, terminalState } = await settleReviewTask({ taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta });
-    if (result.status === 'cancelled') return result;
+    if (!terminalState) return result;
     correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
     const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);
     await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,

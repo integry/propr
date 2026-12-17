@@ -2,7 +2,6 @@ import { test, mock, describe, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import { sanitizeAgentReport } from '../packages/core/src/agents/agentReportSanitizer.js';
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
-import { redactSecrets } from '../packages/core/src/utils/secretRedaction.js';
 
 // --- Mock Setup ---
 
@@ -269,7 +268,6 @@ await mock.module('@propr/core', {
         issueQueue: { add: mockQueueAdd },
         getDefaultModel: mock.fn(() => 'claude-sonnet-4-20250514'),
         getModelName: mock.fn((model: string) => model),
-        redactSecrets,
         NoDefaultModelConfiguredError: class NoDefaultModelConfiguredError extends Error { name = 'NoDefaultModelConfiguredError'; },
         loadSettings: mock.fn(async () => mockSettings),
         loadSummarizationSettings: mock.fn(async () => ({ agent_alias: '' })),

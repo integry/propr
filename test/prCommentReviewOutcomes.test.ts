@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, mock, test } from 'node:test';
-import type { UpdateMetadata } from '@propr/core';
+import type { TaskState, TaskStateData, TaskStateExpectation, UpdateMetadata } from '@propr/core';
 import type { ExecuteReviewParams, ReviewResult } from '../src/jobs/prCommentReviewJob.js';
 import { buildWorkEvidenceMarker } from '../src/shared/workEvidenceMarker.js';
 
@@ -103,26 +103,45 @@ const bad = (model: string, error: string, id?: number): ReviewResult => ({
     analysisResult: { success: false, modelUsed: model, response: '', executionTimeMs: 0, error },
 });
 
-async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; cancelledAtWrite?: boolean; skipped?: boolean } = {}) {
+type TerminalWinner = 'completed' | 'failed' | 'cancelled' | 'missing' | 'changed';
+
+async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; winner?: TerminalWinner; skipped?: boolean; partialPublication?: boolean } = {}) {
     reviewResults = results;
     patched.length = scoreRows.length = verdicts.length = continuations.length = 0;
-    const states: Array<{ state: string; metadata: UpdateMetadata }> = [];
+    const states: Array<{ state: TaskState; metadata: UpdateMetadata }> = [];
     const historyPatches: Array<{ state: string; metadata: Record<string, unknown> }> = [];
-    let currentTask: { state: string; terminalReason?: string } | null = options.cancelled
-        ? { state: 'cancelled', terminalReason: 'cancelled_by_user' } : null;
+    const task = (state: TaskState, version = 1): TaskStateData => ({
+        taskId: 'review-task', issueRef: { number: 42, repoOwner: 'acme', repoName: 'widgets' }, correlationId: 'review',
+        createdAt: '2026-12-17T09:00:00Z', updatedAt: '2026-12-17T09:00:00Z', version, attempts: 0, history: [], state,
+        ...(state === 'cancelled' && { terminalReason: 'cancelled_by_user' }),
+    });
+    let currentTask: TaskStateData | null = task(options.cancelled ? 'cancelled' : 'processing');
+    const applyDisposition = (winner: TerminalWinner) => {
+        currentTask = winner === 'missing' ? null : task(winner === 'changed' ? 'processing' : winner, 2);
+    };
+    const recordState = async (state: TaskState, metadata: UpdateMetadata) => {
+        states.push({ state, metadata });
+        currentTask = task(state, (currentTask?.version ?? 0) + 1);
+        if (state !== 'processing') await core.db('task_history').insert({
+            task_id: 'review-task', state, timestamp: '2026-12-17T10:00:00Z', metadata: JSON.stringify(metadata.historyMetadata),
+        });
+        return currentTask;
+    };
     const result = await executeReviewProcessing({
         job: { id: 'job', data: { commandMode: 'review', ...(options.ultrafix && { ultrafixMeta: { goal: 8, maxCycles: 5, workEpoch: 1 } }) } },
         context: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 42, correlationId: 'review', correlatedLogger: { info() {}, warn() {}, error() {}, debug() {} } },
         taskId: 'review-task', llm: null, redisClient: { get: async () => null }, state: {},
         stateManager: {
-            updateTaskState: async (_id: string, state: string, metadata: UpdateMetadata) => {
-                states.push({ state, metadata });
-                if (options.cancelledAtWrite && state !== 'processing') return { state: 'cancelled', terminalReason: 'cancelled_by_user' };
-                if (!options.cancelled) currentTask = { state };
-                if (state !== 'processing') await core.db('task_history').insert({
-                    task_id: 'review-task', state, timestamp: '2026-12-17T10:00:00Z', metadata: JSON.stringify(metadata.historyMetadata),
-                });
-                return currentTask;
+            updateTaskState: async (_id: string, state: TaskState, metadata: UpdateMetadata) => {
+                if (options.winner && state !== 'processing') { applyDisposition(options.winner); return currentTask; }
+                return options.cancelled ? currentTask : recordState(state, metadata);
+            },
+            updateTaskStateIfCurrentDetailed: async (_id: string, expected: TaskStateExpectation, state: TaskState, metadata: UpdateMetadata) => {
+                assert.deepEqual(expected, core.taskStateExpectation(currentTask!));
+                // Lost compare-and-set: a different transition won before this job wrote.
+                if (options.winner) { applyDisposition(options.winner); return null; }
+                const next = await recordState(state, metadata);
+                return { state: next, publication: { historyPersisted: !options.partialPublication, eventPublished: true, errors: [] } };
             },
             updateHistoryMetadata: async (_id: string, state: string, metadata: Record<string, unknown>) => historyPatches.push({ state, metadata }),
             getTaskState: async () => currentTask,
@@ -142,7 +161,7 @@ test('all failed reviewers fail the job and task, preserving failure evidence, n
     assert.equal(result.reviewsPosted, 0);
     assert.equal(result.reviewsFailed, 2);
     assert.equal(terminal?.state, 'failed');
-    assert.match(terminal!.metadata.reason!, /0 of 2 reviews posted; claude:claude-opus-5-5 failed: Runner declined the review/);
+    assert.match(terminal!.metadata.reason!, /0 of 2 reviews posted; claude:claude-opus-5-5 failed: Runner refused the request/);
     assert.match(terminal!.metadata.reason!, /claude:claude-sonnet-5 failed: The review timed out/);
     assert.equal(terminal!.metadata.error?.message, terminal!.metadata.reason);
     assert.equal(result.reason, terminal!.metadata.reason);
@@ -219,7 +238,49 @@ test('empty, skipped, and cancelled jobs never turn into provider failure', asyn
 });
 
 test('cancellation winning the final state update still wins the result and skips continuation', async () => {
-    const { result } = await run([bad('claude-opus-5-5', 'Review interrupted')], { ultrafix: true, cancelledAtWrite: true });
+    const { result } = await run([bad('claude-opus-5-5', 'Review interrupted')], { ultrafix: true, winner: 'cancelled' });
     assert.deepEqual(result, { status: 'cancelled', reason: 'cancelled_by_user' });
     assert.equal(continuations.length, 0);
+});
+
+for (const winner of ['completed', 'failed', 'missing', 'changed'] as const) {
+    test(`a ${winner} terminal-write disposition never records a conflicting result or continues Ultrafix`, async () => {
+        const results = winner === 'failed' ? [good('gpt-6-astra', 300)] : [bad('claude-opus-5-5', 'Runner refused the request')];
+        const { result, terminal, historyPatches } = await run(results, { ultrafix: true, winner });
+        assert.equal(result.status, winner === 'completed' ? 'complete' : 'failed');
+        assert.match(result.reason ?? '', winner === 'completed' || winner === 'failed'
+            ? /Review task was already (?:completed|failed)/ : /Could not confirm the review task state/);
+        assert.equal(result.reviewsPosted, undefined);
+        assert.equal(result.reviewsFailed, undefined);
+        assert.equal(terminal, undefined);
+        assert.equal(historyPatches.filter(patch => patch.state !== 'processing').length, 0);
+        assert.equal(continuations.length, 0);
+    });
+}
+
+test('partial publication of an applied terminal state never continues Ultrafix', async () => {
+    const { result, terminal, historyPatches } = await run([good('gpt-6-astra', 300)], { ultrafix: true, partialPublication: true });
+    assert.equal(result.status, 'complete');
+    assert.equal(terminal?.state, 'completed');
+    assert.match(result.reason ?? '', /history or notification publication was incomplete/);
+    assert.equal(historyPatches.filter(patch => patch.state !== 'processing').length, 0);
+    assert.equal(continuations.length, 0);
+});
+
+test('opaque reviewer diagnostics never enter task history, the job receipt, or the public error comment', async () => {
+    const basic = Buffer.from('dummy-user:dummy-password').toString('base64');
+    const bearer = 'unclassified-opaque-value';
+    const apiKey = 'dummy-inline-key';
+    const raw = 'arbitrary opaque diagnostic fixture';
+    const errors = [
+        `Runner refused the request: Authorization: Basic ${basic}`,
+        `API Error: HTTP 401 Authorization: Bearer ${bearer}`,
+        `Provider refused: API_KEY=${apiKey}`,
+        raw,
+    ];
+    const { result, terminal } = await run(errors.map((error, index) => bad(`fixture-model-${index}`, error)));
+    const outputs = JSON.stringify({ result, terminal, publicComments: errors.map(error => buildReviewErrorComment('Claude', 'fixture', error)), patched });
+    for (const secret of [basic, bearer, apiKey, raw]) assert.ok(!outputs.includes(secret), 'opaque diagnostic escaped');
+    assert.match(terminal!.metadata.reason!, /claude:fixture-model-0 failed: Runner refused the request/);
+    assert.match(terminal!.metadata.reason!, /claude:fixture-model-1 failed: API Error: HTTP 401/);
 });

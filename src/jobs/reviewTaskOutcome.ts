@@ -1,24 +1,40 @@
-import { TaskStates, type WorkerStateManager } from '@propr/core';
+import { TaskStates, taskStateExpectation, type TaskStateData, type WorkerStateManager } from '@propr/core';
 import type { JobResult, ReviewResult } from './prCommentReviewJob.js';
 import { isPostedReview } from './reviewCompletionComment.js';
-import { sanitizedReviewFailureDetail } from './reviewCommentFormatter.js';
+import { reviewFailureDetail } from './reviewCommentFormatter.js';
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
+
+type ReviewTerminalState = typeof TaskStates.COMPLETED | typeof TaskStates.FAILED;
+const TERMINAL_STATES = new Set<TaskStateData['state']>([TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED]);
+
+function observedReviewJobResult(current: TaskStateData | null, pullRequestNumber: number): JobResult {
+    switch (current?.state) {
+        case TaskStates.CANCELLED: return { status: 'cancelled', reason: current.terminalReason };
+        case TaskStates.COMPLETED: return { status: 'complete', reason: 'Review task was already completed', pullRequestNumber };
+        case TaskStates.FAILED: return { status: 'failed', reason: 'Review task was already failed', pullRequestNumber };
+        default: return { status: 'failed', reason: 'Could not confirm the review task state', pullRequestNumber };
+    }
+}
 
 /** Task state and notifications describe published work; provider evidence uses the original results. */
 export async function settleReviewTask(params: {
     taskId: string;
-    stateManager: Pick<WorkerStateManager, 'updateTaskState'>;
+    stateManager: Pick<WorkerStateManager, 'getTaskState' | 'updateTaskStateIfCurrentDetailed'>;
     pullRequestNumber: number;
     reviewResults: readonly ReviewResult[];
     ultrafixHistoryMeta?: Record<string, unknown>;
-}): Promise<{ result: JobResult; terminalState: typeof TaskStates.COMPLETED | typeof TaskStates.FAILED }> {
+}): Promise<{ result: JobResult; terminalState?: ReviewTerminalState }> {
     const { taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta } = params;
+    const current = await stateManager.getTaskState(taskId);
+    if (!current || TERMINAL_STATES.has(current.state)) {
+        return { result: observedReviewJobResult(current, pullRequestNumber) };
+    }
     const failures: string[] = [];
     const reviewHistory = reviewResults.map(result => {
         const { assignment: { agentAlias, model, label }, commentId, commentUrl } = result;
         const success = isPostedReview(result);
-        const error = success ? undefined : sanitizedReviewFailureDetail(result.error)
-            ?? sanitizedReviewFailureDetail(result.analysisResult.error)
+        const error = success ? undefined : reviewFailureDetail(result.error)
+            ?? reviewFailureDetail(result.analysisResult.error)
             ?? (result.analysisResult.success ? 'The review output could not be published.' : 'The provider call failed without an error message.');
         if (error) failures.push(`${agentAlias}:${model} failed: ${error}`);
         return { model, label, success, commentId, commentUrl, error };
@@ -33,7 +49,7 @@ export async function settleReviewTask(params: {
     const notificationResults = reviewResults.map((result, index) => ({
         ...result, analysisResult: { ...result.analysisResult, success: reviewHistory[index].success },
     }));
-    const updated = await stateManager.updateTaskState(taskId, terminalState, {
+    const updated = await stateManager.updateTaskStateIfCurrentDetailed(taskId, taskStateExpectation(current), terminalState, {
         reason,
         ...(allFailed && { error: { message: reason } }),
         historyMetadata: {
@@ -44,8 +60,14 @@ export async function settleReviewTask(params: {
             ...ultrafixHistoryMeta,
         },
     });
-    const result = updated?.state === TaskStates.CANCELLED
-        ? { status: 'cancelled', reason: updated.terminalReason }
-        : { status: allFailed ? 'failed' : 'complete', ...(allFailed && { reason }), pullRequestNumber, reviewsPosted, reviewsFailed };
+    if (updated?.state?.state !== terminalState) {
+        return { result: observedReviewJobResult(updated?.state ?? await stateManager.getTaskState(taskId), pullRequestNumber) };
+    }
+    const result: JobResult = { status: allFailed ? 'failed' : 'complete', ...(allFailed && { reason }), pullRequestNumber, reviewsPosted, reviewsFailed };
+    if (!updated.publication?.historyPersisted || !updated.publication.eventPublished) {
+        const detail = 'Review state was saved, but history or notification publication was incomplete';
+        return { result: { ...result, reason: result.reason ? `${result.reason}; ${detail}` : detail } };
+    }
+    // Only the writer that published this exact terminal transition may continue Ultrafix.
     return { result, terminalState };
 }

@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { redactSecrets } from '../packages/core/src/utils/secretRedaction.js';
 
 await mock.module('@propr/core', {
     namedExports: {
         getModelName: (value: string) => value,
-        redactSecrets,
         getProcessedReviewCommentsKey: () => 'processed-review-comments',
     },
 });

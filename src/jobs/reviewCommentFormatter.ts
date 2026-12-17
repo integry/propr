@@ -11,9 +11,9 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  *     implementation-completion comments.
  */
 
-import { getModelName, redactSecrets, type AnalysisResult } from '@propr/core';
+import { getModelName, type AnalysisResult } from '@propr/core';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
-import { sanitizeErrorMessage } from './errorSanitizer.js';
+import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
 import {
@@ -404,18 +404,25 @@ export function describeInvalidReviewOutput(response: string): string {
     return `The review output could not be parsed, so it is not shown.${reason}`;
 }
 
-/** A bounded, redacted diagnostic shared by the public comment and task history. */
-export function sanitizedReviewFailureDetail(errorMessage: string | undefined): string | undefined {
-    const text = errorMessage?.trim();
-    if (!text) return undefined;
-    const detail = sanitizeErrorMessage(redactSecrets(text), 300).split(/\r?\n/).map(line => line.trim()).find(Boolean);
-    return detail && !/^unknown error\.?$/i.test(detail) ? detail : undefined;
+/** Classify untrusted provider diagnostics without copying their text into user-visible metadata. */
+export function reviewFailureDetail(errorMessage: string | undefined): string | undefined {
+    const text = errorMessage?.slice(0, 2000).trim();
+    if (!text || /^unknown error\.?$/i.test(text)) return undefined;
+    if (isClaudeLoginExpiredFailure(text)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
+    const status = /\b(?:HTTP|API Error:)\s*(?:HTTP\s+)?([45]\d{2})\b/i.exec(stripUpstreamPageTitles(text))?.[1];
+    if (status) return `API Error: HTTP ${status}`;
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return 'The review timed out';
+    if (/\brunner\b.{0,80}\b(?:refus|declin|unavailab|does not support)/i.test(text)) return 'Runner refused the request';
+    if (/\brate[- ]limit|\bquota\b/i.test(text)) return 'The reviewer reached a usage limit';
+    if (/\b(?:failed to route|no agent|agent not found|model unavailable|model not found)\b/i.test(text)) return 'The reviewer or model is unavailable';
+    if (/\b(?:not authenticated|authentication failed|invalid credentials|unauthorized)\b/i.test(text)) return 'The reviewer could not authenticate';
+    return 'The reviewer reported an error; see task logs for details';
 }
 
 /** One sentence saying why a reviewer call failed; never empty. */
 export function describeReviewFailure(errorMessage: string | undefined): string {
     if (isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
-    const detail = sanitizedReviewFailureDetail(errorMessage);
+    const detail = reviewFailureDetail(errorMessage);
     if (!detail) return 'The provider call failed without an error message.';
     return `The provider call failed: ${/[.!?…]$/.test(detail) ? detail : `${detail}.`}`;
 }
