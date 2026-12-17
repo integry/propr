@@ -1,8 +1,18 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 const PREFIX = 'propr-a21b1d274add47ba-';
+
+/** The Sprites version radio; its accessible name starts with its label. */
+function versionRadio(versions: Locator, version: 1 | 2) {
+  return versions.getByRole('radio', { name: new RegExp(`^Sprites ${version}(?!\\d)`) });
+}
+
+/** The radio for the version the instance currently uses, which carries the "in use" mark. */
+function inUseRadio(versions: Locator, version: 1 | 2) {
+  return versions.getByRole('radio', { name: new RegExp(`^Sprites ${version}\\s*in use`) });
+}
 
 async function mockApi(page: Page, { versionUnavailable = false } = {}) {
   const removals: unknown[] = [];
@@ -107,25 +117,28 @@ test('Settings → Agent runtime saves the Sprites version without removing Spri
   await page.goto('/settings?tab=maintenance');
   await page.getByPlaceholder('Search settings...').fill('sprites version');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
-  const select = section.getByRole('combobox', { name: 'Sprites version' });
+  const versions = section.getByRole('group', { name: 'Sprites version' });
   const save = section.getByRole('button', { name: 'Save version' });
-  await expect(select).toHaveValue('1');
+  await expect(versionRadio(versions, 1)).toBeChecked();
+  await expect(inUseRadio(versions, 1)).toHaveCount(1);
   await expect(save).toBeDisabled();
-  await select.selectOption('2');
-  await expect(section.getByText(/Currently using Sprites 1.*Fly organization/)).toBeVisible();
+  await expect(versions.getByText(/as your Fly organization’s default says/)).toBeVisible();
+  await versionRadio(versions, 2).check();
+  await expect(inUseRadio(versions, 1)).toHaveCount(1);
   await save.click();
   await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
   await page.reload();
   await page.getByPlaceholder('Search settings...').fill('sprites version');
-  await expect(select).toHaveValue('2');
+  await expect(versionRadio(versions, 2)).toBeChecked();
+  await expect(inUseRadio(versions, 2)).toHaveCount(1);
   await expect(save).toBeDisabled();
-  await select.selectOption('1');
+  await versionRadio(versions, 1).check();
   await save.click();
   await expect(section.getByText('Sprites 1 saved for new runs and logins.')).toBeVisible();
   await section.getByRole('button', { name: 'Refresh' }).click();
   await expect(section.getByText('Sprites 1 saved for new runs and logins.')).toHaveCount(0);
-  await expect(select).toHaveCount(1);
-  await expect(select).toHaveValue('1');
+  await expect(versions.getByRole('radio')).toHaveCount(2);
+  await expect(versionRadio(versions, 1)).toBeChecked();
   await expect(section.getByRole('spinbutton', { name: 'Task pool size' })).toHaveValue('2');
   expect(removals).toEqual([]);
 });
@@ -136,8 +149,8 @@ test('An unreadable Sprites version does not hide inventory or suggest a default
   await page.getByPlaceholder('Search settings...').fill('sprites version');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
   await expect(section.getByRole('alert')).toHaveText('Could not read the Sprites version. Refresh to try again.');
-  await expect(section.getByRole('combobox', { name: 'Sprites version' })).toHaveCount(0);
-  await expect(section.getByText(/Currently using Sprites/)).toHaveCount(0);
+  await expect(section.getByRole('group', { name: 'Sprites version' })).toHaveCount(0);
+  await expect(section.getByRole('radio')).toHaveCount(0);
   await expect(section.getByText(`${PREFIX}7f3c9e2a`)).toBeVisible();
   await section.getByRole('button', { name: 'Remove all Sprites of this instance' }).click();
   await expect(page.getByRole('dialog', { name: 'Remove 1 Sprite?' })).toBeVisible();
@@ -155,17 +168,18 @@ test('A failed Sprites version save keeps the draft for retry without changing t
   await page.goto('/settings?tab=maintenance');
   await page.getByPlaceholder('Search settings...').fill('sprites version');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
-  const select = section.getByRole('combobox', { name: 'Sprites version' });
+  const versions = section.getByRole('group', { name: 'Sprites version' });
   const save = section.getByRole('button', { name: 'Save version' });
-  await select.selectOption('2');
+  await versionRadio(versions, 2).check();
   await save.click();
   await expect(section.getByRole('alert')).toHaveText(error);
-  await expect(section.getByText(/Currently using Sprites 1/)).toBeVisible();
-  await expect(select).toHaveValue('2');
+  await expect(inUseRadio(versions, 1)).toHaveCount(1);
+  await expect(versionRadio(versions, 2)).toBeChecked();
   await expect(save).toBeEnabled();
   await save.click();
   await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
-  await expect(section.getByText(/Currently using Sprites 2/)).toBeVisible();
+  await expect(inUseRadio(versions, 2)).toHaveCount(1);
+  await expect(inUseRadio(versions, 1)).toHaveCount(0);
   await expect(section.getByRole('alert')).toHaveCount(0);
   await expect(save).toBeDisabled();
   expect(removals).toEqual([]);
