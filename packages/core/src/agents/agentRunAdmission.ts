@@ -309,9 +309,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         return true;
     };
     /** This holder's own execution: through its runner, unless the caller confirms it. */
-    const removeOwn = async () => {
-        if (id && !callerRemoves) await hooks.remove(id);
-    };
+    const removeOwn = async () => { if (id && !callerRemoves) await hooks.remove(id); };
     // The last nested execution of a finished (draining) parent also hands the
     // parent's slot back: the reply names it, and it is removed and released here.
     const release = async (owner: string, removalConfirmed = true) => {
