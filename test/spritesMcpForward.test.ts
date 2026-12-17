@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
 import { after, before, test } from 'node:test';
@@ -337,6 +337,33 @@ test('the forward carries MCP JSON and streamed SSE responses to the internal AP
     } finally { await forward.close(); }
     assert.equal(fake.stops, 1);
     assert.deepEqual(sprite.events, ['forward-start', 'forward-stop']);
+});
+
+test('Sprites 2 carries private MCP over binary exec, reconnects and closes without proxyPort', { timeout: 15_000 }, async () => {
+    const { sprite, sshd: fake } = forwardSprite();
+    const closed: Promise<void>[] = [];
+    Object.assign(sprite, {
+        spawn(cmd: string, args: string[], options: { tty: boolean }) {
+            assert.equal(cmd, '/usr/bin/python3');
+            assert.equal(options.tty, false);
+            assert.ok(args[2].includes(`('127.0.0.1', ${SPRITES_MCP_SSHD_PORT})`));
+            // Exercise the real bridge, changing only the port of the test sshd.
+            const child = spawn('python3', [...args.slice(0, 2), args[2].replace(String(SPRITES_MCP_SSHD_PORT), String(fake.sshdPort))]);
+            closed.push(new Promise(resolve => child.once('close', () => resolve())));
+            return Object.assign(child, { close: () => child.kill() });
+        },
+    });
+    const forward = await SpritesMcpForward.start({ sprite: sprite as never, version: 2, target: target(),
+        signal: AbortSignal.timeout(10_000), onLost: () => assert.fail('lost') });
+    try {
+        assert.equal((await mcpCall(await fake.listenPort!)).status, 200);
+        fake.drop();
+        await until(() => forward.connections === 2);
+        assert.equal((await mcpCall(await fake.listenPort!)).status, 200);
+        assert.equal(fake.proxies, 0);
+    } finally { await forward.close(); }
+    await Promise.all(closed);
+    assert.equal(fake.stops, 1);
 });
 
 test('each forward uses its own client and host keys, and an impostor sshd is refused', async () => {

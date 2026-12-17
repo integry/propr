@@ -1,4 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { openExecBridge } from './spritesExecBridge.js';
+import { privateDirectoryV2 } from './spritesV2.js';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,12 +24,13 @@ export class SpritesMcpForwardError extends Error {
     }
 }
 
-type ForwardSprite = Pick<Sprite, 'name' | 'execFile' | 'filesystem' | 'proxyPort'>;
+type ForwardSprite = Pick<Sprite, 'name' | 'execFile' | 'filesystem' | 'proxyPort'> & Partial<Pick<Sprite, 'spawn'>>;
 /** The part of a Sprites `ProxySession` the forward uses. */
 export interface SpritesMcpProxy { localAddr(): string | null; close(): void; on(event: 'error', listener: (error: unknown) => void): unknown }
 
 export interface SpritesMcpForwardOptions {
     sprite: ForwardSprite;
+    version?: 1 | 2;
     target: SpritesMcpForwardTarget;
     signal: AbortSignal;
     /** Called once when the forward is gone for good (reconnects exhausted). */
@@ -157,7 +160,8 @@ export class SpritesMcpForward {
         const fs = sprite.filesystem();
         // The inbox is private to the Sprite's filesystem user; the root helper moves the files out of it.
         const dir = `/opt/propr/inbox/mcp-forward-${randomUUID()}`;
-        await fs.mkdir(dir, { mode: 0o700 });
+        if (this.options.version === 2) await privateDirectoryV2(sprite, dir, this.signal);
+        else await fs.mkdir(dir, { mode: 0o700 });
         await fs.writeFile(`${dir}/host_key`, this.hostKey.private, { mode: 0o600 });
         await fs.writeFile(`${dir}/authorized_keys`, spritesMcpAuthorizedKey(this.clientKey.public), { mode: 0o600 });
         await fs.writeFile(`${dir}/sshd_config`, spritesMcpSshdConfig(SPRITES_MCP_FORWARD_RUN_DIR), { mode: 0o600 });
@@ -182,7 +186,8 @@ export class SpritesMcpForward {
     }
 
     private async connectOnce() {
-        const proxy = await this.openProxy();
+        const proxy = this.options.version === 2 ? undefined : await this.openProxy();
+        let bridge: Awaited<ReturnType<typeof openExecBridge>> | undefined;
         const client = new ssh2.Client();
         const abort = () => client.end();
         let fail!: (error: unknown) => void;
@@ -198,7 +203,8 @@ export class SpritesMcpForward {
         client.on('tcp connection', (_info, accept, reject) => this.relay(accept, reject));
         this.signal.addEventListener('abort', abort, { once: true });
         try {
-            const sock = await (this.options.connectProxy ?? connectProxy)(proxyPort(proxy));
+            const sock = proxy ? await (this.options.connectProxy ?? connectProxy)(proxyPort(proxy))
+                : (bridge = await openExecBridge(this.options.sprite, this.signal));
             // close() may have run while the socket was opening: its abort found no connection to end.
             if (this.signal.aborted) {
                 sock.destroy();
@@ -218,6 +224,7 @@ export class SpritesMcpForward {
             client.off('close', closedEarly);
             client.on('error', () => {});
             client.end();
+            bridge?.destroy();
             throw error;
         } finally {
             client.off('error', fail);
@@ -227,6 +234,7 @@ export class SpritesMcpForward {
         client.off('close', closedEarly);
         client.once('close', () => {
             this.signal.removeEventListener('abort', abort);
+            bridge?.destroy();
             this.dropped(client);
         });
         this.client = client;

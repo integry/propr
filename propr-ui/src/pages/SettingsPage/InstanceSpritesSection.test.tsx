@@ -6,7 +6,7 @@ import InstanceSpritesSection from './InstanceSpritesSection';
 import * as api from '../../api/instanceSpritesApi';
 import { agentRuntimeSections } from './settingsDataSections';
 
-vi.mock('../../api/instanceSpritesApi', () => ({ getInstanceSprites: vi.fn(), removeInstanceSprites: vi.fn() }));
+vi.mock('../../api/instanceSpritesApi', () => ({ getInstanceSprites: vi.fn(), removeInstanceSprites: vi.fn(), updateSpriteVersion: vi.fn(), updateSpriteCapacity: vi.fn() }));
 
 const PREFIX = 'propr-a21b1d274add47ba-';
 const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_runtime'] } as CurrentUser;
@@ -76,6 +76,27 @@ describe('agent runtime Sprites cleanup', () => {
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Remove 2 Sprites' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('confirm again');
     await waitFor(() => expect(api.getInstanceSprites).toHaveBeenCalledTimes(2));
+  });
+
+  it('offers the two Sprites versions as radio buttons that say when to pick each, and saves a change', async () => {
+    vi.mocked(api.getInstanceSprites).mockResolvedValue({ ...listed, version: 1 });
+    vi.mocked(api.updateSpriteVersion).mockResolvedValue({ version: 2 });
+    render(view());
+    const group = await screen.findByRole('group', { name: 'Sprites version' });
+    expect(group).toHaveAccessibleDescription(/Pick the same version here/);
+    const v1 = within(group).getByRole('radio', { name: /Sprites 1/ });
+    const v2 = within(group).getByRole('radio', { name: /Sprites 2/ });
+    expect(v1).toBeChecked();
+    expect(within(group).getByText('in use').closest('label')).toBe(v1.closest('label'));
+    expect(within(group).getByText(/still creates new Sprites on Sprites 1/)).toBeInTheDocument();
+    expect(within(group).getByText(/creates new Sprites on Sprites 2/)).toBeInTheDocument();
+    const save = within(group).getByRole('button', { name: 'Save version' });
+    expect(save).toBeDisabled();
+    fireEvent.click(v2);
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(api.updateSpriteVersion).toHaveBeenCalledWith(2));
+    expect(await screen.findByText('Sprites 2 saved for new runs and logins.')).toBeInTheDocument();
   });
 
   it('explains when no Sprites token is configured', async () => {

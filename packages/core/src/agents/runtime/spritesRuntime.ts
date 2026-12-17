@@ -10,6 +10,7 @@ import { currentNetworkEgressDiagnostics } from '../../network/egressExecution.j
 import { WORKSPACE_TRANSPORT_RESULT_DIR } from '../../git/workspaceTransportScript.js';
 import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal } from './sprites/spritesCliVersions.js';
+import { readResultV2 } from './sprites/spritesV2.js';
 import { execute } from './sprites/spritesExecution.js';
 import { AgentRunInterruptedBeforeStartError } from './remoteRunStop.js';
 import { applySpriteNetworkPolicy, spriteNetworkPolicy, SPRITES_RESTRICTED_NETWORK_ENFORCEMENT } from './sprites/spritesNetwork.js';
@@ -213,7 +214,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             const launch = { spec, options, token, inputPath, skillFiles: extension?.skillFiles };
             const validated = validateSpriteRun(launch, envDefaults);
             const ready = await startupStep(signal, () => pool);
-            const { sprite, prepared, checkedOutAt, queueMs, provisioningMs, restoreMs, packageInstallMs, packageServerInstallMs } = await startupStep(signal, async () => {
+            const { sprite, version, prepared, checkedOutAt, queueMs, provisioningMs, restoreMs, packageInstallMs, packageServerInstallMs } = await startupStep(signal, async () => {
                 let waitIndex = -1;
                 const acquired = await ready.acquire(signal, { onWaiting(message) {
                     if (waitIndex < 0) waitIndex = diagnostics.length;
@@ -228,7 +229,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 try {
                     if (networkPolicy) {
                         await startupStep(AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
-                            () => applySpriteNetworkPolicy(acquired.sprite, networkPolicy));
+                            () => applySpriteNetworkPolicy(acquired.sprite, networkPolicy, acquired.version));
                         acquired.restricted = { policy: networkPolicy, run: spec.name, recordDiagnostic };
                     }
                     signal.throwIfAborted();
@@ -236,10 +237,14 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                     if (extension) await startupStep(signal, () => extension.beforeLaunch());
                     const payload = prepareSpriteRun(launch, validated, envDefaults);
                     prepared = payload;
+                    // The v2 file API creates root-owned parents. Make the exec cwd
+                    // as the SDK user first; the sudo launcher reads the root-owned input.
+                    if (acquired.version === 2) await startupStep(signal, () => acquired.sprite.execFile('mkdir',
+                        ['-m', '700', '--', spriteRunWorkdir(options.taskId)], { cwd: '/', signal, timeout: 30_000 }));
                     await startupStep(AbortSignal.any([signal, AbortSignal.timeout(60_000)]), () => payload.upload(acquired.sprite));
                     signal.throwIfAborted();
                     slot = acquired;
-                    return { sprite: acquired.sprite, prepared: payload, checkedOutAt, queueMs: acquired.queueMs, provisioningMs: acquired.provisioningMs, restoreMs: acquired.restoreMs,
+                    return { sprite: acquired.sprite, version: acquired.version, prepared: payload, checkedOutAt, queueMs: acquired.queueMs, provisioningMs: acquired.provisioningMs, restoreMs: acquired.restoreMs,
                         packageInstallMs: acquired.packageInstallMs, packageServerInstallMs: acquired.packageServerInstallMs };
                 } catch (error) {
                     // An interrupted policy change or upload can still write to the Sprite.
@@ -255,7 +260,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 if (forwardTarget) {
                     // Before the agent starts: its ProPR MCP or extension gateway config names the loopback listener.
                     const starting = import('./sprites/spritesMcpForward.js').then(({ SpritesMcpForward }) => SpritesMcpForward.start({
-                        sprite, target: forwardTarget, signal, run: spec.name,
+                        sprite, version, target: forwardTarget, signal, run: spec.name,
                         onLost: error => {
                             diagnostics.push(error.message);
                             announce(error.message);
@@ -266,7 +271,8 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                         void starting.then(late => late.close(), () => {});
                         throw error;
                     });
-                    const message = 'ProPR MCP transport: ssh-reverse-forward (per-run SSH reverse forward through the Sprites proxy)';
+                    const message = version === 2 ? 'ProPR MCP transport: ssh-reverse-forward (private Sprites 2 exec stream)'
+                        : 'ProPR MCP transport: ssh-reverse-forward (per-run SSH reverse forward through the Sprites proxy)';
                     diagnostics.push(message);
                     announce(message);
                     logger.info({ taskId: options.taskId, run: spec.name, sprite: sprite.name, mcpTransport: 'ssh-reverse-forward' }, message);
@@ -345,10 +351,11 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             readFile: async file => {
                 // Only admit reads once a successful run has armed its retention deadline.
                 if (spec.workspace.mode !== 'clone' || !slot || slot.lease?.aborted || released || !releaseTimer) return null;
-                const name = ['status', 'result.bundle'].find(n => file === WORKSPACE_TRANSPORT_RESULT_DIR + '/' + n);
+                const name = (['status', 'result.bundle'] as const).find(n => file === WORKSPACE_TRANSPORT_RESULT_DIR + '/' + n);
                 if (!name) return null;
-                const { sprite } = slot;
-                const read = startupStep(readDeadline.signal, () => sprite.filesystem().readFile('/opt/propr/result/' + name, null));
+                const { sprite, version } = slot;
+                const read = startupStep(readDeadline.signal, async () => version === 2
+                    ? readResultV2(sprite, name, readDeadline.signal) : sprite.filesystem().readFile('/opt/propr/result/' + name, null));
                 reads.add(read);
                 try {
                     const content = await read;

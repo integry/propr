@@ -27,6 +27,7 @@ import { detectDefaultBranch, getRepoConfigKey, listRepositoryBranchConfiguratio
 import { ensureSeedCommitIfEmpty } from './seedCommit.js';
 import { fetchLatestChanges, FetchLatestChangesOptions, FetchLatestChangesResult } from './fetchOperations.js';
 import { createHooklessGit } from './hooklessGit.js';
+export { cleanupClosedPullRequestBranch } from './closedPullRequestBranch.js';
 import { GitLockRetryOptions, isGitLockContentionError, withGitLockRetry } from './configLock.js';
 import {
     assertGitHubRepositoryUrl,
