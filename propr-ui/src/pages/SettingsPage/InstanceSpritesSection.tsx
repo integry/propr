@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import { getInstanceSprites, removeInstanceSprites, updateSpriteCapacity, type InstanceSprites, type SpriteCapacity } from '../../api/instanceSpritesApi';
+import { getInstanceSprites, removeInstanceSprites, updateSpriteVersion, updateSpriteCapacity, type InstanceSprites, type SpriteCapacity } from '../../api/instanceSpritesApi';
 import { AgentConfirmDialog } from '../../components/Agents/AgentConfirmDialog';
 import { useCurrentUser } from '../../contexts/AuthContext';
 import { SettingsSection, SettingsStatus, type SettingsStatusTone } from './SettingsLayout';
@@ -88,11 +88,55 @@ function SpriteCapacityForm({ capacity, onSave }: { capacity: SpriteCapacity; on
   );
 }
 
+/** The two Sprites versions, and when each is the right choice. */
+const SPRITE_VERSIONS: ReadonlyArray<{ value: 1 | 2; label: string; hint: string }> = [
+  { value: 1, label: 'Sprites 1', hint: 'Your Fly organization still creates new Sprites on Sprites 1. The default.' },
+  { value: 2, label: 'Sprites 2', hint: 'Your Fly organization creates new Sprites on Sprites 2 (switched in Fly). Larger result files, up to 256 MiB each.' },
+];
+
+function SpriteVersionForm({ version, disabled, saving, onSave }: {
+  version: 1 | 2; disabled: boolean; saving: boolean; onSave: (value: 1 | 2) => Promise<void>;
+}) {
+  const [draftVersion, setDraftVersion] = useState(version);
+  return (
+    <fieldset className="space-y-2" disabled={disabled} aria-describedby="sprites-version-note">
+      <legend className="font-medium text-slate-900">Sprites version</legend>
+      <p id="sprites-version-note" className="text-slate-600">
+        Fly creates new Sprites on Sprites 1 or Sprites 2, as your Fly organization’s default says. Pick the same version here:
+        ProPR talks to each one differently, and a run on the other version fails instead of starting.
+      </p>
+      <div className="space-y-2">
+        {SPRITE_VERSIONS.map(option => (
+          <label key={option.value} className="flex cursor-pointer items-start gap-2 rounded border border-slate-200 px-3 py-2 has-[:checked]:border-teal-600 has-[:checked]:bg-teal-50/40">
+            <input type="radio" name="sprites-version" value={option.value} checked={draftVersion === option.value}
+              onChange={() => setDraftVersion(option.value)} className="mt-1" />
+            <span>
+              <span className="font-medium text-slate-900">{option.label}</span>
+              {option.value === version && <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">in use</span>}
+              <span className="block text-slate-600">{option.hint}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" className={`${button} border-slate-300 text-slate-700 hover:bg-slate-50`}
+          disabled={draftVersion === version} onClick={() => void onSave(draftVersion)}>
+          {saving ? 'Saving…' : 'Save version'}
+        </button>
+        <span className="text-slate-500">
+          Applies to new runs and logins. Doesn’t change Fly’s default or move existing Sprites; active runs finish on their version.
+        </span>
+      </div>
+    </fieldset>
+  );
+}
+
 function InstanceSpritesControls() {
   const [sprites, setSprites] = useState<InstanceSprites | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [savingVersion, setSavingVersion] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [removing, setRemoving] = useState(false);
 
@@ -128,6 +172,21 @@ function InstanceSpritesControls() {
     }
   };
 
+  const saveVersion = async (draftVersion: 1 | 2) => {
+    setSavingVersion(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const { version } = await updateSpriteVersion(draftVersion);
+      setSprites(current => current && { ...current, version });
+      setMessage(`Sprites ${version} saved for new runs and logins.`);
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      setSavingVersion(false);
+    }
+  };
+
   const saveCapacity = async (size: number) => {
     setError(null);
     setMessage(null);
@@ -141,7 +200,8 @@ function InstanceSpritesControls() {
   };
 
   const state = headerState(sprites, error);
-  const canRemove = Boolean(sprites?.configured && sprites.count > 0 && sprites.busy === 0) && !removing && !loading;
+  const busy = loading || removing || savingVersion;
+  const { version, versionUnavailable, capacity } = sprites ?? {};
 
   return (
     <SettingsSection
@@ -150,17 +210,20 @@ function InstanceSpritesControls() {
       status={<SettingsStatus tone={state.tone} role="status">{state.label}</SettingsStatus>}
     >
       <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="instance-sprites">
-        {sprites?.capacity && <SpriteCapacityForm key={sprites.capacity.poolSize} capacity={sprites.capacity} onSave={saveCapacity} />}
+        {versionUnavailable
+          ? <p role="alert" className="text-red-700">Could not read the Sprites version. Refresh to try again.</p>
+          : version && <SpriteVersionForm key={`version-${version}`} version={version} disabled={busy} saving={savingVersion} onSave={saveVersion} />}
+        {capacity && <SpriteCapacityForm key={`capacity-${capacity.poolSize}`} capacity={capacity} onSave={saveCapacity} />}
         {sprites && <SpritesDetails sprites={sprites} />}
         {error && <p role="alert" className="text-red-700">{error}</p>}
         {message && <p role="status" className="text-emerald-700">{message}</p>}
         <div className="flex flex-wrap items-center gap-3">
           {sprites?.configured && sprites.count > 0 && (
-            <button type="button" className={`${button} border-red-300 text-red-700 hover:bg-red-50`} disabled={!canRemove} onClick={() => setConfirming(true)}>
+            <button type="button" className={`${button} border-red-300 text-red-700 hover:bg-red-50`} disabled={busy || sprites.busy > 0} onClick={() => setConfirming(true)}>
               Remove all Sprites of this instance
             </button>
           )}
-          <button type="button" className={`${button} border-slate-300 text-slate-700 hover:bg-slate-50`} disabled={loading || removing} onClick={() => void load()}>
+          <button type="button" className={`${button} border-slate-300 text-slate-700 hover:bg-slate-50`} disabled={busy} onClick={() => void load()}>
             {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             {loading ? 'Checking…' : 'Refresh'}
           </button>

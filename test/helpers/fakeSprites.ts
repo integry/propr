@@ -156,6 +156,7 @@ export class FakeSprite {
 }
 
 export class FakeSprites implements SpriteClient {
+    loadVersion: SpriteClient['loadVersion'] = async () => 1;
     created: FakeSprite[] = [];
     deleted: string[] = [];
     setup = (_sprite: FakeSprite) => {};

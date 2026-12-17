@@ -4,6 +4,7 @@ import { packageServersDigest, type RemotePackageInstall } from '../../../extens
 import { calculateDelay } from '../../../utils/retryHandler.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
 import { startupStep } from '../startupStep.js';
+import type { SpriteVersion } from './spritesVersion.js';
 import type { SpriteInventory } from './spritesInventory.js';
 
 export type SpriteQueueObserver = (() => void) | { onWaiting(message: string, reason: 'capacity' | 'recovery'): void };
@@ -29,7 +30,7 @@ function createSpriteQueueWait(observer?: SpriteQueueObserver) {
 }
 
 /** A pooled Sprite: its clean checkpoint, what that checkpoint has installed, and the run-time state of a checkout. */
-export type Slot = { sprite: Sprite; lease?: AbortSignal; checkpoint: string; provisioningMs: number; restoreMs: number;
+export type Slot = { readonly version: SpriteVersion; sprite: Sprite; lease?: AbortSignal; checkpoint: string; provisioningMs: number; restoreMs: number;
     /** Digest of the runtime packages baked into the checkpoint; a slot whose digest is no longer current is retired. */
     packagesDigest: string;
     /** Time the runtime package install took while provisioning this slot; absent on recycled slots and without packages. */
@@ -51,11 +52,11 @@ export function provisionedPackages(packages: readonly string[], packageInstallM
 }
 
 /**
- * The warm-pool key: a Sprite is reused only by a run whose runtime package list and package MCP
+ * The warm-pool key: a Sprite is reused only by a run whose version, runtime package list and package MCP
  * server set both match what its checkpoint has installed.
  */
-export const spritePoolKey = (packagesDigest: string, serversDigest: string) => packagesDigest + '/' + serversDigest;
-export const slotPoolKey = (slot: Pick<Slot, 'packagesDigest' | 'packageServersDigest'>) => spritePoolKey(slot.packagesDigest, slot.packageServersDigest);
+export const spritePoolKey = (version: SpriteVersion, packagesDigest: string, serversDigest: string) => version + '/' + packagesDigest + '/' + serversDigest;
+export const slotPoolKey = (slot: Pick<Slot, 'version' | 'packagesDigest' | 'packageServersDigest'>) => spritePoolKey(slot.version, slot.packagesDigest, slot.packageServersDigest);
 
 /** The requested Sprite slot stayed unavailable for the whole queue wait. */
 export class SpritePoolCapacityError extends Error {

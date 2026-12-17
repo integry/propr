@@ -11,6 +11,9 @@ import logger from '../../../utils/logger.js';
 import { logSpriteLeaseExpiry, readSpriteLeaseHolder, spriteLeaseExpiredError, SpriteLeaseExpired, SpriteLeaseReleased, type OwnedSpriteLease, type SpriteLeaseHolder } from './spritesLease.js';
 
 type Provider = Pick<SpritesClient, 'listAllSprites' | 'getSprite' | 'deleteSprite'>;
+
+/** How long an acknowledged delete may keep the Sprite visible before it counts as failed (tests shorten it). */
+export const spriteDeleteSettle = { ms: 20_000 };
 export type SpritePoolRedis = Pick<Redis, 'eval' | 'set' | 'get' | 'hsetnx' | 'hget' | 'hset' | 'hgetall'>;
 type Phase = 'idle' | 'inUse' | 'provisioning';
 type SpriteCreateFence = { retryAt: number };
@@ -445,12 +448,19 @@ export class SpriteInventory {
         await this.deleteConfirmed(name);
     }
 
+    // Sprites 2 deletes asynchronously: an acknowledged Sprite reads as `deleting` for a few
+    // seconds before it is gone, so confirm by polling instead of reading it once.
     private async deleteConfirmed(name: string) {
         let deleted = false;
         try {
             await this.provider.deleteSprite(name);
             deleted = true;
-            await this.provider.getSprite(name);
+            const deadline = Date.now() + spriteDeleteSettle.ms;
+            for (let wait = 250; ; wait = Math.min(wait * 2, 4_000)) {
+                await this.provider.getSprite(name);
+                if (Date.now() >= deadline) break;
+                await new Promise(resolve => setTimeout(resolve, Math.min(wait, Math.max(0, deadline - Date.now()))));
+            }
         } catch (error) {
             if (spriteGone(error)) return deleted;
             throw error;
