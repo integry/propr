@@ -59,7 +59,14 @@ export const replaceExtensionSecret = (name: string, secret: string | null, expe
   request<{ library: ExtensionLibraryRevision }>('/secrets', { name, secret, ...(expectedRevision === undefined ? {} : { expectedRevision }) });
 export const extensionLibraryHistory = () => request<{ revisions: ExtensionLibraryRevision[] }>('/history');
 export const validateExtensionLibrary = () => request<{ results: ExtensionValidationResult[] }>('/validate', {});
-export const importGithubSkill = (repository: string, commit: string, directory: string) => request<{ bundle: ExtensionSkillBundle }>('/skills/github', { repository, commit, directory });
+export const importGithubSkill = (repository: string, commit: string, directory: string, trackingBranch?: string) =>
+  request<{ bundle: ExtensionSkillBundle }>('/skills/github', { repository, commit, directory, trackingBranch });
+type UpdatedSkill = { status: 'updated'; bundle: ExtensionSkillBundle; library: ExtensionLibraryRevision; commit: string };
+export const syncGithubSkill = (bundleId: string) =>
+  request<UpdatedSkill | { status: 'up_to_date'; bundle: ExtensionSkillBundle; commit: string }>('/skills/github/sync', { bundleId });
+export type GithubSkillSourceUpdate = { trackingBranch?: string; commit?: string };
+export const updateGithubSkillSource = (bundleId: string, source: GithubSkillSourceUpdate, limits: { repositories: string[]; agents: string[]; autoApply: boolean }, expectedRevision: number) =>
+  request<UpdatedSkill>('/skills/github/update-source', { bundleId, ...source, limits, expectedRevision });
 export async function importArchiveSkill(file: File): Promise<{ bundle: ExtensionSkillBundle }> {
   if (file.size > 5 * 1024 * 1024) throw new Error('Skill archives must be at most 5 MiB.');
   const bytes = new Uint8Array(await file.arrayBuffer());
