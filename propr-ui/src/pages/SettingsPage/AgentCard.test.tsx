@@ -142,8 +142,13 @@ describe('AgentCard', () => {
   });
 
   it.each([
-    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 93h 37m.'],
+    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 3 days and 21 hours.'],
     ['AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1m5s.","error_id":"internal"}', 'Antigravity quota resets in 1m 5s.'],
+    ['Antigravity quota resets in 70h 19m 9s.', 'Antigravity quota resets in 2 days and 22 hours.'],
+    ['Individual quota reached. Resets in 24h0s.', 'Antigravity quota resets in 1 day.'],
+    ['Individual quota reached. Resets in 25h5m.', 'Antigravity quota resets in 1 day and 1 hour.'],
+    ['Antigravity quota resets in 23h 59m 9s.', 'Antigravity quota resets in 23h 59m 9s.'],
+    ['Try again in 70h 19m 9s.', 'Try again in 70h 19m 9s.'],
     ['Analysis failed: error: Try again after 14:00 UTC. AGY_ERROR: {"error_id":"internal"', 'Try again after 14:00 UTC.'],
     ['AGY_ERROR: {"error_id":"internal"}', 'Antigravity rate limit reached.'],
     ['AGY_ERROR: {"short_error":"HTTP 429. Try again after 14:00 UTC.","error_id":"internal"}', 'HTTP 429. Try again after 14:00 UTC.'],
