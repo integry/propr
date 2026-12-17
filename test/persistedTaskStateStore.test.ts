@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { mock, test } from 'node:test';
+import { after, mock, test } from 'node:test';
+import { closeConnection } from '@propr/core';
 import knex, { type Knex } from 'knex';
 import { up as createObservations } from '../packages/core/src/db/migrations/20260925010000_create_task_reconciliation_observations.js';
 import { createPersistedTaskStateStore } from '../src/persistedTaskStateStore.js';
 import { reconcileStaleTaskStates } from '../src/taskStateReconciler.js';
+
+after(closeConnection);
 
 async function createDatabase(): Promise<Knex> {
     const database = knex({
