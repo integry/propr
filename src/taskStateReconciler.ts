@@ -1,3 +1,4 @@
+import { isReviewProcessorReceipt } from '@propr/shared';
 import {
     executeDockerCommand,
     inspectLegacyDockerContainerLivenessForTask,
@@ -215,7 +216,14 @@ async function reconcileQueueJob(
         return;
     }
     if (jobState === 'completed') {
-        await finalizeCandidate(candidate, completedJobTransition(job.returnvalue), current, context);
+        const receipt = job.returnvalue;
+        // A reused job ID can still point at an earlier review attempt's receipt.
+        // Recover an actual terminal Redis transition above, not a queue acknowledgement.
+        if (isReviewProcessorReceipt(receipt)) {
+            summary.skipped++;
+            return;
+        }
+        await finalizeCandidate(candidate, completedJobTransition(receipt), current, context);
         return;
     }
     if (jobState === 'failed') {

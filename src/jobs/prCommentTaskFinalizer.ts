@@ -1,4 +1,4 @@
-import { formatTaskTerminalReason } from '@propr/shared';
+import { formatTaskTerminalReason, isReviewProcessorReceipt } from '@propr/shared';
 import {
     TaskStates,
     taskStateExpectation,
@@ -27,6 +27,7 @@ export type PRCommentTaskFinalizationOutcome =
     | 'finalized'
     | 'partial_publication'
     | 'already_terminal'
+    | 'owned_by_review_processor'
     | 'retry_pending'
     | 'retry_scheduled'
     | 'state_changed'
@@ -184,6 +185,9 @@ export async function finalizeCompletedPRCommentTask(
     stateManager: TaskStateStore,
     options?: PRCommentTaskFinalizationOptions,
 ): Promise<PRCommentTaskFinalizationResult> {
+    if (isReviewProcessorReceipt(result)) {
+        return { outcome: 'owned_by_review_processor', stateChanged: false };
+    }
     return applyFinalTransition(taskId, completedTransition(result), stateManager, options);
 }
 

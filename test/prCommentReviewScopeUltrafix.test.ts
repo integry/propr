@@ -7,6 +7,7 @@
  * routing, persistence and the loop continuation are stubbed.
  */
 import assert from 'node:assert/strict';
+import { createReviewTaskStateFixture } from './fixtures/reviewTaskState.js';
 import { after, mock, test } from 'node:test';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -130,7 +131,7 @@ test('an Ultrafix review cycle after /scope judges the PR with the acknowledged 
             correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: 'ultrafix-review-task',
         redisClient: { get: async () => null, set: async () => 'OK', setex: async () => 'OK', del: async () => 1, eval: async () => null },
-        stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
+        stateManager: createReviewTaskStateFixture('ultrafix-review-task'),
         state: {},
         validatePRAndComments: async () => ({
             skip: false, prData, llm: null,

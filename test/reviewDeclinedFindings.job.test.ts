@@ -6,6 +6,7 @@
  * stubbed; the review job, runner, collector and prompt builder are real.
  */
 import assert from 'node:assert/strict';
+import { createReviewTaskStateFixture } from './fixtures/reviewTaskState.js';
 import { after, mock, test } from 'node:test';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -144,7 +145,7 @@ async function review(kind: 'manual' | 'ultrafix'): Promise<string> {
         job: { id: 'job', data: { commandMode: 'review', ...(kind === 'ultrafix' && { ultrafixMeta: { workEpoch: 1 } }) } },
         context: { pullRequestNumber: 42, repoOwner: 'integry', repoName: 'propr', correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: `${kind}-review-task`, redisClient,
-        stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
+        stateManager: createReviewTaskStateFixture(`${kind}-review-task`),
         state: {},
         validatePRAndComments: async () => ({
             skip: false, prData, llm: null,
