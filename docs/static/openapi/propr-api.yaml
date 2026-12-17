@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 401
-    documented: 161
+    total: 402
+    documented: 162
     undocumented: 240
 servers:
   - url: "{origin}"
