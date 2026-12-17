@@ -5,6 +5,7 @@ import {
   credentialSetupConfigPath,
   credentialSetupState,
   createNewAgentFormData,
+  setupAfterAgentTypeChange,
   validCustomConfigPath,
   type AgentFormData,
 } from './agentCredentialSetupUtils';
@@ -33,6 +34,13 @@ describe('remote existing config setup', () => {
     expect(credentialSetupConfigPath(draft, 'custom')).toBe(draft.configPath);
     expect(credentialSetupState(draft, runtime, { agent: null, setup: 'custom' }).invalidExistingConfig).toBe(false);
     expect(applyCredentialSetup(draft, 'custom', undefined).configPath).toBe('/srv/opencode');
+  });
+
+  it('resets a provider-specific Add setup without changing an existing-config mode', () => {
+    expect(setupAfterAgentTypeChange('custom', 'pi')).toBe('login');
+    expect(setupAfterAgentTypeChange('custom', 'vibe')).toBe('login');
+    expect(setupAfterAgentTypeChange('api-key', 'opencode')).toBe('login');
+    expect(setupAfterAgentTypeChange('existing', 'opencode')).toBe('existing');
   });
 
   it('keeps unresolved active stock choices blocked but permits disabled and models-only edits', () => {

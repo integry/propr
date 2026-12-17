@@ -88,12 +88,92 @@ test('Pi Add on Sprites keeps API-key-only setup separate from unavailable exist
   await expect(modal.getByLabel('Config path')).toHaveCount(0);
   const add = modal.getByRole('button', { name: 'Add Agent', exact: true });
   await expect(add).toBeDisabled();
-  await modal.getByLabel('Pi API key provider').selectOption({ label: 'OpenRouter' });
-  await modal.getByLabel('Pi API key', { exact: true }).fill('synthetic-pi-provider-key');
+  const provider = modal.getByLabel('Pi API key provider');
+  const key = modal.getByLabel('Pi API key', { exact: true });
+  await provider.selectOption({ label: 'Anthropic' });
+  await key.fill('synthetic-first-provider-key');
+  await modal.getByRole('button', { name: 'Show Pi API key' }).click();
+  await expect(key).toHaveCSS('-webkit-text-security', 'none');
+  await provider.selectOption({ label: 'OpenRouter' });
+  await expect(key).toHaveValue('');
+  await expect(add).toBeDisabled();
+  await key.fill('synthetic-pi-provider-key');
+  await expect(key).toHaveCSS('-webkit-text-security', 'disc', { timeout: 1_000 });
   await expect(add).toBeEnabled();
   await add.click();
   await expect.poll(() => saved?.envVars).toEqual({ OPENROUTER_API_KEY: 'synthetic-pi-provider-key' });
   expect(saved?.configPath).toBe(getManagedAgentConfigPath(saved!.id, 'pi'));
   await expect(page.getByRole('dialog', { name: /^Edit models for/ })).toBeVisible();
   expect(loginRequests).toBe(0);
+});
+
+test('switching a new agent type resets the prior custom path and setup', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const piRefusal = 'The default Pi config is not available on Sprites.';
+  await setupRemote(page, { opencode: openCodeRefusal, pi: piRefusal });
+  let saves = 0;
+  let saved: { type: string; configPath: string } | undefined;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') {
+      saves += 1;
+      saved = route.request().postDataJSON().agents[0];
+    }
+    return route.fulfill({ json: { agents: saved ? [saved] : [] } });
+  });
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Add first agent' }).click();
+  const modal = page.getByRole('dialog', { name: 'Add new agent' });
+  const custom = modal.getByRole('button', { name: 'Use a custom config path' });
+  const path = modal.getByLabel('Config path');
+  const simpleAdd = modal.getByRole('button', { name: 'Add Agent', exact: true });
+  const selectType = (name: string) => modal.getByRole('group', { name: 'Agent type' }).getByRole('button', { name, exact: true }).click();
+
+  await selectType('OpenCode');
+  await custom.click();
+  await path.fill('/fixture/opencode-only');
+  // A non-login agent must receive its own default, never a hidden previous draft.
+  await selectType('vibe');
+  await expect(path).toHaveValue(AGENT_DEFAULTS.vibe.configPath, { timeout: 1_000 });
+  await expect(simpleAdd).toBeEnabled();
+
+  await selectType('OpenCode');
+  await custom.click();
+  await path.fill('/fixture/another-opencode-only');
+  // A login-capable agent starts in its default sign-in setup instead of submitting a prior path.
+  await selectType('pi');
+  await expect(path).toHaveCount(0, { timeout: 1_000 });
+  await expect(modal.getByRole('button', { name: 'Add Agent & Log In' })).toBeVisible();
+  await expect(modal.getByRole('button', { name: 'Use existing config' })).toBeDisabled();
+  await expect(custom).toHaveAttribute('aria-pressed', 'false');
+  await custom.click();
+  await expect(path).toHaveValue('');
+  await expect(simpleAdd).toBeDisabled();
+  expect(saves).toBe(0);
+  await path.fill('/fixture/pi-only');
+  await simpleAdd.click();
+  await expect.poll(() => saved).toMatchObject({ type: 'pi', configPath: '/fixture/pi-only' });
+  expect(saves).toBe(1);
+});
+
+test('editing a saved custom worker path preserves it without reopening login', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupRemote(page, { opencode: openCodeRefusal });
+  const existing = {
+    id: 'existing-fixture-opencode', type: 'opencode', alias: 'fixture-opencode', enabled: true,
+    dockerImage: AGENT_DEFAULTS.opencode.dockerImage, configPath: '/fixture/saved-opencode',
+    supportedModels: AGENT_DEFAULTS.opencode.defaultModels, defaultModel: AGENT_DEFAULTS.opencode.defaultModels[0],
+  };
+  let savedPath: string | undefined;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') savedPath = route.request().postDataJSON().agents[0].configPath;
+    return route.fulfill({ json: { agents: [existing] } });
+  });
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'More actions for fixture-opencode' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
+  const modal = page.getByRole('dialog', { name: 'Edit agent' });
+  await expect(modal.getByLabel('Config path')).toHaveValue(existing.configPath);
+  await modal.getByRole('button', { name: 'Save Changes' }).click();
+  await expect.poll(() => savedPath).toBe(existing.configPath);
+  await expect(page.getByRole('dialog', { name: /^Log in to/ })).toHaveCount(0);
 });

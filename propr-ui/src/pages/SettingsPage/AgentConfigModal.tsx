@@ -174,10 +174,14 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);
     setPiApiKey(undefined);
-    const usesManagedPath = setupNeedsManagedPath(credentialSetup);
+    const nextSetup = setupAfterAgentTypeChange(credentialSetup, newType);
+    const usesManagedPath = setupNeedsManagedPath(nextSetup);
+    // A custom Add draft belongs to the previous provider, unlike a saved Edit path.
+    const resetCustomPath = !isEditing && credentialSetup === 'custom';
+    if (resetCustomPath) setErrors(previous => ({ ...previous, configPath: '' }));
     setPiDiscovery(null);
     setExplicitDefaultModel(undefined);
-    setCredentialSetup(current => setupAfterAgentTypeChange(current, newType));
+    setCredentialSetup(nextSetup);
     setFormData(prev => ({
       ...prev,
       type: newType,
@@ -189,7 +193,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         || isManagedAgentConfigPath(prev.configPath)
       ) && isAgentLoginSupported(newType)
         ? getManagedAgentConfigPath(prev.id!, newType)
-        : (prev.configPath === prevDefaults.configPath || isManagedAgentConfigPath(prev.configPath))
+        : (resetCustomPath || prev.configPath === prevDefaults.configPath || isManagedAgentConfigPath(prev.configPath))
           ? defaults.configPath
           : prev.configPath,
       supportedModels: newType === 'pi' ? [] : defaults.defaultModels,

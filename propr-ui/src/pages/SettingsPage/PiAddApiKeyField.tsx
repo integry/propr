@@ -19,7 +19,7 @@ export default function PiAddApiKeyField({ value, onChange }: {
     </select>
     {value && <>
       <label className="block text-sm font-medium text-gray-700" htmlFor={`${id}-key`}>Pi API key</label>
-      <SecretInput id={`${id}-key`} label="Pi API key" placeholder="Enter your provider API key" value={value.value}
+      <SecretInput key={value.name} id={`${id}-key`} label="Pi API key" placeholder="Enter your provider API key" value={value.value}
         onChange={key => onChange({ ...value, value: key })} className="rounded-md border border-gray-300 bg-gray-50 px-3 py-1.5 text-sm" />
     </>}
     <p className="text-xs text-slate-600">No login or existing config is needed. Choose Pi models after saving.</p>

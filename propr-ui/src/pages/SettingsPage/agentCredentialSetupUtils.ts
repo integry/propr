@@ -59,7 +59,8 @@ export function setupNeedsManagedPath(setup: CredentialSetup): boolean {
 }
 
 export function setupAfterAgentTypeChange(current: CredentialSetup, type: AgentType): CredentialSetup {
-  return current === 'api-key' || (current === 'paste' && !supportsPastedAgentCredentials(type)) ? 'login' : current;
+  if (current === 'custom' || current === 'api-key') return 'login';
+  return current === 'paste' && !supportsPastedAgentCredentials(type) ? 'login' : current;
 }
 
 export function credentialSetupConfigPath(form: AgentFormData, setup: CredentialSetup): string {
