@@ -79,6 +79,23 @@ const withoutBundle = (resolved: ResolvedExtensionSet['skills'][number]): Extens
   const skill: Partial<typeof resolved> = { ...resolved }; delete skill.bundle; return skill as ExtensionLibrarySkill;
 };
 
+type ImportableSkillSource = Exclude<ExtensionSkillBundle['source'], { kind: 'plugin' }>;
+type GithubSkillSource = Extract<ImportableSkillSource, { kind: 'github' }>;
+type PreparedSkillImport = { validated: ReturnType<typeof validateSkillFiles>; source: ImportableSkillSource };
+type SkillSwapOptions = { limits?: Pick<ExtensionLibrarySkill, 'repositories' | 'agents' | 'autoApply'>; expectedRevision?: number };
+type SkillSwapContext = { trx: Knex.Transaction; actor: string; head: Head; previousBundleId: string };
+const skillLimitStrings = (limits?: SkillSwapOptions['limits']): string[] => limits ? [...limits.repositories, ...limits.agents] : [];
+
+function prepareSkillImport(files: SkillFile[], source: ImportableSkillSource): PreparedSkillImport {
+  const validated = validateSkillFiles(files);
+  if (source.kind === 'archive') return { validated, source: { kind: 'archive', filename: source.filename } };
+  if (!/^[0-9a-f]{40}$/.test(source.commit)) throw new ExtensionError(400, 'Skill source must pin an exact Git commit');
+  if (source.trackingBranch !== undefined && !isValidGitBranchName(source.trackingBranch)) throw new ExtensionError(400, 'Invalid Git tracking branch name');
+  // Project provenance explicitly; TypeScript structural types cannot exclude extra runtime fields.
+  const { repository, commit, directory, trackingBranch } = source;
+  return { validated, source: { kind: 'github', repository, commit, directory, ...(trackingBranch !== undefined ? { trackingBranch } : {}) } };
+}
+
 export class ExtensionLibraryStore {
   constructor(readonly database: Knex, readonly environment: NodeJS.ProcessEnv = process.env) {}
   get catalog(): OperatorCatalog { return new OperatorCatalog(this.environment); }
@@ -153,30 +170,58 @@ export class ExtensionLibraryStore {
    * automation adding the previous bundle is either moved here or refused. Throws
    * a 409 when the library does not (or no longer) reference the previous bundle.
    */
-  async replaceSkillBundle(
-    actor: string,
-    previousBundleId: string,
-    nextBundleId: string,
-    { limits, expectedRevision }: {
-      limits?: Pick<ExtensionLibrarySkill, 'repositories' | 'agents' | 'autoApply'>;
-      expectedRevision?: number;
-    } = {},
-  ): Promise<ExtensionLibraryRevision> {
+  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string, options: SkillSwapOptions = {}): Promise<ExtensionLibraryRevision> {
+    return this.withActiveSkillSwap(actor, previousBundleId, options.expectedRevision, async ctx => {
+      const next = await ctx.trx('extension_skill_bundles').where({ id: nextBundleId, instance_id: ctx.head.snapshot.instanceId }).first('id');
+      if (!next) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
+      this.assertNoPublicSkillSecrets(ctx.head, skillLimitStrings(options.limits));
+      return this.activateSkillSwap(ctx, nextBundleId, options.limits);
+    });
+  }
+
+  /** A source update never publishes its imported bundle unless the active swap also commits. */
+  async replaceGithubSkillSource(actor: string, previousBundleId: string, change: SkillSwapOptions & { files: SkillFile[]; source: GithubSkillSource }) {
+    await this.authorize(actor);
+    const prepared = prepareSkillImport(change.files, change.source);
+    return this.withActiveSkillSwap(actor, previousBundleId, change.expectedRevision, async ctx => {
+      const previous = ctx.head.snapshot.skillBundles.find(bundle => bundle.id === previousBundleId)?.source;
+      const source = prepared.source;
+      if (previous?.kind !== 'github' || source.kind !== 'github' || previous.repository !== source.repository || previous.directory !== source.directory) {
+        throw new ExtensionError(409, 'Skill source changed. Refresh and retry.');
+      }
+      const { name, requirements } = prepared.validated;
+      this.assertNoPublicSkillSecrets(ctx.head, [source.repository, source.commit, source.directory, source.trackingBranch ?? '', name, ...requirements, ...skillLimitStrings(change.limits)]);
+      const bundle = await this.insertPreparedSkill(ctx.trx, actor, ctx.head.snapshot.instanceId, prepared);
+      return { bundle, library: await this.activateSkillSwap(ctx, bundle.id, change.limits) };
+    });
+  }
+
+  private async withActiveSkillSwap<T>(actor: string, previousBundleId: string, expectedRevision: number | undefined, apply: (ctx: SkillSwapContext) => Promise<T>): Promise<T> {
     await this.authorize(actor);
     return this.database.transaction(async trx => {
       await this.authorize(actor, trx);
       await trx('extension_library').update({ revision: trx.ref('revision') });
-      const instanceId = await this.instanceId(trx);
       const head = await this.head(trx);
       this.assertActiveSkill(head.snapshot, previousBundleId);
       if (expectedRevision !== undefined && expectedRevision !== head.snapshot.revision) throw new ExtensionError(409, 'The library changed. Refresh and retry.');
-      const nextRow = await trx('extension_skill_bundles').where({ id: nextBundleId, instance_id: instanceId }).first('id');
-      if (!nextRow) throw new ExtensionError(404, 'Replacement skill bundle unavailable');
-      await migrateAutomationSkill(trx, previousBundleId, nextBundleId);
-      const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, ...limits, bundleId: nextBundleId } : s));
-      return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map(), 'carry', undefined, { from: previousBundleId, to: nextBundleId });
+      return apply({ trx, actor, head, previousBundleId });
     });
   }
+
+  private assertNoPublicSkillSecrets(head: Head, fields: readonly string[]): void {
+    if (!fields.length) return;
+    const secrets = Object.values(this.unseal(head)).filter(Boolean);
+    if (fields.some(field => secrets.some(token => field.includes(token)))) {
+      throw new ExtensionError(400, 'Secrets cannot appear in public library fields');
+    }
+  }
+
+  private async activateSkillSwap({ trx, actor, head, previousBundleId }: SkillSwapContext, nextBundleId: string, limits?: SkillSwapOptions['limits']): Promise<ExtensionLibraryRevision> {
+    await migrateAutomationSkill(trx, previousBundleId, nextBundleId);
+    const nextSkills = head.snapshot.skills.map(s => (s.bundleId === previousBundleId ? { ...s, ...limits, bundleId: nextBundleId } : s));
+    return this.writeRevision(trx, actor, head, { version: EXTENSION_LIBRARY_VERSION, servers: head.snapshot.servers, skills: nextSkills }, UNCHANGED_CREDENTIALS, new Map(), 'carry', undefined, { from: previousBundleId, to: nextBundleId });
+  }
+
   /** Automations whose `extensions` name any of the given items. */
   async automationsAdding(items: { servers: string[]; skills: string[] }, database: Knex = this.database): Promise<{ id: string; name: string; servers: string[]; skills: string[] }[]> {
     if (!items.servers.length && !items.skills.length) return [];
@@ -354,26 +399,21 @@ export class ExtensionLibraryStore {
   }
 
   /** Import an uploaded or GitHub skill. Plugin skills are written by the plugin sync, never imported here. */
-  async importSkill(actor: string, files: SkillFile[], source: Exclude<ExtensionSkillBundle['source'], { kind: 'plugin' }>): Promise<ExtensionSkillBundle> {
-    await this.authorize(actor); const validated = validateSkillFiles(files);
-    if (source.kind === 'github' && !/^[0-9a-f]{40}$/.test(source.commit)) throw new ExtensionError(400, 'Skill source must pin an exact Git commit');
-    if (source.kind === 'github' && source.trackingBranch !== undefined && !isValidGitBranchName(source.trackingBranch)) {
-      throw new ExtensionError(400, 'Invalid Git tracking branch name');
-    }
-    // Project provenance explicitly; TypeScript structural types cannot exclude extra runtime fields.
-    const publicSource: ExtensionSkillBundle['source'] = source.kind === 'github'
-      ? {
-          kind: 'github', repository: source.repository, commit: source.commit, directory: source.directory,
-          ...(source.trackingBranch !== undefined ? { trackingBranch: source.trackingBranch } : {}),
-        }
-      : { kind: 'archive', filename: source.filename };
-    const descriptor: ExtensionSkillBundle = { id: randomUUID(), instanceId: await this.instanceId(), digest: validated.digest, name: validated.name, files: files.length, bytes: validated.bytes, source: publicSource, requirements: validated.requirements, createdAt: Date.now(), auditActor: actor };
+  async importSkill(actor: string, files: SkillFile[], source: ImportableSkillSource): Promise<ExtensionSkillBundle> {
     await this.authorize(actor);
-    await this.database.transaction(async trx => {
+    const prepared = prepareSkillImport(files, source);
+    const instanceId = await this.instanceId();
+    await this.authorize(actor);
+    return this.database.transaction(async trx => {
       await this.authorize(actor, trx);
-      if (descriptor.instanceId !== await this.instanceId(trx)) throw new ExtensionError(409, 'Skill instance changed');
-      await trx('extension_skill_bundles').insert({ id: descriptor.id, instance_id: descriptor.instanceId, descriptor: JSON.stringify(descriptor), files_json: JSON.stringify(validated.files) });
+      if (instanceId !== await this.instanceId(trx)) throw new ExtensionError(409, 'Skill instance changed');
+      return this.insertPreparedSkill(trx, actor, instanceId, prepared);
     });
+  }
+
+  private async insertPreparedSkill(trx: Knex.Transaction, actor: string, instanceId: string, { validated, source }: PreparedSkillImport): Promise<ExtensionSkillBundle> {
+    const descriptor: ExtensionSkillBundle = { id: randomUUID(), instanceId, digest: validated.digest, name: validated.name, files: validated.files.length, bytes: validated.bytes, source, requirements: validated.requirements, createdAt: Date.now(), auditActor: actor };
+    await trx('extension_skill_bundles').insert({ id: descriptor.id, instance_id: instanceId, descriptor: JSON.stringify(descriptor), files_json: JSON.stringify(validated.files) });
     return descriptor;
   }
 

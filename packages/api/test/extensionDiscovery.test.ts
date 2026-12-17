@@ -289,9 +289,10 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
     // Losing on the commit request resolves the branch to the original's own commit (up_to_date path).
     currentBranchSha = window === 'resolve' ? ((await store.getSkillBundle('1', original))!.source as { commit: string }).commit : 'f'.repeat(40);
     const loserCommit = currentBranchSha;
-    const importSkill = store.importSkill.bind(store);
+    const bundlesBefore = await bundleCount();
+    const replaceSource = store.replaceGithubSkillSource.bind(store);
     if (window === 'swap') {
-      store.importSkill = async (...args) => { store.importSkill = importSkill; const imported = await importSkill(...args); await compete(); return imported; };
+      store.replaceGithubSkillSource = async (...args) => { store.replaceGithubSkillSource = replaceSource; await compete(); return replaceSource(...args); };
     } else {
       beforeGitReply = async () => {
         if (gitRequests.at(-1)!.route.endsWith(window === 'resolve' ? '/commits/{ref}' : '/git/blobs/{file_sha}')) {
@@ -302,6 +303,7 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
     }
     const loser = await post('/sync', { bundleId: original });
     assert.equal(loser.status, 409, window);
+    assert.equal(await bundleCount(), bundlesBefore + 1, 'only the winning replacement is selectable');
     const active = await store.readLibrary('1');
     assert.deepEqual(active.skills.map(s => s.bundleId), [ids.at(-1)]);
     assert.equal(((await store.getSkillBundle('1', ids.at(-1)!))!.source as { commit: string }).commit, winner);
@@ -345,7 +347,10 @@ test('opt-in branch-tracked GitHub skills sync to resolved commits and fail clos
   assert.equal((await post('/source-update', { bundleId: trackedBundle.id })).status, 409);
   const limits = { repositories: ['team/other'], agents: [], autoApply: false };
   const revision = (await store.readLibrary('1')).revision;
+  const beforeStale = await bundleCount();
   assert.equal((await post('/source-update', { bundleId: activeId, expectedRevision: revision - 1, limits })).status, 409);
+  assert.equal(await bundleCount(), beforeStale);
+  assert.equal((await store.readLibrary('1')).revision, revision);
   const edited = await post('/source-update', { bundleId: activeId, expectedRevision: revision, limits });
   assert.equal(edited.status, 200);
   const { bundle: locked, library: saved } = await edited.json();

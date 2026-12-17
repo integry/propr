@@ -96,11 +96,11 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
       return { status: 'up_to_date' as const, commit: resolvedCommit, bundle: existing };
     }
     const files = await fetchGithubSkillFiles(github, { owner, repo, commit: resolvedCommit, directory });
-    // Avoid storing a bundle for a sync already known to be stale; the swap rechecks under the library lock.
-    await store.assertSkillActive(actor, existing.id);
-    const nextBundle = await store.importSkill(actor, files, { kind: 'github', repository, commit: resolvedCommit, directory, ...(trackingBranch ? { trackingBranch } : {}) });
-    const library = await store.replaceSkillBundle(actor, existing.id, nextBundle.id, { limits, expectedRevision });
-    return { status: 'updated' as const, previousCommit, commit: resolvedCommit, bundle: nextBundle, library };
+    const result = await store.replaceGithubSkillSource(actor, existing.id, {
+      files, limits, expectedRevision,
+      source: { kind: 'github', repository, commit: resolvedCommit, directory, ...(trackingBranch ? { trackingBranch } : {}) },
+    });
+    return { status: 'updated' as const, previousCommit, commit: resolvedCommit, ...result };
   });
   return {
     ...createExtensionOAuthRoutes(store, handle, store.environment),
