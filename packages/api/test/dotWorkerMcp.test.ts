@@ -5,6 +5,7 @@ import { closeConnection } from '@propr/core';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { validateGitHubToken } from '../authBearer.js';
@@ -39,7 +40,7 @@ test('worker MCP wire exposes only fenced worker operations; scope and identity 
     complete: async (...args: unknown[]) => { calls.push(args); return true; },
   };
   const app = express();
-  app.post('/api/mcp', express.json(), async (req, res) => {
+  app.post('/api/mcp', rateLimit({ windowMs: 60_000, limit: 100 }), express.json(), async (req, res) => {
     const authorization = /^Bearer (.+)$/.exec(req.get('Authorization') ?? '')?.[1];
     const allowed = authorization ? authenticateDotWorker(authorization, config) : undefined;
     if (!allowed) { res.status(401).json({ error: 'invalid_token' }); return; }
