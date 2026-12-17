@@ -10,6 +10,7 @@ interface McpClientSetup {
   signIn: string;
   snippets: SetupSnippet[];
   version: string;
+  syntaxEvidence?: 'release-source';
   docs: string;
   requiresPublicUrl?: boolean;
 }
@@ -85,6 +86,7 @@ export const mcpClients: McpClientSetup[] = [
     signIn: 'Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.',
     snippets: [{ label: 'opencode.jsonc', content: url => JSON.stringify({ mcp: { servers: { propr: { type: 'remote', url } } } }, null, 2) }],
     version: 'OpenCode 2.6.0',
+    syntaxEvidence: 'release-source',
     docs: 'https://opencode.ai/docs/mcp-servers/',
   },
 ];

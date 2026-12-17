@@ -136,8 +136,9 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 // OpenCode built-in free models. IDs are namespaced for ProPR and converted
 // back to OpenCode's provider/model syntax at CLI execution time.
 // These are available from `opencode models` without provider login.
-// Verified against `opencode models` and live runs with OpenCode CLI 1.19.6
-// (2026-11-17), and against the OpenCode Zen `/models` list on 2026-11-18
+// The default CLI pin is 2.6.0; the live check is historical.
+// `opencode models` and live runs used OpenCode CLI 1.19.6 (2026-11-17).
+// Also checked against the OpenCode Zen `/models` list on 2026-11-18
 // (11 free models; Inkling 2 Small Free is geo-blocked here and left out, and
 // GLM 5.3 Flash Free is no longer served). OpenCode rotates these server-side; retired IDs route to a
 // current model through openCodeCompatibility.ts.
