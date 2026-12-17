@@ -54,11 +54,16 @@ export function requireModelMatrixPairs(matrix: LiveModelMatrix): SelectedAgentM
   return matrix.pairs;
 }
 
+/** Show terminal controls and bidi/line formatting visibly, without letting them affect nearby output. */
+export function escapeModelMatrixControls(value: string): string {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`);
+}
+
 export function modelMatrixSummary(matrix: LiveModelMatrix, maxPairs: number): string[] {
   return [
     `Selected ${matrix.pairs.length}/${matrix.inScopeConfiguredCount} configured agent/model pairs (scope=${matrix.scope}; limit=${maxPairs || "all"})`,
     ...matrix.outsideScope.map(({ alias, type, modelCount }) =>
-      `Not exercised by the scheduled checkout policy: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)).`),
+      escapeModelMatrixControls(`Not exercised by the scheduled checkout policy: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)).`)),
   ];
 }
 

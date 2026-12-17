@@ -15,7 +15,7 @@ import {
   createTestClient, sleep, withE2EWork,
   type ModelTestResult,
   newModelResult,
-  createAndGeneratePlan, createPlanWithRetries, waitForTasks, pollTasksToCompletion, assertModelTasksSucceeded,
+  createAndGeneratePlan, createPlanWithRetries, dispatchSingleModelAttempts, waitForTasks, pollTasksToCompletion, assertModelTasksSucceeded,
   triggerSequentialImplementation, waitForPlanIssueCondition,
   hasInProgressIssue, getIssueStatusCounts,
   IN_PROGRESS_STATUSES,
@@ -30,7 +30,7 @@ import { waitForIndexedRepo, triggerAndWaitForIndexing, INDEXING_BUDGET_MS, INDE
 
 import { writeModelMatrixScope, writeReport } from "./e2e/report.js";
 import {
-  modelMatrixSummary, parseModelMatrixScope, parseModelPairLimit, requireModelMatrixPairs, selectLiveModelMatrix,
+  escapeModelMatrixControls, modelMatrixSummary, parseModelMatrixScope, parseModelPairLimit, requireModelMatrixPairs, selectLiveModelMatrix,
 } from "./e2e/modelMatrix.js";
 
 import type { ApiClient } from "../packages/cli/src/api/client.js";
@@ -227,7 +227,7 @@ describe("ProPR CLI E2E", {
       const r = await listAgents(client);
       assert.ok(Array.isArray(r.agents));
       const enabledAgents = r.agents.filter((agent) => agent.enabled);
-      console.log(`    Agents: ${enabledAgents.map((a) => `${a.alias}(${a.supportedModels.length})`).join(", ")}`);
+      console.log(escapeModelMatrixControls(`    Agents: ${enabledAgents.map((a) => `${a.alias}(${a.supportedModels.length})`).join(", ")}`));
       liveModelMatrix = selectLiveModelMatrix(r.agents, modelPairLimit, modelMatrixScope);
       const scopeSummary = modelMatrixSummary(liveModelMatrix, modelPairLimit);
       for (const line of scopeSummary) console.log(`    ${line}`);
@@ -521,25 +521,18 @@ describe("ProPR CLI E2E", {
       assert.ok(pending.length >= pairs.length, `Expected ${pairs.length} pending issues for the selected model pairs, got ${pending.length}`);
       console.log(`    ${pairs.length}/${pairs.length} models`);
 
-      const accepted: ModelTestResult[] = [];
-      const refused: string[] = [];
-      for (let i = 0; i < pairs.length; i++) {
-        const p = pairs[i], iss = pending[i];
-        const entry = newModelResult(p, iss.issue_number, "single");
-        modelTestResults.push(entry);
-        const result = await implementIssue(iss.draft_id, iss.issue_number, { models: [p] }, client);
-        if (result.success) accepted.push(entry);
-        else {
-          entry.failureReason = result.message;
-          refused.push(`${p.agent_alias}/${p.model_name}: ${result.message}`);
-        }
-      }
+      const attempts = pairs.map((pair, index) => {
+        const { draft_id, issue_number } = pending[index];
+        return { draftId: draft_id, result: newModelResult(pair, issue_number, "single") };
+      });
+      const { possiblyDispatched, dispatchFailures } = await dispatchSingleModelAttempts(attempts, client,
+        (result) => modelTestResults.push(result));
 
-      // Find accepted sibling tasks first so a refusal still leaves them eligible for cleanup.
-      await waitForTasks(accepted, REPO!, client);
-      assert.equal(refused.length, 0, `Selected model dispatch refused: ${refused.join("; ")}`);
-      await pollTasksToCompletion(accepted, client);
-      assertModelTasksSucceeded(accepted);
+      // Discover accepted and uncertain attempts before asserting, so known sibling IDs can be cleaned up.
+      await waitForTasks(possiblyDispatched, REPO!, client);
+      assert.equal(dispatchFailures.length, 0, `Selected model dispatch failed: ${dispatchFailures.join("; ")}`);
+      await pollTasksToCompletion(possiblyDispatched, client);
+      assertModelTasksSucceeded(possiblyDispatched);
     }, planDeadline(MODEL_PHASE_BUDGET_MS)));
 
     it("every model has execution history", { timeout: MODEL_MATRIX_FOLLOWUP_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => withE2EWork(client, t.signal, async (client) => {

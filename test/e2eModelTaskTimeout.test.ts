@@ -124,7 +124,7 @@ test("the live matrix uses whole-phase and follow-up deadlines with separate exe
   assert.equal(source.match(/planDeadline\(MODEL_PHASE_BUDGET_MS\)/g)?.length, 2);
   assert.equal(source.match(/planDeadline\(MODEL_MATRIX_FOLLOWUP_BUDGET_MS\)/g)?.length, 2);
   assert.match(source, /await waitForTasks\(pr, REPO!, client\);\s+await pollTasksToCompletion\(pr, client\)/);
-  assert.match(source, /await waitForTasks\(accepted, REPO!, client\);\s+assert\.equal\(refused\.length, 0, [^\n]+\);\s+await pollTasksToCompletion\(accepted, client\)/);
+  assert.match(source, /await waitForTasks\(possiblyDispatched, REPO!, client\);\s+assert\.equal\(dispatchFailures\.length, 0, [^\n]+\);\s+await pollTasksToCompletion\(possiblyDispatched, client\)/);
 });
 
 for (const failure of ["discovery", "execution", "submission"] as const) {

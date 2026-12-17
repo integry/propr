@@ -7,6 +7,7 @@ import path from "node:path";
 import { ApiClient } from "../../packages/cli/src/api/client.js";
 import { getPlan, listPlanIssues, type Plan } from "../../packages/cli/src/api/plans.js";
 import type { ModelTestResult } from "./helpers.js";
+import { escapeModelMatrixControls } from "./modelMatrix.js";
 
 interface PlanEntry {
   label: string;
@@ -14,12 +15,18 @@ interface PlanEntry {
   plan: Plan | null;
 }
 
+function literalMatrixScope(lines: readonly string[]): string {
+  const values = lines.map(escapeModelMatrixControls);
+  const runs = values.flatMap((line) => (line.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(2, ...runs) + 1);
+  return [`${fence}text`, ...values, fence].join("\n");
+}
+
 /** Publish the same scope on green runs without uploading unredacted diagnostic logs. */
 export function writeModelMatrixScope(lines: readonly string[], summaryPath: string | undefined): void {
   if (!summaryPath) return;
-  const escaped = lines.map((line) => line.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("`", "&#96;"));
   try {
-    fs.appendFileSync(summaryPath, `\n### E2E Model Matrix\n\n- ${escaped.join("\n- ")}\n`);
+    fs.appendFileSync(summaryPath, `\n### E2E Model Matrix\n\n${literalMatrixScope(lines)}\n`);
   } catch {
     console.warn("    Could not write the model matrix job summary; scope remains in the E2E log.");
   }
@@ -47,7 +54,7 @@ export async function writeReport(opts: {
   w();
   w("## Model Matrix Coverage");
   w();
-  for (const line of modelMatrixScope) w(`- ${line}`);
+  w(literalMatrixScope(modelMatrixScope));
   w();
 
   // --- Plans ---

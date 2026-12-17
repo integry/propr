@@ -5,8 +5,10 @@ import assert from "node:assert";
 import { describe, test } from "node:test";
 import { isProviderAuthenticationFailure } from "./e2e/providerAuthentication.js";
 import { requireModelMatrixPairs, selectLiveModelMatrix } from "./e2e/modelMatrix.js";
+import { MODEL_TASK_POLL_INTERVAL_MS } from "./e2e/modelTaskTimeout.js";
+import { TimeoutError } from "../packages/cli/src/api/errors.js";
 import {
-  assertModelTasksSucceeded, withE2EWork, triggerSequentialImplementation,
+  assertModelTasksSucceeded, dispatchSingleModelAttempts, withE2EWork, triggerSequentialImplementation,
   waitForPlanIssueCondition, waitForTasks, pollTasksToCompletion,
   isPlannerAuthenticationFailure,
   newModelResult,
@@ -34,6 +36,76 @@ describe("E2E model task completion", () => {
     results[0].taskId = "fixture-known-existing-task";
     const noRequests = Object.create(null) as ApiClient; // zero polls exercises the failure without any request
     await assert.rejects(waitForTasks(results, "owner/repo", noRequests, 0), /1\/2 model task\(s\): grok\/grok-fixture/);
+  });
+
+  test("real CLI dispatch handling preserves sibling discovery after false, HTTP refusal and uncertainty", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    t.mock.method(console, "log", () => {});
+    const api = new ApiClient({} as ConfigManager, { baseUrl: "http://synthetic.invalid", token: "synthetic" });
+    const suffix = "opaque-fixture-error";
+    const fetched: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      fetched.push(`${init?.method} ${path}`);
+      if (path === "/api/tasks") return Response.json({ tasks: [
+        { id: "fixture-41-claude-stock-model-a", issueNumber: 41 },
+        { id: "fixture-44-claude-stock-model-d", issueNumber: 44 },
+      ] });
+      if (path.endsWith("/41/implement")) return Response.json({ success: true });
+      if (path.endsWith("/42/implement")) return Response.json({ success: false, message: suffix });
+      if (path.endsWith("/43/implement")) return Response.json({ error: suffix }, { status: 403 });
+      if (path.endsWith("/44/implement")) throw new Error(suffix);
+      if (path.endsWith("/45/implement")) return Response.json({ error: suffix }, { status: 408 });
+      assert.fail(`unexpected fixture route ${path}`);
+    });
+    const attempts = [41, 42, 43, 44, 45].map(issue => ({
+      draftId: "draft", result: newModelResult({ agent_alias: "claude", model_name: "stock-model" }, issue, "single"),
+    }));
+    const started = Promise.withResolvers<void>();
+    const finished = withE2EWork(api, new AbortController().signal, async (scoped) => {
+      const outcome = await dispatchSingleModelAttempts(attempts, scoped);
+      assert.deepEqual(outcome.possiblyDispatched.map(result => result.issueNumber), [41, 44, 45]);
+      assert.deepEqual(outcome.dispatchFailures, [
+        "issue #42: Planner refused to dispatch",
+        "issue #43: Planner refused to dispatch (HTTP 403)",
+        "issue #44: Planner dispatch outcome was not confirmed",
+        "issue #45: Planner dispatch outcome was not confirmed",
+      ]);
+      const located = waitForTasks(outcome.possiblyDispatched, "owner/repo", scoped, 1);
+      started.resolve();
+      await assert.rejects(located, /1\/3 model task\(s\): claude\/stock-model/);
+      assert.equal(attempts[0].result.taskId, "fixture-41-claude-stock-model-a");
+      assert.equal(attempts[3].result.taskId, "fixture-44-claude-stock-model-d", "transport loss may still create a task for cleanup");
+      assert.equal(attempts[1].result.taskId, null);
+      assert.equal(attempts[2].result.taskId, null);
+      assert.ok(!JSON.stringify(attempts).includes(suffix), "no raw error body is recorded");
+    }, 60_000);
+    await started.promise;
+    t.mock.timers.tick(MODEL_TASK_POLL_INTERVAL_MS);
+    await finished;
+    assert.equal(fetched.filter(route => route.startsWith("POST ")).length, 5);
+    assert.deepEqual(fetched.filter(route => route.startsWith("GET ")), ["GET /api/tasks"]);
+  });
+
+  test("a local request timeout remains eligible for discovery, but phase cancellation never starts another request", async (t) => {
+    const api = new ApiClient({} as ConfigManager, { baseUrl: "http://synthetic.invalid", token: "synthetic" });
+    const controller = new AbortController();
+    const reason = new Error("fixture phase was cancelled");
+    const attempts = [41, 42, 43].map(issue => ({
+      draftId: "draft", result: newModelResult({ agent_alias: "claude", model_name: "stock-model" }, issue, "single"),
+    }));
+    const request = t.mock.method(api, "request", async () => { throw new TimeoutError("opaque-fixture-details"); });
+    const outcome = await dispatchSingleModelAttempts([attempts[0]], api);
+    assert.deepEqual(outcome.possiblyDispatched, [attempts[0].result]);
+    assert.deepEqual(outcome.dispatchFailures, ["issue #41: Planner dispatch outcome was not confirmed"]);
+    assert.equal(request.mock.callCount(), 1);
+    request.mock.mockImplementation(async () => { controller.abort(reason); throw new TimeoutError(); });
+    const recorded: number[] = [];
+    await assert.rejects(withE2EWork(api, controller.signal,
+      scoped => dispatchSingleModelAttempts(attempts.slice(1), scoped, (result) => recorded.push(result.issueNumber))),
+      error => error === reason);
+    assert.equal(request.mock.callCount(), 2, "cancellation preempts the next dispatch");
+    assert.deepEqual(recorded, [42], "a cancellation does not claim unattempted work in the report");
   });
 
   test("reports invalidated provider credentials when another model completed", (t) => {
