@@ -1,4 +1,4 @@
-import type { TaskState, TaskStateData, TaskStateExpectation } from '@propr/core';
+import type { TaskState, TaskStateData, TaskStateExpectation, UpdateMetadata } from '@propr/core';
 
 /** A processing task with an acknowledged terminal write for tests that focus on the review prompt. */
 export function createReviewTaskStateFixture(taskId: string) {
@@ -11,8 +11,10 @@ export function createReviewTaskStateFixture(taskId: string) {
         getTaskState: async () => task,
         updateTaskState: async () => task,
         updateHistoryMetadata: async () => task,
-        updateTaskStateIfCurrentDetailed: async (_id: string, _expected: TaskStateExpectation, state: TaskState) => {
-            task = { ...task, state };
+        updateTaskStateIfCurrentDetailed: async (_id: string, _expected: TaskStateExpectation, state: TaskState, metadata: UpdateMetadata) => {
+            task = { ...task, state, history: [...task.history, {
+                state, timestamp: task.updatedAt, reason: metadata.reason ?? '', metadata: metadata.historyMetadata,
+            }] };
             return { state: task, publication: { historyPersisted: true, eventPublished: true, errors: [] } };
         },
     };

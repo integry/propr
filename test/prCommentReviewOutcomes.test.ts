@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -34,6 +35,7 @@ let reviewResults: ReviewResult[] = [];
 const scoreRows: ReturnType<typeof buildReviewScoreInputs>[] = [];
 const verdicts: ReturnType<typeof buildReviewStatusVerdict>[] = [];
 const continuations: Array<{ currentReviewCommentIds: number[]; currentReviewResultCount: number }> = [];
+let duringContinuation: (() => Promise<void>) | undefined;
 
 await mock.module('@propr/core', { namedExports: { ...core,
     AgentRegistry: { getInstance: () => ({ ensureInitialized: async () => undefined }) },
@@ -71,11 +73,14 @@ await mock.module('../src/jobs/ultrafixCiWaitNotice.js', { namedExports: {
 await mock.module('../src/jobs/ultrafixLoopContinuation.js', { namedExports: {
     continueUltrafixLoop: async (input: typeof continuations[number]) => {
         continuations.push(input);
+        await duringContinuation?.();
         return { continued: false, outcome: 'failed', reason: 'no_usable_review', cycleCount: 1 };
     },
 } });
 
 const { executeReviewProcessing } = await import('../src/jobs/prCommentReviewJob.js');
+const { attachPRCommentTaskStateFinalizers } = await import('../src/jobs/prCommentTaskStateFinalizers.js');
+const { REVIEW_PROCESSOR_SETTLES, REVIEW_SETTLEMENT_ID } = await import('../src/jobs/reviewTaskSettlement.js');
 before(async () => {
     await core.db.schema.createTable('task_history', table => {
         table.increments('history_id');
@@ -104,14 +109,16 @@ const bad = (model: string, error: string, id?: number): ReviewResult => ({
 });
 
 type TerminalWinner = 'completed' | 'failed' | 'cancelled' | 'missing' | 'changed';
+type Replacement = 'before continuation' | 'during continuation' | 'SQLite only';
 
-async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; winner?: TerminalWinner; skipped?: boolean; partialPublication?: boolean } = {}) {
+async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; winner?: TerminalWinner; skipped?: boolean; partialPublication?: boolean; replacement?: Replacement; taskId?: string } = {}) {
     reviewResults = results;
     patched.length = scoreRows.length = verdicts.length = continuations.length = 0;
     const states: Array<{ state: TaskState; metadata: UpdateMetadata }> = [];
     const historyPatches: Array<{ state: string; metadata: Record<string, unknown> }> = [];
+    const taskId = options.taskId ?? 'review-task';
     const task = (state: TaskState, version = 1): TaskStateData => ({
-        taskId: 'review-task', issueRef: { number: 42, repoOwner: 'acme', repoName: 'widgets' }, correlationId: 'review',
+        taskId, issueRef: { number: 42, repoOwner: 'acme', repoName: 'widgets' }, correlationId: 'review',
         createdAt: '2026-12-17T09:00:00Z', updatedAt: '2026-12-17T09:00:00Z', version, attempts: 0, history: [], state,
         ...(state === 'cancelled' && { terminalReason: 'cancelled_by_user' }),
     });
@@ -119,18 +126,28 @@ async function run(results: ReviewResult[], options: { ultrafix?: boolean; cance
     const applyDisposition = (winner: TerminalWinner) => {
         currentTask = winner === 'missing' ? null : task(winner === 'changed' ? 'processing' : winner, 2);
     };
+    const timestamp = '2026-12-17T10:00:00Z';
+    const installReplacement = async () => {
+        const recorded = currentTask!;
+        const entry = { state: recorded.state, timestamp, reason: 'replacement', metadata: { [REVIEW_SETTLEMENT_ID]: 'replacement-marker' } };
+        if (options.replacement !== 'SQLite only') currentTask = { ...recorded, version: (recorded.version ?? 0) + 1, history: [...recorded.history, entry] };
+        await core.db('task_history').insert({ task_id: taskId, state: entry.state, timestamp, metadata: JSON.stringify(entry.metadata) });
+    };
+    duringContinuation = options.replacement === 'during continuation' || options.replacement === 'SQLite only' ? installReplacement : undefined;
     const recordState = async (state: TaskState, metadata: UpdateMetadata) => {
         states.push({ state, metadata });
-        currentTask = task(state, (currentTask?.version ?? 0) + 1);
+        currentTask = { ...task(state, (currentTask?.version ?? 0) + 1), history: [...(currentTask?.history ?? []), {
+            state, timestamp, reason: metadata.reason ?? '', metadata: metadata.historyMetadata,
+        }] };
         if (state !== 'processing') await core.db('task_history').insert({
-            task_id: 'review-task', state, timestamp: '2026-12-17T10:00:00Z', metadata: JSON.stringify(metadata.historyMetadata),
+            task_id: taskId, state, timestamp, metadata: JSON.stringify(metadata.historyMetadata),
         });
         return currentTask;
     };
     const result = await executeReviewProcessing({
         job: { id: 'job', data: { commandMode: 'review', ...(options.ultrafix && { ultrafixMeta: { goal: 8, maxCycles: 5, workEpoch: 1 } }) } },
         context: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 42, correlationId: 'review', correlatedLogger: { info() {}, warn() {}, error() {}, debug() {} } },
-        taskId: 'review-task', llm: null, redisClient: { get: async () => null }, state: {},
+        taskId, llm: null, redisClient: { get: async () => null }, state: {},
         stateManager: {
             updateTaskState: async (_id: string, state: TaskState, metadata: UpdateMetadata) => {
                 if (options.winner && state !== 'processing') { applyDisposition(options.winner); return currentTask; }
@@ -141,9 +158,16 @@ async function run(results: ReviewResult[], options: { ultrafix?: boolean; cance
                 // Lost compare-and-set: a different transition won before this job wrote.
                 if (options.winner) { applyDisposition(options.winner); return null; }
                 const next = await recordState(state, metadata);
+                if (options.replacement === 'before continuation') await installReplacement();
                 return { state: next, publication: { historyPersisted: !options.partialPublication, eventPublished: true, errors: [] } };
             },
-            updateHistoryMetadata: async (_id: string, state: string, metadata: Record<string, unknown>) => historyPatches.push({ state, metadata }),
+            updateHistoryMetadata: async (_id: string, state: string, metadata: Record<string, unknown>, expected?: { key: string; value: string }) => {
+                const latest = currentTask?.history.at(-1);
+                if (!expected || currentTask?.state === state && latest?.state === state && latest.metadata?.[expected.key] === expected.value) {
+                    historyPatches.push({ state, metadata });
+                }
+                return currentTask;
+            },
             getTaskState: async () => currentTask,
         },
         validatePRAndComments: async () => options.skipped ? { skip: true, reason: 'already_processed' }
@@ -186,7 +210,7 @@ test('all failed reviewers fail the job and task, preserving failure evidence, n
 
 test('mixed results complete with the failed reviewer named and preserve the usable review score and recap', async () => {
     const { result, terminal } = await run([good('gpt-6-astra', 300), bad('claude-opus-5-5', 'Runner refused the request')]);
-    assert.deepEqual(result, { status: 'complete', pullRequestNumber: 42, reviewsPosted: 1, reviewsFailed: 1 });
+    assert.deepEqual(result, { status: 'complete', taskStateFinalization: REVIEW_PROCESSOR_SETTLES, pullRequestNumber: 42, reviewsPosted: 1, reviewsFailed: 1 });
     assert.equal(terminal?.state, 'completed');
     assert.equal(terminal!.metadata.reason, '1 of 2 reviews posted; claude:claude-opus-5-5 failed: Runner refused the request');
     assert.equal(terminal!.metadata.historyMetadata?.notificationRecap, 'Score 9/10 · 0 issues found · 1 reviewer failed');
@@ -198,7 +222,7 @@ test('mixed results complete with the failed reviewer named and preserve the usa
 
 test('all posted job keeps its existing successful result and reason', async () => {
     const { result, terminal } = await run([good('gpt-6-astra', 300), good('gpt-6-sol', 301)]);
-    assert.deepEqual(result, { status: 'complete', pullRequestNumber: 42, reviewsPosted: 2, reviewsFailed: 0 });
+    assert.deepEqual(result, { status: 'complete', taskStateFinalization: REVIEW_PROCESSOR_SETTLES, pullRequestNumber: 42, reviewsPosted: 2, reviewsFailed: 0 });
     assert.equal(terminal?.state, 'completed');
     assert.equal(terminal!.metadata.reason, 'Review processing completed successfully');
     assert.equal(scoreRows[0].length, 2);
@@ -223,7 +247,7 @@ test('provider-success output rejected by review publication is failed for the t
 
 test('empty, skipped, and cancelled jobs never turn into provider failure', async () => {
     const empty = await run([]);
-    assert.deepEqual(empty.result, { status: 'complete', pullRequestNumber: 42, reviewsPosted: 0, reviewsFailed: 0 });
+    assert.deepEqual(empty.result, { status: 'complete', taskStateFinalization: REVIEW_PROCESSOR_SETTLES, pullRequestNumber: 42, reviewsPosted: 0, reviewsFailed: 0 });
     assert.equal(empty.terminal?.state, 'completed');
     assert.equal(empty.terminal!.metadata.reason, 'No review results were recorded');
     const skipped = await run([], { skipped: true });
@@ -239,7 +263,7 @@ test('empty, skipped, and cancelled jobs never turn into provider failure', asyn
 
 test('cancellation winning the final state update still wins the result and skips continuation', async () => {
     const { result } = await run([bad('claude-opus-5-5', 'Review interrupted')], { ultrafix: true, winner: 'cancelled' });
-    assert.deepEqual(result, { status: 'cancelled', reason: 'cancelled_by_user' });
+    assert.deepEqual(result, { status: 'cancelled', reason: 'cancelled_by_user', taskStateFinalization: REVIEW_PROCESSOR_SETTLES });
     assert.equal(continuations.length, 0);
 });
 
@@ -247,7 +271,7 @@ for (const winner of ['completed', 'failed', 'missing', 'changed'] as const) {
     test(`a ${winner} terminal-write disposition never records a conflicting result or continues Ultrafix`, async () => {
         const results = winner === 'failed' ? [good('gpt-6-astra', 300)] : [bad('claude-opus-5-5', 'Runner refused the request')];
         const { result, terminal, historyPatches } = await run(results, { ultrafix: true, winner });
-        assert.equal(result.status, winner === 'completed' ? 'complete' : 'failed');
+        assert.equal(result.status, winner === 'completed' ? 'complete' : winner === 'failed' ? 'failed' : 'review_settlement_unconfirmed');
         assert.match(result.reason ?? '', winner === 'completed' || winner === 'failed'
             ? /Review task was already (?:completed|failed)/ : /Could not confirm the review task state/);
         assert.equal(result.reviewsPosted, undefined);
@@ -284,3 +308,43 @@ test('opaque reviewer diagnostics never enter task history, the job receipt, or 
     assert.match(terminal!.metadata.reason!, /claude:fixture-model-0 failed: Runner refused the request/);
     assert.match(terminal!.metadata.reason!, /claude:fixture-model-1 failed: API Error: HTTP 401/);
 });
+
+for (const mode of ['competing metadata', 'reopened for retry'] as const) {
+    test(`the worker completion listener leaves ${mode} alone after the review settles`, async () => {
+        const lost = mode === 'competing metadata';
+        const { result } = await run(lost ? [bad('claude-opus-5-5', 'Runner refused the request')] : [good('gpt-6-astra', 300)],
+            lost ? { winner: 'changed' } : {});
+        const current: TaskStateData = {
+            taskId: 'review-task', issueRef: { number: 42, repoOwner: 'acme', repoName: 'widgets' },
+            correlationId: 'new-review', version: 5, createdAt: '2026-12-17T09:00:00Z', updatedAt: '2026-12-17T10:01:00Z',
+            state: 'processing', attempts: lost ? 0 : 1, history: [{ state: 'processing', timestamp: '2026-12-17T10:01:00Z', reason: mode }],
+        };
+        const read = mock.fn(async () => current);
+        const write = mock.fn(async () => ({ state: current, publication: { historyPersisted: true, eventPublished: true, errors: [] } }));
+        const worker = new EventEmitter();
+        const finalizer = attachPRCommentTaskStateFinalizers(worker as never, { getTaskState: read, updateTaskStateIfCurrentDetailed: write } as never);
+        worker.emit('completed', { name: 'processPullRequestComment', id: current.taskId }, result);
+        await finalizer.close();
+        assert.equal(read.mock.calls.length, 0, 'a stale completed event must not reread with fresh authority');
+        assert.equal(write.mock.calls.length, 0, 'a stale completed event must not settle the competing attempt');
+    });
+}
+
+for (const replacement of ['before continuation', 'during continuation', 'SQLite only'] as const) {
+    test(`a same-state replacement ${replacement} does not inherit the review's Ultrafix outcome`, async () => {
+        const taskId = `replacement: ${replacement}`;
+        const { terminal, historyPatches } = await run([good('gpt-6-astra', 300)], { ultrafix: true, replacement, taskId });
+        assert.equal(terminal?.state, 'completed');
+        const owner = terminal!.metadata.historyMetadata?.[REVIEW_SETTLEMENT_ID];
+        assert.equal(typeof owner, 'string');
+        assert.equal(continuations.length, replacement === 'before continuation' ? 0 : 1);
+        assert.equal(historyPatches.filter(patch => patch.state === 'completed').length, replacement === 'SQLite only' ? 1 : 0);
+        const rows = await core.db('task_history').where({ task_id: taskId }).orderBy('history_id');
+        assert.equal(rows.length, 2);
+        const oldest = JSON.parse(rows[0].metadata);
+        const newest = JSON.parse(rows[1].metadata);
+        assert.equal(oldest[REVIEW_SETTLEMENT_ID], owner);
+        assert.equal(oldest.ultrafixOutcome, replacement === 'SQLite only' ? 'failed' : undefined);
+        assert.deepEqual(newest, { [REVIEW_SETTLEMENT_ID]: 'replacement-marker' });
+    });
+}

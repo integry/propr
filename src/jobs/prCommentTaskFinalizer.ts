@@ -10,6 +10,7 @@ import {
     type WorkerStateManager,
 } from '@propr/core';
 import { sanitizeErrorMessage } from './errorSanitizer.js';
+import { REVIEW_PROCESSOR_SETTLES } from './reviewTaskSettlement.js';
 
 const MAX_FINALIZATION_RETRY_DELAY_MS = 1_000;
 const TERMINAL_STATES = new Set<TaskState>([
@@ -27,6 +28,7 @@ export type PRCommentTaskFinalizationOutcome =
     | 'finalized'
     | 'partial_publication'
     | 'already_terminal'
+    | 'owned_by_review_processor'
     | 'retry_pending'
     | 'retry_scheduled'
     | 'state_changed'
@@ -184,6 +186,9 @@ export async function finalizeCompletedPRCommentTask(
     stateManager: TaskStateStore,
     options?: PRCommentTaskFinalizationOptions,
 ): Promise<PRCommentTaskFinalizationResult> {
+    if (result?.taskStateFinalization === REVIEW_PROCESSOR_SETTLES) {
+        return { outcome: 'owned_by_review_processor', stateChanged: false };
+    }
     return applyFinalTransition(taskId, completedTransition(result), stateManager, options);
 }
 

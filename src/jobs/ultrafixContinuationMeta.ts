@@ -3,6 +3,7 @@ import type { Logger } from 'pino';
 import type { UltrafixOutcome } from '@propr/shared';
 import type { UltrafixCommandMeta, WorkerStateManager } from '@propr/core';
 import { TaskStates, db } from '@propr/core';
+import { ownsReviewTaskSettlement, REVIEW_SETTLEMENT_ID, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
 
 interface ContinuationMetaInput {
     continued: boolean;
@@ -41,18 +42,29 @@ export function buildContinuationMeta(r: ContinuationMetaInput, ultrafixMeta?: U
 
 export async function patchUltrafixContinuationMeta(
     stateManager: WorkerStateManager,
-    task: string | { taskId: string; state: typeof TaskStates.COMPLETED | typeof TaskStates.FAILED },
+    task: string | { taskId: string; settlement: ReviewTaskSettlement },
     continuationMeta: Record<string, unknown>, correlatedLogger: Logger,
 ): Promise<void> {
-    const { taskId, state: terminalState } = typeof task === 'string' ? { taskId: task, state: TaskStates.COMPLETED } : task;
-    try { await stateManager.updateHistoryMetadata(taskId, terminalState, continuationMeta); } catch (e) {
+    const { taskId, settlement } = typeof task === 'string' ? { taskId: task, settlement: undefined } : task;
+    const terminalState = settlement?.state ?? TaskStates.COMPLETED;
+    try {
+        const updated = await stateManager.updateHistoryMetadata(taskId, terminalState, continuationMeta,
+            settlement ? { key: REVIEW_SETTLEMENT_ID, value: settlement.id } : undefined);
+        if (settlement && !ownsReviewTaskSettlement(updated, settlement)) return;
+    } catch (e) {
         correlatedLogger.warn({ error: (e as Error).message, taskId }, 'Failed to patch ultrafix metadata into Redis history entry');
+        if (settlement) return;
     }
     try {
-        const row = await db('task_history').where({ task_id: taskId, state: terminalState }).orderBy('timestamp', 'desc').first();
+        const rows = db('task_history').where({ task_id: taskId, state: terminalState });
+        if (settlement) rows.whereRaw('json_extract(metadata, ?) = ?', [`$.${REVIEW_SETTLEMENT_ID}`, settlement.id]);
+        const row = await rows.orderBy('timestamp', 'desc').first();
         if (row) {
             const existing = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : (row.metadata ?? {});
-            await db('task_history').where({ history_id: row.history_id }).update({ metadata: JSON.stringify({ ...existing, ...continuationMeta }) });
+            const update = db('task_history').where({ history_id: row.history_id });
+            // Do not overwrite another writer's metadata even on the acknowledged row.
+            if (settlement) update.where({ metadata: row.metadata });
+            await update.update({ metadata: JSON.stringify({ ...existing, ...continuationMeta }) });
         }
     } catch (e) {
         correlatedLogger.warn({ error: (e as Error).message, taskId }, 'Failed to patch ultrafix metadata into SQLite history entry');

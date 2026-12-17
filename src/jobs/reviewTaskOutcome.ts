@@ -1,10 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { TaskStates, taskStateExpectation, type TaskStateData, type WorkerStateManager } from '@propr/core';
 import type { JobResult, ReviewResult } from './prCommentReviewJob.js';
 import { isPostedReview } from './reviewCompletionComment.js';
 import { reviewFailureDetail } from './reviewCommentFormatter.js';
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
+import { ownsReviewTaskSettlement, reviewProcessorReceipt, REVIEW_SETTLEMENT_ID, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
 
-type ReviewTerminalState = typeof TaskStates.COMPLETED | typeof TaskStates.FAILED;
 const TERMINAL_STATES = new Set<TaskStateData['state']>([TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED]);
 
 function observedReviewJobResult(current: TaskStateData | null, pullRequestNumber: number): JobResult {
@@ -12,7 +13,7 @@ function observedReviewJobResult(current: TaskStateData | null, pullRequestNumbe
         case TaskStates.CANCELLED: return { status: 'cancelled', reason: current.terminalReason };
         case TaskStates.COMPLETED: return { status: 'complete', reason: 'Review task was already completed', pullRequestNumber };
         case TaskStates.FAILED: return { status: 'failed', reason: 'Review task was already failed', pullRequestNumber };
-        default: return { status: 'failed', reason: 'Could not confirm the review task state', pullRequestNumber };
+        default: return { status: 'review_settlement_unconfirmed', reason: 'Could not confirm the review task state', pullRequestNumber };
     }
 }
 
@@ -23,11 +24,11 @@ export async function settleReviewTask(params: {
     pullRequestNumber: number;
     reviewResults: readonly ReviewResult[];
     ultrafixHistoryMeta?: Record<string, unknown>;
-}): Promise<{ result: JobResult; terminalState?: ReviewTerminalState }> {
+}): Promise<{ result: JobResult; settlement?: ReviewTaskSettlement }> {
     const { taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta } = params;
     const current = await stateManager.getTaskState(taskId);
     if (!current || TERMINAL_STATES.has(current.state)) {
-        return { result: observedReviewJobResult(current, pullRequestNumber) };
+        return { result: reviewProcessorReceipt(observedReviewJobResult(current, pullRequestNumber)) };
     }
     const failures: string[] = [];
     const reviewHistory = reviewResults.map(result => {
@@ -42,14 +43,14 @@ export async function settleReviewTask(params: {
     const reviewsFailed = failures.length;
     const reviewsPosted = reviewResults.length - reviewsFailed;
     const allFailed = reviewsPosted === 0 && reviewsFailed > 0;
-    const terminalState = allFailed ? TaskStates.FAILED : TaskStates.COMPLETED;
+    const settlement: ReviewTaskSettlement = { state: allFailed ? TaskStates.FAILED : TaskStates.COMPLETED, id: randomUUID() };
     const reason = reviewsFailed > 0
         ? `${reviewsPosted} of ${reviewResults.length} reviews posted; ${failures.join('; ')}`
         : reviewsPosted === 0 ? 'No review results were recorded' : 'Review processing completed successfully';
     const notificationResults = reviewResults.map((result, index) => ({
         ...result, analysisResult: { ...result.analysisResult, success: reviewHistory[index].success },
     }));
-    const updated = await stateManager.updateTaskStateIfCurrentDetailed(taskId, taskStateExpectation(current), terminalState, {
+    const updated = await stateManager.updateTaskStateIfCurrentDetailed(taskId, taskStateExpectation(current), settlement.state, {
         reason,
         ...(allFailed && { error: { message: reason } }),
         historyMetadata: {
@@ -58,16 +59,18 @@ export async function settleReviewTask(params: {
             notificationRecap: buildReviewNotificationRecap(notificationResults),
             notificationSummary: buildReviewNotificationSummary(notificationResults),
             ...ultrafixHistoryMeta,
+            [REVIEW_SETTLEMENT_ID]: settlement.id,
         },
     });
-    if (updated?.state?.state !== terminalState) {
-        return { result: observedReviewJobResult(updated?.state ?? await stateManager.getTaskState(taskId), pullRequestNumber) };
+    if (!updated || !ownsReviewTaskSettlement(updated.state, settlement)) {
+        const observed = updated?.state ?? await stateManager.getTaskState(taskId);
+        return { result: reviewProcessorReceipt(observedReviewJobResult(observed, pullRequestNumber)) };
     }
-    const result: JobResult = { status: allFailed ? 'failed' : 'complete', ...(allFailed && { reason }), pullRequestNumber, reviewsPosted, reviewsFailed };
+    const result: JobResult = reviewProcessorReceipt({ status: allFailed ? 'failed' : 'complete', ...(allFailed && { reason }), pullRequestNumber, reviewsPosted, reviewsFailed });
     if (!updated.publication?.historyPersisted || !updated.publication.eventPublished) {
         const detail = 'Review state was saved, but history or notification publication was incomplete';
         return { result: { ...result, reason: result.reason ? `${result.reason}; ${detail}` : detail } };
     }
     // Only the writer that published this exact terminal transition may continue Ultrafix.
-    return { result, terminalState };
+    return { result, settlement };
 }
