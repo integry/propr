@@ -57,3 +57,16 @@ export function isPushEvent(payload: unknown): payload is PushEvent {
 export function isStatusEvent(payload: unknown): payload is StatusEventPayload {
     return typeof payload === 'object' && payload !== null && 'sha' in payload && 'state' in payload && !('action' in payload) && !('commits' in payload);
 }
+
+/** Returns same-repo head coordinates when a pull_request.closed webhook arrives. */
+export function getClosedSameRepoPullRequestHead(
+    eventType: string,
+    payload: unknown,
+): { owner: string; repoName: string; ref: string; sha: string } | null {
+    if (eventType !== 'pull_request' || !isPullRequestEvent(payload) || payload.action !== 'closed') return null;
+    const { head } = payload.pull_request;
+    const base = payload.repository;
+    if (!head?.repo?.full_name || head.repo.full_name.toLowerCase() !== base.full_name.toLowerCase()) return null;
+    const [owner, repoName] = base.full_name.split('/');
+    return { owner, repoName, ref: head.ref, sha: head.sha };
+}

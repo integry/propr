@@ -143,6 +143,8 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', { nam
     handlePullRequestConflictDetection: async () => {}, handlePushConflictDetection: async () => {},
 } });
 await mock.module('../packages/core/src/services/autoMergeGate.js', { namedExports: { handleAutoMergePolicyPullRequestEvent: async () => {} } });
+const cleanupClosedPullRequestBranch = mock.fn(async (..._args: string[]) => {});
+await mock.module('../packages/core/src/git/repoManager.js', { namedExports: { cleanupClosedPullRequestBranch } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
 const discovered: any[] = [];
 await initializeWebhookHandler({
@@ -638,6 +640,24 @@ test('issue usage-limit retry passes admission after its source is reconciled as
     assert.equal(retry.data.correlationId, data.correlationId);
     tracker = { state: 'closed', labels: [] };
     assert.equal(await preventWithdrawnJob(retry), 'cancelled_issue_closed');
+});
+
+test('closed PR delivery cancels active work while branch cleanup is pending', { timeout: 5000 }, async () => {
+    const cleanup = Promise.withResolvers<void>();
+    cleanupClosedPullRequestBranch.mock.mockImplementationOnce(() => cleanup.promise);
+    const repository = { full_name: 'acme/widgets' };
+    const sha = 'a'.repeat(40);
+    tracker = { state: 'closed', merged: false };
+    addJob('review', { ...target, pullRequestNumber: 42 }, 'active', 'processPullRequestComment');
+    try {
+        await processWebhookEvent({ repository, action: 'closed', pull_request: {
+            number: 42, state: 'closed', merged: false, head: { repo: repository, ref: 'topic', sha },
+        } }, 'pull_request', 'closed');
+        assert.deepEqual(cleanupClosedPullRequestBranch.mock.calls.at(-1)?.arguments, ['acme', 'widgets', 'topic', sha]);
+        assert.equal(states.get('review').terminalReason, 'cancelled_pr_closed');
+    } finally {
+        cleanup.resolve();
+    }
 });
 
 for (const [kind, reason, action] of [
