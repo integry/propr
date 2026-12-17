@@ -35,3 +35,23 @@ test('the skill uses worker tools and does not turn status or stop into a claim'
     assert.match(mode('stop propr loop'), /do not claim a replacement/u);
     assert.match(skill, /Leaving a chat open is not a background schedule|leaving a chat open is not a background schedule/u);
 });
+
+test('foreground claim examples opt out of unsupported OAuth work using the exact MCP input', async () => {
+    const [skill, guide, worker] = await Promise.all([
+        read('skills/propr-dot-worker/SKILL.md'), read('docs/docs/features/dot-agent.md'),
+        read('packages/api/mcp/dotWorker.ts'),
+    ]);
+    const expected = { includePlanning: false, includeMergeConflicts: false };
+    const tool = worker.split("server.registerTool('claim_dot_work', {")[1]?.split("server.registerTool('heartbeat_dot_work', {")[0] ?? '';
+    const instruction = worker.split("server.registerTool('get_dot_worker_instructions', {")[1]?.split("server.registerTool('claim_dot_work', {")[0] ?? '';
+    for (const key of Object.keys(expected)) {
+        assert.match(tool, new RegExp(key + ': z\\.boolean\\(\\)\\.optional\\(\\)', 'u'), `${key} is a real claim input`);
+        assert.match(tool, new RegExp(key + ' \\?\\? \\(oauth \\|\\| undefined\\)', 'u'), `${key} defaults on for OAuth`);
+    }
+    for (const [source, content] of [['skill', skill], ['guide', guide], ['MCP help', instruction]]) {
+        const json = content.match(/\{\s*"includePlanning"[^{}]+\}/u)?.[0];
+        assert.ok(json, `${source} gives a pasteable claim example`);
+        assert.deepEqual(JSON.parse(json), expected, `${source} opts out of both unsupported kinds`);
+    }
+    assert.match(guide, /### Stage a safe first run[\s\S]*?harmless, read-only Dot `analyze` assignment/u);
+});

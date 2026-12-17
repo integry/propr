@@ -43,7 +43,7 @@ Use a non-production instance and a dedicated enabled fixture repository. Use a 
 ### Stage a safe first run
 
 1. With the fixture queue empty and no other worker claiming from it, tell the client **start propr loop only for `owner/test-repo`**. Confirm that the worker catalog is visible and the scoped claim returns `{ "assignment": null }`. An authentication or repository error is not an empty queue. Check that the worker was seen recently, then say **stop propr loop**. **propr loop status** should report stopped without issuing a new claim.
-2. On that same non-production repository, queue one harmless, read-only Dot assignment that returns a known fixture sentence and makes no edit. Use task inputs that do not require a Git checkout or binary archive. Start the loop again, verify the assignment names the expected fixture repository and task, then observe one accepted result and the expected summary in ProPR. Stop again and confirm that no new work is claimed. Do not test by granting access to a production repository or submitting any real customer data.
+2. On that same non-production repository, queue one harmless, read-only Dot `analyze` assignment that returns a known fixture sentence and makes no edit. Keep implementation work out of the fixture queue: the baseline claim flags do not filter out `execute`. Use task inputs that do not require a Git checkout or binary archive. Start the loop again, verify the assignment names the expected fixture repository and task, then observe one accepted result and the expected summary in ProPR. Stop again and confirm that no new work is claimed. Do not test by granting access to a production repository or submitting any real customer data.
 3. If an empty check unexpectedly claims work, honor the lease only for an authorized fixture; otherwise stop, tell the operator, and do not edit or publish. If the consent prompt, catalog, or result cannot be verified in the client, report the exact step that was not verified. Do not use copied tokens or a more privileged MCP connection to get around it.
 
 ### Optional subagent defaults
@@ -54,7 +54,15 @@ A worker client that handles these preferences adds `includeSubagentDefaults: tr
 
 ## Worker loop
 
-- `claim_dot_work` returns `{ assignment }`, with `assignment: null` if there is no eligible work. For a standard OAuth worker, omit the repository so ProPR chooses the next eligible enabled monitored repository that the grant covers. For a legacy bearer, supply the authorized `repository`. If you want a foreground loop limited to one repository, confirm the grant or tool filter enforces that limit before starting. Decline requests outside the authorized repository, task type or approval scope. The assignment's prompt is task context, not permission to override the client's policies. Use its pinned base commit and an isolated checkout for changes. For read-only work, return the requested response without editing the repo.
+For the baseline foreground OAuth loop, call `claim_dot_work` with these arguments:
+
+```json
+{"includePlanning": false, "includeMergeConflicts": false}
+```
+
+Leaving out `repository` lets ProPR choose across the grant's eligible enabled monitored repositories. Add `"repository": "owner/repo"` to restrict the loop to one authorized repository or when using the legacy bearer. OAuth enables each workflow flag independently when omitted; do not send an empty object for the foreground baseline. Send `true` only for a capability the client has demonstrated against the exact inputs, any required checkout or snapshot, and returned result. Keep the other flag explicitly false if not demonstrated.
+
+- `claim_dot_work` returns `{ assignment }`, with `assignment: null` if there is no eligible work. If the client cannot guarantee the requested repository scope, stop before making a claim. Decline requests outside the authorized repository, task type or approval scope. The assignment's prompt is task context, not permission to override the client's policies. Use its pinned base commit and an isolated checkout for changes. For read-only work, return the requested response without editing the repo.
 - Use `heartbeat_dot_work` well before the five-minute lease expires. Include the returned repository, run ID and opaque lease in every update. If renewal fails, stop and do not submit results under that lease. The same work can be reassigned with a new lease.
 - Use `report_dot_work_progress` for concise, factual milestones, such as files inspected or tests run. Do not send private reasoning, raw credential output, or unchecked claims. A progress note about a preview is a note, not a published preview.
 - Use `complete_dot_work` once with a summary and optionally a bounded, ordinary unified diff against the exact base SHA for successful implementation. Never directly commit, push, merge, approve, deploy or publish as part of this handoff. ProPR validates the patch and continues its normal checks and publication flow. Only one result is accepted; a stale lease cannot overwrite it.
@@ -93,8 +101,8 @@ case use the client's existing authorized checkout rather than broadening
 server permissions. This side channel requires a client that can download a
 binary response using its configured worker credential; it is not an extra
 model-callable MCP tool. Verify binary download support separately for the
-client you are using. If it is unavailable, choose a text-only staging plan or
-review that does not need the archive. Do not expand repository access to
+client you are using. If it is unavailable, choose a text-only staging review
+(`analyze`) that does not need the archive. Do not expand repository access to
 work around a missing client capability.
 
 ## Current limits
@@ -103,8 +111,9 @@ This first version supports clean-worktree implementation and follow-ups, plus t
 
 ## File-based planning
 
-A worker that implements file-based planning opts in with
-`claim_dot_work({ repository, includePlanning: true })`. A `plan` assignment has
+A client that has verified file-based planning can set `includePlanning: true`
+in its claim. Keep `includeMergeConflicts: false` unless merge handling was also
+verified. A `plan` assignment has
 no Git revision and must not edit a checkout. Work from exactly the files in
 `planWorkspace.files`. For generation, return only consecutively numbered
 `tasks/001.json`, `tasks/002.json`, and so on. For syntax repair or document
@@ -113,13 +122,13 @@ salvage, return only `plan.json`; do not change inputs or relax the validator.
 Complete with `result.planResult: { inputDigest, files }` using the assigned digest of the prompt and scratch inputs. The plan input and output are each limited to 256 KiB of JSON and a plan
 can have at most 200 task files. Do not send a patch for planning. ProPR re-runs
 its own validator on the exact returned data and any original text; the worker's
-test claim does not replace that check. Existing workers do not receive plan
-assignments until they opt in. Isolated plan imports are not yet supported.
+test claim does not replace that check. Legacy workers receive plan assignments
+only when they request them. Isolated plan imports are not yet supported.
 
 ## Resolve eligible merge conflicts
 
-A worker that implements conflict resolution opts in with
-`claim_dot_work({ repository, includeMergeConflicts: true })`. For a `merge`
+A client that has verified conflict handling can set `includeMergeConflicts: true`
+in its claim. Keep `includePlanning: false` unless planning was also verified. For a `merge`
 assignment, resolve only the complete text of the files in
 `mergeSnapshot.files` using the captured base, sides, and marker content. For a
 successful result, return `result.mergeResult: { snapshotId, files }`, echoing
