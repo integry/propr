@@ -138,8 +138,9 @@ async function assertCallback(page: Page, clientOrigin: string, outcome: 'code' 
 }
 
 test('Dot consent shows pending with keyboard approval and follows only the registered callback', { timeout: 25_000 }, async t => {
+  const received = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const f = await fixture(t, () => release.promise);
+  const f = await fixture(t, () => { received.resolve(); return release.promise; });
   const browser = await launch(t);
   const page = await openFixturePage(browser, f.origins, { width: 320 });
   const posts: Array<string | null> = [];
@@ -160,39 +161,45 @@ test('Dot consent shows pending with keyboard approval and follows only the regi
   assert.equal(await page.locator('script').evaluate(element => (element as HTMLScriptElement).nonce), nonce);
   assert.equal(await page.getByRole('heading', { name: 'Authorize a Dot worker' }).count(), 1);
   await page.getByRole('button', { name: 'Allow Dot worker access' }).focus();
-  // Playwright locators wait for an in-progress navigation; inspect the live
-  // document via Chromium until the deliberately held response is released.
-  const cdp = await page.context().newCDPSession(page);
+  // Observe after the production submit handler but before Chromium starts
+  // navigation. Renderer commands can stall once that navigation is pending.
+  const marker = 'fixture-consent-submit:';
+  await page.evaluate(prefix => {
+    document.addEventListener('submit', event => {
+      const form = event.target as HTMLFormElement;
+      const status = form.querySelector<HTMLElement>('[data-consent-status]')!;
+      const allow = form.querySelector('button[value="approve"]');
+      const deny = form.querySelector<HTMLButtonElement>('button[value="deny"]');
+      // Dispatch a cancellable second intent directly so Chromium's own
+      // native in-progress form guard cannot mask a broken app handler.
+      const duplicateCancelled = !form.dispatchEvent(new SubmitEvent('submit', {
+        bubbles: true, cancelable: true, submitter: deny,
+      }));
+      console.info(prefix + JSON.stringify({
+        status: !status.hidden && status.getClientRects().length ? status.textContent : null,
+        busy: form.getAttribute('aria-busy'), button: allow?.textContent,
+        disabled: allow?.getAttribute('aria-disabled'), focused: allow === document.activeElement,
+        animation: getComputedStyle(status, '::before').animationName, duplicateCancelled,
+      }));
+    }, { once: true });
+  }, marker);
+  const observation = page.waitForEvent('console', { predicate: event => event.text().startsWith(marker), timeout: 5000 });
   const submitted = page.keyboard.press('Enter');
+  const deadline = new AbortController();
   try {
-    const snapshot = async () => {
-      const response = await cdp.send('Runtime.evaluate', {
-        expression: `(() => {
-          const status = document.querySelector('[data-consent-status]');
-          const form = document.querySelector('[data-consent-form]');
-          const allow = form?.querySelector('button[value="approve"]');
-          return { status: status && !status.hidden && status.getClientRects().length ? status.textContent : null,
-            busy: form?.getAttribute('aria-busy'), button: allow?.textContent, disabled: allow?.getAttribute('aria-disabled'),
-            focused: allow === document.activeElement, animation: status && getComputedStyle(status, '::before').animationName };
-        })()`,
-        returnByValue: true,
-      });
-      return response.result.value as { status: string | null; busy?: string; button?: string; disabled?: string; focused: boolean; animation: string };
-    };
-    let pending = await snapshot();
-    const deadline = Date.now() + 5_000;
-    while (!pending.status && Date.now() < deadline) { await delay(25); pending = await snapshot(); }
-    assert.match(pending.status ?? '', /Connecting/);
-    assert.deepEqual({ ...pending, status: undefined }, {
-      status: undefined, busy: 'true', button: 'Allowing…', disabled: 'true', focused: true, animation: 'none',
+    const [message] = await Promise.race([
+      Promise.all([observation, received.promise, submitted]),
+      delay(5000, undefined, { signal: deadline.signal }).then(() => assert.fail('Expected one held consent POST')),
+    ]);
+    const { status, ...pending } = JSON.parse(message.text().slice(marker.length));
+    assert.match(status ?? '', /Connecting/);
+    assert.deepEqual(pending, {
+      busy: 'true', button: 'Allowing…', disabled: 'true', focused: true, animation: 'none', duplicateCancelled: true,
     });
-    await cdp.send('Runtime.evaluate', { expression: `(() => {
-      const form = document.querySelector('[data-consent-form]');
-      form.requestSubmit(form.querySelector('button[value="deny"]'));
-    })()` });
+    assert.deepEqual(posts, ['approve'], 'the request is held before the callback response is released');
   } finally {
+    deadline.abort();
     release.resolve();
-    await submitted;
   }
   await assertCallback(page, f.clientOrigin, 'code');
   assert.deepEqual(posts, ['approve'], 'double submission must not replace approval with denial');
