@@ -85,6 +85,9 @@ export async function isCurrentPRProcessingLock(
     try {
         const current = await Promise.race([redisClient.get(lockKey), sleep(1_000, null, { signal: timer.signal, ref: false })]);
         return !signal.aborted && current === lockToken;
+    } catch {
+        // An unavailable lock store cannot authorize queue mutation or review publication.
+        return false;
     } finally {
         timer.abort();
     }

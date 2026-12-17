@@ -121,7 +121,7 @@ function analysisRepositoryPin(options: AnalyzeOptions): string | undefined {
 
 function reviewAdmissionOwner(owner: AnalyzeOptions['dotReviewOwner']): DotReviewAdmissionOwner | undefined {
     return owner && { key: owner.key, async assertCurrent() {
-        if (!await owner.isCurrent()) throw new ExecutionAbortedError('PR processing ownership changed before the Dot review was queued.');
+        if (!await owner.isCurrent()) throw new ExecutionAbortedError('ProPR could not confirm PR processing ownership for this Dot review.');
     } };
 }
 

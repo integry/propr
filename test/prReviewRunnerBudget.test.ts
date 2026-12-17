@@ -351,6 +351,6 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
     hasPRLease = false;
     const rejected = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
     assert.equal(rejected.analysisResult.success, false);
-    assert.match(rejected.analysisResult.error ?? '', /ownership changed/);
+    assert.match(rejected.analysisResult.error ?? '', /could not confirm PR processing ownership/);
     assert.equal(rejected.commentId, undefined, 'an old PR owner does not post even a failed review');
 });
