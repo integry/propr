@@ -1,19 +1,13 @@
-import { activeDotOAuthRegistrationIds, isGithubUserWhitelisted } from '@propr/core';
-import { readDotWorkerRuntimePolicy } from '@propr/core/mcp';
+import { activeDotOAuthRegistrationIds, canAuthorizeDotWorker } from '@propr/core';
+import { readDotWorkerRuntimePolicy, sameMcpIdentity } from '@propr/core/mcp';
 import type { Knex } from 'knex';
-import { resolveDurableInstanceAuthorization } from '../authorization.js';
 import { DOT_WORKER_SCOPE, dotWorkerPolicyEnabled, dotWorkerResource, type DotWorkerScope, type McpConfig, type McpScope } from './config.js';
 import { McpOAuthProvider } from './oauth.js';
 import type { McpStore } from './store.js';
 
 export type DotOAuthProvider = McpOAuthProvider<DotWorkerScope>;
 
-export async function canAuthorizeDotWorker(ownerId: string, database: Knex): Promise<boolean> {
-  const role = await resolveDurableInstanceAuthorization(ownerId, database);
-  if (!role.permissions.includes('instance.manage_agents')) return false;
-  const member = await database('instance_members').where({ github_user_id: ownerId }).first<{ github_username: string }>('github_username');
-  return !!member && isGithubUserWhitelisted(member.github_username);
-}
+export { canAuthorizeDotWorker };
 
 export function createDotWorkerOAuth(
   store: McpStore, config: McpConfig, scopeCeiling: () => McpScope[] | undefined = () => config.scopeCeiling,
@@ -23,8 +17,7 @@ export function createDotWorkerOAuth(
     enabled: () => dotWorkerPolicyEnabled({ scopeCeiling: scopeCeiling() }),
     current: async database => {
       const current = await readDotWorkerRuntimePolicy(database).catch(() => null);
-      return !!current && current.origin === config.origin && current.instanceId === config.instanceId
-        && current.encryptionKey.equals(config.encryptionKey);
+      return !!current && sameMcpIdentity(current, config);
     },
     canAuthorize: canAuthorizeDotWorker,
   });
@@ -47,8 +40,7 @@ export async function validDotOAuthGrantIds(provider: DotOAuthProvider): Promise
     // Only the current instance policy can validate the registered grants.
     // If this provider captured an older issuer or key, don't advertise them.
     const current = await readDotWorkerRuntimePolicy(tx);
-    return current && dotWorkerResource(current.origin) === provider.config.resource &&
-      current.instanceId === provider.config.instanceId && current.encryptionKey.equals(provider.config.encryptionKey)
+    return current && sameMcpIdentity(current, provider.config) && dotWorkerResource(current.origin) === provider.config.resource
       ? ids : [];
   });
 }

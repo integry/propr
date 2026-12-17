@@ -1,6 +1,6 @@
 import { db, getConfigWithClient, getDotWorkerSetupSnapshot, type DotWorkerSetupStatus, type RepoToMonitor } from '@propr/core';
 import type { Knex } from 'knex';
-import { readDotWorkerRuntimePolicy } from '@propr/core/mcp';
+import { readDotWorkerRuntimePolicy, sameMcpIdentity } from '@propr/core/mcp';
 import { dotWorkerResource } from '../mcp/config.js';
 import { readDotMcpSetup, type DotMcpSetup } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
@@ -36,7 +36,7 @@ export async function observeOAuthSetup(mcp: DotMcpSetup, database: Knex = db): 
   try {
     const current = await readDotWorkerRuntimePolicy(database);
     if (!current) return { ...absent, setup: { endpointUrl, oauthAuthorization: 'disabled' } };
-    if (current.origin !== config.origin || current.instanceId !== config.instanceId) {
+    if (!sameMcpIdentity(current, config)) {
       return { ...absent, setup: { oauthAuthorization: 'unknown' } };
     }
     const ids = await validDotOAuthGrantIds(createDotWorkerOAuth(new McpStore(database, current.encryptionKey), current));

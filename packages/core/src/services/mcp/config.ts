@@ -23,6 +23,20 @@ export interface McpConfig {
   connect?: { issuer: string; jwks: string; installationId: number; resource: string; tunnelId: string; relayToken: string };
 }
 
+const MCP_INSTANCE_ID = /^[a-zA-Z0-9_-]{8,128}$/;
+
+export function isValidMcpInstanceId(value: string | undefined): value is string {
+  return typeof value === 'string' && MCP_INSTANCE_ID.test(value);
+}
+
+type McpIdentity = Pick<McpConfig, 'origin' | 'instanceId' | 'encryptionKey'>;
+
+/** Resource audiences are checked separately; MCP and Dot share this instance identity. */
+export function sameMcpIdentity(left: McpIdentity, right: McpIdentity): boolean {
+  return left.origin === right.origin && left.instanceId === right.instanceId &&
+    left.encryptionKey.equals(right.encryptionKey);
+}
+
 function httpsUrl(value: string | undefined, name: string): string {
   if (!value) throw new Error(`MCP: ${name} is required`);
   const url = new URL(value);
@@ -44,7 +58,7 @@ export function loadMcpConfig(env: NodeJS.ProcessEnv = process.env, options: Loa
   if (env.MCP_ENABLED !== 'true') return undefined;
   const origin = new URL(httpsUrl(env.MCP_PUBLIC_ORIGIN, 'MCP_PUBLIC_ORIGIN')).origin;
   if (new URL(env.MCP_PUBLIC_ORIGIN!).pathname !== '/') throw new Error('MCP_PUBLIC_ORIGIN must have no path');
-  if (!env.MCP_INSTANCE_ID || !/^[a-zA-Z0-9_-]{8,128}$/.test(env.MCP_INSTANCE_ID)) throw new Error('MCP_INSTANCE_ID must be a stable 8–128 character identifier');
+  if (!isValidMcpInstanceId(env.MCP_INSTANCE_ID)) throw new Error('MCP_INSTANCE_ID must be a stable 8–128 character identifier');
   const encryptionKey = Buffer.from(env.MCP_ENCRYPTION_KEY || '', 'base64');
   if (encryptionKey.length !== 32) throw new Error('MCP_ENCRYPTION_KEY must contain 32 random bytes encoded as base64');
   const config: McpConfig = { origin, resource: `${origin}/api/mcp`, instanceId: env.MCP_INSTANCE_ID, encryptionKey };

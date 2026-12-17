@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import type { Knex } from 'knex';
 import { proprInstanceProxyUrl } from '@propr/shared';
 import { instanceDataDirectory } from './instanceDataDirectory.js';
+import { loadMcpConfig, type McpConfig } from './config.js';
 import { privateKeyStorage } from './privateKeyStorage.js';
 
 /**
@@ -60,6 +61,15 @@ export function deriveTunnelMcpEnvironment(env: NodeJS.ProcessEnv, encryptionKey
     MCP_CONNECT_TRUST: env.MCP_CONNECT_TRUST || 'true',
     MCP_ENCRYPTION_KEY: env.MCP_ENCRYPTION_KEY || encryptionKey?.toString('base64') || '',
   };
+}
+
+/** Shared hosted policy; callers choose whether they may provision or only read the key. */
+export function hostedTunnelMcpConfig(env: NodeJS.ProcessEnv, persistedKey?: Buffer): McpConfig | null {
+  return loadMcpConfig(deriveTunnelMcpEnvironment(env, persistedKey), { hostedTunnel: true }) ?? null;
+}
+
+export function hostedTunnelMcpAllowed(env: NodeJS.ProcessEnv, connectEnabled: boolean): boolean {
+  return env.MCP_ENABLED === 'true' || (env.MCP_ENABLED !== 'false' && connectEnabled);
 }
 
 /** Whether the MCP instance id is derived from the tunnel id rather than set explicitly. */

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Knex } from 'knex';
-import { MCP_SCOPES, type McpScope } from './config.js';
+import { isValidMcpInstanceId, MCP_SCOPES, type McpConfig, type McpScope } from './config.js';
 
 export const DEFAULT_UI_SCOPE_CEILING: McpScope[] = ['read', 'plan', 'review'];
 const MCP_ENCRYPTION_CONTEXT = 'propr:mcp:v1';
@@ -68,4 +68,24 @@ export function derivePublicOrigin(env: NodeJS.ProcessEnv): string | undefined {
     } catch { /* skip */ }
   }
   return undefined;
+}
+
+/** Pure web-managed policy shared by bootstrap, status and worker authorization. */
+export function inspectWebManagedMcpPolicy(settings: McpAdminSettings, env: NodeJS.ProcessEnv) {
+  const origin = derivePublicOrigin(env);
+  const encryptionKey = deriveEncryptionKey(env);
+  const expectedKeyCheckValue = encryptionKey && deriveKeyCheckValue(encryptionKey);
+  const keyChanged = !!(settings.keyCheckValue && expectedKeyCheckValue && settings.keyCheckValue !== expectedKeyCheckValue);
+  const instanceId = env.MCP_INSTANCE_ID || settings.instanceId;
+  const diagnostics = { origin, encryptionKey, expectedKeyCheckValue, keyChanged, instanceId, scopeCeiling: settings.scopeCeiling };
+  if (!settings.enabled) return { ...diagnostics, status: 'disabled' as const };
+  if (!origin || !encryptionKey || !expectedKeyCheckValue) return { ...diagnostics, status: 'incomplete' as const };
+  if (keyChanged) return { ...diagnostics, origin, status: 'key_changed' as const };
+  return { ...diagnostics, origin, encryptionKey, expectedKeyCheckValue, status: 'ready' as const };
+}
+
+export function webManagedMcpConfig(policy: ReturnType<typeof inspectWebManagedMcpPolicy>, instanceId = policy.instanceId): McpConfig | null {
+  if (policy.status !== 'ready' || !isValidMcpInstanceId(instanceId)) return null;
+  return { origin: policy.origin, resource: `${policy.origin}/api/mcp`, instanceId,
+    encryptionKey: policy.encryptionKey, scopeCeiling: policy.scopeCeiling };
 }

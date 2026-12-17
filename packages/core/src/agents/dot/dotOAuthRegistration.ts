@@ -3,7 +3,7 @@ import type { Knex } from 'knex';
 import { DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS } from '@propr/shared';
 import { db } from '../../db/connection.js';
 import { isGithubUserWhitelisted } from '../../utils/userWhitelist.js';
-import { DOT_WORKER_SCOPE, dotOAuthRegistrationKind, dotWorkerResource, McpStore, readDotWorkerRuntimePolicy, type McpConfig } from '../../services/mcp/index.js';
+import { DOT_WORKER_SCOPE, dotOAuthRegistrationKind, dotWorkerResource, McpStore, readDotWorkerRuntimePolicy, sameMcpIdentity, type McpConfig } from '../../services/mcp/index.js';
 
 interface Registration { ownerId: string; refreshId: string; generation: string }
 interface Grant {
@@ -12,6 +12,18 @@ interface Grant {
 }
 interface Refresh { grantId: string; clientId: string; scopes: string[]; used: boolean; expiresAt: number }
 interface RegistrationRow { id: string; owner: string; username: string | null; role: string | null; marker: string; grant: string | null }
+
+function isDotWorkerAdmin(id: string, role: string | null, username: string | null): boolean {
+    // Only saved administrators have instance.manage_agents; bootstrap-only access cannot delegate unattended work.
+    return /^[1-9][0-9]*$/.test(id) && role === 'admin' && isGithubUserWhitelisted(username);
+}
+
+export async function canAuthorizeDotWorker(ownerId: string, database: Knex = db): Promise<boolean> {
+    if (!/^[1-9][0-9]*$/.test(ownerId)) return false;
+    const member = await database('instance_members').where({ github_user_id: ownerId })
+        .first<{ role: string; github_username: string }>('role', 'github_username');
+    return !!member && isDotWorkerAdmin(ownerId, member.role, member.github_username);
+}
 
 function registrations(database: Knex, kind: string, now: number) {
     return database('mcp_records as registration')
@@ -31,7 +43,7 @@ function renewsGrant(token: Refresh | undefined, grant: Grant, now: number): boo
 async function usable(
     row: RegistrationRow, store: McpStore, config: McpConfig, now: number,
 ): Promise<string | undefined> {
-    if (!row.grant || row.role !== 'admin' || !/^[1-9][0-9]*$/.test(row.owner) || !isGithubUserWhitelisted(row.username)) return;
+    if (!row.grant || !isDotWorkerAdmin(row.owner, row.role, row.username)) return;
     try {
         const marker = store.unseal<Registration>(row.marker);
         const grant = store.unseal<Grant>(row.grant);
@@ -101,8 +113,7 @@ export async function reserveDotOAuthRegistration(
     database: Knex.Transaction, expected: McpConfig, grantId: string,
 ): Promise<{ kind: string; generation: string } | undefined> {
     const config = await readDotWorkerRuntimePolicy(database);
-    if (!config || config.origin !== expected.origin || config.instanceId !== expected.instanceId ||
-        !config.encryptionKey.equals(expected.encryptionKey)) return;
+    if (!config || !sameMcpIdentity(config, expected)) return;
     const others = await usableRegistrations(database, config, { ignoreId: grantId, prune: true });
     if (others.length >= MAX_DOT_OAUTH_REGISTRATIONS) return;
     // A routine refresh has a live marker and keeps its admission. If eligibility
