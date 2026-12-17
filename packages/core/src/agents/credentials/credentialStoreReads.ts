@@ -16,16 +16,25 @@ function assertRelative(relative: string): void {
     }
 }
 
+/** `root` resolved, with a trailing separator, for containment checks. */
+function containmentPrefix(root: string): string {
+    const resolved = path.resolve(root);
+    return resolved.endsWith(path.sep) ? resolved : resolved + path.sep;
+}
+
 /**
  * `lstat` of `root/relative` refusing symlinked components below the root,
  * so a link planted in the store cannot redirect a read or a write-back.
  */
 export function lstatInside(root: string, relative: string): fs.Stats | 'symlink' | undefined {
     assertRelative(relative);
-    let current = root;
+    const prefix = containmentPrefix(root);
     const parts = relative.split('/');
     for (let index = 0; index < parts.length; index++) {
-        current = path.join(current, parts[index]);
+        // Resolved and checked against the root before every filesystem call,
+        // on top of `assertRelative`, so no component can step outside it.
+        const current = path.resolve(prefix, parts.slice(0, index + 1).join('/'));
+        if (!current.startsWith(prefix)) throw new CredentialBrokerError(`Invalid credential path: ${relative}`);
         let stat: fs.Stats;
         try { stat = fs.lstatSync(current); } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
@@ -55,10 +64,13 @@ export function readRegularFileInside(root: string, relative: string, maxBytes: 
     const linkStat = lstatInside(root, relative);
     if (!linkStat || linkStat === 'symlink' || !linkStat.isFile()) return undefined;
     if (linkStat.size > maxBytes) return 'oversized';
+    const prefix = containmentPrefix(root);
+    const target = path.resolve(prefix, relative);
+    if (!target.startsWith(prefix)) throw new CredentialBrokerError(`Invalid credential path: ${relative}`);
     let fd: number;
     try {
         // O_NONBLOCK: a FIFO swapped in after the lstat must not block the open.
-        fd = fs.openSync(path.join(root, relative), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+        fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return undefined;
