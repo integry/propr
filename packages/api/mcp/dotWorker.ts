@@ -1,19 +1,18 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { DotAgentQueue, getConfigWithClient, loadMonitoredReposRaw, readDotWorkerConfig, type RepoToMonitor } from '@propr/core';
+import { DotAgentQueue, loadMonitoredReposRaw, readDotWorkerConfig } from '@propr/core';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES } from '@propr/shared';
 import { z } from 'zod';
 import { MCP_MAX_REQUEST_BODY_BYTES, type McpConfig } from './config.js';
-import { recordDotOAuthWorkerPoll, recordDotWorkerPoll, type DotPollRedis } from './dotWorkerPolling.js';
-import { authenticateDotOAuthWorker, type DotOAuthProvider } from './dotOAuth.js';
+import { recordDotOAuthLastClaim, recordDotOAuthWorkerPoll, recordDotWorkerPoll, type DotPollRedis } from './dotWorkerPolling.js';
+import { authenticateDotOAuthWorker, dotWorkerRepositoryPattern, monitoredDotWorkerRepositories, type DotOAuthProvider } from './dotOAuth.js';
 import { DotCheckoutAdmission } from './dotCheckoutAdmission.js';
 import { registerDotCheckoutTools } from './dotCheckoutTools.js';
 
-const repositoryPattern = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
-const repository = z.string().max(255).regex(repositoryPattern).transform(value => value.toLowerCase());
+const repository = z.string().max(255).regex(dotWorkerRepositoryPattern).transform(value => value.toLowerCase());
 const progress = z.object({
   stage: z.enum(['inspecting', 'editing', 'testing', 'preview', 'reporting']),
   message: z.string().min(1).max(2048),
@@ -35,7 +34,8 @@ const leaseFields = { repository, id: z.string().min(1).max(255), lease: z.strin
 type Worker = ReturnType<typeof readDotWorkerConfig>[number];
 type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'> & Partial<Pick<DotAgentQueue, 'claimFrom'>>;
 type AuthorizedWork<T> = (queue: Queue, eligible: readonly string[]) => Promise<T>;
-type WorkerAccess = <T>(repo: string | undefined, action: AuthorizedWork<T>, observe?: (result: T) => boolean) => Promise<T>;
+type Observation<T> = { kind: 'claim' | 'heartbeat'; accepted: (result: T) => boolean };
+type WorkerAccess = <T>(repo: string | undefined, action: AuthorizedWork<T>, observe?: Observation<T>) => Promise<T>;
 type Endpoint = Pick<McpConfig, 'instanceId' | 'resource'>;
 type WorkerEndpointDeps = { db: Knex; redis: DotPollRedis; endpoint: Endpoint; checkout?: DotCheckoutAdmission };
 
@@ -63,7 +63,7 @@ export function buildDotWorkerServer(
   return workerTools(worker.id, false, async (repo, action, observe) => {
     if (!repo || !worker.repositories.includes(repo) || !await monitored(repo)) throw new WorkerRepositoryDenied();
     const result = await action(queue, [repo]);
-    if (observe?.(result)) void recordPoll?.(repo).catch(() => undefined);
+    if (observe?.accepted(result)) void recordPoll?.(repo).catch(() => undefined);
     return result;
   });
 }
@@ -72,7 +72,7 @@ class WorkerRepositoryDenied extends Error {}
 
 function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
   const server = new McpServer({ name: 'propr-dot-worker', version: '1.0.0' });
-  async function invoke<T extends object>(repo: string | undefined, action: AuthorizedWork<T>, observe?: (result: T) => boolean) {
+  async function invoke<T extends object>(repo: string | undefined, action: AuthorizedWork<T>, observe?: Observation<T>) {
     try {
       return { content: [{ type: 'text' as const, text: JSON.stringify(await access(repo, action, observe)) }] };
     } catch (error) {
@@ -85,7 +85,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     description: 'Read worker workflow instructions without claiming or revealing work.',
     inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
   }, () => invoke(undefined, async () => ({
-    instructions: 'Only start polling when the operator explicitly starts this worker. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. If the operator asks to stop, stop claiming work; to invalidate authorization, revoke this worker in ProPR Connected apps. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
+    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
   })));
   server.registerTool('claim_dot_work', {
     description: oauth
@@ -102,13 +102,13 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
       ? await queue.claim(repo, holder, plan, merge)
       : await queue.claimFrom!(eligible, holder, plan, merge);
     return { assignment: assignmentForWorker(assignment, includeSubagentDefaults) };
-  }, () => true)); // an eligible empty claim is real poll evidence
+  }, { kind: 'claim', accepted: () => true })); // an eligible empty claim is real poll evidence
   server.registerTool('heartbeat_dot_work', {
     description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
     inputSchema: z.object(leaseFields).strict(),
   }, ({ repository: repo, id, lease }) => invoke(repo, async queue => ({
     leaseExpiresAt: await queue.heartbeat(repo, holder, id, lease),
-  }), result => result.leaseExpiresAt !== null && result.leaseExpiresAt > Date.now()));
+  }), { kind: 'heartbeat', accepted: result => result.leaseExpiresAt !== null && result.leaseExpiresAt > Date.now() }));
   server.registerTool('report_dot_work_progress', {
     description: 'Record a brief factual report of actions or checks, not private reasoning or credentials.',
     inputSchema: z.object({ ...leaseFields, progress }).strict(),
@@ -137,29 +137,25 @@ export async function serveDotWorkerRequest(worker: Worker, req: Request, res: R
   return serve(() => buildDotWorkerServer(worker, queue, monitored, repo => recordDotWorkerPoll(redis, endpoint, worker, repo)), req, res);
 }
 
-async function monitoredRepositories(database: Knex): Promise<string[]> {
-  const repos = await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], database, true);
-  if (!Array.isArray(repos)) return [];
-  return [...new Set(repos.flatMap(repo => repo?.enabled === true && typeof repo.name === 'string'
-    && repo.name.length <= 255 && repositoryPattern.test(repo.name) ? [repo.name.toLowerCase()] : []))];
-}
-
 type DotOAuthAccess = { id: string; grantId: string; provider: DotOAuthProvider; bearer: string };
 
 export function buildDotOAuthWorkerServer(worker: DotOAuthAccess, { db, redis, endpoint, checkout = new DotCheckoutAdmission() }: WorkerEndpointDeps,
   disconnected?: AbortSignal) {
   async function access<T>(repo: string | undefined, action: (queue: DotAgentQueue, eligible: readonly string[]) => Promise<T>,
-    observe?: (result: T) => boolean): Promise<T> {
+    observe?: Observation<T>): Promise<T> {
     // All reads and the exact lease operation share SQLite's transaction,
     // serialized with same-DB revocation and repository policy writes.
-    const { result, eligible } = await db.transaction(async tx => {
+    const { result, eligible, generation } = await db.transaction(async tx => {
       const current = await authenticateDotOAuthWorker(worker.provider, worker.bearer, tx);
       if (current?.id !== worker.id) throw new Error('Dot worker authorization ended');
-      const scope = await monitoredRepositories(tx);
+      const scope = await monitoredDotWorkerRepositories(tx);
       if (repo && !scope.includes(repo)) throw new WorkerRepositoryDenied();
-      return { result: await action(new DotAgentQueue(tx), scope), eligible: scope.length > 0 };
+      return { result: await action(new DotAgentQueue(tx), scope), eligible: scope.length > 0, generation: current.generation };
     });
-    if (eligible && observe?.(result)) void recordDotOAuthWorkerPoll(redis, endpoint, worker.grantId);
+    if (eligible && observe?.accepted(result)) {
+      void recordDotOAuthWorkerPoll(redis, endpoint, worker.grantId);
+      if (observe.kind === 'claim') void recordDotOAuthLastClaim(redis, endpoint, { id: worker.grantId, generation });
+    }
     return result;
   }
   const server = workerTools(worker.id, true, access);

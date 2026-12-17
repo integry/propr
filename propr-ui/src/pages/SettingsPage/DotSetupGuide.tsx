@@ -2,13 +2,15 @@ import type { ReactNode } from 'react';
 import { Check, ChevronDown, CircleHelp, Minus } from 'lucide-react';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
 import type { AgentHealthState } from './useAgentHealth';
+import { RelativeTime } from '../../components/ui/RelativeTime';
+import { formatDateTime, parseDate } from '../../utils/dateFormat';
 import { DotWorkerEndpointCopy } from './DotWorkerEndpointCopy';
 
 const DOT_SETUP_DOCS = 'https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once';
 
 type SetupState = 'verified' | 'not_configured' | 'not_verified' | 'unknown';
 type DotSetupChecks = NonNullable<AgentHealthResult['dotSetupChecks']>;
-type CheckCopy = { label: string; next: string; description: ReactNode; verifiedText?: string; setupText?: string; extra?: ReactNode };
+type CheckCopy = { label: string; next: string; description: ReactNode; verifiedText?: string; setupText?: string; notSeenText?: string; extra?: ReactNode };
 type DisplayCheck = CheckCopy & { state: SetupState };
 const LEGACY_CHECKS: Array<CheckCopy & { key: keyof DotSetupChecks }> = [
   { key: 'mcpHttps', label: 'HTTPS MCP endpoint', next: 'enable HTTPS MCP',
@@ -62,7 +64,7 @@ function authorizationCheck(setup: AgentHealthResult['dotWorkerSetup']): Display
   };
 }
 
-function oauthPollingCheck(setup: AgentHealthResult['dotWorkerSetup']): DisplayCheck {
+function oauthPollingCheck(setup: AgentHealthResult['dotWorkerSetup'], lastCheck: Date | null): DisplayCheck {
   // A generic worker check can belong to a legacy bearer, not this OAuth flow.
   // A stale sample also stops counting when authorization is no longer valid.
   let state: SetupState = 'unknown';
@@ -74,25 +76,31 @@ function oauthPollingCheck(setup: AgentHealthResult['dotWorkerSetup']): DisplayC
   }
   return {
     label: 'Worker polling',
-    next: 'start the loop in an open chat',
+    next: 'check for work in an open chat',
     state, verifiedText: 'OAuth worker seen recently', setupText: 'Requires authorization',
-    description: <>Keep the Dot chat open and say <code>start propr loop</code>. Say <code>stop propr loop</code> to stop taking new work. A recent OAuth poll confirms worker activity on this instance, not that this chat is still connected.</>,
+    notSeenText: lastCheck ? 'No recent worker activity' : undefined,
+    description: <>For a work check in this chat, say <code>start propr loop in foreground</code>. A scheduled watch without verified review-only support checks connectivity only. Recent OAuth activity does not prove this chat is still connected.</>,
+    extra: lastCheck ? <p className="mt-0.5 text-slate-700">Last checked for work: <time dateTime={lastCheck.toISOString()}>{formatDateTime(lastCheck)}</time> (local time)</p>
+      : setup?.oauthAuthorization === 'authorized' && setup.lastOAuthPollAt === null
+        ? <p className="mt-0.5 text-slate-600">No check for new work recorded in the last 7 days.</p> : undefined,
   };
 }
 
-function displayChecks(health?: AgentHealthState): { checks: DisplayCheck[]; usingOAuth: boolean } {
+function displayChecks(health?: AgentHealthState): { checks: DisplayCheck[]; usingOAuth: boolean; lastCheck?: Date | null } {
   const result = health && 'agentId' in health ? health : undefined;
   const endpoint = trustedDotWorkerEndpoint(result?.dotWorkerSetup?.endpointUrl);
   if (!endpoint) {
     const legacy = legacySetupChecks(health);
     return { checks: LEGACY_CHECKS.map(check => ({ ...check, state: legacy[check.key] })), usingOAuth: false };
   }
-  return { usingOAuth: true, checks: [
+  const setup = result?.dotWorkerSetup;
+  const lastCheck = setup?.oauthAuthorization === 'authorized' ? parseDate(setup.lastOAuthPollAt) : null;
+  return { usingOAuth: true, lastCheck, checks: [
     { label: 'Dot worker endpoint', next: 'enable HTTPS MCP', state: 'verified', verifiedText: 'Configured',
       description: 'Add this HTTPS URL as a separate MCP connection in ChatGPT or another compatible client.',
       extra: <DotWorkerEndpointCopy endpoint={endpoint} /> },
-    authorizationCheck(result?.dotWorkerSetup),
-    oauthPollingCheck(result?.dotWorkerSetup),
+    authorizationCheck(setup),
+    oauthPollingCheck(setup, lastCheck),
   ] };
 }
 
@@ -112,7 +120,7 @@ export function DotSetupGuide({ health, onRecheck, readOnly }: {
   onRecheck?: () => void;
   readOnly?: boolean;
 }) {
-  const { checks, usingOAuth } = displayChecks(health);
+  const { checks, usingOAuth, lastCheck } = displayChecks(health);
   const checking = health?.status === 'checking';
   return (
     <details className="group min-w-0 rounded-md border border-slate-200 bg-slate-50/60 px-3 text-xs text-slate-700">
@@ -120,12 +128,13 @@ export function DotSetupGuide({ health, onRecheck, readOnly }: {
         <ChevronDown className="size-3.5 shrink-0 self-center transition-transform group-open:rotate-180" aria-hidden="true" />
         <span className="font-medium text-slate-900">Dot worker setup</span>
         <span className="min-w-0 text-slate-600" aria-live="polite">{setupSummary(checks, checking, Boolean(health), Boolean(onRecheck && !readOnly))}</span>
+        {lastCheck && <RelativeTime value={lastCheck} prefix="Last checked for work:" className="min-w-0 text-slate-700" />}
       </summary>
       <div className="space-y-2 border-t border-slate-200 py-3">
         <ol className="space-y-2.5">
-          {checks.map(({ label, description, state, verifiedText, setupText, extra }) => {
+          {checks.map(({ label, description, state, verifiedText, setupText, notSeenText, extra }) => {
             const { icon: Icon, text, color } = appearances[state] ?? appearances.unknown;
-            const status = (state === 'verified' ? verifiedText : state === 'not_configured' ? setupText : undefined) ?? text;
+            const status = (state === 'verified' ? verifiedText : state === 'not_configured' ? setupText : notSeenText && state === 'not_verified' ? notSeenText : undefined) ?? text;
             return (
               <li key={label} className="flex min-w-0 gap-2">
                 <Icon className={`mt-px size-3.5 shrink-0 ${color}`} aria-hidden="true" />

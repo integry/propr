@@ -19,6 +19,7 @@ export interface AgentHealthResult {
     endpointUrl?: string;
     oauthAuthorization: 'authorized' | 'not_authorized' | 'disabled' | 'unknown';
     oauthPolling?: 'recent' | 'not_seen' | 'unknown';
+    lastOAuthPollAt?: string | null;
   };
   /** Remote agent runtime (`sprites`, `fly-machines`) the check reported on; absent for Docker. */
   runtime?: string;

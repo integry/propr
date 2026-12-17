@@ -61,12 +61,14 @@ async function usable(
 
 interface ScanOptions { ignoreId?: string; prune?: boolean }
 
+export interface ActiveDotOAuthRegistration { id: string; generation: string }
+
 /** Only the current indexed namespace is scanned, in bounded keyset pages. */
-async function usableRegistrations(database: Knex, config: McpConfig, options: ScanOptions = {}): Promise<string[]> {
+async function usableRegistrations(database: Knex, config: McpConfig, options: ScanOptions = {}): Promise<ActiveDotOAuthRegistration[]> {
     const now = Date.now();
     const kind = dotOAuthRegistrationKind(config);
     const store = new McpStore(database, config.encryptionKey);
-    const ids: string[] = [];
+    const active: ActiveDotOAuthRegistration[] = [];
     let after: string | undefined;
     if (options.prune) {
         await database('mcp_records').where({ kind }).where('expires_at', '<=', now).delete();
@@ -79,20 +81,25 @@ async function usableRegistrations(database: Knex, config: McpConfig, options: S
         const usableRows = await Promise.all(rows.map(row => usable(row, store, config, now)));
         const stale = [];
         for (const [i, row] of rows.entries()) {
-            if (usableRows[i]) ids.push(row.id); else stale.push(row.id);
+            const generation = usableRows[i];
+            if (generation) active.push({ id: row.id, generation }); else stale.push(row.id);
         }
         if (options.prune && stale.length) await database('mcp_records').where({ kind }).whereIn('id', stale).delete();
-        if (ids.length >= MAX_DOT_OAUTH_REGISTRATIONS || rows.length < MAX_DOT_OAUTH_REGISTRATIONS) {
-            return ids.slice(0, MAX_DOT_OAUTH_REGISTRATIONS);
+        if (active.length >= MAX_DOT_OAUTH_REGISTRATIONS || rows.length < MAX_DOT_OAUTH_REGISTRATIONS) {
+            return active.slice(0, MAX_DOT_OAUTH_REGISTRATIONS);
         }
         after = rows.at(-1)?.id;
     }
 }
 
 /** Run under the caller's short SQLite transaction when used for admission. */
-export async function activeDotOAuthRegistrationIds(database: Knex = db): Promise<string[]> {
+export async function activeDotOAuthRegistrations(database: Knex = db): Promise<ActiveDotOAuthRegistration[]> {
     const config = await readDotWorkerRuntimePolicy(database);
     return config ? usableRegistrations(database, config) : [];
+}
+
+export async function activeDotOAuthRegistrationIds(database: Knex = db): Promise<string[]> {
+    return (await activeDotOAuthRegistrations(database)).map(registration => registration.id);
 }
 
 async function activeGeneration(database: Knex, config: McpConfig, id: string): Promise<string | undefined> {

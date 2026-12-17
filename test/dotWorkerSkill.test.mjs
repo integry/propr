@@ -36,6 +36,28 @@ test('the skill uses worker tools and does not turn status or stop into a claim'
     assert.match(skill, /Leaving a chat open is not a background schedule|leaving a chat open is not a background schedule/u);
 });
 
+test('one-off aliases do not change cadence and scheduled reviews require both server safeguards', async () => {
+    const [skill, guide, worker] = await Promise.all([
+        read('skills/propr-dot-worker/SKILL.md'), read('docs/docs/features/dot-agent.md'),
+        read('packages/api/mcp/dotWorker.ts'),
+    ]);
+    for (const content of [skill, guide, worker]) {
+        assert.match(content, /check propr.*check propr tasks/u);
+        assert.match(content, /reviewOnlyClaim/u);
+        assert.match(content, /reviewClaimWindowMs/u);
+        assert.match(content, /reviewsOnly/u);
+        assert.match(content, /30-minute|30 minutes/u);
+        assert.match(content, /[Cc]onnectivity/u);
+    }
+    assert.match(skill, /Do not create, renew, postpone or otherwise change a watch/u);
+    assert.match(skill, /Never omit the exact configured repository/u);
+    assert.match(skill, /Pause or cancel the saved watch for this exact instance and repository/u);
+    assert.match(skill, /find any existing watch|Find any existing watch/u);
+    assert.match(skill, /must filter for reviews \*\*before leasing\*\*/u);
+    assert.match(guide, /even if\s+nothing was assigned/u);
+    assert.match(guide, /expires after seven days/u);
+});
+
 test('foreground claim examples opt out of unsupported OAuth work using the exact MCP input', async () => {
     const [skill, guide, worker] = await Promise.all([
         read('skills/propr-dot-worker/SKILL.md'), read('docs/docs/features/dot-agent.md'),

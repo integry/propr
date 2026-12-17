@@ -10,7 +10,7 @@ import { activeDotOAuthRegistrationIds, closeConnection, DotCheckoutStore } from
 import { DOT_WORKER_MCP_PATH, DOT_WORKER_RESOURCE_METADATA_PATH, DOT_WORKER_SCOPE } from '../mcp/config.js';
 import { saveMcpAdminSettingRows } from '../mcp/configResolver.js';
 import { createDotWorkerOAuth, validDotOAuthGrantIds } from '../mcp/dotOAuth.js';
-import { readDotWorkerPolling } from '../mcp/dotWorkerPolling.js';
+import { DOT_OAUTH_POLL_HISTORY_SECONDS, readDotWorkerPolling } from '../mcp/dotWorkerPolling.js';
 import { digest } from '../mcp/store.js';
 import type { PendingAuthorization } from '../mcp/oauth.js';
 import { admin, call, callback, csrf, fixture, ordinary, origin, repo, tool, toolValue, worker, type Tokens } from './dotWorkerOAuth.fixture.js';
@@ -123,7 +123,7 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.deepEqual(await checklist(), {
     dotSetupStatus: 'configured',
     dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
-    dotWorkerSetup: { endpointUrl: worker, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
+    dotWorkerSetup: { endpointUrl: worker, oauthAuthorization: 'authorized', oauthPolling: 'not_seen', lastOAuthPollAt: null },
   });
   const list = await call(f, token.access_token, 'tools/list');
   assert.deepEqual(list.json.result.tools.map((entry: { name: string }) => entry.name).sort(), [
@@ -138,6 +138,7 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.equal(await readDotWorkerPolling(f.redis as never, f.config, [], grantIds), 'verified');
   assert.equal((await checklist()).dotSetupChecks.workerPolling, 'verified');
   assert.equal((await checklist()).dotWorkerSetup?.oauthPolling, 'recent');
+  assert.ok((await checklist()).dotWorkerSetup?.lastOAuthPollAt, 'the successful empty OAuth claim records a check time');
 
   const task = { id: randomUUID(), repository: 'fixture/second', kind: 'execute' as const, model: 'synthetic-model',
     baseSha: 'b'.repeat(40), prompt: 'Return the fixed harmless fixture marker.', expiresAt: Date.now() + 60_000 };
@@ -178,6 +179,44 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.equal((await f.refresh(other)).status, 400);
   assert.deepEqual(await validDotOAuthGrantIds(f.workerOAuth), []);
   assert.deepEqual((await checklist()).dotWorkerSetup, { endpointUrl: worker, oauthAuthorization: 'not_authorized', oauthPolling: 'not_seen' });
+});
+
+test('last work check is historical OAuth claim evidence, not a heartbeat, tool read or failed poll', async t => {
+  const f = await fixture(t);
+  const token = (await f.connect()).access_token;
+  const mcp = { config: f.config, status: 'verified' as const, endpoint: f.config };
+  const checklist = (redis = f.redis) => readDotSetupChecklist(redis as never, async () => mcp,
+    async () => ({ status: 'worker_not_configured', eligible: [] }), setup => observeOAuthSetup(setup, f.database));
+  const last = async () => (await checklist()).dotWorkerSetup?.lastOAuthPollAt;
+  const work = { id: randomUUID(), repository: repo, kind: 'analyze' as const, model: 'fixture',
+    prompt: 'Return a harmless fixture marker', expiresAt: Date.now() + 60_000 };
+  await f.queue.enqueue(work);
+
+  const { assignment } = toolValue(await tool(f, token, 'claim_dot_work', { repository: repo }));
+  assert.equal(assignment.id, work.id);
+  const claimRow = [...f.marked.entries()].find(([key]) => key.startsWith('propr:dot:claim-time:v1:'));
+  assert.ok(claimRow);
+  const [key, record] = claimRow;
+  assert.equal(record.expiresAt - Number(record.value), DOT_OAUTH_POLL_HISTORY_SECONDS * 1000);
+  assert.equal(await last(), new Date(Number(record.value)).toISOString());
+
+  const earlier = Date.now() - 3 * 60 * 60_000;
+  f.marked.set(key, { value: String(earlier), expiresAt: earlier + DOT_OAUTH_POLL_HISTORY_SECONDS * 1000 });
+  const presence = [...f.marked.values()].find(marker => marker.value === '1')!;
+  presence.expiresAt = Date.now() - 1;
+  const old = await checklist();
+  assert.equal(old.dotWorkerSetup?.oauthPolling, 'not_seen');
+  assert.equal(old.dotWorkerSetup?.lastOAuthPollAt, new Date(earlier).toISOString());
+
+  assert.ok(toolValue(await tool(f, token, 'heartbeat_dot_work', { repository: repo, id: work.id, lease: assignment.lease })).leaseExpiresAt);
+  await tool(f, token, 'get_dot_worker_instructions');
+  await call(f, token, 'tools/list');
+  assert.equal((await tool(f, token, 'claim_dot_work', { repository: 'fixture/disabled' })).json.result.isError, true);
+  assert.equal((await call(f, 'invalid', 'tools/list')).status, 401);
+  assert.equal(await last(), new Date(earlier).toISOString());
+  assert.equal((await checklist({ ...f.redis, isReady: false })).dotWorkerSetup?.lastOAuthPollAt, undefined);
+  f.marked.get(key)!.expiresAt = Date.now() - 1;
+  assert.equal(await last(), null);
 });
 
 test('OAuth can claim each supported work kind without separate flags, and explicit narrowing still works', async t => {

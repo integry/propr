@@ -689,7 +689,7 @@ export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNe
 export { getConfigWithClient, saveConfig } from './config/configStore.js';
 export { getDotWorkerSetupSnapshot, getDotWorkerSetupStatus, hasConfiguredDotWorkerRepository, type DotWorkerSetupStatus, type EligibleDotWorker } from './config/configManagerAgents.js';
 export { isStockDotAgent, omitUnmodifiedStockDotAgent, planStockDotAgentSave, STOCK_DOT_AGENT_ID, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './config/stockDotAgent.js';
-export { activeDotOAuthRegistrationIds, canAuthorizeDotWorker, matchesDotOAuthRegistration, reserveDotOAuthRegistration } from './agents/dot/dotOAuthRegistration.js';
+export { activeDotOAuthRegistrationIds, activeDotOAuthRegistrations, canAuthorizeDotWorker, matchesDotOAuthRegistration, reserveDotOAuthRegistration, type ActiveDotOAuthRegistration } from './agents/dot/dotOAuthRegistration.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
 export { resolveVibeExecutionConfigPath } from './config/agentConfigPaths.js';

@@ -246,7 +246,8 @@ export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthS
         throw new InvalidTokenError('Dot worker registration is no longer available');
       }
     }
-    return { token, clientId: grant.clientId, scopes, expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(grant.resource), extra: { grantId: grant.id } };
+    return { token, clientId: grant.clientId, scopes, expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(grant.resource),
+      extra: { grantId: grant.id, ...(this.worker && { workerGeneration: record.workerGeneration }) } };
   }
 
   async revokeToken(client: OAuthClientInformationFull, request: { token: string }): Promise<void> {

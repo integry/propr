@@ -53,6 +53,15 @@ export async function fixture(t: TestContext, extraEnv = {}) {
     isReady: true,
     async sendCommand(args: string[]) {
       if (args[0] === 'SET') { marked.set(args[1], { value: args[2], expiresAt: Number(args[4]) }); return 'OK'; }
+      if (args[0] === 'EVAL') {
+        const [, script, keys, key, at, expiresAt] = args;
+        assert.equal(keys, '1');
+        assert.match(script, /prior >= tonumber\(ARGV\[1\]\)/);
+        assert.match(key, /^propr:dot:claim-time:v1:/);
+        if (Number(marked.get(key)?.value ?? 0) >= Number(at)) return 0;
+        marked.set(key, { value: at, expiresAt: Number(expiresAt) });
+        return 1;
+      }
       assert.equal(args[0], 'MGET');
       return args.slice(1).map(id => {
         const marker = marked.get(id);

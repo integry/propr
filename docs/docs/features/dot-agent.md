@@ -15,15 +15,43 @@ Use a client that supports remote MCP with browser sign-in. Enable MCP on your P
 
 If your client supports reusable skills, install the [ProPR Dot worker skill](https://github.com/integry/propr/tree/main/skills/propr-dot-worker) from the matching ProPR release using the client's skill installation process. Install the entire `skills/propr-dot-worker` folder, or add its `SKILL.md` as reusable instructions if that is how your client manages skills. This is a separate step from connecting the MCP server; neither step starts a loop. The live worker may also expose `get_dot_worker_instructions` for a short, read-only guide. That tool neither grants permission nor starts work. The skill is for the external worker client, not the ProPR Extension Library, which would attach instructions to ProPR tasks instead. A client without a compatible MCP OAuth connection or skill installation flow does not gain those capabilities from this guide.
 
-### Run the loop from your chat
+### Start, check, or stop the loop
 
 | Say | What happens |
 | --- | --- |
-| **start propr loop** | Start one foreground loop in this conversation. Use only the repositories you confirmed for this loop and claim at most one assignment at a time. An empty check is normal. |
-| **propr loop status** | Show what is active, stopped, or not yet verified, with the last known check when available. Status never claims a task. |
-| **stop propr loop** | Stop claiming new assignments. An already claimed, authorized assignment may finish while the client is executing and still owns its lease. To stop the current task as well, cancel it in ProPR. |
+| **start propr loop** | Prefer one saved watch for the confirmed instance and repository if the host supports authenticated MCP scheduling. Start with connectivity checks unless both safe review prerequisites below are verified. Reuse an existing watch rather than duplicating it. If scheduling is unavailable, use a bounded foreground check in the open chat. |
+| **check propr** or **check propr tasks** | Check once now on the already configured repository without changing the schedule. Claim at most one authorized review only if the server supports review-only claims. Otherwise report connectivity separately and say the queue wasn’t checked. |
+| **propr loop status** | Separately show whether a watch is saved and enabled, whether it actually ran, whether foreground polling is active, and the last successful claim check when known. Status never claims work. |
+| **stop propr loop** | Pause or cancel the saved watch for this repository and stop new foreground claims. An already claimed, authorized assignment may finish only while the client is executing and still owns its lease. To stop the current task as well, cancel it in ProPR. |
 
-A foreground loop is not a scheduler. Leaving the chat open does not guarantee polling. If the client suspends or ends the turn, it cannot poll or keep a lease alive; start another check from the chat when needed. This version does not install a connector automatically, set notifications, or wake Dot in the background. ProPR's **Worker seen recently** status is evidence of a recent authorized operation, not a promise that a loop is still running.
+The command aliases require the updated worker skill. Review-only claims also
+require an updated worker server and a fresh tool catalog. Refresh discovery
+on the same connection if needed; if the capability is still missing, report
+connectivity only rather than falling back to a general claim.
+
+For personal Dot hosts with a verified MCP scheduling capability, the watch runs
+every 30 minutes. Other clients differ; verify actual scheduler support rather
+than assuming it. The saved watch checks **connectivity only** through
+read-only tool discovery or worker instructions by default. A connectivity
+check does not claim work, renew a lease or prove the queue is empty. Only
+switch to scheduled review claims if the operator authorized them and
+`get_dot_worker_instructions` confirms both `capabilities.reviewOnlyClaim:
+true` and a `capabilities.reviewClaimWindowMs` longer than the actual cadence
+plus margin (at least 10 minutes for a 30-minute cadence). In that case each
+wake can check one already configured repository with `reviewsOnly: true`,
+`includePlanning: false`, and `includeMergeConflicts: false`. The server must
+filter before leasing; the foreground flags alone do not exclude implementation
+work. If no eligible review is found, finish the check without claiming anything
+else. The same review-only filter also applies to an immediate one-off check.
+
+Foreground checks require an executing chat. Leaving the chat open does not
+guarantee polling or make it a background schedule. In **Coding Agents → Dot
+worker setup**, **Last checked for work** shows the latest successful OAuth
+`claim_dot_work` from a currently authorized worker on this instance, even if
+nothing was assigned. It does not show heartbeats, scheduled connectivity
+checks, legacy bearer activity, or activity for a particular chat or repository.
+Use **Check again** to refresh the display. The record expires after seven days
+and may be unavailable if the evidence store has been reset.
 
 ### Legacy bearer clients
 
@@ -42,8 +70,8 @@ Use a non-production instance and a dedicated enabled fixture repository. Use a 
 
 ### Stage a safe first run
 
-1. With the fixture queue empty and no other worker claiming from it, tell the client **start propr loop only for `owner/test-repo`**. Confirm that the worker catalog is visible and the scoped claim returns `{ "assignment": null }`. An authentication or repository error is not an empty queue. Check that the worker was seen recently, then say **stop propr loop**. **propr loop status** should report stopped without issuing a new claim.
-2. On that same non-production repository, queue one harmless, read-only Dot `analyze` assignment that returns a known fixture sentence and makes no edit. Keep implementation work out of the fixture queue: the baseline claim flags do not filter out `execute`. Use task inputs that do not require a Git checkout or binary archive. Start the loop again, verify the assignment names the expected fixture repository and task, then observe one accepted result and the expected summary in ProPR. Stop again and confirm that no new work is claimed. Do not test by granting access to a production repository or submitting any real customer data.
+1. With the fixture queue empty and no other worker claiming from it, tell the client **start propr loop in foreground only for `owner/test-repo`**. Confirm that the worker catalog is visible and the scoped claim returns `{ "assignment": null }`. An authentication or repository error is not an empty queue. Check that the worker was seen recently, then say **stop propr loop**. **propr loop status** should report stopped without issuing a new claim.
+2. On that same non-production repository, queue one harmless, read-only Dot `analyze` assignment that returns a known fixture sentence and makes no edit. Keep implementation work out of the fixture queue: the baseline claim flags do not filter out `execute`. Use task inputs that do not require a Git checkout or binary archive. Start the foreground loop again, verify the assignment names the expected fixture repository and task, then observe one accepted result and the expected summary in ProPR. Stop again and confirm that no new work is claimed. Do not test by granting access to a production repository or submitting any real customer data.
 3. If an empty check unexpectedly claims work, honor the lease only for an authorized fixture; otherwise stop, tell the operator, and do not edit or publish. If the consent prompt, catalog, or result cannot be verified in the client, report the exact step that was not verified. Do not use copied tokens or a more privileged MCP connection to get around it.
 
 ### Optional subagent defaults

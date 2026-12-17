@@ -72,6 +72,7 @@ test('an actual legacy poll does not verify the OAuth checklist step', async t =
   const bearer: Tokens = await f.connect();
   assert.equal((await check()).dotSetupChecks.workerPolling, 'verified', 'legacy/combined field remains compatible');
   assert.equal((await check()).dotWorkerSetup?.oauthPolling, 'not_seen');
+  assert.equal((await check()).dotWorkerSetup?.lastOAuthPollAt, null, 'legacy presence never populates the OAuth time');
   await tool(f, bearer.access_token, 'claim_dot_work');
   assert.equal((await check()).dotWorkerSetup?.oauthPolling, 'recent');
   const oauthKey = [...f.marked.keys()].find(key => key !== legacyKey)!;
@@ -84,23 +85,29 @@ test('an actual legacy poll does not verify the OAuth checklist step', async t =
   const revoked = await check();
   assert.equal(revoked.dotSetupChecks.workerPolling, 'verified');
   assert.equal(revoked.dotWorkerSetup?.oauthPolling, 'not_seen');
+  assert.equal(revoked.dotWorkerSetup?.lastOAuthPollAt, undefined, 'revoked timestamps are hidden');
 });
 
 test('a pruned worker cannot resume on repromotion until it reacquires a slot and receives new access', async t => {
   const f = await fixture(t);
   const original = await f.connect();
+  const check = () => readDotSetupChecklist(f.redis as never, async () => ({ status: 'verified', endpoint: f.config, config: f.config }),
+    async () => ({ status: 'worker_not_configured', eligible: [] }), setup => observeOAuthSetup(setup, f.database));
   const originalId = (await f.workerOAuth.verifyAccessToken(original.access_token)).extra.grantId;
   await seedConnections(f, f.config, { count: MAX_DOT_OAUTH_REGISTRATIONS - 1, prefix: 'next-owner', ownerId: secondAdmin.id });
   await f.queue.enqueue({ id: randomUUID(), repository: repo, kind: 'analyze', model: 'synthetic-model',
     baseSha: 'a'.repeat(40), prompt: 'Read a harmless local synthetic fixture.', expiresAt: Date.now() + 60_000 });
   const { assignment } = toolValue(await tool(f, original.access_token, 'claim_dot_work'));
   const lease = { id: assignment.id, repository: repo, lease: assignment.lease };
+  const polledAt = (await check()).dotWorkerSetup?.lastOAuthPollAt;
+  assert.ok(polledAt);
   const rotate = await f.refresh(original);
   assert.equal(rotate.status, 200);
   const proactive: Tokens = await rotate.json();
   assert.ok(toolValue(await tool(f, proactive.access_token, 'heartbeat_dot_work', lease)).leaseExpiresAt);
   assert.ok(toolValue(await tool(f, original.access_token, 'heartbeat_dot_work', lease)).leaseExpiresAt,
     'normal rotation keeps the active admission and does not interrupt already-issued access');
+  assert.equal((await check()).dotWorkerSetup?.lastOAuthPollAt, polledAt, 'routine refresh and heartbeat preserve last claim evidence');
 
   const owner = f.database('instance_members').where({ github_user_id: admin.id });
   await owner.update({ role: 'member' });
@@ -122,4 +129,5 @@ test('a pruned worker cannot resume on repromotion until it reacquires a slot an
   assert.equal((await call(f, proactive.access_token, 'tools/list')).status, 401, 'previous admission stays invalid after recovery');
   assert.ok(toolValue(await tool(f, successor.access_token, 'heartbeat_dot_work', lease)).leaseExpiresAt,
     'a legitimate successor for the same grant keeps its still-active lease');
+  assert.equal((await check()).dotWorkerSetup?.lastOAuthPollAt, null, 'a reacquired slot cannot inherit the old generation timestamp');
 });

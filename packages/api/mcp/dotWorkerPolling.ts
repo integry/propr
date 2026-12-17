@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import type { EligibleDotWorker } from '@propr/core';
+import type { ActiveDotOAuthRegistration, EligibleDotWorker } from '@propr/core';
 import type { RedisClientType } from 'redis';
 import type { McpConfig } from './config.js';
 
 export const DOT_WORKER_POLL_TTL_SECONDS = 120;
+export const DOT_OAUTH_POLL_HISTORY_SECONDS = 7 * 24 * 60 * 60;
 const COMMAND_BUDGET_MS = 350;
 export type WorkerPollingStatus = 'verified' | 'not_verified' | 'unknown';
 type PollIdentity = EligibleDotWorker['worker'];
@@ -21,10 +22,36 @@ function pollKey(endpoint: Endpoint, worker: PollIdentity, repo: string): string
   return `propr:dot:poll:v1:{${instance}}:${registration}`;
 }
 
-function oauthPollKey(endpoint: Endpoint, grantId: string): string {
+function oauthInstance(endpoint: Endpoint) {
   const publicMcp = endpoint.resource.replace(/\/api\/mcp\/dot$/, '/api/mcp');
-  const instance = digest([endpoint.instanceId, publicMcp]);
-  return `propr:dot:poll:v1:{${instance}}:${digest(['oauth', grantId])}`;
+  return digest([endpoint.instanceId, publicMcp]);
+}
+
+function oauthPollKey(endpoint: Endpoint, grantId: string): string {
+  return `propr:dot:poll:v1:{${oauthInstance(endpoint)}}:${digest(['oauth', grantId])}`;
+}
+
+function oauthLastClaimKey(endpoint: Endpoint, { id, generation }: ActiveDotOAuthRegistration): string {
+  // Separate from legacy/heartbeat evidence and from grants that reacquired a slot.
+  return `propr:dot:claim-time:v1:{${oauthInstance(endpoint)}}:${digest([id, generation])}`;
+}
+
+const RECORD_LATEST_CLAIM = `
+  local prior = tonumber(redis.call('GET', KEYS[1]) or '')
+  if prior and prior >= tonumber(ARGV[1]) then return 0 end
+  redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[2])
+  return 1
+`;
+
+/** Capture server time at a successful, committed claim (including empty), never on heartbeats. */
+export async function recordDotOAuthLastClaim(redis: DotPollRedis, endpoint: Endpoint, registration: ActiveDotOAuthRegistration): Promise<void> {
+  if (!redis.isReady) return;
+  const checkedAt = Date.now();
+  try {
+    await redis.sendCommand(['EVAL', RECORD_LATEST_CLAIM, '1', oauthLastClaimKey(endpoint, registration),
+      String(checkedAt), String(checkedAt + DOT_OAUTH_POLL_HISTORY_SECONDS * 1000)],
+    { abortSignal: AbortSignal.timeout(COMMAND_BUDGET_MS) });
+  } catch { /* Best-effort; a telemetry failure never changes the claim outcome. */ }
 }
 
 /** Successful eligible claims (including empty) and live heartbeats, never registration alone. */
@@ -54,20 +81,42 @@ export async function readDotWorkerPolling(
     : evidence.legacy === 'unknown' || evidence.oauth === 'unknown' ? 'unknown' : 'not_verified';
 }
 
-/** Read both kinds in one bounded Redis operation, keeping the evidence separate. */
+function markerStatus(records: Array<string | null> | null | undefined, { count, from }: { count: number; from: number }): WorkerPollingStatus {
+  if (!count) return 'not_verified';
+  const markers = records?.slice(from, from + count);
+  if (!markers || markers.some(value => value !== null && value !== '1')) return 'unknown';
+  return markers.includes('1') ? 'verified' : 'not_verified';
+}
+
+function latestOAuthClaim(records: Array<string | null> | undefined): string | null | undefined {
+  if (!records?.length) return undefined;
+  const now = Date.now();
+  let latest = 0;
+  for (const value of records) {
+    if (value === null) continue;
+    if (!/^\d{13}$/.test(value) || Number(value) > now) return undefined;
+    const stamp = Number(value);
+    if (now - stamp < DOT_OAUTH_POLL_HISTORY_SECONDS * 1000) latest = Math.max(latest, stamp);
+  }
+  return latest ? new Date(latest).toISOString() : null;
+}
+
+/** One bounded Redis read; heartbeat/legacy presence and claim-time history are independent. */
 export async function readDotWorkerPollingEvidence(
-  redis: DotPollRedis | undefined, endpoint: Endpoint, eligible: readonly EligibleDotWorker[], oauthGrantIds: readonly string[],
-): Promise<{ legacy: WorkerPollingStatus; oauth: WorkerPollingStatus }> {
+  redis: DotPollRedis | undefined, endpoint: Endpoint, eligible: readonly EligibleDotWorker[],
+  oauth: ReadonlyArray<ActiveDotOAuthRegistration | string>,
+): Promise<{ legacy: WorkerPollingStatus; oauth: WorkerPollingStatus; lastOAuthPollAt?: string | null }> {
   const legacyKeys = eligible.flatMap(({ worker, repositories }) => repositories.map(repo => pollKey(endpoint, worker, repo)));
-  const oauthKeys = oauthGrantIds.map(id => oauthPollKey(endpoint, id));
-  const keys = [...legacyKeys, ...oauthKeys];
+  const oauthKeys = oauth.map(grant => oauthPollKey(endpoint, typeof grant === 'string' ? grant : grant.id));
+  const historyKeys = oauth.flatMap(grant => typeof grant === 'string' ? [] : [oauthLastClaimKey(endpoint, grant)]);
+  const keys = [...legacyKeys, ...oauthKeys, ...historyKeys];
   const records = keys.length > 0 && redis?.isReady ? await readPollRecords(redis, keys) : null;
-  const status = (count: number, offset: number): WorkerPollingStatus => {
-    if (!count) return 'not_verified';
-    if (!records) return 'unknown';
-    return records.slice(offset, offset + count).includes('1') ? 'verified' : 'not_verified';
+  const lastOAuthPollAt = latestOAuthClaim(records?.slice(legacyKeys.length + oauthKeys.length));
+  return {
+    legacy: markerStatus(records, { count: legacyKeys.length, from: 0 }),
+    oauth: markerStatus(records, { count: oauthKeys.length, from: legacyKeys.length }),
+    ...(lastOAuthPollAt !== undefined && { lastOAuthPollAt }),
   };
-  return { legacy: status(legacyKeys.length, 0), oauth: status(oauthKeys.length, legacyKeys.length) };
 }
 
 async function readPollRecords(redis: DotPollRedis, keys: string[]): Promise<Array<string | null> | null> {
@@ -80,7 +129,7 @@ async function readPollRecords(redis: DotPollRedis, keys: string[]): Promise<Arr
   signal.addEventListener('abort', onAbort, { once: true });
   try {
     const response = await Promise.race([unavailable, redis.sendCommand(['MGET', ...keys], { abortSignal: signal })]);
-    if (!Array.isArray(response) || response.length !== keys.length || response.some(value => value !== null && value !== '1')) return null;
+    if (!Array.isArray(response) || response.length !== keys.length || response.some(value => value !== null && typeof value !== 'string')) return null;
     return response;
   } catch { return null; }
   finally { signal.removeEventListener('abort', onAbort); }
