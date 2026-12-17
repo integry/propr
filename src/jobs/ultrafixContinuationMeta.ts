@@ -40,13 +40,16 @@ export function buildContinuationMeta(r: ContinuationMetaInput, ultrafixMeta?: U
 }
 
 export async function patchUltrafixContinuationMeta(
-    stateManager: WorkerStateManager, taskId: string, continuationMeta: Record<string, unknown>, correlatedLogger: Logger,
+    stateManager: WorkerStateManager,
+    task: string | { taskId: string; state: typeof TaskStates.COMPLETED | typeof TaskStates.FAILED },
+    continuationMeta: Record<string, unknown>, correlatedLogger: Logger,
 ): Promise<void> {
-    try { await stateManager.updateHistoryMetadata(taskId, TaskStates.COMPLETED, continuationMeta); } catch (e) {
+    const { taskId, state: terminalState } = typeof task === 'string' ? { taskId: task, state: TaskStates.COMPLETED } : task;
+    try { await stateManager.updateHistoryMetadata(taskId, terminalState, continuationMeta); } catch (e) {
         correlatedLogger.warn({ error: (e as Error).message, taskId }, 'Failed to patch ultrafix metadata into Redis history entry');
     }
     try {
-        const row = await db('task_history').where({ task_id: taskId, state: 'completed' }).orderBy('timestamp', 'desc').first();
+        const row = await db('task_history').where({ task_id: taskId, state: terminalState }).orderBy('timestamp', 'desc').first();
         if (row) {
             const existing = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : (row.metadata ?? {});
             await db('task_history').where({ history_id: row.history_id }).update({ metadata: JSON.stringify({ ...existing, ...continuationMeta }) });

@@ -2,6 +2,7 @@ import * as admissionNesting from '../packages/core/src/agents/agentRunNesting.j
 import { beforeEach, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createUltrafixRedis } from './fixtures/ultrafixRedisDouble.js';
+import { redactSecrets } from '../packages/core/src/utils/secretRedaction.js';
 
 const mockQueueAdd = mock.fn(async () => ({}));
 const mockQueueGetJobs = mock.fn(async () => [] as unknown[]);
@@ -57,6 +58,7 @@ await mock.module('@propr/core', {
         loadUltrafixStallLimit: async () => stallLimit,
         loadReviewStatusCheckEnabled: async () => true,
         getModelName: (model: string) => model,
+        redactSecrets,
         resolveAgentModelReasoningLevel: () => undefined,
         resolveRuntimeModelReasoningLevel: () => null,
         resolveLlmLabel: async (model: string) => ({ agentAlias: model.split(':')[0], model: model.split(':')[1] }),

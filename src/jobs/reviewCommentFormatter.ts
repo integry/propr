@@ -11,9 +11,9 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  *     implementation-completion comments.
  */
 
-import { getModelName, type AnalysisResult } from '@propr/core';
+import { getModelName, redactSecrets, type AnalysisResult } from '@propr/core';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
-import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
+import { sanitizeErrorMessage } from './errorSanitizer.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
 import {
@@ -404,13 +404,20 @@ export function describeInvalidReviewOutput(response: string): string {
     return `The review output could not be parsed, so it is not shown.${reason}`;
 }
 
+/** A bounded, redacted diagnostic shared by the public comment and task history. */
+export function sanitizedReviewFailureDetail(errorMessage: string | undefined): string | undefined {
+    const text = errorMessage?.trim();
+    if (!text) return undefined;
+    const detail = sanitizeErrorMessage(redactSecrets(text), 300).split(/\r?\n/).map(line => line.trim()).find(Boolean);
+    return detail && !/^unknown error\.?$/i.test(detail) ? detail : undefined;
+}
+
 /** One sentence saying why a reviewer call failed; never empty. */
 export function describeReviewFailure(errorMessage: string | undefined): string {
     if (isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
-    const detail = stripUpstreamPageTitles((errorMessage ?? '').split('\n').map(line => line.trim()).find(Boolean) ?? '');
-    if (!detail || /^unknown error\.?$/i.test(detail)) return 'The provider call failed without an error message.';
-    const bounded = detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;
-    return `The provider call failed: ${/[.!?…]$/.test(bounded) ? bounded : `${bounded}.`}`;
+    const detail = sanitizedReviewFailureDetail(errorMessage);
+    if (!detail) return 'The provider call failed without an error message.';
+    return `The provider call failed: ${/[.!?…]$/.test(detail) ? detail : `${detail}.`}`;
 }
 
 /**

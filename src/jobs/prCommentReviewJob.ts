@@ -15,11 +15,12 @@ import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitT
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
 import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
-import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
+import { getNextAuthenticatedReviewRecordNumbers, sanitizedReviewFailureDetail } from './reviewCommentFormatter.js';
 import { checkQueuedSubscriptionUsage } from './subscriptionUsageDeferral.js';
 import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
 import { recordReviewMetrics } from './reviewResultMetrics.js';
-import { buildReviewCompletionCommentBody, countReviewOutcomes } from './reviewCompletionComment.js';
+import { buildReviewCompletionCommentBody } from './reviewCompletionComment.js';
+import { settleReviewTask } from './reviewTaskOutcome.js';
 import { taskPageUrl } from './taskPageUrl.js';
 import { persistReviewScores, type ReviewScoreContext } from './reviewScorePersistence.js';
 import { publishReviewOutcomeStatus } from './proprReviewVerdict.js';
@@ -35,7 +36,6 @@ import {
 } from './prTaskTitleHelpers.js';
 import type { Redis } from 'ioredis';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
 import { rejectUnresolvedPRCommentModel } from './prCommentModelAdmissionError.js';
 import { buildReviewPanelOptions, resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
@@ -128,7 +128,7 @@ async function updateReviewCompletionComment(
 
 async function handleUltrafixContinuation(
     action: UltrafixAction,
-    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; epicIncomplete?: { mergedCount: number; totalCount: number } }
+    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; terminalState: typeof TaskStates.COMPLETED | typeof TaskStates.FAILED; epicIncomplete?: { mergedCount: number; totalCount: number } }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if ((await params.stateManager.getTaskState(params.taskId))?.state === 'cancelled') return;
@@ -142,12 +142,12 @@ async function handleUltrafixContinuation(
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
-        await patchUltrafixContinuationMeta(stateManager, taskId, buildContinuationMeta(continuationResult, job.data.ultrafixMeta), correlatedLogger);
+        await patchUltrafixContinuationMeta(stateManager, { taskId, state: params.terminalState }, buildContinuationMeta(continuationResult, job.data.ultrafixMeta), correlatedLogger);
     } catch (contErr) {
         correlatedLogger.error({ error: (contErr as Error).message, pullRequestNumber }, `Ultrafix loop continuation failed after ${action}`);
         const state = await loadUltrafixState(redisClient, repoOwner, repoName, pullRequestNumber).catch(() => null);
-        await patchUltrafixContinuationMeta(stateManager, taskId, buildContinuationMeta({
-            continued: false, reason: (contErr as Error).message, outcome: 'failed', cycleCount: state?.cycleCount,
+        await patchUltrafixContinuationMeta(stateManager, { taskId, state: params.terminalState }, buildContinuationMeta({
+            continued: false, reason: sanitizedReviewFailureDetail((contErr as Error).message) ?? 'Review continuation failed', outcome: 'failed', cycleCount: state?.cycleCount,
             goal: state?.goal, maxCycles: state?.maxCycles,
         }, job.data.ultrafixMeta), correlatedLogger);
     }
@@ -440,31 +440,16 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     await recordReviewMetrics(reviewResults, { pullRequestNumber, repoOwner, repoName, correlationId, taskId });
     await updateReviewCompletionComment(state, reviewResults, { repoOwner, repoName, taskUrl, correlatedLogger });
 
-    const { posted: successCount, failed: failCount } = countReviewOutcomes(reviewResults);
-
     const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, { repoOwner, repoName, pullRequestNumber }, redisClient);
     const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId, headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta, epic: epicProgress };
     await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
     await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext, redis: redisClient }, { logger: correlatedLogger });
 
-    await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
-        reason: 'Review processing completed successfully',
-        historyMetadata: {
-            commandMode: 'review',
-            reviewResults: reviewResults.map(r => ({
-                model: r.assignment.model, label: r.assignment.label,
-                success: r.analysisResult.success, commentId: r.commentId, commentUrl: r.commentUrl, error: r.error,
-            })),
-            notificationRecap: buildReviewNotificationRecap(reviewResults),
-            notificationSummary: buildReviewNotificationSummary(reviewResults),
-            ...ultrafixHistoryMeta,
-        },
-    });
-
-    correlatedLogger.info({ pullRequestNumber, successCount, failCount, totalReviews: assignments.length }, 'Review processing completed');
+    const { result, terminalState } = await settleReviewTask({ taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta });
+    if (result.status === 'cancelled') return result;
+    correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
     const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);
     await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,
-        epicIncomplete: partialEpicCounts(epicProgress) });
-
-    return { status: 'complete', pullRequestNumber, reviewsPosted: successCount, reviewsFailed: failCount };
+        terminalState, epicIncomplete: partialEpicCounts(epicProgress) });
+    return result;
 }
