@@ -19,21 +19,14 @@ async function createHistoryDatabase(): Promise<Knex> {
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await database.schema.createTable('tasks', table => {
     table.text('task_id').primary();
-    table.text('repository');
-    table.text('task_type');
-    table.integer('issue_number');
-    table.integer('pr_number');
-    table.text('correlation_id');
-    table.text('initial_job_data');
-    table.text('model_name');
+    table.text('repository'); table.text('task_type');
+    table.integer('issue_number'); table.integer('pr_number');
+    table.text('correlation_id'); table.text('initial_job_data'); table.text('model_name');
   });
   await database.schema.createTable('task_history', table => {
     table.increments('history_id');
     table.text('task_id');
-    table.text('state');
-    table.text('timestamp');
-    table.text('reason');
-    table.text('metadata');
+    table.text('state'); table.text('timestamp'); table.text('reason'); table.text('metadata');
   });
   await database.schema.createTable('llm_executions', table => {
     table.increments('execution_id');
@@ -199,29 +192,25 @@ test('task history does not infer a review outcome from a processor-owned BullMQ
   const database = await createHistoryDatabase();
   try {
     const now = Date.parse('2026-09-11T00:00:00.000Z');
+    type Entry = { state: string; message: string };
     const routes = createTaskHistoryRoutes({
-      db: database,
-      redisClient: { get: async () => null } as unknown as RedisClientType,
+      db: database, redisClient: { get: async () => null } as unknown as RedisClientType,
       taskQueue: { getJob: async (taskId: string) => ({
         data: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 10 },
         timestamp: now - 2_000, processedOn: now - 1_000, finishedOn: now,
-        returnvalue: taskId === 'legacy' ? { status: 'complete' } : {
-          status: taskId, taskStateFinalization: 'review_processor',
-        },
+        returnvalue: taskId === 'legacy' ? { status: 'complete' } : { status: taskId, taskStateFinalization: 'review_processor' },
       }) } as never,
     });
-    const historyOf = async (taskId: string): Promise<Array<{ state: string; message: string }>> => {
+    const historyOf = async (taskId: string): Promise<Entry[]> => {
       const recorder = responseRecorder();
       await routes.getTaskHistory({ params: { taskId } } as unknown as FlatRequest, recorder.response);
-      return (recorder.body() as { history: Array<{ state: string; message: string }> }).history;
+      return (recorder.body() as { history: Entry[] }).history;
     };
-
     for (const status of ['complete', 'failed', 'review_settlement_unconfirmed']) {
       const history = await historyOf(status);
       assert.deepEqual(history.map(entry => entry.state), ['PENDING', 'PROCESSING'], status);
       assert.equal(history.some(entry => entry.message.includes('successfully')), false, status);
     }
-
     assert.deepEqual((await historyOf('legacy')).map(entry => entry.state), ['PENDING', 'PROCESSING', 'COMPLETED']);
   } finally {
     await database.destroy();
