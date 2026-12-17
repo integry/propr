@@ -18,6 +18,7 @@ import type { InstanceNetworkPolicy } from '../../network/networkPolicy.js';
 import { createDotPlanSnapshot, type DotPlanInput } from '../../services/taskPlanning/dotPlanWorkspace.js';
 import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js';
 import { ExecutionAbortedError, getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
+import type { DotReviewAdmissionOwner } from '../dot/dotReviewAdmission.js';
 import { DotAgentQueue, DOT_MAX_RESULT_TIMEOUT_MS, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
 import { readDotWorkerConfig } from '../dot/dotWorkerConfig.js';
 import { DotCheckoutStore } from '../dot/DotCheckoutStore.js';
@@ -118,6 +119,11 @@ function analysisRepositoryPin(options: AnalyzeOptions): string | undefined {
     return options.repositoryRevision ?? (options.readOnlyWorkspacePath ? worktreeRevision(options.readOnlyWorkspacePath) : undefined);
 }
 
+function reviewAdmissionOwner(owner: AnalyzeOptions['dotReviewOwner']): DotReviewAdmissionOwner | undefined {
+    return owner && { key: owner.key, async assertCurrent() {
+        if (!await owner.isCurrent()) throw new ExecutionAbortedError('PR processing ownership changed before the Dot review was queued.');
+    } };
+}
 
 export class DotAgent implements Agent {
     readonly goalCapable = false;
@@ -156,7 +162,9 @@ export class DotAgent implements Agent {
     }
 
     private async dispatch(request: WorkRequest, model: string, stop: DotStopCheck,
-        { timeout = DEFAULT_TIMEOUT_MS, checkoutPath, scheduledReview }: { timeout?: number; checkoutPath?: string; scheduledReview?: boolean } = {}): Promise<DotAgentWorkState> {
+        { timeout = DEFAULT_TIMEOUT_MS, checkoutPath, scheduledReview, reviewOwner }: {
+            timeout?: number; checkoutPath?: string; scheduledReview?: boolean; reviewOwner?: DotReviewAdmissionOwner;
+        } = {}): Promise<DotAgentWorkState> {
         if (!this.config.enabled || !await this.dependencies.workerConfigured(request.repository)) {
             throw new Error('No Dot worker is configured for this repository.');
         }
@@ -173,14 +181,15 @@ export class DotAgent implements Agent {
             await this.stageCheckout(request, { id, expiresAt }, checkoutPath, signal);
             await stop.check();
             await this.dependencies.queue.enqueue({
-                ...request, model: model.replace(/^dot-/, ''), id, ...(scheduledReview ? { reviewResultTimeoutMs: budget } : { expiresAt }),
+                ...request, model: model.replace(/^dot-/, ''), id, ...(scheduledReview ? { reviewResultTimeoutMs: budget, ...(reviewOwner && { reviewOwner }) } : { expiresAt }),
                 ...(dotSubagentDefaults && { dotSubagentDefaults }),
             });
             enqueued = true;
             // A waiting review uses its existing PR lock and worker slot. The queue
             // owns both phase deadlines; this adapter also has a fixed outer ceiling.
             const ceiling = scheduledReview ? this.dependencies.now() + DOT_REVIEW_CLAIM_WINDOW_MS + budget : expiresAt;
-            const run = await this.awaitResult(id, stop, { ceiling, signal, scheduledReview });
+            const run = await this.awaitResult(id, stop, { ceiling, signal, scheduledReview })
+                .finally(() => reviewOwner?.assertCurrent());
             received = true;
             return run;
         } finally {
@@ -289,7 +298,7 @@ export class DotAgent implements Agent {
                 issueNumber: options.taskNumber && options.taskNumber > 0 ? options.taskNumber : undefined,
                 prNumber: options.prNumber, responseFormat: scheduledReview ? 'text' : options.responseFormat,
                 baseSha,
-            }, model, stop, { timeout: options.timeoutMs, scheduledReview });
+            }, model, stop, { timeout: options.timeoutMs, scheduledReview, reviewOwner: scheduledReview ? reviewAdmissionOwner(options.dotReviewOwner) : undefined });
             await stop.check();
             const result = run.result!;
             return { response: result.summary, success: result.status === 'succeeded', modelUsed: model, executionTimeMs: elapsed(),

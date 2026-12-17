@@ -323,3 +323,64 @@ test('review-only filters before leasing and retains legacy timing and rollback 
     await coax.enqueue(make('legacy-after-rollback'));
     assert.equal((await worker.claim(REPO, 'general'))?.id, 'legacy-after-rollback');
 });
+
+function correlatedReview(id: string, key: string, isCurrent: () => boolean = () => true) {
+    return { ...scheduledReview(id), reviewOwner: { key: key.repeat(64), async assertCurrent() {
+        if (!isCurrent()) throw new Error('stale upstream owner');
+    } } };
+}
+
+test('owner-proven retry replaces orphaned work in place in the queue without renewing its original first-claim deadline', async t => {
+    const { coax, worker, advance } = await fixture(t);
+    let oldCoordinatorOwnsPR = true;
+    const original = correlatedReview('lost-coordinator', '1', () => oldCoordinatorOwnsPR);
+    await coax.enqueue(original);
+    await coax.enqueue(correlatedReview('different-reviewer', '2'));
+    await coax.enqueue({ ...correlatedReview('different-pr', '1'), prNumber: 18 });
+    advance(10 * MINUTE);
+    oldCoordinatorOwnsPR = false;
+    const retry = { ...correlatedReview('retry', '1'), baseSha: '8'.repeat(40), taskId: 'replacement-bullmq-task' };
+    await worker.enqueue(retry);
+    await assert.rejects(coax.enqueue({ ...original, id: 'late-stale-admission' }), /stale upstream owner/);
+    await coax.enqueue(original); // Delayed replay of original ID is only an idempotent no-op.
+    assert.equal(await coax.cancel(original.id), false, 'late finally cannot cancel the replacement');
+    assert.equal((await coax.read(original.id))?.state, 'cancelled');
+    assert.equal((await coax.read('different-reviewer'))?.state, 'pending');
+    assert.equal((await coax.read('different-pr'))?.state, 'pending');
+    assert.equal((await coax.read(retry.id))?.expiresAt, NOW + 45 * MINUTE);
+    advance(20 * MINUTE);
+    const selected = await worker.claim(REPO, 'scheduled-worker', { reviewsOnly: true });
+    assert.notEqual(selected?.id, original.id, 'scheduled polling must never consume the crash orphan');
+    // All three had equal initial admission time, so check the successor without relying on the tie-break.
+    const assignments = [selected, await worker.claim(REPO, 'scheduled-worker', { reviewsOnly: true }),
+        await worker.claim(REPO, 'scheduled-worker', { reviewsOnly: true })];
+    const next = assignments.find(item => item?.id === retry.id);
+    assert.ok(next);
+    assert.equal(next.baseSha, retry.baseSha);
+    assert.equal(next.taskId, retry.taskId);
+    assert.equal(next.expiresAt, NOW + 60 * MINUTE);
+});
+
+test('retry fences an old lease and cannot restart or extend the original execution budget', async t => {
+    const { coax, worker, advance } = await fixture(t);
+    const original = correlatedReview('original-review', '3');
+    await coax.enqueue(original);
+    advance(30 * MINUTE);
+    const old = await worker.claim(REPO, 'old-dot', { reviewsOnly: true });
+    assert.ok(old);
+    advance(MINUTE);
+    const successor = { ...correlatedReview('new-review', '3'), baseSha: '8'.repeat(40) };
+    await coax.enqueue(successor);
+    assert.equal(await worker.heartbeat(REPO, 'old-dot', old.id, old.lease), null);
+    assert.equal(await worker.complete(REPO, 'old-dot', old.id, old.lease, { status: 'succeeded', summary: 'Stale head' }), false);
+    assert.equal(await coax.cancel(old.id), false);
+    const next = await worker.claim(REPO, 'new-dot', { reviewsOnly: true });
+    assert.equal(next?.id, successor.id);
+    assert.equal(next?.baseSha, successor.baseSha);
+    assert.equal(next?.expiresAt, old.expiresAt);
+    assert.equal((await coax.read(successor.id))?.attempts, 2);
+    advance(29 * MINUTE);
+    await worker.enqueue(correlatedReview('too-late', '3'));
+    assert.equal((await coax.read('too-late'))?.state, 'expired');
+    assert.equal(await worker.claim(REPO, 'scheduled', { reviewsOnly: true }), null);
+});

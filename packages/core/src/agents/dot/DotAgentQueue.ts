@@ -5,6 +5,7 @@ import {
     normalizeDotSubagentDefaults, DOT_REVIEW_CLAIM_WINDOW_MS, type DotSubagentDefaults,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
 } from '@propr/shared';
+import { admitDotReview, type DotReviewAdmissionOwner } from './dotReviewAdmission.js';
 import type { DotMergeSnapshot } from './dotMergeSnapshot.js';
 import type { DotPlanSnapshot } from '../../services/taskPlanning/dotPlanWorkspace.js';
 
@@ -37,8 +38,8 @@ export interface DotAgentWork {
 
 /** Only ProPR's pinned PR review adapter submits a relative result budget. */
 export type DotAgentWorkSubmission =
-    | (DotAgentWork & { reviewResultTimeoutMs?: undefined })
-    | (Omit<DotAgentWork, 'expiresAt'> & { reviewResultTimeoutMs: number; expiresAt?: undefined });
+    | (DotAgentWork & { reviewResultTimeoutMs?: undefined; reviewOwner?: undefined })
+    | (Omit<DotAgentWork, 'expiresAt'> & { reviewResultTimeoutMs: number; reviewOwner?: DotReviewAdmissionOwner; expiresAt?: undefined });
 
 type DotClaimLanes = { includePlanning?: boolean; includeMergeConflicts?: boolean; reviewsOnly?: boolean };
 
@@ -145,11 +146,23 @@ function checkWork(work: DotAgentWorkSubmission): string {
 
 function checkWorkTiming(work: DotAgentWorkSubmission): void {
     if (work.reviewResultTimeoutMs === undefined) {
-        if (!Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1) throw new TypeError('Invalid Dot work request');
+        if (work.reviewOwner !== undefined || !Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1) throw new TypeError('Invalid Dot work request');
     } else if (work.expiresAt !== undefined || work.kind !== 'analyze' || !work.prNumber || !work.baseSha || work.responseFormat !== 'text'
-        || !Number.isSafeInteger(work.reviewResultTimeoutMs) || work.reviewResultTimeoutMs < 1_000 || work.reviewResultTimeoutMs > DOT_MAX_RESULT_TIMEOUT_MS) {
+        || !Number.isSafeInteger(work.reviewResultTimeoutMs) || work.reviewResultTimeoutMs < 1_000 || work.reviewResultTimeoutMs > DOT_MAX_RESULT_TIMEOUT_MS
+        || (work.reviewOwner !== undefined && (!/^[a-f0-9]{64}$/.test(work.reviewOwner.key) || typeof work.reviewOwner.assertCurrent !== 'function'))) {
         throw new TypeError('Invalid scheduled Dot PR review');
     }
+}
+
+function identityTiming(work: DotAgentWorkSubmission) {
+    if (work.reviewResultTimeoutMs === undefined) return { work_expires_at: work.expiresAt };
+    return { review_result_timeout_ms: work.reviewResultTimeoutMs, ...(work.reviewOwner && { review_request_key: work.reviewOwner.key }) };
+}
+
+function admissionTiming(work: DotAgentWorkSubmission, now: number) {
+    return work.reviewResultTimeoutMs === undefined ? { work_expires_at: work.expiresAt } : {
+        review_result_timeout_ms: work.reviewResultTimeoutMs, state: 'awaiting' as const, work_expires_at: now + DOT_REVIEW_CLAIM_WINDOW_MS,
+    };
 }
 
 function checkPlanWork(work: Omit<DotAgentWork, 'expiresAt'>): void {
@@ -238,7 +251,8 @@ export class DotAgentQueue {
     constructor(private readonly db: Knex, private readonly now = Date.now) {}
 
     async supportsScheduledReviews(): Promise<boolean> {
-        return this.db.schema.hasColumn(TABLE, 'review_result_timeout_ms');
+        const columns = await this.db(TABLE).columnInfo();
+        return Boolean(columns.review_result_timeout_ms && columns.review_request_key);
     }
 
     async enqueue(work: DotAgentWorkSubmission): Promise<void> {
@@ -259,7 +273,7 @@ export class DotAgentQueue {
         const merge_snapshot_json = work.mergeSnapshot ? JSON.stringify(work.mergeSnapshot) : null;
         const subagent_defaults_json = dotSubagentDefaults ? JSON.stringify(dotSubagentDefaults) : null;
         const identity = {
-            ...payload, ...(resultBudget === undefined ? { work_expires_at: work.expiresAt } : { review_result_timeout_ms: resultBudget }),
+            ...payload, ...identityTiming(work),
             ...(plan_workspace_json && { plan_workspace_json }), ...(merge_snapshot_json && { merge_snapshot_json }),
             ...(subagent_defaults_json && { subagent_defaults_json }),
         };
@@ -267,11 +281,14 @@ export class DotAgentQueue {
             .update(JSON.stringify(identity)).digest('hex');
         await this.purgeOldPayloads(now);
         const admittedAt = work.reviewResultTimeoutMs === undefined ? now : this.now();
-        const timing = work.reviewResultTimeoutMs === undefined ? { work_expires_at: work.expiresAt } : {
-            review_result_timeout_ms: work.reviewResultTimeoutMs, state: 'awaiting' as const,
-            work_expires_at: admittedAt + DOT_REVIEW_CLAIM_WINDOW_MS,
-        };
-        const written = await this.db<WorkRow>(TABLE).insert({ ...payload, ...timing, enqueued_at: admittedAt, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest })
+        const timing = admissionTiming(work, admittedAt);
+        const fields = { ...payload, enqueued_at: admittedAt, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest };
+        if (work.reviewOwner && resultBudget !== undefined) {
+            await admitDotReview(this.db, { ...fields, state: 'awaiting', review_result_timeout_ms: resultBudget,
+                work_expires_at: admittedAt + DOT_REVIEW_CLAIM_WINDOW_MS }, work.reviewOwner, this.now);
+            return;
+        }
+        const written = await this.db<WorkRow>(TABLE).insert({ ...fields, ...timing })
             .onConflict('id').ignore().returning('id');
         if (written.length > 0) return;
         const existing = await this.db<WorkRow>(TABLE).where({ id: work.id }).first('work_digest');
@@ -305,7 +322,7 @@ export class DotAgentQueue {
         // No inference from PR numbers, hashes, or prompts: old generic analyses have no review budget.
         if (filter.reviewsOnly) candidate.where('kind', 'analyze').whereNotNull('review_result_timeout_ms');
         // Only the first successful claim converts the wait deadline into a result deadline.
-        const expiry = reviewSupported ? "case when state = 'awaiting' then ? + review_result_timeout_ms else work_expires_at end" : 'work_expires_at';
+        const expiry = reviewSupported ? "case when state = 'awaiting' and attempts = 0 then ? + review_result_timeout_ms else work_expires_at end" : 'work_expires_at';
         const expiryBindings = reviewSupported ? [now] : [];
         // Keep the search and update in one SQLite statement. Reclaiming
         // changes the token even if the same authenticated Dot is polling.

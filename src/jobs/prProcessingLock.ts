@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Redis } from 'ioredis';
 
 export const PR_PROCESSING_LOCK_TTL_SECONDS = 60 * 60;
@@ -74,6 +75,20 @@ end
 redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
 return 1
 `;
+
+/** A bounded read, safe to use inside the Dot review admission transaction. */
+export async function isCurrentPRProcessingLock(
+    redisClient: Pick<Redis, 'get'>, { lockKey, lockToken, signal }: { lockKey: string; lockToken: string; signal: AbortSignal },
+): Promise<boolean> {
+    if (signal.aborted) return false;
+    const timer = new AbortController();
+    try {
+        const current = await Promise.race([redisClient.get(lockKey), sleep(1_000, null, { signal: timer.signal, ref: false })]);
+        return !signal.aborted && current === lockToken;
+    } finally {
+        timer.abort();
+    }
+}
 
 export function createPRProcessingLockToken(correlationId: string): string {
     return `${correlationId}:${randomUUID()}`;

@@ -346,6 +346,8 @@ export interface AnalyzeOptions {
     taskNumber?: number;
     /** The GitHub PR number when this call is part of a PR follow-up. */
     prNumber?: number;
+    /** Internal owner fence for a Dot review; never serialized to the worker. */
+    dotReviewOwner?: { key: string; isCurrent(): Promise<boolean> };
     /** Type of execution for container naming (e.g., 'plan-generation', 'context-analysis') */
     executionType?: string;
     /** Correlation ID for log tracking */

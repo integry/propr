@@ -302,6 +302,7 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
     let now = started;
     let assignment: DotAgentClaim | null = null;
     let allowClaim = true;
+    let hasPRLease = true;
     const queue = new DotAgentQueue(database, () => now);
     const head = 'd'.repeat(40);
     const model = 'dot-gpt-6.3-astra';
@@ -332,16 +333,24 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
         },
     });
     const ctx = { ...createContext({ dot: { type: 'dot' } }, new Map(), []), reviewedHead: head, registry: { getAgentByAlias: () => agent } };
-    const result = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, ctx as never);
+    const admitted = { ...ctx, dotReviewRun: { request: 'test-correlated-request', isCurrent: async () => hasPRLease } };
+    const result = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
     assert.equal(result.analysisResult.success, true, result.analysisResult.error);
     assert.equal(result.analysisResult.response, response);
     assert.equal(result.analysisResult.executionTimeMs, 47 * minute);
     assert.equal(result.commentId, 1);
 
     allowClaim = false;
-    const expired = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, ctx as never);
+    const expired = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, {
+        ...admitted, dotReviewRun: { ...admitted.dotReviewRun, request: 'another-correlated-request' },
+    } as never);
     assert.equal(expired.analysisResult.success, false);
     assert.equal(expired.analysisResult.executionTimeMs, 45 * minute);
     assert.match(expired.analysisResult.error ?? '', /did not claim this review within 45 minutes/);
     assert.equal(await queue.claim('acme/repo', 'scheduled-fixture', { reviewsOnly: true }), null);
+    hasPRLease = false;
+    const rejected = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
+    assert.equal(rejected.analysisResult.success, false);
+    assert.match(rejected.analysisResult.error ?? '', /ownership changed/);
+    assert.equal(rejected.commentId, undefined, 'an old PR owner does not post even a failed review');
 });

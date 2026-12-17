@@ -52,7 +52,7 @@ import {
 } from './prTaskTitleHelpers.js';
 import type { GitHubToken } from './githubTypes.js';
 import {
-    acquireCurrentPRProcessingLock, persistPRProcessingLockToken, releasePRProcessingLock, startPRProcessingLockHeartbeat,
+    acquireCurrentPRProcessingLock, isCurrentPRProcessingLock, persistPRProcessingLockToken, releasePRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
 import { createPRCommentTaskStateIfMissing, evaluatePRCommentPreExecutionRecovery, handlePRCommentLockContention } from './prCommentCollisionRecovery.js';
 import { checkpointExecutionHandoffUsageLimitRetry, FollowupHandoffOwnershipLostError, gatePredecessorHandoff, markExecutionHandoffAgentExited, markExecutionHandoffCleanupPending, markExecutionHandoffContainer, recordExecutionHandoff, retireExecutionHandoffAfterCleanup, settleExecutionHandoffAfterError, stopAfterHandoffOwnershipLoss, writerOwnedWorktree } from './prCommentHandoffIntegration.js';
@@ -546,7 +546,7 @@ async function runReviewCommandMode(
     params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> },
     executionSignal: AbortSignal,
 ): Promise<JobResult> {
-    const { job, context, taskId, stateManager, llm, state, lockToken } = params;
+    const { job, context, taskId, stateManager, llm, state, lockKey, lockToken } = params;
     // Recovery can advance the continuation HEAD; gate its checks only after publication completes.
     const ultrafixDeferral = await shouldDeferUltrafixReview(job, redisClient, context.correlatedLogger);
     if (ultrafixDeferral) {
@@ -554,7 +554,10 @@ async function runReviewCommandMode(
         await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, ultrafixReviewDeferralUpdate(ultrafixDeferral));
         return { status: 'deferred', reason: 'ultrafix_waiting_for_exact_head_checks' };
     }
-    return runWithExecutionAbortSignal(executionSignal, () => executeReviewProcessing({ job, context, llm, taskId, stateManager, state, redisClient, validatePRAndComments }), hashTaskAttemptToken(lockToken));
+    return runWithExecutionAbortSignal(executionSignal, () => executeReviewProcessing({
+        job, context, llm, taskId, stateManager, state, redisClient, validatePRAndComments,
+        isCurrentPRLease: () => isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal }),
+    }), hashTaskAttemptToken(lockToken));
 }
 
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {

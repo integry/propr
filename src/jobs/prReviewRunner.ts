@@ -1,3 +1,4 @@
+import { dotReviewOptions, type DotReviewRun } from './dotReviewOwnership.js';
 import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import type { EpicCoverage } from './epicCoverageGit.js';
 import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
@@ -63,6 +64,7 @@ export interface RunReviewsContext {
     repoName: string;
     taskId: string;
     taskUrl: string;
+    dotReviewRun?: DotReviewRun;
     reviewedHead?: string;
     reviewedRepository?: { repoOwner: string; repoName: string };
     combinedCommentBody: string;
@@ -306,6 +308,7 @@ export async function runSingleReview(
             executionType: 'pr-review',
             repositoryRevision: ctx.reviewedHead,
             responseFormat: 'text',
+            ...dotReviewOptions(ctx.dotReviewRun, agent.config.type, assignment),
             reasoningLevel: ctx.reasoningLevel,
             timeoutMs: REVIEW_TIMEOUT_MS,
             // The scout's sandbox: a read-only mount and read-only repository tools only.

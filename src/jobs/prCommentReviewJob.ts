@@ -84,6 +84,7 @@ export interface ExecuteReviewParams {
     stateManager: WorkerStateManager;
     state: ProcessingState;
     redisClient: Redis;
+    isCurrentPRLease?: () => Promise<boolean>;
     validatePRAndComments: (octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & { llm: string | null | undefined }) => Promise<{
         skip: boolean;
         reason?: string;
@@ -392,6 +393,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         const reviewCtx: RunReviewsContext = {
             registry, octokit, pullRequestNumber, repoOwner, repoName,
             taskId, taskUrl, combinedCommentBody, reviewedHead: prData!.data.head.sha,
+            ...(params.isCurrentPRLease && { dotReviewRun: { request: correlationId, isCurrent: params.isCurrentPRLease } }),
             reviewedRepository: pullRequestHeadRepository(prData!.data.head.repo),
             // Prior review prose must never become an expanded Ultrafix objective.
             commentHistory: (job.data.ultrafixMeta ? '' : commentHistory) + originalDiscussion,
