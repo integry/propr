@@ -802,6 +802,39 @@ test('a live owner lease estimate cannot release before revocation, and confirme
     await afterReconnect.finish();
 });
 
+test('a late isolated probe error does not fail a waiter after another worker confirms removal', integration, async () => {
+    const remote = remoteRunner('remote:dead-rpc');
+    const other = remoteRunner('remote:healthy-rpc');
+    const config = { instance: 'ordinary-remote-concurrent-proof', limit: 1 };
+    const orphan = (await admitRemote({ id: 'dead-rpc' }, remote.hooks, { config }))!;
+    await orphan.attach('synthetic-concurrent-cleanup');
+    remote.alive.add('synthetic-concurrent-cleanup');
+    await orphan.finish(false);
+
+    let started!: () => void;
+    let lostReply!: () => void;
+    const slowStarted = new Promise<void>(resolve => { started = resolve; });
+    const resumeSlow = new Promise<void>(resolve => { lostReply = resolve; });
+    const slowHooks = { ...remote.hooks, remove: async () => {
+        started();
+        await resumeSlow;
+        throw new Error('synthetic late transport failure');
+    } };
+    const slow = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-rpc' }, other.hooks,
+        { config, signal, onWaiting, pollMs: 10, runners: () => slowHooks }));
+    assert.equal(await slow.reason, 'global_limit');
+    await slowStarted;
+    try {
+        const confirmed = (await admitRemote({ id: 'healthy-rpc' }, other.hooks,
+            { config, pollMs: 10, runners: () => remote.hooks }))!;
+        assert.deepEqual(remote.removed, ['synthetic-concurrent-cleanup']);
+        assert.equal(await redis.hget(agentAdmissionKeys(config.instance)[0], orphan.token), null);
+        await confirmed.finish();
+    } finally { lostReply(); }
+    const admitted = await slow.admission as AgentExecutionHoldLike;
+    await admitted.finish();
+});
+
 test('revoked work occupying the full global limit is not treated as spare capacity', integration, async () => {
     const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
     const remote = remoteRunner('remote:dead-full');

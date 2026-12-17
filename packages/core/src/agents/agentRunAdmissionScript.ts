@@ -313,13 +313,17 @@ if op == 'fence-runner' or op == 'fence-enrolment' then
   return count
 end
 local value = redis.call('HGET', KEYS[1], token)
-if not value then return 0 end
-local r = cjson.decode(value)
 if op == 'recovery-isolated' then
   local config = redis.call('GET', KEYS[2])
-  local generation = config and (cjson.decode(config).generation or 0)
-  return (r.state == 'recovering' and isolatedIdentity(r, generation)) and 1 or 0
+  if not config or config ~= ARGV[4] then return 0 end
+  -- Another worker may have confirmed removal while this one lost its RPC.
+  if not value then return 2 end
+  local record = cjson.decode(value)
+  local generation = cjson.decode(config).generation or 0
+  return (record.state == 'recovering' and isolatedIdentity(record, generation)) and 1 or 0
 end
+if not value then return 0 end
+local r = cjson.decode(value)
 if op == 'release' then
   -- A lease estimate is never sufficient even before the revocation fence
   -- arrives: Redis and the runner enrollment database cannot commit together.

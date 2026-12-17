@@ -343,7 +343,8 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             catch (error) {
                 // A failed probe never releases capacity. Only isolation in the
                 // current ledger generation permits other runners to proceed.
-                if (await call('recovery-isolated', expired[i]) !== 1) throw error;
+                const disposition = await call('recovery-isolated', expired[i], identity);
+                if (disposition !== 1 && disposition !== 2) throw error;
                 continue;
             }
             if (removed) await release(expired[i]);
