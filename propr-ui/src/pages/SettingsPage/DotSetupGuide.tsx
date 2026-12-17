@@ -77,8 +77,9 @@ export function DotSetupGuide({ health, onRecheck, readOnly }: {
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <a href={DOT_SETUP_DOCS} target="_blank" rel="noopener noreferrer"
             className="inline-flex min-h-9 items-center rounded font-medium text-primary-700 underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600">Dot worker setup guide</a>
-          {onRecheck && <button type="button" onClick={onRecheck} disabled={readOnly || checking}
-            className="min-h-9 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 disabled:cursor-not-allowed">Check again</button>}
+          {onRecheck && <button type="button" disabled={readOnly} aria-disabled={checking || undefined}
+            onClick={() => { if (!checking && !readOnly) onRecheck(); }}
+            className="min-h-9 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 aria-disabled:cursor-wait aria-disabled:bg-slate-50 aria-disabled:text-slate-500 disabled:cursor-not-allowed">Check again</button>}
         </div>
       </div>
     </details>

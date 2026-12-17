@@ -1,8 +1,37 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator } from '@playwright/test';
 import type { AgentConfig } from '../src/api/proprTypes';
 import { capture, mockConfiguration } from './coding-agents-configuration.fixtures';
 
 const primary = 'dot-gpt-6.3-astra';
+
+function holdFreshCheck() {
+  let complete: () => void = () => undefined;
+  let requests = 0;
+  const pending = new Promise<void>(resolve => { complete = resolve; });
+  return {
+    respond: () => { requests += 1; return pending; },
+    async verify(setup: Locator) {
+      const check = setup.getByRole('button', { name: 'Check again' });
+      await check.focus();
+      await check.press('Enter');
+      try {
+        await expect(setup).toContainText('Checking setup…');
+        await expect(check).toBeFocused();
+        await expect(check).toHaveAttribute('aria-disabled', 'true');
+        await check.press('Enter');
+        await check.press('Space');
+        await check.evaluate(button => (button as HTMLButtonElement).click());
+        await expect(check).toBeFocused();
+      } finally {
+        complete();
+      }
+      await expect(check).not.toHaveAttribute('aria-disabled', 'true');
+      await expect(check).toBeFocused();
+      expect(requests).toBe(1);
+    },
+  };
+}
+
 for (const width of [1440, 320]) {
   test.describe(`Dot configuration at ${width}px`, () => {
     test.use({ hasTouch: width === 320 });
@@ -13,12 +42,15 @@ for (const width of [1440, 320]) {
       let agents: AgentConfig[] = [];
       let healthRequests = 0;
       const submissions: AgentConfig[] = [];
+      const freshCheck = holdFreshCheck();
       await mockConfiguration(page, [], (route, { pathname, searchParams }) => {
         if (agents[0] && pathname === '/api/agents/' + agents[0].id + '/health') {
           healthRequests += 1;
-          return route.fulfill({ json: { agentId: agents[0].id, status: agents[0].enabled ? 'ready' : 'disabled', dotSetupStatus: 'configured',
+          const json = { agentId: agents[0].id, status: agents[0].enabled ? 'ready' : 'disabled', dotSetupStatus: 'configured',
             dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified',
-              workerPolling: searchParams.get('fresh') === 'true' ? 'verified' : 'not_verified' } } });
+              workerPolling: searchParams.get('fresh') === 'true' ? 'verified' : 'not_verified' } };
+          if (searchParams.get('fresh') === 'true') return freshCheck.respond().then(() => route.fulfill({ json }));
+          return route.fulfill({ json });
         }
         if (pathname !== '/api/config/agents') return;
         if (route.request().method() === 'POST') {
@@ -103,7 +135,7 @@ for (const width of [1440, 320]) {
         await editSetup.locator('summary').click();
         await expect(editSetup.getByText('Not seen yet', { exact: true })).toBeVisible();
       }
-      await editSetup.getByRole('button', { name: 'Check again' }).click();
+      await freshCheck.verify(editSetup);
       await expect(editSetup).toContainText('3 of 3 verified');
       await expect(editSetup.getByText('Verified', { exact: true })).toHaveCount(3);
       await expect(editSetup.getByRole('link', { name: 'Dot worker setup guide' })).toBeVisible();
@@ -132,11 +164,16 @@ for (const legacyHealth of [false, true]) {
       id: 'dot-test', type: 'dot', alias: 'external-worker', enabled: true, configPath: '', dockerImage: '',
       supportedModels: [primary], defaultModel: primary,
     };
+    const freshCheck = holdFreshCheck();
     await mockConfiguration(page, [dot], (route, { pathname, searchParams }) => {
       if (pathname !== '/api/agents/dot-test/health') return;
-      return route.fulfill({ json: searchParams.get('fresh') === 'true'
-        ? { agentId: dot.id, status: 'ready', ...(legacyHealth ? {} : { dotSetupStatus: 'configured' }), detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' }
-        : { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' } });
+      if (searchParams.get('fresh') === 'true') return freshCheck.respond().then(() => route.fulfill({
+        json: { agentId: dot.id, status: 'ready', ...(legacyHealth ? {} : { dotSetupStatus: 'configured' }),
+          detail: 'Dot worker configured. ProPR checks the connection when a task is claimed.' },
+      }));
+      return route.fulfill({
+        json: { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' },
+      });
     });
     await page.goto('/ai-agents');
     const workspace = page.getByTestId('ai-agents-configuration-pane');
@@ -148,7 +185,7 @@ for (const legacyHealth of [false, true]) {
     await expect(workspace.getByText('/api/mcp', { exact: true })).toBeVisible();
     await expect(workspace.getByRole('link', { name: 'Dot worker setup guide' })).toHaveAttribute('href', 'https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once');
     await expect(workspace.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
-    await workspace.getByRole('button', { name: 'Check again' }).click();
+    await freshCheck.verify(setup);
     await expect(workspace.getByText('Configured', { exact: true })).toBeVisible();
     await expect(workspace.getByText('Configured', { exact: true })).toHaveAttribute('title', /checks the connection when a task is claimed/);
     await expect(workspace.getByText('Connected', { exact: true })).toHaveCount(0);
