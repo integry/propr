@@ -642,7 +642,7 @@ test('a disconnect inside the grace window keeps the run going, shows the runner
     await handle.release!();
 });
 
-test('past the grace window the run fails with a transport error, and its slot is released only once the lease lapsed', async t => {
+test('past the grace window the run fails with an explicitly unconfirmed ordinary lease outcome', async t => {
     const graceMs = 300;
     const h = await harness(t, { graceMs });
     h.simulator.program = (container, docker) => docker.emit(container.name, 'stdout', 'started\n');
@@ -656,11 +656,12 @@ test('past the grace window the run fails with a transport error, and its slot i
     await assert.rejects(handle.wait(), (error: unknown) => error instanceof RemoteRunnerTransportError && /grace window/.test(error.message));
     assert.ok(Date.now() - droppedAt >= graceMs - 20, 'the run survived the grace window');
     assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'lost'));
-    // The slot is confirmed free only after the lease lapsed; the runner removes the run on its own.
-    await h.runtime.admission.confirmExecutionGone!(runId);
-    assert.ok(Date.now() - droppedAt >= graceMs, 'not before the lease lapsed');
+    // The lease lapsed, but a worker still cannot confirm removal while offline.
+    assert.equal(await h.runtime.admission.confirmExecutionGone!(runId), 'lease_elapsed');
     await eventually(() => h.simulator.containers.size === 0, 5_000, 'the runner reaps the run');
+    await assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), 'a recovery worker has no lease estimate to infer');
     h.offline = false;
+    assert.equal(await h.runtime.admission.confirmExecutionGone!(runId), undefined, 'runner RPC provides positive evidence');
 });
 
 test('a run on a revoked runner fails as soon as the connection drops, without waiting out the grace window', async t => {
@@ -680,9 +681,9 @@ test('a run on a revoked runner fails as soon as the connection drops, without w
     assert.ok(Date.now() - droppedAt < 5_000, 'the run failed at once, not after the grace window');
     assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'revoked'), 'the revocation is on the timeline');
     assert.ok(!h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'lost'));
-    // The slot is released at once too: the task is not held open for the runner's lease.
-    await h.runtime.admission.confirmExecutionGone!(await runIdOf(handle));
-    assert.ok(Date.now() - droppedAt < 5_000, 'the slot was released without waiting for the lease');
+    // Revocation ends the task without pretending the container is gone.
+    await assert.rejects(h.runtime.admission.confirmExecutionGone!(await runIdOf(handle)));
+    assert.ok(Date.now() - droppedAt < 5_000, 'cleanup refusal does not hold the task open for the lease');
 });
 
 test('a dropped connection whose revocation check fails waits for the reconnect as before', async t => {

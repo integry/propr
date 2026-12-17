@@ -436,8 +436,10 @@ export interface AgentRuntimeAdmission {
     /**
      * The owner's own confirmation once its run settled, before its capacity is
      * released. Absent: a settled run is gone (the runtime's wait observed its exit).
+     * A legacy ordinary disconnect estimate is not confirmed removal and may not
+     * release a quarantined remote holder.
      */
-    confirmExecutionGone?(handle: string): Promise<void>;
+    confirmExecutionGone?(handle: string): Promise<void | 'lease_elapsed'>;
 }
 
 /** The admission holder a `dispatch`-boundary run executes under (taken by `runAgent`). */

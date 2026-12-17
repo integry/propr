@@ -47,8 +47,8 @@ export interface RemoteExecutionRecord {
     mayExist: boolean;
     /** The runner confirmed the run removed (or reported it reaped, or does not hold it). */
     removed: boolean;
-    /** Local time by which the runner's lease has surely lapsed without a renewal. */
     leaseExpiresAt: number;
+    /** Local time by which the runner's lease has surely lapsed without a renewal. */
     settled: boolean;
 }
 
@@ -154,8 +154,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).then(() => {
             record.leaseExpiresAt = Math.max(record.leaseExpiresAt, Date.now() + leaseMs);
         }, error => {
-            if (UNKNOWN_RUN.test((error as Error).message)) {
-                record.removed = true;
+            if (!(error instanceof RemoteRunnerTransportError) && UNKNOWN_RUN.test((error as Error).message)) {
+                // A failed renew can end the task, but never confirms removal.
                 // While the start is unanswered its own reply (or the reconnect) tells why the run is gone.
                 if (acceptedAt === undefined) return;
                 fail(new RemoteRunnerTransportError(`Runner ${runnerId} no longer has run ${runId}`));
@@ -220,7 +220,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         },
         onReaped,
         onDisconnected(since, reason) {
-            // The runner keeps its runs for its grace window after losing the connection, past their lease.
             if (record.mayExist) record.leaseExpiresAt = Math.max(record.leaseExpiresAt, since + graceMs);
             if (exited || transportError || !record.mayExist) return;
             const at = new Date(since).toISOString();
@@ -229,7 +228,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
             timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'disconnected', since: at, graceMs });
             clearTimeout(graceTimer);
             graceTimer = setTimeout(() => {
-                const lost = `Runner ${runnerId} stayed disconnected past the ${Math.round(graceMs / 1000)} s grace window (since ${at}); the run failed and the runner removes it once its lease lapses.`;
+                const lost = `Runner ${runnerId} stayed disconnected past the ${Math.round(graceMs / 1000)} s grace window (since ${at}); the run failed; cleanup is not confirmed until the runner reports it.`;
                 timeline(lost, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'lost', since: at, graceMs });
                 fail(new RemoteRunnerTransportError(lost));
             }, Math.max(0, graceMs - (Date.now() - since)));
@@ -239,7 +238,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
             }).then(revoked => {
                 if (!revoked || exited || transportError) return;
                 clearTimeout(graceTimer);
-                const message = `Runner ${runnerId} was revoked; the run failed and the runner removes it.`;
+                const message = `Runner ${runnerId} was revoked; the run failed and cleanup is not yet confirmed.`;
                 timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'revoked', since: at, graceMs });
                 fail(new RemoteRunnerTransportError(message));
             });
@@ -405,7 +404,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
             await launch(prepared, onAbort);
         } catch (error) {
             if (!external.aborted && !transportError) {
-                if (error instanceof RemoteRunnerTransportError && record.mayExist) failures.push(`Run ${runId} may still exist on runner ${runnerId}; it is removed when its lease lapses`);
+                if (error instanceof RemoteRunnerTransportError && record.mayExist) failures.push(`Run ${runId} may still exist on runner ${runnerId}; removal has not been confirmed`);
                 throw error;
             }
         } finally {
@@ -435,8 +434,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 });
                 record.removed = true;
             } catch (error) {
-                if (UNKNOWN_RUN.test((error as Error).message)) record.removed = true;
-                else logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run removal failed; the runner removes it once its lease lapses');
+                logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run removal could not be confirmed');
+
             }
         }
         connection.unregister(runId);

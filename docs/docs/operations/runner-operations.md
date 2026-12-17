@@ -302,10 +302,24 @@ destroy idle ones to roll them over.
 | What crashed | What happens | What to do |
 | --- | --- | --- |
 | The runner process | Containers keep running. The restarted process (the service manager restarts it) finds them by label, adopts runs whose lease is still valid, and removes and reports those whose lease lapsed while it was down. A second `propr runner run` started while the first still supervises runs relays through its attach endpoint instead of being refused. | Nothing. Output written while no process was attached is not replayed, and the stream marks the gap. |
-| The runner machine (reboot) | Leases lapse during the outage. On boot, the runner removes the lapsed runs and reports them. The instance fails those runs and frees their slots once removal is confirmed or the leases lapse. | Check that the service started: `propr runner status`. |
+| The runner machine (reboot) | Leases lapse during the outage. On boot, the runner removes the lapsed runs and reports them. The instance fails those runs and normally frees their slots once removal is confirmed. An owning worker's ordinary grace estimate is not removal proof and cannot free quarantined work. | Check that the service started: `propr runner status`. |
 | The network (NAT timeout, Wi-Fi) | The runner reconnects with backoff (1 s doubling to 1 min). Within the grace window, runs continue and missed output is replayed in order. Past it, the run fails and the runner removes it. | Nothing. Raise both grace values together if outages are longer than 3 minutes. |
 | An API process holding sessions | Runners reconnect to another API process. The pending disconnect fence is kept in Redis and carried out by a surviving or restarted API process. | Nothing. |
-| A worker | Holders stop renewing. Recovery removes their executions through the runner, and admission waits with `recovering` until that is confirmed. | Restart the worker. Holders on a runner no process can reach stay `recovering` until it reconnects or is revoked. |
+| A worker | Holders stop renewing. Recovery removes their executions through the runner, and admission waits with `recovering` until that is confirmed. | Restart the worker. Unconfirmed holders stay charged as `recovering`; revocation cannot free them. |
+
+An attached standalone execution whose remote runner was permanently revoked can
+be quarantined in the same admission generation. The enrolled runner cannot take
+new work, but healthy runners may use spare capacity. The execution still
+counts against the instance limit, its agent alias and its runner. If it fills an
+applicable limit (for example one charged execution on an instance with limit
+one), work waiting on that limit stays blocked. Nested and generation recovery
+also continue to block new starts until cleanup is confirmed. For a runner
+revoked before this behavior was available, repeating revocation can apply the
+fence again if the enrolled runner record still exists. Do not delete admission
+keys or assume a stopped supervisor or expired lease stopped its containers.
+If cleanup cannot be confirmed through the runner, involve the instance operator
+for verified infrastructure cleanup and a coordinated admission drain. The
+quarantine does not provide an automatic slot release in that case.
 
 ## Clean up machines a provider left behind
 

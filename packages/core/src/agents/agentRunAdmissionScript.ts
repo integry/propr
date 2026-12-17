@@ -16,13 +16,16 @@
  * unique token.
  *
  * Holder record fields: `state` (reserved | running | draining | recovering),
- * `deadline`, `admitted` (Redis TIME of admission), `id` (the execution handle on its runner: an immutable Docker
+ * `deadline`, `admitted` (Redis TIME of admission), `generation`, `id` (the execution handle on its runner: an immutable Docker
  * container ID, a Sprite, a Fly Machine name), `runner` (the runner id the
  * execution runs on), `alias`, and for nesting: `parent` (the parent's token),
  * `depth`, `shared` (charged under the parent's slot of the same alias),
  * `runnerShared` (charged under the parent's slot of the same runner) and
  * `scope` (the scope this holder registered).
  * A revocation matches the enrolled machine via each definition's recorded admission identity.
+ * A standalone attached holder can be quarantined (`revokedIdentity`): it stays
+ * charged, and that physical runner is excluded without blocking unrelated runners.
+ * Releasing it requires a confirmed removal from the caller (ARGV[4] = 'removed').
  *
  * Acquire with several candidate runners (ARGV[15..] adds one id, limit,
  * identity triple per further candidate, KEYS[6..] their usage sets) admits on
@@ -69,6 +72,11 @@ local function children(list, parent)
 end
 -- Only a live holder can carry nested executions or keep its registered scope.
 local function live(r) return r.state ~= 'recovering' and r.state ~= 'draining' and r.deadline > now end
+local function quarantined(r, generation)
+  -- An unstamped legacy holder is first-generation only: unknown holders of a
+  -- subsequent generation must retain the full recovery barrier.
+  return r.revokedIdentity and (r.generation or 0) == generation
+end
 local function forgetScope(r, owner)
   if r.scope and redis.call('HGET', KEYS[3], r.scope) == owner then redis.call('HDEL', KEYS[3], r.scope) end
 end
@@ -113,12 +121,17 @@ if op == 'acquire' then
       if live(r) then parentToken, parent = candidate, r end
     end
   end
-  local top, same, onRunner = 0, 0, {}
+  local generation = cjson.decode(config).generation or 0
+  local top, same, onRunner, quarantinedRunner = 0, 0, {}, {}
   for _,e in ipairs(list) do
     local r = e[2]
-    -- A recovering holder still counts (globally, for its alias and its
-    -- runner) until its runner confirms removal; nothing is admitted meanwhile.
-    if r.state == 'recovering' then return reply(0) end
+    -- Recovery remains a global barrier except for confirmed permanent
+    -- revocation of a standalone remote holder in this generation. That holder
+    -- still counts; all definitions of its physical runner stay unavailable.
+    if r.state == 'recovering' then
+      if not quarantined(r, generation) then return reply(0) end
+      quarantinedRunner[r.revokedIdentity] = true
+    end
     -- Nested executions are charged under their parent's global slot.
     if not r.parent then top = top + 1 end
     if alias ~= '' and r.alias == alias and not r.shared then same = same + 1 end
@@ -129,9 +142,9 @@ if op == 'acquire' then
     if c.usage then n = n + redis.call('ZCARD', c.usage) end
     return n
   end
-  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', admitted=now}
+  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', admitted=now, generation=generation}
   if alias ~= '' then record.alias = alias end
-  local result, chosen = 1, nil
+  local result, chosen, quarantinedCandidate = 1, nil, false
   if parent then
     local depth = (parent.depth or 0) + 1
     if depth > tonumber(ARGV[10]) then return reply(5) end
@@ -143,18 +156,20 @@ if op == 'acquire' then
     elseif ceiling and same >= ceiling then return reply(7) end
     -- Same runner: charged under the parent's runner slot. Another runner: its limit applies, refused at once.
     for index,c in ipairs(candidates) do
-      if parent.runner == c.id then record.runnerShared = true; result = 10; chosen = index; break end
-      if not c.limit or used(c) < c.limit then result = 4; chosen = index; break end
+      if quarantinedRunner[c.identity] then quarantinedCandidate = true
+      elseif parent.runner == c.id then record.runnerShared = true; result = 10; chosen = index; break
+      elseif not c.limit or used(c) < c.limit then result = 4; chosen = index; break end
     end
-    if not chosen then return reply(9) end
+    if not chosen then return reply(quarantinedCandidate and 0 or 9) end
   else
     if top >= tonumber(ARGV[5]) then return reply(2) end
     if ceiling and same >= ceiling then return reply(3) end
     -- The first candidate, in order of preference, with a free slot.
     for index,c in ipairs(candidates) do
-      if not c.limit or used(c) < c.limit then chosen = index; break end
+      if quarantinedRunner[c.identity] then quarantinedCandidate = true
+      elseif not c.limit or used(c) < c.limit then chosen = index; break end
     end
-    if not chosen then return reply(8) end
+    if not chosen then return reply(quarantinedCandidate and 0 or 8) end
   end
   record.runner = candidates[chosen].id
   if register ~= '' then
@@ -195,8 +210,10 @@ if op == 'expired' then
       redis.call('HSET', KEYS[1], all[i], cjson.encode(r))
     end
     redis.call('SET', KEYS[2], ARGV[4])
+    config = ARGV[4]
   end
   if not config and redis.call('HLEN', KEYS[1]) > 0 then return redis.error_reply('Agent admission configuration missing; drain before recovery') end
+  local generation = config and (cjson.decode(config).generation or 0)
   local list = records()
   local parents, fenced = {}, {}
   for _,e in ipairs(list) do if e[2].parent then parents[e[2].parent] = true end end
@@ -205,7 +222,7 @@ if op == 'expired' then
     -- A finished parent keeps its slot while its nested executions run.
     if r.state == 'draining' then
       if not parents[e[1]] then fenced[e[1]] = true end
-    elseif r.deadline <= now or r.state == 'recovering' then
+    elseif (r.deadline <= now or r.state == 'recovering') and not quarantined(r, generation) then
       fenced[e[1]] = true
     end
   end
@@ -231,7 +248,11 @@ if op == 'fence-runner' or op == 'fence-enrolment' then
   if runner == '' then return redis.error_reply('A runner id is required') end
   local cutoff = tonumber(ARGV[5] or '')
   local list = records()
-  local fenced, count = {}, 0
+  local fenced, count, parents = {}, 0, {}
+  local config = redis.call('GET', KEYS[2])
+  local generation = config and (cjson.decode(config).generation or 0)
+  local revokedIdentity = op == 'fence-enrolment' and not cutoff and ('remote:' .. runner)
+  for _,e in ipairs(list) do if e[2].parent then parents[e[2].parent] = true end end
   for _,e in ipairs(list) do
     local r = e[2]
     -- A session belongs to an enrolled machine, not a definition. Use the
@@ -254,11 +275,22 @@ if op == 'fence-runner' or op == 'fence-enrolment' then
   end
   for _,e in ipairs(list) do
     local r = e[2]
-    if fenced[e[1]] and r.state ~= 'recovering' then
-      r.state = 'recovering'
-      forgetScope(r, e[1])
-      redis.call('HSET', KEYS[1], e[1], cjson.encode(r))
-      count = count + 1
+    if fenced[e[1]] then
+      local changed = r.state ~= 'recovering'
+      if changed then
+        r.state = 'recovering'
+        forgetScope(r, e[1])
+        count = count + 1
+      end
+      -- Durable revocation prohibits reconnect, not a still-running container.
+      -- Only an independently charged holder can stop blocking healthy runners.
+      if revokedIdentity and r.id and r.id ~= '' and r.runner and not r.parent and not parents[e[1]]
+        and (r.generation or 0) == generation and redis.call('HGET', KEYS[4], r.runner) == revokedIdentity
+        and not r.revokedIdentity then
+        r.revokedIdentity = revokedIdentity
+        changed = true
+      end
+      if changed then redis.call('HSET', KEYS[1], e[1], cjson.encode(r)) end
     end
   end
   return count
@@ -267,7 +299,7 @@ local value = redis.call('HGET', KEYS[1], token)
 if not value then return 0 end
 local r = cjson.decode(value)
 if op == 'release' then
-  if r.state ~= 'recovering' then return 0 end
+  if r.state ~= 'recovering' or (r.revokedIdentity and ARGV[4] ~= 'removed') then return 0 end
   local list = records()
   -- The parent's reservation outlives every nested execution charged under it.
   if children(list, token) > 0 then return 0 end

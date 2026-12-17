@@ -312,13 +312,13 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     };
     // The last nested execution of a finished (draining) parent also hands the
     // parent's slot back: the reply names it, and it is removed and released here.
-    const release = async (owner: string) => {
-        let reply = await call('release', owner);
+    const release = async (owner: string, removalConfirmed = true) => {
+        let reply = await call('release', owner, removalConfirmed ? 'removed' : '');
         if (reply) await writeDetail(owner);
         while (Array.isArray(reply)) {
             const [, parentToken, parentId, parentAlias, parentRunner] = reply as [number, string, string, string, string];
             if (!await removeOn(parentRunner, parentId)) return;
-            reply = await call('release', parentToken);
+            reply = await call('release', parentToken, 'removed');
             if (reply) await writeDetail(parentToken);
             if (parentAlias) wake(parentAlias);
         }
@@ -353,7 +353,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         await removeOwn();
         return { draining: fenced === 2, nestedHolders, unreachable, coordinationError };
     };
-    const finish = async () => {
+    const finish = async (removalConfirmed = false) => {
         if (closed) return;
         closed = true;
         clearTimeout(timer);
@@ -371,7 +371,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             // one on a runner this process cannot reach keeps the parent charged for recovery.
             if (acquired && !draining) {
                 for (let i = 0; i < nestedHolders.length; i += 3) if (!unreachable.has(nestedHolders[i])) await release(nestedHolders[i]);
-                if (!unreachable.size) await release(token);
+                if (!unreachable.size) await release(token, !id || !callerRemoves || removalConfirmed);
             }
             await client.zrem(waiting, token);
             // A draining parent stays a holder: its detail stays with it until its release.
