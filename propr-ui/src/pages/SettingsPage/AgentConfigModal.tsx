@@ -6,7 +6,6 @@ import {
   getManagedAgentConfigPath,
   isAgentLoginSupported,
   isManagedAgentConfigPath,
-  supportsPastedAgentCredentials,
   type AgentExecutionCapabilities,
   type ReasoningLevel,
 } from '@propr/shared';
@@ -16,6 +15,7 @@ import { AgentConfigDialog } from './AgentConfigDialog';
 import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPastedCredentials';
 import AgentEnabledToggle from './AgentEnabledToggle';
 import MistralApiKeyField from './MistralApiKeyField';
+import PiAddApiKeyField from './PiAddApiKeyField';
 import {
   createNewAgentFormData,
   buildAgentConfig,
@@ -23,10 +23,10 @@ import {
   shouldLoginAfterSave,
   showsPastedCredentials, storedCredentialAgentId,
   updateModelReasoningLevel,
-  credentialSetupState,
+  applyCredentialSetup, credentialSetupConfigPath, credentialSetupState, setupAfterAgentTypeChange, setupNeedsManagedPath,
   validateAgentFormData,
   type AgentFormData,
-  type CredentialSetup,
+  type CredentialSetup, type PiApiKeyDraft,
 } from './agentCredentialSetupUtils';
 import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
 import CliVersionSelector from './CliVersionSelector';
@@ -107,6 +107,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
   const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
+  const [piApiKey, setPiApiKey] = useState<PiApiKeyDraft>();
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
@@ -172,10 +173,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);
-    const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'paste';
+    setPiApiKey(undefined);
+    const usesManagedPath = setupNeedsManagedPath(credentialSetup);
     setPiDiscovery(null);
     setExplicitDefaultModel(undefined);
-    if (credentialSetup === 'paste' && !supportsPastedAgentCredentials(newType)) setCredentialSetup('login');
+    setCredentialSetup(current => setupAfterAgentTypeChange(current, newType));
     setFormData(prev => ({
       ...prev,
       type: newType,
@@ -203,13 +205,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const handleCredentialSetupChange = (next: CredentialSetup) => {
     setCredentialSetup(next);
+    setPiApiKey(current => next === 'api-key' ? current : undefined);
     setErrors(prev => ({ ...prev, configPath: '' }));
-    setFormData(prev => ({
-      ...prev,
-      configPath: (next === 'login' || next === 'paste') && isAgentLoginSupported(prev.type)
-        ? getManagedAgentConfigPath(prev.id!, prev.type)
-        : AGENT_DEFAULTS[prev.type].configPath,
-    }));
+    setFormData(prev => ({ ...prev, configPath: credentialSetupConfigPath(prev, next) }));
   };
 
   const handleVersionTypeChange = (versionType: CliVersionType) => {
@@ -279,9 +277,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     return Object.keys(newErrors).length === 0;
   };
 
-  const { existingConfigRefusal, activeSetup, invalidExistingConfig }
-    = credentialSetupState(formData, runtime, { agent, setup: credentialSetup, modelsOnly });
-  const submitDisabled = saving || (!isEditing && typeUnsupported) || invalidExistingConfig;
+  const { existingConfigRefusal, activeSetup, invalidExistingConfig, piKeySetup, needsPiApiKey }
+    = credentialSetupState(formData, runtime, { agent, setup: credentialSetup, modelsOnly, key: piApiKey });
+  const submitDisabled = saving || (!isEditing && typeUnsupported) || invalidExistingConfig || needsPiApiKey;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -290,7 +288,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const credential = pendingCredential?.value.trim() && showsPastedCredentials(formData.type, isEditing, credentialSetup)
       ? pendingCredential
       : undefined;
-    onSave(buildAgentConfig(formData), {
+    onSave(buildAgentConfig(applyCredentialSetup(formData, activeSetup, piApiKey)), {
       loginAfterSave: shouldLoginAfterSave(activeSetup, formData.type),
       ...(credential ? { credential } : {}),
     });
@@ -357,6 +355,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               error={errors.pastedCredential}
             />
           )}
+          {piKeySetup && <PiAddApiKeyField value={piApiKey} onChange={setPiApiKey} />}
           {formData.type === 'vibe' && (
             <MistralApiKeyField
               value={formData.envVars?.MISTRAL_API_KEY || ''}

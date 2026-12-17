@@ -1,0 +1,99 @@
+import { expect, test, type Page } from '@playwright/test';
+import { AGENT_DEFAULTS, AGENT_TYPES, getManagedAgentConfigPath, type AgentExecutionRuntimeCapability } from '@propr/shared';
+import { installSettingsFixture } from './settings-layout.fixture';
+
+const sprites: AgentExecutionRuntimeCapability = {
+  runtime: 'sprites', bindMounts: false, goals: true, playgroundWithoutRepository: true,
+  restrictedNetwork: 'dns-allowlist', runtimePackages: true, mcpPrivateNetwork: false, mcpReachableUrl: true,
+  mcpReverseForward: true, reattach: false, workspaceTransports: ['clone', 'none'],
+  extensions: { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false },
+  agentTypes: ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi'], cliVersion: 'pinned',
+};
+const docker: AgentExecutionRuntimeCapability = { ...sprites, runtime: 'docker', bindMounts: true, agentTypes: AGENT_TYPES, cliVersion: 'selectable' };
+const openCodeRefusal = 'ProPR cannot access the default OpenCode config from the worker on Sprites. Use a ProPR-managed OpenCode login.';
+
+async function setupRemote(page: Page, existingConfigRefusals: AgentExecutionRuntimeCapability['existingConfigRefusals']) {
+  await page.context().route(url => !['127.0.0.1', 'localhost'].includes(url.hostname), route => route.abort());
+  await installSettingsFixture(page);
+  await page.route('**/api/agent-runtime-capabilities', route => route.fulfill({ json: {
+    defaultRuntime: 'sprites', activeRuntimes: ['sprites'], runtimes: [docker, { ...sprites, existingConfigRefusals }],
+    agents: [], flyBeta: true, flyBetaDismissed: false,
+  } }));
+  await page.route('**/api/auth/user', route => route.fulfill({ json: {
+    id: 'test-user', login: 'fixture', username: 'fixture', displayName: 'Fixture Operator', email: null, avatarUrl: null,
+    role: 'admin', permissions: ['instance.manage_agents', 'instance.manage_settings'], authorizationSource: 'local',
+  } }));
+  await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+}
+
+for (const [type, viewport] of [
+  ['opencode', { width: 1440, height: 900 }],
+  ['pi', { width: 390, height: 844 }],
+] as const) {
+  test(`unmapped Sprites ${type} Add keeps stock config unavailable but saves a custom worker path`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const reason = type === 'opencode' ? openCodeRefusal : 'The default Pi config is not available on Sprites.';
+    await setupRemote(page, { [type]: reason });
+    let saved: { type: string; configPath: string } | undefined;
+    let posts = 0;
+    await page.route('**/api/config/agents', route => {
+      if (route.request().method() === 'POST') {
+        posts += 1;
+        saved = route.request().postDataJSON().agents[0];
+      }
+      return route.fulfill({ json: { agents: saved ? [saved] : [] } });
+    });
+    await page.goto('/ai-agents');
+    if (viewport.width < 1024) await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+    await page.getByRole('button', { name: 'Add first agent' }).click();
+    const modal = page.getByRole('dialog', { name: 'Add new agent' });
+    await modal.getByRole('button', { name: type === 'opencode' ? 'OpenCode' : 'pi', exact: true }).click();
+    await expect(modal.getByRole('button', { name: 'Use existing config' })).toBeDisabled();
+    await expect(modal.getByText(reason)).toBeVisible();
+    await modal.getByRole('button', { name: 'Use a custom config path' }).click();
+    const configPath = modal.getByLabel('Config path');
+    const add = modal.getByRole('button', { name: 'Add Agent', exact: true });
+    await expect(configPath).toHaveValue('');
+    await expect(add).toBeDisabled();
+    await configPath.fill(AGENT_DEFAULTS[type].configPath);
+    await expect(add).toBeDisabled();
+    await configPath.fill(' \/ ');
+    await expect(add).toBeDisabled();
+    expect(posts).toBe(0);
+    await configPath.fill('  /srv/fixture/agent-config  ');
+    await expect(add).toBeEnabled();
+    await add.click();
+    await expect.poll(() => saved).toMatchObject({ type, configPath: '/srv/fixture/agent-config' });
+    expect(posts).toBe(1);
+    await expect(page.getByRole('dialog', { name: /^Log in to/ })).toHaveCount(0);
+  });
+}
+
+test('Pi Add on Sprites keeps API-key-only setup separate from unavailable existing config and login', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupRemote(page, { pi: 'The default Pi config is not available on Sprites.' });
+  let saved: { id: string; type: string; configPath: string; envVars?: Record<string, string> } | undefined;
+  let loginRequests = 0;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') saved = route.request().postDataJSON().agents[0];
+    return route.fulfill({ json: { agents: saved ? [{ ...saved, envVars: undefined }] : [] } });
+  });
+  await page.route('**/api/agents/*/login-sessions**', route => { loginRequests += 1; return route.fulfill({ json: {} }); });
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  await page.getByRole('button', { name: 'Add first agent' }).click();
+  const modal = page.getByRole('dialog', { name: 'Add new agent' });
+  await modal.getByRole('button', { name: 'pi', exact: true }).click();
+  await modal.getByRole('button', { name: 'Use an API key' }).click();
+  await expect(modal.getByLabel('Config path')).toHaveCount(0);
+  const add = modal.getByRole('button', { name: 'Add Agent', exact: true });
+  await expect(add).toBeDisabled();
+  await modal.getByLabel('Pi API key provider').selectOption({ label: 'OpenRouter' });
+  await modal.getByLabel('Pi API key', { exact: true }).fill('synthetic-pi-provider-key');
+  await expect(add).toBeEnabled();
+  await add.click();
+  await expect.poll(() => saved?.envVars).toEqual({ OPENROUTER_API_KEY: 'synthetic-pi-provider-key' });
+  expect(saved?.configPath).toBe(getManagedAgentConfigPath(saved!.id, 'pi'));
+  await expect(page.getByRole('dialog', { name: /^Edit models for/ })).toBeVisible();
+  expect(loginRequests).toBe(0);
+});
