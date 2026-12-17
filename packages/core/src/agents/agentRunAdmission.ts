@@ -18,6 +18,8 @@ import {
     currentAgentAdmissionNesting, type AgentAdmissionNesting,
 } from './agentRunNesting.js';
 
+import { recoverAgentExecutions } from './agentRunAdmissionRecovery.js';
+
 export { resolveAgentRunAdmission, type AdmissionConfig } from './agentRunAdmissionConfig.js';
 
 export interface AdmissionRedis {
@@ -332,25 +334,10 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         }
         checkAdmissionAbort(signal);
     };
-    const recover = async (identity: string, recovering: () => void, filter: 'hard' | 'isolated') => {
-        const expired = await call('expired', token, identity, filter) as string[];
-        const isolatedPending = filter === 'hard' && expired[0] === 'isolated';
-        const start = isolatedPending ? 1 : 0;
-        if (expired.length > start) recovering();
-        for (let i = start; i < expired.length; i += 3) {
-            let removed: boolean;
-            try { removed = await removeOn(expired[i + 2], expired[i + 1]); }
-            catch (error) {
-                // A failed probe never releases capacity. Only isolation in the
-                // current ledger generation permits other runners to proceed.
-                const disposition = await call('recovery-isolated', expired[i], identity);
-                if (disposition !== 1 && disposition !== 2) throw error;
-                continue;
-            }
-            if (removed) await release(expired[i]);
-        }
-        return isolatedPending;
-    };
+    const recover = async (identity: string, recovering: () => void, filter: 'hard' | 'isolated') => recoverAgentExecutions({
+        expired: await call('expired', token, identity, filter) as string[],
+        recovering, removeOn, release, recoveryDisposition: owner => call('recovery-isolated', owner, identity),
+    });
     // Fence this owner, and with it every nested execution charged under it
     // (unless it finished normally while they run: then it is `draining`).
     // Executions are removed child first, each through its own runner: physical
