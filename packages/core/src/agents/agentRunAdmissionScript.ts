@@ -43,6 +43,8 @@
  * any provider resource it creates must take its own capacity).
  *
  * Expired replies: {token, handle, runner, ...} for every holder to remove.
+ * The 'hard' filter prefixes 'isolated' only when a transient isolated holder
+ * is available for a separate, demand-driven probe.
  * Fence replies: 0 unknown holder, 2 finished normally while nested executions
  * run (now draining), otherwise {1, nested token, nested handle, nested
  * runner, ...} listing every nested execution fenced with it. Release replies:
@@ -239,6 +241,7 @@ if op == 'expired' then
   for _,e in ipairs(list) do if e[2].parent and fenced[e[2].parent] then fenced[e[1]] = true end end
   -- Nested executions first: a parent is released only after them.
   local first, last = {}, {}
+  local deferredIsolated = false
   for _,e in ipairs(list) do
     if fenced[e[1]] then
       local r = e[2]
@@ -248,10 +251,13 @@ if op == 'expired' then
       if filter == '' or (filter == 'hard' and not isolated) or (filter == 'isolated' and isolated) then
         local target = r.parent and first or last
         table.insert(target, e[1]); table.insert(target, r.id or ''); table.insert(target, r.runner or '')
+      elseif filter == 'hard' and isolated and not r.revokedIdentity then
+        deferredIsolated = true
       end
     end
   end
   for _,v in ipairs(last) do table.insert(first, v) end
+  if deferredIsolated then table.insert(first, 1, 'isolated') end
   return first
 end
 if op == 'fence-runner' or op == 'fence-enrolment' then
@@ -317,7 +323,10 @@ end
 if op == 'release' then
   -- A lease estimate is never sufficient even before the revocation fence
   -- arrives: Redis and the runner enrollment database cannot commit together.
-  if r.state ~= 'recovering' or (r.id and enrolledIdentity(r) and ARGV[4] ~= 'removed') then return 0 end
+  local identity = r.runner and redis.call('HGET', KEYS[4], r.runner)
+  local needsProof = r.id and (not identity or string.sub(identity, 1, 7) == 'remote:'
+    or r.revokedIdentity or r.unconfirmedIdentity)
+  if r.state ~= 'recovering' or (needsProof and ARGV[4] ~= 'removed') then return 0 end
   local list = records()
   -- The parent's reservation outlives every nested execution charged under it.
   if children(list, token) > 0 then return 0 end

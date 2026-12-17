@@ -334,8 +334,10 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
     };
     const recover = async (identity: string, recovering: () => void, filter: 'hard' | 'isolated') => {
         const expired = await call('expired', token, identity, filter) as string[];
-        if (expired.length) recovering();
-        for (let i = 0; i < expired.length; i += 3) {
+        const isolatedPending = filter === 'hard' && expired[0] === 'isolated';
+        const start = isolatedPending ? 1 : 0;
+        if (expired.length > start) recovering();
+        for (let i = start; i < expired.length; i += 3) {
             let removed: boolean;
             try { removed = await removeOn(expired[i + 2], expired[i + 1]); }
             catch (error) {
@@ -346,6 +348,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             }
             if (removed) await release(expired[i]);
         }
+        return isolatedPending;
     };
     // Fence this owner, and with it every nested execution charged under it
     // (unless it finished normally while they run: then it is `draining`).
@@ -494,7 +497,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             while (true) {
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
-                await recover(identity, aliasWait.recovering, 'hard');
+                const isolatedPending = await recover(identity, aliasWait.recovering, 'hard');
                 const among = [...candidates.keys()].slice(0, eligibleAdmissionCandidates(candidates.length, waitingSince, options.spillAfterMs));
                 for (const index of among) await limits[index].refresh();
                 await checkCancelled();
@@ -516,7 +519,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
                 await wait.observe(result);
                 // Do not wait on a remote cleanup RPC before using available
                 // healthy capacity. Probe isolated holders only after a refusal.
-                await recover(identity, aliasWait.recovering, 'isolated');
+                if (isolatedPending) await recover(identity, aliasWait.recovering, 'isolated');
                 await aliasWait.pause(options.pollMs ?? 250, signal);
             }
         } catch (error) { throw aliasWait.failure(error, signal); }
