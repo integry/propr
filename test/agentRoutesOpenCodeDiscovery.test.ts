@@ -17,8 +17,10 @@ mock.module('@propr/core', {
     },
 });
 const dockerCalls: string[][] = [];
+const actualChildProcess = await import('node:child_process');
 mock.module('child_process', {
     namedExports: {
+        ...actualChildProcess,
         execFile: (_command: string, args: string[], _options: unknown, callback: (error: Error | null, result: { stdout: string; stderr: string }) => void) => {
             dockerCalls.push(args);
             callback(null, { stdout: 'openai/gpt-5.5\n', stderr: '' });

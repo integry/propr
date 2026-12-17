@@ -29,9 +29,9 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 384
+    total: 385
     documented: 144
-    undocumented: 240
+    undocumented: 241
 servers:
   - url: "{origin}"
     description: Your ProPR API origin, for example the value of `API_PUBLIC_URL`.
@@ -7694,6 +7694,32 @@ paths:
       security:
         - mcpOAuth:
             - read
+      responses:
+        "200":
+          description: Success. The response body is not documented yet.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: mcp
+      x-undocumented: true
+      x-legacy-error: true
+  /api/mcp/dot/checkout/{id}:
+    post:
+      operationId: postApiMcpDotCheckoutId
+      summary: POST /api/mcp/dot/checkout/{id}
+      description: This route is registered but not documented yet.
+      tags:
+        - MCP
+      security:
+        - mcpOAuth:
+            - read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         "200":
           description: Success. The response body is not documented yet.
