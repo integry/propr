@@ -83,12 +83,15 @@ AGENT_BUNDLE_CONTENT_FILES=(
   packages/cli/src/runner/transientSpool.ts
   packages/cli/src/utils/positiveInteger.ts
   packages/shared/src/agentRunDocker.ts
+  packages/shared/src/agentRunners.ts
   packages/shared/src/computeUsageParsers.ts
   packages/shared/src/egressAllowlist.ts
   packages/shared/src/egressBridge.ts
   packages/shared/src/egressConnect.ts
   packages/shared/src/egressProxy.ts
   packages/shared/src/egressStats.ts
+  packages/shared/src/pluginRunnerProviders.ts
+  packages/shared/src/remoteRunners.ts
   packages/shared/src/runnerEgress.ts
   packages/shared/src/runnerExports.ts
   packages/shared/src/runnerProtocol.ts
