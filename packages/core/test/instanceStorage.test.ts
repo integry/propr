@@ -36,6 +36,26 @@ test('clean pushed cache has current remote proof and can be refetched', async t
   await git(f.root, 'clone', f.remote, f.clone);
   assert.equal(await fs.readFile(path.join(f.clone, 'public'), 'utf8'), 'published sentinel');
 });
+test('a traditional rescue ref still protects published objects as salvage', async t => {
+  const f = await fixture(t);
+  await git(f.clone, 'update-ref', 'refs/propr/rescue/fixture', 'HEAD');
+  assert.deepEqual((await f.audit()).reasons, ['salvage']);
+});
+
+test('only idle repository preparation bookkeeping is excluded from the metadata fingerprint', async t => {
+  const f = await fixture(t);
+  const fingerprint = await repositoryMetadataFingerprint(f.clone);
+  const directory = path.join(f.clone, '.git', 'propr-preparation');
+  const readers = path.join(directory, 'readers');
+  await fs.mkdir(readers, { recursive: true });
+  assert.equal(await repositoryMetadataFingerprint(f.clone), fingerprint);
+  await fs.writeFile(path.join(readers, 'active'), 'fixture gate owner');
+  await assert.rejects(repositoryMetadataFingerprint(f.clone), /unknown_git_state/);
+  await fs.unlink(path.join(readers, 'active'));
+  await fs.mkdir(path.join(directory, 'gate'));
+  await assert.rejects(repositoryMetadataFingerprint(f.clone), /unknown_git_state/);
+});
+
 for (const state of ['dirty', 'staged', 'untracked', 'ignored', 'unpublished', 'detached', 'stash', 'worktree', 'remote_missing', 'remote_diverged', 'symlink', 'alternate', 'dangling'] as const) {
   test(`retains ${state} and the unique sentinel`, async t => {
     const f = await fixture(t);

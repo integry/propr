@@ -29,6 +29,7 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
 const { addWorktreeWithoutTracking } = await import('../packages/core/src/git/worktreeCreation.js');
 const { createWorktreeFromExistingBranch, cleanupClosedPullRequestBranch } = await import('../packages/core/src/git/repoManager.js');
 const { registerRepositoryCache } = await import('../packages/core/src/storage/registry.js');
+const { auditRepository, repositoryIdentity, repositoryMetadataFingerprint } = await import('../packages/core/src/storage/repositorySafety.js');
 const { OBJECT_REPAIR_MARKER, RepositoryRepairRequiredError } = await import('../packages/core/src/git/repositoryPreparation.js');
 
 const BRANCH = '3621/claude-opus-5-5-stale-branch';
@@ -268,20 +269,33 @@ function mockCurrentClose(details: ReturnType<typeof event>, state = 'closed', r
     });
 }
 
+async function registeredCacheAudit() {
+    const identity = await repositoryIdentity(clone);
+    const metadataFingerprint = await repositoryMetadataFingerprint(clone);
+    return () => auditRepository(clone, identity, `file://${remote}`, { allowTestFileRemote: true, metadataFingerprint });
+}
+
 test('removes a registered, contained branch only after the current close and absent exact remote ref are confirmed', async () => {
     await staleLocalBranch();
     const finalHead = await commitIn(author, authorDir, 'tracked', 'final PR commit');
     await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
     await git.fetch('origin', BRANCH);
+    await author.push('origin', 'HEAD:refs/heads/main');
+    await author.push('origin', `:refs/heads/${BRANCH}`);
+    // Worker-created repository caches have no local user config; commits in
+    // this fixture were made only in the separate author checkout.
+    await git.raw(['config', '--local', '--remove-section', 'user']);
     await registered();
+    const audit = await registeredCacheAudit();
     const details = event(finalHead);
     // Matching-ref responses may contain a longer ref with this prefix.
     mockCurrentClose(details, 'closed', [{ ref: `refs/heads/${BRANCH}-other` }]);
     await cleanupClosedPullRequestBranch(details);
     assert.equal((await git.raw(['branch', '--list', BRANCH])).trim(), '');
-    assert.equal((await git.revparse([`refs/propr/closed-pr-rescue/${details.number}/${finalHead}`])).trim(), finalHead);
+    assert.equal((await git.revparse([`refs/propr/closed-pr-checkpoints/${details.number}/${finalHead}`])).trim(), finalHead);
     const requestHeaders = remoteRequest.mock.calls.slice(-2).map(call => (call.arguments[1] as { headers: Record<string, string> }).headers);
     assert.deepEqual(requestHeaders, [{ 'cache-control': 'no-cache' }, { 'cache-control': 'no-cache' }]);
+    assert.deepEqual((await audit()).reasons, [], 'storage can reclaim the proven published cache');
     await cleanupClosedPullRequestBranch(details); // Retry is a no-op.
 });
 
@@ -462,4 +476,26 @@ test('closing a PR retains a live branch when its reflog changes during the remo
     await cleanupClosedPullRequestBranch(event(tip), { stillClosedAndGone: prove });
     assert.equal(await branchTip(), tip);
     assert.equal(prove.mock.callCount(), 1);
+});
+
+
+test('closed PR checkpoints still retain unadvertised objects and unavailable proof', async () => {
+    await staleLocalBranch();
+    const finalHead = await commitIn(author, authorDir, 'tracked', 'only published on the former PR ref');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await git.fetch('origin', BRANCH);
+    await author.push('origin', `:refs/heads/${BRANCH}`);
+    // Worker-created repository caches have no local user config; commits in
+    // this fixture were made only in the separate author checkout.
+    await git.raw(['config', '--local', '--remove-section', 'user']);
+    await registered();
+    const audit = await registeredCacheAudit();
+    const details = event(finalHead);
+    mockCurrentClose(details);
+    await cleanupClosedPullRequestBranch(details);
+    assert.equal((await git.raw(['branch', '--list', BRANCH])).trim(), '');
+    assert.equal((await git.revparse([`refs/propr/closed-pr-checkpoints/${details.number}/${finalHead}`])).trim(), finalHead);
+    assert.deepEqual((await audit()).reasons, ['local_history']);
+    await fs.rename(remote, `${remote}.offline`);
+    assert.deepEqual((await audit()).reasons, ['remote_unavailable']);
 });

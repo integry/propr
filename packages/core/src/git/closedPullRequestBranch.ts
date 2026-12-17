@@ -105,10 +105,12 @@ function parseFileReflog(snapshot: Buffer, currentTip: string, closedAt: string)
 async function anchorClosedBranch(git: SimpleGit, { number, sha }: ClosedPullRequestBranch): Promise<void> {
     // The verified final SHA reaches every protected tip. Retain it independently
     // before removing the branch, even if the close/ref observation was stale.
-    const rescueRef = `refs/propr/closed-pr-rescue/${number}/${sha}`;
-    const existing = (await git.raw(['for-each-ref', '--format=%(refname) %(objectname) %(symref)', rescueRef])).trim();
-    if (existing === `${rescueRef} ${sha.toLowerCase()}`) return;
-    await git.raw(['update-ref', '--no-deref', rescueRef, sha, NULL_OID]);
+    // This is a closure checkpoint, not a private-work salvage ref. Storage
+    // must prove all its objects published before reclaiming this clone.
+    const checkpointRef = `refs/propr/closed-pr-checkpoints/${number}/${sha.toLowerCase()}`;
+    const existing = (await git.raw(['for-each-ref', '--format=%(refname) %(objectname) %(symref)', checkpointRef])).trim();
+    if (existing === `${checkpointRef} ${sha.toLowerCase()}`) return;
+    await git.raw(['update-ref', '--no-deref', checkpointRef, sha, NULL_OID]);
 }
 
 async function deleteRefIfRecoverable(git: SimpleGit, clone: string, branch: ClosedPullRequestBranch, stillClosedAndGone: typeof isStillClosedAndRefGone): Promise<void> {
