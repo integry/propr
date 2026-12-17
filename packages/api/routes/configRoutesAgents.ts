@@ -20,9 +20,7 @@ import { DEFAULT_PREPARATION_DEPS, loadProcessedAgents, prepareAgentsUpdate, res
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { validateDefaultAgentSetting } from './configRoutesAgentDefaults.js';
-function buildAgentPreparationError(error: string, code?: string): { code?: string; error: string } {
-  return code ? { code, error } : { error };
-}
+const buildAgentPreparationError = (error: string, code?: string) => code ? { code, error } : { error };
 function validateDirectAgentUpdateIntegrity(
   previousAgents: AgentConfig[],
   processedAgents: AgentConfig[],
