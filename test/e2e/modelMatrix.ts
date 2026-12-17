@@ -1,3 +1,5 @@
+import { AGENT_TYPES } from "@propr/shared";
+
 export interface AgentModelMatrixEntry {
   alias: string;
   supportedModels: string[];
@@ -7,6 +9,45 @@ export interface AgentModelMatrixEntry {
 export interface SelectedAgentModelPair {
   agent_alias: string;
   model_name: string;
+}
+
+export interface AgentCatalogMatrixEntry extends AgentModelMatrixEntry {
+  type: string;
+  enabled: boolean;
+}
+
+export interface CheckoutModelMatrix {
+  pairs: SelectedAgentModelPair[];
+  supportedConfiguredCount: number;
+  outsideScope: { alias: string; type: string; modelCount: number }[];
+}
+
+const checkoutAgentTypes: ReadonlySet<string> = new Set(AGENT_TYPES);
+
+/** The live target can run a different build; its management catalog is not this checkout's launch contract. */
+export function selectCheckoutModelMatrix(agents: readonly AgentCatalogMatrixEntry[], maxPairs: number): CheckoutModelMatrix {
+  const enabled = agents.filter((agent) => agent.enabled);
+  const supported = enabled.filter((agent) => checkoutAgentTypes.has(agent.type));
+  const outsideScope = enabled.filter((agent) => !checkoutAgentTypes.has(agent.type))
+    .map(({ alias, type, supportedModels }) => ({ alias, type, modelCount: supportedModels.length }));
+  return {
+    pairs: selectAgentModelPairs(supported, maxPairs),
+    supportedConfiguredCount: supported.reduce((total, agent) => total + agent.supportedModels.length, 0),
+    outsideScope,
+  };
+}
+
+export function requireCheckoutModelPairs(matrix: CheckoutModelMatrix): SelectedAgentModelPair[] {
+  if (matrix.pairs.length === 0) throw new Error("No enabled model for a coding agent type supported by this test checkout");
+  return matrix.pairs;
+}
+
+export function checkoutModelMatrixSummary(matrix: CheckoutModelMatrix, maxPairs: number): string[] {
+  return [
+    `Selected ${matrix.pairs.length}/${matrix.supportedConfiguredCount} configured agent/model pairs supported by this checkout (limit=${maxPairs || "all"})`,
+    ...matrix.outsideScope.map(({ alias, type, modelCount }) =>
+      `Not exercised: ${JSON.stringify(alias)} (${JSON.stringify(type)}, ${modelCount} configured model(s)). This test checkout does not support that agent type.`),
+  ];
 }
 
 export function parseModelPairLimit(raw: string | undefined, fallback = 8): number {

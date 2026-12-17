@@ -20,8 +20,9 @@ export async function writeReport(opts: {
   client: ApiClient;
   planEntries: PlanEntry[];
   modelResults: ModelTestResult[];
+  modelMatrixScope: readonly string[];
 }): Promise<string> {
-  const { repo, apiUrl, client, planEntries, modelResults } = opts;
+  const { repo, apiUrl, client, planEntries, modelResults, modelMatrixScope } = opts;
   const lines: string[] = [];
   const w = (s = "") => lines.push(s);
 
@@ -32,6 +33,10 @@ export async function writeReport(opts: {
   w(`**Date:** ${now.toISOString()}  `);
   w(`**Repo:** ${repo}  `);
   w(`**API:** ${apiUrl}  `);
+  w();
+  w("## Model Matrix Coverage");
+  w();
+  for (const line of modelMatrixScope) w(`- ${line}`);
   w();
 
   // --- Plans ---
