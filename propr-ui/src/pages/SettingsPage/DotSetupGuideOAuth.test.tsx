@@ -10,10 +10,9 @@ const legacyHealth: AgentHealthResult = {
 };
 
 describe('Dot worker OAuth setup', () => {
-  it('distinguishes authorizing the worker from starting the loop in an open chat', () => {
+  it('cannot complete the OAuth checklist with a recent legacy poll alone', () => {
     const { rerender } = render(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
-      dotSetupChecks: { ...legacyHealth.dotSetupChecks!, workerPolling: 'not_verified' },
+      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
     }} />);
     expect(screen.getByText('2 of 3 verified. Next: start the loop in an open chat.')).toBeInTheDocument();
     const [resource, authorization, poll] = screen.getAllByRole('listitem', { hidden: true });
@@ -23,33 +22,41 @@ describe('Dot worker OAuth setup', () => {
     expect(within(poll).getByText('Not seen yet')).toBeInTheDocument();
     expect(within(poll).getByText('start propr loop')).toBeInTheDocument();
     expect(within(poll).getByText('stop propr loop')).toBeInTheDocument();
-    expect(within(poll).queryByText('Worker seen recently')).not.toBeInTheDocument();
+    expect(within(poll).queryByText('OAuth worker seen recently')).not.toBeInTheDocument();
 
     rerender(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
+      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'recent' },
     }} />);
     expect(screen.getByText('3 of 3 verified')).toBeInTheDocument();
-    expect(within(poll).getByText('Worker seen recently')).toBeInTheDocument();
+    expect(within(poll).getByText('OAuth worker seen recently')).toBeInTheDocument();
   });
 
-  it('does not turn a legacy registration or instance-wide poll into OAuth authorization or this chat’s status', () => {
+  it('treats an older OAuth response without dedicated polling status as unknown', () => {
     render(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'unknown' },
+      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
     }} />);
-    expect(screen.getByText(/^2 of 3 verified/)).toBeInTheDocument();
-    const [, authorization, poll] = screen.getAllByRole('listitem', { hidden: true });
-    expect(within(authorization).getByText('Could not verify')).toBeInTheDocument();
+    expect(screen.getByText('2 of 3 verified. Some steps could not be verified.')).toBeInTheDocument();
+    const [, , poll] = screen.getAllByRole('listitem', { hidden: true });
+    expect(within(poll).getByText('Could not verify')).toBeInTheDocument();
     expect(within(poll).getByText(/not that this chat is still connected/)).toBeInTheDocument();
   });
 
-  it('guides an administrator to MCP Execute access when authorization is disabled', () => {
-    render(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'disabled' },
-    }} />);
-    expect(screen.getByText(/Next: check MCP Execute access/)).toBeInTheDocument();
-    expect(screen.getByText('Unavailable')).toBeInTheDocument();
-    expect(screen.queryByText('Authorized')).not.toBeInTheDocument();
-  });
+  it.each(['disabled', 'not_authorized', 'unknown'] as const)(
+    'never lets a stale OAuth poll complete the setup after authorization becomes %s',
+    oauthAuthorization => {
+      render(<DotSetupGuide health={{
+        ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization, oauthPolling: 'recent' },
+      }} />);
+      expect(screen.getByText(/^1 of 3 verified/)).toBeInTheDocument();
+      expect(screen.queryByText('OAuth worker seen recently')).not.toBeInTheDocument();
+      const [, authorization, poll] = screen.getAllByRole('listitem', { hidden: true });
+      if (oauthAuthorization === 'disabled') {
+        expect(screen.getByText(/Next: check MCP Execute access/)).toBeInTheDocument();
+        expect(within(authorization).getByText('Unavailable')).toBeInTheDocument();
+      }
+      expect(within(poll).getByText(oauthAuthorization === 'unknown' ? 'Could not verify' : 'Requires authorization')).toBeInTheDocument();
+    },
+  );
 
   it.each([undefined, 'http://fixture.example/api/mcp/dot', 'https://fixture.example/api/mcp', 'https://fixture.example/api/mcp/dot?hidden=fixture', '//fixture.example/api/mcp/dot', 'https://user:fixture@fixture.example/api/mcp/dot'])(
     'keeps the existing checklist without an advertised safe worker endpoint (%s)',
@@ -59,6 +66,7 @@ describe('Dot worker OAuth setup', () => {
       }} />);
       expect(screen.getByText('Worker registration')).toBeInTheDocument();
       expect(screen.getByText('Client polling')).toBeInTheDocument();
+      expect(screen.getByText('3 of 3 verified')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Copy Dot MCP URL', hidden: true })).not.toBeInTheDocument();
       expect(screen.queryByText('Worker polling')).not.toBeInTheDocument();
     },

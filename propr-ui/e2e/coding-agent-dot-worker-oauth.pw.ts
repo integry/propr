@@ -27,8 +27,8 @@ for (const width of [1440, 320]) {
         healthRequests.push(fresh ? 'fresh' : 'ordinary');
         return route.fulfill({ json: {
           agentId: dot.id, status: 'ready', dotSetupStatus: 'configured',
-          dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: fresh ? 'verified' : 'not_verified' },
-          dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
+          dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: 'verified' },
+          dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: fresh ? 'recent' : 'not_seen' },
         } satisfies AgentHealthResult });
       });
       await page.goto('/ai-agents');
@@ -59,7 +59,7 @@ for (const width of [1440, 320]) {
       await capture(page, setup, `dot-worker-oauth-${width}`);
 
       await setup.getByRole('button', { name: 'Check again' }).click();
-      await expect(setup.getByText('Worker seen recently')).toBeVisible();
+      await expect(setup.getByText('OAuth worker seen recently')).toBeVisible();
       await expect(setup.getByText(/not that this chat is still connected/)).toBeVisible();
       await expect(setup.getByText('Connected', { exact: true })).toHaveCount(0);
       expect(healthRequests).toEqual(['ordinary', 'fresh']);

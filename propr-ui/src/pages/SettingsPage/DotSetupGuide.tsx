@@ -62,11 +62,29 @@ function authorizationCheck(setup: AgentHealthResult['dotWorkerSetup']): Display
   };
 }
 
+function oauthPollingCheck(setup: AgentHealthResult['dotWorkerSetup']): DisplayCheck {
+  // A generic worker check can belong to a legacy bearer, not this OAuth flow.
+  // A stale sample also stops counting when authorization is no longer valid.
+  let state: SetupState = 'unknown';
+  if (setup?.oauthAuthorization === 'authorized') {
+    if (setup.oauthPolling === 'recent') state = 'verified';
+    if (setup.oauthPolling === 'not_seen') state = 'not_verified';
+  } else if (setup?.oauthAuthorization === 'disabled' || setup?.oauthAuthorization === 'not_authorized') {
+    state = 'not_configured';
+  }
+  return {
+    label: 'Worker polling',
+    next: 'start the loop in an open chat',
+    state, verifiedText: 'OAuth worker seen recently', setupText: 'Requires authorization',
+    description: <>Keep the Dot chat open and say <code>start propr loop</code>. Say <code>stop propr loop</code> to stop taking new work. A recent OAuth poll confirms worker activity on this instance, not that this chat is still connected.</>,
+  };
+}
+
 function displayChecks(health?: AgentHealthState): { checks: DisplayCheck[]; usingOAuth: boolean } {
   const result = health && 'agentId' in health ? health : undefined;
   const endpoint = trustedDotWorkerEndpoint(result?.dotWorkerSetup?.endpointUrl);
-  const legacy = legacySetupChecks(health);
   if (!endpoint) {
+    const legacy = legacySetupChecks(health);
     return { checks: LEGACY_CHECKS.map(check => ({ ...check, state: legacy[check.key] })), usingOAuth: false };
   }
   return { usingOAuth: true, checks: [
@@ -74,9 +92,7 @@ function displayChecks(health?: AgentHealthState): { checks: DisplayCheck[]; usi
       description: 'Add this HTTPS URL as a separate MCP connection in ChatGPT or another compatible client.',
       extra: <DotWorkerEndpointCopy endpoint={endpoint} /> },
     authorizationCheck(result?.dotWorkerSetup),
-    { label: 'Worker polling', next: 'start the loop in an open chat', state: legacy.workerPolling,
-      verifiedText: 'Worker seen recently',
-      description: <>Keep the Dot chat open and say <code>start propr loop</code>. Say <code>stop propr loop</code> to stop taking new work. A recent worker check confirms activity on this instance, not that this chat is still connected.</> },
+    oauthPollingCheck(result?.dotWorkerSetup),
   ] };
 }
 
