@@ -561,13 +561,13 @@ describe('Claude native /goal protocol', () => {
     } as unknown as AgentConfig;
     const base = { worktreePath: '/tmp/worktree', githubToken: 'token', modelName: 'claude-opus-5', issueNumber: 0, executionMode: 'goal' as const };
     const fresh = buildDockerArgs(config, 1000, { ...base, sessionId: 'session-new' }).join(' ');
-    assert.match(fresh, /claude -p --input-format stream-json --session-id session-new --model claude-opus-5 --output-format stream-json --verbose/);
+    assert.match(fresh, /claude --settings \{"disableClaudeAiConnectors":true\} -p --input-format stream-json --session-id session-new --model claude-opus-5 --output-format stream-json --verbose/);
     assert.doesNotMatch(fresh, / -p - |--max-turns|--no-session-persistence/);
     const resumed = buildDockerArgs(config, 1000, { ...base, resumeSessionId: 'session-old', sessionId: 'session-old' }).join(' ');
     assert.match(resumed, /--resume session-old/);
     assert.doesNotMatch(resumed, /--session-id/);
     const task = buildDockerArgs(config, 1000, { ...base, executionMode: 'task' }).join(' ');
-    assert.match(task, /claude -p - --no-session-persistence/);
+    assert.match(task, /claude --settings \{"disableClaudeAiConnectors":true\} -p - --no-session-persistence/);
   });
 });
 

@@ -162,6 +162,6 @@ describe('agent login terminal sanitizer', () => {
     const compact = sanitize(transcript('claude-auth-login-compact-link-120x40.transcript'));
     assert.match(compact, /^https:\/\/claude\.ai\/oauth\/authorize\?z-[\w-]{43}$/mu);
     assert.equal(compact.includes('client_id'), false);
-    assert.deepEqual(AGENT_LOGIN_DESCRIPTORS.claude.environment, { CLAUDE_CODE_FULL_SIGN_IN_LINK: '1' });
+    assert.deepEqual(AGENT_LOGIN_DESCRIPTORS.claude.environment, { CLAUDE_CODE_FULL_SIGN_IN_LINK: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
   });
 });

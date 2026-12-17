@@ -417,6 +417,7 @@ export {
   type AgentLoginOptions,
   type LoginableAgentType,
 } from './agentLogin.js';
+export { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from './claudeCodeConnectors.js';
 
 export {
   PASTED_AGENT_CREDENTIALS,

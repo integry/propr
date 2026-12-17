@@ -1,6 +1,7 @@
 import { extensionSkillPath, resolveRunEnvironment } from '../sprites/spritesRun.js';
 import { EXTENSION_SKILLS_ROOT, type ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
 import path from 'node:path';
+import { claudeCodeConnectorEnvironment } from '@propr/shared';
 import { credentialEnvNames, redactableSecrets, storeFileSecrets } from '../remoteRunSecrets.js';
 import { randomUUID } from 'node:crypto';
 import { claudeConfigSeedScript, CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/claudeConfigSeed.js';
@@ -221,7 +222,8 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     const extensionStaged = stageExtension(extension, add);
     const secrets = redactableSecrets([transportToken, ...extensionStaged.secrets, ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(k => env.get(k))]);
     setProviderEnv(provider, env, storePaths);
-    const environment = { PATH, ...Object.fromEntries(env), ...bundle.secretEnv, HOME: '/home/node', USER: 'node', LOGNAME: 'node' };
+    const environment = { PATH, ...Object.fromEntries(env), ...bundle.secretEnv, HOME: '/home/node', USER: 'node', LOGNAME: 'node',
+        ...claudeCodeConnectorEnvironment(provider) };
     // Only trusted values enter the root shell. Provider settings such as
     // BASH_ENV, PATH and LD_PRELOAD take effect after dropping privileges.
     const transportEnv = { PATH, HOME: '/root', LANG: 'C.UTF-8', PROPR_AGENT_TYPE: provider,
