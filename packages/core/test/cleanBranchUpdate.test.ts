@@ -356,6 +356,24 @@ test('a later signed manual hop cannot hide an expired known update or turn miss
     assert.equal(await chain.match(async () => { throw Error('database offline'); }), 'unavailable');
 });
 
+test('an unsigned manual hop is unrelated only if every hop has no dispatched update', async () => {
+    const chain = reviewFixture();
+    const unsigned = { ...merge('merge-2', 'merge-1', 'base-2', 'tree-2'), committer: null,
+        commit: { verification: { verified: false }, tree: { sha: 'tree-2' } } };
+    chain.commits.set('merge-2', unsigned);
+    chain.markers.clear();
+    chain.dispatches.clear();
+    assert.equal(await chain.match(), 'unrelated');
+    chain.dispatches.add('reviewed');
+    assert.equal(await chain.match(), 'unavailable', 'an unsigned top hop cannot mask a known expired lower hop');
+    chain.dispatches.clear();
+    chain.dispatches.add('merge-1');
+    assert.equal(await chain.match(), 'unavailable', 'an unsigned hop with its own expired dispatch stays held');
+    chain.markers.set('merge-1', trial('base-2', 'tree-2'));
+    chain.markers.set('reviewed', trial('base-1', 'tree-1'));
+    assert.equal(await chain.match(), 'unavailable', 'complete matching tree data is not enough without signature and committer');
+});
+
 test('a dispatched parent with a different actual base stays held', async () => {
     const chain = reviewFixture();
     chain.markers.clear();
@@ -383,6 +401,11 @@ test('actual auto-merge decision does not drop a failing review after repeated c
     fixture.dispatches.clear();
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     const newest = merge('merge-2', 'merge-1', 'base-2', 'tree-2');
+    fixture.commits.set('merge-2', { ...newest, committer: null, commit: { ...newest.commit, verification: { verified: false } } });
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
+    fixture.dispatches.add('reviewed');
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'transient', reason: 'review_unavailable' });
+    fixture.dispatches.clear();
     fixture.commits.set('merge-2', { ...newest, committer: { login: 'user' } });
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     fixture.commits.set('merge-2', { ...newest, parents: newest.parents.slice(0, 1) });

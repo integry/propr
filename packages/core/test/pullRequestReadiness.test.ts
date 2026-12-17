@@ -266,22 +266,24 @@ test('human_review gate: a change request on page one is superseded by the same 
 });
 
 test('a manually updated reviewed branch remains stale but eligible without a clean-sweep dispatch', async () => {
-    const base = 'c'.repeat(40);
-    const state = fixture({
-        pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
-        commits: { [HEAD]: {
-            sha: HEAD, committer: { login: 'web-flow' }, parents: [{ sha: OLD_HEAD }, { sha: base }],
-            commit: { verification: { verified: true }, tree: { sha: 'd'.repeat(40) } },
-        } },
-    });
-    const checked = await evaluate(state, { loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })] });
-    const aiReview = gateOf(checked.result, 'ai_review');
-    assert.equal(aiReview.status, 'waiting');
-    assert.equal(aiReview.reason, 'review_stale_head');
-    assert.equal(checked.result.review?.matchesCurrentHead, false);
-    assert.equal(checked.result.autoMerge.eligible, 'eligible');
-    assert.equal(checked.result.autoMerge.reason, 'pr_label');
-    assert.deepEqual(checked.observations.writes, []);
+    for (const { committer, verified } of [{ committer: { login: 'web-flow' }, verified: true }, { committer: null, verified: false }]) {
+        const base = 'c'.repeat(40);
+        const state = fixture({
+            pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+            commits: { [HEAD]: {
+                sha: HEAD, committer, parents: [{ sha: OLD_HEAD }, { sha: base }],
+                commit: { verification: { verified }, tree: { sha: 'd'.repeat(40) } },
+            } },
+        });
+        const checked = await evaluate(state, { loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })] });
+        const aiReview = gateOf(checked.result, 'ai_review');
+        assert.equal(aiReview.status, 'waiting');
+        assert.equal(aiReview.reason, 'review_stale_head');
+        assert.equal(checked.result.review?.matchesCurrentHead, false);
+        assert.equal(checked.result.autoMerge.eligible, 'eligible');
+        assert.equal(checked.result.autoMerge.reason, 'pr_label');
+        assert.deepEqual(checked.observations.writes, []);
+    }
 });
 
 test('readiness holds a signed update when the prior review proof expired', async () => {

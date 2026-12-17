@@ -8,7 +8,7 @@ interface MarkerReader { get(key: string): Promise<string | null> }
 interface ExpectedMerge { base: string; tree: string }
 interface GitHubCommit {
     sha: string;
-    committer?: { login: string };
+    committer?: { login: string } | null;
     parents: { sha: string }[];
     commit: { verification?: { verified: boolean }; tree: { sha: string } };
 }
@@ -50,14 +50,13 @@ type ReviewProvenance = {
 };
 
 function verifyMerge(commit: GitHubCommit, base: string, expected: ExpectedMerge | null) {
-    const signed = commit.committer?.login === 'web-flow' && commit.commit.verification?.verified === true;
-    return { signed, matches: signed && expected?.base === base && expected.tree === commit.commit.tree.sha };
+    return expected?.base === base && commit.committer?.login === 'web-flow'
+        && commit.commit.verification?.verified === true && expected.tree === commit.commit.tree.sha;
 }
 
 async function readCleanMergeChain({ head, reviewed, github, project, marker, wasDispatched }: ReviewProvenance) {
     const mergedBases = new Set<string>();
     let next = head;
-    let allSigned = true;
     let completeProof = true;
     let sawDispatch = false;
     for (let count = 0; count < MAX_INHERITED_UPDATES; ++count) {
@@ -69,16 +68,16 @@ async function readCleanMergeChain({ head, reviewed, github, project, marker, wa
         const [parent, base] = commit.parents.map(entry => entry.sha);
         if (!parent || !base || parent === next) return null;
         const expected = readExpectedMerge(await marker(parent));
-        const { signed, matches } = verifyMerge(commit, base, expected);
         // Keep walking manual-looking hops: a later manual update must not hide a
         // known dispatch or unavailable proof farther back on the same chain.
         if (expected || await wasDispatched(parent)) sawDispatch = true;
-        allSigned &&= signed;
-        completeProof &&= matches;
+        completeProof &&= verifyMerge(commit, base, expected);
         mergedBases.add(base);
         if (parent === reviewed) {
             if (completeProof) return mergedBases;
-            return sawDispatch || !allSigned ? null : false;
+            // A signature is needed to inherit, not to classify a chain with
+            // no dispatch evidence as ordinary stale review history.
+            return sawDispatch ? null : false;
         }
         next = parent;
     }
