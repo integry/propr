@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import test from 'node:test';
+import { after, test } from 'node:test';
 import knex from 'knex';
+import { closeConnection } from '@propr/core';
 import { proprInstanceProxyUrl } from '@propr/shared';
 import { invalidateMcpConfigCache, readDotMcpSetup, resolveMcpConfig } from '../mcp/configResolver.js';
 import { authenticateDotWorker } from '../mcp/dotWorker.js';
 import { DOT_WORKER_POLL_TTL_SECONDS, readDotWorkerPolling, recordDotWorkerPoll, type DotPollRedis } from '../mcp/dotWorkerPolling.js';
 import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
+
+after(closeConnection);
 
 const endpoint = { instanceId: 'fixture-instance', resource: 'https://fixture.invalid/api/mcp' };
 const repo = 'fixture/monitored';
