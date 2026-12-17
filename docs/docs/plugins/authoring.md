@@ -459,12 +459,18 @@ Handlers keep the usual limits: 30 seconds and a 16 KiB result.
   machine by `provisioningId`.
 - **Health.** While the plugin is paused, disabled or Degraded, or its calls
   keep failing, its runners are unavailable to placement and runs spill to the
-  next listed runner. Machines already running keep their runs. Replacing the
-  token (any change to the plugin) ends that state at once. A call the
-  service refuses with 401 or 403 after the token was saved is shown on the
-  plugin page under **Connect**, so report a refused token as
-  `<service> answered HTTP 401` or `HTTP 403` (the shared `providerRequest`
-  helper does).
+  next listed runner. Machines already running keep their runs. Replacing a
+  token clears only failures and provisioning blocks tied to that connection's
+  previous credential. Unrelated failures keep their cooldown; editing plugin
+  metadata does not clear them.
+- **Refused tokens.** To report a provider's HTTP 401 or 403 under **Connect**,
+  throw an error whose message contains `answered HTTP 401` or `answered HTTP 403`, and set its `cause` to the exact `PluginHttpResponse` from
+  `await ctx.http(connection)(url, init)`, where `connection` is the declared
+  token connection. The shared `providerRequest` helper used by the official
+  providers does both. A message alone, a copied response, or just
+  its status code does not tie the refusal to the credential. ProPR displays
+  only refusals for the currently saved credential, so a late reply for the
+  previous token cannot block its replacement.
 - **Price.** `price` is asked for the size and region the `machine` settings
   name, and its rate prices the runs on the provider's runners (cached and
   refreshed daily, like other provider prices). `machine.size` is one string
