@@ -5,11 +5,15 @@ import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { resolveHashedVibeLabel } from './hashedVibeLabel.js';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
     NoDefaultModelConfiguredError,
     findMatchingModel,
+    knownVibeModel,
+    resolveVibeAccountLabel,
+    isUnavailableVibeModel,
     getAgentTypeFromModel,
     getDefaultModel,
     getModelShortName,
@@ -156,15 +160,15 @@ function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }
     return null;
 }
 
-function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
+function resolveExplicitAgentModelLabel(
+    label: string,
+    agents: { config: AgentConfig }[],
+    requireSelectedVibeModel: boolean,
+): LlmLabelResolution | null {
     // Try ~ separator first (dynamic labels), then : (settings UI values)
     let sepIdx = label.indexOf('~');
-    if (sepIdx <= 0 || sepIdx >= label.length - 1) {
-        sepIdx = label.indexOf(':');
-    }
-    if (sepIdx <= 0 || sepIdx >= label.length - 1) {
-        return null;
-    }
+    if (sepIdx <= 0 || sepIdx >= label.length - 1) sepIdx = label.indexOf(':');
+    if (sepIdx <= 0 || sepIdx >= label.length - 1) return null;
 
     const explicitAlias = label.substring(0, sepIdx);
     const explicitModel = label.substring(sepIdx + 1);
@@ -178,6 +182,10 @@ function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentCo
         if (candidates.length === 1) {
             agent = candidates[0];
         }
+    }
+    if (requireSelectedVibeModel && agent?.config.type === 'vibe') {
+        const requested = knownVibeModel(explicitModel);
+        if (requested) return { agentAlias: agent.config.alias, model: requested };
     }
     return agent ? resolveExplicitModelOnAgent(agent, explicitModel) : null;
 }
@@ -209,7 +217,7 @@ function resolveExplicitModelOnAgent(agent: { config: AgentConfig }, explicitMod
 function resolveByHashedModelLabel(hashedLabel: string, config: AgentConfig): string | null {
     const dashIdx = hashedLabel.lastIndexOf('-');
     if (dashIdx <= 0) return null;
-    const labelHash = hashedLabel.substring(dashIdx + 1);
+    const labelHash = hashedLabel.substring(dashIdx + 1).toLowerCase();
     const visiblePrefix = hashedLabel.substring(0, dashIdx).toLowerCase();
     for (const model of config.supportedModels) {
         if (shortHash(model) !== labelHash) continue;
@@ -306,8 +314,13 @@ export class UnknownAgentAliasError extends Error {
  * @param options - Require configured agents for issue labels or exact model IDs/aliases for pinned roles.
  * @returns Object with agentAlias and model
  */
-async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent?: boolean; requireModelMatch?: boolean }): Promise<LlmLabelResolution> {
-    if (options?.requireConfiguredAgent
+async function resolveLlmLabel(label: string, options: {
+    requireConfiguredAgent?: boolean;
+    requireModelMatch?: boolean;
+    /** Explicit slash reviews must not dispatch a known Vibe model the account did not select. */
+    requireSelectedVibeModel?: boolean;
+} = {}): Promise<LlmLabelResolution> {
+    if (options.requireConfiguredAgent
         && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
         && (await loadSyntheticAgents()).length === 0) {
         throw new UnknownAgentAliasError(label.split(':', 1)[0]);
@@ -318,7 +331,7 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
     // A strict alias:model pin names one account, even when OpenCode would
     // also recognize the entire label as a bare model route. A colon after
     // a provider path (provider/model:free) is part of the model ID instead.
-    const pin = options?.requireModelMatch && /^([^:/~]+):/.exec(label);
+    const pin = options.requireModelMatch && /^([^:/~]+):/.exec(label);
     if (pin) {
         const agentAlias = pin[1];
         const agent = registry.getAgentByAlias(agentAlias);
@@ -327,61 +340,39 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
         return match ?? { agentAlias, model: '' };
     }
 
-    return resolveRegistryLabel(label, registry, options?.requireModelMatch);
+    const hashedVibe = await resolveHashedVibeLabel(label, registry, agents => resolveExplicitAgentModelLabel(label, agents, false));
+    if (hashedVibe === null) throw new ReviewModelResolutionError([label]);
+    if (hashedVibe) return hashedVibe;
+    const resolved = resolveRegistryLabel(label, registry, options.requireModelMatch, options.requireSelectedVibeModel);
+    if (options.requireSelectedVibeModel && isUnavailableVibeModel(resolved, registry)) {
+        throw new ReviewModelResolutionError([label]);
+    }
+    return resolved;
 }
 
-function resolveRegistryLabel(label: string, registry: AgentRegistry, requireModelMatch = false): LlmLabelResolution {
+function resolveRegistryLabel(
+    label: string,
+    registry: AgentRegistry,
+    requireModelMatch = false,
+    requireSelectedVibeModel = false,
+): LlmLabelResolution {
     const agents = registry.getAllAgents();
-    const supportedModelMatch = resolveBySupportedModelId(label, agents);
-    if (supportedModelMatch) {
-        return supportedModelMatch;
-    }
+    const exactMatch = resolveBySupportedModelId(label, agents)
+        ?? resolveExplicitAgentModelLabel(label, agents, requireSelectedVibeModel);
+    if (exactMatch) return exactMatch;
 
-    // Handle explicit "agentAlias:modelId" format (used by settings UI for pr_review_model)
-    const explicitLabelMatch = resolveExplicitAgentModelLabel(label, agents);
-    if (explicitLabelMatch) {
-        return explicitLabelMatch;
-    }
-    if (label.includes('~')) {
-        const defaultAgent = registry.getDefaultAgent();
-        return { agentAlias: defaultAgent?.config.alias || 'default', model: label };
-    }
-
-    const lowerLabel = label.toLowerCase();
-    const fullLabel = `llm-${lowerLabel}`;
-
-    // Check if label matches a githubLabel from modelDefinitions exactly
-    // This ensures labels like "gemini-g3-flash-preview" correctly resolve to "gemini-3-flash-preview"
-    const githubLabelMatch = resolveByGithubLabel(fullLabel, agents);
-    if (githubLabelMatch) {
-        return githubLabelMatch;
-    }
-
-    // Check generated "agentType-modelAlias" labels even when the configured
-    // agent alias is different from the built-in type name.
-    const agentTypePrefixMatch = resolveByAgentTypePrefix(label, agents, requireModelMatch);
-    if (agentTypePrefixMatch) {
-        return agentTypePrefixMatch;
-    }
-
-    const agentAliasMatch = resolveAgentAliasLabel(lowerLabel, agents);
-    if (agentAliasMatch) {
-        return agentAliasMatch;
-    }
-
-    const agentPrefixMatch = resolveAgentPrefixedLabel(label, lowerLabel, agents, requireModelMatch);
-    if (agentPrefixMatch) {
-        return agentPrefixMatch;
-    }
-
-    const staticAliasMatch = resolveStaticModelAliasLabel(lowerLabel, agents);
-    if (staticAliasMatch) {
-        return staticAliasMatch;
-    }
-
-    const knownAliasMatch = resolveKnownModelAliasLabel(label, agents);
-    if (knownAliasMatch) {
-        return knownAliasMatch;
+    // Unresolved dynamic labels must not fall through to alias matching.
+    if (!label.includes('~')) {
+        const lowerLabel = label.toLowerCase();
+        // Built-in GitHub labels take precedence over Vibe account labels.
+        const match = resolveByGithubLabel(`llm-${lowerLabel}`, agents)
+            ?? resolveVibeAccountLabel(lowerLabel, agents)
+            ?? resolveByAgentTypePrefix(label, agents, requireModelMatch)
+            ?? resolveAgentAliasLabel(lowerLabel, agents)
+            ?? resolveAgentPrefixedLabel(label, lowerLabel, agents, requireModelMatch)
+            ?? resolveStaticModelAliasLabel(lowerLabel, agents)
+            ?? resolveKnownModelAliasLabel(label, agents);
+        if (match) return match;
     }
 
     const defaultAgent = registry.getDefaultAgent();

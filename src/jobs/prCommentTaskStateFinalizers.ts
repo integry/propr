@@ -12,6 +12,7 @@ import {
     type PRCommentTaskFinalizationResult,
 } from './prCommentTaskFinalizer.js';
 import { scheduleAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
+import { PRCommentAdmissionError } from './prCommentModelAdmissionError.js';
 import { postUnstartedPRCommentFailure } from './prCommentUnstartedFailure.js';
 
 const FAILURE_STATE_ATTEMPTS = 3;
@@ -104,7 +105,9 @@ export function attachPRCommentTaskStateFinalizers(
             const result = await finalizeFailedPRCommentTask(taskId, error, stateManager);
             // No task means the processor never ran (worktree admission refused the job, for
             // instance), so its own failure handling never told GitHub; this does.
-            if (result.outcome === 'task_missing' && !reportedOnPullRequest) {
+            // Intake may have recorded the task before model admission rejected it: it still needs a receipt.
+            const unstartedAdmissionFailed = error instanceof PRCommentAdmissionError && result.stateChanged;
+            if ((result.outcome === 'task_missing' || unstartedAdmissionFailed) && !reportedOnPullRequest) {
                 await postUnstartedPRCommentFailure(job as Job<CommentJobData>, error);
             }
             return result;

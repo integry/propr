@@ -49,6 +49,18 @@ describe('AgentCard', () => {
     expect(screen.queryByTestId('agent-cli-version-status')).not.toBeInTheDocument();
   });
 
+  it('shows GLM 5.4 first and keeps GLM 5.3 selectable under legacy models', () => {
+    renderCard({ agent: {
+      ...agent, type: 'vibe', alias: 'vibe', defaultModel: 'mistral-medium-3.5',
+      supportedModels: ['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-4'],
+    } });
+    fireEvent.click(screen.getByRole('button', { name: 'Expand vibe models' }));
+    expect(screen.getByRole('button', { name: /^Select GLM 5\.4 from vibe/ })).toBeInTheDocument();
+    expect(screen.queryByText('GLM 5.3')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show 1 legacy model' }));
+    expect(screen.getByRole('button', { name: /^Select GLM 5\.3 from vibe/ })).toBeInTheDocument();
+  });
+
   it('folds the legacy Pi GPT-6.2 Astra preset below Pi GPT-6.3 Astra', () => {
     const astra63 = 'pi-openai-codex/gpt-6.3-astra';
     const astra62 = 'pi-openai-codex/gpt-6.2-astra';

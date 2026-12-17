@@ -48,7 +48,7 @@ test('Antigravity installer versions only allow latest', async () => {
         throw new Error('fetch should not be called for installer-backed CLI versions');
     };
 
-    assert.equal(await resolveVersion('antigravity', 'default'), '1.5.31');
+    assert.equal(await resolveVersion('antigravity', 'default'), '1.5.32');
     assert.equal(await resolveVersion('antigravity', 'tag', 'latest'), 'latest');
     await assert.rejects(
         () => resolveVersion('antigravity', 'tag', 'preview'),
@@ -73,17 +73,24 @@ test('Docker image tags are safe for custom Python install specs', () => {
     );
 });
 
-test('default Claude Code and Codex versions match the bundled agent image pins', () => {
+test('default Claude Code, Codex, Antigravity and Vibe versions match the bundled agent image pins', () => {
     const repoFile = (name: string) => readFileSync(new URL(`../../../${name}`, import.meta.url), 'utf8');
     const dockerfile = repoFile('Dockerfile.agent');
     const buildScript = repoFile('scripts/build-images.sh');
     const versions = getDefaultAgentCliVersionMatrix();
 
     assert.equal(versions.claude, '2.1.345');
-    assert.equal(versions.codex, '0.177.4');
-    for (const [arg, version] of [['CLAUDE_CLI_VERSION', versions.claude], ['CODEX_CLI_VERSION', versions.codex]] as const) {
+    assert.equal(versions.codex, '0.178.0');
+    assert.equal(versions.antigravity, '1.5.32');
+    assert.equal(versions.vibe, '3.2.4');
+    for (const [arg, version] of [
+        ['CLAUDE_CLI_VERSION', versions.claude],
+        ['CODEX_CLI_VERSION', versions.codex],
+        ['ANTIGRAVITY_CLI_VERSION', versions.antigravity],
+        ['VIBE_CLI_VERSION', versions.vibe],
+    ] as const) {
         const dockerPins = [...dockerfile.matchAll(new RegExp(`^ARG ${arg}=(.+)$`, 'gm'))].map(match => match[1]);
-        assert.ok(dockerPins.length > 0, `${arg} pin in Dockerfile.agent`);
+        assert.equal(dockerPins.length, 2, `${arg} pin in Dockerfile.agent`);
         assert.deepEqual(new Set(dockerPins), new Set([version]), `Dockerfile.agent ${arg}`);
         assert.ok(buildScript.includes(`${arg}="\${${arg}:-${version}}"`), `scripts/build-images.sh ${arg}`);
     }

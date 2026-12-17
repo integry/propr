@@ -1,6 +1,6 @@
 import { UnrecoverableError, type Job } from 'bullmq';
 import type { Logger } from 'pino';
-import { UnknownAgentAliasError, type getAuthenticatedOctokit, type IssueJobData, type IssueRetryRequest, type JobResult, type RetryRunChild } from '@propr/core';
+import { ReviewModelResolutionError, UnknownAgentAliasError, type getAuthenticatedOctokit, type IssueJobData, type IssueRetryRequest, type JobResult, type RetryRunChild } from '@propr/core';
 import { durableIssueChildKey } from './issueDispatchIdentity.js';
 import type { DispatcherDeps, Submission } from './issueJobDispatcher.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
@@ -50,13 +50,28 @@ export async function handleDispatchFailure(
 ): Promise<never> {
     const { job, issueRef, submission, octokit, log } = context;
     const { id: jobId } = job;
-    if (error instanceof UnknownAgentAliasError && octokit) {
-        log.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
-        await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
-            kind: 'agent-configuration', scope: 'dispatch', fingerprint: error.alias, body: error.message,
-        }, { log });
-        if (submission && !deps.persistMatrix) await deps.recordDispatchFailure(submission.id, error.message);
-        throw new UnrecoverableError(error.message);
+    if ((error instanceof UnknownAgentAliasError || error instanceof ReviewModelResolutionError) && octokit) {
+        // Explicit model labels must fail closed. Changing agent configuration
+        // or the label, not retrying this same delivery, is what can unblock it.
+        const unknownAgent = error instanceof UnknownAgentAliasError;
+        const body = unknownAgent
+            ? error.message
+            : 'ProPR did not start work because a model label does not identify a unique enabled agent with that model selected. Check the model label and your agent settings, then reapply the issue’s trigger label to retry.';
+        log.error({
+            jobId, issue: issueRef.number,
+            ...(unknownAgent ? { agentAlias: error.alias } : { modelLabels: error.unresolvedTokens }),
+        }, body);
+        // Notice delivery must not turn a terminal dispatch rejection into a retry.
+        try {
+            await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
+                kind: 'agent-configuration', scope: 'dispatch',
+                fingerprint: unknownAgent ? error.alias : JSON.stringify(error.unresolvedTokens), body,
+            }, { log });
+        } catch (noticeError) {
+            log.warn({ jobId, issue: issueRef.number, err: noticeError }, 'Could not publish terminal dispatch notice');
+        }
+        if (submission && !deps.persistMatrix) await deps.recordDispatchFailure(submission.id, body);
+        throw new UnrecoverableError(body);
     }
     if (submission && !deps.persistMatrix && (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
     log.error({

@@ -173,6 +173,7 @@ start_redis() {
   # port candidates by owner and retry. A runner-local free-port probe cannot
   # see listeners in the host namespace, so Docker's bind is authoritative.
   local publish_port="" run_error run_status port_attempt
+  local image="$IMAGE"
 
   # `--init` makes tini PID 1 so it reaps the health-check processes the
   # container's PID namespace reparents to PID 1 once their runc parent exits:
@@ -199,7 +200,7 @@ start_redis() {
       --health-interval 2s \
       --health-timeout 2s \
       --health-retries 15 \
-      "$IMAGE" 2>&1 >/dev/null)"; then
+      "$image" 2>&1 >/dev/null)"; then
       break
     else
       run_status=$?
@@ -208,6 +209,14 @@ start_redis() {
     # Failed starts can leave a created container even with --rm. Recheck
     # every ownership label and remove by immutable ID before reusing its name.
     remove_container "$CONTAINER_NAME" || return 1
+    # Docker Hub can throttle a hosted runner's IP. Switch once to the
+    # mirror with the same digest, and never redirect a caller's image.
+    if [[ "$run_status" == 125 && "$run_error" == *'toomanyrequests:'* &&
+          -z "${CI_REDIS_IMAGE:-}" && "$image" == "$IMAGE" && "$port_attempt" -lt 5 ]]; then
+      image="mirror.gcr.io/library/$IMAGE"
+      echo "Docker Hub rate limited Redis startup, retrying via mirror.gcr.io" >&2
+      continue
+    fi
     # A missing image is pulled by docker run. Registry gateway outages can
     # fail that download before Redis exists (Docker exits 125). Retry only
     # these transient HTTP responses, preserving the pinned image and port.
