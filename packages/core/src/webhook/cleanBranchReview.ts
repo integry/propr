@@ -76,13 +76,13 @@ export async function matchCleanBranchReview(
     const [owner, repo] = repository.split('/');
     const marker = (parent: string) => redis.get(cleanMergeTreeKey(repository, prNumber, parent));
     try {
-        // No proof on the reviewed origin: don't fetch commits or change the
-        // established behavior for ordinary user-authored follow-up commits.
-        const raw = await marker(reviewed);
-        if (!raw) return 'unrelated';
+        // An expired/evicted marker is not evidence that the head is unrelated.
+        // Inspect the pinned chain so signed merges missing proof remain unknown,
+        // while a genuine intervening non-update commit still ends inheritance.
+        const expectedReviewed = readExpectedMerge(await marker(reviewed));
         const github = typeof client === 'function' ? await client() : client;
         const project = { owner, repo };
-        const merged = await readCleanMergeChain({ head, reviewed, expectedReviewed: readExpectedMerge(raw), github, project, marker });
+        const merged = await readCleanMergeChain({ head, reviewed, expectedReviewed, github, project, marker });
         if (merged === false) return 'unrelated';
         return merged && await useCurrentBase(github, project, base, merged) ? 'inherited' : 'unavailable';
     } catch {

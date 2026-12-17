@@ -20,6 +20,7 @@ interface Fixture {
     pr: Record<string, unknown>;
     checkRuns: Array<{ name: string; status: string; conclusion: string | null }>;
     status: { state: string; total_count: number; statuses: Array<{ context: string; state: string }> };
+    commits?: Record<string, unknown>;
     checkRunsError?: boolean;
     reviews: Array<{ state: string; user: { login: string } }>;
     reviewsError?: boolean;
@@ -69,6 +70,7 @@ function fakeGitHub(state: Fixture) {
                 case 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs':
                     if (state.checkRunsError) throw Object.assign(new Error('checks down'), { status: 502 });
                     return { data: { check_runs: state.checkRuns } };
+                case 'GET /repos/{owner}/{repo}/commits/{ref}': return { data: state.commits?.[String(params.ref)] };
                 case 'GET /repos/{owner}/{repo}/commits/{ref}/status': return { data: state.status };
                 case 'GET /repos/{owner}/{repo}/issues/{issue_number}':
                     if (state.issueError) throw Object.assign(new Error('issues down'), { status: 502 });
@@ -260,6 +262,25 @@ test('human_review gate: a change request on page one is superseded by the same 
     const truncated = (await evaluate(fixture({ reviews: endless }))).result;
     assert.deepEqual(gateOf(truncated, 'human_review'), { gate: 'human_review', status: 'unknown', reason: 'review_state_unavailable' });
     assert.notEqual(truncated.verdict, 'ready');
+});
+
+test('readiness holds a signed update when the prior review proof expired', async () => {
+    const base = 'c'.repeat(40);
+    const state = fixture({
+        pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+        commits: {
+            [HEAD]: {
+                sha: HEAD, committer: { login: 'web-flow' }, parents: [{ sha: OLD_HEAD }, { sha: base }],
+                commit: { verification: { verified: true }, tree: { sha: 'd'.repeat(40) } },
+            },
+        },
+    });
+    const checked = await evaluate(state, { loadReviewScores: async () => [score({ head_sha: OLD_HEAD, score: 4, blocker_count: 1 })] });
+    assert.deepEqual(gateOf(checked.result, 'ai_review'), { gate: 'ai_review', status: 'unknown', reason: 'review_scores_unavailable' });
+    assert.equal(checked.result.autoMerge.eligible, 'transient');
+    assert.equal(checked.result.autoMerge.reason, 'review_unavailable');
+    assert.notEqual(checked.result.verdict, 'ready');
+    assert.deepEqual(checked.observations.writes, []);
 });
 
 test('ai_review gate: no review, stale head, below goal and goal reached', async () => {

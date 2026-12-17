@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
+import { db } from '../db/connection.js';
 import { loadCleanBranchUpdateSettings, type CleanBranchUpdateMode } from '../config/cleanBranchUpdateSettings.js';
 import { loadPrLabel } from '../config/configManager.js';
 import logger from '../utils/logger.js';
@@ -17,6 +18,7 @@ interface Candidate {
     mergeable: string;
     mergeStateStatus: string;
     headRepository: { nameWithOwner: string } | null;
+    headRefName: string;
     headRefOid: string;
     baseRefOid: string;
     author: { __typename: string; login: string } | null;
@@ -29,13 +31,13 @@ const QUERY = `query CleanBranchUpdates($owner: String!, $repo: String!, $after:
       pageInfo { hasNextPage endCursor }
       nodes { number state isDraft mergeable mergeStateStatus headRepository { nameWithOwner }
         potentialMergeCommit { tree { oid } parents(first: 2) { nodes { oid } } }
-        headRefOid baseRefOid author { __typename login } labels(first: 100) { nodes { name } } }
+        headRefName headRefOid baseRefOid author { __typename login } labels(first: 100) { nodes { name } } }
     }
   }
 }`;
 
 type Client = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
-const defaults = { readActiveTasksForPR, getCheckRunsStatusForRepo, getUltrafixLoopState };
+const defaults = { readActiveTasksForPR, getCheckRunsStatusForRepo, getUltrafixLoopState, isManagedContinuation };
 
 type CandidateUpdateOptions = [
     label: string,
@@ -46,9 +48,18 @@ type CandidateUpdateOptions = [
 
 function eligibleRepository(repository: string, pr: Candidate, mode: CleanBranchUpdateMode) {
     const canonicalName = pr.headRepository?.nameWithOwner;
-    if (mode === 'off' || pr.state !== 'OPEN' || pr.isDraft || pr.mergeable !== 'MERGEABLE' || pr.mergeStateStatus === 'DIRTY'
+    if (mode === 'off' || pr.state !== 'OPEN' || pr.isDraft || pr.mergeable !== 'MERGEABLE' || pr.mergeStateStatus === 'DIRTY' || !pr.headRefName
         || canonicalName?.toLowerCase() !== repository.toLowerCase()) return null;
     return canonicalName;
+}
+
+/** The continuation worker holds the source PR lease, not necessarily this PR's.
+ * Skip both mapped continuations and branch reservations before the PR mapping is written.
+ */
+export async function isManagedContinuation(repository: string, pr: Pick<Candidate, 'number' | 'headRefName'>, database = db) {
+    return Boolean(await database('pr_continuations').where({ repository: repository.toLowerCase() })
+        .andWhere(query => query.where({ continuation_pr: pr.number }).orWhere({ branch_name: pr.headRefName }))
+        .first('continuation_pr'));
 }
 
 async function failingOrActive(pr: Candidate, label: string, repository: string, deps: typeof defaults) {
@@ -151,6 +162,7 @@ export async function updateCleanCandidate(requestedRepository: string, pr: Cand
     if (mode === 'failing_or_active' && !await failingOrActive(pr, label, repository, deps)) return 'outside_mode';
     const trial = observedCleanTrial(pr);
     if (!trial) return 'trial_unavailable';
+    if (await deps.isManagedContinuation(repository, pr)) return 'continuation_managed';
 
     const lease = {
         pr: `lock:pr:${owner}:${repo}:${pr.number}`, repository: autoMergeRepositoryOwnershipKey(owner, repo),

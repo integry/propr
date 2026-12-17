@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import Redis from 'ioredis-mock';
+import knex from 'knex';
 
 const getClient = mock.fn<() => Promise<unknown>>();
 const readMarker = mock.fn<(key: string) => Promise<string | null>>();
@@ -25,7 +26,7 @@ await mock.module('../src/webhook/checkRunHelpers.js', { namedExports: {
 await mock.module('../src/webhook/followupAssignmentGate.js', { namedExports: { isSystemBotLogin: (login: string) => login === 'app[bot]' } });
 await mock.module('../src/webhook/autoMergeUpToDate.js', { namedExports: { autoMergeUpdateTurnKey: () => 'turn', autoMergeRepositoryOwnershipKey: () => 'merging', MERGE_OWNERSHIP_TTL_SECONDS: 300 } });
 
-const { updateCleanCandidate, sweepCleanBranchUpdates } = await import('../src/webhook/cleanBranchUpdate.js');
+const { updateCleanCandidate, sweepCleanBranchUpdates, isManagedContinuation } = await import('../src/webhook/cleanBranchUpdate.js');
 const { resolveCleanBranchUpdateMode, loadCleanBranchUpdateSettings } = await import('../src/config/cleanBranchUpdateSettings.js');
 const { cleanMergeTreeKey, matchCleanBranchReview } = await import('../src/webhook/cleanBranchReview.js');
 
@@ -41,7 +42,7 @@ test('repo enable defaults to targeted mode, explicit opt-out overrides all_open
 });
 
 const candidate = { number: 1, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
-    headRepository: { nameWithOwner: 'test/repo' }, headRefOid: 'head', baseRefOid: 'base', author: null, labels: { nodes: [] },
+    headRepository: { nameWithOwner: 'test/repo' }, headRefName: 'work', headRefOid: 'head', baseRefOid: 'base', author: null, labels: { nodes: [] },
     potentialMergeCommit: { tree: { oid: 'tree' }, parents: { nodes: [{ oid: 'base' }, { oid: 'head' }] } } };
 type Candidate = Parameters<typeof updateCleanCandidate>[1];
 
@@ -55,6 +56,7 @@ interface FixtureOptions {
     activeLease?: boolean;
     mergeLease?: boolean;
     replaceLeaseWhileReading?: boolean;
+    resolveContinuation?: (repository: string, pr: Candidate) => Promise<boolean>;
 }
 
 function setup(options: FixtureOptions = {}) {
@@ -98,7 +100,7 @@ function setup(options: FixtureOptions = {}) {
             return 1;
         },
     };
-    const deps = { readActiveTasksForPR: async () => {
+    const deps = { isManagedContinuation: options.resolveContinuation ?? (async () => false), readActiveTasksForPR: async () => {
         assert.ok(values.get(processingLock));
         if (options.replaceLeaseWhileReading) values.set(processingLock, 'replacement');
         return { activeTasks: options.busy ? [{}] : [], queuedJobs: [] };
@@ -109,7 +111,7 @@ function setup(options: FixtureOptions = {}) {
 
 test('eligibility requires an idle, same-repo, open, cleanly behind non-draft PR', async () => {
     for (const patch of [{ state: 'CLOSED' }, { isDraft: true }, { mergeable: 'UNKNOWN' }, { mergeStateStatus: 'DIRTY' },
-        { mergeable: 'CONFLICTING' }, { headRepository: null }, { headRepository: { nameWithOwner: 'fork/repo' } }]) {
+        { mergeable: 'CONFLICTING' }, { headRefName: '' }, { headRepository: null }, { headRepository: { nameWithOwner: 'fork/repo' } }]) {
         assert.equal(await setup().run({ ...candidate, ...patch }), 'ineligible');
     }
     assert.equal(await setup().run(candidate, 'off'), 'ineligible');
@@ -119,6 +121,40 @@ test('eligibility requires an idle, same-repo, open, cleanly behind non-draft PR
     assert.equal(await setup({ mergeLease: true }).run(), 'turn_or_cooldown');
     assert.equal(await setup({ activeLease: true }).run(), 'work_active');
     assert.equal(await setup().run({ ...candidate, potentialMergeCommit: null }), 'trial_unavailable');
+});
+
+test('a same-repository continuation never races the processing lease owned by its source PR', async () => {
+    const { run, writes, values } = setup({ resolveContinuation: async (_repository, pr) => pr.number === 1 });
+    values.set('lock:pr:test:repo:19', 'source-worker');
+    assert.equal(await run({ ...candidate, headRefName: 'propr/continuation-pr-19' }), 'continuation_managed');
+    assert.deepEqual(writes, []);
+    assert.equal(values.get('lock:pr:test:repo:19'), 'source-worker');
+});
+
+test('the continuation fence reads both the final mapping and an in-flight branch reservation', async t => {
+    const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    t.after(() => database.destroy());
+    await database.schema.createTable('pr_continuations', table => {
+        table.string('repository');
+        table.string('branch_name');
+        table.integer('continuation_pr');
+    });
+    await database('pr_continuations').insert([
+        { repository: 'test/repo', branch_name: 'propr/continuation-pr-19', continuation_pr: 27 },
+        { repository: 'test/repo', branch_name: 'propr/continuation-pr-21', continuation_pr: null },
+        { repository: 'other/repo', branch_name: 'ordinary', continuation_pr: 1 },
+    ]);
+    const check = (number: number, headRefName: string) => isManagedContinuation('Test/Repo', { number, headRefName }, database);
+    assert.equal(await check(27, 'renamed-continuation'), true);
+    assert.equal(await check(28, 'propr/continuation-pr-21'), true);
+    assert.equal(await check(1, 'ordinary'), false);
+});
+
+test('missing continuation state closes the dispatch path without taking a write lease', async () => {
+    const { run, values, writes } = setup({ resolveContinuation: async () => { throw Error('fixture state unavailable'); } });
+    await assert.rejects(run(), /state unavailable/);
+    assert.deepEqual(writes, []);
+    assert.equal(values.size, 0);
 });
 
 test('targeted mode accepts failed checks, active loop, managed label or author', async () => {
@@ -159,7 +195,7 @@ test('real in-memory Redis Lua permits one update and never interferes with acti
         writes++;
         return { data: {} };
     } };
-    const deps = { readActiveTasksForPR: async () => ({ activeTasks: [], queuedJobs: [] }) };
+    const deps = { isManagedContinuation: async () => false, readActiveTasksForPR: async () => ({ activeTasks: [], queuedJobs: [] }) };
     const run = () => updateCleanCandidate('test/repo', candidate, 'all_open', 'propr', github as never, redis, deps as never);
     await redis.set(processing, 'fixture-followup', 'EX', 60);
     assert.equal(await run(), 'work_active');
@@ -232,9 +268,14 @@ test('actual auto-merge decision does not drop a failing review after repeated c
         prInfo: { hasLabel: true, isDraft: false, baseBranch: 'main', headBranch: 'work', headSha: 'merge-2', baseSha: 'base-2' },
     } as Parameters<typeof evaluateAutoMergeEligibilityWithReason>[0];
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'ineligible', reason: 'review_failed' });
-    fixture.markers.delete('merge-1');
+    fixture.markers.delete('reviewed');
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'transient', reason: 'review_unavailable' });
-    fixture.commits.set('merge-2', { ...merge('merge-2', 'merge-1', 'base-2', 'tree-2'), committer: { login: 'user' } });
+    fixture.markers.clear();
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'transient', reason: 'review_unavailable' });
+    const newest = merge('merge-2', 'merge-1', 'base-2', 'tree-2');
+    fixture.commits.set('merge-2', { ...newest, committer: { login: 'user' } });
+    assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
+    fixture.commits.set('merge-2', { ...newest, parents: newest.parents.slice(0, 1) });
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     loadScores.mock.mockImplementation(async () => [{ head_sha: 'previous' }]);
 });
@@ -259,7 +300,7 @@ test('the sweep reads only enabled repositories and advances the bounded page cu
     assert.deepEqual(pages, [null, 'next-page']);
 });
 
-test('an unreviewed head skips auth without a marker and holds when known provenance cannot be read', async () => {
+test('only an empty review history skips ancestry reads; absent proof still requires classifying the head', async () => {
     const { readHeadReviewFromScores } = await import('../src/webhook/autoMergeEvaluation.js');
     getClient.mock.resetCalls();
     loadGoal.mock.resetCalls();
@@ -267,11 +308,21 @@ test('an unreviewed head skips auth without a marker and holds when known proven
     const readReview = () => readHeadReviewFromScores('test/repo', 1, 'new', 'base');
 
     readMarker.mock.mockImplementation(async () => null);
+    loadScores.mock.mockImplementation(async () => []);
     assert.equal(await readReview(), null);
     assert.equal(getClient.mock.callCount(), 0);
 
+    loadScores.mock.mockImplementation(async () => [{ head_sha: 'previous' }]);
+    getClient.mock.mockImplementation(async () => ({
+        request: async () => ({ data: { sha: 'new', parents: [{ sha: 'previous' }] } }),
+    }));
+    assert.equal(await readReview(), null);
+    assert.equal(getClient.mock.callCount(), 1);
+
+    getClient.mock.mockImplementation(async () => { throw Error('auth unavailable'); });
+    await assert.rejects(readReview, /Clean branch review provenance is unavailable/);
     readMarker.mock.mockImplementation(async () => JSON.stringify({ base: 'base', tree: 'tree' }));
     await assert.rejects(readReview, /Clean branch review provenance is unavailable/);
-    assert.equal(getClient.mock.callCount(), 1);
+    assert.equal(getClient.mock.callCount(), 3);
     assert.equal(loadGoal.mock.callCount(), 0);
 });
