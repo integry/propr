@@ -1,5 +1,5 @@
 import type { Redis } from 'ioredis';
-import { getMergeConflictSweepIntervalMs, getRepos, logger, readAgentIntakeBlocker, sweepConflictedPullRequests } from '@propr/core';
+import { getMergeConflictSweepIntervalMs, getRepos, logger, readAgentIntakeBlocker, sweepCleanBranchUpdates, sweepConflictedPullRequests } from '@propr/core';
 
 /**
  * Safety net for merge-conflict auto-resolution: polling intake never sees push
@@ -16,6 +16,7 @@ export function scheduleMergeConflictSweep(intakeMode: string, redisClient: Redi
             try {
                 if (await readAgentIntakeBlocker(redisClient)) return;
                 await sweepConflictedPullRequests({ repositories: getRepos(), redisClient });
+                await sweepCleanBranchUpdates(getRepos(), redisClient);
             } catch (error) {
                 logger.error({ error: (error as Error).message }, 'Merge conflict sweep failed');
             }

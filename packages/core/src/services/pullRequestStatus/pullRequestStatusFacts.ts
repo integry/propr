@@ -1,5 +1,6 @@
 import { loadUltrafix, parseStatusJson as parseJson } from './pullRequestStatusUltrafix.js';
 export { ultrafixStatusKeys } from './pullRequestStatusUltrafix.js';
+import { effectiveReviewHead } from '../../webhook/cleanBranchReview.js';
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import { withoutProprReviewCheckRunListing, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
 import type { Knex } from 'knex';
@@ -440,12 +441,6 @@ export async function countQueuedPullRequestJobs(
     }).length;
 }
 
-/** The newest review round's verdict (latestReviewRound): its lowest score and its blockers, never just the last posted review. */
-async function latestReviewScore(db: Knex, repository: string, prNumber: number): Promise<{ score: number; blockers: number; headSha: string | null } | null> {
-    const round = latestReviewRound(await loadPullRequestScoreHistory(db, repository, prNumber));
-    return round ? { score: round.score, blockers: round.blockerCount, headSha: round.headSha || null } : null;
-}
-
 /** An epic pull request's facts (loadEpicStatusFacts); its sub-PRs' status by this same computation. */
 async function loadEpicFacts(
     repository: string, prNumber: number, sources: PullRequestStatusSources, epic: { epicRef: string | null; pull: PullRequestStatusPull },
@@ -483,7 +478,7 @@ export async function loadPullRequestStatusFacts(
         sources.countQueuedJobs ? sources.countQueuedJobs(repository, prNumber) : 0,
         loadUltrafix(sources.redis, owner, repo, prNumber),
         checksRead.then(read => read.checks),
-        latestReviewScore(sources.db, repository, prNumber),
+        loadPullRequestScoreHistory(sources.db, repository, prNumber).then(history => latestReviewRound(history)),
         sources.loadRatingGoal(),
         loadEpicFacts(repository, prNumber, sources, { epicRef, pull: pr }),
         // Notes only, an unreadable record leaves them out; the runner problem is derived from the head's failed checks, nothing stored.
@@ -496,10 +491,12 @@ export async function loadPullRequestStatusFacts(
     const checksAwaitedForMs = await headChecksWaitMs(sources.redis, {
         repository, prNumber, headSha: pullRequest.headSha, reported,
     }, sources.now ? sources.now() : Date.now());
+    const latestReviewHeadSha = await effectiveReviewHead(sources, { repository, prNumber, head: pr.head.sha, base: pr.base?.sha },
+        score?.headSha, ultrafix?.waitingForCi);
     return {
         pullRequest, isProprPullRequest: isPropr, tasks, queuedJobs, ultrafix, checks, checksAwaitedForMs,
-        latestReviewScore: score?.score ?? null, latestReviewBlockers: score?.blockers ?? null,
-        latestReviewHeadSha: score?.headSha ?? null, ratingGoal, epic,
+        latestReviewScore: score?.score ?? null, latestReviewBlockers: score?.blockerCount ?? null,
+        latestReviewHeadSha, ratingGoal, epic,
         ...(ciSuspension ? { ciSuspension } : {}), ...(ciRunnerProblem ? { ciRunnerProblem } : {}),
     };
 }

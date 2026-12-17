@@ -8,6 +8,7 @@ export const SETTINGS_CONFIG_LOCK_KEY = 'config:settings:lock';
 export const SPECIALIZED_SETTING_NAMES = [
   'usage_tips_enabled',
   'auto_followup_score_threshold',
+  'clean_branch_update_mode',
   'auto_resolve_merge_conflicts',
   'auto_resolve_merge_conflicts_max_attempts',
   'dashboard_summary_enabled',
