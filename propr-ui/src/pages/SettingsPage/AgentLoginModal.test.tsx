@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentLoginModal from './AgentLoginModal';
 import {
@@ -105,6 +105,182 @@ describe('AgentLoginModal', () => {
     if (action === 'switch') expect(screen.getByText('Other login')).toBeInTheDocument();
   });
 
+  it('guides a recognized Claude sign-in without exposing terminal output or the URL as text', async () => {
+    const claude = { ...agent, type: 'claude' as const, alias: 'claude', configPath: '/opaque/synthetic-isolated-path' };
+    const url = 'https://claude.com/cai/oauth/authorize?code=true&client_id=synthetic-client&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&code_challenge=test-challenge&code_challenge_method=S256&state=synthetic-state';
+    vi.mocked(startAgentLogin).mockResolvedValue({
+      ...runningSession,
+      output: `Warning: GH_TOKEN environment variable not set\nOpening browser to sign in…\nIf the browser didn’t open, visit:\n${url}\nPaste code here if prompted > `,
+    });
+    render(<AgentLoginModal agent={claude} onClose={vi.fn()} />);
+    const link = await screen.findByRole('link', { name: /Open Claude sign-in/ });
+    expect(link).toHaveAttribute('href', url);
+    expect(link).toHaveAttribute('rel', 'noreferrer noopener');
+    expect(screen.queryByText(/synthetic-state|synthetic-isolated-path|GH_TOKEN/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Submit code' })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('Confirmation code'), { target: { value: 'sample-code' } });
+    vi.mocked(sendAgentLoginInput).mockResolvedValue({ ...runningSession, status: 'succeeded' });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit code' }));
+    expect(await screen.findByRole('button', { name: 'Done' })).toBeInTheDocument();
+    expect(sendAgentLoginInput).toHaveBeenCalledWith(claude.id, runningSession.id, 'sample-code\n');
+    expect(screen.queryByLabelText('Confirmation code')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+  });
+
+  it('shows the Codex device code and does not ask users to paste it into ProPR', async () => {
+    vi.mocked(startAgentLogin).mockResolvedValue({
+      ...runningSession,
+      output: [
+        'Follow these steps to sign in with ChatGPT using device code authorization:',
+        '1. Open this link in your browser and sign in to your account',
+        'https://auth.openai.com/codex/device',
+        '2. Enter this one-time code (expires in 15 minutes)',
+        'ABCD-EFGH',
+        'Continue only if you started this login in Codex. If a website',
+        'or another person gave you this code, cancel.',
+      ].join('\n'),
+    });
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+    expect(await screen.findByRole('link', { name: /Open ChatGPT sign-in/ })).toHaveAttribute('href', 'https://auth.openai.com/codex/device');
+    expect(screen.getByText('ABCD-EFGH')).toBeInTheDocument();
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    try {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+      fireEvent.click(screen.getByRole('button', { name: 'Copy code' }));
+      expect(await screen.findByText('Copied')).toBeInTheDocument();
+      expect(writeText).toHaveBeenCalledWith('ABCD-EFGH');
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, 'clipboard', previousClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+  });
+
+  it('only continues an Antigravity menu choice after the provider confirms the new selection', async () => {
+    const antigravity = { ...agent, type: 'antigravity' as const, alias: 'antigravity' };
+    const menu = (method: 'google' | 'sso') => [
+      'Welcome to the Antigravity CLI. You are currently not signed in.',
+      'Select login method:',
+      `${method === 'google' ? '> ' : '  '}1. Continue with Google`,
+      `${method === 'sso' ? '> ' : '  '}2. Use enterprise SSO`,
+      '↑/↓ Navigate · enter Select',
+    ].join('\n');
+    const initial = { ...runningSession, output: menu('google') };
+    vi.mocked(startAgentLogin).mockResolvedValue(initial);
+    vi.mocked(sendAgentLoginInput).mockResolvedValueOnce(initial).mockResolvedValueOnce({
+      ...initial, output: 'Enter the enterprise directory information.',
+    });
+    vi.mocked(getAgentLogin).mockResolvedValue({ ...initial, output: `${menu('google')}\n${menu('sso')}` });
+    render(<AgentLoginModal agent={antigravity} onClose={vi.fn()} />);
+    expect(await screen.findByRole('radio', { name: 'Continue with Google' })).toBeChecked();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'Use enterprise SSO' }));
+    expect(sendAgentLoginInput).toHaveBeenNthCalledWith(1, antigravity.id, runningSession.id, '\u001b[B');
+    expect(screen.getByRole('button', { name: 'Updating selection…' })).toBeDisabled();
+    const continueButton = await screen.findByRole('button', { name: 'Continue' });
+    expect(screen.getByRole('radio', { name: 'Use enterprise SSO' })).toBeChecked();
+    fireEvent.click(continueButton);
+    expect(sendAgentLoginInput).toHaveBeenNthCalledWith(2, antigravity.id, runningSession.id, '\r');
+    expect(await screen.findByLabelText('Agent login output')).toHaveTextContent('Enter the enterprise directory information.');
+  });
+
+  it('does not replace a confirmed menu selection with a GET that started before the input', async () => {
+    const antigravity = { ...agent, type: 'antigravity' as const, alias: 'antigravity' };
+    const first = {
+      ...runningSession,
+      output: 'Select login method:\n> 1. Continue with Google\n2. Use enterprise SSO\n↑/↓ Navigate · enter Select',
+    };
+    vi.mocked(startAgentLogin).mockResolvedValue(first);
+    let resolveOldPoll!: (snapshot: typeof first) => void;
+    vi.mocked(getAgentLogin).mockReturnValueOnce(new Promise(resolve => { resolveOldPoll = resolve; }));
+    vi.mocked(sendAgentLoginInput).mockResolvedValue({
+      ...first, output: 'Select login method:\n1. Continue with Google\n> 2. Use enterprise SSO\n↑/↓ Navigate · enter Select',
+    });
+
+    render(<AgentLoginModal agent={antigravity} onClose={vi.fn()} />);
+    await waitFor(() => expect(getAgentLogin).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('radio', { name: 'Use enterprise SSO' }));
+    await screen.findByRole('button', { name: 'Continue' });
+    await act(() => { resolveOldPoll(first); });
+    expect(screen.getByRole('radio', { name: 'Use enterprise SSO' })).toBeChecked();
+  });
+
+  it('renders Grok’s known sign-in choices and sends carriage return for the selected method', async () => {
+    const grok = { ...agent, type: 'grok' as const, alias: 'grok' };
+    vi.mocked(startAgentLogin).mockResolvedValue({
+      ...runningSession,
+      output: 'Choose a sign-in method\nSign in with Cursor\n▸ Sign in with Grok\nSelect ↑/↓ | Continue Enter | Cancel Esc',
+    });
+    vi.mocked(sendAgentLoginInput).mockResolvedValue({
+      ...runningSession, output: 'An unexpected provider prompt.',
+    });
+    render(<AgentLoginModal agent={grok} onClose={vi.fn()} />);
+    expect(await screen.findByRole('radio', { name: 'Sign in with Grok' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Sign in with Cursor' })).not.toBeChecked();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(sendAgentLoginInput).toHaveBeenCalledWith(grok.id, runningSession.id, '\r');
+    expect(await screen.findByLabelText('Agent login output')).toHaveTextContent('An unexpected provider prompt.');
+  });
+
+  it('does not present a guided Antigravity menu when the selected option is ambiguous', async () => {
+    const antigravity = { ...agent, type: 'antigravity' as const, alias: 'antigravity' };
+    vi.mocked(startAgentLogin).mockResolvedValue({
+      ...runningSession,
+      output: 'Select login method:\n> 1. Continue with Google\n> 2. Use enterprise SSO\n↑/↓ Navigate · enter Select',
+    });
+    render(<AgentLoginModal agent={antigravity} onClose={vi.fn()} />);
+    expect(await screen.findByLabelText('Agent login output')).toBeInTheDocument();
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    'https://claude.com.example.test/cai/oauth/authorize?state=synthetic',
+    'https://claude.com@elsewhere.example/cai/oauth/authorize?state=synthetic',
+    'https://claude.com/cai/oauth/authorize?redirect_uri=https%3A%2F%2Felsewhere.example',
+  ])('does not promote an unexpected authorization target: %s', async target => {
+    const claude = { ...agent, type: 'claude' as const, alias: 'claude' };
+    vi.mocked(startAgentLogin).mockResolvedValue({
+      ...runningSession,
+      output: `Opening browser to sign in…\nIf the browser didn't open, visit:\n${target}\nPaste code here if prompted > `,
+    });
+    render(<AgentLoginModal agent={claude} onClose={vi.fn()} />);
+    expect(await screen.findByLabelText('Agent login output')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Open Claude sign-in/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: target })).toHaveAttribute('href', target);
+  });
+
+  it('shows IPv4-mapped loopback callback URLs as unlinked terminal text', async () => {
+    const callback = 'http://[::ffff:7f00:1]:19876/oauth/callback';
+    vi.mocked(startAgentLogin).mockResolvedValue({ ...runningSession, output: `Provider callback: ${callback}` });
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+    expect(await screen.findByLabelText('Agent login output')).toHaveTextContent(callback);
+    expect(screen.queryByRole('link', { name: callback })).not.toBeInTheDocument();
+  });
+
+  it('keeps known startup-only output out of the default sign-in view', async () => {
+    vi.mocked(startAgentLogin).mockResolvedValue({ ...runningSession, output: 'Warning: GH_TOKEN environment variable not set\nGitHub operations may fail\nClaude config directory mounted at /synthetic/path\nContents of /synthetic/path:\ntotal 12\ndrwxr-xr-x 2 node users 64 Dec 16 12:00 .\nCreating missing directory: /synthetic/path/cache\nSwitching to node user...' });
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+    expect(await screen.findByText('Waiting for the provider’s next step…')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent login output')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show terminal details' }));
+    expect(screen.getByLabelText('Agent login output')).toBeInTheDocument();
+  });
+
+  it('gives a start failure a clear status and keeps technical detail on demand', async () => {
+    vi.mocked(startAgentLogin).mockRejectedValue(new Error('synthetic technical detail'));
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t start sign-in.');
+    expect(screen.getByRole('status')).toHaveTextContent('Failed');
+    expect(screen.queryByText('synthetic technical detail')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show terminal details' }));
+    expect(screen.getByText('synthetic technical detail')).toBeInTheDocument();
+  });
+
   it('keeps the status badge on one line when the subtitle is long', async () => {
     render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
 
@@ -178,22 +354,23 @@ describe('AgentLoginModal', () => {
   it('sends carriage return for Antigravity menu selections and authorization codes', async () => {
     const antigravity = { ...agent, id: 'antigravity-1', type: 'antigravity' as const, alias: 'Antigravity' };
     const menu = 'Select login method:\n > 1. Google OAuth\n   2. Use a Google Cloud project';
-    const hint = 'Google OAuth is selected by default. Click the Enter button to continue.';
     vi.mocked(startAgentLogin).mockResolvedValue({ ...runningSession, output: menu });
     vi.mocked(sendAgentLoginInput).mockResolvedValue({
       ...runningSession,
       output: menu + '\nOpen https://accounts.google.com/ and enter the authorization code.',
     });
     render(<AgentLoginModal agent={antigravity} onClose={vi.fn()} />);
-    await screen.findByText(hint);
+    expect(await screen.findByRole('radio', { name: 'Google OAuth' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Use a Google Cloud project' })).not.toBeChecked();
+    expect(screen.queryByRole('radio', { name: 'Use enterprise SSO' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Enter' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => {
       expect(sendAgentLoginInput).toHaveBeenNthCalledWith(1, antigravity.id, runningSession.id, '\r');
     });
 
     await screen.findByRole('link', { name: 'https://accounts.google.com/' });
-    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Google OAuth' })).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Login response or confirmation code'), {
       target: { value: 'example-code' },

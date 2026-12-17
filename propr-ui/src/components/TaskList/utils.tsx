@@ -1,6 +1,6 @@
 import { stripStatusSlot } from '@propr/shared';
 import type { Task } from './types';
-import { Ban, Circle, CircleCheck, CircleX, Clock3, GitMerge, LoaderCircle } from 'lucide-react';
+import { ListStatus } from '../ui/ListStatus';
 
 /**
  * Checks if a task should be visually dimmed based on its plan issue status.
@@ -64,41 +64,26 @@ export const getDisplayStatus = (task: Task): string =>
 
 // A review with findings still completed. Its result belongs under the title;
 // this column only reports the lifecycle of the run.
-function statusPresentation(status: string, runType?: string | null) {
+export const getStatusPill = (status: string, runType?: string | null) => {
   switch (status) {
     case 'completed':
-      return { label: 'Completed', icon: CircleCheck, color: 'text-emerald-700' };
     case 'merged':
-      return { label: 'Merged', icon: GitMerge, color: 'text-teal-700' };
     case 'failed':
-      return { label: 'Failed', icon: CircleX, color: 'text-red-700' };
     case 'cancelled':
-      return { label: 'Cancelled', icon: Ban, color: 'text-slate-600' };
+      return <ListStatus kind={status} />;
     case 'active':
     case 'implementing':
     case 'claude_execution':
     case 'processing':
     case 'post_processing':
-      return { label: runType?.toLowerCase() === 'review' ? 'Review' : 'Implementing', icon: LoaderCircle, color: 'text-blue-700' };
+      return <ListStatus kind="running" label={runType?.toLowerCase() === 'review' ? 'Review' : 'Implementing'} />;
     case 'waiting':
     case 'pending':
     case 'queued':
-      return { label: 'Pending', icon: Clock3, color: 'text-violet-700' };
+      return <ListStatus kind="pending" />;
     default:
-      return { label: status, icon: Circle, color: 'text-slate-600' };
+      return <ListStatus kind="neutral" label={status} />;
   }
-}
-
-export const getStatusPill = (status: string, runType?: string | null) => {
-  const { label, icon: Icon, color } = statusPresentation(status, runType);
-  return (
-    <span className={`inline-flex max-w-full items-center gap-1.5 whitespace-nowrap text-xs font-medium ${color}`} title={label}>
-      <Icon aria-hidden="true" size={15} strokeWidth={2.2}
-        data-testid={status === 'merged' ? 'status-merged-icon' : undefined}
-        className={Icon === LoaderCircle ? 'shrink-0 motion-safe:animate-spin' : 'shrink-0'} />
-      <span className="truncate">{label}</span>
-    </span>
-  );
 };
 
 /** The shared relative age (`5m ago`, `Nov 2, 2026`); see `utils/dateFormat.ts`. */

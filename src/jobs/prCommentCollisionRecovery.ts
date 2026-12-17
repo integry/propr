@@ -58,6 +58,8 @@ export function isContainerCollisionCancellation(state: TaskStateData | null): b
     return state.lastError?.message.includes('agent_container_already_running') === true;
 }
 
+type ResolveCollisionRuntime = () => Promise<ProviderAgentRuntime | null>;
+
 /**
  * The runtime task `taskId`'s latest run was placed on, when one is recorded
  * (an agent listing several runners); undefined otherwise. Suites that mock
@@ -72,22 +74,30 @@ async function recordedTaskRuntime(taskId: string): Promise<ProviderAgentRuntime
 /**
  * Check for collisions with the current task and any recovery ancestor. Each
  * task is asked of the runner its run was placed on, when recorded; otherwise
- * of the runtime the agent selects.
+ * of the runtime the agent selects. A selected runtime of `null` means the
+ * caller cannot infer the launch runtime and must use persisted execution
+ * evidence instead, so such tasks are not probed.
  */
 export async function inspectPRCommentContainerCollision(
     taskIds: string[],
-    getRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
+    getRuntime: ResolveCollisionRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
     getRecordedRuntime: (taskId: string) => Promise<ProviderAgentRuntime | undefined> = recordedTaskRuntime,
 ): Promise<PRCommentContainerCollision | null> {
     const uniqueTaskIds = [...new Set(taskIds)];
     const firstTaskId = uniqueTaskIds[0];
     if (!firstTaskId) return null;
-    let selected: Promise<ProviderAgentRuntime | null> | undefined;
-    const selectedRuntime = () => selected ??= getRuntime().catch(() => null);
+    let selected: Promise<{ runtime: ProviderAgentRuntime | null } | 'failed'> | undefined;
+    const selectedRuntime = () => selected ??= getRuntime().then(runtime => ({ runtime }), () => 'failed' as const);
     let unavailable: PRCommentContainerCollision | null = null;
     for (const taskId of uniqueTaskIds) {
-        const runtime = await getRecordedRuntime(taskId) ?? await selectedRuntime();
-        if (!runtime) return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
+        let runtime: ProviderAgentRuntime | null | undefined = await getRecordedRuntime(taskId);
+        if (!runtime) {
+            const resolved = await selectedRuntime();
+            if (resolved === 'failed') return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
+            runtime = resolved.runtime;
+        }
+        // A caller that cannot infer the launch runtime must use persisted execution evidence instead.
+        if (!runtime) continue;
         if (runtime.kind === 'docker') {
             const collision = await inspectDockerTaskCollision([taskId]);
             if (collision) return collision;
@@ -320,7 +330,7 @@ const MAX_REMOTE_LIVENESS_DEFERRALS = 3;
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
 export async function evaluatePRCommentPreExecutionRecovery(
-    params: PreExecutionRecoveryParams & { getRuntime?: () => Promise<ProviderAgentRuntime> },
+    params: PreExecutionRecoveryParams & { getRuntime?: ResolveCollisionRuntime },
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, correlatedLogger } = params;
     const cancellationDecision = await evaluatePRCommentCancellation(params);

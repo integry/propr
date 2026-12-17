@@ -22,7 +22,7 @@ import {
   Zap,
   type LucideIcon,
 } from 'lucide-react';
-import { RepositoryChip } from '../ui/RepositoryChip';
+import { ListRepository } from '../ui/RepositoryChip';
 import { ListSkeleton } from '../ui/Skeleton';
 import { SystemAlert } from '../ui/SystemAlert';
 import { isExternalHref } from './sectionState';
@@ -42,16 +42,10 @@ export const RepositoryIconProvider: React.FC<{
   <RepositoryIconContext.Provider value={icons}>{children}</RepositoryIconContext.Provider>
 );
 
-/**
- * The repository as the app's one repository chip: the name without its
- * owner, with the full slug in the tooltip, as on the Tasks, Plans and Goals
- * lists. The owner is the constant (the console is scoped to this instance's
- * repositories), so repeating it down every row only truncated the part that
- * identifies the repository. The section's fetched icons ride inside the chip.
- */
+/** Carry the dashboard’s fetched repository icon into the shared label. */
 export const RepositoryLabel: React.FC<{ repository: string }> = ({ repository }) => {
   const icon = useContext(RepositoryIconContext).get(repository);
-  return <RepositoryChip repository={repository} iconPath={icon?.iconPath} revision={icon?.revision} className="min-w-0" />;
+  return <ListRepository repository={repository} iconPath={icon?.iconPath} revision={icon?.revision} />;
 };
 
 /**

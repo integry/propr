@@ -32,6 +32,18 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
+  it('shows GLM 5.4 first and keeps GLM 5.3 selectable under legacy models', () => {
+    renderCard({ agent: {
+      ...agent, type: 'vibe', alias: 'vibe', defaultModel: 'mistral-medium-3.5',
+      supportedModels: ['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-4'],
+    } });
+    fireEvent.click(screen.getByRole('button', { name: 'Expand vibe models' }));
+    expect(screen.getByRole('button', { name: /^Select GLM 5\.4 from vibe/ })).toBeInTheDocument();
+    expect(screen.queryByText('GLM 5.3')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show 1 legacy model' }));
+    expect(screen.getByRole('button', { name: /^Select GLM 5\.3 from vibe/ })).toBeInTheDocument();
+  });
+
   it('folds the legacy Pi GPT-6.2 Astra preset below Pi GPT-6.3 Astra', () => {
     const astra63 = 'pi-openai-codex/gpt-6.3-astra';
     const astra62 = 'pi-openai-codex/gpt-6.2-astra';
@@ -116,6 +128,65 @@ describe('AgentCard', () => {
     expect(alert).not.toHaveTextContent('Authentication expired');
     expect(alert.querySelector('code')).toHaveTextContent(/^AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy$/);
     expect(screen.getByRole('button', { name: 'Log in' })).toBeInTheDocument();
+  });
+
+  it('shows the Claude reset time in UTC instead of Unix seconds', () => {
+    const error = 'Claude usage limit reached. Limit resets at timestamp 1797436800.';
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error } });
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Claude usage limit reached. Resets Dec 16 at 16:00 UTC.');
+    expect(alert).not.toHaveTextContent(/timestamp|1797436800/);
+  });
+
+  it('keeps the correct day and seconds across UTC midnight', () => {
+    const error = 'Claude usage limit reached. Limit resets at timestamp 1797465605.';
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error } });
+    expect(screen.getByRole('alert')).toHaveTextContent('Resets Dec 17 at 00:00:05 UTC.');
+  });
+
+  it.each([
+    'Claude usage limit reached. Limit resets at timestamp unknown.',
+    'Claude usage limit reached. Limit resets at timestamp 1797436800000.',
+    'HTTP 429. Try again in 15 minutes.',
+  ])('preserves other rate-limit messages: %s', error => {
+    renderCard({ health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error } });
+    expect(screen.getByRole('alert')).toHaveTextContent(error);
+  });
+
+  it.each([
+    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 93h 37m.'],
+    ['AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1m5s.","error_id":"internal"}', 'Antigravity quota resets in 1m 5s.'],
+    ['Analysis failed: error: Try again after 14:00 UTC. AGY_ERROR: {"error_id":"internal"', 'Try again after 14:00 UTC.'],
+    ['AGY_ERROR: {"error_id":"internal"}', 'Antigravity rate limit reached.'],
+    ['AGY_ERROR: {"short_error":"HTTP 429. Try again after 14:00 UTC.","error_id":"internal"}', 'HTTP 429. Try again after 14:00 UTC.'],
+    ['AGY_ERROR HTTP 429. Retry after 14:00 UTC.', 'HTTP 429. Retry after 14:00 UTC.'],
+    ['Analysis failed: HTTP 429.\nAGY_ERROR: {"short_error":"Individual quota reached. Resets in 25m."}', 'Antigravity quota resets in 25m.'],
+    ['Individual quota reached. Resets in 25m. A second account can still be used. AGY_ERROR: {"error_id":"internal"}', 'Antigravity quota resets in 25m. A second account can still be used.'],
+    ['Try a different model.\nAGY_ERROR: {"short_error":"HTTP 429. Please retry after 14:00 UTC."}', 'Try a different model. Please retry after 14:00 UTC.'],
+    ['Try a different model.\nAGY_ERROR: {"short_error":"HTTP 429: Please retry after 14:00 UTC."}', 'Try a different model. Please retry after 14:00 UTC.'],
+    ['Try a different model.\nAGY_ERROR: {"short_error":"HTTP 429\\nPlease retry after 14:00 UTC."}', 'Try a different model. Please retry after 14:00 UTC.'],
+    ['Try a different model.\nAGY_ERROR: {"short_error":"HTTP 429\\r\\nPlease retry after 14:00 UTC."}', 'Try a different model. Please retry after 14:00 UTC.'],
+    ['HTTP 429: Please retry after 14:00 UTC.\nAGY_ERROR: {"short_error":"Retry after 14:00 UTC."}', 'HTTP 429: Please retry after 14:00 UTC.'],
+    ['Please retry after 14:00 UTC.\nAGY_ERROR: {"short_error":"Retry after 14:00 UTC."}', 'Please retry after 14:00 UTC.'],
+    [`AGY_ERROR: ${JSON.stringify({ error_id: 'internal', short_error: 'Please retry after 14:00 UTC.', details: 'x'.repeat(2000) })}`.slice(0, 2000), 'Please retry after 14:00 UTC.'],
+    ['AGY_ERROR: {"nested":{"short_error":"operational","trace":"omitted"},"short_error":"Please retry after 14:00 UTC.","details":', 'Please retry after 14:00 UTC.'],
+    ['AGY_ERROR: {"nested":{"short_error":"operational","trace":"omitted"},"short_error":"Please retry after 14:00', 'Antigravity rate limit reached.'],
+    ['AGY_ERROR: {"short_error":"Request ID: internal"}', 'Antigravity rate limit reached.'],
+    ['AGY_ERROR: {"details":{"short_error":"internal","trace":"cut', 'Antigravity rate limit reached.'],
+    ['AGY_ERROR: {"short_error":"Please retry after 14:00', 'Antigravity rate limit reached.'],
+    ['AGY_ERROR: {"short_error":"Error ID: secret","trace":"cut', 'Antigravity rate limit reached.'],
+    ['Try a different model.\nAGY_ERROR: {"short_error":"HTTP 429. Retry after 14:00 UTC."}', 'Try a different model. Retry after 14:00 UTC.'],
+    ['Try a different model.\nAGY_ERROR: {"short_error":"HTTP 429. Try again in 1.5 hours. Additional text.","error_id":"internal"}', 'Try a different model. Try again in 1.5 hours.'],
+    ['AGY_ERROR: {"short_error":"Try again in 10 minutes. Error ID: secret"}', 'Antigravity rate limit reached.'],
+    [`AGY_ERROR: ${JSON.stringify({ short_error: '{"error_id":"internal"}' })}`, 'Antigravity rate limit reached.'],
+    ['AGY_ERROR: {"short_error":"Try again later. 12345678-9abc-4def-8abc-123456789abc"}', 'Antigravity rate limit reached.'],
+    ['HTTP 429. Try again in 15 minutes.', 'HTTP 429. Try again in 15 minutes.'],
+  ])('shows only the user-facing Antigravity rate limit: %s', (error, message) => {
+    const onRecheck = vi.fn();
+    renderCard({ agent: { ...agent, type: 'antigravity', alias: 'my-agent' }, health: { agentId: agent.id, status: 'error', errorCode: 'rate_limit', error }, onRecheck });
+    expect(screen.getByRole('alert').textContent).toBe(`Rate limit exceeded${message}`);
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(onRecheck).toHaveBeenCalledOnce();
   });
 
   it('opens provider usage for rate limits without offering login in the alert or menu', async () => {

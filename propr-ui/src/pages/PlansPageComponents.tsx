@@ -4,7 +4,7 @@ import { FileText, Search, Filter, ChevronLeft, ChevronRight, Trash2 } from 'luc
 import { DraftListItem } from '../api/proprApi';
 import { getDraftDisplayName } from '../components/TaskPlanner/planDisplayName';
 import { CreatorMarker } from '../components/CreatorMarker';
-import { RepositoryChip } from '../components/ui/RepositoryChip';
+import { ListRepository } from '../components/ui/RepositoryChip';
 import {
   getEffectiveStatus,
   renderStatusStrip,
@@ -116,11 +116,11 @@ export const PlansListItem: React.FC<PlansListItemProps> = ({
   return (
     <div className={`group grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-y-1 border-b border-hairline px-4 py-2.5 transition-colors last:border-b-0 hover:bg-teal-50/50 sm:last:rounded-b-xl md:py-3 ${planColumns}`}>
       <Link to={href} className="hidden min-w-0 rounded leading-4 focus-visible:outline-teal-600 md:block">
-        <RepositoryChip repository={draft.repository} label={repoName} />
+        <ListRepository repository={draft.repository} label={repoName} />
       </Link>
       <Link to={href} className="col-span-2 min-w-0 rounded focus-visible:outline-teal-600 md:col-span-1">
         <div className="mb-1 min-w-0 leading-4 md:hidden">
-          <RepositoryChip repository={draft.repository} label={repoName} />
+          <ListRepository repository={draft.repository} label={repoName} />
         </div>
         <div className="mb-1 text-sm font-semibold text-slate-900 max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate" title={title}>
           {title}
@@ -250,7 +250,7 @@ export const PlansList: React.FC<PlansListProps> = ({
 }) => {
   const showRepositoryOwner = hasMultipleRepositoryOwners([...repositories, ...drafts.map(draft => draft.repository)]);
   return (
-    <div className="border-b border-hairline bg-white sm:mx-6 sm:my-4 sm:rounded-xl sm:border">
+    <div className="repository-list border-b border-hairline bg-white sm:mx-6 sm:my-4 sm:rounded-xl sm:border">
       <div aria-hidden="true" className={`ledger-header sticky top-0 z-10 hidden rounded-t-xl px-4 py-2.5 md:grid ${planColumns}`}>
         <span>Repository</span>
         <span>Plan</span>

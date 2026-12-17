@@ -23,7 +23,7 @@ import type { ExecuteProcessingParams } from './prPublicationRecovery.js';
 import type { PRData } from './reviewContextHelpers.js';
 import { createPullRequestHeadWorktree, resolvePullRequestGitTarget } from './prGitOperations.js';
 import { admitAgentCapacity, checkJobAgentCapacity, runWithJobAgentCapacity } from './agentCapacityDeferral.js';
-import { resolveAndExecuteAgent, resolvePRCommentAgent } from './prCommentAgentUtils.js';
+import { resolveAndExecuteAgent, resolvePRCommentAdmissionAgent } from './prCommentAgentUtils.js';
 import { buildPrTaskTitle } from './prTaskTitleHelpers.js';
 import { taskPageUrl } from './taskPageUrl.js';
 import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
@@ -113,7 +113,13 @@ async function readValidationScope(params: ExecuteValidationParams, octokit: Oct
     return { ...(scopeExclusions && { scopeExclusions }), ...(scopeDecisions && { scopeDecisions }) };
 }
 
-async function runValidationAgent(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, { selection, scope }: { selection: ValidationSelection; scope: ValidationScope }) {
+interface ValidationRunEvidence {
+    selection: ValidationSelection;
+    scope: ValidationScope;
+    executionAgent: Awaited<ReturnType<typeof resolvePRCommentAdmissionAgent>>;
+}
+
+async function runValidationAgent(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, { selection, scope, executionAgent }: ValidationRunEvidence) {
     const { job, taskId, stateManager, state, redisClient, context: { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger } } = params;
     const headSha = prData.data.head.sha ?? '';
     await ensureGitRepository(correlatedLogger);
@@ -128,7 +134,7 @@ async function runValidationAgent(params: ExecuteValidationParams, octokit: Octo
     state.localRepoPath = prepared.localRepoPath;
     state.worktreeInfo = prepared.worktreeInfo;
     const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection, ...scope });
-    const agentCapacity = await checkJobAgentCapacity(job, async () => [job.data.ultrafixMeta?.pins?.fixer ?? await resolvePRCommentAgent(params.llm, correlatedLogger)]);
+    const agentCapacity = await checkJobAgentCapacity(job, [executionAgent]);
     await admitAgentCapacity(job);
     const { claudeResult } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
         llm: params.llm, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer, worktreePath: prepared.worktreeInfo.worktreePath, branchName: prepared.worktreeInfo.branchName, prompt,
@@ -162,12 +168,12 @@ type UltrafixStepContext = Parameters<typeof settleFailedUltrafixValidation>[0];
  */
 async function runOrSettleValidation(
     params: ExecuteValidationParams, octokit: Octokit,
-    run: { prData: PRData; selection: ValidationSelection; scope: ValidationScope; ultrafix: Omit<UltrafixStepContext, 'error' | 'updateStartingComment'> | null },
+    run: ValidationRunEvidence & { prData: PRData; ultrafix: Omit<UltrafixStepContext, 'error' | 'updateStartingComment'> | null },
 ): Promise<{ claudeResult: Awaited<ReturnType<typeof runValidationAgent>> } | { settled: JobResult }> {
     const { taskId, stateManager, state, context: { repoOwner, repoName } } = params;
-    const { prData, selection, scope, ultrafix } = run;
+    const { prData, selection, scope, ultrafix, executionAgent } = run;
     try {
-        const claudeResult = await runValidationAgent(params, octokit, prData, { selection, scope });
+        const claudeResult = await runValidationAgent(params, octokit, prData, { selection, scope, executionAgent });
         const current = await stateManager.getTaskState(taskId);
         if (current?.state === TaskStates.CANCELLED) throw new Error('Execution aborted by user request');
         // A failed run records no verdict: every finding stays open and unchanged.
@@ -214,6 +220,7 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     const selection = plan?.selection ?? prepared;
     if (ultrafix && plan && selection.comments.length === 0) return skipUltrafixValidation(ultrafix, plan);
     if (selection.comments.length === 0) return replyNothingToValidate(params, octokit, selection);
+    const executionAgent = await resolvePRCommentAdmissionAgent(params.llm, correlatedLogger, state.unprocessedComments, job.data.ultrafixMeta);
 
     job.data.title = buildPrTaskTitle({ workflow: 'validate', pullRequestNumber, prTitle: prData.data.title });
     job.data.subtitle = `Validate ${selection.findingIds.join(', ')}`;
@@ -222,7 +229,7 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Validating review findings', historyMetadata: { commandMode: 'validate' } });
 
     const scope = await readValidationScope(params, octokit, prData, allComments);
-    const run = await runOrSettleValidation(params, octokit, { prData, selection, scope, ultrafix });
+    const run = await runOrSettleValidation(params, octokit, { prData, selection, scope, ultrafix, executionAgent });
     if ('settled' in run) return run.settled;
     const { claudeResult } = run;
 

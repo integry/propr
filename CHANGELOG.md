@@ -81,6 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled agent versions (December 15 update).** Claude Code 2.1.345 (npm
+  `stable`) and Antigravity CLI 1.5.31. Model labels, aliases and legacy
+  models are unchanged. Antigravity 1.5.31 runs a non-default model family at
+  that family's server-configured default effort instead of `medium`, so
+  effort and cost of such runs may change. (#4277)
 - **Bundled agent versions (December 13 update).** Grok CLI 2.0.21 (pinned
   to the SHA-256 published in xAI's feed) and Codex 0.177.4. Model labels,
   aliases and legacy models are unchanged. (#4248)

@@ -67,8 +67,11 @@ export function staleQuotaFailure(provider: string, staleTitle: string | undefin
   return mentionsProvider(staleTitle, provider) ? staleTitle : undefined;
 }
 
+export const NO_QUOTA_READING_LABEL = 'No quota reading';
+
 /** Keep unknown/empty states, but do not hide an actionable reason behind "Unavailable". */
 export function quotaStateLabel(agent: AgentUsageData): string | undefined {
+  if (isMissingQuotaReading(agent)) return NO_QUOTA_READING_LABEL;
   const state = accountStatusLabel(agent);
   if (state && agent.accountState === 'error' && agent.error) return quotaErrorBadge(agent.error);
   return state;
@@ -82,12 +85,20 @@ export function currentQuotaError(agent: AgentUsageData): string | undefined {
   return agent.error && !getPrimaryMetric(agent)?.stale ? agent.error : undefined;
 }
 
+// Keep this match exact: only the scrubbed generic account probe result from
+// accountUsageFailure.ts is already fully explained by the neutral state label.
+const NO_VALID_MEASUREMENT = 'The latest usage probe did not return a valid measurement for this account.';
+
+export function isMissingQuotaReading(agent: AgentUsageData): boolean {
+  return agent.accountState === 'error' && !agent.windows?.length && agent.error === NO_VALID_MEASUREMENT;
+}
+
 export function rowQuotaErrorDetail(
   agent: AgentUsageData,
   staleTitle: string | undefined,
   staleFailure?: string | null,
 ): string | undefined {
-  if (agent.authError === 'expired' || (agent.accountState && getPrimaryMetric(agent)?.stale)) return undefined;
+  if (agent.authError === 'expired' || isMissingQuotaReading(agent) || (agent.accountState && getPrimaryMetric(agent)?.stale)) return undefined;
   const staleError = staleFailure === undefined
     ? staleQuotaFailure(agent.name, staleTitle)
     : (staleFailure ?? undefined);

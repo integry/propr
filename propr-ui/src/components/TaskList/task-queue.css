@@ -1,5 +1,5 @@
 .task-ledger {
-  container: task-ledger / inline-size;
+  container: task-ledger repository-list / inline-size;
   width: 100%;
   min-width: 0;
 }
@@ -40,15 +40,12 @@
   column-gap: clamp(.5rem, .8cqi, .75rem);
 }
 .task-identity .task-reference { height: 2.625rem; min-width: 0; }
-.task-reference > span[title]:first-child,
-.task-ledger .task-repo-name {
+.task-reference > span[title]:first-child {
   border: 0;
   padding: 0;
   background: transparent;
   line-height: 1.25rem;
   color: #334155;
-}
-.task-reference > span[title]:first-child {
   display: block;
   max-width: 100%;
   overflow: hidden;
@@ -56,15 +53,8 @@
   font-size: .8125rem;
   font-weight: 600;
 }
-.task-ledger-table .task-repo-name,
-.task-ledger-table .task-repo-name > span {
-  font-family: inherit;
-  font-size: .8125rem;
-}
-/* Keep references and repository names compact on laptop-width tables. */
 @container task-ledger (max-width: 68rem) {
   .task-identity { grid-template-columns: minmax(5.875rem, max-content) minmax(0, 1fr); }
-  .task-ledger-table .task-repo-name > span,
   .task-ledger-table .task-reference > span[title]:first-child { font-size: .75rem; }
 }
 .task-queue-row > [role="cell"] { min-width: 0; }

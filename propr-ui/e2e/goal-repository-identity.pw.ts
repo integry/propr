@@ -1,3 +1,4 @@
+import { fixture as taskFixture, tasks } from './task-list-desktop.fixture';
 import { expect, test, type Browser, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -230,4 +231,66 @@ test('goal list keeps its compact one-line repository chip at 320px', async ({ p
   expect(new Set(geometry.lines.map(line => Math.round(line.top))).size).toBe(1);
   expect(await chip.locator('span.truncate').evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+const workTitles = ['Validate release metadata', 'Publish release notes', 'Refresh dashboard filters', 'Add keyboard shortcuts'];
+const duplicateRepos = [
+  'platform-engineering-east/release-automation',
+  'platform-engineering-west/release-automation',
+  'northside/console',
+  'southside/Console',
+];
+
+async function expectDistinctRepositories(list: Locator) {
+  for (const repository of duplicateRepos) {
+    const chip = list.getByRole('group', { name: repository, exact: true });
+    const label = chip.getByTestId('repository-chip-name');
+    await expect(label).toHaveText(repository);
+    await label.scrollIntoViewIfNeeded();
+    // Text content alone also passes when an ellipsis hides the distinguishing suffix.
+    expect(await label.evaluate(node => {
+      const bounds = node.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const lines = Array.from(range.getClientRects()).filter(rect => rect.width > 0);
+      return lines.length > 0 && lines.every(rect =>
+        rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 &&
+        rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1 &&
+        node.contains(document.elementFromPoint(rect.right - 1, rect.top + rect.height / 2)));
+    }), repository).toBe(true);
+  }
+  expect(await list.page().evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+}
+
+test('Tasks shows distinct owners and repository names at 1440px', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await taskFixture(page);
+  const rows = duplicateRepos.map((repository, index) => {
+    const [repositoryOwner, repositoryName] = repository.split('/');
+    return { ...tasks[index], title: workTitles[index], repository, repositoryOwner, repositoryName, prNumber: 2664 - index };
+  });
+  await page.route(/\/api\/tasks(\?|$)/, route => route.fulfill({ json: { tasks: rows, total: rows.length } }));
+  await page.goto('/tasks');
+  const table = page.getByRole('table', { name: 'Tasks' });
+  await expectDistinctRepositories(table);
+  if (process.env.PROPR_CAPTURE_PREVIEWS) await table.screenshot({ path: '../.propr/previews/tasks-1440.png' });
+});
+
+test.describe('touch repository identity', () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 760 } });
+
+  test('Goals shows distinct owners and repository names at 320px', async ({ page }) => {
+    await stub(page, duplicateRepos[0]);
+    const goals = duplicateRepos.map((repository, index) => ({ ...goal(repository), title: workTitles[index], objective: 'Verify the changes and open a pull request.', id: `goal-${index + 1}` }));
+    await page.route(/\/api\/goals(\?|$)/, route => route.fulfill({ json: { goals } }));
+    await page.goto('/goals');
+    const queue = page.getByRole('list', { name: 'Goal work queue' });
+    if (process.env.PROPR_CAPTURE_PREVIEWS) {
+      const rows = queue.getByRole('listitem');
+      const first = (await rows.first().boundingBox())!;
+      const second = (await rows.nth(1).boundingBox())!;
+      await page.screenshot({ path: '../.propr/previews/goals-320.png', clip: { ...first, height: second.y + second.height - first.y } });
+    }
+    await expectDistinctRepositories(queue);
+  });
 });

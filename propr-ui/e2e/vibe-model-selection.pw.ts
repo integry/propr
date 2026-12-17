@@ -21,7 +21,7 @@ test('Vibe offers GLM models and saves the selected default', async ({ page }) =
       return route.fulfill({ json: { success: true, ...(saved ?? { agents: [] }) } });
     }
     if (pathname.includes('/versions')) return route.fulfill({ json: {
-      agentType: 'vibe', defaultVersion: '3.2.3', availableTags: [], recentVersions: [],
+      agentType: 'vibe', defaultVersion: '3.2.4', availableTags: [], recentVersions: [],
     } });
     if (pathname === '/api/config/synthetic-agents') return route.fulfill({ json: { synthetic_agents: [] } });
     if (pathname === '/api/config/agent-tank/status') return route.fulfill({ json: { available: true } });
@@ -32,13 +32,24 @@ test('Vibe offers GLM models and saves the selected default', async ({ page }) =
   await page.goto('/ai-agents');
   await page.getByRole('button', { name: '+ Add Agent' }).click();
   await page.getByRole('button', { name: 'vibe', exact: true }).click();
-  await expect(page.getByText('GLM 5.3', { exact: true })).toBeVisible();
-  await expect(page.getByText('GLM 5.2', { exact: true })).toBeVisible();
-  await expect(page.getByText('llm-vibe-glm53', { exact: true })).toBeVisible();
-  const medium = page.locator('div.py-2.px-2').filter({ has: page.getByText('Mistral Medium 3.5', { exact: true }) }).last();
-  await expect(medium.getByRole('radio')).toBeChecked();
-  const glm = page.locator('div.py-2.px-2').filter({ has: page.getByText('GLM 5.3', { exact: true }) }).last();
-  await glm.getByRole('radio').check();
+  const dialog = page.getByRole('dialog', { name: 'Add new agent' });
+  const models = dialog.getByRole('table', { name: 'Supported models' });
+  await expect(models.getByRole('rowheader', { name: /GLM 5\.4/ })).toBeVisible();
+  await expect(models.getByRole('rowheader', { name: /GLM 5\.3/ })).toBeVisible();
+  await expect(models.getByRole('rowheader', { name: /GLM 5\.2/ })).toHaveCount(0);
+  await expect(models.getByRole('textbox', { name: 'Custom label for GLM 5.4' }))
+    .toHaveAttribute('placeholder', 'llm-vibe-glm');
+  await expect(models.getByRole('textbox', { name: 'Custom label for GLM 5.3' }))
+    .toHaveAttribute('placeholder', 'llm-vibe-glm53');
+  const generated = models.getByRole('button', { name: 'Generated GitHub trigger for GLM 5.3' });
+  await generated.click();
+  await expect(models.getByText('llm-vibe-glm53', { exact: true })).toBeVisible();
+  await generated.click();
+  await expect(models.getByRole('radio', { name: 'Set Mistral Medium 3.5 as default' })).toBeChecked();
+  const glm = models.getByRole('radio', { name: 'Set GLM 5.4 as default' });
+  await glm.check();
+  await expect(glm).toBeChecked();
+  await expect(page.getByText('zai-glm-5-4', { exact: true })).toHaveCount(0);
   await expect(page.getByText('zai-glm-5-3', { exact: true })).toHaveCount(0);
   await expect(page.getByText('mistral-medium-3.5', { exact: true })).toHaveCount(0);
   if (process.env.PROPR_CAPTURE_PREVIEW) {
@@ -47,8 +58,8 @@ test('Vibe offers GLM models and saves the selected default', async ({ page }) =
     await page.getByRole('heading', { name: 'Add new agent' }).locator('../..').screenshot({ path: resolve(directory, 'vibe-glm-selection.png') });
   }
   await page.getByRole('button', { name: 'Add Agent', exact: true }).click();
-  await expect.poll(() => saved?.agents[0]?.defaultModel).toBe('zai-glm-5-3');
+  await expect.poll(() => saved?.agents[0]?.defaultModel).toBe('zai-glm-5-4');
   await expect(page.getByRole('heading', { name: 'Add new agent' })).toBeHidden();
   expect(saved?.agents[0]?.type).toBe('vibe');
-  expect(saved?.agents[0]?.supportedModels).toEqual(['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-2']);
+  expect(saved?.agents[0]?.supportedModels).toEqual(['mistral-medium-3.5', 'zai-glm-5-4', 'zai-glm-5-3']);
 });

@@ -36,6 +36,7 @@ import {
 import type { Redis } from 'ioredis';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
+import { rejectUnresolvedPRCommentModel } from './prCommentModelAdmissionError.js';
 import { buildReviewPanelOptions, resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
@@ -229,13 +230,12 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const taskUrl = taskPageUrl(taskId);
 
     await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, {
-        reason: 'Starting review processing',
-        historyMetadata: { commandMode: 'review' }
+        reason: 'Starting review processing', historyMetadata: { commandMode: 'review' },
     });
 
     const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, buildReviewPanelOptions({
         octokit: state.octokit, repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha,
-        ultrafixMeta: job.data.ultrafixMeta, correlationId,
+        ultrafixMeta: job.data.ultrafixMeta, correlationId, onInheritedModelError: error => rejectUnresolvedPRCommentModel(error, state.unprocessedComments),
     }));
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
 

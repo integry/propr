@@ -720,6 +720,34 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         });
     }
 
+    test('unchanged conditional pages still retry prose after an assignment read outage', async () => {
+        gateEnabled = true;
+        github.assignees.set(PR, [ALICE]);
+        github.failRead = true;
+        const redis = createMockRedis();
+        let unchanged = 0;
+        const octokit = {
+            ...pollingOctokit([]),
+            request: (async (route: string, opts: { headers?: Record<string, string> }) => {
+                if (opts.headers?.['if-none-match'] === '"unchanged"') {
+                    unchanged++;
+                    throw Object.assign(new Error('Not modified'), { status: 304 });
+                }
+                return { data: route.includes('issue_number') ? [comments[0]] : [], headers: { etag: '"unchanged"' } };
+            }) as unknown as NonNullable<Parameters<typeof pollForPullRequestComments>[0]['request']>,
+        };
+        const config = {
+            redisClient: redis as never, resolveReceiptAuthor: async () => BOT_LOGIN,
+            PR_FOLLOWUP_TRIGGER_KEYWORDS: [], MODEL_LABEL_PATTERN: '^llm-(.+)$',
+        };
+        await pollForPullRequestComments(octokit, `${OWNER}/${REPO}`, 'outage', config);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        github.failRead = false;
+        await pollForPullRequestComments(octokit, `${OWNER}/${REPO}`, 'recovery', config);
+        assert.equal(unchanged, 2);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
     test('an inline command, conversation command and distinct edits own separate claims and queue IDs', async () => {
         const redis = createMockRedis();
         const event = prCommentEvent('/review', ALICE);

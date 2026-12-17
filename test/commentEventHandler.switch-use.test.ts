@@ -851,6 +851,22 @@ describe('commentEventHandler — commandMode serialization in job data', () => 
         }));
     });
 
+    for (const [mode, body] of [['default', 'Please update the heading.'], ['review', '/review sonnet']]) {
+        test(`a ${mode} request on an already-labelled PR carries its historical model label into worker admission`, async () => {
+            const { buildDynamicLlmLabel } = await import('@propr/shared');
+            const label = buildDynamicLlmLabel('retired-subscription-account-with-long-name-for-routing', 'zai-glm-5-2');
+            const labels = [createMockLabel({ name: 'AI' }), createMockLabel({ name: label })];
+            mockOctokit.request.mock.mockImplementation(async () => ({
+                data: { head: { ref: 'feature-branch' }, labels },
+            }));
+            await processCommentEvent(createPRCommentEvent(body, labels), 'issue_comment', 'corr-retired-pr-label', createTestConfig());
+            assert.equal(mockQueueAdd.mock.callCount(), 1);
+            const data = mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>;
+            assert.equal(data.commandMode ?? 'default', mode);
+            assert.equal(data.llm, label.slice(4));
+        });
+    }
+
     test('/switch follow-up job has commandMode "switch" and commandMeta', async () => {
         const event = createPRCommentEvent('/switch sonnet\nDo a review');
         const config = createTestConfig();

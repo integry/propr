@@ -15,9 +15,9 @@ test('plans index keeps every row to one plain-text line with quiet status and t
   await expect(page.getByText(/##/)).toHaveCount(0);
   const lineHeight = await title.evaluate(element => parseFloat(getComputedStyle(element).lineHeight));
   expect((await title.boundingBox())!.height).toBeLessThanOrEqual(lineHeight + 1);
-  await expect(page.locator('span.rounded-full', { hasText: 'In Review' }).first()).toHaveClass(/bg-slate-100/);
-  await expect(page.locator('span.rounded-full', { hasText: 'Merged' }).first()).toHaveClass(/bg-purple-50/);
-  await expect(page.locator('span.rounded-full', { hasText: 'Failed' }).first()).toHaveClass(/bg-red-50/);
+  await expect(page.getByTitle('In Review', { exact: true }).first()).toHaveClass(/text-amber-800/);
+  await expect(page.getByTitle('Merged', { exact: true })).toHaveClass(/text-teal-700/);
+  await expect(page.getByTitle('Failed', { exact: true })).toHaveClass(/text-red-700/);
   await expect(page.getByText('3 issues • 1 running • 2 merged')).toBeVisible();
   // Plans use the shared repository chip (#3607): short name, full owner/name slug in the tooltip.
   const repoChip = page.getByTestId('repository-chip')

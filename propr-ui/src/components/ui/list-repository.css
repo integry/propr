@@ -1,0 +1,26 @@
+.repository-list {
+  container: repository-list / inline-size;
+}
+
+.list-repository {
+  font-size: .8125rem;
+}
+
+@media (max-width: 68rem) {
+  .list-repository { font-size: .75rem; }
+}
+
+@media (width < 64rem) {
+  .list-repository { @apply font-mono; }
+}
+
+/* Follow the available row width even in a split pane. */
+@container repository-list (max-width: 68rem) {
+  .list-repository { font-size: .75rem; }
+}
+@container repository-list (width < 56rem) {
+  .list-repository { @apply font-mono; }
+}
+@container repository-list (min-width: 56rem) {
+  .list-repository { font-family: inherit; }
+}

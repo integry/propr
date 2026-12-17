@@ -1,5 +1,5 @@
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, claudeRetainedModelForLabel, currentClaudeModel, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
+import { currentVibeModel, OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, claudeRetainedModelForLabel, currentClaudeModel, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from '../agents/impl/openCodeModelIds.js';
@@ -231,6 +231,8 @@ function resolveModelAlias(modelNameOrAlias?: string | null): ModelId {
     const lowerCaseModel = modelNameOrAlias.toLowerCase();
     if (ANTIGRAVITY_COMPATIBILITY_ALIASES[lowerCaseModel]) return ANTIGRAVITY_COMPATIBILITY_ALIASES[lowerCaseModel];
     if (getAntigravityCompatibilityRoute(lowerCaseModel)) return lowerCaseModel;
+    const vibeRoute = currentVibeModel(lowerCaseModel);
+    if (vibeRoute !== lowerCaseModel) return vibeRoute;
     const openCodeRoute = OPENCODE_RETIRED_MODEL_ROUTES[lowerCaseModel] ?? OPENCODE_RETIRED_MODEL_ALIASES[lowerCaseModel]
         ?? OPENCODE_RETIRED_MODEL_ALIASES[`opencode-${lowerCaseModel}`];
     if (openCodeRoute) return openCodeRoute;
@@ -384,8 +386,44 @@ function findAntigravityCompatibilityModel(lowerShort: string, config: AgentConf
     return isCompatibility && antigravitySupportedModel(config, compatibility) ? compatibility : null;
 }
 
+export function knownVibeModel(suffix: string): string | undefined {
+    const key = suffix.toLowerCase();
+    const current = currentVibeModel(key);
+    if (current !== key) return current;
+    return AGENT_MODELS.vibe.find(model => model.id === key || model.shortAlias === key)?.id;
+}
+
+export function resolveVibeAccountLabel(lowerLabel: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
+    // Like a built-in GitHub label, a known Vibe account label pins the
+    // requested model even if deselected. Let the caller reject it rather
+    // than falling through to a shorter prefix or the account default.
+    for (const { config } of agents) {
+        if (config.type !== 'vibe' || !lowerLabel.startsWith(config.alias.toLowerCase() + '-')) continue;
+        const model = knownVibeModel(lowerLabel.slice(config.alias.length + 1));
+        if (!model) continue;
+        // An exact account name or a more specific account still owns its label.
+        const moreSpecific = agents.some(({ config: other }) =>
+            other.alias.length > config.alias.length && (other.alias.toLowerCase() === lowerLabel
+                || lowerLabel.startsWith(other.alias.toLowerCase() + '-')));
+        if (!moreSpecific) return { agentAlias: config.alias, model };
+    }
+    return null;
+}
+
+export function isUnavailableVibeModel({ agentAlias, model }: LlmLabelResolution, registry: AgentRegistry): boolean {
+    if (!model || !knownVibeModel(model)) return false;
+    const agent = registry.getAgentByAlias(agentAlias);
+    if (!agent) return agentAlias === 'vibe';
+    return agent.config.type === 'vibe' && (!agent.config.enabled || !antigravitySupportedModel(agent.config, model));
+}
+
 function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = false): string | null {
     const lowerShort = shortName.toLowerCase();
+    if (config.type === 'vibe') {
+        // A rolling alias must not partially match an older, still selected release.
+        const requested = knownVibeModel(lowerShort);
+        if (requested) return config.supportedModels.find(model => model.toLowerCase() === requested) ?? null;
+    }
     if (config.type === 'antigravity') {
         const compatibility = findAntigravityCompatibilityModel(lowerShort, config);
         if (compatibility) return compatibility;
@@ -426,22 +464,10 @@ function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = f
 
     if (exactOnly) return null;
 
-    // Try partial match (model ID contains the short name)
-    for (const model of config.supportedModels) {
-        if (model.toLowerCase().includes(lowerShort)) {
-            return model;
-        }
-    }
-
-    // Try partial match against shortAlias
-    for (const model of config.supportedModels) {
-        const modelInfo = MODEL_INFO_MAP[model];
-        if (modelInfo && modelInfo.shortAlias.toLowerCase().includes(lowerShort)) {
-            return model;
-        }
-    }
-
-    return null;
+    // Partial model IDs take precedence over partial short aliases.
+    return config.supportedModels.find(model => model.toLowerCase().includes(lowerShort))
+        ?? config.supportedModels.find(model => MODEL_INFO_MAP[model]?.shortAlias.toLowerCase().includes(lowerShort))
+        ?? null;
 }
 
 export {

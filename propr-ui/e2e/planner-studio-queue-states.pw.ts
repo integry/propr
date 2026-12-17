@@ -180,7 +180,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 720 }
     await page.goto('/plans');
     const summary = page.getByTestId('plan-issue-summary');
     await expect(summary).toHaveText('20 issues • 1 running • 1 in review • 5 pending • 13 merged');
-    const badge = page.locator('span.rounded-full', { hasText: 'PR Created' });
+    const badge = page.getByTitle('PR Created');
     const row = page.locator('.group', { has: summary });
     const rowBox = (await row.boundingBox())!;
     const badgeBox = (await badge.boundingBox())!;
