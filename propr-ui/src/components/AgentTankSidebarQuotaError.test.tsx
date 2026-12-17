@@ -68,10 +68,14 @@ describe('AgentTankSidebar when a provider quota fetch fails', () => {
     await renderSidebar();
 
     expect(screen.getByText('Grok')).toBeInTheDocument();
-    expect(screen.getByText('Quota unavailable')).toHaveAttribute('title', error);
+    expect(screen.getByText('No quota reading')).toHaveAttribute('aria-hidden', 'true');
+    expect(screen.getByText('The latest quota check did not return a reading.')).toHaveClass('sr-only');
     expect(screen.queryByRole('button', { name: /Grok/ })).not.toBeInTheDocument();
     expect(screen.queryByTestId('usage-row-error')).not.toBeInTheDocument();
     expect(screen.queryByText(/Login expired|Auth error/)).not.toBeInTheDocument();
+
+    render(<AgentTankSidebar layout="summary" onOpenDetails={vi.fn()} />);
+    expect(await screen.findByTestId('usage-summary')).toHaveTextContent('Grok No quota reading');
   });
 
   it('still expands real auth and timeout explanations', async () => {
