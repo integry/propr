@@ -17,5 +17,5 @@ test('Claude Code Docker sign-in blocks account connectors without changing the 
   const args = buildAgentLoginCreateArgs(config, descriptor, '/tmp/claude-account', 'claude-login');
   assert.deepEqual(args.filter(value => value.startsWith('ENABLE_CLAUDEAI_MCP_SERVERS=')), ['ENABLE_CLAUDEAI_MCP_SERVERS=false']);
   assert.ok(args.includes('CLAUDE_CODE_FULL_SIGN_IN_LINK=1'));
-  assert.deepEqual(args.slice(-3), ['claude', 'auth', 'login']);
+  assert.deepEqual(args.slice(-5), ['claude', '--settings', '{"disableClaudeAiConnectors":true}', 'auth', 'login']);
 });

@@ -344,7 +344,7 @@ test("Claude login starts unprivileged and drops CHOWN even with an older entryp
   assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--user") + 1], "1000:1000");
   assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--cap-drop") + 1], "CHOWN");
   assert.ok(plan.dockerArgs.includes("ENABLE_CLAUDEAI_MCP_SERVERS=false"));
-  assert.deepEqual(plan.dockerArgs.slice(-3), ["claude", "auth", "login"]);
+  assert.deepEqual(plan.dockerArgs.slice(-5), ["claude", "--settings", '{"disableClaudeAiConnectors":true}', "auth", "login"]);
 });
 
 test("planAgentLogin runs a headless Pi login for one provider on the mounted agent dir", () => {

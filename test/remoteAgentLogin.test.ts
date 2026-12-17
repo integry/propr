@@ -29,7 +29,7 @@ import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
 const request = (overrides: Partial<Parameters<typeof startFlyLogin>[2]> = {}) => ({
     agentType: 'claude' as const,
-    command: ['claude', 'auth', 'login'],
+    command: AGENT_LOGIN_DESCRIPTORS.claude.command,
     directories: ['/home/node/.claude'],
     signal: new AbortController().signal,
     ...overrides,
@@ -114,6 +114,7 @@ describe('Fly Machines interactive login', () => {
         assert.deepEqual(launch.config.processes[0].entrypoint, ['/bin/sh', '-c']);
         assert.match(launch.config.processes[0].cmd![0], /ENABLE_CLAUDEAI_MCP_SERVERS=false/);
         assert.doesNotMatch(launch.config.processes[0].cmd![0], /ENABLE_CLAUDEAI_MCP_SERVERS=true/);
+        assert.match(launch.config.processes[0].cmd![0], /claude.*--settings.*\{"disableClaudeAiConnectors":true\}.*auth.*login/);
         while (!output.join('').includes('Paste code')) await new Promise(resolve => setTimeout(resolve, 2));
         await login.write('abc\r');
         assert.deepEqual(calls.inputs, ['abc\r']);
@@ -238,7 +239,7 @@ describe('Sprites interactive login', () => {
         try {
             const spawned = calls.spawned[0];
             assert.deepEqual(spawned.filter(arg => arg.startsWith('ENABLE_CLAUDEAI_MCP_SERVERS=')), ['ENABLE_CLAUDEAI_MCP_SERVERS=false']);
-            assert.deepEqual(spawned.slice(-3), ['claude', 'auth', 'login']);
+            assert.deepEqual(spawned.slice(-5), ['claude', '--settings', '{"disableClaudeAiConnectors":true}', 'auth', 'login']);
         } finally { await login.close(); }
     });
     test('runs the login with a TTY as node on a pooled Sprite and deletes the Sprite afterwards', async () => {
