@@ -144,10 +144,7 @@ export default function ConnectAgentPage() {
             {setup && url && client.snippets.map(item => <CopyText key={`${client.id}:${item.label}:${url}`} label={item.label} value={item.content(url)} />)}
             {setup && !url && <p className="text-slate-600">The connection URL appears when ProPR Connect is available.</p>}
             <p className="text-slate-700">{client.signIn}</p>
-            <p className="text-xs text-slate-500">
-              {client.syntaxEvidence === 'release-source' ? 'Setup syntax checked in release source:' : 'Syntax checked against'}{' '}
-              <a className={linkClass} href={client.docs} target="_blank" rel="noreferrer">{client.version}</a>
-            </p>
+            <p className="text-xs text-slate-500">Syntax checked against <a className={linkClass} href={client.docs} target="_blank" rel="noreferrer">{client.version}</a></p>
           </div>
         </section>
 

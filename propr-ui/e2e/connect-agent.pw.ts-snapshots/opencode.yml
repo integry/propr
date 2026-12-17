@@ -6,6 +6,6 @@
   - status
   - paragraph: Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.
   - paragraph:
-    - text: "Setup syntax checked in release source:"
+    - text: Syntax checked against
     - link "OpenCode 2.6.0":
       - /url: https://opencode.ai/docs/mcp-servers/
