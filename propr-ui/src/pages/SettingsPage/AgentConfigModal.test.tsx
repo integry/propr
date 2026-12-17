@@ -34,6 +34,54 @@ describe('AgentConfigModal', () => {
       supportedModels: ['dot-gpt-6.3-astra'], cliVersionType: undefined, runtime: undefined,
     }), { loginAfterSave: false });
   });
+  it('restores an enabled local draft after inspecting Dot without enabling Dot itself', () => {
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const enabled = screen.getByRole('checkbox', { name: 'Enabled' });
+    expect(enabled).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: /^dot$/i }));
+    expect(enabled).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: /^claude$/i }));
+    expect(enabled).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Add Agent & Log In' }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ type: 'claude', enabled: true }), { loginAfterSave: true });
+  });
+
+  it('does not replace an explicit Enabled choice or enable an initially disabled edit', () => {
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{
+      id: 'local-disabled', type: 'claude', alias: 'local-disabled', enabled: false,
+      dockerImage: AGENT_DEFAULTS.claude.dockerImage, configPath: AGENT_DEFAULTS.claude.configPath,
+      supportedModels: AGENT_DEFAULTS.claude.defaultModels,
+    }} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const enabled = screen.getByRole('checkbox', { name: 'Enabled' });
+    fireEvent.click(screen.getByRole('button', { name: /^dot$/i }));
+    expect(enabled).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: /^claude$/i }));
+    expect(enabled).not.toBeChecked();
+    fireEvent.click(enabled);
+    fireEvent.click(screen.getByRole('button', { name: /^dot$/i }));
+    expect(enabled).not.toBeChecked();
+    fireEvent.click(enabled);
+    fireEvent.click(enabled);
+    fireEvent.click(screen.getByRole('button', { name: /^claude$/i }));
+    expect(enabled).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ type: 'claude', enabled: false }), { loginAfterSave: false });
+  });
+
+  it('keeps a saved disabled Dot disabled when editing only its alias', () => {
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{
+      id: 'dot-disabled', type: 'dot', alias: 'dot-disabled', enabled: false, dockerImage: '', configPath: '',
+      supportedModels: AGENT_DEFAULTS.dot.defaultModels,
+    }} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    expect(screen.getByRole('checkbox', { name: 'Enabled' })).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText('ID / Alias'), { target: { value: 'dot-renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ alias: 'dot-renamed', type: 'dot', enabled: false }), { loginAfterSave: false });
+  });
+
   it('preserves distinct migrated effort labels when editing and saving an Antigravity agent', () => {
     const onSave = vi.fn();
     const labels = {

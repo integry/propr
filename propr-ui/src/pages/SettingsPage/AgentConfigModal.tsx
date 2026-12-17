@@ -1,5 +1,5 @@
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
-import React, { useState, useEffect, useCallback, useId } from 'react';
+import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
 import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
@@ -97,6 +97,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const instanceRuntimeData = useAgentExecutionCapabilities();
 
   const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
+  const enabledBeforeDot = useRef<boolean | undefined>(undefined);
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
   const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
 
@@ -154,6 +155,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, [formData.type, formData.id]);
 
   useEffect(() => {
+    enabledBeforeDot.current = undefined;
     if (!agent) return;
     setCredentialSetup('existing');
     setExplicitDefaultModel(savedDefaultChoice(agent));
@@ -162,6 +164,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const handleTypeChange = (newType: AgentType) => {
     if (newType === formData.type) return;
+    // Dot starts disabled for safety without changing the prior local draft.
+    if (newType === 'dot') enabledBeforeDot.current = formData.enabled;
+    const enabled = newType !== 'dot' && (enabledBeforeDot.current ?? formData.enabled);
+    if (newType !== 'dot') enabledBeforeDot.current = undefined;
     setErrors(current => ({ ...current, dotSubagentModel: '' }));
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
@@ -174,7 +180,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       ...prev,
       type: newType,
       dotSubagentDefaults: undefined,
-      enabled: newType === 'dot' ? false : prev.enabled,
+      enabled,
       runtime: newType === 'dot' ? undefined : prev.runtime,
       alias: prev.alias === prevDefaults.defaultAlias ? defaults.defaultAlias : prev.alias,
       dockerImage: defaults.dockerImage, // Docker image is predefined and not editable
@@ -193,6 +199,12 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       cliVersion: undefined,
       cliVersionResolved: defaults.defaultCliVersion
     }));
+  };
+
+  const handleEnabledChange = (enabled: boolean) => {
+    // An explicit toggle supersedes the automatic, reversible Dot default.
+    enabledBeforeDot.current = undefined;
+    setFormData(prev => ({ ...prev, enabled }));
   };
 
   const handleCredentialSetupChange = (next: CredentialSetup) => {
@@ -310,7 +322,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   return (
     <AgentConfigDialog
       title={getDialogTitle(agent, modelsOnly)}
-      headerActions={!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />}
+      headerActions={!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={handleEnabledChange} />}
       formId={formId}
       onClose={onClose}
       getReturnFocusFallback={getReturnFocusFallback}
