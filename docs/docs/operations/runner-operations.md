@@ -249,6 +249,30 @@ with the cost (`costSource`) on the task page, in `propr stats cost` and in
 price or the rate table applies. Prices are list prices: discounts, free
 allowances and taxes are not included.
 
+## Set a coding agent’s runners from the CLI
+
+```bash
+propr agent add my-claude --type claude --model claude-opus-5-5 --runtime flym4,docker
+propr agent set my-claude --runtime opensuse-runner,docker
+propr agent list
+```
+
+The first runner is preferred; additional IDs are fallbacks in the order shown.
+Use configured placement runner IDs, or a built-in ID such as `docker`.
+If you have runner-management access, `propr runner list` shows the definitions;
+an enrollment alone is not a placement runner. Unknown runner IDs are refused.
+
+`propr agent set` updates only the selected agent’s runtime preference for
+future placements without resending the whole agent list or changing an active
+run. This command requires permission to manage agents, not runners. Use an
+updated API, daemon and all workers together for immediate propagation. Older
+processes do not recognize the runtime-only refresh notification.
+
+When adding with `--file`, use `"runtime": "flym4"` or
+`"runtime": ["flym4", "docker"]`. An explicit `--runtime` overrides the file.
+Omit it when adding to keep instance-default placement. `propr agent list --json`
+keeps the full runtime value for scripts.
+
 ## Revoke a runner
 
 ```bash

@@ -16,6 +16,7 @@ import {
 import { withConfigLock, SETTINGS_CONFIG_LOCK_KEY, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext } from './configHelpers.js';
 import type { AgentConfigStore, AgentRegistrySync, AgentsRoutesDeps, ApplyAgentsUpdateParams, ApplyAgentsUpdateResult, PersistAgentConfigurationResult, PublishAgentUpdatesParams, RollbackAgentConfigStateParams } from './configRoutesAgentsTypes.js';
 import { DEFAULT_PREPARATION_DEPS, loadProcessedAgents, prepareAgentsUpdate, resolveDefaultAgentAlias } from './configRoutesAgentsPreparation.js';
+import { createAgentRuntimePatch } from './configRoutesAgentRuntimePatch.js';
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { validateDefaultAgentSetting } from './configRoutesAgentDefaults.js';
@@ -56,7 +57,8 @@ async function rollbackAgentConfigState({
   defaultChanged,
   database,
   lock,
-  errorContext
+  errorContext,
+  runtimeOnly
 }: RollbackAgentConfigStateParams): Promise<boolean> {
   try {
     const { settingsWereUpdated } = await persistAgentConfigurationAtomically({
@@ -70,9 +72,9 @@ async function rollbackAgentConfigState({
       await configStore.handleSettingsSaveSideEffects();
     }
     await lock?.assertLockHeld();
-    await registry.refresh({ afterConfigWrite: true });
+    await registry.refresh({ afterConfigWrite: true, ...(runtimeOnly && { runtimeOnly }) });
     await lock?.assertLockHeld();
-    registry.setDefaultAgentAlias(currentDefault ?? null);
+    if (!runtimeOnly) registry.setDefaultAgentAlias(currentDefault ?? null);
     return true;
   } catch (rollbackError) {
     if (lock?.hasLockBeenLost()) {
@@ -99,10 +101,8 @@ async function persistAgentConfigurationAtomically({
   let committed = false;
   try {
     await lock?.assertLockHeld();
-    const mergedSettings = buildMergedSettings(
-      stripSpecializedSettings(await loadPersistedSettingsRecord(configStore)),
-      settingsPatch
-    );
+    const mergedSettings = settingsPatch === null ? null
+      : buildMergedSettings(stripSpecializedSettings(await loadPersistedSettingsRecord(configStore)), settingsPatch);
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
     const transaction = trx;
@@ -135,7 +135,8 @@ async function applyCommittedAgentsUpdate({
   settingsWereUpdated,
   defaultChanged,
   database,
-  lock
+  lock,
+  runtimeOnly
 }: {
   configStore: AgentConfigStore;
   registry: AgentRegistrySync;
@@ -146,15 +147,16 @@ async function applyCommittedAgentsUpdate({
   defaultChanged: boolean;
   database: Pick<Knex, 'transaction'>;
   lock?: ConfigLockContext;
+  runtimeOnly?: boolean;
 }): Promise<ApplyAgentsUpdateResult | void> {
   try {
     if (settingsWereUpdated) {
       await configStore.handleSettingsSaveSideEffects();
     }
     await lock?.assertLockHeld();
-    await registry.refresh({ afterConfigWrite: true });
+    await registry.refresh({ afterConfigWrite: true, ...(runtimeOnly && { runtimeOnly }) });
     await lock?.assertLockHeld();
-    registry.setDefaultAgentAlias(newDefault ?? null);
+    if (!runtimeOnly) registry.setDefaultAgentAlias(newDefault ?? null);
     return;
   } catch (refreshError) {
     const rollbackSucceeded = await rollbackAgentConfigState({
@@ -165,6 +167,7 @@ async function applyCommittedAgentsUpdate({
       defaultChanged,
       database,
       lock,
+      runtimeOnly,
       errorContext: 'Failed to roll back agent configuration after live apply failure:'
     });
     console.error('Failed to apply agent configuration after commit:', refreshError);
@@ -185,9 +188,10 @@ async function publishAgentUpdates({
   defaultChanged,
   publishConfigUpdate,
   logActivityHelper,
-  username
+  username,
+  runtimeOnly
 }: PublishAgentUpdatesParams): Promise<void> {
-  await publishConfigUpdate('agents_update');
+  await publishConfigUpdate(runtimeOnly ? 'agent_runtime_update' : 'agents_update');
   if (defaultChanged) {
     await publishConfigUpdate('settings_update');
   }
@@ -265,6 +269,17 @@ export async function applyAgentsUpdate({
   if ('status' in defaults) return defaults;
   const { currentDefault, newDefault, defaultChanged } = defaults;
 
+  const failed = await commitPreparedAgentUpdate({ processedAgents, previousAgents, currentDefault, newDefault, defaultChanged,
+    configStore, registry, database, lock, username, publishConfigUpdate, logActivityHelper });
+  if (failed) return failed;
+  return { status: 200, body: await buildAgentsUpdateSuccessBody(configStore, registry, processedAgents) };
+}
+
+/** Shared commit, live refresh, failure reconciliation and publication for already prepared agents. */
+async function commitPreparedAgentUpdate({
+  processedAgents, previousAgents, currentDefault, newDefault, defaultChanged, configStore, registry, database, lock,
+  username, publishConfigUpdate, logActivityHelper, runtimeOnly,
+}: PublishAgentUpdatesParams & Omit<RollbackAgentConfigStateParams, 'errorContext'> & { newDefault: string | undefined }): Promise<ApplyAgentsUpdateResult | undefined> {
   try {
     const { settingsWereUpdated } = await persistAgentConfigurationAtomically({
       configStore,
@@ -282,7 +297,8 @@ export async function applyAgentsUpdate({
       settingsWereUpdated,
       defaultChanged,
       database,
-      lock
+      lock,
+      runtimeOnly,
     });
     if (liveApplyResult) {
       return liveApplyResult;
@@ -302,7 +318,7 @@ export async function applyAgentsUpdate({
 
   let publishResult: ApplyAgentsUpdateResult | null = null;
   try {
-    await publishAgentUpdates({ processedAgents, defaultChanged, publishConfigUpdate, logActivityHelper, username });
+    await publishAgentUpdates({ processedAgents, defaultChanged, publishConfigUpdate, logActivityHelper, username, runtimeOnly });
   } catch (error) {
     if (lock?.hasLockBeenLost()) {
       throw error;
@@ -317,11 +333,7 @@ export async function applyAgentsUpdate({
     };
   }
 
-  if (publishResult) {
-    return publishResult;
-  }
-
-  return { status: 200, body: await buildAgentsUpdateSuccessBody(configStore, registry, processedAgents) };
+  return publishResult ?? undefined;
 }
 
 export function createAgentsRoutes(deps: AgentsRoutesDeps) {
@@ -352,7 +364,7 @@ export function createAgentsRoutes(deps: AgentsRoutesDeps) {
       res.status(400).json({ error: 'Request body must be a JSON object' });
       return;
     }
-    const prepared = await prepareAgentsUpdate(req.body.agents, preparationDeps);
+    const prepared = await prepareAgentsUpdate(req.body.agents, preparationDeps, req.body.requireKnownRunners === true);
     if (prepared.error) {
       res.status(prepared.status ?? 400).json(buildAgentPreparationError(prepared.error, prepared.code));
       return;
@@ -391,5 +403,11 @@ export function createAgentsRoutes(deps: AgentsRoutesDeps) {
       : result.body;
     res.status(result.status).json(body);
   }
-  return { getAgents, postAgents };
+  const patchAgentRuntime = createAgentRuntimePatch({
+    redisClient, configStore, knownAgentRunnerIds: preparationDeps.knownAgentRunnerIds,
+    commit: async (params, username, lock) => commitPreparedAgentUpdate({ ...params, configStore, registry, database, lock,
+      username, publishConfigUpdate, logActivityHelper, currentDefault: undefined, newDefault: undefined,
+      defaultChanged: false, runtimeOnly: true }),
+  });
+  return { getAgents, postAgents, patchAgentRuntime };
 }

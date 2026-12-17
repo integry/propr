@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 401
-    documented: 161
+    total: 402
+    documented: 162
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -4163,6 +4163,78 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_agents
       x-undocumented: true
+      x-legacy-error: true
+  /api/config/agents/{alias}/runtime:
+    patch:
+      operationId: patchAgentRuntime
+      summary: Change a coding agent’s runner preference
+      description: |-
+        Updates only the named agent’s runtime. Does not replace the agent list, change credentials, or start runs.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: alias
+          in: path
+          required: true
+          description: The configured direct coding agent alias.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentRuntimeUpdate"
+      responses:
+        "200":
+          description: The updated runner preference.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRuntimeUpdated"
+        "400":
+          description: The alias, runtime or runner ID is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: The configured agent does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A concurrent configuration write prevented confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "500":
+          description: The configuration update could not be applied or published.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The runner inventory could not be verified.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
       x-legacy-error: true
   /api/config/ai-primary-tag:
     get:
@@ -13827,6 +13899,46 @@ components:
         - starting
       additionalProperties: false
       description: Launches waiting at the admission boundary, by reason. Jobs deferred to the queue are counted separately.
+    AgentRuntimeUpdate:
+      type: object
+      properties:
+        runtime:
+          anyOf:
+            - type: string
+              minLength: 1
+            - minItems: 1
+              type: array
+              items:
+                type: string
+                minLength: 1
+          description: A runner id, a comma-separated list, or an array in preference order. IDs are trimmed, lowercased and deduplicated.
+      required:
+        - runtime
+      additionalProperties: false
+      description: Change only one agent’s runner preference.
+    AgentRuntimeUpdated:
+      type: object
+      properties:
+        success:
+          type: boolean
+          const: true
+        alias:
+          type: string
+        runtime:
+          anyOf:
+            - type: string
+              pattern: ^[a-z][a-z0-9-]{0,31}$
+            - minItems: 2
+              type: array
+              items:
+                type: string
+                pattern: ^[a-z][a-z0-9-]{0,31}$
+      required:
+        - success
+        - alias
+        - runtime
+      additionalProperties: false
+      description: The normalized preference saved for the agent.
     AssignableUsers:
       type: object
       properties:

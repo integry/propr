@@ -1,6 +1,6 @@
 import { setTimeout } from 'node:timers/promises';
 import { DelayedError, type Job } from 'bullmq';
-import { AgentRegistry, logger, ensureAgentBundleImage, type AgentImagePreparationJobData } from '@propr/core';
+import { AgentRegistry, logger, ensureAgentBundleImage, loadAgentRunnerDefinitions, type AgentImagePreparationJobData } from '@propr/core';
 
 /**
  * Blocks until the unified agent image is ready. `signal` ends the wait with
@@ -106,12 +106,17 @@ export async function refreshAgentRegistryForConfigUpdate(subtype: string): Prom
         const registry = AgentRegistry.getInstance();
         if (subtype === 'agents_update') {
             await registry.prepareImagesAndRefresh();
+        } else if (subtype === 'agent_runtime_update') {
+            await loadAgentRunnerDefinitions();
+            await registry.refresh({ afterConfigWrite: true, runtimeOnly: true });
         } else {
             await registry.refresh();
         }
-        const imageStatus = registry.getOperationalStatus().unifiedAgentImage;
-        if (imageStatus.status !== 'ready') {
-            throw new Error(imageStatus.error || `Agent image ${imageStatus.imageTag || 'unknown'} is unavailable`);
+        if (subtype !== 'agent_runtime_update') {
+            const imageStatus = registry.getOperationalStatus().unifiedAgentImage;
+            if (imageStatus.status !== 'ready') {
+                throw new Error(imageStatus.error || `Agent image ${imageStatus.imageTag || 'unknown'} is unavailable`);
+            }
         }
         const agents = registry.getAllAgents();
         logger.info({

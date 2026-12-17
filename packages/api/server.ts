@@ -877,15 +877,21 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       // Re-resolve immediately: authRedirect and the CORS/header middleware read
       // the resolved state synchronously and cannot trigger a resolve themselves,
       // so dropping the cache alone would leave them on the pre-change values.
-      configReloadSubscription = await startConfigReloadSubscription(redisClient, async () => {
+      configReloadSubscription = await startConfigReloadSubscription(redisClient, async subtype => {
         invalidateConfigReadCache();
+        if (subtype === 'agent_runtime_update') {
+          const { AgentRegistry, loadAgentRunnerDefinitions } = await import('@propr/core');
+          await loadAgentRunnerDefinitions();
+          await AgentRegistry.getInstance().refresh({ afterConfigWrite: true, runtimeOnly: true });
+          return;
+        }
         invalidateMcpConfigCache();
         await resolveMcpConfig(db).catch(error => { console.error('Failed to resolve MCP configuration:', error); });
         // A Settings toggle can turn MCP through Connect on or off.
         void connectMcpRegistration?.trigger();
         await reloadConfigs();
       }, console, subtype => {
-        if (subtype === 'agents_update' || subtype === 'synthetic_agents_update') {
+        if (subtype === 'agents_update' || subtype === 'synthetic_agents_update' || subtype === 'agent_runtime_update') {
           invalidateStatusAgentCache?.();
           void import('@propr/core').then(core => core.revalidateAgentRunAdmissionPolicy());
         }

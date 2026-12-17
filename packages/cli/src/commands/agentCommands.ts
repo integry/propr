@@ -2,7 +2,7 @@
  * Agent Management Commands
  *
  * CLI commands for managing AI agent configurations.
- * Provides the `agent` command group with `list`, `add`, and `delete` subcommands.
+ * Provides commands to list, add, update and delete configured agents.
  */
 
 import { Command } from "commander";
@@ -15,6 +15,7 @@ import {
   addAgent,
   deleteAgent,
   setAgentEnabled,
+  setAgentRuntime,
   AgentConfig,
   AgentType,
   AGENT_TYPES,
@@ -31,9 +32,26 @@ import {
 } from "../utils/index.js";
 import { presentApiError } from "../utils/apiErrorPresentation.js";
 import { createAgentPoolCommand } from "./agentPoolCommands.js";
-import { normalizePiModelId, redactAgentConfigsSecrets } from "@propr/shared";
+import { AGENT_RUNNER_ID_PATTERN, normalizePiModelId, redactAgentConfigsSecrets } from "@propr/shared";
 
 const AGENT_TYPE_LIST = AGENT_TYPES.join(", ");
+
+const AGENT_ADD_FILE_KEYS = new Set(["alias", "type", "models", "defaultModel", "dockerImage", "configPath", "enabled", "runtime"]);
+
+function parseRuntime(value: unknown): string | string[] {
+  const entries = typeof value === "string" ? value.split(",") : Array.isArray(value) ? value : [];
+  if (!entries.every((id) => typeof id === "string")) throw new Error("Runtime must be a runner ID or an ordered list of runner IDs");
+  const ids = [...new Set((entries as string[]).map((id) => id.trim().toLowerCase()).filter(Boolean))];
+  if (ids.length === 0) throw new Error("Specify at least one runner ID for --runtime");
+  for (const id of ids) {
+    if (!AGENT_RUNNER_ID_PATTERN.test(id)) throw new Error(`Invalid runner ID ${JSON.stringify(id)}; use lowercase letters, digits and hyphens, starting with a letter`);
+  }
+  return ids.length === 1 ? ids[0] : ids;
+}
+
+function formatRuntime(runtime: AgentConfig["runtime"]): string {
+  return (Array.isArray(runtime) ? runtime.join(",") : runtime) || "Instance default";
+}
 
 /**
  * Formats an agent type for display.
@@ -73,6 +91,7 @@ function displayAgentsTable(agents: AgentConfig[]): void {
     ...agents.map((a) => formatType(a.type).length)
   );
   const enabledWidth = "Enabled".length;
+  const runtimeWidth = Math.max("Runtime".length, ...agents.map((agent) => formatRuntime(agent.runtime).length));
   const defaultModelWidth = Math.max(
     "Default Model".length,
     ...agents.map((a) => truncate(a.defaultModel, 30).length)
@@ -86,6 +105,7 @@ function displayAgentsTable(agents: AgentConfig[]): void {
     "Alias".padEnd(aliasWidth),
     "Type".padEnd(typeWidth),
     "Enabled".padEnd(enabledWidth),
+    "Runtime".padEnd(runtimeWidth),
     "Default Model".padEnd(defaultModelWidth),
     "Supported Models".padEnd(modelsWidth),
   ].join("  ");
@@ -98,6 +118,7 @@ function displayAgentsTable(agents: AgentConfig[]): void {
       agent.alias.padEnd(aliasWidth),
       formatType(agent.type).padEnd(typeWidth),
       (agent.enabled ? "Yes" : "No").padEnd(enabledWidth),
+      formatRuntime(agent.runtime).padEnd(runtimeWidth),
       truncate(agent.defaultModel, 30).padEnd(defaultModelWidth),
       truncate(agent.supportedModels.join(", "), 40).padEnd(modelsWidth),
     ].join("  ");
@@ -141,6 +162,7 @@ export function createAgentCommand(): Command {
 Examples:
   $ propr agent list                              # List all agents
   $ propr agent add my-claude -t claude -m ...    # Add an agent
+  $ propr agent set my-claude --runtime flym4,docker # Change runner preference
   $ propr agent delete my-agent                   # Delete an agent
 `);
 
@@ -206,6 +228,7 @@ Examples:
     .option("-d, --default-model <model>", "Default model to use (defaults to first model)")
     .option("--docker-image <image>", "Docker image for the agent")
     .option("--config-path <path>", "Host path to mount for configuration")
+    .option("--runtime <ids>", "Runner ID or comma-separated fallback IDs in preference order (overrides --file runtime)")
     .option("--disabled", "Create the agent in disabled state")
     .option("-f, --file <path>", "Load agent configuration from JSON file (use '-' for stdin)")
     .option("-j, --json", "Output result as JSON")
@@ -230,6 +253,7 @@ JSON File Format:
     "defaultModel": "claude-opus-5-5",
     "dockerImage": "optional-image",
     "configPath": "/optional/path",
+    "runtime": ["flym4", "docker"],
     "enabled": true
   }
 
@@ -251,6 +275,7 @@ Examples:
           defaultModel?: string;
           dockerImage?: string;
           configPath?: string;
+          runtime?: string;
           disabled?: boolean;
           file?: string;
           json?: boolean;
@@ -264,6 +289,7 @@ Examples:
           let dockerImage: string | undefined;
           let configPath: string | undefined;
           let enabled: boolean;
+          let runtime: string | string[] | undefined;
 
           if (options.file) {
             try {
@@ -274,10 +300,14 @@ Examples:
                 defaultModel?: string;
                 dockerImage?: string;
                 configPath?: string;
+                runtime?: unknown;
                 enabled?: boolean;
               }>(options.file);
 
               validateJsonFields(jsonConfig, ["alias", "type", "models"]);
+              for (const key of Object.keys(jsonConfig)) {
+                if (!AGENT_ADD_FILE_KEYS.has(key)) console.error(`Warning: Unknown agent configuration key ${JSON.stringify(key)} ignored`);
+              }
 
               alias = jsonConfig.alias;
               type = jsonConfig.type.toLowerCase();
@@ -286,6 +316,7 @@ Examples:
               dockerImage = jsonConfig.dockerImage;
               configPath = jsonConfig.configPath;
               enabled = jsonConfig.enabled !== false;
+              if (jsonConfig.runtime !== undefined && options.runtime === undefined) runtime = parseRuntime(jsonConfig.runtime);
             } catch (error) {
               if (error instanceof JsonInputError) {
                 console.error(`Error: ${error.message}`);
@@ -319,6 +350,8 @@ Examples:
             configPath = options.configPath;
             enabled = !options.disabled;
           }
+
+          if (options.runtime !== undefined) runtime = parseRuntime(options.runtime);
 
           if (!isValidAgentType(type)) {
             console.error(
@@ -357,6 +390,7 @@ Examples:
             dockerImage,
             configPath,
             enabled,
+            runtime,
           });
 
           if (result.success) {
@@ -370,6 +404,7 @@ Examples:
             console.log("Configuration:");
             console.log(`  Type:           ${formatType(type)}`);
             console.log(`  Enabled:        ${enabled ? "Yes" : "No"}`);
+            console.log(`  Runtime:        ${formatRuntime(runtime)}`);
             console.log(`  Models:         ${models.join(", ")}`);
             console.log(`  Default Model:  ${defaultModel || models[0]}`);
             console.log("");
@@ -398,6 +433,27 @@ Examples:
         }
       }
     );
+
+  agent
+    .command("set <alias>")
+    .description("Update a configured agent without replacing the agent list")
+    .requiredOption("--runtime <ids>", "Runner ID or comma-separated fallback IDs in preference order")
+    .option("-j, --json", "Output result as JSON")
+    .action(async (alias: string, options: { runtime: string; json?: boolean }) => {
+      try {
+        const result = await setAgentRuntime(alias, parseRuntime(options.runtime));
+        if (!result?.success || !result.runtime) throw new Error("The API did not confirm the agent runtime update");
+        if (!printOutput({ success: result.success, alias: result.alias, runtime: result.runtime }, options.json ?? false)) {
+          console.log(`Agent '${result.alias}' runtime: ${formatRuntime(result.runtime)}`);
+        }
+      } catch (error) {
+        presentApiError(error, {
+          forbiddenMessage: "Error: Access denied. You do not have permission to update agents.",
+          fallbackMessage: (message) => `Error updating agent runtime: ${message}`,
+        });
+        process.exitCode = 1;
+      }
+    });
 
   // agent enable / disable
   const applyEnabled = async (alias: string, enabled: boolean): Promise<void> => {

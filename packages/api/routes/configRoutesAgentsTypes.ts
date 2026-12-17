@@ -73,6 +73,7 @@ export interface PublishAgentUpdatesParams {
   publishConfigUpdate: AgentsRoutesDeps['publishConfigUpdate'];
   logActivityHelper: AgentsRoutesDeps['logActivityHelper'];
   username?: string;
+  runtimeOnly?: boolean;
 }
 
 export interface PersistAgentConfigurationResult {
@@ -88,4 +89,5 @@ export interface RollbackAgentConfigStateParams {
   database: Pick<Knex, 'transaction'>;
   lock?: ConfigLockContext;
   errorContext?: string;
+  runtimeOnly?: boolean;
 }

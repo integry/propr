@@ -349,7 +349,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 logger.info({ event }, 'Received config update event');
 
                 // Handle agent config updates by refreshing the registry
-                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update') {
+                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update' || event.subtype === 'agent_runtime_update') {
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
                     intakeReadiness.refresh();
                 }

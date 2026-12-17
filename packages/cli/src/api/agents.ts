@@ -79,6 +79,9 @@ export interface AgentConfig {
    * Per-model reasoning levels that override the system setting.
    */
   modelReasoningLevels?: Record<string, ReasoningLevel>;
+
+  /** Runner ID or ordered runner IDs; omitted uses the instance's default placement. */
+  runtime?: string | string[];
 }
 
 /**
@@ -129,6 +132,9 @@ export interface AddAgentOptions {
    * Whether the agent is enabled.
    */
   enabled?: boolean;
+
+  /** Explicit runner ID or ordered fallback IDs. */
+  runtime?: string | string[];
 }
 
 /**
@@ -217,6 +223,7 @@ export async function addAgent(
     configPath,
     supportedModels: options.models,
     defaultModel: options.defaultModel || options.models[0],
+    ...(options.runtime !== undefined && { runtime: options.runtime }),
   };
 
   // Add new agent to the list
@@ -224,10 +231,28 @@ export async function addAgent(
 
   // Save the updated list
   const response = await apiClient.post<SaveAgentsResponse>("/api/config/agents", {
-    body: { agents: updatedAgents },
+    body: { agents: updatedAgents, ...(options.runtime !== undefined && { requireKnownRunners: true }) },
   });
 
   return response.data;
+}
+
+export interface SetAgentRuntimeResponse {
+  success: true;
+  alias: string;
+  runtime: string | string[];
+}
+
+/** Patch only this agent's runner preference; never read or resend the agent list. */
+export async function setAgentRuntime(
+  alias: string,
+  runtime: string | string[],
+  client?: ApiClient,
+): Promise<SetAgentRuntimeResponse> {
+  const apiClient = client ?? (await createApiClient());
+  return (await apiClient.patch<SetAgentRuntimeResponse>(`/api/config/agents/${encodeURIComponent(alias)}/runtime`, {
+    body: { runtime },
+  })).data;
 }
 
 /**

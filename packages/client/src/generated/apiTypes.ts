@@ -313,6 +313,19 @@ export interface AgentRunAdmissionWaitingCounts {
   starting: number;
 }
 
+/** Change only one agent’s runner preference. */
+export interface AgentRuntimeUpdate {
+  /** A runner id, a comma-separated list, or an array in preference order. IDs are trimmed, lowercased and deduplicated. */
+  runtime: string | string[];
+}
+
+/** The normalized preference saved for the agent. */
+export interface AgentRuntimeUpdated {
+  success: true;
+  alias: string;
+  runtime: string | string[];
+}
+
 /** Users that can be assigned to issues and pull requests of a repository. */
 export interface AssignableUsers {
   users: AttributedUser[];
