@@ -113,6 +113,11 @@ jobs:
           # Ubuntu ports mirrors occasionally advertise package versions whose
           # .debs are not yet published (404 during mirror sync). Refresh the
           # index and retry instead of failing the packaged Connect job.
+          # Every package here comes from the Ubuntu archive, so drop the runner
+          # image's preinstalled packages.microsoft.com source: when that
+          # repository answers 403 or loses its signature, apt-get update fails.
+          mapfile -t microsoft_sources < <(grep -lrs 'packages.microsoft.com' /etc/apt/sources.list.d/ || true)
+          if ((${#microsoft_sources[@]})); then sudo rm -f -- "${microsoft_sources[@]}"; fi
           for attempt in 1 2 3; do
             if sudo apt-get update && \
                sudo apt-get install --yes -o Acquire::Retries=3 cpio dbus-x11 fakeroot gnome-keyring libsecret-1-0 rpm zip; then
