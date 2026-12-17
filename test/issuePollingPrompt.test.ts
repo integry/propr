@@ -4,7 +4,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import RedisMock from 'ioredis-mock';
-import type { IssueJobData } from '@propr/core';
+import { UnrecoverableError } from 'bullmq';
+import { buildAgentModelLlmLabel, VIBE_MODELS } from '@propr/shared';
+import type { Agent, AgentConfig, IssueJobData } from '@propr/core';
+import type { RepeatedNotice, RepeatedNoticeTarget } from '../src/jobs/repeatedNoticeComment.js';
 import type { ExecutionParams } from '../src/jobs/issueJob/types.js';
 import { up as createIssueDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
@@ -27,6 +30,8 @@ await mock.module('../packages/core/src/services/taskIntent.js', { namedExports:
 } });
 const core = await import('@propr/core');
 const { enqueueIssueImplementationJob } = await import('../packages/api/routes/planIssueHelpers.js');
+const publishNotice = mock.fn(async (_client: unknown, _target: RepeatedNoticeTarget, _notice: RepeatedNotice) => undefined);
+await mock.module('../src/jobs/repeatedNoticeComment.js', { namedExports: { publishRepeatedNotice: publishNotice } });
 const { handleDispatchWithDeps } = await import('../src/jobs/issueJobDispatcher.js');
 const { scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
 await createIssueDispatchLedger(core.db);
@@ -62,7 +67,6 @@ await mock.module('@propr/core', { namedExports: {
 await mock.module('simple-git', { namedExports: { simpleGit: () => ({ revparse: async () => 'base-sha' }) } });
 await mock.module('../src/taskReplacement/store.js', { namedExports: { recordPushedBranch: noOp } });
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: redis } });
-await mock.module('../src/jobs/repeatedNoticeComment.js', { namedExports: { publishRepeatedNotice: noOp } });
 await mock.module('../src/jobs/issueJob/agent.js', { namedExports: {
     executeAgentAndRecordMetrics: async (params: ExecutionParams) => { calls.push(params); return { success: true }; },
 } });
@@ -77,6 +81,75 @@ const issue = {
     created_at: '2026-01-01T10:00:00Z', updated_at: '2026-01-01T10:10:00Z',
 };
 const trigger = Date.parse(issue.updated_at);
+
+test('polling rejects an unavailable hashed model without dispatching that issue or blocking its neighbor', async t => {
+    const model = VIBE_MODELS.find(item => item.id === 'zai-glm-5-4')!;
+    const unavailable: AgentConfig = {
+        id: 'mistral-unavailable', alias: 'mistral-research-and-editing-work-account-west-production',
+        type: 'vibe', enabled: true, configPath: '/fixture/vibe', dockerImage: 'propr/agent:latest',
+        supportedModels: ['zai-glm-5-3'],
+    };
+    const ready: AgentConfig = { ...unavailable, id: 'mistral-ready', alias: 'mistral-ready', supportedModels: [model.id] };
+    const blockedLabel = buildAgentModelLlmLabel('vibe', unavailable.alias, model);
+    const readyLabel = buildAgentModelLlmLabel('vibe', ready.alias, model);
+    assert.ok(blockedLabel.includes('~'), 'fixture must generate a historical hashed-style model label');
+    const registry = core.AgentRegistry.getInstance();
+    t.mock.method(registry, 'ensureInitialized', async () => {});
+    t.mock.method(registry, 'getAllConfigs', async () => [unavailable, ready]);
+    t.mock.method(registry, 'getAllAgents', () => [unavailable, ready].map(config => ({ config }) as Agent));
+    await setPersistedConfig(core.db, 'agents', [unavailable, ready]);
+    t.after(async () => { await core.db('system_configs').where({ key: 'agents' }).delete(); });
+    publishNotice.mock.resetCalls();
+    await redis.flushall();
+    const blockedIssue = { ...issue, id: 330, number: 420, labels: [label, { name: readyLabel }, { name: blockedLabel }] };
+    const readyIssue = { ...issue, id: 331, number: 421, labels: [label, { name: readyLabel }] };
+    const applied = { id: 501, event: 'labeled', label, actor: user, created_at: issue.updated_at };
+    const scan = (issues: (typeof issue)[], timeline = [applied]) => scanIssueRepository({
+        paginate: async () => issues,
+        request: async () => ({ data: timeline, headers: {} }),
+    } as never, 'example/widgets', 'scan', { redis, readBlocker: async () => null });
+    await scan([blockedIssue, readyIssue]);
+    assert.deepEqual(queued.map(parent => parent.number), [420, 421]);
+    const [blocked, sibling] = queued.splice(0, 2);
+    const dispatch = (parent: IssueJobData, liveIssue: typeof issue) => handleDispatchWithDeps({
+        id: 'dispatch-' + parent.number, name: 'processGitHubIssue', data: parent, timestamp: trigger + 5000,
+        updateData: noOp, attemptsMade: 0, opts: { attempts: 3 },
+    } as never, {
+        findSubmission: noOp, getAuthenticatedOctokit: async () => ({ request: async () => ({ data: liveIssue }) }),
+        withRetry: (fn: () => unknown) => fn(), retryConfigs: { githubApi: {} },
+        validateRepositoryInfo: async () => ({ isValid: true }), getAllCustomLabels: async () => [],
+        resolveLlmLabel: core.resolveLlmLabel, issueQueue: queue,
+    } as never);
+
+    assert.equal(blocked.legacyPollEventId, '501');
+    await assert.rejects(dispatch(blocked, blockedIssue), UnrecoverableError);
+    assert.equal(queued.length, 0, 'a valid companion model must not trigger partial work on the blocked issue');
+    assert.equal(publishNotice.mock.callCount(), 1);
+    const [, target, notice] = publishNotice.mock.calls[0].arguments;
+    assert.equal(target.issueNumber, blockedIssue.number);
+    assert.match(notice.body, /model label.*enabled agent.*model selected/i);
+    assert.equal((await dispatch(sibling, readyIssue)).status, 'dispatched');
+    assert.deepEqual(queued.splice(0).map(job => [job.number, job.agentAlias, job.modelName]), [[421, ready.alias, model.id]]);
+
+    // Advance the debounce only; the original event receipt is still present.
+    await redis.expire('issue:dedup:example:widgets:420', 0);
+    const fixedIssue = { ...blockedIssue, labels: readyIssue.labels };
+    await scan([fixedIssue]);
+    assert.equal(queued.length, 0, 'correcting labels must not replay the failed trigger');
+    await redis.expire('issue:dedup:example:widgets:420', 0);
+
+    const renewedIssue = { ...fixedIssue, updated_at: '2026-01-01T10:12:00Z' };
+    await scan([renewedIssue], [
+        applied,
+        { ...applied, event: 'unlabeled', id: 502, created_at: '2026-01-01T10:11:00Z' },
+        { ...applied, id: 503, created_at: renewedIssue.updated_at },
+    ]);
+    const retry = queued.shift();
+    assert.ok(retry);
+    assert.equal(retry.legacyPollEventId, '503');
+    assert.equal((await dispatch(retry, renewedIssue)).status, 'dispatched');
+    assert.deepEqual(queued.splice(0).map(job => [job.number, job.agentAlias, job.modelName]), [[420, ready.alias, model.id]]);
+});
 
 // A known trigger keeps its intake policy even on a worker with different settings.
 // The API bypasses detection, so only then must dispatch use the configured mode.

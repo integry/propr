@@ -204,6 +204,26 @@ function startRedis(docker, env) {
 }
 
 describe('scripts/ci-redis.sh shared-host isolation', () => {
+    test('falls back to the same pinned Redis image on Docker Hub throttling only once', () => {
+        const error = 'toomanyrequests: too many failed login attempts for username or IP address';
+        const docker = createFakeDocker();
+        const env = { CI_REDIS_INSTANCE: 'shard-4', FAKE_RUN_ERROR: error, FAKE_RUN_FAILURES: '1' };
+        const name = startRedis(docker, env);
+        const primary = createFakeDocker();
+        const image = primary.runArguments(startRedis(primary, {})).at(-1);
+        assert.equal(docker.runArguments(name).at(-1), `mirror.gcr.io/library/${image}`);
+        assert.deepEqual(docker.publishedPorts(name), ['127.0.0.1::6379', '127.0.0.1::6379']);
+
+        for (const [override, attempts] of [['', 2], ['custom.example/redis:7', 1]]) {
+            const failed = createFakeDocker();
+            const settings = { ...env, FAKE_RUN_FAILURES: '99', CI_REDIS_IMAGE: override };
+            const result = runRedis(failed, 'start', settings);
+            assert.equal(result.status, 125, result.stderr);
+            assert.equal(failed.publishedPorts(redisName(failed, settings)).length, attempts);
+            assert.deepEqual(failed.containers(), []);
+        }
+    });
+
     test('retries registry gateway failures with backoff and the same pinned image and port', () => {
         for (const code of [502, 503, 504]) {
             const docker = createFakeDocker();

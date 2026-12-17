@@ -1,4 +1,4 @@
-import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, resolveLlmLabel } from '@propr/core';
+import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, resolveLlmLabel, ReviewModelResolutionError } from '@propr/core';
 import type { Knex } from 'knex';
 import { McpError } from './config.js';
 import type { McpPolicy, McpPrincipal } from './policy.js';
@@ -384,9 +384,20 @@ export async function resolveEnabledModel(requested: string): Promise<ModelChoic
   return match;
 }
 
+async function tryResolveModelLabel(label: string) {
+  try {
+    return await resolveLlmLabel(label.replace(/^llm-/i, ''));
+  } catch (error) {
+    // Removed or ambiguous account labels may remain in a repository's inventory.
+    if (error instanceof ReviewModelResolutionError) return null;
+    throw error;
+  }
+}
+
 /** The enabled choice a requested model resolves to, or null when it resolves to none. */
 export async function matchEnabledModel(requested: string, choices: ModelChoice[]): Promise<ModelChoice | null> {
-  const resolution = await resolveLlmLabel(requested.replace(/^llm-/i, ''));
+  const resolution = await tryResolveModelLabel(requested);
+  if (!resolution) return null;
   return choices.find(choice => sameChoice(choice, resolution)) ?? null;
 }
 
@@ -412,8 +423,8 @@ export async function repositoryModelLabels(principal: McpPrincipal, repository:
 /** The repository-defined managed label that resolves to exactly this agent/model. */
 export async function findRepositoryModelLabel(definedLabels: string[], choice: ModelChoice): Promise<string | null> {
   for (const label of definedLabels) {
-    const resolution = await resolveLlmLabel(label.replace(/^llm-/i, ''));
-    if (sameChoice(resolution, choice)) return label;
+    const resolution = await tryResolveModelLabel(label);
+    if (resolution && sameChoice(resolution, choice)) return label;
   }
   return null;
 }

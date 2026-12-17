@@ -58,20 +58,24 @@ export function isContainerCollisionCancellation(state: TaskStateData | null): b
     return state.lastError?.message.includes('agent_container_already_running') === true;
 }
 
+type ResolveCollisionRuntime = () => Promise<ProviderAgentRuntime | null>;
+
 /** Check the selected runtime for collisions with the current task and any recovery ancestor. */
 export async function inspectPRCommentContainerCollision(
     taskIds: string[],
-    getRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
+    getRuntime: ResolveCollisionRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
 ): Promise<PRCommentContainerCollision | null> {
     const uniqueTaskIds = [...new Set(taskIds)];
     const firstTaskId = uniqueTaskIds[0];
     if (!firstTaskId) return null;
-    let runtime: ProviderAgentRuntime;
+    let runtime: ProviderAgentRuntime | null;
     try {
         runtime = await getRuntime();
     } catch {
         return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
     }
+    // A caller that cannot infer the launch runtime must use persisted execution evidence instead.
+    if (!runtime) return null;
     if (runtime.kind !== 'docker') return inspectRemoteTaskCollision(runtime, uniqueTaskIds);
     for (const taskId of uniqueTaskIds) {
         const inspection = await inspectTaskContainerLivenessForTask(taskId);
@@ -292,7 +296,7 @@ const MAX_REMOTE_LIVENESS_DEFERRALS = 3;
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
 export async function evaluatePRCommentPreExecutionRecovery(
-    params: PreExecutionRecoveryParams & { getRuntime?: () => Promise<ProviderAgentRuntime> },
+    params: PreExecutionRecoveryParams & { getRuntime?: ResolveCollisionRuntime },
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, correlatedLogger } = params;
     const cancellationDecision = await evaluatePRCommentCancellation(params);

@@ -18,7 +18,7 @@ test('Mistral Medium uses the OpenRouter pricing model ID', () => {
 });
 
 test('Vibe catalog matches the current hosted model set', () => {
-    assert.deepStrictEqual(VIBE_MODELS.map(model => model.id), ['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-2']);
+    assert.deepStrictEqual(VIBE_MODELS.map(model => model.id), ['mistral-medium-3.5', 'zai-glm-5-4', 'zai-glm-5-3']);
     assert.strictEqual(MODEL_INFO_MAP['devstral-small'], undefined);
 });
 
@@ -288,7 +288,7 @@ test('GPT-6.3 Astra is the preferred Codex default', () => {
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.shortAlias, 'astra');
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.openRouterId, 'openai/gpt-6.3-astra');
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.minAgentVersion, '0.177.0');
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.177.4');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.178.0');
 });
 
 test('GPT-6.2 Astra stays selectable as a legacy Codex model under its versioned alias and label', () => {
@@ -337,7 +337,7 @@ test('Claude Code CLI default supports every catalog model', () => {
 });
 
 test('Codex CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.177.4');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.178.0');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, AGENT_DEFAULT_VERSIONS.codex);
     for (const { id, minAgentVersion } of CODEX_MODELS) {
         if (!minAgentVersion) continue;
@@ -515,17 +515,18 @@ test('long model labels use the configured agent alias', () => {
 
 
 test('Vibe GLM models share defaults, names, labels, limits, and runtime version', () => {
-    for (const minor of ['3', '2']) {
+    for (const [minor, alias] of [['4', 'glm'], ['3', 'glm53']]) {
         const id = `zai-glm-5-${minor}`;
         assert.ok(AGENT_DEFAULTS.vibe.defaultModels.includes(id));
         assert.strictEqual(MODEL_INFO_MAP[id].name, `GLM 5.${minor}`);
-        assert.strictEqual(MODEL_INFO_MAP[id].githubLabel, `llm-vibe-glm5${minor}`);
+        assert.strictEqual(MODEL_INFO_MAP[id].shortAlias, alias);
+        assert.strictEqual(MODEL_INFO_MAP[id].githubLabel, `llm-vibe-${alias}`);
         assert.strictEqual(MODEL_INFO_MAP[id].maxTokens, 1000000);
         assert.strictEqual(MODEL_INFO_MAP[id].minAgentVersion, '2.25.8');
     }
     assert.strictEqual(AGENT_DEFAULTS.vibe.defaultModels[0], 'mistral-medium-3.5');
-    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.3');
-    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.3');
+    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.4');
+    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.4');
 });
 
 test('Antigravity offers one model entry with separate supported reasoning choices', () => {
