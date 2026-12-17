@@ -1,3 +1,5 @@
+import { beginDotReviewRun } from './dotReviewOwnership.js';
+import { publishOwnedReviewReceipt } from './reviewPublicationOutcome.js';
 import { formatGitHubActor, formatTaskTerminalReason, reviewProcessorReceipt } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
@@ -17,20 +19,15 @@ import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
 import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
 import { checkQueuedSubscriptionUsage } from './subscriptionUsageDeferral.js';
-import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
-import { recordReviewMetrics } from './reviewResultMetrics.js';
-import { buildReviewCompletionCommentBody } from './reviewCompletionComment.js';
-import { settleReviewTask } from './reviewTaskOutcome.js';
+import { routeReviewAssignments, runReviewRoutingOutcomes, type RunReviewsContext } from './prReviewRunner.js';
 import { ownsReviewTaskSettlement, type ReviewTaskSettlement } from './reviewTaskSettlement.js';
 import { taskPageUrl } from './taskPageUrl.js';
-import { persistReviewScores, type ReviewScoreContext } from './reviewScorePersistence.js';
-import { publishReviewOutcomeStatus } from './proprReviewVerdict.js';
+import type { ReviewScoreContext } from './reviewScorePersistence.js';
 import { generateSummaryTitle } from './prCommentAgentUtils.js';
 import { admitAgentCapacity } from './agentCapacityDeferral.js';
 import { continueUltrafixLoop } from './ultrafixLoopContinuation.js';
 import { buildContinuationMeta, patchUltrafixContinuationMeta } from './ultrafixContinuationMeta.js';
 import { loadState as loadUltrafixState, type UltrafixAction } from './ultrafixOrchestrationService.js';
-import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import {
     buildDeterministicPrTaskSubtitle, buildPrTaskTitle, buildPrTaskTitleContext,
     buildPrTaskTitleContextHistoryMetadata, getPrTaskWorkflowLabel, resolvePrTaskWorkflow,
@@ -101,31 +98,6 @@ export interface JobResult {
     reviewsPosted?: number;
     reviewsFailed?: number;
     [key: string]: unknown;
-}
-
-async function updateReviewCompletionComment(
-    state: ProcessingState, reviewResults: ReviewResult[],
-    options: { repoOwner: string; repoName: string; taskUrl: string; correlatedLogger: Logger }
-): Promise<void> {
-    const { repoOwner, repoName, taskUrl, correlatedLogger } = options;
-    if (!state.startingWorkComment) return;
-
-    // Evidence keeps its provider-outcome meaning; only the visible count excludes error reviews.
-    const providerFailures = reviewResults.filter(result => !result.analysisResult.success).length;
-
-    try {
-        const completedEvidence = buildWorkEvidenceMarker(
-            reviewResults.length > 0 && providerFailures === reviewResults.length ? 'failed' : 'completed',
-            filterRealComments(state.unprocessedComments).map(comment => comment.id),
-        );
-
-        await state.octokit!.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
-            owner: repoOwner, repo: repoName, comment_id: state.startingWorkComment.data.id,
-            body: buildReviewCompletionCommentBody(reviewResults, { authorsText: state.authorsText, taskUrl, evidence: completedEvidence }),
-        });
-    } catch (updateError) {
-        correlatedLogger.warn({ error: (updateError as Error).message }, 'Failed to update starting review comment');
-    }
 }
 
 async function handleUltrafixContinuation(
@@ -216,6 +188,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { job, context, taskId, stateManager, state, redisClient, validatePRAndComments } = params;
     let { llm } = params;
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger } = context;
+    const dotReviewRun = beginDotReviewRun(correlationId, params.isCurrentPRLease);
 
     state.octokit = await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
     const validation = await validatePRAndComments(state.octokit, { ...context, llm });
@@ -393,7 +366,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         const reviewCtx: RunReviewsContext = {
             registry, octokit, pullRequestNumber, repoOwner, repoName,
             taskId, taskUrl, combinedCommentBody, reviewedHead: prData!.data.head.sha,
-            ...(params.isCurrentPRLease && { dotReviewRun: { request: correlationId, isCurrent: params.isCurrentPRLease } }),
+            dotReviewRun,
             reviewedRepository: pullRequestHeadRepository(prData!.data.head.repo),
             // Prior review prose must never become an expanded Ultrafix objective.
             commentHistory: (job.data.ultrafixMeta ? '' : commentHistory) + originalDiscussion,
@@ -440,15 +413,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const finalState = await stateManager.getTaskState(taskId);
     if (finalState?.state === TaskStates.CANCELLED) return reviewProcessorReceipt({ status: 'cancelled', reason: finalState.terminalReason });
 
-    await recordReviewMetrics(reviewResults, { pullRequestNumber, repoOwner, repoName, correlationId, taskId });
-    await updateReviewCompletionComment(state, reviewResults, { repoOwner, repoName, taskUrl, correlatedLogger });
-
-    const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, { repoOwner, repoName, pullRequestNumber }, redisClient);
-    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId, headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta, epic: epicProgress };
-    await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
-    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext, redis: redisClient }, { logger: correlatedLogger });
-
-    const { result, settlement } = await settleReviewTask({ taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta });
+    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
+        headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, epic: epicProgress };
+    const { result, settlement } = await publishOwnedReviewReceipt({ params, dotReviewRun, taskUrl, reviewResults, scoreContext });
     if (!settlement) return result;
     correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
     const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);

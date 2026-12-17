@@ -14,6 +14,7 @@ import { up as addDotPlan } from '../packages/core/src/db/migrations/20261216010
 import { up as addDotMerge } from '../packages/core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addDotDefaults } from '../packages/core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { up as addDotReviewWindow } from '../packages/core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
+import { DotReviewRun } from '../src/jobs/dotReviewOwnership.js';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
 
 await mock.module('@propr/core', {
@@ -53,7 +54,7 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', {
     },
 });
 
-const { runSingleReview } = await import('../src/jobs/prReviewRunner.js');
+const { runSingleReview, runReviewRoutingOutcomes } = await import('../src/jobs/prReviewRunner.js');
 const { preparePRDiff, preparePRDiffWithOrder } = await import('../src/jobs/prDiffFormatting.js');
 const { ReviewTokenStatsCache } = await import('../src/jobs/reviewTokenEstimator.js');
 
@@ -333,7 +334,7 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
         },
     });
     const ctx = { ...createContext({ dot: { type: 'dot' } }, new Map(), []), reviewedHead: head, registry: { getAgentByAlias: () => agent } };
-    const admitted = { ...ctx, dotReviewRun: { request: 'test-correlated-request', isCurrent: async () => hasPRLease } };
+    const admitted = { ...ctx, dotReviewRun: new DotReviewRun('test-correlated-request', async () => hasPRLease) };
     const result = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
     assert.equal(result.analysisResult.success, true, result.analysisResult.error);
     assert.equal(result.analysisResult.response, response);
@@ -342,7 +343,7 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
 
     allowClaim = false;
     const expired = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, {
-        ...admitted, dotReviewRun: { ...admitted.dotReviewRun, request: 'another-correlated-request' },
+        ...admitted, dotReviewRun: new DotReviewRun('another-correlated-request', async () => hasPRLease),
     } as never);
     assert.equal(expired.analysisResult.success, false);
     assert.equal(expired.analysisResult.executionTimeMs, 45 * minute);
@@ -353,4 +354,19 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
     assert.equal(rejected.analysisResult.success, false);
     assert.match(rejected.analysisResult.error ?? '', /could not confirm PR processing ownership/);
     assert.equal(rejected.commentId, undefined, 'an old PR owner does not post even a failed review');
+
+    // The Dot result has already reached the real runner when the PR lock changes
+    // during publication; neither the old successful result nor a failure may post.
+    now = started;
+    assignment = null;
+    allowClaim = true;
+    let checks = 0;
+    const losing = { ...ctx, dotReviewRun: new DotReviewRun('ownership-lost-while-formatting', async () => ++checks < 4) };
+    const stale = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, losing as never);
+    assert.equal(stale.analysisResult.success, false);
+    assert.equal(stale.commentId, undefined);
+    assert.equal(checks, 4);
+    const remaining = await runReviewRoutingOutcomes([{ status: 'routed', assignment: { agentAlias: 'codex', model: 'gpt-6', label: 'Later local reviewer' } }],
+        { dotReviewRun: losing.dotReviewRun } as never, { firstFindingNumber: 1, firstSuggestionNumber: 1 });
+    assert.deepEqual(remaining, [], 'a mixed panel cannot start later reviewers after observing ownership loss');
 });
