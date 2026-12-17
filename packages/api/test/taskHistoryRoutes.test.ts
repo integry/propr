@@ -24,26 +24,19 @@ async function createHistoryDatabase(): Promise<Knex> {
     table.text('correlation_id'); table.text('initial_job_data'); table.text('model_name');
   });
   await database.schema.createTable('task_history', table => {
-    table.increments('history_id');
-    table.text('task_id');
+    table.increments('history_id'); table.text('task_id');
     table.text('state'); table.text('timestamp'); table.text('reason'); table.text('metadata');
   });
   await database.schema.createTable('llm_executions', table => {
-    table.increments('execution_id');
-    table.text('task_id');
-    table.text('start_time');
-    table.text('session_id');
-    table.float('cost_usd');
+    table.increments('execution_id'); table.text('task_id'); table.text('start_time'); table.text('session_id'); table.float('cost_usd');
   });
   await database.schema.createTable('llm_logs', table => {
-    table.increments('log_id');
-    table.text('draft_id');
-    table.text('execution_type');
-    table.text('start_time');
-    table.text('usage_metrics');
+    table.increments('log_id'); table.text('draft_id'); table.text('execution_type'); table.text('start_time'); table.text('usage_metrics');
   });
   return database;
 }
+
+const nullRedis = { get: async () => null } as unknown as RedisClientType;
 
 function responseRecorder(): { response: Response; body: () => unknown } {
   let payload: unknown;
@@ -70,11 +63,7 @@ test('task history redacts nested database history and task info without changin
     await database('tasks').insert({
       task_id: 'task-db', repository: 'acme/repo', task_type: 'issue', issue_number: 2283,
       correlation_id: 'correlation-1', model_name: 'codex',
-      initial_job_data: JSON.stringify({
-        title: `Captured ${sourcePath}`,
-        subtitle: 'Nested task info',
-        agentAlias: 'codex',
-      }),
+      initial_job_data: JSON.stringify({ title: `Captured ${sourcePath}`, subtitle: 'Nested task info', agentAlias: 'codex' }),
     });
     await database('task_history').insert({
       task_id: 'task-db', state: 'failed', timestamp: '2026-09-11T00:00:00.000Z',
@@ -85,24 +74,14 @@ test('task history redacts nested database history and task info without changin
         nestedMetadata: { [previewPath]: { source: sourcePath } },
       }),
     });
-    const routes = createTaskHistoryRoutes({
-      db: database,
-      redisClient: { get: async () => null } as unknown as RedisClientType,
-      taskQueue: {} as never,
-    });
+    const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
     const recorder = responseRecorder();
 
     await routes.getTaskHistory({ params: { taskId: 'task-db' } } as unknown as FlatRequest, recorder.response);
 
     const body = recorder.body() as {
-      history: Array<{ metadata: {
-        diagnostic: { retryable: boolean; attempts: number };
-        files: unknown[];
-        nestedMetadata: Record<string, { source: string }>;
-      } }>;
-      taskInfo: { number: number; title: string };
-      usageMetrics: null;
-      usageMetricRecords: unknown[];
+      history: Array<{ metadata: { diagnostic: { retryable: boolean; attempts: number }; files: unknown[]; nestedMetadata: Record<string, { source: string }> } }>;
+      taskInfo: { number: number; title: string }; usageMetrics: null; usageMetricRecords: unknown[];
     };
     assertRedacted(body, [previewPath, sourcePath]);
     assert.equal(body.taskInfo.number, 2283);
@@ -128,7 +107,7 @@ test('task history names the thread a follow-up for each stored task posts to', 
     ]);
     await database('task_history').insert(['issue-27-run', 'issue-29-failed', 'pr-comment-28', 'no-thread']
       .map(task_id => ({ task_id, state: 'completed', timestamp: '2026-10-17T00:00:00.000Z' })));
-    const routes = createTaskHistoryRoutes({ db: database, redisClient: { get: async () => null } as unknown as RedisClientType, taskQueue: {} as never });
+    const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
     const targetOf = async (taskId: string) => {
       const recorder = responseRecorder();
       await routes.getTaskHistory({ params: { taskId } } as unknown as FlatRequest, recorder.response);
@@ -173,8 +152,7 @@ test('task history redacts nested Redis history and task info without changing r
     await routes.getTaskHistory({ params: { taskId: 'task-redis' } } as unknown as FlatRequest, recorder.response);
 
     const body = recorder.body() as {
-      taskId: string;
-      history: Array<{ metadata: { detail: { complete: boolean }; count: number } }>;
+      taskId: string; history: Array<{ metadata: { detail: { complete: boolean }; count: number } }>;
       taskInfo: { comments: Array<{ resolved: boolean }>; number: number };
     };
     assertRedacted(body, [previewPath, sourcePath]);
@@ -194,7 +172,7 @@ test('task history does not infer a review outcome from a processor-owned BullMQ
     const now = Date.parse('2026-09-11T00:00:00.000Z');
     type Entry = { state: string; message: string };
     const routes = createTaskHistoryRoutes({
-      db: database, redisClient: { get: async () => null } as unknown as RedisClientType,
+      db: database, redisClient: nullRedis,
       taskQueue: { getJob: async (taskId: string) => ({
         data: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 10 },
         timestamp: now - 2_000, processedOn: now - 1_000, finishedOn: now,
@@ -222,10 +200,7 @@ test('task history emits HTML-significant values as escaped JSON wire bytes', as
   const attackerValue = '</script><img src=x onerror=alert(1)><&>';
   const previewPath = '/tmp/jobs/task-xss/.propr/previews/private.png';
   const redisClient = { get: async () => JSON.stringify({
-    history: [{
-      state: 'processing',
-      metadata: { nested: { attackerValue, symbols: '<&>', previewPath } },
-    }],
+    history: [{ state: 'processing', metadata: { nested: { attackerValue, symbols: '<&>', previewPath } } }],
     issueRef: { repoOwner: 'acme', repoName: 'repo', number: 2288, title: attackerValue },
   }) } as unknown as RedisClientType;
   const routes = createTaskHistoryRoutes({ db: database, redisClient, taskQueue: {} as never });
@@ -268,9 +243,7 @@ test('task history preserves its boolean ultrafix flag for legacy and numbered c
       { task_id: 'numbered', state: 'completed', timestamp: '2026-09-29T00:00:00.000Z', metadata: JSON.stringify({ ultrafixCycle: 2 }) },
       { task_id: 'invalid', state: 'completed', timestamp: '2026-09-29T00:00:00.000Z', metadata: JSON.stringify({ ultrafixCycle: 0 }) },
     ]);
-    const routes = createTaskHistoryRoutes({
-      db: database, redisClient: { get: async () => null } as unknown as RedisClientType, taskQueue: {} as never,
-    });
+    const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
 
     for (const taskId of ['legacy', 'numbered']) {
       const recorder = responseRecorder();
@@ -310,7 +283,7 @@ test('task history returns run-scoped preview media and omits it for runs withou
       { task_id: 'review-run', state: 'completed', timestamp: '2026-09-16T00:00:00.000Z', metadata: JSON.stringify({ githubComment: { body: 'No changes' } }) },
     ]);
     const routes = createTaskHistoryRoutes({
-      db: database, redisClient: { get: async () => null } as unknown as RedisClientType, taskQueue: {} as never,
+      db: database, redisClient: nullRedis, taskQueue: {} as never,
       previewReader: previewReader as never,
     });
     const fix = responseRecorder();
@@ -342,7 +315,7 @@ test('task detail reports the automatic-replacement attempt lineage', async () =
       { task_id: 'attempt-2', state: 'processing', timestamp: '2026-10-06T09:01:00.000Z', reason: 'started' },
       { task_id: 'unrelated', state: 'completed', timestamp: '2026-10-06T09:01:00.000Z', reason: 'done' },
     ]);
-    const routes = createTaskHistoryRoutes({ db: database, redisClient: { get: async () => null } as unknown as RedisClientType, taskQueue: {} as never });
+    const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
     const detail = async (taskId: string) => {
       const recorder = responseRecorder();
       await routes.getTaskHistory({ params: { taskId } } as unknown as FlatRequest, recorder.response);
@@ -410,7 +383,7 @@ test('extension task-history API retains accounting and catalog decisions withou
   await extensionGatewayCall(store, token, 'docs', { jsonrpc: '2.0', id: 1, method: 'ping' }, async () => ({ jsonrpc: '2.0', id: 1, result: {} }));
   await store.recordGatewayNetwork(token, '10.43.21.9', false);
   await store.retainGatewayTelemetry(token); await database('extension_run_grants').delete();
-  const routes = createTaskHistoryRoutes({ db: database, redisClient: { get: async () => null } as unknown as RedisClientType, taskQueue: {} as never });
+  const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
   const recorder = responseRecorder();
   await routes.getTaskHistory({ params: { taskId: 'catalog-accounting' } } as unknown as FlatRequest, recorder.response);
   const body = recorder.body() as { history: Array<{ metadata: Record<string, unknown> }> };
