@@ -106,6 +106,9 @@ test('the Coding Agents endpoint only refuses portable existing config that cann
   const runtimes = await get({ PROPR_CONTAINERIZED: '1' });
   assert.match(runtimes.find(runtime => runtime.runtime === 'sprites')?.existingConfigRefusals?.opencode ?? '', /Sprites.*managed OpenCode login/);
   assert.match(runtimes.find(runtime => runtime.runtime === 'fly-machines')?.existingConfigRefusals?.claude ?? '', /Fly Machines.*managed Claude login/);
+  const vibe = runtimes.find(runtime => runtime.runtime === 'sprites')?.existingConfigRefusals?.vibe ?? '';
+  assert.match(vibe, /Sprites.*Mistral API key.*directory the worker can read/);
+  assert.doesNotMatch(vibe, /managed .*login|HOST_VIBE_DIR/);
   assert.equal(runtimes.find(runtime => runtime.runtime === 'docker')?.existingConfigRefusals, undefined);
   const mapped = await get({ PROPR_CONTAINERIZED: '1', HOST_OPENCODE_XDG_DIR: '/fixture/worker-mapping' });
   assert.equal(mapped.find(runtime => runtime.runtime === 'sprites')?.existingConfigRefusals?.opencode, undefined);

@@ -684,6 +684,8 @@ export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNe
 export { getConfigWithClient, saveConfig } from './config/configStore.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
+export { resolveVibeExecutionConfigPath } from './config/agentConfigPaths.js';
+
 // Agent version management
 export * from './agents/version/index.js';
 export { effectiveAgentBaseImage } from './agents/managedAgentPin.js';

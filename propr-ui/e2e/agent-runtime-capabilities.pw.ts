@@ -345,3 +345,47 @@ test('Sprites shows an unmapped OpenCode agent as unavailable and can switch it 
   await expect(page.getByRole('dialog', { name: 'Log in to opencode' })).toBeVisible();
   expect(savedPath).toBe(getManagedAgentConfigPath(openCode.id, 'opencode'));
 });
+
+const vibeConfigHelp = 'ProPR cannot access the default Vibe config from the worker on Sprites. If a Mistral API key is not already configured, add one in the agent settings or choose a Vibe config directory the worker can read.';
+
+test('Sprites Vibe Add and Edit offer an API key or worker config, never managed login', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installSettingsFixture(page);
+  await runtimeFixture(page, { ...sprites, existingConfigRefusals: { vibe: vibeConfigHelp } });
+  const vibe = {
+    ...agent, id: 'existing-vibe', type: 'vibe', alias: 'vibe',
+    configPath: AGENT_DEFAULTS.vibe.configPath, supportedModels: AGENT_DEFAULTS.vibe.defaultModels,
+    defaultModel: AGENT_DEFAULTS.vibe.defaultModels[0],
+  };
+  let saved: { configPath: string; envVars?: Record<string, string> } | undefined;
+  await page.route('**/api/config/agents', route => {
+    if (route.request().method() === 'POST') saved = route.request().postDataJSON().agents.at(-1);
+    return route.fulfill({ json: { agents: [vibe] } });
+  });
+  await page.route('**/api/config/synthetic-agents', route => route.fulfill({ json: { synthetic_agents: [] } }));
+  await page.route('**/api/agents/existing-vibe/health**', route => route.fulfill({ json: {
+    agentId: vibe.id, status: 'error', errorCode: 'auth_required', error: vibeConfigHelp,
+  } }));
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions for vibe' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
+  const edit = page.getByRole('dialog', { name: 'Edit agent' });
+  await expect(edit.getByText(vibeConfigHelp)).toBeVisible();
+  await expect(edit.getByRole('button', { name: /managed login|save & log in/i })).toHaveCount(0);
+  await expect(edit.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+  await edit.getByLabel('Config path').fill('/fixture/mapped-vibe');
+  await expect(edit.getByText(vibeConfigHelp)).toHaveCount(0);
+  await edit.getByRole('button', { name: 'Close agent configuration' }).click();
+
+  await page.getByRole('button', { name: '+ Add', exact: true }).click();
+  const add = page.getByRole('dialog', { name: 'Add new agent' });
+  await add.getByRole('button', { name: 'vibe', exact: true }).click();
+  await expect(add.getByText(vibeConfigHelp)).toBeVisible();
+  await expect(add.getByRole('button', { name: /log in/i })).toHaveCount(0);
+  await add.getByLabel('ID / Alias').fill('vibe-key-test');
+  await add.getByLabel('Mistral API Key').fill('synthetic-browser-key');
+  await add.getByRole('button', { name: 'Add Agent', exact: true }).click();
+  await expect.poll(() => saved?.configPath).toBe(AGENT_DEFAULTS.vibe.configPath);
+  expect(saved?.envVars?.MISTRAL_API_KEY).toBe('synthetic-browser-key');
+});

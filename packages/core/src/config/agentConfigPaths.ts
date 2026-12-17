@@ -190,7 +190,11 @@ function unavailableRemoteDefaultConfig(configPath: string, runtime: string): st
     const provider = defaultConfigPathProvider(configPath);
     if (!provider) return undefined;
     const name = PROVIDER_NAMES[provider];
-    return `ProPR cannot access the default ${name} config from the worker on ${runtimeLabel(runtime)}. Use a ProPR-managed ${name} login.`;
+    const reason = `ProPR cannot access the default ${name} config from the worker on ${runtimeLabel(runtime)}.`;
+    const remedy = provider === 'vibe'
+        ? 'If a Mistral API key is not already configured, add one in the agent settings or choose a Vibe config directory the worker can read.'
+        : `Use a ProPR-managed ${name} login.`;
+    return `${reason} ${remedy}`;
 }
 
 /** No credential files are read: the launcher's portable path either resolves or it does not. */
@@ -221,6 +225,15 @@ export function resolveAgentLaunchConfigPath(
         }
         throw error;
     }
+}
+
+/** Vibe health and launch read the same optional store; API-key fallback does not require this path. */
+export function resolveVibeExecutionConfigPath(
+    config: { configPath: string; runtime?: string }, environment: ConfigPathEnvironment = process.env,
+): string {
+    return resolveAgentLaunchConfigPath(
+        { ...config, type: 'vibe' }, environment.VIBE_CONFIG_PATH || config.configPath || DEFAULT_CONFIG_PATHS.vibe, environment,
+    );
 }
 
 /** Only infer a sibling data store for OpenCode's standard config layout. */

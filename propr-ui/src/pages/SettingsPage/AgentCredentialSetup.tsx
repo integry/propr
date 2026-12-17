@@ -23,8 +23,8 @@ function setupVisibility(isEditing: boolean, supportsLogin: boolean, setup: Cred
     showConfigPath: !supportsLogin || setup === 'existing' };
 }
 
-function ExistingConfigRepair({ isEditing, type, configPath, existingConfigRefusal, onCredentialSetupChange }: AgentCredentialSetupProps) {
-  if (!isEditing || configPath.trim() !== AGENT_DEFAULTS[type].configPath || !existingConfigRefusal) return null;
+function ExistingConfigHelp({ isEditing, type, configPath, existingConfigRefusal, onCredentialSetupChange }: AgentCredentialSetupProps) {
+  if ((!isEditing && type !== 'vibe') || configPath.trim() !== AGENT_DEFAULTS[type].configPath || !existingConfigRefusal) return null;
   return <div className="mt-1 space-y-1 text-xs text-slate-600">
     <p>{existingConfigRefusal}</p>
     {isAgentLoginSupported(type) && <button type="button" className="font-medium text-primary-700 underline"
@@ -100,7 +100,7 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = (props) => {
             }`}
           />
           {configPathError && <p className="mt-1 text-xs text-red-600">{configPathError}</p>}
-          <ExistingConfigRepair {...props} />
+          <ExistingConfigHelp {...props} />
           {!isEditing && credentialSetup === 'existing' && (
             <p className="mt-1 text-xs text-gray-500">
               {type === 'pi'
