@@ -309,7 +309,8 @@ destroy idle ones to roll them over.
 
 An attached standalone remote execution with unconfirmed removal can be isolated
 in the same admission generation. Permanent revocation quarantines it instead. A
-transient disconnect permits confirmed cleanup after reconnect; a revocation does not. The enrolled runner cannot take
+transient disconnect permits confirmed cleanup after reconnect when an acquire needs the
+slot. Permanent revocation does not reopen that channel. The enrolled runner cannot take
 new work, but healthy runners may use spare capacity. The execution still
 counts against the instance limit, its agent alias and its runner. If it fills an
 applicable limit (for example one charged execution on an instance with limit

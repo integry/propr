@@ -733,7 +733,7 @@ test('an already recovering revoked remote holder stays charged but healthy capa
     const [[token, raw]] = Object.entries(await redis.hgetall(key));
     await redis.hset(key, token, JSON.stringify({ ...JSON.parse(raw), deadline: 0 }));
     const runners = (id: string) => id.startsWith('dead-') ? remote.hooks : undefined;
-    await assert.rejects(admitRemote({ id: 'healthy' }, alternate.hooks, { config, runners }), /offline synthetic fixture/);
+    await assert.rejects(admitRemote({ id: 'healthy' }, alternate.hooks, { config, agentAlias: 'other', runners }), /offline synthetic fixture/);
     await fenceAgentRunnerHolders('dead-machine', { enrolled: true, client: redis, config });
     assert.equal(JSON.parse((await redis.hget(key, token))!).revokedIdentity, 'remote:dead-machine');
 
@@ -769,7 +769,13 @@ test('a live owner lease estimate cannot release before revocation, and confirme
     const run = (await admitRemote({ id: 'disconnected' }, remote.hooks, { config }))!;
     await run.attach('synthetic-still-running');
     remote.alive.add('synthetic-still-running');
-    remote.block(new Error('offline synthetic fixture'));
+    let attempted = 0;
+    let unreachable = true;
+    const remoteHooks = { ...remote.hooks, remove: async (handle: string) => {
+        attempted++;
+        if (unreachable) throw new Error('offline synthetic fixture');
+        await remote.hooks.remove(handle);
+    } };
     const [key] = agentAdmissionKeys(config.instance);
     // DB revocation (if any) has not yet reached Redis. The attached physical
     // charge must survive this ordinary lease completion regardless.
@@ -777,15 +783,22 @@ test('a live owner lease estimate cannot release before revocation, and confirme
     const retained = JSON.parse((await redis.hget(key, run.token))!);
     assert.equal(retained.unconfirmedIdentity, 'remote:disconnected');
     assert.equal(retained.revokedIdentity, undefined);
-    const runners = (id: string) => id === 'disconnected' ? remote.hooks : undefined;
+    const runners = (id: string) => id === 'disconnected' ? remoteHooks : undefined;
     const healthy = (await admitRemote({ id: 'healthy-peer' }, other.hooks, { config, runners }))!;
+    assert.equal(attempted, 0, 'work with healthy spare capacity is never queued behind an offline RPC');
     assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
     assert.ok(remote.alive.has('synthetic-still-running'), 'an unreachable runner is not physically cleaned up by an estimate');
-    await healthy.finish();
-    remote.block();
-    const afterReconnect = (await admitRemote({ id: 'healthy-peer' }, other.hooks, { config, runners }))!;
+
+    const needed = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-peer' }, other.hooks,
+        { config, runners, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await needed.reason, 'global_limit');
+    await until(async () => attempted > 0);
+    assert.ok(await redis.hget(key, run.token), 'a failed cleanup probe retains the charge');
+    unreachable = false;
+    const afterReconnect = await needed.admission as AgentExecutionHoldLike;
     assert.deepEqual(remote.removed, ['synthetic-still-running'], 'a confirmed remove can reclaim the transient hold');
     assert.equal(await redis.hget(key, run.token), null);
+    await healthy.finish();
     await afterReconnect.finish();
 });
 

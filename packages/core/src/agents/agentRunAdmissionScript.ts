@@ -200,6 +200,7 @@ if op == 'runner' then
   return 1
 end
 if op == 'expired' then
+  local filter = ARGV[5] or ''
   local config = redis.call('GET', KEYS[2])
   if config and config ~= ARGV[4] then
     local old, next = cjson.decode(config), cjson.decode(ARGV[4])
@@ -221,6 +222,7 @@ if op == 'expired' then
     config = ARGV[4]
   end
   if not config and redis.call('HLEN', KEYS[1]) > 0 then return redis.error_reply('Agent admission configuration missing; drain before recovery') end
+  local generation = config and (cjson.decode(config).generation or 0)
   local list = records()
   local parents, fenced = {}, {}
   for _,e in ipairs(list) do if e[2].parent then parents[e[2].parent] = true end end
@@ -242,9 +244,11 @@ if op == 'expired' then
       local r = e[2]
       r.state = 'recovering'
       redis.call('HSET', KEYS[1], e[1], cjson.encode(r))
-      local target = last
-      if r.parent then target = first end
-      table.insert(target, e[1]); table.insert(target, r.id or ''); table.insert(target, r.runner or '')
+      local isolated = isolatedIdentity(r, generation)
+      if filter == '' or (filter == 'hard' and not isolated) or (filter == 'isolated' and isolated) then
+        local target = r.parent and first or last
+        table.insert(target, e[1]); table.insert(target, r.id or ''); table.insert(target, r.runner or '')
+      end
     end
   end
   for _,v in ipairs(last) do table.insert(first, v) end
