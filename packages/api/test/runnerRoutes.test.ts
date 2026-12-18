@@ -116,6 +116,7 @@ describe('runner routes', () => {
             'POST /api/admin/runners',
             'POST /api/admin/runners/:runnerId/enrolment-token',
             'POST /api/admin/runners/:runnerId/revoke',
+            'POST /api/admin/runners/:runnerId/release-runs',
             'DELETE /api/admin/runners/:runnerId',
         ]);
         // Reading the runners is an instance setting; every change is runner administration.
