@@ -1,6 +1,5 @@
 import type { Logger } from 'pino';
-import { AgentRegistry, SyntheticAgent, type Agent, type StoredAgentDefinition } from '@propr/core';
-import { DOT_AUTOMATION_REFUSAL, syntheticModelMayRouteToDot } from '@propr/shared';
+import { AgentRegistry, SyntheticAgent, UnsupportedDotInvocationError, type Agent, type AgentTaskOptions, type StoredAgentDefinition } from '@propr/core';
 import { resolveDefaultAgentAndModel } from '../prCommentAgentUtils.js';
 
 export interface ResolvedAgentRunAgent {
@@ -9,6 +8,8 @@ export interface ResolvedAgentRunAgent {
     model: string | undefined;
     /** The agent's own runtime setting, so its MCP grant is planned for the runtime that will run it. */
     runtime?: string;
+    /** A synthetic facade can route against a newer registry by the time it launches. */
+    recheckAutomationPolicy?: () => Promise<void>;
 }
 
 function runtimeOf(agent: Agent): { runtime?: string } {
@@ -16,11 +17,33 @@ function runtimeOf(agent: Agent): { runtime?: string } {
     return runtime ? { runtime } : {};
 }
 
-function requireAutomationAgent(registry: AgentRegistry, agent: Agent, model?: string) {
-    // Recheck the live route as it may have changed since validation/admission.
-    if (agent.config.type === 'dot' || (agent instanceof SyntheticAgent && syntheticModelMayRouteToDot(
-        agent.syntheticConfig, model, alias => registry.getAgentByAlias(alias)?.config,
-    ))) throw new Error(DOT_AUTOMATION_REFUSAL);
+async function automationRoute(agent: Agent, alias: string, model?: string): Promise<ResolvedAgentRunAgent> {
+    if (agent.config.type === 'dot') throw new UnsupportedDotInvocationError('automation');
+    const recheckAutomationPolicy = agent instanceof SyntheticAgent ? () => agent.assertDotInvocationSupported(model, 'automation') : undefined;
+    await recheckAutomationPolicy?.();
+    return { agent, alias, model, ...runtimeOf(agent), ...(recheckAutomationPolicy ? { recheckAutomationPolicy } : {}) };
+}
+
+export function executeAgentRunTask(agent: ResolvedAgentRunAgent['agent'], options: AgentTaskOptions) {
+    return agent instanceof SyntheticAgent ? agent.executeTask(options, 'automation') : agent.executeTask(options);
+}
+
+type AutomationAgentPreflight = {
+    resolved?: ResolvedAgentRunAgent;
+    policyRefusal?: UnsupportedDotInvocationError;
+};
+
+/** Only policy refusal is final before the claim; transient resolution failures still retry after claim. */
+export async function resolveAgentRunPreflight(
+    definition: StoredAgentDefinition,
+    log: Logger,
+    resolve: typeof defaultResolveAgent,
+): Promise<AutomationAgentPreflight> {
+    try {
+        return { resolved: await resolve(definition, log) };
+    } catch (error) {
+        return error instanceof UnsupportedDotInvocationError ? { policyRefusal: error } : {};
+    }
 }
 
 /** The definition's agent, or the configured default agent when it names none. */
@@ -31,13 +54,11 @@ export async function defaultResolveAgent(definition: StoredAgentDefinition, log
         const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, log);
         const agent = registry.getAgentByAlias(resolvedAlias);
         if (!agent) throw new Error(`Configured default agent not found: ${resolvedAlias}`);
-        requireAutomationAgent(registry, agent, resolvedModel);
-        return { agent, alias: resolvedAlias, model: resolvedModel, ...runtimeOf(agent) };
+        return automationRoute(agent, resolvedAlias, resolvedModel);
     }
     const agent = registry.getAgentByAlias(definition.agentAlias);
     if (!agent) throw new Error(`Agent not found: ${definition.agentAlias}`);
     const model = definition.modelName ?? agent.config.defaultModel ?? undefined;
-    requireAutomationAgent(registry, agent, model);
-    return { agent, alias: definition.agentAlias, model, ...runtimeOf(agent) };
+    return automationRoute(agent, definition.agentAlias, model);
 }
 

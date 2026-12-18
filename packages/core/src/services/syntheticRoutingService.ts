@@ -1,14 +1,14 @@
 import { antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
-import type { SyntheticAgentConfig, SyntheticModelConfig, SyntheticModelMember } from '@propr/shared';
+import { syntheticModelMayRouteToDot, type SyntheticAgentConfig, type SyntheticModelConfig, type SyntheticModelMember } from '@propr/shared';
 import { db } from '../db/connection.js';
 import { getModelHardLimit } from '../config/modelLimits.js';
 import { loadSyntheticAgents } from '../config/configManager.js';
 import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../agents/types.js';
 import logger from '../utils/logger.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
-import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
+import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type RestrictedDotInvocation, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
@@ -74,12 +74,13 @@ export class SyntheticRoutingSession {
   public readonly requestedAgentAlias: string;
   public readonly requestedModel: string;
   public readonly callId: string;
+  readonly rejectDotFor?: RestrictedDotInvocation;
   private _requiredTokens: number;
 
   constructor(
     private readonly service: SyntheticRoutingService,
     options: Required<Pick<BeginSyntheticRoutingOptions, 'requestedAgentAlias' | 'requestedModel' | 'requiredTokens' | 'callId'>>
-      & Pick<BeginSyntheticRoutingOptions, 'physicalAgentEligibility' | 'pinnedMemberId' | 'deferOnCapacity'>,
+      & Pick<BeginSyntheticRoutingOptions, 'physicalAgentEligibility' | 'pinnedMemberId' | 'deferOnCapacity' | 'rejectDotFor'>,
   ) {
     [this.pinnedMemberId, this.deferOnCapacity] = [options.pinnedMemberId, options.deferOnCapacity ?? false];
     this.requestedAgentAlias = options.requestedAgentAlias;
@@ -87,6 +88,7 @@ export class SyntheticRoutingSession {
     this._requiredTokens = options.requiredTokens;
     this.callId = options.callId;
     this.physicalAgentEligibility = options.physicalAgentEligibility;
+    this.rejectDotFor = options.rejectDotFor;
   }
 
   get requiredTokens(): number {
@@ -135,6 +137,7 @@ export class SyntheticRoutingSession {
       requestedModel: this.requestedModel,
       requiredTokens: this.requiredTokens,
       physicalAgentEligibility: this.physicalAgentEligibility,
+      rejectDotFor: this.rejectDotFor,
     });
   }
 
@@ -245,6 +248,7 @@ export class SyntheticRoutingService {
       requiredTokens,
       callId: options.callId || randomUUID(),
       physicalAgentEligibility: options.physicalAgentEligibility,
+      rejectDotFor: options.rejectDotFor,
       pinnedMemberId: options.pinnedMemberId,
       deferOnCapacity: options.deferOnCapacity,
     });
@@ -266,6 +270,20 @@ export class SyntheticRoutingService {
     return { agent, model };
   }
 
+  private assertDotPolicy(alias: string, route: { agent: SyntheticAgentConfig; model: SyntheticModelConfig } | null, invocation?: RestrictedDotInvocation): void {
+    if (!invocation) return;
+    const usesDot = route
+      ? syntheticModelMayRouteToDot(route.agent, route.model.id, memberAlias => this.getDirectAgent(memberAlias)?.config)
+      : this.getDirectAgent(alias)?.config.type === 'dot';
+    if (usesDot) throw new UnsupportedDotInvocationError(invocation);
+  }
+
+  /** Side-effect-free admission: use the same config source and member resolution as live selection. */
+  async assertDotInvocationSupported(alias: string, requestedModel: string | undefined, invocation: RestrictedDotInvocation): Promise<void> {
+    const route = await this.loadSyntheticModel(alias, requestedModel ?? '', randomUUID());
+    this.assertDotPolicy(alias, route, invocation);
+  }
+
   private async inspectMember(
     member: SyntheticModelMember,
     session: SyntheticRoutingSession,
@@ -281,6 +299,7 @@ export class SyntheticRoutingService {
     if (!agent || !agent.config.enabled) return reject('direct agent unavailable or disabled');
     if (!session.isPhysicalAgentEligible(agent)) return reject('physical agent is ineligible for this routing session');
     if (!antigravitySupportedModel(agent.config, member.model)) return reject('model is not supported by the direct agent');
+    if (session.rejectDotFor && agent.config.type === 'dot') throw new UnsupportedDotInvocationError(session.rejectDotFor);
     const hardLimit = getModelHardLimit(`${member.directAgentAlias}:${member.model}`);
     if (session.requiredTokens > hardLimit) return reject(`context window ${hardLimit} is below required ${session.requiredTokens} tokens`);
 
@@ -294,6 +313,7 @@ export class SyntheticRoutingService {
 
   async assertSubscriptionUsageAvailable(session: SyntheticRoutingSession): Promise<void> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
+    this.assertDotPolicy(session.requestedAgentAlias, synthetic, session.rejectDotFor);
     if (!synthetic?.agent.enabled || !synthetic.model.enabled || !synthetic.model.members.some(member => member.enabled && member.usageLimits)) return;
     assertSubscriptionTelemetryReady(await Promise.all(synthetic.model.members.map(async member => (await this.inspectMember(member, session, 'brief')).diagnostic)));
   }
@@ -311,9 +331,12 @@ export class SyntheticRoutingService {
 
   async select(session: SyntheticRoutingSession): Promise<SyntheticPhysicalSelection> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
+    // Check the exact live snapshot used here, before telemetry, capacity, history, or fallback.
+    this.assertDotPolicy(session.requestedAgentAlias, synthetic, session.rejectDotFor);
     if (!synthetic) {
       const agent = this.getDirectAgent(session.requestedAgentAlias);
       if (!agent) throw new Error(`Agent not found: ${session.requestedAgentAlias}`);
+      if (session.rejectDotFor && agent.config.type === 'dot') throw new UnsupportedDotInvocationError(session.rejectDotFor);
       if (!session.isPhysicalAgentEligible(agent)) {
         throw new Error(`Physical agent '${session.requestedAgentAlias}' is ineligible for this routing session`);
       }

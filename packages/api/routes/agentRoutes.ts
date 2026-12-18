@@ -18,7 +18,7 @@ import {
   type AgentRegistry,
   SyntheticAgent,
 } from '@propr/core';
-import { AGENT_DEFAULTS, DOT_PLAYGROUND_REFUSAL, isManagedAgentConfigPath, syntheticModelMayRouteToDot } from '@propr/shared';
+import { AGENT_DEFAULTS, DOT_PLAYGROUND_REFUSAL, isManagedAgentConfigPath } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
 import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
@@ -187,9 +187,7 @@ async function executeChatQuery(
     };
   }
 
-  if (agent.config.type === 'dot' || (agent instanceof SyntheticAgent && syntheticModelMayRouteToDot(
-    agent.syntheticConfig, query.model, alias => registry.getAgentByAlias(alias)?.config,
-  ))) {
+  if (agent.config.type === 'dot') {
     return {
       agentId: requestedAgentId,
       ...(query.syntheticConfigId ? { syntheticConfigId: query.syntheticConfigId } : {}),
@@ -202,7 +200,7 @@ async function executeChatQuery(
 
   const start = Date.now();
   const routingSession = agent instanceof SyntheticAgent
-    ? agent.beginRoutingSession(query.model)
+    ? agent.beginRoutingSession(query.model, 'playground')
     : undefined;
 
   try {

@@ -18,9 +18,15 @@ const poolConfig: SyntheticAgentConfig = {
     { id: '00000000-0000-4000-8000-000000000003', directAgentAlias: 'worker-dot', model: 'dot-gpt-6.3-astra', enabled: true, priority: 0 },
   ] }],
 };
-const beginSynthetic = mock.fn(() => assert.fail('A pool containing Dot must not start a repository-free invocation'));
-const pool = new actualCore.SyntheticAgent(poolConfig, { begin: beginSynthetic } as unknown as
-  ConstructorParameters<typeof actualCore.SyntheticAgent>[1]);
+// The facade was registered before Dot joined its pool; selection fetches the newer configuration.
+const stalePool = { ...poolConfig, models: poolConfig.models.map(model => ({ ...model, members: model.members.slice(0, 1) })) };
+const checkCapacity = mock.fn(async () => assert.fail('a refused route must not check capacity'));
+const pool = new actualCore.SyntheticAgent(stalePool, new actualCore.SyntheticRoutingService({
+  loadSyntheticConfigs: async () => [poolConfig],
+  getDirectAgent: alias => [dot, claude].find(agent => agent.config.alias === alias) as
+    ReturnType<ConstructorParameters<typeof actualCore.SyntheticRoutingService>[0]['getDirectAgent']>,
+  aliasCapacity: checkCapacity,
+}));
 const loadAgents = mock.fn(async () => assert.fail('These fixture agents are already registered'));
 const registry = {
   ensureInitialized: async () => {},
@@ -50,12 +56,12 @@ test('Playground refuses Dot and Dot pools without invoking or rerouting, while 
 
   assert.equal(res.statusCode, 200);
   const { results } = res.body as { results: Array<Record<string, unknown>> };
-  assert.deepEqual(results.slice(0, 2), [
-    { agentId: 'dot-id', model: 'dot-gpt-6.3-astra', agentAlias: 'worker-dot', error: DOT_PLAYGROUND_REFUSAL, durationMs: 0 },
-    { agentId: poolConfig.id, syntheticConfigId: poolConfig.id, model: 'mixed', agentAlias: 'pool', error: DOT_PLAYGROUND_REFUSAL, durationMs: 0 },
+  assert.deepEqual(results.slice(0, 2).map(({ durationMs: _duration, ...result }) => result), [
+    { agentId: 'dot-id', model: 'dot-gpt-6.3-astra', agentAlias: 'worker-dot', error: DOT_PLAYGROUND_REFUSAL },
+    { agentId: poolConfig.id, syntheticConfigId: poolConfig.id, model: 'mixed', agentAlias: 'pool', error: DOT_PLAYGROUND_REFUSAL },
   ]);
   assert.equal(results[2].response, 'local');
   assert.equal(analyzeDot.mock.callCount(), 0);
-  assert.equal(beginSynthetic.mock.callCount(), 0);
+  assert.equal(checkCapacity.mock.callCount(), 0);
   assert.equal(analyzeClaude.mock.callCount(), 1);
 });
