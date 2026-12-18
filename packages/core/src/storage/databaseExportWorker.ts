@@ -35,6 +35,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const SQLite = require(d.sqliteModule);
+// better-sqlite3 loads its native addon on first open. Load it now, then report: the parent must not
+// terminate this worker while the addon is initialising.
+new SQLite(':memory:').close();
+parentPort.postMessage({ loaded: true });
 (async () => {
   let source, copy;
   try {

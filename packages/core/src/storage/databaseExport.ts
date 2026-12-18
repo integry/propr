@@ -36,7 +36,7 @@ function exportRequest(args: ExportOperationArgs): ExportRequest {
   const [instanceId, generation, operationId, actor, authorize] = args;
   return { instanceId, generation, operationId, actor, authorize };
 }
-interface ExportJob { token: string; actor: string; status: DatabaseExportStatus; directory: string; worker?: Worker; disposed?: Promise<void>; removing?: Promise<void>; identity?: { dev: number; ino: number }; ancestry: Array<{ path: string; dev: number; ino: number }> }
+interface ExportJob { token: string; actor: string; status: DatabaseExportStatus; directory: string; worker?: Worker; stopWorker?: () => Promise<void>; disposed?: Promise<void>; removing?: Promise<void>; identity?: { dev: number; ino: number }; ancestry: Array<{ path: string; dev: number; ino: number }> }
 
 /** Private, bounded, process-generation-bound jobs. Never accepts a caller path. */
 export class DatabaseExports {
@@ -130,12 +130,20 @@ export class DatabaseExports {
         target: path.join(job.directory, 'database.sqlite'), maxBytes: MAX_BYTES,
       } });
       job.worker = worker;
+      // Terminating a worker while it is still initialising the native SQLite addon aborts the whole
+      // API process (Node 24: "FATAL ERROR: Error::New napi_get_last_error_info"). The worker reports
+      // once the addon has loaded; stopping waits for that report (or for the worker to have ended).
+      const loaded = new Promise<void>(resolve => {
+        worker.once('exit', () => resolve()); worker.once('error', () => resolve());
+        worker.on('message', value => { if (value?.loaded) resolve(); });
+      });
+      job.stopWorker = async () => { await loaded; await worker.terminate(); };
       const metadata = await new Promise<Partial<DatabaseExportStatus>>((resolve, reject) => {
         deadline = setTimeout(() => reject(new Error('Export timed out')), 60_000);
         revocation = setInterval(() => { void authorize().catch(reject); }, 250);
         worker.once('error', reject);
         worker.once('exit', () => reject(new Error('Export interrupted')));
-        worker.once('message', value => value.failed ? reject(new Error('Export failed')) : resolve(value));
+        worker.on('message', value => { if (value?.loaded) return; if (value.failed) reject(new Error('Export failed')); else resolve(value); });
       });
       await authorize();
       await assertRealDirectory(path.dirname(this.source));
@@ -147,11 +155,11 @@ export class DatabaseExports {
       Object.assign(job.status, metadata, { state: 'ready' });
     } catch {
       job.status.state = 'failed';
-      await job.worker?.terminate();
+      await job.stopWorker?.();
       await this.removeFiles(job);
     } finally {
       clearTimeout(deadline); clearInterval(revocation);
-      await job.worker?.terminate(); job.worker = undefined;
+      await job.stopWorker?.(); job.worker = undefined; job.stopWorker = undefined;
     }
   }
 
@@ -216,7 +224,7 @@ export class DatabaseExports {
   }
   private discard(job: ExportJob): Promise<void> {
     job.disposed ??= (async () => {
-      await job.worker?.terminate();
+      await job.stopWorker?.();
       await this.removeFiles(job);
       if (this.job === job) {
         const root = job.ancestry.find(item => item.path === path.resolve(this.root));
