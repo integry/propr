@@ -62,7 +62,7 @@ function ConnectionRow({ connection, help, helpUrl, actions, locked, webhookHost
       {help && <p className="text-slate-600 [overflow-wrap:anywhere]">{help}</p>}
       {helpUrl && <p className="text-xs"><ExternalLink href={helpUrl}>How to get it</ExternalLink></p>}
       {connection.type === 'oauth' ? (
-        <ExtensionOAuthConnection name={connection.label} status={{ state: connection.state }} redirectUri={actions.redirectUri}
+        <ExtensionOAuthConnection name={connection.label} status={{ state: connection.state }} scopeDetailsAvailable={false} redirectUri={actions.redirectUri}
           busy={actions.oauthBusy(connection.name)} onConnect={() => actions.onConnect(connection.name)} onDisconnect={() => actions.onDisconnect(connection.name)} />
       ) : <SecretField connection={connection} actions={actions} locked={locked} webhookHosts={webhookHosts} />}
     </li>

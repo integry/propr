@@ -15,9 +15,11 @@ export const NO_PUBLIC_URL = 'Set a public HTTPS URL for this instance (API_PUBL
  * Connection state of an OAuth server row and its Connect, Reconnect and
  * Disconnect actions. Connecting opens the provider's sign-in page in a new tab.
  */
-export function ExtensionOAuthConnection({ name, status, redirectUri, busy, onConnect, onDisconnect }: {
+export function ExtensionOAuthConnection({ name, status, redirectUri, busy, onConnect, onDisconnect, scopeDetailsAvailable = true }: {
   name: string;
   status?: ExtensionOAuthConnectionStatus;
+  /** False for callers that receive only aggregate connection state. */
+  scopeDetailsAvailable?: boolean;
   /** Null when the instance has no public base URL: Connect is unavailable. */
   redirectUri: string | null;
   busy: boolean;
@@ -28,6 +30,7 @@ export function ExtensionOAuthConnection({ name, status, redirectUri, busy, onCo
   const state = status?.state ?? 'not_connected';
   const shown = STATE_LABELS[state];
   const unavailable = !redirectUri;
+  const scopeText = !scopeDetailsAvailable ? 'not available in this view' : status?.scopes?.join(', ') || 'none reported';
   return (
     <div data-testid="extension-oauth-connection" data-state={state} className="mt-2 space-y-1 pl-7 text-xs">
       <p className="flex flex-wrap items-center gap-2">
@@ -38,7 +41,7 @@ export function ExtensionOAuthConnection({ name, status, redirectUri, busy, onCo
         )}
       </p>
       {state !== 'not_connected' && (
-        <p className="break-words text-slate-600">Granted scopes: {status?.scopes?.length ? status.scopes.join(', ') : 'none reported'}</p>
+        <p className="break-words text-slate-600">Granted scopes: {scopeText}</p>
       )}
       {state === 'not_connected' && <p className="text-amber-800">Runs skip this server until an administrator connects it.</p>}
       {state === 'needs_sign_in' && <p className="text-amber-800">The provider refused to refresh the connection. Runs skip this server until it is reconnected.</p>}

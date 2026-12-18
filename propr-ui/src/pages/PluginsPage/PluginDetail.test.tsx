@@ -115,6 +115,8 @@ describe('Plugin detail', () => {
     await act(async () => { window.dispatchEvent(new Event('focus')); });
     const connected = within(step('Connect')).getAllByTestId('plugin-connection')[0];
     expect(within(connected).getByTestId('extension-oauth-connection')).toHaveAttribute('data-state', 'connected');
+    expect(within(connected).getByText('Granted scopes: not available in this view')).toBeInTheDocument();
+    expect(within(connected).queryByText(/none reported/i)).not.toBeInTheDocument();
 
     vi.mocked(disconnectPluginOAuth).mockResolvedValue({ plugin: exampleAt('installed') });
     fireEvent.click(within(connected).getByRole('button', { name: 'Disconnect' }));
