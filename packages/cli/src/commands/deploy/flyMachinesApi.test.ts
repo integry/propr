@@ -70,6 +70,29 @@ test("secrets: names listed, values sent in one update", async () => {
   assert.equal(calls.length, 2, "empty update is skipped");
 });
 
+test("secret upload never follows redirects or reflects provider responses and transport errors", async () => {
+  const secret = "synthetic-token-never-print";
+  const values = { PROPR_SPRITES_TOKEN: secret };
+  const fetchImpl = (async (_url, init) => {
+    assert.equal(init?.redirect, "error");
+    assert.deepEqual(JSON.parse(String(init?.body)), { values });
+    return new Response("Rejected " + secret, { status: 422 });
+  }) as typeof fetch;
+  await assert.rejects(new FlyMachinesApi({ token: "fixture", fetchImpl }).setSecrets("a1", values), (error: unknown) => {
+    assert.ok(error instanceof FlyApiError);
+    assert.equal(error.status, 422);
+    assert.equal(error.body, "");
+    assert.equal(error.message.includes(secret), false);
+    return true;
+  });
+  const failedFetch = (async () => { throw new Error(secret); }) as typeof fetch;
+  await assert.rejects(new FlyMachinesApi({ token: "fixture", fetchImpl: failedFetch }).setSecrets("a1", values), (error: Error) => {
+    assert.equal(error.message, "Could not send app secrets to the Fly Machines API.");
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+});
+
 test("volume creation is encrypted and sized", async () => {
   const { fetchImpl, calls } = stubFetch([{ status: 200, body: { id: "vol_1", name: "propr_data", region: "iad", size_gb: 1 } }]);
   const api = new FlyMachinesApi({ token: "tok", fetchImpl });

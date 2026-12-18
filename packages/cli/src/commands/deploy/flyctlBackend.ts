@@ -177,7 +177,12 @@ export class FlyctlBackend {
   /** Stage secrets without restarting anything; the following deploy applies them. */
   setSecrets(app: string, values: Record<string, string>): void {
     if (Object.keys(values).length === 0) return;
-    check(this.run(["secrets", "import", "--app", app, "--stage"], { input: renderSecretsImport(values) }), "secrets import");
+    const input = renderSecretsImport(values);
+    let status: number | null;
+    // The subprocess can reflect credential input in stderr or stdout.
+    try { ({ status } = this.run(["secrets", "import", "--app", app, "--stage"], { input })); }
+    catch { status = null; }
+    if (status !== 0) throw new Error("flyctl secrets import failed. Check Fly authentication and permission to set app secrets.");
   }
 
   /**
