@@ -1,11 +1,14 @@
 /* eslint-disable max-lines */
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, afterEach, test } from 'node:test';
+import { after, afterEach, test, type TestContext } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Request, Response as ExpressResponse } from 'express';
 import type { Agent, AgentConfig } from '@propr/core';
+import { symbols } from 'pino';
 import type { RedisClientType } from 'redis';
 import {
   PROPR_API_COMPATIBILITY,
@@ -723,8 +726,29 @@ test('/api/status serves stale measurements while one bounded refresh runs', asy
   assert.equal((refreshed.body().agents as Array<{ status: string }>)[0]?.status, 'disconnected');
 });
 
-test('/api/status stops serving a stale measurement at the hard freshness bound', async () => {
+async function enableStatusTimers(t: TestContext): Promise<void> {
   configureStatusEnv();
+  // Pino unrefs its worker only after the startup flush. Mocking setTimeout
+  // during that flush can discard its retry on reset and keep the suite alive.
+  const { createCorrelatedLogger } = await import('@propr/core');
+  const stream = Reflect.get(createCorrelatedLogger('status-test'), symbols.streamSym);
+  if (stream.ready === false) await once(stream, 'ready');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+}
+
+// Drain the route's promise chain between ticks without depending on runner speed.
+async function assertStatusTimeout<T>(t: TestContext, request: Promise<T>, timeoutMs: number): Promise<T> {
+  const pending = Symbol('pending');
+  await nextTurn();
+  t.mock.timers.tick(timeoutMs - 1);
+  assert.equal(await Promise.race([request, nextTurn(pending)]), pending, 'status returned early');
+  t.mock.timers.tick(1);
+  assert.notEqual(await Promise.race([request, nextTurn(pending)]), pending, 'status missed its timeout');
+  return request;
+}
+
+test('/api/status stops serving a stale measurement at the hard freshness bound', async (t) => {
+  await enableStatusTimers(t);
   let currentTime = 1_000;
   let healthChecks = 0;
   const config = createAgentConfig();
@@ -748,25 +772,13 @@ test('/api/status stops serving a stale measurement at the hard freshness bound'
 
   await routes.getStatus({} as Request, createJsonResponse().response);
   currentTime += 6;
-  // The 40ms health timeout is a real timer, so a stalled runner can let the
-  // in-flight refresh finish before the hard-expired read starts. Measure the
-  // wait from when that refresh started: the read must not return before the
-  // refresh's health timeout, whichever side of the read the timeout fires on.
-  const refreshStartedAt = performance.now();
   await routes.getStatus({} as Request, createJsonResponse().response);
-  await new Promise<void>(resolve => setImmediate(resolve));
+  await nextTurn();
   currentTime += 25;
 
-  const startedAt = performance.now();
   const hardExpired = createJsonResponse();
-  await routes.getStatus({} as Request, hardExpired.response);
-  const finishedAt = performance.now();
-  const sinceRefreshMs = finishedAt - refreshStartedAt;
-  const elapsedMs = finishedAt - startedAt;
-
+  await assertStatusTimeout(t, routes.getStatus({} as Request, hardExpired.response), 40);
   assert.equal(healthChecks, 2, 'hard-expired readers should join the in-flight refresh');
-  assert.ok(sinceRefreshMs >= 10, `hard-expired read returned ${sinceRefreshMs.toFixed(1)}ms after the refresh started`);
-  assert.ok(elapsedMs < 200, `hard-expired read took ${elapsedMs.toFixed(1)}ms`);
   assert.equal((hardExpired.body().agents as Array<{ status: string }>)[0]?.status, 'disconnected');
 });
 
@@ -927,8 +939,8 @@ test('/api/status runs independent config, health, indexing, and warning work co
   assert.equal(response.status(), 200);
 });
 
-test('/api/status does not initialize the execution registry and bounds failing probes', async () => {
-  configureStatusEnv();
+test('/api/status does not initialize the execution registry and bounds failing probes', async (t) => {
+  await enableStatusTimers(t);
   let registryInitializations = 0;
   const config = createAgentConfig();
   const routes = await createRoutes({
@@ -945,18 +957,15 @@ test('/api/status does not initialize the execution registry and bounds failing 
     agentHealthTimeoutMs: 25,
   });
 
-  const startedAt = performance.now();
   const response = createJsonResponse();
-  await routes.getStatus({} as Request, response.response);
-  const elapsedMs = performance.now() - startedAt;
+  await assertStatusTimeout(t, routes.getStatus({} as Request, response.response), 25);
 
   assert.equal(registryInitializations, 0);
-  assert.ok(elapsedMs >= 10 && elapsedMs < 200, `bounded probe took ${elapsedMs.toFixed(1)}ms`);
   assert.equal((response.body().agents as Array<{ status: string }>)[0]?.status, 'disconnected');
 });
 
-test('/api/status bounds an unavailable configuration read and reports unknown applicability', async () => {
-  configureStatusEnv();
+test('/api/status bounds an unavailable configuration read and reports unknown applicability', async (t) => {
+  await enableStatusTimers(t);
   const routes = await createRoutes({
     redisClient: createRedisClient() as never,
     loadAgents: async () => new Promise<AgentConfig[]>(() => undefined),
@@ -968,12 +977,9 @@ test('/api/status bounds an unavailable configuration read and reports unknown a
     statusDependencyTimeoutMs: 25,
   });
 
-  const startedAt = performance.now();
   const response = createJsonResponse();
-  await routes.getStatus({} as Request, response.response);
-  const elapsedMs = performance.now() - startedAt;
+  await assertStatusTimeout(t, routes.getStatus({} as Request, response.response), 25);
 
-  assert.ok(elapsedMs >= 10 && elapsedMs < 200, `bounded config read took ${elapsedMs.toFixed(1)}ms`);
   assert.deepEqual(response.body().agents, []);
   assert.equal(response.body().claudeAuth, 'unknown');
 });
@@ -1498,22 +1504,25 @@ test('/api/status maps indexing queue states', async () => {
   }
 });
 
-test('/api/status preserves confirmed indexing failures when outcome metadata stalls', async () => {
+test('/api/status preserves confirmed indexing failures when outcome metadata stalls', async (t) => {
+  await enableStatusTimers(t);
   for (const stalled of ['failed', 'completed'] as const) {
-    const startedAt = performance.now();
-    const body = await readStatus({
+    const lookup = Promise.withResolvers<void>();
+    const request = readStatus({
       getIndexingQueue: async () => ({
         getJobCounts: async () => ({ active: 0, waiting: 0, delayed: 0, failed: 1 }),
-        getJobs: async (statuses: string[]) => (statuses.includes(stalled)
-          ? new Promise<Array<{ finishedOn?: number }>>(() => undefined)
-          : []),
+        getJobs: async (statuses: string[]) => {
+          if (!statuses.includes(stalled)) return [];
+          lookup.resolve();
+          return new Promise<Array<{ finishedOn?: number }>>(() => undefined);
+        },
       }),
       statusDependencyTimeoutMs: 25,
     });
-    const elapsedMs = performance.now() - startedAt;
+    await lookup.promise;
+    const body = await assertStatusTimeout(t, request, 25);
 
     assert.equal(body.indexing, 'failed', `stalled ${stalled} lookup`);
-    assert.ok(elapsedMs >= 10 && elapsedMs < 200, `bounded indexing read took ${elapsedMs.toFixed(1)}ms`);
   }
 });
 

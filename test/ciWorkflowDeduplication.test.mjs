@@ -146,6 +146,28 @@ describe('assertions the build check must keep', () => {
         assert.match(buildCheck, /--entrypoint shellcheck/);
     });
 
+    test('the tool-image lint fallback still uses checksum-verified tools as non-root', () => {
+        const fallback = buildCheckCommands.slice(
+            buildCheckCommands.indexOf('Using pinned GitHub releases'),
+            buildCheckCommands.indexOf('echo "ACTIONLINT_IMAGE=$ACTIONLINT_IMAGE"'),
+        );
+        for (const archive of ['actionlint.tar.gz', 'shellcheck.tar.xz']) {
+            const checksum = fallback.split('\n').find(line => line.includes(archive) && line.includes('sha256sum -c -'));
+            const extract = fallback.indexOf(`f ${archive} -C bin`);
+            assert.match(checksum ?? '', /'[a-f0-9]{64}  /);
+            assert.ok(extract > fallback.indexOf(checksum), `${archive} must be verified before extraction`);
+        }
+        assert.match(fallback, /mkdir -m 0755 bin/);
+        assert.match(fallback, /chmod 0755 bin\/actionlint bin\/shellcheck/);
+        assert.match(fallback, /docker import --change 'USER [1-9]\d*:[1-9]\d*'/);
+        const lintSteps = buildCheckCommands.slice(buildCheckCommands.indexOf('- name: Lint GitHub Actions workflows'),
+            buildCheckCommands.indexOf('- name: Set up Node.js', buildCheckCommands.indexOf('- name: Enforce pre-setup validation')));
+        assert.equal(lintSteps.match(/docker run --rm --pull=never/g)?.length, 2);
+        assert.equal(lintSteps.match(/--network none --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256/g)?.length, 2);
+        assert.equal(lintSteps.match(/target=\/work,readonly/g)?.length, 2);
+        assert.match(lintSteps, /if: steps\.actionlint\.outcome == 'failure' \|\| steps\.release_shellcheck\.outcome == 'failure'[\s\S]+exit 1/);
+    });
+
     test('the changed-area gate still fails the check closed', () => {
         assert.match(buildCheck, /- name: Fail Job\n\s+if: steps\.build\.outcome == 'failure'\n\s+run: exit 1\n/);
     });

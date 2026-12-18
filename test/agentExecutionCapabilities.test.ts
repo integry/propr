@@ -49,7 +49,7 @@ for (const runtime of ['docker', 'sprites', 'fly-machines']) {
       assert.equal(summary.extensions[extensionClass], !extensionClassRefusal(provider, extensionClass));
     }
     for (const type of AGENT_TYPES) {
-      assert.equal(summary.agentTypes.includes(type), !provider.unsupportedAgentConfig?.({ type }, spec(type)));
+      assert.equal(summary.agentTypes.includes(type), type !== 'dot' && !provider.unsupportedAgentConfig?.({ type }, spec(type)));
     }
     const [configured] = buildAgentExecutionCapabilities([{ ...agent, runtime }], 'docker', {}).agents;
     assert.equal(configured?.cliVersionRefusal, provider.unsupportedAgentConfig?.(agent, spec('codex')));

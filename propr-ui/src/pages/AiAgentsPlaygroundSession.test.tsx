@@ -58,6 +58,18 @@ describe('AiAgentsPage Playground session', () => {
     apiMocks.getSyntheticAgents.mockResolvedValue({ synthetic_agents: [] });
   });
 
+  it('explains why Dot cannot run in a repository-free Playground without sending a request', async () => {
+    apiMocks.getAgents.mockResolvedValue({ agents: [{
+      id: 'agent:dot', type: 'dot', alias: 'my-dot', enabled: true,
+      dockerImage: '', configPath: '', supportedModels: ['dot-gpt-6.3-astra'],
+    }] });
+    render(<AiAgentsPage />);
+    await waitFor(() => expect(screen.getAllByText(/Dot needs an assigned repository/)).toHaveLength(2));
+    inputs().forEach(input => expect(input).toBeDisabled());
+    screen.getAllByRole('button', { name: 'Send message' }).forEach(button => expect(button).toBeDisabled());
+    expect(apiMocks.chatWithAgents).not.toHaveBeenCalled();
+  });
+
   it('shows one unsent draft in both layouts and keeps it across mobile tabs', async () => {
     await renderPage();
 

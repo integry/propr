@@ -191,7 +191,7 @@ export const AgentModelInfo: React.FC<AgentModelInfoProps> = ({ agentAlias, mode
     title={`${agentAlias} / ${getModelName(modelName) || 'default model'}`}
     data-testid="agent-chip"
   >
-    <ProviderLogo provider={agentAlias} className="w-3 h-3 flex-shrink-0" />
+    <ProviderLogo provider={agentAlias} modelId={modelName ?? undefined} className="w-3 h-3 flex-shrink-0" />
     <span className="truncate">{getShortModelName(modelName) || agentAlias}</span>
   </span>
 );
@@ -413,7 +413,7 @@ const MultiAgentInfo: React.FC<{ selectedModels: AgentModelPair[] }> = ({ select
     title={selectedModels.map(m => `${m.agent_alias} / ${getModelName(m.model_name)}`).join('\n')}
     data-testid="agent-chip"
   >
-    <ProviderLogo provider={selectedModels[0].agent_alias} className="w-3 h-3 flex-shrink-0" />
+    <ProviderLogo provider={selectedModels[0].agent_alias} modelId={selectedModels[0].model_name} className="w-3 h-3 flex-shrink-0" />
     <span className="truncate">{getShortModelName(selectedModels[0].model_name) || selectedModels[0].agent_alias}</span>
     {selectedModels.length > 1 && <span className="flex-shrink-0 tabular-nums text-slate-500">+{selectedModels.length - 1}</span>}
   </span>

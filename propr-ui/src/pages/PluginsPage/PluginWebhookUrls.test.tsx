@@ -73,6 +73,19 @@ describe('Plugin webhook URLs', () => {
     expect(await within(region()).findByText('Copied')).toBeInTheDocument();
   });
 
+  it.each(['denied', 'unavailable'])('selects the URL for manual copy when the clipboard is %s', async mode => {
+    if (mode === 'denied') writeText.mockRejectedValueOnce(new Error('Clipboard denied'));
+    else Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    await open();
+    const events = await screen.findByRole<HTMLInputElement>('textbox', { name: 'URL of webhook events' });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy URL of webhook events' }));
+    expect(await within(region()).findByRole('status')).toHaveTextContent('Select and copy the URL manually');
+    expect(events).toHaveFocus();
+    expect(events.selectionStart).toBe(0);
+    expect(events.selectionEnd).toBe(events.value.length);
+    expect(within(region()).queryByText('Copied')).not.toBeInTheDocument();
+  });
+
   it('regenerates the key after a confirmation and shows the new URLs', async () => {
     vi.mocked(regeneratePluginWebhookKey).mockResolvedValue({ ...urls(NEW_KEY), rejected: { count: 0, lastAt: null, lastReason: null } });
     await open();

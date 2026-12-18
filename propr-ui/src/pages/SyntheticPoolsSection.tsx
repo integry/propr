@@ -40,8 +40,9 @@ function updateUsageLimit(
 }
 
 function newMember(agents: AgentConfig[]): SyntheticModelMember {
-  const agent = agents.find(candidate => candidate.enabled && candidate.supportedModels.length > 0)
-    ?? agents.find(candidate => candidate.supportedModels.length > 0);
+  const suggestions = agents.filter(candidate => candidate.type !== 'dot');
+  const agent = suggestions.find(candidate => candidate.enabled && candidate.supportedModels.length > 0)
+    ?? suggestions.find(candidate => candidate.supportedModels.length > 0);
   return {
     id: uuid(),
     directAgentAlias: agent?.alias ?? '',

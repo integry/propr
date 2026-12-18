@@ -3,7 +3,7 @@ import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import knex, { type Knex } from 'knex';
 import type { JobsOptions } from 'bullmq';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import { DOT_AUTOMATION_REFUSAL, type SyntheticAgentConfig } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.ts';
 import type { RepoToMonitor } from '../packages/core/src/config/configManager.ts';
 import type { AgentRunJobData } from '../packages/core/src/queue/taskQueue.types.ts';
@@ -168,6 +168,21 @@ describe('triggerAgentRun', () => {
       (error: unknown) => error instanceof AgentRunTriggerError && error.code === 'AGENT_INVALID' && error.status === 400,
     );
     assert.equal((await listAgentRuns(definition.id, 'alice', {}, { database })).total, 0);
+    assert.equal(queue.calls.length, 0);
+  });
+
+  test('refuses manual, scheduled and event Dot runs before the cost gate, receipt or queue', async () => {
+    agents.push(agent({ id: 'agent-dot', type: 'dot', alias: 'cloud-dot',
+      supportedModels: ['dot-gpt-6.3-astra'], defaultModel: 'dot-gpt-6.3-astra' }));
+    const explicit = await define({ agentAlias: 'cloud-dot', modelName: 'dot-gpt-6.3-astra' });
+    const implicit = await define({ agentAlias: null, modelName: null, name: 'Use instance default' });
+    for (const [definition, trigger] of [[explicit, 'manual'], [explicit, 'schedule'], [implicit, 'event']] as const) {
+      await assert.rejects(triggerAgentRun({ definition, trigger, gate: () => assert.fail('cost gate ran') },
+        deps({ loadDefaultAgentAlias: async () => 'cloud-dot' })), {
+        code: 'AGENT_INVALID', status: 400, message: DOT_AUTOMATION_REFUSAL,
+      });
+      assert.equal((await listAgentRuns(definition.id, 'alice', {}, { database })).total, 0);
+    }
     assert.equal(queue.calls.length, 0);
   });
 
@@ -348,6 +363,25 @@ describe('validateAgentDefinitionRuntime', () => {
     assert.equal(await validateAgentDefinitionRuntime({ ...base, extensions, agentAlias: null, modelName: null }, { ...deps, loadDefaultAgentAlias: async () => 'claude' }), null);
     // Without added items, library items that apply automatically never block another runtime.
     assert.equal(await check({ extensions: { servers: [], skills: [] }, agentAlias: 'gemini', modelName: 'pro' }), null);
+  });
+
+  test('rejects only virtual models that can route to Dot, including implicit pool defaults', async () => {
+    const dot = agent({ id: 'd', type: 'dot', alias: 'cloud-dot', supportedModels: ['dot-gpt-6.3-astra'] });
+    const pool: SyntheticAgentConfig = { ...syntheticAgent, models: syntheticAgent.models.map(model =>
+      model.id === syntheticAgent.defaultModel ? { ...model, members: [...model.members, {
+        id: '00000000-0000-4000-8000-000000000009', directAgentAlias: dot.alias, model: 'dot-gpt-6.3-astra',
+        enabled: true, priority: 0,
+      }] } : model) };
+    const withDot = {
+      ...deps, loadAgents: async () => [agent({ alias: 'default' }), agent(), dot],
+      loadSyntheticAgents: async () => [pool], loadDefaultAgentAlias: async () => pool.alias,
+    };
+    assert.equal(await validateAgentDefinitionRuntime({ ...base, agentAlias: 'pool', modelName: null }, withDot), DOT_AUTOMATION_REFUSAL);
+    assert.equal(await validateAgentDefinitionRuntime({ ...base, agentAlias: null, modelName: null }, withDot), DOT_AUTOMATION_REFUSAL);
+    assert.equal(await validateAgentDefinitionRuntime({ ...base, agentAlias: 'pool', modelName: 'claude-only' }, withDot), null);
+    assert.equal(await validateAgentDefinitionRuntime({ ...base, agentAlias: 'pool', modelName: null }, {
+      ...withDot, loadAgents: async () => [agent(), { ...dot, enabled: false }],
+    }), null);
   });
 
   test('ignores synthetic members whose physical agent is disabled', async () => {

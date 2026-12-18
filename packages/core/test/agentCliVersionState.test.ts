@@ -90,6 +90,18 @@ describe('agent CLI version state', () => {
         assert.match(agentCliVersionWarnings(states)[0], /cannot start until it is ready/);
     });
 
+    test('excludes the external Dot worker without hiding local image preparation', () => {
+        const dot: AgentConfig = {
+            id: 'dot-1', alias: 'my-dot-worker', type: 'dot', enabled: true,
+            dockerImage: '', configPath: '', supportedModels: ['dot-gpt-6.3-astra'],
+        };
+        const local = codex('0.170.0', { alias: 'dot' });
+        const states = describeAgentCliVersionStates([dot, local], registry([dot], { status: 'ready' }));
+        assert.deepEqual(states.map(({ agentId, status }) => ({ agentId, status })), [
+            { agentId: local.id, status: 'preparing' },
+        ]);
+    });
+
     test('recognises the expected not-yet-prepared errors only', () => {
         assert.equal(isAwaitingWorkerImagePreparation('Unified agent image x has not been prepared by the worker; slot busy'), true);
         assert.equal(isAwaitingWorkerImagePreparation('Agent runtime image for x has not been prepared by the worker'), true);

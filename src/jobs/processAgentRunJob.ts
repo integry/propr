@@ -34,7 +34,7 @@ import { defaultRunCostCapDeps, withRunCostCap, writeTimelineEvent } from './run
 import { deferOnCapacityRefusal as deferCapacityJob } from './capacityDeferral.js';
 import { runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { checkAgentRunCapacity, checkAgentRunCapacityBeforeClaim, type AgentRunCapacityCheck } from './agentRuns/capacity.js';
-import { defaultResolveAgent, type ResolvedAgentRunAgent } from './agentRuns/resolveAgent.js';
+import { defaultResolveAgent, executeAgentRunTask, preflightAgentRun, type ResolvedAgentRunAgent } from './agentRuns/resolveAgent.js';
 
 /**
  * Report-run executor for ProPR Agents.
@@ -435,8 +435,12 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
         return taskFollowsEndedRun(context, correlationId);
     }
 
-    async function invalidDefinitionReason(definition: StoredAgentDefinition | null): Promise<string | null> {
-        return definition ? deps.validateDefinition(definition) : UNREADABLE_DEFINITION_REASON;
+    async function refuseQueuedRun(context: RunContext, reason: string, correlationId: string): Promise<JobResult> {
+        const { runId, log } = context;
+        if (!await failRun(runId, ['queued'], reason, log)) return claimLost(context, correlationId);
+        // A prior delivery might have already recorded a capacity wait. Settle it without creating a receipt.
+        await settleExistingTask(context);
+        return { status: 'failed', runId, reason, correlationId };
     }
 
     async function previousReportsFor(definition: StoredAgentDefinition, run: StoredAgentRun) {
@@ -466,27 +470,22 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
         const run = await deps.getRun(runId);
         if (!run || run.state !== 'queued') return handleUnqueuedRun(run, { runId, correlationId, log });
 
-        // 2. Execute the definition as it was when the run was triggered.
+        // 2. Resolve the definition captured when the run was triggered.
         const definition = run.definitionSnapshot;
-        const invalid = await invalidDefinitionReason(definition);
-        if (!definition || invalid) {
-            await failRun(runId, ['queued'], invalid ?? UNREADABLE_DEFINITION_REASON, log);
-            // An earlier delivery may have created the task and then failed to
-            // claim the run; that task ends with the run, but none is created.
-            await settleExistingTask({ runId, taskId: run.reportTaskId ?? agentRunReportTaskId(runId), stateManager: deps.stateManager(), log });
-            return { status: 'failed', runId, reason: invalid, correlationId };
-        }
-
-        // 3. The receipt in the Tasks UI.
         const taskId = agentRunReportTaskId(runId);
-        const issueRef = agentRunIssueRef(definition);
         const stateManager = deps.stateManager();
-        await stateManager.createTaskStateIfAbsent(taskId, issueRef, correlationId, job.id === undefined ? null : String(job.id));
+        const context = { runId, taskId: run.reportTaskId ?? taskId, stateManager, log };
+        if (!definition) return refuseQueuedRun(context, UNREADABLE_DEFINITION_REASON, correlationId);
+        const { resolved, reason } = await preflightAgentRun(definition, log, deps.validateDefinition, deps.resolveAgent);
+        if (reason) return refuseQueuedRun(context, reason, correlationId);
 
-        // 3b. The direct agent must have capacity before the claim: a claimed run cannot go back to the queue.
-        const agentCapacity = await checkAgentRunCapacityBeforeClaim({
-            job, definition, taskId, log, stateManager, resolveAgent: deps.resolveAgent, check: deps.checkAgentCapacity,
+        // 3. Capacity before claim, with a receipt for runnable routes and capacity waits.
+        const issueRef = agentRunIssueRef(definition);
+        const { capacity: agentCapacity, policyRefusal } = await checkAgentRunCapacityBeforeClaim({
+            job, taskId, log, stateManager, resolved, check: deps.checkAgentCapacity,
+            createReceipt: () => stateManager.createTaskStateIfAbsent(taskId, issueRef, correlationId, job.id === undefined ? null : String(job.id)),
         });
+        if (policyRefusal) return refuseQueuedRun(context, policyRefusal.message, correlationId);
 
         // 4. Claim the run; null means another writer moved it first.
         const running = await deps.transitionRun(runId, ['queued'], 'running', { reportTaskId: taskId });
@@ -498,6 +497,9 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
         let runSucceeded = false;
         let mcpGrant: IssuedAgentRunMcpGrant | null = null;
         try {
+            // Retry only transient resolution errors, before installation access or checkout.
+            const { agent, alias, model, runtime, recheckAutomationPolicy } = resolved ?? await deps.resolveAgent(definition, log);
+            await recheckAutomationPolicy?.();
             await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Preparing agent workspace' });
             const { token, octokit } = await gitHubAccessFor(definition);
 
@@ -515,16 +517,16 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
             });
 
             // 7. Execute in a container within the spend cap.
-            const { agent, alias, model, runtime } = await deps.resolveAgent(definition, log);
             await stateManager.updateTaskState(taskId, TaskStates.CLAUDE_EXECUTION, agentRunExecutionUpdate(alias, model));
             const stopped = await stoppedBeforeLaunch({ runId, taskId, stateManager, log }, correlationId);
             if (stopped) return stopped;
             const runWorkspace = workspace;
             const execute = async () => {
+                await recheckAutomationPolicy?.();
                 // The report reads ProPR context over MCP only with `propr_mcp`.
                 if (definition.capabilities.includes('propr_mcp')) mcpGrant = await deps.mcpGrants.request(runId, 'report', ...mcpGrantRuntimeOptions(runtime));
                 const options = agentTaskOptions({ runId, taskId, definition, issueRef, prompt, model, token, workspace: runWorkspace, mcpGrant });
-                return asAgentRunAdmissionParent(mcpGrant, () => agent.executeTask(options));
+                return asAgentRunAdmissionParent(mcpGrant, () => executeAgentRunTask(agent, options));
             };
             const result = await deps.withCostCap(
                 { taskId, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, modelName: model, logger: log },

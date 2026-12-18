@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { FlyBetaNotice } from './AgentExecutionRuntime';
 import { UsageTipsSection } from './Dashboard/UsageTipsSection';
 /**
@@ -6,7 +7,7 @@ import { UsageTipsSection } from './Dashboard/UsageTipsSection';
  * The dashboard answers "what needs my attention right now" in four panes:
  * needs attention, happening now, completed and historical stats. Live
  * work gets the space; the deeper charts live on `/analytics`. The page spends
- * no row of its own on a title or a toolbar: an activity summary precedes the panes, and the repository filter lives in that header.
+ * no row of its own on a title or a toolbar; the repository filter lives in the header.
  *
  * This file owns only three things — the shared repository filter, the live
  * activity subscription that tells each section when its own data changed, and
@@ -196,7 +197,9 @@ const Dashboard: React.FC = () => {
         )}
 
         <FlyBetaNotice dashboard />
-        <DashboardSummary repository={repository} activityToken={refreshTokens.summary} />
+        {DASHBOARD_AI_ACTIVITY_AVAILABLE && (
+          <DashboardSummary repository={repository} activityToken={refreshTokens.summary} />
+        )}
 
         <ConnectSoftPromoBanner />
         {mcpUserId && <ConnectAgentPromo key={mcpUserId} userId={mcpUserId} setup={mcpSetup} />}

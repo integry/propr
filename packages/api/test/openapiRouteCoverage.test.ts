@@ -71,10 +71,17 @@ describe('OpenAPI spec generated from the route registry', () => {
     const schemas = document.components.schemas as Record<string, { required?: string[]; properties?: Record<string, unknown> }>;
     assert.deepEqual(schemas.ErrorEnvelope.required, ['code', 'message']);
     assert.ok(schemas.ErrorEnvelope.properties?.hint);
+    const bodyless = new Set(listRegisteredRoutes().filter(route => ROUTE_DOCS[routeKey(route)]?.errors === 'empty')
+      .map(route => `${route.method.toUpperCase()} ${expressPathToOpenApi(route.path)}`));
     for (const [key, operation] of specOperations) {
       const legacy = operation['x-legacy-error'] === true;
-      const defaultResponse = (operation.responses as Record<string, { $ref?: string }>).default.$ref;
-      assert.equal(defaultResponse, `#/components/responses/${legacy ? 'Legacy' : 'Envelope'}UnexpectedError`, key);
+      const defaultResponse = (operation.responses as Record<string, { $ref?: string }>).default;
+      if (bodyless.has(key)) {
+        assert.equal(legacy, false, key);
+        assert.equal(defaultResponse, undefined, key);
+      } else {
+        assert.equal(defaultResponse?.$ref, `#/components/responses/${legacy ? 'Legacy' : 'Envelope'}UnexpectedError`, key);
+      }
     }
   });
 
@@ -85,6 +92,26 @@ describe('OpenAPI spec generated from the route registry', () => {
     assert.equal(settings['x-propr-permission'], 'instance.manage_settings');
     assert.deepEqual(specOperations.get('GET /api/compatibility')!.security, []);
     assert.deepEqual(specOperations.get('POST /api/mcp')!.security, [{ mcpOAuth: ['read'] }]);
+  });
+
+  it('models the Dot checkout as worker-only, rather than a JSON MCP OAuth operation', () => {
+    const operation = specOperations.get('POST /api/mcp/dot/checkout/{id}')!;
+    assert.deepEqual(operation.security, [{ dotWorkerBearer: [] }]);
+    assert.equal(operation['x-propr-auth'], 'dotWorker');
+    const scheme = document.components.securitySchemes.dotWorkerBearer as { type: string; scheme: string };
+    assert.deepEqual([scheme.type, scheme.scheme], ['http', 'bearer']);
+    assert.equal(operation.requestBody, undefined);
+    const parameters = operation.parameters as { in: string; name: string; required: boolean; schema: Record<string, unknown> }[];
+    assert.deepEqual(parameters.map(({ in: kind, name, required }) => [kind, name, required]), [
+      ['path', 'id', true], ['header', 'X-ProPR-Dot-Repository', true], ['header', 'X-ProPR-Dot-Lease', true],
+    ]);
+    assert.equal(parameters[2].schema.pattern, '^[a-f0-9]{64}$');
+    const responses = operation.responses as Record<string, { content?: unknown; headers?: Record<string, unknown> }>;
+    assert.deepEqual(Object.keys(responses), ['200', '401', '404', '429']);
+    assert.deepEqual(responses['200'].content, { 'application/x-tar': {} });
+    assert.ok(responses['200'].headers?.['X-ProPR-Dot-Commit']);
+    assert.ok(responses['429'].headers?.['Retry-After']);
+    for (const status of ['401', '404', '429']) assert.equal(responses[status].content, undefined, status);
   });
 
   it('requires the Fleet control secret header on the hosted Fleet routes', async () => {

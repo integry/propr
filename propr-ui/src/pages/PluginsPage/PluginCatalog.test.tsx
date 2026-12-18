@@ -26,6 +26,17 @@ describe('Plugins catalog', () => {
     expect(within(cards[1]).getByRole('link')).toHaveAttribute('href', '/plugins/chat');
   });
 
+  it('shows a concise, accessible summary instead of the deployment manifest paragraph', async () => {
+    const cloudflare = named('cloudflare', 'Cloudflare', 'deployment');
+    cloudflare.manifest.description = 'A read-only server, a deploy skill and a long manifest.';
+    vi.mocked(listPlugins).mockResolvedValue({ plugins: [cloudflare] });
+    renderPluginsPage();
+    const card = await screen.findByTestId('plugin-card');
+    const link = within(card).getByRole('link', { name: 'Cloudflare: open' });
+    expect(link).toHaveAccessibleDescription('Request a pull request preview on Cloudflare with a comment.');
+    expect(card).not.toHaveTextContent(cloudflare.manifest.description);
+  });
+
   it('filters by category and searches by name', async () => {
     vi.mocked(listPlugins).mockResolvedValue({ plugins: [examplePlugin(), named('chat', 'Team chat', 'messaging'), named('ship', 'Shipper', 'deployment')] });
     renderPluginsPage();

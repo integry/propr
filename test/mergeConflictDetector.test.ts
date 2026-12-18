@@ -1,6 +1,25 @@
 import { test, mock, describe, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import type { PullRequestEvent, PushEvent } from '@octokit/webhooks-types';
+import { ALL_MODELS, DOT_MODEL_ID } from '@propr/shared';
+
+const dotConfig = { id: 'fixture-dot-id', alias: 'external-dot', type: 'dot', enabled: true, supportedModels: [DOT_MODEL_ID] };
+const localConfig = { id: 'fixture-local-id', alias: 'local', type: 'codex', enabled: true, supportedModels: ['gpt-6.3-astra'] };
+let dotConfigured = true;
+let storedDotId = dotConfig.id;
+let otherDotConfigured = false;
+const otherDotConfig = { ...dotConfig, id: 'other-dot-id', alias: 'other-dot' };
+let liveDotConfigured = true;
+await mock.module('../packages/core/src/agents/AgentRegistry.js', {
+    namedExports: {
+        AgentRegistry: { getInstance: () => ({
+            ensureInitialized: async () => {},
+            getAllAgents: () => [localConfig, ...(liveDotConfigured ? [dotConfig] : []), ...(otherDotConfigured ? [otherDotConfig] : [])].map(config => ({ config })),
+            getAllConfigs: async () => [localConfig, dotConfig],
+            getAgentByAlias: (alias: string) => liveDotConfigured && alias === dotConfig.alias ? { config: dotConfig } : undefined,
+        }) },
+    },
+});
 
 // Mock Octokit used by all helper functions
 const mockOctokit = {
@@ -86,7 +105,14 @@ const storedConfig = new Map<string, unknown>();
 const failingConfigReads = new Set<string>();
 await mock.module('../packages/core/src/config/configStore.js', {
     namedExports: {
-        getConfig: mock.fn(async (key: string, fallback: unknown) => (!failingConfigReads.has(key) && storedConfig.has(key) ? storedConfig.get(key) : fallback)),
+        getConfig: mock.fn(async (key: string, fallback: unknown, options?: { fresh?: boolean }) => {
+            if (key === 'agents') {
+                if (!options?.fresh) return [localConfig, dotConfig]; // Simulate the worker's stale config cache.
+                if (failingConfigReads.has(key)) throw new Error('agents read failed');
+                return [localConfig, { ...dotConfig, id: storedDotId, enabled: dotConfigured }, ...(otherDotConfigured ? [otherDotConfig] : [])];
+            }
+            return !failingConfigReads.has(key) && storedConfig.has(key) ? storedConfig.get(key) : fallback;
+        }),
         getConfigStrict: mock.fn(async (key: string, fallback: unknown) => {
             if (failingConfigReads.has(key)) throw new Error(`read failed: ${key}`);
             return storedConfig.has(key) ? storedConfig.get(key) : fallback;
@@ -96,10 +122,23 @@ await mock.module('../packages/core/src/config/configStore.js', {
     }
 });
 
+// Preserve the real loadAgents reader while isolating unrelated image/OAuth services.
+await mock.module('../packages/core/src/agents/version/versionService.js', {
+    namedExports: {
+        computeContentHash: mock.fn(),
+        generateAgentBundleImageTag: mock.fn(),
+        getAgentCliVersionMatrix: mock.fn(),
+    },
+});
+await mock.module('../packages/core/src/agents/dot/dotOAuthRegistration.js', {
+    namedExports: { hasActiveDotOAuthRegistration: async () => false },
+});
+
 // Trigger labels: processing label `AI`, PR label `propr`.
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         loadValidTriggerLabels: mock.fn(async () => ['AI', 'propr']),
+        hasValidTriggerLabel: async (labels: string[]) => labels.includes('AI') || labels.includes('propr'),
     }
 });
 
@@ -128,6 +167,7 @@ await mock.module('../packages/core/src/queue/taskQueue.js', {
 });
 
 // Import the module under test
+const { revalidateManualDotMergeRoute } = await import('../packages/core/src/config/manualDotMergeRoute.js');
 const { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } = await import('../packages/core/src/webhook/mergeConflictDetector.js');
 const { sweepConflictedPullRequests, getMergeConflictSweepIntervalMs, classifyMergeability, CONFLICT_PUSH_DEBOUNCE_MS, RESERVE_CONFLICT_ATTEMPT_SCRIPT, RELEASE_CONFLICT_ATTEMPT_SCRIPT } = await import('../packages/core/src/webhook/mergeConflictAutoResolve.js');
 
@@ -265,6 +305,10 @@ function resetMocks() {
     mockQueueAdd.mock.resetCalls();
     mockQueueAdd.mock.mockImplementation(async () => {});
     for (const fn of Object.values(mockLoggerInstance)) fn.mock.resetCalls();
+    dotConfigured = true;
+    storedDotId = dotConfig.id;
+    otherDotConfigured = false;
+    liveDotConfigured = true;
     storedConfig.clear();
     failingConfigReads.clear();
     taskRows.length = 0;
@@ -645,6 +689,79 @@ describe('mergeConflictDetector - handleMergeCommand', () => {
         const second = await handleMergeCommand({ ...command, correlationId: 'other-transport' });
         assert.ok(first?.jobId);
         assert.equal(second?.jobId, first.jobId);
+    });
+
+    test('a manual Dot-labeled PR pins the exact Dot account rather than the instance default', async () => {
+        const label = `llm-external-dot~${DOT_MODEL_ID}`;
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: label }] }] });
+        const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+        assert.equal(result?.outcome, 'queued');
+        assert.deepEqual((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute: unknown }).manualDotRoute, {
+            label, agentAlias: 'external-dot', agentId: 'fixture-dot-id', model: DOT_MODEL_ID,
+        });
+    });
+
+    for (const unavailable of [false, true]) {
+        test(`a manual Dot route ${unavailable ? 'disabled' : 'competing with another model'} does not enqueue a default merge`, async () => {
+            dotConfigured = !unavailable; // The live registry may still have the now-disabled account cached.
+            const labels = [{ name: 'AI' }, { name: `llm-external-dot~${DOT_MODEL_ID}` }];
+            if (!unavailable) labels.push({ name: 'llm-codex-astra' });
+            routeGitHub({ 42: [{ labels }] });
+            const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+            assert.equal(result?.reason, 'dot_merge_route_unavailable');
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+        });
+    }
+
+    test('manual Dot rejects replaced persisted identity and failed strict reads despite a live cached account', async () => {
+        const label = `llm-external-dot~${DOT_MODEL_ID}`;
+        const route = { label, agentAlias: dotConfig.alias, agentId: dotConfig.id, model: DOT_MODEL_ID };
+        const command = { owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' };
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: label }] }] });
+        storedDotId = 'replacement-dot-id';
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], route), /one available Dot model/);
+        storedDotId = dotConfig.id;
+        failingConfigReads.add('agents');
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], route), /one available Dot model/);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+
+        const local = ALL_MODELS.find(model => model.id !== DOT_MODEL_ID && model.githubLabel.startsWith('llm-'));
+        assert.ok(local);
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: local.githubLabel }] }] });
+        assert.equal((await handleMergeCommand(command))?.outcome, 'queued');
+        assert.equal((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute?: unknown }).manualDotRoute, undefined);
+    });
+
+    test('a generic Dot label is ambiguous with multiple custom accounts, but an explicit account label is valid', async () => {
+        otherDotConfigured = true;
+        const command = { owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' };
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: 'llm-dot-astra' }] }] });
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: `llm-external-dot~${DOT_MODEL_ID}` }] }] });
+        assert.equal((await handleMergeCommand(command))?.outcome, 'queued');
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
+    test('a manual Dot route requires the processing label both at admission and when revalidated', async () => {
+        const label = 'llm-dot-astra';
+        routeGitHub({ 42: [{ labels: [{ name: label }] }] });
+        const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+        assert.equal(result?.reason, 'not_propr_pull_request');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const route = { label, agentAlias: dotConfig.alias, agentId: dotConfig.id, model: DOT_MODEL_ID };
+        assert.deepEqual((await revalidateManualDotMergeRoute(['AI', label], route)).route, route);
+        await assert.rejects(revalidateManualDotMergeRoute([label], route), /one available Dot model/);
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], { ...route, agentId: 'removed' }), /one available Dot model/);
+    });
+
+    test('automatic detection keeps its existing default policy even on a Dot-labeled PR', async () => {
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: 'llm-dot-astra' }] }] });
+        const result = await handlePullRequestConflictDetection(createMockPREvent(), createMockRedis(), 'cid', deps);
+        assert.equal(result?.outcome, 'queued');
+        assert.equal((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute?: unknown }).manualDotRoute, undefined);
     });
 
     test('a human PR is refused with not_propr_pull_request', async () => {

@@ -7,7 +7,7 @@ import { rateLimit } from 'express-rate-limit';
 import packageInfo from '../package.json' with { type: 'json' };
 import { isDemoMode } from '../demoMode.js';
 import { requestRateLimitOptions, resolveRequestRateLimitPolicies } from '../requestRateLimits.js';
-import { MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS, MCP_SCOPES, McpError } from './config.js';
+import { DOT_WORKER_SCOPE, MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS, MCP_SCOPES, McpError } from './config.js';
 import { MCP_CONNECT_CONTRACT } from './connect.js';
 import { McpStore } from './store.js';
 import { McpOAuthProvider, validatePublicTokenRequest } from './oauth.js';
@@ -19,6 +19,9 @@ import { accessPrincipal, mcpRequestId, recordMcpAccess, withMcpDispatch, withMc
 import { presentResultText } from './presentation.js';
 import { resolveMcpConfig, isMcpEnabledSync, getMcpScopeCeilingSync } from './configResolver.js';
 import { classifyError, toToolErrorResult } from './errorEnvelope.js';
+import { authenticateDotWorker, serveDotWorkerRequest } from './dotWorker.js';
+import { createDotWorkerOAuth, type DotOAuthProvider } from './dotOAuth.js';
+import { mountDotWorkerRoutes } from './dotWorkerRoutes.js';
 import { PROPR_SKILL_URI, attachBundledSkill, bundledSkill } from './skills.js';
 
 /**
@@ -201,7 +204,7 @@ export async function serveMcpRequest(dispatch: McpDispatch, req: express.Reques
 
 /** Whether Express routes this path to the MCP endpoint (case-insensitive, optional trailing slash). */
 export function isMcpEndpointPath(path: string): boolean {
-  return /^\/api\/mcp\/?$/i.test(path);
+  return /^\/api\/mcp(?:\/dot)?\/?$/i.test(path);
 }
 
 /**
@@ -260,6 +263,8 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
   let deps: ToolDeps;
   let catalog: McpTool[];
   let authRouter: ReturnType<typeof mcpAuthRouter>;
+  let workerOAuth: DotOAuthProvider;
+  let workerAuthRouter: ReturnType<typeof mcpAuthRouter>;
   let oauthMetadata: object;
   const browserRouter = express.Router();
 
@@ -283,7 +288,10 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
       authorization_response_iss_parameter_supported: true,
     });
     authRouter = mcpAuthRouter(authOptions);
-    mountMcpBrowser(browserRouter, oauth);
+    workerOAuth = createDotWorkerOAuth(store, config, () => undefined);
+    workerAuthRouter = mcpAuthRouter({ ...authOptions, provider: workerOAuth,
+      resourceServerUrl: new URL(workerOAuth.config.resource), scopesSupported: [DOT_WORKER_SCOPE] });
+    mountMcpBrowser(browserRouter, oauth, { dotWorker: workerOAuth });
     initialized = true;
     return true;
   }
@@ -358,7 +366,9 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
   app.use(async (req, res, next) => {
     if (!isMcpAuthPath(req.path)) { next(); return; }
     if (!await mcpActive()) { res.status(404).end(); return; }
-    authRouter(req, res, next);
+    const resource = req.method === 'POST' ? req.body?.resource : req.query.resource;
+    const workerRoute = (req.path === '/authorize' || req.path === '/token') && resource === workerOAuth.config.resource;
+    (workerRoute ? workerAuthRouter : authRouter)(req, res, next);
   });
 
   // An authentication failure is exactly the row an operator needs after a
@@ -387,6 +397,17 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
         await recordAuthFailure(401, 'MISSING_BEARER', startedAt);
         res.set('WWW-Authenticate', `Bearer resource_metadata="${config.origin}/.well-known/oauth-protected-resource/api/mcp"`).status(401).json({ error: 'invalid_token' }); return;
       }
+      if (bearer.startsWith('propr_dot_')) {
+        const worker = authenticateDotWorker(bearer);
+        if (!worker) {
+          await recordAuthFailure(401, 'INVALID_DOT_WORKER', startedAt);
+          res.status(401).json({ error: 'invalid_token' });
+          return;
+        }
+        try { await serveDotWorkerRequest(worker, req, res, { db: services.db, redis: services.redisClient, endpoint: { instanceId: config.instanceId, resource: config.resource } }); }
+        catch { if (!res.headersSent) res.status(503).json({ error: 'MCP_UNAVAILABLE' }); else res.end(); }
+        return;
+      }
       let principal: McpPrincipal;
       try { principal = await policy.authenticate(bearer, req.get('x-propr-mcp-resource')); }
       catch (error) {
@@ -399,6 +420,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
       await serveMcpRequest({ principal, deps, catalog }, req, res);
     },
   );
+  mountDotWorkerRoutes(app, { gate, mcpJsonParser, services, workerOAuth: () => workerOAuth, legacyEndpoint: () => oauth.config });
   app.all('/api/mcp', mcpJsonParser, endpoint);
   app.use('/api/mcp', (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) { next(error); return; }

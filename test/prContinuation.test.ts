@@ -19,6 +19,7 @@ await up(database);
 await checkpointUp(database);
 await completionUp(database);
 const root = await mkdtemp(path.join(tmpdir(), 'pr-continuation-'));
+process.env.PUSH_RESCUE_BUNDLE_DIR = path.join(root, 'bundles');
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test Worker', '-c', 'user.email=worker@example.test', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 // All repositories are disposable fixtures; no workspace Git metadata is modified.
 git(root, 'init', '--bare', 'upstream.git');
@@ -734,4 +735,33 @@ test('other push failures, and conflicts the integrator cannot resolve, keep the
     finalPushError = rebaseConflict();
     await assert.rejects(publication.push(prepared.worktreeInfo.worktreePath, undefined, { integrateConflicts }), /automatic rebase failed/);
     assert.equal(integrations, 1);
+});
+
+test('a Dot refusal preserves HEAD in a local bundle even when a normal retry would succeed', async () => {
+    const { DotMergePublicationRefusedError } = await import('../src/jobs/prPublication.js');
+    const publication = new PullRequestPublication({ auth: async () => ({ token }) } as never, ref, {
+        ...source, head: { ref: 'release', sha: baseSha, repo: { full_name: 'upstream/project' } },
+    });
+    const wt = path.join(root, 'dot-rescue');
+    git(root, 'clone', '-b', 'release', repoPath('upstream'), wt);
+    const head = await implement(wt);
+    finalPushError = rebaseConflict();
+    await assert.rejects(publication.push(wt, undefined, {
+        salvage: { taskId: 'dot-rescue' },
+        integrateConflicts: async () => {
+            finalPushError = undefined;
+            throw new DotMergePublicationRefusedError();
+        },
+    }), error => {
+        assert.ok(error instanceof pushSalvageExports.PushFailedError);
+        assert.equal(error.pushFailure.rung, 'bundle');
+        assert.deepEqual(error.pushFailure.attempts, [{ rung: 'bundle', succeeded: true }]);
+        const recovery = path.join(root, 'dot-recovery.git');
+        git(root, 'init', '--bare', recovery);
+        git(recovery, 'fetch', error.pushFailure.bundlePath!, 'HEAD');
+        assert.equal(git(recovery, 'rev-parse', 'FETCH_HEAD'), head);
+        return true;
+    });
+    assert.equal(calls.filter(call => call.operation === 'forkPush').length, 1);
+    assert.equal(git(repoPath('upstream'), 'rev-parse', 'release'), baseSha);
 });

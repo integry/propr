@@ -217,36 +217,33 @@ export async function generateSummaryTitle(options: SummaryTitleOptions): Promis
     }
 }
 
+// Publication policy depends on the selected agent even when it has no executable model.
+export async function resolveDefaultAgentSelection(registry: AgentRegistry, correlatedLogger: Logger) {
+    try {
+        const settings = await loadSettings();
+        const alias = settings.default_agent_alias as string | undefined;
+        const agent = alias ? registry.getAgentByAlias(alias) : undefined;
+        if (alias && agent?.config.enabled) return { agent, alias, configured: true };
+    } catch (settingsError) {
+        correlatedLogger.debug({ error: (settingsError as Error).message }, 'Failed to load default agent from settings');
+    }
+    const agent = registry.getDefaultAgent();
+    return agent ? { agent, alias: agent.config.alias, configured: false } : undefined;
+}
+
 export async function resolveDefaultAgentAndModel(
     registry: AgentRegistry,
     correlatedLogger: Logger
 ): Promise<{ resolvedAlias: string; resolvedModel: string }> {
-    try {
-        const settings = await loadSettings();
-        if (settings.default_agent_alias) {
-            const configuredAgent = registry.getAgentByAlias(settings.default_agent_alias as string);
-            if (configuredAgent && configuredAgent.config.enabled) {
-                const resolvedAlias = settings.default_agent_alias as string;
-                const resolvedModel = configuredAgent.config.defaultModel;
-                if (!resolvedModel) {
-                    throw new NoDefaultModelConfiguredError();
-                }
-                correlatedLogger.debug({ configuredDefaultAgent: resolvedAlias, defaultModel: resolvedModel }, 'Using default agent from settings');
-                return { resolvedAlias, resolvedModel };
-            }
-        }
-    } catch (settingsError) {
-        if (settingsError instanceof NoDefaultModelConfiguredError) throw settingsError;
-        correlatedLogger.debug({ error: (settingsError as Error).message }, 'Failed to load default agent from settings');
+    const selection = await resolveDefaultAgentSelection(registry, correlatedLogger);
+    const resolvedAlias = selection?.alias;
+    const resolvedModel = selection?.agent.config.defaultModel;
+    if (!resolvedAlias || !resolvedModel) throw new NoDefaultModelConfiguredError();
+    if (selection.configured) {
+        correlatedLogger.debug({ configuredDefaultAgent: resolvedAlias, defaultModel: resolvedModel }, 'Using default agent from settings');
+    } else {
+        correlatedLogger.debug({ fallbackAgent: resolvedAlias, fallbackModel: resolvedModel }, 'Using fallback default agent');
     }
-
-    const defaultAgent = registry.getDefaultAgent();
-    const resolvedAlias = defaultAgent?.config.alias;
-    const resolvedModel = defaultAgent?.config.defaultModel;
-    if (!resolvedAlias || !resolvedModel) {
-        throw new NoDefaultModelConfiguredError();
-    }
-    correlatedLogger.debug({ fallbackAgent: resolvedAlias, fallbackModel: resolvedModel }, 'Using fallback default agent');
     return { resolvedAlias, resolvedModel };
 }
 
@@ -322,6 +319,8 @@ export interface AgentExecutionParams {
     repositoryWorkflow?: ResolvedRepositoryWorkflow;
     /** Only implementation follow-ups participate in repository workflow policy. */
     applyRepositoryWorkflow?: boolean;
+    /** Allows the optional Dot image result on a follow-up whose effective policy enables image previews. */
+    dotPreviewImageAllowed?: boolean;
     /** Extra durable sink for the started container's identity, beyond task state. */
     onContainerInfo?: (containerId: string, containerName: string) => Promise<void>;
     /** Library items for an implementation follow-up, resolved at launch. */
@@ -389,6 +388,8 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
             taskId,
             prNumber: pullRequestNumber,
             reasoningLevel,
+            ...(executionAgent.config.type === 'dot' && params.applyRepositoryWorkflow && params.dotPreviewImageAllowed &&
+                { dotPreviewImageAllowed: true }),
             ...(params.extensions ? { extensions: params.extensions } : {}),
         });
     };

@@ -2,7 +2,9 @@ import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
-import { resolvePullRequestGitTarget } from './prGitTarget.js';
+import { DotMergeOwnershipUnverifiedError, DotMergePublicationRefusedError, DotMergePublicationStoppedError } from './dotMergePublicationError.js';
+import { FollowupHandoffOwnershipLostError } from './prCommentHandoffOwnership.js';
+import { isGeneratedContinuationBranch, resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
     announceContinuation, continuationStatus, continuationTarget, ensurePRContinuation, findPRContinuation,
     isEmptyPullRequestError, reserveContinuation, savePublicationCheckpoint,
@@ -12,6 +14,8 @@ import { checkPullRequestHeadWritable, createPublicationBundle, restorePublicati
 
 /** Runs before a saved checkpoint is pushed; reject to keep it unpublished. */
 export type PublishGuard = () => Promise<void>;
+
+export { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
 
 /** Identifies the task whose commits a failed final push must not lose. */
 export interface PublicationSalvage {
@@ -49,6 +53,18 @@ export class PullRequestPublication {
     get target() { return this.continuation ? continuationTarget(this.continuation) : resolvePullRequestGitTarget(this.source.head, this.ref); }
     get baseRef() { return this.source.base.ref; }
     get headSha() { return this.publishedHead ?? this.source.head.sha; }
+    get originalHeadSha(): string {
+        const sha = this.source.head.sha;
+        if (!sha || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha)) throw new DotMergePublicationRefusedError();
+        return sha;
+    }
+    get isOriginalSameRepository() {
+        if (this.continuation) return false;
+        const source = resolvePullRequestGitTarget(this.source.head, this.ref);
+        // GitHub may expose the continuation before its PR number is saved
+        // locally. Do not recover or query it as part of Dot eligibility.
+        return !source.isFork && !isGeneratedContinuationBranch(source.branchName);
+    }
     get status() { return continuationStatus(this.continuation); }
 
     private async adopt(publishHead?: PublishContinuationHead) {
@@ -152,7 +168,10 @@ export class PullRequestPublication {
     /** `beforePublish` runs after the worktree exists and before a saved checkpoint is
      * restored and pushed. Its rejection discards the worktree and leaves the checkpoint.
      */
-    async prepare(worktreeDirName: string, { beforePublish }: { beforePublish?: PublishGuard } = {}) {
+    async prepare(worktreeDirName: string, { beforePublish, originalDirectOnly }: {
+        beforePublish?: PublishGuard; originalDirectOnly?: boolean;
+    } = {}) {
+        if (originalDirectOnly && !this.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
         const { token } = await this.octokit.auth({ type: 'installation' }) as { token: string };
         let prepared: Awaited<ReturnType<typeof createPullRequestHeadWorktree>> | undefined;
         const discard = async () => {
@@ -164,6 +183,7 @@ export class PullRequestPublication {
             // later requests must not silently switch back to the contributor's branch.
             const existing = await findPRContinuation(this.ref);
             if (existing) {
+                if (originalDirectOnly) throw new DotMergePublicationRefusedError();
                 this.continuation = existing;
                 // A checkpoint without a PR means creation failed earlier. If the base now
                 // contains the captured SHA, GitHub rejects the branch as empty; the saved
@@ -214,6 +234,23 @@ export class PullRequestPublication {
         await savePublicationCheckpoint(this.continuation!, bundle, completion ? JSON.stringify(completion) : undefined);
     }
 
+    /** Never retries a stale Dot merge or publishes it to a continuation. */
+    async pushPinnedDotMerge(worktreePath: string, expectedRemoteHead: string, mergeHead: string, beforePush?: PublishGuard) {
+        if (!this.isOriginalSameRepository) throw new DotMergePublicationRefusedError();
+        const target = this.target;
+        try {
+            const { token } = await this.octokit.auth({ type: 'installation' }) as { token: string };
+            const { pushPinnedMergeHead } = await import('@propr/core');
+            return await pushPinnedMergeHead(worktreePath, target.branchName, {
+                expectedRemoteHead, mergeHead, authToken: token, beforePush,
+                repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
+            });
+        } catch (error) {
+            if (error instanceof FollowupHandoffOwnershipLostError) throw new DotMergeOwnershipUnverifiedError(error);
+            throw new DotMergePublicationRefusedError();
+        }
+    }
+
     /** With `salvage`, a failed final push runs the salvage ladder (credential refresh,
      * rescue ref, bundle, retained worktree) and rethrows a PushFailedError. */
     async push(
@@ -229,9 +266,16 @@ export class PullRequestPublication {
         try {
             return await this.pushOnce(worktreePath, completion, options);
         } catch (error) {
-            const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
-            if (integrated) return integrated;
-            if (!options.salvage) throw error;
+            let failure = error;
+            try {
+                const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
+                if (integrated) return integrated;
+            } catch (integrationError) {
+                if (integrationError instanceof DotMergePublicationStoppedError) throw integrationError.cause;
+                if (!(integrationError instanceof DotMergePublicationRefusedError)) throw integrationError;
+                failure = integrationError;
+            }
+            if (!options.salvage) throw failure;
             const target = this.target;
             return salvageFailedPush({
                 taskId: options.salvage.taskId,
@@ -239,7 +283,8 @@ export class PullRequestPublication {
                 repoName: target.repoName,
                 branchName: target.branchName,
                 worktreePath,
-                error,
+                error: failure,
+                localOnly: failure instanceof DotMergePublicationRefusedError,
                 onEvent: options.salvage.onEvent,
                 operations: createWorktreePushSalvageOperations({
                     worktreePath,
@@ -265,6 +310,7 @@ export class PullRequestPublication {
             const result = await integrate(worktreePath);
             return result ? { rebased: false, commitHash: result.commitHash } : null;
         } catch (integrationError) {
+            if (integrationError instanceof DotMergePublicationStoppedError || integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
             logger.warn({ worktreePath, error: (integrationError as Error).message }, 'Integrating the moved PR branch failed; falling back to push salvage');
             return null;
         }

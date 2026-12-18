@@ -2,14 +2,23 @@
  * Job context initialization for GitHub issue processing.
  */
 
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import {
   logger, generateCorrelationId, getStateManager, loadSettings, resolveLlmLabel, AgentRegistry, NoDefaultModelConfiguredError
 } from '@propr/core';
-import { buildIssueTaskId } from '@propr/shared';
+import { buildIssueTaskId, DOT_MODEL_ID } from '@propr/shared';
 import type { IssueJobData, Agent } from '@propr/core';
 import type { JobContext } from './types.js';
 import { getPrimaryProcessingLabels, getPrLabel } from './config.js';
+
+function validateDotIssueRoute(modelName: string | undefined, agent: Agent | undefined): void {
+  if (modelName?.toLowerCase().startsWith('dot-')
+    && (agent?.config.type !== 'dot' || !agent.config.enabled || !agent.config.supportedModels.includes(modelName))) {
+    // A persisted child already has a route/receipt identity. Do not silently
+    // rewrite it or replay a Dot model through an unrelated provider.
+    throw new UnrecoverableError('This issue task does not have an enabled Dot agent for its model. Reapply the trigger label after checking the agent settings.');
+  }
+}
 
 export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobContext> {
   const { id: jobId, name: jobName, data: issueRef } = job;
@@ -31,7 +40,8 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
   if (!agentAlias && modelName) {
     const resolution = await resolveLlmLabel(modelName);
     agentAlias = resolution.agentAlias;
-    // Keep original modelName if it was specific, otherwise use resolved one
+    // Legacy Dot jobs may carry a short trigger token instead of a concrete ID.
+    if (resolution.model === DOT_MODEL_ID) modelName = resolution.model;
     correlatedLogger.debug({ originalModel: modelName, resolvedAgent: agentAlias }, 'Resolved agent from model name');
   }
 
@@ -70,6 +80,7 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
 
   // Get model if still missing (use agent's default model)
   const agent = registry.getAgentByAlias(agentAlias);
+  validateDotIssueRoute(modelName, agent);
   if (!agent) throw new Error(`Configured agent not found: ${agentAlias}`);
   modelName = modelName || agent.config.defaultModel;
   if (!modelName) {

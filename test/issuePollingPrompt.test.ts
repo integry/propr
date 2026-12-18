@@ -3,13 +3,21 @@ import { after, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import RedisMock from 'ioredis-mock';
 import { UnrecoverableError } from 'bullmq';
-import { buildAgentModelLlmLabel, VIBE_MODELS } from '@propr/shared';
+import { buildAgentModelLlmLabel, DOT_MODEL_ID, VIBE_MODELS } from '@propr/shared';
 import type { Agent, AgentConfig, IssueJobData } from '@propr/core';
 import type { RepeatedNotice, RepeatedNoticeTarget } from '../src/jobs/repeatedNoticeComment.js';
 import type { ExecutionParams } from '../src/jobs/issueJob/types.js';
 import { up as createIssueDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { DotAgent } from '../packages/core/src/agents/impl/DotAgent.js';
+import { projectStockDotAgent } from '../packages/core/src/config/stockDotAgent.js';
+import { up as createDotWork } from '../packages/core/src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as addPlanWorkspace } from '../packages/core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
+import { up as addMergeSnapshot } from '../packages/core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as addSubagentDefaults } from '../packages/core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+import { up as addReviewWindow } from '../packages/core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -25,7 +33,9 @@ const queue = {
 };
 const queues = await import('../packages/core/src/queue/taskQueue.js');
 await mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: { ...queues, getIssueQueue: async () => queue } });
+const taskIntent = await import('../packages/core/src/services/taskIntent.js');
 await mock.module('../packages/core/src/services/taskIntent.js', { namedExports: {
+    ...taskIntent,
     restoreIssueTrigger: noOp, settleWithdrawalCleanups: async () => ({ idle: false }), cancelWithdrawnIntent: noOp,
 } });
 const core = await import('@propr/core');
@@ -149,6 +159,111 @@ test('polling rejects an unavailable hashed model without dispatching that issue
     assert.equal(retry.legacyPollEventId, '503');
     assert.equal((await dispatch(retry, renewedIssue)).status, 'dispatched');
     assert.deepEqual(queued.splice(0).map(job => [job.number, job.agentAlias, job.modelName]), [[420, ready.alias, model.id]]);
+});
+
+test('AI + llm-dot-astra routes a polled issue and the resulting PR label to the Dot execute queue', async t => {
+    const repository = 'example/widgets';
+    // No saved coding agents: the OAuth grant projects a stock account.
+    await core.db('system_configs').where({ key: 'agents' }).delete();
+    const [stock] = projectStockDotAgent([], [{ name: repository, enabled: true }], [], { oauthRegistered: true });
+    const dot = { ...stock, alias: 'team-dot' }; // exercise a non-stock alias in the generated PR label
+
+    await createDotWork(core.db);
+    await addPlanWorkspace(core.db);
+    await addMergeSnapshot(core.db);
+    await addSubagentDefaults(core.db);
+    await addReviewWindow(core.db);
+    const dotQueue = new core.DotAgentQueue(core.db);
+    const registry = core.AgentRegistry.getInstance();
+    const retire = AbortSignal.timeout(6000);
+    const claimed: Array<{ kind: string; model: string; baseSha?: string; issueNumber?: number; prNumber?: number }> = [];
+    const agent = new DotAgent(dot, {
+        queue: dotQueue, now: Date.now, workerConfigured: repo => repo === repository,
+        stopCheck: () => ({ check: async () => retire.throwIfAborted(), close: async () => {} }),
+        wait: async () => {
+            const work = await dotQueue.claim(repository, 'fixture-worker');
+            assert.ok(work);
+            claimed.push(work);
+            assert.ok(await dotQueue.complete(repository, 'fixture-worker', work.id, work.lease, {
+                status: 'succeeded', summary: 'Handled by Dot.',
+            }));
+        },
+    });
+    const local = { config: { alias: 'claude', type: 'claude', enabled: true, supportedModels: ['claude-opus-5-5'] } };
+    t.mock.method(registry, 'ensureInitialized', async () => {});
+    t.mock.method(registry, 'getAllAgents', () => [local, agent]);
+    t.mock.method(registry, 'getAgentByAlias', (alias: string) => [local, agent].find(candidate => candidate.config.alias === alias));
+    t.mock.method(registry, 'getDefaultAgent', () => local);
+
+    await redis.flushall();
+    const liveIssue = { ...issue, id: 880, number: 880, labels: [label, { name: 'llm-dot-astra' }] };
+    const applied = { id: 881, event: 'labeled', label, actor: user, created_at: issue.updated_at };
+    await scanIssueRepository({
+        paginate: async () => [liveIssue], request: async () => ({ data: [applied], headers: {} }),
+    } as never, repository, 'scan-dot', { redis, readBlocker: async () => null });
+    const parent = queued.shift();
+    assert.ok(parent);
+    const dispatch = (data: IssueJobData, persistMatrix?: (children: { data: IssueJobData }[]) => Promise<void>) =>
+        handleDispatchWithDeps({
+            id: 'dispatch-dot', name: 'processGitHubIssue', data, timestamp: trigger + 5000,
+            updateData: noOp, attemptsMade: 0, opts: { attempts: 3 },
+        } as never, {
+            findSubmission: noOp, getAuthenticatedOctokit: async () => ({ request: async () => ({ data: liveIssue }) }),
+            withRetry: (fn: () => unknown) => fn(), retryConfigs: { githubApi: {} },
+            validateRepositoryInfo: async () => ({ isValid: true }), getAllCustomLabels: async () => [],
+            resolveLlmLabel: core.resolveLlmLabel, issueQueue: queue, persistMatrix,
+        } as never);
+    assert.equal((await dispatch(parent)).status, 'dispatched');
+    const child = queued.shift();
+    assert.ok(child);
+    assert.deepEqual([child.agentAlias, child.modelName], ['team-dot', DOT_MODEL_ID]);
+
+    const durable: IssueJobData[] = [];
+    assert.equal((await dispatch({ ...parent, legacyPollEventId: undefined, durableTriggerEventId: '881' }, async children => {
+        durable.push(...children.map(c => c.data));
+    })).status, 'dispatched');
+    assert.deepEqual(durable.map(c => [c.agentAlias, c.modelName]), [['team-dot', DOT_MODEL_ID]]);
+
+    const worktreePath = await mkdtemp(join(testDir, 'dot-worktree-'));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: worktreePath, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture', '--allow-empty');
+    const baseSha = git('rev-parse', 'HEAD');
+    const run = async (target: { agentAlias: string; model: string }, prNumber?: number) => {
+        const selected = registry.getAgentByAlias(target.agentAlias);
+        assert.equal(selected, agent);
+        assert.ok(selected);
+        const result = await selected.executeTask({
+            worktreePath, issueRef: { repoOwner: 'example', repoName: 'widgets', number: 880 },
+            model: target.model, prNumber, prompt: 'Update the fixture documentation.', githubToken: '',
+        });
+        assert.equal(result.success, true, result.error);
+    };
+    await run({ agentAlias: child.agentAlias!, model: child.modelName! });
+    const { getPullRequestModelLabel } = await import('../src/jobs/issueJobHelpers.js');
+    const { extractModelLabelToken } = await import('../src/jobs/prModelLabelUtils.js');
+    const { resolvePRCommentAdmissionAgent } = await import('../src/jobs/prCommentAgentUtils.js');
+    const prLabel = getPullRequestModelLabel(child, child.modelName!);
+    assert.equal(prLabel, `llm-team-dot~${DOT_MODEL_ID}`);
+    const followupToken = extractModelLabelToken([{ name: prLabel }]);
+    await run(await resolvePRCommentAdmissionAgent(followupToken, core.logger, []), 882);
+    assert.deepEqual(claimed.map(item => [item.kind, item.model, item.baseSha, item.issueNumber, item.prNumber]), [
+        ['execute', 'gpt-6.3-astra', baseSha, 880, undefined],
+        ['execute', 'gpt-6.3-astra', baseSha, 880, 882],
+    ]);
+
+    // A disabled Dot alias owns the exact trigger even when a shorter live
+    // local alias could otherwise interpret it as a model suffix.
+    const team = { ...local, config: { ...local.config, alias: 'team' } };
+    t.mock.method(registry, 'getAllAgents', () => [team]);
+    t.mock.method(registry, 'getAllConfigs', async () => [team.config, { ...dot, enabled: false }]);
+    liveIssue.labels = [label, { name: 'llm-team-dot' }];
+    await setPersistedConfig(core.db, 'agents', [{ ...dot, enabled: false }]);
+    t.after(async () => { await core.db('system_configs').where({ key: 'agents' }).delete(); });
+    await assert.rejects(dispatch({ ...parent, legacyPollEventId: undefined, legacyProcessingMarkers: undefined }), UnrecoverableError);
+    assert.equal(queued.length, 0, 'unavailable exact Dot alias must not launch Claude');
+    const exactAliasToken = extractModelLabelToken([{ name: 'llm-team-dot' }]);
+    await assert.rejects(resolvePRCommentAdmissionAgent(exactAliasToken, core.logger, []), /model label.*enabled agent/);
 });
 
 // A known trigger keeps its intake policy even on a worker with different settings.

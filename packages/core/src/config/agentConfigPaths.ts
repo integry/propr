@@ -14,6 +14,7 @@ export const DEFAULT_CONFIG_PATHS: Record<AgentType, string> = {
     opencode: '~/.config/opencode',
     vibe: '~/.vibe',
     grok: '~/.grok',
+    dot: '',
     pi: '~/.pi/agent'
 };
 
@@ -49,6 +50,7 @@ export const DEFAULT_CONFIG_PATH_MAPPINGS: Record<AgentType, readonly string[]> 
     opencode: ['OPENCODE_CONFIG_PATH', 'HOST_OPENCODE_XDG_DIR'],
     vibe: ['VIBE_CONFIG_PATH', 'HOST_VIBE_DIR'],
     grok: ['GROK_CONFIG_PATH', 'HOST_GROK_DIR'],
+    dot: [],
     pi: ['PI_CONFIG_PATH', 'HOST_PI_DIR']
 };
 
@@ -59,6 +61,7 @@ const PROVIDER_NAMES: Record<AgentType, string> = {
     opencode: 'OpenCode',
     vibe: 'Vibe',
     grok: 'Grok',
+    dot: 'Dot',
     pi: 'Pi'
 };
 
@@ -80,6 +83,7 @@ function validateCredentialMapping(value: string, source: string): string {
 
 /** The provider whose exact portable default this config path is, if any. */
 export function defaultConfigPathProvider(configPath: string): AgentType | undefined {
+    if (!configPath) return undefined;
     return (Object.keys(DEFAULT_CONFIG_PATHS) as AgentType[])
         .find(type => DEFAULT_CONFIG_PATHS[type] === configPath);
 }
@@ -97,6 +101,7 @@ export function resolveDefaultConfigPath(
     type: AgentType,
     environment: ConfigPathEnvironment = process.env
 ): string {
+    if (type === 'dot') throw new AgentConfigPathUnavailableError('Dot has no local credential directory');
     const source = DEFAULT_CONFIG_PATH_MAPPINGS[type].find(name => environment[name]?.trim());
     if (source) return validateCredentialMapping(environment[source]!, source);
     const defaultPath = DEFAULT_CONFIG_PATHS[type];

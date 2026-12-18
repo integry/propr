@@ -18,7 +18,8 @@ export function resolvePlanIssueDefaultSelection(
   const configuredAgent = defaultAgentAlias
     ? enabledAgents.find(agent => agent.alias === defaultAgentAlias)
     : undefined;
-  const fallbackAgent = enabledAgents.find(agent => agent.alias === 'default') ?? enabledAgents[0];
+  const fallbackAgents = enabledAgents.filter(agent => agent.type !== 'dot');
+  const fallbackAgent = fallbackAgents.find(agent => agent.alias === 'default') ?? fallbackAgents[0];
   const selectedAgent = configuredAgent ?? fallbackAgent;
 
   return {

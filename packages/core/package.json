@@ -19,6 +19,10 @@
       "types": "./dist/diagnostics/index.d.ts",
       "default": "./dist/diagnostics/index.js"
     },
+    "./mcp": {
+      "types": "./dist/services/mcp/index.d.ts",
+      "default": "./dist/services/mcp/index.js"
+    },
     "./package.json": "./package.json"
   },
   "engines": {

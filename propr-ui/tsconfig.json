@@ -10,7 +10,8 @@
     "moduleResolution": "bundler",
     "baseUrl": ".",
     "paths": {
-      "@propr/client": ["../packages/client/src/index.ts"]
+      "@propr/client": ["../packages/client/src/index.ts"],
+      "@propr/core/mcp": ["../packages/core/src/services/mcp/index.ts"]
     },
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,

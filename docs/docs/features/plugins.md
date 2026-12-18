@@ -66,8 +66,8 @@ own tests and as a reference for plugin authors.
 | [Jira Cloud](../plugins/jira.md) (`jira`) | The same hand-off for Jira Cloud: a label on a ticket of a mapped project creates a GitHub issue that starts a task; ProPR comments on the ticket and transitions it as the work progresses. |
 | [Sentry](../plugins/sentry.md) (`sentry`) | An error reported by Sentry for a mapped project creates one GitHub issue with the stack trace attached. Starting a task is off by default, and limited by event count, environment and a daily cap when switched on. ProPR comments on the Sentry issue when the pull request merges. |
 | [Notion](../plugins/notion.md) (`notion`) | Lets the agent read the Notion pages an issue or pull request links to, such as specifications, through Notion's hosted MCP server with read and search tools only. No handlers or commands: a manifest and a skill. |
-| [Cloudflare](../plugins/cloudflare.md) (`cloudflare`) | `/deploy` (or `/deploy-cloudflare`) on a pull request has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL. Previews only: production follows the merge. No handlers. |
-| [Vercel](../plugins/vercel.md) (`vercel`) | `/deploy` (or `/deploy-vercel`) on a pull request has the agent create a Vercel preview deployment of the head commit through Vercel's MCP server and reply with the URL. Production only when allowed. No handlers. |
+| [Cloudflare](../plugins/cloudflare.md) (`cloudflare`) | `/deploy` (or `/deploy-cloudflare`) on a pull request has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL. The agent is instructed to request previews; see the plugin's production access limits. No handlers. |
+| [Vercel](../plugins/vercel.md) (`vercel`) | `/deploy` (or `/deploy-vercel`) on a pull request has the agent create a Vercel preview deployment of the head commit through Vercel's MCP server and reply with the URL. Use preview-only provider permissions if production must be unreachable. No handlers. |
 
 ## The manifest
 
@@ -401,7 +401,7 @@ browser.
 ### Catalog
 
 The catalog shows one card per plugin: an icon for its category, its name,
-one-line description, category and a state badge. Filter by **Category** or
+short description, category and a state badge. Filter by **Category** or
 type in **Search by name**.
 
 | Badge | Meaning |
@@ -424,11 +424,10 @@ needed connection is set.
 Open a card to see the plugin's steps, always in this order, each marked
 **Done** or **To do**:
 
-1. **Install.** The step says what the plugin adds in plain words, for example
-   "Adds 1 MCP server the agent can read from", "Runs 1 local server inside
-   the task container" or "Adds the /example-notes command", and lists the
-   permissions it asks for, each with a one-line explanation. When a local
-   package server receives secret variables, the step shows the package, its
+1. **Install.** Review the requested permissions and any command write-access
+   requirements before installing. Expand **What it adds** for the full manifest
+   description and list of contributions. Installing does not enable a plugin.
+   When a local package server receives secret variables, the step shows the package, its
    exact version and the variable names, with a required checkbox confirming
    that those secrets are readable inside the task container. **Install**
    stays unavailable until it is ticked. After an upgrade that needs approval,

@@ -10,11 +10,12 @@ import type { RouteMethod } from '../routeRegistry.js';
  * - `public`: no credentials; discovery, pairing bootstrap and login flows.
  * - `instanceToken`: possession of the desktop instance token being acted on.
  * - `mcp`: an MCP OAuth access token; the tool decides the required scope.
+ * - `dotWorker`: a dedicated Dot worker OAuth access token or legacy registered worker bearer, never an ordinary MCP token.
  * - `webhook`: a GitHub webhook signature (`X-Hub-Signature-256`).
  * - `browserSession`: a browser session cookie only (HTML consent pages).
  * - `fleetSecret`: the hosted Fleet control secret (`x-propr-fleet-secret`).
  */
-export type RouteAuth = 'member' | 'public' | 'instanceToken' | 'mcp' | 'webhook' | 'browserSession' | 'fleetSecret' | 'extensionGrant';
+export type RouteAuth = 'member' | 'public' | 'instanceToken' | 'mcp' | 'dotWorker' | 'webhook' | 'browserSession' | 'fleetSecret' | 'extensionGrant';
 
 export interface RegisteredRoute {
   method: RouteMethod;
@@ -32,6 +33,9 @@ export interface ResponseDoc {
   /** A schema registered in `apiSchemas`; omitted for empty or non-JSON bodies. */
   schema?: z.ZodType;
   contentType?: string;
+  /** Raw bytes of the declared media type, with no text or JSON encoding. */
+  binary?: boolean;
+  headers?: HeaderDoc[];
 }
 
 export interface HeaderDoc {
@@ -39,6 +43,7 @@ export interface HeaderDoc {
   description: string;
   required?: boolean;
   maxLength?: number;
+  pattern?: string;
 }
 
 /** OpenAPI annotation of one registered route. */
@@ -64,7 +69,8 @@ export interface RouteDoc {
   /**
    * `legacy` (the default) marks the operation `x-legacy-error`: its errors use
    * the ad-hoc `LegacyError` shape. `envelope` routes return `ErrorEnvelope`.
+   * `empty` routes specify their own bodyless refusal statuses without JSON defaults.
    */
-  errors?: 'legacy' | 'envelope';
+  errors?: 'legacy' | 'envelope' | 'empty';
   deprecated?: boolean;
 }

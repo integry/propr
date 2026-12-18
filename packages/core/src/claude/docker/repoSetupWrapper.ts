@@ -8,7 +8,7 @@ import { cloneRunStartsAsRoot } from '../../git/workspaceTransportScript.js';
 
 export { buildAgentContainerResourceArgs };
 
-const ENTRYPOINT_PATHS: Record<AgentType, string> = {
+const ENTRYPOINT_PATHS: Record<Exclude<AgentType, 'dot'>, string> = {
     claude: '/home/node/claude-entrypoint.sh',
     codex: '/home/node/codex-entrypoint.sh',
     antigravity: '/home/node/antigravity-entrypoint.sh',
@@ -18,7 +18,7 @@ const ENTRYPOINT_PATHS: Record<AgentType, string> = {
     pi: '/opt/propr/pi-entrypoint.sh'
 };
 
-const GIT_IDENTITIES: Record<AgentType, { name: string; email: string }> = {
+const GIT_IDENTITIES: Record<Exclude<AgentType, 'dot'>, { name: string; email: string }> = {
     claude: { name: 'ProPR Claude Bot', email: 'claude-bot@propr.dev' },
     codex: { name: 'ProPR Codex Bot', email: 'codex-bot@propr.dev' },
     antigravity: { name: 'ProPR Antigravity Bot', email: 'antigravity-bot@propr.dev' },
@@ -73,7 +73,7 @@ fi
 exec "$entrypoint" "$@"
 `.trim();
 
-function repoSetupEnvironment(agentType: AgentType): AgentRunRepoSetup['env'] {
+function repoSetupEnvironment(agentType: Exclude<AgentType, 'dot'>): AgentRunRepoSetup['env'] {
     const gitIdentity = GIT_IDENTITIES[agentType];
     return [
         { name: 'PROPR_AGENT_TYPE', value: agentType },
@@ -92,6 +92,7 @@ function repoSetupEnvironment(agentType: AgentType): AgentRunRepoSetup['env'] {
  * the workflow wrapper of the current execution is captured.
  */
 export function buildAgentRunRepoSetup(agentType: AgentType): AgentRunRepoSetup {
+    if (agentType === 'dot') throw new Error('Dot does not run in a local container');
     const execution = repositoryWorkflowExecution.getStore();
     const wrapper = execution ? buildWorkflowWrapper(execution.workflow, execution.marker) : REPO_SETUP_WRAPPER_SCRIPT;
     // Pi's setup, validation and cleanup hooks can write to node's executable

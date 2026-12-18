@@ -1,5 +1,6 @@
 import { runtimeLabel, agentRuntimeLabel, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability } from '@propr/shared';
 import { RuntimeBetaBadge, RuntimeCapabilityNote } from '../../components/AgentExecutionRuntime';
+import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import React from 'react';
 import {
   AGENT_DISPLAY_ORDER,
@@ -42,20 +43,21 @@ const AgentTypeSelector: React.FC<AgentTypeSelectorProps> = ({ value, onChange, 
           type="button"
           aria-pressed={value === type}
           onClick={() => onChange(type)}
-          disabled={runtime && !runtime.agentTypes.includes(type)}
-          title={runtime && !runtime.agentTypes.includes(type) ? `${runtimeLabel(runtime.runtime)} cannot run ${agentRuntimeLabel(type)}` : undefined}
+          disabled={runtime && type !== 'dot' && !runtime.agentTypes.includes(type)}
+          title={runtime && type !== 'dot' && !runtime.agentTypes.includes(type) ? `${runtimeLabel(runtime.runtime)} cannot run ${agentRuntimeLabel(type)}` : undefined}
           className={`px-3 py-1.5 rounded-md text-sm font-medium capitalize transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
             value === type
               ? 'bg-primary-50 text-primary-700 shadow-sm'
               : 'text-gray-600 hover:text-gray-900'
           }`}
         >
-          {type === 'opencode' ? 'OpenCode' : type === 'antigravity' ? 'Antigravity' : type}
+          {type === 'dot' ? <span className="inline-flex items-center gap-1"><ProviderLogo provider="dot" className="size-4" />Dot</span>
+            : type === 'opencode' ? 'OpenCode' : type === 'antigravity' ? 'Antigravity' : type}
         </button>
       ))}
     </div>
-    {runtime && AGENT_DISPLAY_ORDER.some(type => !runtime.agentTypes.includes(type)) &&
-      <RuntimeCapabilityNote>{runtimeLabel(runtime.runtime)} cannot run {AGENT_DISPLAY_ORDER.filter(type => !runtime.agentTypes.includes(type)).map(agentRuntimeLabel).join(', ')}.</RuntimeCapabilityNote>}
+    {runtime && AGENT_DISPLAY_ORDER.some(type => type !== 'dot' && !runtime.agentTypes.includes(type)) &&
+      <RuntimeCapabilityNote>{runtimeLabel(runtime.runtime)} cannot run {AGENT_DISPLAY_ORDER.filter(type => type !== 'dot' && !runtime.agentTypes.includes(type)).map(agentRuntimeLabel).join(', ')}.</RuntimeCapabilityNote>}
   </div>
 );
 

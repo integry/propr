@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from "@propr/shared";
 import {
   getSettings,
   updateSetting,
@@ -78,7 +79,9 @@ function getSettingDescription(key: SettingKey): string {
     clean_branch_update_mode: "Automatically update cleanly behind PR branches: off (default), failing_or_active or all_open",
     auto_resolve_merge_conflicts: "Automatically resolve merge conflicts",
     auto_resolve_merge_conflicts_max_attempts: "Maximum automatic merge-conflict resolution attempts per PR in 24h (1-50, default 3)",
-    dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",
+    dashboard_summary_enabled: DASHBOARD_AI_ACTIVITY_AVAILABLE
+      ? "Experimental: enable AI-generated dashboard activity summaries (off by default)"
+      : "Paused in this release. Saves the preference only; no summaries or LLM calls.",
     ultrafix_independent: "Pin independent reviewer and fixer models for Ultrafix by default",
     followup_requires_assignment: "Only users assigned to a task may start follow-ups on it (no effect on unassigned tasks)",
     review_status_check_enabled: "Publish each review result as a `ProPR review` check run or commit status on the reviewed commit (on by default)",

@@ -59,7 +59,7 @@ How the line behaves:
 - The line never takes more than 512 characters. New pull request descriptions keep that much room free, so the line still fits when it grows longer than it was at creation. If a person fills the body so close to GitHub's 65,536-character limit that the line doesn't fit, ProPR writes a shorter line with just the state and the time. If even that doesn't fit, ProPR leaves the line out. Your text is never shortened to make room.
 - If an update fails, the task, review or loop that caused it carries on as normal. The failure is logged, and the next change tries again. Updates started by a base push or by the worker starting have no next change to rely on, so ProPR retries them after about 3, 10, 30 and 60 seconds; that includes an update that could only write "checks could not be read" because GitHub rejected a check read. A commit with more checks than ProPR reads is not retried: reading again would not lift that limit.
 
-The line has no setting and can't be turned off. ProPR already owns that part of the body, and the edits leave no timeline entry, so there is nothing to opt out of. Pull requests ProPR did not create never get the line.
+The line has no setting and can't be turned off. ProPR already owns that part of the body, and the edits leave no timeline entry, so there is nothing to opt out of. Pull requests this instance did not create never get a line from it. If such a pull request already has a status line, ProPR leaves it in place, even when the pull request closes. On a shared repository, an instance with a verified origin for another instance leaves that pull request's status alone even if it matches a stale local record.
 
 ## The status in the pull request title
 

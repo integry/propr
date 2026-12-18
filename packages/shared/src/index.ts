@@ -1,8 +1,12 @@
+/** Temporary release gate for the experimental dashboard AI activity strip; saved opt-ins remain intact. */
+export const DASHBOARD_AI_ACTIVITY_AVAILABLE: boolean = false;
+
 // Export all model definitions
 export {
   type AgentType,
   type AgentDisplayInfo,
   AGENT_TYPES,
+  LOCAL_AGENT_TYPES,
   type ModelInfo,
   CLAUDE_MODELS,
   CODEX_MODELS,
@@ -14,6 +18,8 @@ export {
   currentVibeModel,
   GROK_MODELS,
   PI_MODELS,
+  DOT_MODELS,
+  DOT_MODEL_ID,
   ALL_MODELS,
   AGENT_MODELS,
   AGENT_DISPLAY,
@@ -735,3 +741,21 @@ export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
 export * from './ultrafixRoles.js';
 
 export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';
+
+export {
+    DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES,
+    type DotPlanFile, type DotPlanOutputPayload,
+    DOT_PREVIEW_PNG_MAX_BYTES, DOT_PREVIEW_PNG_MAX_BASE64_LENGTH, type DotPreviewImage,
+    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
+    type DotMergeFile, type DotMergeOutputPayload,
+    DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN, readDotReviewExecution,
+    type DotReviewExecution, type DotReviewEffort,
+    DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS, DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE,
+} from './dotAgentProtocol.js';
+export { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, syntheticModelMayRouteToDot } from './dotInvocationCapabilities.js';
+
+export {
+    DOT_SUBAGENT_MODELS, DOT_SUBAGENT_REASONING_EFFORTS, getDotSubagentReasoningEfforts,
+    isDotSubagentModelId, normalizeDotSubagentDefaults,
+    type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
+} from './dotSubagentDefaults.js';

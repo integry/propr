@@ -20,7 +20,7 @@ type CapacityJob<T extends AgentCapacityDeferralData> = {
     data: T; updateData(data: T): Promise<unknown>; queueName?: string; id?: string | null;
 };
 
-export interface AgentCapacityRequest { agentAlias: string; model?: string }
+export interface AgentCapacityRequest { agentAlias: string; model?: string; rejectDotFor?: import('@propr/core').RestrictedDotInvocation }
 
 interface RoutingRegistry { beginRoutingSession: Parameters<typeof import('@propr/core').reserveAgentCapacity>[0]['beginRoutingSession'] }
 
