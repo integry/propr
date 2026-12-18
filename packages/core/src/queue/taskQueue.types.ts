@@ -1,3 +1,4 @@
+import type { AutomaticCiReport } from '../webhook/automaticCiFollowupEvidence.js';
 import type { ManualDotMergeRoute } from '../config/manualDotMergeRoute.js';
 // Task queue type definitions
 import type { Job } from 'bullmq';
@@ -244,6 +245,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 }
 
 export interface UnprocessedComment {
+    /** Compact authenticated source evidence; not execution authority. */
+    automaticCiReport?: AutomaticCiReport;
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */
     agentAdmissionParentProof?: string;
     /** Verified parent hint; the selected comment body is validated again before admission. */

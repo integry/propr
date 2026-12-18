@@ -193,6 +193,16 @@ if sealed then
     if job == executor and resumeAt and now < tonumber(resumeAt) then return {'deferred', resumeAt} end
     return {'sealed', executor}
 end
+if op == 'claim' and job == fallback and ARGV[5] == 'primary-stopped' then
+    -- The trusted worker verified the exact original task's durable Stop.
+    -- Preserve the generation receipt, but neither owner may run its reports.
+    redis.call('HSET', key, 'sealedBy', primary, 'terminal', '1')
+    for _, field in ipairs(redis.call('HKEYS', key)) do
+        if string.sub(field, 1, 2) == 'p:' then redis.call('HDEL', key, field) end
+    end
+    redis.call('HDEL', key, 'owner', 'token', 'until')
+    return {'terminal', primary}
+end
 if now < wake then return {'not-ready'} end
 
 local token = ARGV[3]
@@ -316,6 +326,10 @@ export class AutomaticCiCooldownSpool {
         return { status: result[0] as MutationStatus };
     }
 
+    appendGuarded(scope: AutomaticCiSpoolScope, comment: AutomaticCiSpoolComment, guard: AutomaticCiAppendGuard): Promise<Mutation> {
+        return this.append(scope, comment, guard);
+    }
+
     async withdraw(scope: AutomaticCiSpoolScope, id: number, revision: number): Promise<Mutation> {
         positiveInteger(id, 'comment ID');
         positiveInteger(revision, 'comment revision');
@@ -325,8 +339,8 @@ export class AutomaticCiCooldownSpool {
 
     async claim(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, options?: {
         leaseMs?: number;
-        /** Set only after verifying the exact original retry cannot still run. */
-        primaryState?: 'primary-unavailable';
+        /** Requires exact durable queue and task evidence under the current PR lease. */
+        primaryState?: 'primary-unavailable' | 'primary-stopped';
     }): Promise<Claim> {
         const leaseMs = options?.leaseMs ?? MAX_LEASE_MS;
         positiveInteger(leaseMs, 'lease duration');
