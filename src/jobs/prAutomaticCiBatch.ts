@@ -26,21 +26,30 @@ type WorkerJob = Pick<Job<CommentJobData>, 'id' | 'data' | 'token' | 'moveToDela
 type WorkerSpool = Pick<AutomaticCiCooldownSpool, 'claim' | 'seal' | 'readHandoff' | 'settleHandoff' | 'deferExecution' | 'withdraw'>;
 type PrimaryState = 'primary-stopped' | 'primary-unavailable' | undefined;
 
+function hasNonAutomaticIntent(data: CommentJobData): boolean {
+    return Boolean((data.commandMode && data.commandMode !== 'default')
+        || data.pluginCommand || data.systemAction || data.llmOverride || data.commandMeta || data.commandCommentId
+        || data.ultrafixMeta || data.requestedModels?.length || data.agentAdmissionParent);
+}
+
+function fallbackHasOwnWork(data: CommentJobData): boolean {
+    return Boolean(data.commentId || data.commentBody || data.comments?.length || data.claimedPendingComments?.length);
+}
+
+function validDescriptor(data: CommentJobData, descriptor: AutomaticCiCooldownJob): boolean {
+    return Boolean(descriptor.route?.branchName && descriptor.primaryJobId !== descriptor.fallbackJobId
+        && descriptor.expectedHeadSha && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(descriptor.expectedHeadSha)
+        && descriptor.route.branchName === data.branchName && (descriptor.route.llm ?? null) === (data.llm ?? null));
+}
+
 export function automaticCiBatchHandle(
     job: Pick<WorkerJob, 'id' | 'data'>, lockKey: string, lockToken: string,
 ): BatchHandle | undefined {
     const { automaticCiCooldown: descriptor, repoOwner, repoName, pullRequestNumber } = job.data;
-    if (!descriptor || !job.id || !descriptor.route?.branchName || descriptor.primaryJobId === descriptor.fallbackJobId
-        || !descriptor.expectedHeadSha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(descriptor.expectedHeadSha)
-        || descriptor.route.branchName !== job.data.branchName || (descriptor.route.llm ?? null) !== (job.data.llm ?? null)
-        || (job.data.commandMode && job.data.commandMode !== 'default')
-        || job.data.pluginCommand || job.data.systemAction || job.data.llmOverride || job.data.commandMeta
-        || job.data.commandCommentId || job.data.ultrafixMeta || job.data.requestedModels?.length
-        || job.data.agentAdmissionParent) return;
+    if (!descriptor || !job.id || !validDescriptor(job.data, descriptor) || hasNonAutomaticIntent(job.data)) return;
     if (descriptor.role !== 'primary' && descriptor.role !== 'fallback') return;
     if (job.id !== (descriptor.role === 'primary' ? descriptor.primaryJobId : descriptor.fallbackJobId)) return;
-    if (descriptor.role === 'fallback' && (job.data.commentId || job.data.commentBody
-        || job.data.comments?.length || job.data.claimedPendingComments?.length)) return;
+    if (descriptor.role === 'fallback' && fallbackHasOwnWork(job.data)) return;
     const scope = { repoOwner, repoName, pullRequestNumber, ...descriptor.route, generation: descriptor.generation };
     return { scope, lease: { jobId: job.id, lockKey, lockToken }, descriptor };
 }
@@ -49,80 +58,78 @@ type PrimaryQueueRecord = Pick<Job<CommentJobData>, 'id' | 'data' | 'getState' |
 type PrimaryTaskRecord = {
     taskId: string; state: string; terminalReason?: string | null; correlationId?: string | null;
     issueRef: { repoOwner: string; repoName: string; number: number };
-
 };
+
+function sameResource(scope: AutomaticCiSpoolScope, target: { repoOwner: string; repoName: string }, number: number): boolean {
+    return number === scope.pullRequestNumber && target.repoOwner.toLowerCase() === scope.repoOwner.toLowerCase()
+        && target.repoName.toLowerCase() === scope.repoName.toLowerCase();
+}
+
+function samePrimaryDescriptor(
+    { descriptor, scope }: BatchHandle, primary: PrimaryQueueRecord, task: PrimaryTaskRecord,
+): boolean {
+    const meta = primary.data.automaticCiCooldown;
+    return Boolean(primary.id === descriptor.primaryJobId && meta?.role === 'primary'
+        && meta.primaryJobId === descriptor.primaryJobId && meta.fallbackJobId === descriptor.fallbackJobId
+        && meta.generation === descriptor.generation && meta.expectedHeadSha === descriptor.expectedHeadSha
+        && meta.route.branchName === scope.branchName && (meta.route.llm ?? null) === (scope.llm ?? null)
+        && meta.route.reasoningLevel === scope.reasoningLevel && primary.data.correlationId === task.correlationId
+        && sameResource(scope, primary.data, primary.data.pullRequestNumber));
+}
 
 /** A missing queue row, a resumable FAILED run, or an unexplained cancellation is not positive fallback authority. */
 export async function inspectAutomaticCiPrimary(
-    { descriptor, scope }: BatchHandle,
+    handle: BatchHandle,
     getJob: (id: string) => Promise<PrimaryQueueRecord | undefined>,
     getTask: (id: string) => Promise<PrimaryTaskRecord | null>,
 ): Promise<PrimaryState> {
+    const { descriptor, scope } = handle;
     const task = await getTask(descriptor.primaryJobId);
-    if (!task || task.taskId !== descriptor.primaryJobId || task.issueRef.number !== scope.pullRequestNumber
-        || task.issueRef.repoOwner.toLowerCase() !== scope.repoOwner.toLowerCase()
-        || task.issueRef.repoName.toLowerCase() !== scope.repoName.toLowerCase()) return;
+    if (!task || task.taskId !== descriptor.primaryJobId || !sameResource(scope, task.issueRef, task.issueRef.number)) return;
     const primary = await getJob(descriptor.primaryJobId);
     if (task.state === 'cancelled' && task.terminalReason === 'cancelled_by_user'
         && (!primary || primary.data.correlationId === task.correlationId)) return 'primary-stopped';
-    const meta = primary?.data.automaticCiCooldown;
-    if (!primary || primary.id !== descriptor.primaryJobId || !meta || meta.role !== 'primary'
-        || meta.primaryJobId !== descriptor.primaryJobId || meta.fallbackJobId !== descriptor.fallbackJobId
-        || meta.generation !== descriptor.generation || meta.expectedHeadSha !== descriptor.expectedHeadSha
-        || meta.route.branchName !== scope.branchName
-        || (meta.route.llm ?? null) !== (scope.llm ?? null) || meta.route.reasoningLevel !== scope.reasoningLevel
-        || primary.data.repoOwner.toLowerCase() !== scope.repoOwner.toLowerCase()
-        || primary.data.repoName.toLowerCase() !== scope.repoName.toLowerCase()
-        || primary.data.pullRequestNumber !== scope.pullRequestNumber
-        || primary.data.correlationId !== task.correlationId) return;
+    if (!primary || !samePrimaryDescriptor(handle, primary, task)) return;
     if (task.state === 'failed' && await primary.getState() === 'failed'
         && primary.attemptsMade >= (primary.opts.attempts ?? 1)) return 'primary-unavailable';
 }
 
-/** The current-PR lease, verified queue identity and durable ledger precede all prompt preparation. */
-export async function activateAutomaticCiBatch(params: {
+type ActivationParams = {
     handle: BatchHandle;
     spool: WorkerSpool;
     readPrimary: (handle: BatchHandle) => Promise<PrimaryState>;
     verify: (scope: AutomaticCiSpoolScope, row: AutomaticCiSpoolComment) => Promise<VerifiedAutomaticCiOverlay>;
     checkActive: () => Promise<boolean>;
     now?: () => number;
-}): Promise<Activation> {
-    const { handle, spool, verify, checkActive, readPrimary, now = Date.now } = params;
+};
+
+function waitForBatch(now: () => number): Activation {
+    return { status: 'wait', when: now() + CHECK_AGAIN_MS };
+}
+
+async function obtainAutomaticCiClaim(params: ActivationParams) {
+    const { handle, spool, readPrimary, checkActive } = params;
     const { scope, lease, descriptor } = handle;
-    const wait = (): Activation => ({ status: 'wait', when: now() + CHECK_AGAIN_MS });
-    if (!await checkActive()) return { status: 'skip' };
-    let claim = await spool.claim(scope, lease);
-    if (descriptor.role === 'fallback' && claim.status === 'primary-pending') {
-        const primaryState = await readPrimary(handle);
-        if (!await checkActive()) return { status: 'skip' };
-        if (!primaryState) return wait();
-        claim = await spool.claim(scope, lease, { primaryState });
-    }
-    if (claim.status === 'missing') return { status: descriptor.role === 'primary' ? 'legacy' : 'skip' };
-    if (claim.status === 'deferred') return { status: 'wait', when: claim.resumeAt };
-    if ((claim.status === 'sealed' && claim.executionJobId !== lease.jobId) || claim.status === 'terminal') return { status: 'skip' };
-    if (claim.status !== 'claimed' && claim.status !== 'sealed') {
-        if (claim.status === 'wrong-owner' || claim.status === 'lease-lost') throw new Error('Automatic CI batch ownership was not verified');
-        return wait();
-    }
-    if (claim.status === 'claimed') {
-        if (!await checkActive()) return { status: 'skip' };
-        const sealed = await spool.seal(scope, lease, claim);
-        if (sealed.status === 'changed') return wait();
-        if (sealed.status !== 'sealed') throw new Error('Could not durably seal automatic CI batch ownership');
-    }
+    const claim = await spool.claim(scope, lease);
+    if (descriptor.role !== 'fallback' || claim.status !== 'primary-pending') return claim;
+    const primaryState = await readPrimary(handle);
+    if (!await checkActive()) return { status: 'inactive' } as const;
+    return primaryState ? spool.claim(scope, lease, { primaryState }) : claim;
+}
+
+async function readVerifiedOverlay(params: ActivationParams): Promise<Activation> {
+    const { handle, spool, verify, checkActive, now = Date.now } = params;
+    const { scope, lease, descriptor } = handle;
     const handoff = await spool.readHandoff(scope, lease);
     if (handoff.status === 'terminal') return { status: 'skip' };
-    if (handoff.status !== 'sealed') return wait();
-
+    if (handoff.status !== 'sealed') return waitForBatch(now);
     const overlay: UnprocessedComment[] = [];
     let headSha: string | undefined;
     for (const row of handoff.comments) {
         const current = await verify(scope, row);
-        if (current.status === 'unverified') return wait();
+        if (current.status === 'unverified') return waitForBatch(now);
         if (current.status === 'stale') continue;
-        if (headSha && current.headSha !== headSha) return wait();
+        if (headSha && current.headSha !== headSha) return waitForBatch(now);
         headSha = current.headSha;
         overlay.push(current.comment);
     }
@@ -133,6 +140,36 @@ export async function activateAutomaticCiBatch(params: {
         return { status: 'skip' };
     }
     return { status: 'ready', handle, overlay, headSha };
+}
+
+/** The current-PR lease, verified queue identity and durable ledger precede all prompt preparation. */
+export async function activateAutomaticCiBatch(params: ActivationParams): Promise<Activation> {
+    const { handle, spool, checkActive, now = Date.now } = params;
+    if (!await checkActive()) return { status: 'skip' };
+    const claim = await obtainAutomaticCiClaim(params);
+    switch (claim.status) {
+        case 'missing':
+            return { status: handle.descriptor.role === 'primary' ? 'legacy' : 'skip' };
+        case 'deferred':
+            return { status: 'wait', when: claim.resumeAt };
+        case 'terminal':
+        case 'inactive':
+            return { status: 'skip' };
+        case 'sealed':
+            return claim.executionJobId === handle.lease.jobId ? readVerifiedOverlay(params) : { status: 'skip' };
+        case 'claimed': {
+            if (!await checkActive()) return { status: 'skip' };
+            const sealed = await spool.seal(handle.scope, handle.lease, claim);
+            if (sealed.status === 'changed') return waitForBatch(now);
+            if (sealed.status !== 'sealed') throw new Error('Could not durably seal automatic CI batch ownership');
+            return readVerifiedOverlay(params);
+        }
+        case 'wrong-owner':
+        case 'lease-lost':
+            throw new Error('Automatic CI batch ownership was not verified');
+        default:
+            return waitForBatch(now);
+    }
 }
 
 /** A BullMQ delay must preserve the stable job ID and require the active queue token. */

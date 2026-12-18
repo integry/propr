@@ -1,7 +1,7 @@
 import {
     extractLlmFromKeywords, getBotUsername, getFollowupKeywords, parseSlashCommand,
     readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead,
-    type AutomaticCiEvidenceClient, type AutomaticCiReport, type AutomaticCiSpoolComment, type AutomaticCiSpoolScope,
+    type AutomaticCiEvidenceClient, type AutomaticCiReport, type AutomaticCiSpoolComment, type AutomaticCiSpoolScope, type UnprocessedComment,
 } from '@propr/core';
 import type { VerifiedAutomaticCiOverlay } from './prAutomaticCiBatch.js';
 
@@ -70,4 +70,26 @@ export function createAutomaticCiVerifier(github: AutomaticCiEvidenceClient, exp
             return verify(scope, ref, false);
         },
     };
+}
+
+/** Keep verified originals and overlay in one transient execution input set. */
+export async function collectAutomaticCiInputs(params: {
+    scope: AutomaticCiSpoolScope;
+    ordinaryComments: readonly UnprocessedComment[];
+    activation: { overlay: UnprocessedComment[]; headSha?: string };
+    verifier: Pick<ReturnType<typeof createAutomaticCiVerifier>, 'verifyOriginal'>;
+}): Promise<{ comments: UnprocessedComment[]; headSha?: string } | undefined> {
+    const { scope, ordinaryComments, activation, verifier } = params;
+    let { headSha } = activation;
+    const accepted = new Map(activation.overlay.map(comment => [comment.id, comment]));
+    for (const original of ordinaryComments) {
+        if (accepted.has(original.id)) continue;
+        const verified = await verifier.verifyOriginal(scope, original.id, original.automaticCiReport);
+        if (verified.status === 'unverified') return;
+        if (verified.status === 'stale') continue;
+        if (headSha && headSha !== verified.headSha) return;
+        headSha = verified.headSha;
+        accepted.set(original.id, verified.comment);
+    }
+    return { comments: [...accepted.values()], headSha };
 }

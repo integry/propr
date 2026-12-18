@@ -295,6 +295,43 @@ export async function handlePRCommentLockContention(
     return { status: 'rescheduled', reason: 'pr_locked_by_other_job', replacementTaskId };
 }
 
+async function deferLivePRComment(input: {
+    params: PreExecutionRecoveryParams & { keepQueueIdentity?: boolean };
+    collision: NonNullable<Awaited<ReturnType<typeof inspectPRCommentContainerCollision>>>;
+    collisionAncestorTaskIds: string[];
+    remoteLivenessUnavailableAttempts: number;
+}): Promise<NonNullable<PreExecutionRecoveryDecision['result']>> {
+    const { params, collision, collisionAncestorTaskIds, remoteLivenessUnavailableAttempts } = input;
+    const { job, taskId, correlatedLogger } = params;
+    correlatedLogger.warn({
+        taskId,
+        collisionTaskId: collision.taskId,
+        liveness: collision.inspection.liveness,
+        inspectionSource: collision.source,
+        runtime: collision.runtime,
+        remoteLivenessUnavailableAttempts: remoteLivenessUnavailable ? remoteLivenessUnavailableAttempts : undefined,
+        containerId: collision.inspection.container?.id,
+        containerName: collision.inspection.container?.name,
+    }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
+    if (params.keepQueueIdentity) {
+        // A successful restart must retain the exact holder. Keep the
+        // existing provider/liveness checks, but wait in place.
+        if (!job.token) throw new Error('Automatic CI collision wait requires the active queue token');
+        await job.updateData({ ...job.data, remoteLivenessUnavailableAttempts });
+        await job.moveToDelayed(Date.now() + 60_000, job.token);
+        throw new DelayedError();
+    }
+    const replacementTaskId = await schedulePRCommentRecovery({
+        ...params,
+        delay: 60000,
+        reason: 'agent_container_already_running',
+        containerCollisionTaskId: job.data.containerCollisionTaskId ?? collision.taskId,
+        containerCollisionTaskIds: [...new Set([...collisionAncestorTaskIds, collision.taskId])],
+        remoteLivenessUnavailableAttempts,
+    });
+    return { status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId };
+}
+
 const MAX_REMOTE_LIVENESS_DEFERRALS = 3;
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
@@ -322,34 +359,11 @@ export async function evaluatePRCommentPreExecutionRecovery(
             remoteLivenessUnavailableAttempts: previousUnavailableAttempts,
         }, 'Remote agent liveness is still unavailable after three deferrals. Continuing follow-up recovery.');
     } else if (collision) {
-        const remoteLivenessUnavailableAttempts = remoteLivenessUnavailable ? previousUnavailableAttempts + 1 : 0;
-        correlatedLogger.warn({
-            taskId,
-            collisionTaskId: collision.taskId,
-            liveness: collision.inspection.liveness,
-            inspectionSource: collision.source,
-            runtime: collision.runtime,
-            remoteLivenessUnavailableAttempts: remoteLivenessUnavailable ? remoteLivenessUnavailableAttempts : undefined,
-            containerId: collision.inspection.container?.id,
-            containerName: collision.inspection.container?.name,
-        }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
-        if (params.keepQueueIdentity) {
-            // A successful restart must retain the exact holder. Keep the
-            // existing provider/liveness checks, but wait in place.
-            if (!job.token) throw new Error('Automatic CI collision wait requires the active queue token');
-            await job.updateData({ ...job.data, remoteLivenessUnavailableAttempts });
-            await job.moveToDelayed(Date.now() + 60_000, job.token);
-            throw new DelayedError();
-        }
-        const replacementTaskId = await schedulePRCommentRecovery({
-            ...params,
-            delay: 60000,
-            reason: 'agent_container_already_running',
-            containerCollisionTaskId: job.data.containerCollisionTaskId ?? collision.taskId,
-            containerCollisionTaskIds: [...new Set([...collisionAncestorTaskIds, collision.taskId])],
-            remoteLivenessUnavailableAttempts,
+        const result = await deferLivePRComment({
+            params, collision, collisionAncestorTaskIds,
+            remoteLivenessUnavailableAttempts: remoteLivenessUnavailable ? previousUnavailableAttempts + 1 : 0,
         });
-        return { preexistingState, result: { status: 'rescheduled', reason: 'agent_container_already_running', replacementTaskId } };
+        return { preexistingState, result };
     }
 
     if (!collision && previousUnavailableAttempts > 0) {
