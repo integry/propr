@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, describe, test } from 'node:test';
 import knex, { type Knex } from 'knex';
 import {
-  AGENT_RUNTIME_CAPABILITIES, AGENT_TYPES, AUTOMATION_DEFINITION_CONTRACT, EXTENSION_LIBRARY_CONTRACT, agentRuntimeCapabilities,
+  AGENT_RUNTIME_CAPABILITIES, AGENT_TYPES, AUTOMATION_DEFINITION_CONTRACT, DOT_AUTOMATION_REFUSAL, EXTENSION_LIBRARY_CONTRACT, agentRuntimeCapabilities,
   agentTypeSupportsProprMcp, extensionItemSkipReason, type AgentRuntimeCapabilityEntry, type AgentType, type ExtensionLibraryServer,
 } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/config/configManagerAgents.ts';
@@ -17,9 +17,9 @@ import { up as libraryMigration } from '../packages/core/src/db/migrations/20261
 import { launchCarriesExtensions } from '../src/jobs/agentRuns/agentTaskOptions.ts';
 
 /**
- * The runtime capability map is the one source of every extension and ProPR
- * MCP gate: flipping an entry turns each gate on or off for that agent type,
- * and nothing else names a runtime.
+ * The runtime capability map controls the shared extension and ProPR MCP
+ * gates. Automation admission also requires an agent that can enforce its
+ * scoped tool permissions; flipping a map entry cannot bypass that policy.
  */
 const NOW = Date.UTC(2026, 10, 27, 12);
 const map = AGENT_RUNTIME_CAPABILITIES as Record<AgentType, AgentRuntimeCapabilityEntry>;
@@ -83,9 +83,14 @@ describe('runtime capability map drives every gate', () => {
         assert.equal(launchCarriesExtensions({ agent: { config } }), enabled);
         // Agent definitions and automations: added items and ProPR MCP.
         const added = await validateAgentDefinitionRuntime(definition(type, { extensions: { servers: ['docs'], skills: [] } }), deps);
-        assert.equal(added === null, enabled, String(added));
         const mcp = await validateAgentDefinitionRuntime(definition(type, { capabilities: ['propr_mcp'] }), deps);
-        assert.equal(mcp === null, enabled, String(mcp));
+        if (type === 'dot') {
+          assert.equal(added, DOT_AUTOMATION_REFUSAL);
+          assert.equal(mcp, DOT_AUTOMATION_REFUSAL);
+        } else {
+          assert.equal(added === null, enabled, String(added));
+          assert.equal(mcp === null, enabled, String(mcp));
+        }
         assert.equal(agentTypeSupportsProprMcp(type), enabled);
         // Task submission routing of a legacy extension selection.
         const { routing } = await import('../packages/api/routes/taskSubmissionRoutes.ts');

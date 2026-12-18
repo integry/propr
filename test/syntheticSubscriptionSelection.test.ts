@@ -26,25 +26,33 @@ for (const account of accounts) {
 let probe: () => Promise<number>;
 let mode: 'bundled' | 'external';
 const previousTimeout = process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
+const previousAliasLimits = process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
 beforeEach(async () => {
   await db('account_usage_snapshots').del();
   probe = async () => 10;
   mode = 'bundled';
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '8000';
+  // Use real admission helpers without computing per-alias occupancy or connecting to Redis.
+  delete process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
 });
 afterEach(() => {
   if (previousTimeout === undefined) delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
   else process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = previousTimeout;
+  if (previousAliasLimits === undefined) delete process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
+  else process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = previousAliasLimits;
 });
 await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
   loadConfiguredDefaultAgentAlias: async () => null,
 } });
-await mock.module('../packages/core/src/config/configManagerAgents.js', { namedExports: { loadAgents: async () => accounts } });
-await mock.module('../packages/core/src/config/configManagerSyntheticAgents.js', { namedExports: { loadSyntheticAgents: async () => [] } });
+const loadTestAgents = async () => accounts;
+const loadTestSyntheticAgents = async () => [];
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
-  loadAgents: async () => accounts, loadSyntheticAgents: async () => [], getConfig: async () => undefined,
+  loadAgents: loadTestAgents, loadSyntheticAgents: loadTestSyntheticAgents, getConfig: async () => undefined,
   loadAgentTankSettings: async () => ({ mode, enabled: true, url: 'https://tank.invalid' }),
 } });
+// The cost gate reads agent configuration through its specific modules, not the config facade.
+await mock.module('../packages/core/src/config/configManagerAgents.js', { namedExports: { loadAgents: loadTestAgents } });
+await mock.module('../packages/core/src/config/configManagerSyntheticAgents.js', { namedExports: { loadSyntheticAgents: loadTestSyntheticAgents } });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 const updates = new EventEmitter();
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: {
@@ -62,10 +70,6 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { n
   }),
 } });
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { estimateTokens: () => 1 } });
-const capacityModule = await import('../packages/core/src/agents/agentCapacity.js');
-await mock.module('../packages/core/src/agents/agentCapacity.js', { namedExports: {
-  ...capacityModule, agentAliasHasCapacity: async () => true,
-} });
 const { SyntheticRoutingService, inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } =
   await import('../packages/core/src/services/syntheticRoutingService.js');
 await mock.module('@propr/core', { namedExports: { inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } });
@@ -100,7 +104,7 @@ function route(aliases: string[], failPrimary?: () => Promise<void>) {
 test('a failed refresh preserves a recent cost brake but cannot authorize capped routing', async () => {
   const { evaluateProviderCapacity } = await import('../packages/core/src/services/agents/agentRunCostGate.js');
   const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
-  const capacity = () => evaluateProviderCapacity('fallback', 90, { loadAgents: async () => accounts });
+  const capacity = () => evaluateProviderCapacity('fallback', 90);
   let probes = 0;
   probe = async () => { probes++; return 95; };
   await withPublication(() => readAccountUsageForAlias('fallback'));
@@ -172,6 +176,8 @@ test('a configured probe timeout fails closed, without cancelling the late cappe
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '150';
   await assert.rejects(route(['fallback']).select(), /fresh alias-specific usage data unavailable .*unknown/);
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '8000';
+  // Use real admission helpers without computing per-alias occupancy or connecting to Redis.
+  delete process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
   await withPublication(() => assert.rejects(route(['fallback']).select(), /session usage cap reached/));
   assert.equal(starts, 1, 'a timed-out caller leaves the active lease alone');
 });
