@@ -66,7 +66,7 @@ export function PluginDetail({ id }: { id: string }) {
       <PluginEnableStep view={view} busy={detail.busy} onChange={detail.setEnabled} />
       <PluginContributions view={view} />
       <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
-      {view.installation && <PluginActivity activity={activity} />}
+      {view.installation && <PluginActivity activity={activity} retryEnabled={view.installation.enabled} />}
       <PluginUninstall view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />
     </div>
   );
