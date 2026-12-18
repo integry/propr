@@ -254,22 +254,27 @@ withFixture('guarded append compares both exact delayed scores and active genera
     const guard = {
         indexKey, expectedIndexValue: 'generation-a', delayedKey, primaryJobId: schedule.primaryJobId,
         primaryScore: String(schedule.wakeAt * 4096), fallbackJobId: schedule.fallbackJobId,
-        fallbackScore: String(schedule.wakeAt * 4096 + 1),
+        fallbackScore: String(schedule.wakeAt * 4096 + 1), receiptKey: prefix + 'accepted:1',
     };
     await redis.set(indexKey, 'generation-a');
     await redis.zadd(delayedKey, guard.primaryScore, guard.primaryJobId, guard.fallbackScore, guard.fallbackJobId);
     assert.equal((await spool.appendGuarded(scope, comment(1), guard)).status, 'stored');
+    assert.equal(await redis.get(guard.receiptKey), scope.generation);
     await redis.zrem(delayedKey, guard.fallbackJobId);
-    assert.equal((await spool.appendGuarded(scope, comment(2), guard)).status, 'changed');
+    assert.equal((await spool.appendGuarded(scope, comment(2), { ...guard, receiptKey: prefix + 'accepted:2' })).status, 'changed');
+    assert.equal(await redis.exists(prefix + 'accepted:2'), 0);
     await redis.zadd(delayedKey, guard.fallbackScore, guard.fallbackJobId);
     await redis.set(indexKey, 'replacement-generation');
-    assert.equal((await spool.appendGuarded(scope, comment(3), guard)).status, 'changed');
+    assert.equal((await spool.appendGuarded(scope, comment(3), { ...guard, receiptKey: prefix + 'accepted:3' })).status, 'changed');
     await f.wake();
     await f.acquire(f.primary);
     const claimed = await spool.claim(scope, f.primary);
     if (claimed.status !== 'claimed') throw new Error('Expected claimed');
     await spool.seal(scope, f.primary, claimed);
     assert.deepEqual(await spool.readHandoff(scope, f.primary), { status: 'sealed', comments: [comment(1)] });
+    await spool.settleHandoff(scope, f.primary);
+    assert.equal((await spool.appendGuarded(scope, comment(1), guard)).status, 'duplicate');
+    assert.equal(await redis.get(guard.receiptKey), scope.generation);
 });
 
 withFixture('explicit Stop of the original suppresses all pre-seal automatic work without admitting a second job', async f => {

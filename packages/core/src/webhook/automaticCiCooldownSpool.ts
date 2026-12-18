@@ -41,6 +41,8 @@ export type AutomaticCiAppendGuard = {
     primaryScore: string;
     fallbackJobId: string;
     fallbackScore: string;
+    /** Private exact repo/PR/comment/body-revision key, survives Stop and wake. */
+    receiptKey: string;
 };
 
 type MutationStatus = 'created' | 'duplicate' | 'stored' | 'withdrawn' | 'superseded'
@@ -95,6 +97,9 @@ if op == 'open' or op == 'extend' then
     redis.call('PEXPIREAT', key, expires)
     return {'created'}
 end
+-- A lost webhook acknowledgement can replay after wake, cancellation or
+-- even spool expiry. An accepted exact-body receipt must beat all guards.
+if op == 'append' and KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 then return {'duplicate'} end
 if not alive then return {'missing'} end
 if (op == 'read' or op == 'claim' or op == 'release' or op == 'seal' or op == 'settle' or op == 'defer')
     and redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
@@ -125,6 +130,10 @@ if op == 'append' or op == 'withdraw' then
         if storedRev and tonumber(storedRev) == rev then
             if not previous then return {'superseded'} end
             if previous ~= ARGV[4] then return {'conflict'} end
+            if KEYS[4] then
+                local retain = tonumber(redis.call('HGET', key, 'maxWake')) + tonumber(ARGV[12])
+                redis.call('SET', KEYS[4], ARGV[11], 'PXAT', retain, 'NX')
+            end
             return {'duplicate'}
         end
         if sealed or now >= wake then return {'closed'} end
@@ -145,6 +154,10 @@ if op == 'append' or op == 'withdraw' then
         return {'withdrawn'}
     end
     redis.call('HSET', key, payloadKey, ARGV[4])
+    if KEYS[4] then
+        local retain = tonumber(redis.call('HGET', key, 'maxWake')) + tonumber(ARGV[12])
+        redis.call('SET', KEYS[4], ARGV[11], 'PXAT', retain, 'NX')
+    end
     return {'stored'}
 end
 
@@ -284,8 +297,8 @@ export class AutomaticCiCooldownSpool {
         ])).digest('hex');
         const storageKey = this.keyPrefix + hash;
         if (!lease) return await this.redis.eval(SPOOL_SCRIPT, 1, storageKey, operation, ...args) as string[];
-        if ('indexKey' in lease) return await this.redis.eval(SPOOL_SCRIPT, 3,
-            storageKey, lease.indexKey, lease.delayedKey, operation, ...args) as string[];
+        if ('indexKey' in lease) return await this.redis.eval(SPOOL_SCRIPT, 4,
+            storageKey, lease.indexKey, lease.delayedKey, lease.receiptKey, operation, ...args) as string[];
 
         jobIdentity(lease.jobId);
         if (!lease.lockToken || Buffer.byteLength(lease.lockToken, 'utf8') > 512) throw new RangeError('Invalid PR lock token');
@@ -322,7 +335,7 @@ export class AutomaticCiCooldownSpool {
         positiveInteger(comment.revision, 'comment revision');
         if (Buffer.byteLength(comment.payload, 'utf8') > MAX_PAYLOAD_BYTES) return { status: 'full' };
         const result = await this.call(scope, 'append', guard, comment.id, comment.revision, comment.payload, MAX_COMMENTS, guard?.expectedIndexValue ?? '', guard?.primaryJobId ?? '', guard?.primaryScore ?? '',
-            guard?.fallbackJobId ?? '', guard?.fallbackScore ?? '');
+            guard?.fallbackJobId ?? '', guard?.fallbackScore ?? '', scope.generation, AUTOMATIC_CI_WAKE_SLACK_MS);
         return { status: result[0] as MutationStatus };
     }
 
