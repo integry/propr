@@ -168,6 +168,8 @@ export type AutomaticCiCooldownJob = {
     role: 'primary' | 'fallback';
     primaryJobId: string;
     fallbackJobId: string;
+    /** Exact authenticated PR head pinned by both registered queue jobs. */
+    expectedHeadSha?: string;
     /** Original batch route; agent selection can update fields on the live job attempt. */
     route: { branchName: string; llm?: string | null; reasoningLevel?: ReasoningLevel };
 };
@@ -247,6 +249,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 export interface UnprocessedComment {
     /** Compact authenticated source evidence; not execution authority. */
     automaticCiReport?: AutomaticCiReport;
+    /** Handoff receipt only. Never return this live overlay to the generic pending queue. */
+    automaticCiOverlay?: true;
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */
     agentAdmissionParentProof?: string;
     /** Verified parent hint; the selected comment body is validated again before admission. */

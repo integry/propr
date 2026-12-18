@@ -399,9 +399,17 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
         return delivered ? finishPublishedComment(params, delivered) : { outcome: 'superseded' };
     }
     if (notice.delivery === 'normal_failure') return finishDeliveredFailure(params, record, notice.url);
+    if (parseClaimedComments(record).some(comment => comment.automaticCiOverlay)) {
+        // The worker had already crossed the recorded launch boundary. An
+        // ambiguous execution may not spawn another identity, or restore its
+        // accepted automatic overlay as ordinary generic work.
+        return holdForOperator(params, record, 'automatic_ci_execution_interrupted');
+    }
     const hold = await cancellationHold(params, record);
     if (hold) return hold;
-    await params.restoreComments(record, parseClaimedComments(record));
+    const allClaims = parseClaimedComments(record);
+    const ordinaryClaims = allClaims.filter(comment => comment.automaticCiOverlay !== true);
+    if (ordinaryClaims.length) await params.restoreComments(record, ordinaryClaims);
     // A successor that adopts this phase restores (deduplicated) and schedules
     // again. A cancellation that landed while the restoration was awaited must
     // not schedule replacement work: the restored claims are withdrawn from
@@ -410,7 +418,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // withdrawal is reconciled by the next pass's initial cancellation hold.
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return lateHold;
-    await params.scheduleRestoredComments?.(record);
+    if (ordinaryClaims.length) await params.scheduleRestoredComments?.(record);
     // The user can cancel while the follow-up job is being queued, too. The
     // finalizer's state read is the last one before cleanup: a cancellation it
     // finds withdraws the restored claims and holds the handoff, so the job

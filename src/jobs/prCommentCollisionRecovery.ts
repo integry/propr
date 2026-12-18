@@ -160,6 +160,9 @@ export async function schedulePRCommentRecovery(
     });
 
     const recoveryData = { ...job.data, ...(own.comments ? { comments: own.comments } : {}) };
+    // These private references authorize only the already persisted job ID.
+    // Generic replacements are never another owner of the CI overlay.
+    delete recoveryData.automaticCiCooldown;
     delete recoveryData.prProcessingLockToken;
     delete recoveryData.prLockWaitAttempts;
     delete recoveryData.predecessorWaitAttempts;
@@ -330,6 +333,14 @@ export async function evaluatePRCommentPreExecutionRecovery(
             containerId: collision.inspection.container?.id,
             containerName: collision.inspection.container?.name,
         }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
+        if (params.keepQueueIdentity) {
+            // A successful restart must retain the exact holder. Keep the
+            // existing provider/liveness checks, but wait in place.
+            if (!job.token) throw new Error('Automatic CI collision wait requires the active queue token');
+            await job.updateData({ ...job.data, remoteLivenessUnavailableAttempts });
+            await job.moveToDelayed(Date.now() + 60_000, job.token);
+            throw new DelayedError();
+        }
         const replacementTaskId = await schedulePRCommentRecovery({
             ...params,
             delay: 60000,
@@ -353,6 +364,9 @@ export async function evaluatePRCommentPreExecutionRecovery(
     }
 
     if (collisionCancellation) {
+        if (params.keepQueueIdentity) return {
+            preexistingState, result: { status: 'cancelled', reason: 'automatic_ci_legacy_collision_cancellation' },
+        };
         const replacementTaskId = await schedulePRCommentRecovery({
             ...params,
             delay: 3000,

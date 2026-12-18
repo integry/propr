@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { logger } from '@propr/core';
 import type { Logger } from 'pino';
 import fs from 'fs-extra';
@@ -94,6 +95,11 @@ export async function validateAndFilterComments(
             continue;
         }
 
+        if (comment.automaticCiReport && (!currentComment.updated_at
+            || currentComment.body !== comment.body
+            || createHash('sha256').update(JSON.stringify([currentComment.updated_at, currentComment.body])).digest('hex') !== comment.automaticCiReport.revision)) {
+            continue; // An edit after exact proof is a different request, never import its new text here.
+        }
         const commentWasEditedAfterQueuing = (comment as unknown as { updated_at?: string }).updated_at && currentComment.updated_at !== (comment as unknown as { updated_at?: string }).updated_at;
 
         // The completion footer binds the request this run executes. Command

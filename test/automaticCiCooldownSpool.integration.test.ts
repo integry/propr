@@ -245,3 +245,73 @@ withFixture('primary and overlay share one execution; fallback waits, then canno
     assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'terminal', executionJobId: primary.jobId });
     assert.equal((await spool.readHandoff(scope, fallback)).status, 'wrong-owner');
 });
+
+withFixture('guarded append compares both exact delayed scores and active generation atomically', async f => {
+    const { spool, scope, schedule, redis, prefix } = f;
+    await spool.open(scope, schedule);
+    const indexKey = prefix + 'index';
+    const delayedKey = prefix + 'delayed';
+    const guard = {
+        indexKey, expectedIndexValue: 'generation-a', delayedKey, primaryJobId: schedule.primaryJobId,
+        primaryScore: String(schedule.wakeAt * 4096), fallbackJobId: schedule.fallbackJobId,
+        fallbackScore: String(schedule.wakeAt * 4096 + 1),
+    };
+    await redis.set(indexKey, 'generation-a');
+    await redis.zadd(delayedKey, guard.primaryScore, guard.primaryJobId, guard.fallbackScore, guard.fallbackJobId);
+    assert.equal((await spool.appendGuarded(scope, comment(1), guard)).status, 'stored');
+    await redis.zrem(delayedKey, guard.fallbackJobId);
+    assert.equal((await spool.appendGuarded(scope, comment(2), guard)).status, 'changed');
+    await redis.zadd(delayedKey, guard.fallbackScore, guard.fallbackJobId);
+    await redis.set(indexKey, 'replacement-generation');
+    assert.equal((await spool.appendGuarded(scope, comment(3), guard)).status, 'changed');
+    await f.wake();
+    await f.acquire(f.primary);
+    const claimed = await spool.claim(scope, f.primary);
+    if (claimed.status !== 'claimed') throw new Error('Expected claimed');
+    await spool.seal(scope, f.primary, claimed);
+    assert.deepEqual(await spool.readHandoff(scope, f.primary), { status: 'sealed', comments: [comment(1)] });
+});
+
+withFixture('explicit Stop of the original suppresses all pre-seal automatic work without admitting a second job', async f => {
+    const { spool, scope, schedule, primary, fallback } = f;
+    await spool.open(scope, schedule);
+    await spool.append(scope, comment(1));
+    await spool.append(scope, comment(2));
+    await f.wake();
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback, { primaryState: 'primary-stopped' }),
+        { status: 'terminal', executionJobId: primary.jobId });
+    assert.equal((await spool.readHandoff(scope, fallback)).status, 'wrong-owner');
+    // A surviving or retried primary cannot revive the superseded generation.
+    await f.acquire(primary);
+    assert.equal((await spool.readHandoff(scope, primary)).status, 'terminal');
+    assert.equal((await spool.append(scope, comment(1))).status, 'superseded');
+    assert.equal((await spool.append(scope, comment(3))).status, 'closed');
+});
+
+withFixture('a later provider quota keeps the exact sealed batch through fresh locks and wakes', async f => {
+    const { spool, scope, schedule, primary, fallback, redis } = f;
+    await spool.open(scope, schedule);
+    await spool.append(scope, comment(7));
+    await f.wake();
+    await f.acquire(primary);
+    const first = await spool.claim(scope, primary);
+    if (first.status !== 'claimed') throw new Error('Expected claimed');
+    await spool.seal(scope, primary, first);
+    const [key] = await redis.keys(f.prefix + '*');
+    const before = await redis.pexpiretime(key);
+    const when = schedule.wakeAt + 500;
+    assert.equal((await spool.deferExecution(scope, primary, when)).status, 'deferred');
+    assert.equal((await spool.deferExecution(scope, primary, when)).status, 'duplicate');
+    assert.equal(await redis.pexpiretime(key), before + 500);
+    assert.deepEqual(await spool.claim(scope, primary), { status: 'deferred', resumeAt: when });
+    assert.equal((await spool.readHandoff(scope, primary)).status, 'not-ready');
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'sealed', executionJobId: primary.jobId });
+    assert.equal((await spool.deferExecution(scope, fallback, when + 500)).status, 'wrong-owner');
+    await f.wake(when);
+    const retry = { ...primary, lockToken: 'attempt:post-quota' };
+    await f.acquire(retry);
+    assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'sealed', comments: [comment(7)] });
+    assert.equal((await spool.deferExecution(scope, retry, when + MAX_AUTOMATIC_CI_COOLDOWN_MS)).status, 'closed');
+});

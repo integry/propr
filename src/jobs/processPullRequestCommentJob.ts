@@ -3,7 +3,7 @@ import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } 
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
 import { prepareRepositoryWorkflow, resolveAttemptRepositoryWorkflow, persistRepositoryWorkflowDeferral, repositoryWorkflowHistoryMetadata,
     withRepositoryWorkflowAdmission, reconcileRepositoryWorkflowAdmission, deferRepositoryWorkflowJob, RepositoryWorkflowCapacityError, nonRetryableRepositoryWorkflowError } from './repositoryWorkflow.js';
-import { Job } from 'bullmq';
+import { DelayedError, Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     parentScopeFromCommentJob, runWithAgentAdmissionParent, preventWithdrawnJob, getAuthenticatedOctokit, hashTaskAttemptToken, logger, retryConfigs, runWithExecutionAbortSignal, withRetry,
@@ -68,12 +68,16 @@ import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScop
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
+import { activateAutomaticCiBatch, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
     port: parseInt(process.env.REDIS_PORT || '6379', 10),
     maxRetriesPerRequest: null, enableReadyCheck: false,
 });
+
+/** Internal until the paired collector registration and ingress lanes are verified. */
+const automaticCiBatchEnabled = () => process.env.PROPR_INTERNAL_AUTOMATIC_CI_COOLDOWN === '1';
 
 interface PRData { data: Contribution & { labels: Array<{ name: string }>; state?: string; merged?: boolean } }
 interface PRComment { id: number; body: string; body_html?: string; user: { login: string; type?: string }; created_at: string; pull_request_review_id?: number }
@@ -99,7 +103,9 @@ type ModelOverrideContext = {
     llmWithoutOverride?: string | null;
 };
 
-async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & ModelOverrideContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
+type AutomaticCiExecutionContext = { automaticCiHead?: string; automaticCiIds?: ReadonlySet<number> };
+
+async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & ModelOverrideContext & AutomaticCiExecutionContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
     const { pullRequestNumber, commentId, commentBody, commentAuthor, comments, repoOwner, repoName, correlationId, ultrafixMeta: originalUltrafixMeta } = job.data;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
@@ -112,17 +118,22 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
 
     const primaryProcessingLabels = await loadPrimaryProcessingLabels();
     const isBatchJob = !!comments && Array.isArray(comments);
-    const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : [{ id: commentId!, body: commentBody!, author: commentAuthor!, type: 'issue' as const }];
+    const stagedBatch = automaticCiBatchEnabled() && Boolean(automaticCiBatchHandle(job, '', ''));
+    const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : commentId !== undefined
+        ? [{ id: commentId, body: commentBody!, author: commentAuthor!, type: 'issue' as const }] : [];
+
     const queuedLlm = job.data.llm;
     // A batch never takes a comment another command job owns, and a resumed command stays that command.
     // Claims an earlier attempt kept join the batch, and comments for another /use model are deferred,
     // before the batch's command context is applied.
-    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = await claimPRCommentBatch(
-        job, initialComments, { redisClient, correlatedLogger },
-        settled => deferCommentsForOtherModels(job,
-            job.data.pluginCommand ? settled : withRetainedClaims(settled, job.data.claimedPendingComments),
-            { repoOwner, repoName, pullRequestNumber, correlatedLogger }),
-    );
+    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = stagedBatch
+        ? { commentsToProcess: initialComments, pickedUpComments: [], modelOverride: undefined, modelOverrideRequests: [] }
+        : await claimPRCommentBatch(
+            job, initialComments, { redisClient, correlatedLogger },
+            settled => deferCommentsForOtherModels(job,
+                job.data.pluginCommand ? settled : withRetainedClaims(settled, job.data.claimedPendingComments),
+                { repoOwner, repoName, pullRequestNumber, correlatedLogger }),
+        );
     // A model the queued /use itself set is not the job's model once that request lapses.
     const llmWithoutOverride = modelOverrideRequests.some(request => request.commentId === job.data.commandCommentId && request.model === queuedLlm) ? null : queuedLlm;
     // Jobs queued before llmOverride existed still carry their /use model in the command fields.
@@ -206,7 +217,7 @@ async function retainClaimedComments(job: Job<CommentJobData>, pickedUpComments:
     }
 }
 
-async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & ModelOverrideContext & { llm: string | null | undefined }): Promise<ValidationResult> {
+async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & ModelOverrideContext & AutomaticCiExecutionContext & { llm: string | null | undefined }): Promise<ValidationResult> {
     const { commentsToProcess, pullRequestNumber, repoOwner, repoName, primaryProcessingLabels, correlatedLogger } = context;
     const prData = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
@@ -215,12 +226,15 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     // A merged or closed pull request usually has no head branch left to fetch, and
     // nothing to follow up on; queued follow-ups and ultrafix cycles end here.
     if (prData.data.state === 'closed') return { skip: true, reason: prData.data.merged ? 'pull_request_merged' : 'pull_request_closed' };
+    const ciChangedHead = context.automaticCiHead && (context.automaticCiHead !== prData.data.head?.sha
+        || context.jobBranchName !== prData.data.head?.ref);
+    const candidates = ciChangedHead ? commentsToProcess.filter(comment => !context.automaticCiIds?.has(comment.id)) : commentsToProcess;
     const botUsername = getBotUsername() || 'propr-dev[bot]';
     // Fetch ALL comments with pagination to handle PRs with 100+ comments
     const allCommentsForValidation = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     // Separate issue comments for unprocessed detection (issue comments are first in the array from fetchAllComments)
     const prCommentsForValidation = allCommentsForValidation.filter(c => !('diff_hunk' in c));
-    const validatedComments = await validateAndFilterComments(commentsToProcess, allCommentsForValidation, pullRequestNumber, correlatedLogger);
+    const validatedComments = await validateAndFilterComments(candidates, allCommentsForValidation, pullRequestNumber, correlatedLogger);
     if (validatedComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
     // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
     if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
@@ -520,7 +534,9 @@ function followUpJobStatus(result: { partial: boolean; blocked?: boolean }): { s
 
 // Follow-ups, /fix, ultrafix cycles and reviews run, and record how they end, under their spend cap.
 export const processPullRequestCommentJob = (job: Job<CommentJobData>): Promise<JobResult> =>
-    deferRepositoryWorkflowJob(job, () => withRunCostCap(pullRequestRunCostCapTarget(job), () => processAdmittedPRCommentJob(job)));
+    job.data.automaticCiCooldown?.role === 'fallback' && (!automaticCiBatchEnabled() || !automaticCiBatchHandle(job, '', ''))
+        ? Promise.resolve({ status: 'skipped', reason: 'automatic_ci_fallback_not_enabled' })
+        : deferRepositoryWorkflowJob(job, () => withRunCostCap(pullRequestRunCostCapTarget(job), () => processAdmittedPRCommentJob(job)));
 
 /** Rehydrate the authoritative role pair even for a delayed or retried step. */
 async function strictLoopInactive(job: Job<CommentJobData>, redis: typeof redisClient): Promise<boolean> {
@@ -642,8 +658,10 @@ async function processLockedPRCommentJob(
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger, commentsToProcess } = context;
     let { llm } = context;
     let launchRuntimeUnknown = false;
+    const batch = automaticCiBatchEnabled() ? automaticCiBatchHandle(job, lockKey, lockToken) : undefined;
     const recovery = await evaluatePRCommentPreExecutionRecovery({
         job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger,
+        keepQueueIdentity: Boolean(batch),
         getRuntime: async () => {
             const { resolvePRCommentRuntime } = await import('./prCommentAgentUtils.js');
             try {
@@ -659,7 +677,11 @@ async function processLockedPRCommentJob(
             }
         },
     });
-    if (recovery.result) return recovery.result;
+    const ciSpool = batch ? new (await import('@propr/core')).AutomaticCiCooldownSpool(redisClient) : undefined;
+    if (recovery.result) {
+        if (batch && ciSpool && recovery.preexistingState?.state === TaskStates.CANCELLED) await ciSpool.settleHandoff(batch.scope, batch.lease);
+        return recovery.result;
+    }
     const { preexistingState } = recovery;
     executionSignal.throwIfAborted();
 
@@ -703,13 +725,22 @@ async function processLockedPRCommentJob(
     job.data.agentAdmissionParent = parentScopeFromCommentJob(job.data, commentsToProcess);
     return runWithAgentAdmissionParent(job.data.agentAdmissionParent, async () => {
         let capacityRefused = false;
+        let batchActive = false;
+        let delayedInPlace = false;
         let executionFailed = false;
+        // Never put durable overlay IDs into generic retry/capacity ownership.
+        let ordinaryComments = commentsToProcess;
         const state: ProcessingState = { octokit: null, localRepoPath: undefined, worktreeInfo: undefined, claudeResult: null, authorsText: '', unprocessedComments: [], startingWorkComment: null };
 
         try {
-            await createPRCommentTaskStateIfMissing({ job, taskId, stateManager, preexistingState, modelName, correlatedLogger });
+            if (batch?.descriptor.role !== 'fallback') {
+                await createPRCommentTaskStateIfMissing({ job, taskId, stateManager, preexistingState, modelName, correlatedLogger });
+            }
             const reason = await preventWithdrawnJob(job);
-            if (reason) return { status: 'cancelled', reason };
+            if (reason) {
+                if (batch && ciSpool) await ciSpool.settleHandoff(batch.scope, batch.lease);
+                return { status: 'cancelled', reason };
+            }
             // Cancellation and withdrawn intent are settled above; only then may the queue's
             // own retry of a recorded failed attempt make the same task active again.
             await resumeAutomaticPRCommentRetry({ job, taskId, stateManager, correlatedLogger });
@@ -717,7 +748,11 @@ async function processLockedPRCommentJob(
             state.octokit = octokit;
             const recovered = await runWithExecutionAbortSignal(executionSignal,
                 () => recoverPendingPublication({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, redisClient), hashTaskAttemptToken(lockToken));
-            if (recovered) return recovered;
+            if (recovered) {
+                if (batch && ciSpool && ['complete', 'partial'].includes(recovered.status)) await ciSpool.settleHandoff(batch.scope, batch.lease);
+                return recovered;
+            }
+            ordinaryComments = context.commentsToProcess;
             assertVerifiedPRCommentAttempt(unverifiedPriorAttempt, commentsToProcess);
             const stopped = await stopOriginalPRReviewCycle({
                 ref: context, continuation: await findPRContinuation(context), commandMode: job.data.commandMode,
@@ -734,15 +769,68 @@ async function processLockedPRCommentJob(
             }
             const superseded = await settleStartup();
             if (superseded) return superseded;
-            return await runLockedCommentCommand({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
+            if (batch && ciSpool) {
+                const { issueQueue } = await import('@propr/core');
+                const { createAutomaticCiVerifier } = await import('./prAutomaticCiEvidence.js');
+                const verifier = createAutomaticCiVerifier(octokit, batch.descriptor.expectedHeadSha!);
+                const activation = await activateAutomaticCiBatch({
+                    handle: batch, spool: ciSpool,
+                    readPrimary: handle => inspectAutomaticCiPrimary(handle,
+                        async id => await issueQueue.getJob(id) as Job<CommentJobData> | undefined,
+                        id => stateManager.getTaskState(id)),
+                    verify: verifier.verifyOverlay,
+                    checkActive: async () => {
+                        const currentState = await stateManager.getTaskState(taskId);
+                        return currentState?.state !== TaskStates.CANCELLED && currentState?.state !== TaskStates.COMPLETED
+                            && await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal });
+                    },
+                });
+                if (activation.status === 'wait') {
+                    capacityRefused = true;
+                    await delayAutomaticCiJob(job, activation.when);
+                }
+                if (activation.status === 'skip') {
+                    capacityRefused = true;
+                    return { status: 'skipped', reason: 'automatic_ci_batch_not_owned_or_empty' };
+                }
+                if (activation.status === 'ready') {
+                    batchActive = true;
+                    context.automaticCiHead = activation.headSha;
+                    const accepted = new Map(activation.overlay.map(comment => [comment.id, comment]));
+                    for (const original of ordinaryComments) {
+                        if (accepted.has(original.id)) continue;
+                        const verified = await verifier.verifyOriginal(batch.scope, original.id, original.automaticCiReport);
+                        if (verified.status === 'unverified' || verified.status === 'current'
+                            && context.automaticCiHead && context.automaticCiHead !== verified.headSha) {
+                            capacityRefused = true;
+                            await delayAutomaticCiJob(job, Date.now() + 60_000);
+                        }
+                        if (verified.status === 'current') {
+                            context.automaticCiHead = verified.headSha;
+                            accepted.set(original.id, verified.comment);
+                        }
+                    }
+                    context.automaticCiIds = new Set(accepted.keys());
+                    // Only live authenticated revisions are now execution input.
+                    // Ordinary retained job data and overlay ownership remain separate.
+                    context.commentsToProcess = [...accepted.values()];
+                    if (batch.descriptor.role === 'fallback') {
+                        await createPRCommentTaskStateIfMissing({ job, taskId, stateManager, preexistingState, modelName, correlatedLogger });
+                    }
+                }
+            }
+            const result = await runLockedCommentCommand({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
+            if (batch && ciSpool && batchActive) await ciSpool.settleHandoff(batch.scope, batch.lease);
+            return result;
         } catch (error) {
+            if (error instanceof DelayedError) throw error;
             executionFailed = true;
             rethrowPRCommentModelAdmissionError(error);
             // A recovery adopted this handoff: the successor now owns the starting
             // comment, the task's terminal state and the handoff settlement, so
             // neither failure publication nor settlement may run for this writer.
             if (state.followupHandoffOwnershipLost) return stopAfterHandoffOwnershipLoss(error as Error, correlatedLogger);
-            const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: context.commentsToProcess, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
+            const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
             if ((error as Error).name === 'UnavailableUltrafixPin') {
                 const reason = (error as Error).message;
                 await (await import('./ultrafixPinFailure.js')).finishUnavailablePin(job, redisClient, correlatedLogger, reason);
@@ -754,16 +842,46 @@ async function processLockedPRCommentJob(
                 // The delayed job keeps the claimed comments, command context and policy; store them before releasing
                 // the PR lock. On failure the queue retry owns the comments, but this attempt must not stay pending.
                 await persistRepositoryWorkflowDeferral({ job, workflow: state.repositoryWorkflow, baseBranch: state.repositoryWorkflowBaseBranch,
-                    extraData: { comments: context.commentsToProcess }, stateManager, taskId, correlatedLogger,
+                    extraData: { comments: ordinaryComments }, stateManager, taskId, correlatedLogger,
                     onPersistFailure: async persistError => { await restorePendingComments(context.pickedUpComments, { ...context, redisClient }); await failJob(persistError); } });
                 throw error;
             }
             if (isAgentCapacityRefusal(error)) {
                 capacityRefused = true;
                 // Same as a repository refusal: the delayed job keeps the claimed comments and holds no PR lock while it waits.
-                await persistAgentCapacityDeferral({ job, error, extraData: { comments: context.commentsToProcess }, stateManager, taskId, correlatedLogger,
+                await persistAgentCapacityDeferral({ job, error, extraData: { comments: ordinaryComments }, stateManager, taskId, correlatedLogger,
                     onPersistFailure: async persistError => { await restorePendingComments(context.pickedUpComments, { ...context, redisClient }); await failJob(persistError); } });
                 throw error;
+            }
+            if (batch && ciSpool && batchActive && error instanceof Error
+                && (error instanceof UsageLimitError || error.name === 'UsageLimitError')) {
+                const current = await stateManager.getTaskState(taskId);
+                if (current?.state === TaskStates.CANCELLED) {
+                    await ciSpool.settleHandoff(batch.scope, batch.lease);
+                    return { status: 'cancelled', reason: current.terminalReason };
+                }
+                // Persist the same-ID retry intent before releasing the real PR lease.
+                // No generic queue successor receives the overlay or an inherited descriptor.
+                if (!job.token) throw new Error('Automatic CI quota deferral requires the active queue token');
+                const now = Date.now();
+                const reset = (error as { resetTimestamp?: number }).resetTimestamp;
+                const wakeAt = Math.max(now + 60_000,
+                    (reset && Number.isFinite(reset) ? reset * 1_000 : now + 60 * 60_000) + 5 * 60_000);
+                await retainAutomaticCiQuotaDelay(ciSpool, batch, wakeAt);
+                await checkpointExecutionHandoffUsageLimitRetry(state, 'scheduling', correlatedLogger);
+                const latest = await stateManager.getTaskState(taskId);
+                if (latest?.state === TaskStates.CANCELLED) {
+                    await ciSpool.settleHandoff(batch.scope, batch.lease);
+                    return { status: 'cancelled', reason: latest.terminalReason };
+                }
+                executionSignal.throwIfAborted();
+                await job.moveToDelayed(wakeAt, job.token);
+                delayedInPlace = true;
+                capacityRefused = true;
+                await checkpointExecutionHandoffUsageLimitRetry(state, 'scheduled', correlatedLogger);
+                await settleExecutionHandoffAfterError({ ref: context, taskId, error: error as Error,
+                    cancelledState: latest, cancelledStateName: TaskStates.CANCELLED, correlatedLogger });
+                return { status: 'requeued', reason: 'automatic_ci_limit' };
             }
             try {
                 await failJob(error as Error);
@@ -784,15 +902,22 @@ async function processLockedPRCommentJob(
                 ref: { repoOwner, repoName, pullRequestNumber }, taskId, error: error as Error,
                 cancelledState, cancelledStateName: TaskStates.CANCELLED, correlatedLogger,
             });
-            if (cancelledState?.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: cancelledState.terminalReason };
+            if (cancelledState?.state === TaskStates.CANCELLED) {
+                if (batch && ciSpool && batchActive) await ciSpool.settleHandoff(batch.scope, batch.lease);
+                return { status: 'cancelled', reason: cancelledState.terminalReason };
+            }
             if ((error as Error).message?.includes('aborted by user')) return { status: 'cancelled', reason: 'cancelled_by_user' };
             if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
-            await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
-            // Only now is branch release provable; the handoff retires against that
-            // evidence, or stays at cleanup_pending for recovery to release it.
-            await retireExecutionHandoffAfterCleanup(state, correlatedLogger);
+            try {
+                await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
+                // Only now is branch release provable; the handoff retires against that
+                // evidence, or stays at cleanup_pending for recovery to release it.
+                await retireExecutionHandoffAfterCleanup(state, correlatedLogger);
+            } finally {
+                if (delayedInPlace) throw new DelayedError();
+            }
         }
     });
 }
