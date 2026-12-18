@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PLUGIN_CATEGORIES } from '@propr/shared';
 import type { PluginView } from '../../api/pluginsApi';
-import { PluginIcon, PluginStateBadge } from './PluginBits';
+import { PluginCategory, PluginMark, PluginStateBadge } from './PluginBits';
 import { pluginPresentation } from './pluginPresentation';
 import { CATEGORY_LABELS, inputClass, pluginPath } from './pluginUi';
 
@@ -15,10 +15,10 @@ function PluginCard({ view }: { view: PluginView }) {
       <Link to={pluginPath(view.id)} aria-label={`${name}: open`} aria-describedby={descriptionId}
         className="ledger-panel block h-full p-4 transition-colors [overflow-wrap:anywhere] hover:border-teal-600 hover:bg-teal-50/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700">
         <span className="flex flex-wrap items-center gap-3">
-          <PluginIcon category={manifest?.category} />
+          <PluginMark id={view.id} />
           <span className="min-w-0 flex-1 basis-28">
             <span className="block font-semibold text-ink">{name}</span>
-            {manifest && <span className="block text-xs text-muted">{CATEGORY_LABELS[manifest.category]}</span>}
+            {manifest && <PluginCategory category={manifest.category} />}
           </span>
           <PluginStateBadge view={view} />
         </span>

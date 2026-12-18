@@ -37,6 +37,31 @@ describe('Plugins catalog', () => {
     expect(card).not.toHaveTextContent(cloudflare.manifest.description);
   });
 
+  it('places decorative category icons by the label and permits only bundled provider marks', async () => {
+    const branded = ['discord', 'jira', 'linear'];
+    const fallback = ['slack', 'teams', 'notion', 'cloudflare', 'sentry', 'vercel', 'webhooks', 'constructor'];
+    const plugins = [...branded, ...fallback].map(id => named(id, id, 'messaging'));
+    vi.mocked(listPlugins).mockResolvedValue({ plugins });
+    renderPluginsPage();
+    const cards = await screen.findAllByTestId('plugin-card');
+    for (const [index, card] of cards.entries()) {
+      const content = within(card);
+      const mark = content.getByTestId('plugin-mark');
+      const category = content.getByTestId('plugin-category');
+      const { id } = plugins[index];
+      expect(mark).toHaveAttribute('aria-hidden', 'true');
+      expect(category).toHaveTextContent('Messaging');
+      expect(category.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+      if (branded.includes(id)) {
+        expect(mark).toHaveAttribute('data-brand', id);
+        expect(mark.querySelector('img')).toHaveAttribute('alt', '');
+      } else {
+        expect(mark).not.toHaveAttribute('data-brand');
+        expect(mark.querySelector('img')).toBeNull();
+      }
+    }
+  });
+
   it('filters by category and searches by name', async () => {
     vi.mocked(listPlugins).mockResolvedValue({ plugins: [examplePlugin(), named('chat', 'Team chat', 'messaging'), named('ship', 'Shipper', 'deployment')] });
     renderPluginsPage();
