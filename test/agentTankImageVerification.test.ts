@@ -45,11 +45,11 @@ const integrationScript = readFileSync('scripts/integration-test-images.sh', 'ut
 const smokeScript = readFileSync('scripts/smoke-test-images.sh', 'utf8');
 const releaseImageWorkflow = readFileSync('.github/workflows/docker-images.yml', 'utf8');
 const prBuildWorkflow = readFileSync('.github/workflows/pr-build-check.yml', 'utf8');
-const fixturePath = new URL('./fixtures/agent-tank-verifier-pinned-0.10.0.json', import.meta.url)
+const fixturePath = new URL('./fixtures/agent-tank-verifier-pinned-0.11.0.json', import.meta.url)
     .pathname;
 const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
     cliVersion: string;
-    /** The 0.10.0 canonical `--once --json` envelope. */
+    /** The 0.11.0 canonical `--once --json` envelope. */
     status: {
         providers: {
             id: string;
@@ -172,7 +172,7 @@ if (evidence === 'unparseable') {
   process.exit(0);
 }
 
-// Agent Tank 0.10.0 canonical envelope: { providers: [...] }, keyed by the
+// Agent Tank 0.11.0 canonical envelope: { providers: [...] }, keyed by the
 // configured id, with the 0.9.x payload under \`raw\`.
 const providers = [];
 for (const provider of mounted) {
@@ -490,7 +490,7 @@ test('the legacy 0.9.x provider map is still accepted', () => {
     assert.match(result.stdout, /claude: session\.percent=42, weeklyAll\.percent=31/);
     assert.match(result.stdout, /codex: fiveHour\.percentUsed=9/);
     assert.match(result.stdout, /agy: models\[Gemini 3\.8 Flash\]\.percentUsed=16/);
-    // Canonical windows only exist in the 0.10.0 envelope.
+    // Canonical windows only exist in the 0.11.0 envelope.
     assert.doesNotMatch(result.stdout, /windows\[/);
 });
 
