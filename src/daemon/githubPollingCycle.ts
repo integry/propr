@@ -14,6 +14,7 @@ import {
     handleError,
     logger,
     readAgentIntakeBlocker,
+    readPrOriginRegistry,
     retryConfigs,
     withRetry,
 } from '@propr/core';
@@ -77,6 +78,7 @@ export async function runGitHubPollingCycle(
                     readIntakeBlocker: readBlocker,
                     inCooldown: () => Boolean(signal?.aborted) || getGitHubPollingRetryAt() > Date.now(),
                     routingPolicy: [getPrimaryProcessingLabels(), getUserWhitelist(), getBotUsername(), process.env.GITHUB_USER_BLACKLIST],
+                    readPrOrigins: readPrOriginRegistry,
                 });
             }
 

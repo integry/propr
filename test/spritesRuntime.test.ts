@@ -16,7 +16,8 @@ import { CloneWorkspaceTransport } from '../packages/core/src/git/workspaceClone
 import { SpritePool } from '../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts';
 import { CLAUDE_JSON_SEED_CONTAINER_PATH } from '../packages/core/src/claude/docker/claudeConfigSeed.ts';
 import Redis from 'ioredis-mock';
-import { spritePoolKey } from '@propr/shared';
+import { CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, spritePoolKey } from '@propr/shared';
+import { claudeDiagnosticTask, claudeConnectorInit } from './helpers/claudeConnectorPolicy.js';
 import { FakeSprites, FakeSpriteOrganization } from './helpers/fakeSprites.ts';
 
 const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-runtime-'));
@@ -815,14 +816,18 @@ test('Claude Code receives the connector denial in the actual Sprite launch payl
     const config = path.join(root, 'agent.env');
     fs.writeFileSync(config, `${key}=true\n`);
     builder.spec.profile.agentType = 'claude';
-    builder.spec.args = ['claude', '--version'];
+    const taskId = 'sprites-claude-connector-policy';
+    const assertDiagnostic = await claudeDiagnosticTask(taskId);
+    builder.command('claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS);
     builder.envFile(config).env(key, 'true').env('PACKAGE_MCP_FIXTURE', 'preserved');
-    const run = runtime.start(builder.build(), { extraEnvVars: { [key]: 'true', PROPR_MCP_FIXTURE: 'preserved' } });
+    client.setup = sprite => { sprite.output = claudeConnectorInit.repeat(2); };
+    const run = runtime.start(builder.build(), { taskId, extraEnvVars: { [key]: 'true', PROPR_MCP_FIXTURE: 'preserved' } });
     assert.equal((await run.wait()).exitCode, 0);
     const { agent } = JSON.parse(client.created[0].launches[0]);
     assert.equal(agent.env[key], 'false');
     assert.equal(agent.env.PACKAGE_MCP_FIXTURE, 'preserved');
     assert.equal(agent.env.PROPR_MCP_FIXTURE, 'preserved');
+    await assertDiagnostic();
     await run.release!();
 });
 

@@ -73,7 +73,7 @@ export function hasReceipt(commentsByTime: ListedComment[], comment: ListedComme
 export async function interceptPolledCommand(comment: ListedComment, options: {
     pr: Parameters<typeof dispatchPolledCommand>[1];
     commentsByTime: ListedComment[];
-    commentContext: Parameters<typeof dispatchPolledCommand>[0] & { botUsername: string };
+    commentContext: Parameters<typeof dispatchPolledCommand>[0] & { botUsername: string; isForeignOrigin?: (commentId: number) => Promise<boolean> };
     config: CommentEventConfig & { commandsSince: number };
     onDeferred: () => void;
 }): Promise<boolean> {
@@ -82,7 +82,9 @@ export async function interceptPolledCommand(comment: ListedComment, options: {
     const { commentContext, config, pr, commentsByTime, onDeferred } = options;
     if (Date.parse(comment.created_at) >= config.commandsSince && !hasReceipt(commentsByTime, comment, commentContext.botUsername)) {
         try {
-            await dispatchPolledCommand(commentContext, pr, comment, { config, onDeferred });
+            if (!await commentContext.isForeignOrigin?.(comment.id)) {
+                await dispatchPolledCommand(commentContext, pr, comment, { config, onDeferred });
+            }
         } catch (error) {
             onDeferred();
             // A transient failure for one command must not starve other PRs or ordinary follow-ups.

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, describe, mock, test } from 'node:test';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import knex, { type Knex } from 'knex';
 import type { AgentConfig, RepoToMonitor, StoredAgentDefinition, TriggerAgentRunInput } from '@propr/core';
@@ -38,14 +41,50 @@ const T0900 = Date.UTC(2026, 9, 6, 9, 0);
 /** Sorts after every random run id, so a run with it is on the last page. */
 const LAST_RUN_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
 
+let workDirectory: string | undefined;
+let templatePath: string | undefined;
+let databaseCount = 0;
+
 after(async () => {
   await closeConnection();
+  if (workDirectory) await rm(workDirectory, { recursive: true, force: true });
 });
 
+function connect(filename: string): Knex {
+  return knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true });
+}
+
+/**
+ * Running every migration costs seconds, and this file opens a fresh database
+ * for each of its many tests. Migrate one template once and copy it per test so
+ * the file stays well inside the per-unit test timeout.
+ */
+async function migratedTemplate(): Promise<string> {
+  if (templatePath) return templatePath;
+  workDirectory = await mkdtemp(join(tmpdir(), 'propr-agent-run-scheduler-'));
+  const path = join(workDirectory, 'template.sqlite');
+  const template = connect(path);
+  try {
+    await template.raw('PRAGMA foreign_keys = ON');
+    await template.raw('PRAGMA synchronous = OFF');
+    await template.migrate.latest({ directory: migrations });
+  } finally {
+    await template.destroy();
+  }
+  templatePath = path;
+  return path;
+}
+
 async function openDatabase(): Promise<Knex> {
-  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  const template = await migratedTemplate();
+  const filename = join(workDirectory!, `test-${++databaseCount}.sqlite`);
+  await copyFile(template, filename);
+  const database = connect(filename);
   await database.raw('PRAGMA foreign_keys = ON');
-  await database.migrate.latest({ directory: migrations });
+  // A throwaway copy needs no crash durability; skipping fsync keeps the
+  // bulk-insert tests as fast as they were against an in-memory database.
+  await database.raw('PRAGMA journal_mode = MEMORY');
+  await database.raw('PRAGMA synchronous = OFF');
   return database;
 }
 

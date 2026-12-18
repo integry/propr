@@ -10,6 +10,7 @@ import { inspectSessionMessageLine, stampOutputReceipt, type SessionLineInspecti
 import type { DockerCommandOptions } from '../../claude/docker/dockerExecutor.js';
 import { BoundedDiagnosticTail, BoundedProviderRecordBuffer, boundedProviderOutput } from '../impl/utils/boundedProviderOutput.js';
 import logger from '../../utils/logger.js';
+import { claudeConnectorReporter } from './claudeConnectorDiagnostic.js';
 
 type Stream = 'stdout' | 'stderr';
 
@@ -19,6 +20,7 @@ interface PipelineLaunch {
     createArgs?: string[];
     environment?: NodeJS.ProcessEnv;
     attempt?: string;
+    claudeConnectorBlock?: boolean;
     secrets?: string[];
     /** False when a remote display stream publishes live output independently. */
     liveOutput?: boolean;
@@ -55,8 +57,9 @@ export function startRunPipeline(options: DockerCommandOptions, launch: Pipeline
     const live = launch.liveOutput === false ? null : startLiveOutputStreaming({ ...options, streamExtraOutput, onOverflow: warn, onActivity: watchdog.recordActivity,
         onTranscriptRecord: watchdog.observeLine }, () => stdout.output, () => stderr.value);
     const messageTimestamps = new Map<string, string>();
+    const connectorReport = claudeConnectorReporter(options.taskId, launch.claudeConnectorBlock === true);
     const session = { state: { sessionIdDetected: false }, messageTimestamps, onSessionId: options.onSessionId,
-        sessionIdFromLine: options.sessionIdFromLine, invokeExecutionCallback: launch.invokeExecutionCallback };
+        onClaudeInit: connectorReport.init, sessionIdFromLine: options.sessionIdFromLine, invokeExecutionCallback: launch.invokeExecutionCallback };
     let pending = '';
     const captureCost = execution && launch.incrementalCaptureCost && { execution, ...launch.incrementalCaptureCost };
     let costPending = '';
@@ -134,7 +137,7 @@ export function startRunPipeline(options: DockerCommandOptions, launch: Pipeline
             finishDiagnosticOutput(capture, '', '');
             watchdog.stop();
         },
-        closeLive: async () => { await live?.close().catch(warn); },
+        closeLive: async () => { await Promise.all([live?.close().catch(warn), connectorReport.flush()]); },
         result: (exitCode: number | null) => ({ exitCode, stdout: stdout.output, stderr: stderr.value, messageTimestamps }),
     };
     return { pipeline };
