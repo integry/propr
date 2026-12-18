@@ -82,7 +82,22 @@ function containerMissing(result: DockerCommandResult, container: string): boole
 }
 
 function failure(args: string[], result: DockerCommandResult): Error {
+  if ((args[0] === "ps" || args[0] === "inspect") && dockerDaemonUnavailable(result)) return new DockerDaemonUnavailableError();
   return new Error(`docker ${args[0]} failed: ${result.stderr.trim() || `exit ${result.code}`}`);
+}
+
+/** A known unavailable daemon during discovery, not a bad Docker command or configuration. */
+export class DockerDaemonUnavailableError extends Error {
+  constructor() {
+    super("Docker is not reachable. Start Docker Desktop or the Docker service on this machine.");
+    this.name = "DockerDaemonUnavailableError";
+  }
+}
+
+function dockerDaemonUnavailable(result: DockerCommandResult): boolean {
+  if (result.code === null || /permission denied|access denied/i.test(result.stderr)) return false;
+  return /^[ \t]*(?:Error(?: response from daemon)?: )?Cannot connect to the Docker daemon\b/im.test(result.stderr)
+    || /\berror during connect:[^\r\n]*\bdial (?:unix|tcp)\b[^\r\n]*\bconnect: (?:connection refused|no such file or directory)\b/i.test(result.stderr);
 }
 
 /** An attachment through a Docker client process, which keeps how that client ended. */
