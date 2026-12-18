@@ -1,8 +1,6 @@
 import { applyDotMergeResolutions } from '../dot/dotMergeApply.js';
 import { randomUUID } from 'node:crypto';
 import { DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE, normalizeDotSubagentDefaults } from '@propr/shared';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getActiveRunCostGuard } from '../../budget/runCostGuard.js';
 import { loadInstanceNetworkPolicy } from '../../config/configManagerAgentNetwork.js';
@@ -56,13 +54,13 @@ async function requiresRestrictedDotNetwork(readInstancePolicy: () => Promise<In
 }
 
 export async function assertSupportedDotPolicy(
-    worktreePath?: string,
     readInstancePolicy: () => Promise<InstanceNetworkPolicy> = loadInstanceNetworkPolicy,
 ): Promise<void> {
     const workflow = repositoryWorkflowExecution.getStore()?.workflow.config;
+    // Dot has no container bootstrap. The implicit .propr/setup.sh is skipped,
+    // but explicit execution constraints must still fail closed.
     if (getActiveRunCostGuard()?.cap || await requiresRestrictedDotNetwork(readInstancePolicy) || workflow?.validation?.length || workflow?.hooks ||
-        workflow?.limits?.max_cost_usd != null ||
-        (worktreePath && existsSync(join(worktreePath, '.propr', 'setup.sh')))) {
+        workflow?.limits?.max_cost_usd != null) {
         throw new Error('Dot cannot enforce this repository’s execution policy. Use a configured local agent for this task.');
     }
 }
@@ -81,7 +79,7 @@ interface DotAgentDependencies {
     now(): number;
     checkout?: Pick<DotCheckoutStore, 'publish' | 'remove'>;
     stopCheck?: (taskId?: string) => DotStopCheck;
-    assertPolicy?: (worktreePath?: string) => Promise<void>;
+    assertPolicy?: () => Promise<void>;
     wait(signal?: AbortSignal): Promise<void>;
 }
 
@@ -243,7 +241,7 @@ export class DotAgent implements Agent {
             if (options.executionMode === 'goal' || options.repositoryAccess === 'none' || options.toolPolicy) {
                 throw new Error('Dot does not support native goals or these restricted execution modes.');
             }
-            await this.dependencies.assertPolicy?.(worktreePath);
+            await this.dependencies.assertPolicy?.();
             if (options.dotMergeCarrier) return await this.executeMerge(options, repository, model, stop);
             const joinedPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
             if (options.dotPlanInput) {
@@ -261,7 +259,11 @@ export class DotAgent implements Agent {
             assertCleanDotWorktree(worktreePath);
             const baseSha = worktreeRevision(worktreePath);
             const run = await this.dispatch({
-                repository, kind: 'execute', baseSha, prompt: joinedPrompt,
+                repository, kind: 'execute', baseSha,
+                prompt: [
+                    'Dot execution: Skip the legacy .propr/setup.sh bootstrap, even if generic container setup guidance mentions it. Report missing dependencies as a limitation or a blocker if the task cannot be completed.',
+                    joinedPrompt,
+                ].join('\n\n'),
                 taskId, issueNumber: issueRef.number > 0 ? issueRef.number : undefined, prNumber,
             }, model, stop, { checkoutPath: worktreePath });
             const result = run.result!;
