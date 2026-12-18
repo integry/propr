@@ -68,7 +68,7 @@ import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScop
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
-import { activateAutomaticCiBatch, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
+import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -362,6 +362,8 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
         const linkedIssueResult = await fetchLinkedIssueContext(octokit as unknown as Parameters<typeof fetchLinkedIssueContext>[0], prData!, { repoOwner, repoName, pullRequestNumber }, { correlationId, correlatedLogger });
         llm = await resolveExecutionReasoning(params, llm, prData!.data.labels, linkedIssueResult.linkedIssueLabels);
+        state.effectiveFollowupModel = llm;
+        assertAutomaticCiRoute(state.automaticCiRoute, llm, job.data.reasoningLevel);
         let commentHistory = '';
         if (!job.data.ultrafixMeta) {
             commentHistory = buildCommentHistory(commentsByTime, prData!, correlationId);
@@ -799,6 +801,7 @@ async function processLockedPRCommentJob(
             }
             if (activation.status === 'ready') {
                 batchActive = true;
+                state.automaticCiRoute = batch.descriptor.route;
                 const combined = await collectAutomaticCiInputs({ scope: batch.scope, ordinaryComments, activation, verifier });
                 if (!combined) {
                     capacityRefused = true;
@@ -813,7 +816,7 @@ async function processLockedPRCommentJob(
                 }
             }
         };
-        const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
+        const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, ...{ effectiveModel: state.effectiveFollowupModel }, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
         const capacityOrUnavailablePin = async (error: unknown): Promise<JobResult | undefined> => {
             if ((error as Error).name === 'UnavailableUltrafixPin') {
                 const reason = (error as Error).message;
@@ -840,7 +843,7 @@ async function processLockedPRCommentJob(
         };
         const delayActiveBatch = async (error: unknown): Promise<JobResult | undefined> => {
             if (!batch || !ciSpool || !batchActive || !(error instanceof Error)
-                || !(error instanceof UsageLimitError || error.name === 'UsageLimitError')) return;
+                || !(error instanceof AutomaticCiRouteChanged || error instanceof UsageLimitError || error.name === 'UsageLimitError')) return;
             const current = await stateManager.getTaskState(taskId);
             if (current?.state === TaskStates.CANCELLED) {
                 await settleBatch();
@@ -851,8 +854,9 @@ async function processLockedPRCommentJob(
             if (!job.token) throw new Error('Automatic CI quota deferral requires the active queue token');
             const now = Date.now();
             const reset = (error as { resetTimestamp?: number }).resetTimestamp;
-            const wakeAt = Math.max(now + 60_000,
+            const wakeAt = error instanceof AutomaticCiRouteChanged ? now + 60_000 : Math.max(now + 60_000,
                 (reset && Number.isFinite(reset) ? reset * 1_000 : now + 60 * 60_000) + 5 * 60_000);
+            if (error instanceof AutomaticCiRouteChanged) correlatedLogger.info({ taskId }, error.message);
             await retainAutomaticCiQuotaDelay(ciSpool, batch, wakeAt);
             await checkpointExecutionHandoffUsageLimitRetry(state, 'scheduling', correlatedLogger);
             const latest = await stateManager.getTaskState(taskId);

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { DelayedError } from 'bullmq';
 import type { AutomaticCiCooldownJob, AutomaticCiCooldownSpool, CommentJobData } from '@propr/core';
 import {
-    activateAutomaticCiBatch, automaticCiBatchHandle, delayAutomaticCiJob,
+    activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob,
     inspectAutomaticCiPrimary, retainAutomaticCiQuotaDelay,
 } from '../src/jobs/prAutomaticCiBatch.js';
 
@@ -134,4 +134,12 @@ test('an additional quota delay retains the same sealed executor and requires th
     assert.deepEqual(calls, ['persistent', 'queue']);
     await assert.rejects(delayAutomaticCiJob({ ...queued, token: undefined, moveToDelayed: async () => assert.fail('not owned') }, due), /live queue token/);
     await assert.rejects(retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async () => ({ status: 'closed' }) }), handle, due), /could not retain/);
+});
+
+test('live model or reasoning changes cannot run an accepted batch on a different route', () => {
+    const pinned = { ...route, reasoningLevel: 'high' as const };
+    assert.doesNotThrow(() => assertAutomaticCiRoute(pinned, pinned.llm, 'high'));
+    assert.doesNotThrow(() => assertAutomaticCiRoute(undefined, 'ordinary-new-model', 'low'));
+    assert.throws(() => assertAutomaticCiRoute(pinned, 'different-model', 'high'), AutomaticCiRouteChanged);
+    assert.throws(() => assertAutomaticCiRoute(pinned, pinned.llm, 'low'), AutomaticCiRouteChanged);
 });

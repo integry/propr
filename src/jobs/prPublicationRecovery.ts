@@ -27,6 +27,10 @@ class RecoveryCancelledError extends Error {
 
 export interface ProcessingState {
     publication?: PullRequestPublication;
+    /** Validated model after reading current labels; absent before selection. */
+    effectiveFollowupModel?: string | null;
+    /** Internal coalesced cohort route, never stored as generic comment inputs. */
+    automaticCiRoute?: NonNullable<CommentJobData['automaticCiCooldown']>['route'];
     /** Policy resolved for this execution, retained if admission is refused. */
     repositoryWorkflow?: ResolvedRepositoryWorkflow;
     /** PR base branch the policy above was read from, including when it has no workflow. */

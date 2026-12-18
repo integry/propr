@@ -6,6 +6,20 @@ import type {
 
 const CHECK_AGAIN_MS = 60_000;
 
+export class AutomaticCiRouteChanged extends Error {
+    constructor() {
+        super('Automatic CI batch is waiting for its original model and reasoning route');
+        this.name = 'AutomaticCiRouteChanged';
+    }
+}
+
+export function assertAutomaticCiRoute(
+    route: AutomaticCiCooldownJob['route'] | undefined, llm?: string | null, effort?: string,
+): void {
+    if (route && ((route.llm ?? null) !== (llm ?? null) || route.reasoningLevel !== effort)) throw new AutomaticCiRouteChanged();
+}
+
+
 type BatchHandle = {
     scope: AutomaticCiSpoolScope;
     lease: AutomaticCiSpoolLease;

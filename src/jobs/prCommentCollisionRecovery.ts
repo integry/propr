@@ -309,7 +309,7 @@ async function deferLivePRComment(input: {
         liveness: collision.inspection.liveness,
         inspectionSource: collision.source,
         runtime: collision.runtime,
-        remoteLivenessUnavailableAttempts: remoteLivenessUnavailable ? remoteLivenessUnavailableAttempts : undefined,
+        remoteLivenessUnavailableAttempts: remoteLivenessUnavailableAttempts || undefined,
         containerId: collision.inspection.container?.id,
         containerName: collision.inspection.container?.name,
     }, 'Agent execution for this task may already be running. Rescheduling without starting another attempt.');
