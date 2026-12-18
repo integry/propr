@@ -140,7 +140,7 @@ export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = 
     const credentials = binds.filter(m => m.credentialStore).map(m => {
         const { store } = m.credentialStore!;
         if (m.credentialStore!.provider !== provider) throw new Error('Mismatched Sprite credential store');
-        return { id: store, provider, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly };
+        return { id: store, provider, store, canonicalRoot: m.source, readOnly: m.readOnly && (provider === 'pi' || provider === 'opencode') };
     });
     if (new Set(credentials.map(c => c.id)).size !== credentials.length) throw new Error('Mismatched Sprite credential store');
     const prompts = binds.filter(isRemotePromptMount);
