@@ -107,6 +107,8 @@ export interface AgentTaskOptions {
     dotMergeCarrier?: DotMergeCarrier;
     /** Worker-generated plan scratch inputs. Only the Dot adapter consumes this; not a tool/issue argument. */
     dotPlanInput?: DotPlanInput;
+    /** Server-authorized by effective image preview settings for issue and follow-up implementation only. */
+    dotPreviewImageAllowed?: boolean;
     /**
      * Resolve instance extension library items for this run at launch: items
      * that apply automatically (when `autoApply`) plus the explicitly added

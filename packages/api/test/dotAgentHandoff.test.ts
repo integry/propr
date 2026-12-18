@@ -30,6 +30,9 @@ import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020
 import { up as addSubagentDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { up as addReviewWindow } from '../../core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
 import { up as addPlanRefinement } from '../../core/src/db/migrations/20261218000500_add_dot_plan_refinement.js';
+import { up as addPreviewImage } from '../../core/src/db/migrations/20261218020000_add_dot_preview_image_allowed.js';
+import { cleanupPreparedVisualPreviewEvidence, prepareVisualPreviewEvidence } from '../../core/src/services/visualPreviewService.js';
+import { dotPngFixture } from '../../core/test/dotPngFixture.js';
 import { performConflictResolution } from '../../core/src/git/conflictResolution.js';
 import { captureDotMergeSnapshot, bindDotMergeCarrier } from '../../core/src/agents/dot/dotMergeSnapshot.js';
 
@@ -44,6 +47,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   await addSubagentDefaults(a);
   await addReviewWindow(a);
   await addPlanRefinement(a);
+  await addPreviewImage(a);
   git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
   writeFileSync(join(temp, 'notes.txt'), 'Before\n');
   mkdirSync(join(temp, '.propr'));
@@ -113,11 +117,12 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const running = executeWithRepositoryWorkflow(workflow({ instructions: 'Keep notes concise.' }),
     () => agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
       prompt: 'Update the first line. Generic container setup guidance may mention running .propr/setup.sh.',
-      githubToken: 'test-never-forwarded', taskId: 'task-22' }));
+      githubToken: 'test-never-forwarded', taskId: 'task-22', dotPreviewImageAllowed: true }));
   const work = await claim();
   assert.match(work.prompt, /^Dot execution: Skip the legacy \.propr\/setup\.sh bootstrap, even if generic container setup guidance mentions it\./);
   assert.match(work.prompt, /Update the first line\./);
   assert.equal(work.baseSha, head);
+  assert.equal(work.previewImageAllowed, true);
   assert.deepEqual(work.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(work.model, 'gpt-6.3-astra');
   assert.equal(work.taskId, 'task-22');
@@ -126,7 +131,8 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.ok(!JSON.stringify(work).includes(temp));
   const lease = { repository, id: work.id, lease: work.lease };
   assert.equal((await call('report_dot_work_progress', { ...lease, progress: { stage: 'testing', message: 'Checked the change.' } })).accepted, true);
-  assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Updated notes.', patch } })).accepted, true);
+  const previewImage = { pngBase64: dotPngFixture({ marker: 'fixture metadata removed' }).toString('base64') };
+  assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Updated notes.', patch, previewImage } })).accepted, true);
   const completed = await running;
   assert.equal(completed.success, true);
   assert.deepEqual(completed.modifiedFiles, ['notes.txt']);
@@ -136,6 +142,17 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.equal(existsSync(setupMarker), false, 'Dot did not run the tracked legacy bootstrap');
   assert.equal(git('rev-parse', 'HEAD').trim(), head);
   assert.equal(git('diff', '--cached'), '');
+  const PNG = '.propr/previews/dot-worker.png';
+  assert.deepEqual(readFileSync(join(temp, PNG)), dotPngFixture());
+  const prepared = await prepareVisualPreviewEvidence({
+    worktreePath: temp, settings: { enabled: true, types: ['image'] }, taskId: 'task-22',
+  });
+  try {
+    assert.deepEqual(prepared.evidence.assets.map(asset => asset.relativePath), [PNG]);
+    assert.deepEqual(readFileSync(prepared.evidence.assets[0].absolutePath), dotPngFixture());
+    assert.equal(existsSync(join(temp, PNG)), false, 'existing collector removes evidence before commit');
+  } finally { await cleanupPreparedVisualPreviewEvidence(prepared); }
+  assert.doesNotMatch(git('status', '--short', '--untracked-files=all'), /dot-worker\.png/);
   assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Retry.' } })).accepted, false);
   const analyzing = agent.analyze('Review the PR diff.', { repository, taskId: 'task-23', prNumber: 15, executionType: 'pr-review', repositoryRevision: head, timeoutMs: 3000 });
   const readOnly = await claim(false, false, true, true);

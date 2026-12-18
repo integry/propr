@@ -20,6 +20,7 @@ import type { DotReviewAdmissionOwner } from '../dot/dotReviewAdmission.js';
 import { DotAgentQueue, DOT_MAX_RESULT_TIMEOUT_MS, type DotAgentWork, type DotAgentWorkState } from '../dot/DotAgentQueue.js';
 import { readDotWorkerConfig } from '../dot/dotWorkerConfig.js';
 import { DotCheckoutStore } from '../dot/DotCheckoutStore.js';
+import { stageDotPreviewPng } from '../dot/dotPreviewImage.js';
 import { applyDotWorktreePatch, assertCleanDotWorktree, worktreeRevision } from '../dot/dotWorktreePatch.js';
 import type { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalyzeOptions, AnalysisResult } from '../types.js';
 
@@ -74,7 +75,7 @@ function snapshotPlanForDot(input: DotPlanInput, prompt: string, credential: str
 }
 
 interface DotAgentDependencies {
-    queue: Pick<DotAgentQueue, 'enqueue' | 'read' | 'cancel'>;
+    queue: Pick<DotAgentQueue, 'enqueue' | 'read' | 'cancel'> & Partial<Pick<DotAgentQueue, 'supportsPreviewImages'>>;
     workerConfigured(repository: string): boolean | Promise<boolean>;
     now(): number;
     checkout?: Pick<DotCheckoutStore, 'publish' | 'remove'>;
@@ -96,6 +97,7 @@ function authorizedQueue(database: Knex): DotAgentDependencies['queue'] {
     return {
         read: id => queue.read(id),
         cancel: id => queue.cancel(id),
+        supportsPreviewImages: () => queue.supportsPreviewImages(),
         async enqueue(work) {
             // Changes to the durable grant, monitored repos and settings are
             // serialized with enqueue, including after checkout preparation.
@@ -240,11 +242,46 @@ export class DotAgent implements Agent {
         };
     }
 
+    private async executeImplementation(options: AgentTaskOptions, context: {
+        repository: string; model: string; stop: DotStopCheck; startedAt: number; joinedPrompt: string;
+    }): Promise<AgentExecutionResult> {
+        const { taskId, issueRef, prNumber, worktreePath } = options;
+        const { repository, model, stop, startedAt, joinedPrompt } = context;
+        assertCleanDotWorktree(worktreePath);
+        const baseSha = worktreeRevision(worktreePath);
+        const previewAllowed = options.dotPreviewImageAllowed && await this.dependencies.queue.supportsPreviewImages?.().catch(() => false);
+        const run = await this.dispatch({
+            repository, kind: 'execute', baseSha,
+            ...(previewAllowed && { previewImageAllowed: true }),
+            prompt: [
+                'Dot execution: Skip the legacy .propr/setup.sh bootstrap, even if generic container setup guidance mentions it. Report missing dependencies as a limitation or a blocker if the task cannot be completed.',
+                previewAllowed
+                    ? 'If this verified assignment says previewImageAllowed and your current completion tool advertises previewImage, you may attach one safe non-sensitive PNG using previewImage.pngBase64 alongside a successful text patch. Do not put preview files or Base64 in the patch or summary. If you cannot capture the changed state accurately, omit the image.'
+                    : 'The external Dot worker cannot return a visual preview for this assignment. Ignore generic preview capture instructions and submit no preview artifacts.',
+                joinedPrompt,
+            ].join('\n\n'),
+            taskId, issueNumber: issueRef.number > 0 ? issueRef.number : undefined, prNumber,
+        }, model, stop, { checkoutPath: worktreePath });
+        const result = run.result!;
+        const success = result.status === 'succeeded';
+        await stop.check();
+        if (worktreeRevision(worktreePath) !== baseSha) throw new Error('The ProPR worktree changed while Dot was working.');
+        assertCleanDotWorktree(worktreePath);
+        const modifiedFiles = success && result.patch ? applyDotWorktreePatch(worktreePath, baseSha, result.patch) : [];
+        const logs = run.progress.map(step => `${step.stage}: ${step.message}`).join('\n');
+        const previewWarning = previewAllowed && modifiedFiles.length > 0 && result.previewImage
+            ? await stageDotPreviewPng(worktreePath, result.previewImage)
+                .then(() => '', () => 'preview: Dot PNG could not be staged; implementation is unaffected.')
+            : '';
+        return { success, modifiedFiles, logs: [logs, previewWarning].filter(Boolean).join('\n'), summary: result.summary, modelUsed: model, executionTimeMs: this.dependencies.now() - startedAt,
+            ...(success ? {} : { error: 'The Dot worker reported that it could not complete this task.' }) };
+    }
+
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
         const startedAt = this.dependencies.now();
         const model = this.model(options.model);
         const elapsed = () => this.dependencies.now() - startedAt;
-        const { issueRef, taskId, prNumber, worktreePath, prompt, systemPrompt } = options;
+        const { issueRef, taskId, prompt, systemPrompt } = options;
         const repository = `${issueRef.repoOwner}/${issueRef.repoName}`.toLowerCase();
         const stop = this.dependencies.stopCheck?.(taskId) ?? createDotStopCheck();
         try {
@@ -266,25 +303,7 @@ export class DotAgent implements Agent {
                     ...(success ? { dotPlanResult: result.planResult } : { error: 'The Dot worker did not complete the plan.' }),
                 };
             }
-            assertCleanDotWorktree(worktreePath);
-            const baseSha = worktreeRevision(worktreePath);
-            const run = await this.dispatch({
-                repository, kind: 'execute', baseSha,
-                prompt: [
-                    'Dot execution: Skip the legacy .propr/setup.sh bootstrap, even if generic container setup guidance mentions it. Report missing dependencies as a limitation or a blocker if the task cannot be completed.',
-                    joinedPrompt,
-                ].join('\n\n'),
-                taskId, issueNumber: issueRef.number > 0 ? issueRef.number : undefined, prNumber,
-            }, model, stop, { checkoutPath: worktreePath });
-            const result = run.result!;
-            const success = result.status === 'succeeded';
-            await stop.check();
-            if (worktreeRevision(worktreePath) !== baseSha) throw new Error('The ProPR worktree changed while Dot was working.');
-            assertCleanDotWorktree(worktreePath);
-            const modifiedFiles = success && result.patch ? applyDotWorktreePatch(worktreePath, baseSha, result.patch) : [];
-            const logs = run.progress.map(step => `${step.stage}: ${step.message}`).join('\n');
-            return { success, modifiedFiles, logs, summary: result.summary, modelUsed: model, executionTimeMs: elapsed(),
-                ...(success ? {} : { error: 'The Dot worker reported that it could not complete this task.' }) };
+            return await this.executeImplementation(options, { repository, model, stop, startedAt, joinedPrompt });
         } catch (error) {
             if (error instanceof ExecutionAbortedError) throw error;
             return { success: false, modifiedFiles: [], logs: '', modelUsed: model, executionTimeMs: elapsed(),

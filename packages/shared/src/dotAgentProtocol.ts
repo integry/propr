@@ -8,6 +8,13 @@ export const DOT_AGENT_PLAN_MAX_FILES = 200;
 /** Max JSON-encoded refinement result text, separate from the shorter public summary. */
 export const DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES = 96 * 1024;
 
+// Leave room for a patch and the rest of the MCP result with one optional screenshot.
+export const DOT_PREVIEW_PNG_MAX_BYTES = 384 * 1024;
+export const DOT_PREVIEW_PNG_MAX_BASE64_LENGTH = Math.ceil(DOT_PREVIEW_PNG_MAX_BYTES / 3) * 4;
+export interface DotPreviewImage {
+    readonly pngBase64: string;
+}
+
 export interface DotPlanFile {
     readonly path: string;
     readonly text: string;

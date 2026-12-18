@@ -319,6 +319,8 @@ export interface AgentExecutionParams {
     repositoryWorkflow?: ResolvedRepositoryWorkflow;
     /** Only implementation follow-ups participate in repository workflow policy. */
     applyRepositoryWorkflow?: boolean;
+    /** Allows the optional Dot image result on a follow-up whose effective policy enables image previews. */
+    dotPreviewImageAllowed?: boolean;
     /** Extra durable sink for the started container's identity, beyond task state. */
     onContainerInfo?: (containerId: string, containerName: string) => Promise<void>;
     /** Library items for an implementation follow-up, resolved at launch. */
@@ -386,6 +388,8 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
             taskId,
             prNumber: pullRequestNumber,
             reasoningLevel,
+            ...(executionAgent.config.type === 'dot' && params.applyRepositoryWorkflow && params.dotPreviewImageAllowed &&
+                { dotPreviewImageAllowed: true }),
             ...(params.extensions ? { extensions: params.extensions } : {}),
         });
     };

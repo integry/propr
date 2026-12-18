@@ -214,7 +214,13 @@ work around a missing client capability.
 
 ## Current limits
 
-This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Dot skips the legacy `.propr/setup.sh` bootstrap. Use a managed agent for repositories with required workflow validation or hooks, cost caps, or enforced restricted networking; an external Dot worker cannot enforce those requirements. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
+Dot supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, video attachments or provider billing metrics. Use a configured local agent for those runs. Dot skips the legacy `.propr/setup.sh` runtime bootstrap; it still refuses explicit managed validation commands, workflow hooks, cost caps or restricted networking because it cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected.
+
+## Add a visual preview to an implementation
+
+An issue implementation or PR follow-up that has **Images** enabled by its effective repository preview policy can allow one PNG screenshot. Only a successful text patch may carry it, and only when the assignment explicitly shows `previewImageAllowed: true` and the current `complete_dot_work` schema advertises `previewImage`. Encode the captured PNG in standard Base64 and return it separately as `result.previewImage: { pngBase64 }`. The image must be a static non-interlaced 8-bit RGB or RGBA PNG, at most 384 KiB, with no dimension above 1920 pixels or more than 1920 × 1080 total pixels. ProPR validates the image bytes and removes PNG metadata before storing the result. Do not send credentials, personal data, URLs, filenames, or media in the Git patch or summary. Omit the image if the capture or client transport is not available.
+
+ProPR stages the accepted screenshot as transient visual evidence after applying the patch, and applies its existing preview type, destination, and visibility rules. The screenshot never goes into the Git commit. Standard configured or GitHub-triggered previews remain separate. This does not add a direct upload surface for video or for other assignment types.
 
 ### Automation and Playground eligibility
 

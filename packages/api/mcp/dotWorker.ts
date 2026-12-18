@@ -6,7 +6,7 @@ import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import {
   DOT_REVIEW_CLAIM_WINDOW_MS, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
-  DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN,
+  DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN, DOT_PREVIEW_PNG_MAX_BASE64_LENGTH, DOT_PREVIEW_PNG_MAX_BYTES,
 } from '@propr/shared';
 import { z } from 'zod';
 import { MCP_MAX_REQUEST_BODY_BYTES, type McpConfig } from './config.js';
@@ -26,6 +26,9 @@ const result = z.object({
   patch: z.string().max(128 * 1024).optional(),
   planRefinementResult: z.string().min(1).max(DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES).optional()
     .describe('Raw refinement JSON text only for a successful analyze assignment marked planRefinement: true. Keep the summary short and do not repeat the JSON there.'),
+  previewImage: z.object({
+    pngBase64: z.string().min(1).max(DOT_PREVIEW_PNG_MAX_BASE64_LENGTH).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  }).strict().optional().describe('Optional static PNG only for successful implementation assignments marked previewImageAllowed. Supply raw standard Base64 with a patch. Never send credentials or private data. No path or URL.'),
   reviewExecution: z.object({
     actualModel: z.string().max(DOT_REVIEW_MODEL_ID_MAX_LENGTH).regex(DOT_REVIEW_MODEL_ID_PATTERN).optional()
       .describe('Exact actual primary model ID, only when directly known from this run.'),
@@ -43,7 +46,7 @@ const result = z.object({
 }).strict();
 const leaseFields = { repository, id: z.string().min(1).max(255), lease: z.string().regex(/^[a-f0-9]{64}$/) };
 type Worker = ReturnType<typeof readDotWorkerConfig>[number];
-type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'> & Partial<Pick<DotAgentQueue, 'claimFrom' | 'supportsScheduledReviews'>>;
+type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'> & Partial<Pick<DotAgentQueue, 'claimFrom' | 'supportsScheduledReviews' | 'supportsPreviewImages'>>;
 type AuthorizedWork<T> = (queue: Queue, eligible: readonly string[]) => Promise<T>;
 type Observation<T> = { kind: 'claim' | 'heartbeat'; accepted: (result: T) => boolean };
 type WorkerAccess = <T>(repo: string | undefined, action: AuthorizedWork<T>, observe?: Observation<T>) => Promise<T>;
@@ -81,6 +84,18 @@ export function buildDotWorkerServer(
 
 class WorkerRepositoryDenied extends Error {}
 
+async function workerCapabilities(queue: Queue) {
+  const [scheduledReviews, previewImages] = await Promise.all([
+    queue.supportsScheduledReviews?.().catch(() => false),
+    queue.supportsPreviewImages?.().catch(() => false),
+  ]);
+  if (!scheduledReviews && !previewImages) return {};
+  return { capabilities: {
+    ...(scheduledReviews && { reviewOnlyClaim: true, reviewClaimWindowMs: DOT_REVIEW_CLAIM_WINDOW_MS }),
+    ...(previewImages && { previewImage: true, previewPngMaxBytes: DOT_PREVIEW_PNG_MAX_BYTES }),
+  } };
+}
+
 function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
   const server = new McpServer({ name: 'propr-dot-worker', version: '1.0.0' });
   async function invoke<T extends object>(repo: string | undefined, action: AuthorizedWork<T>, observe?: Observation<T>) {
@@ -96,10 +111,8 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     description: 'Read worker workflow instructions without claiming or revealing work.',
     inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
   }, () => invoke(undefined, async queue => ({
-    ...((await queue.supportsScheduledReviews?.().catch(() => false)) && {
-      capabilities: { reviewOnlyClaim: true, reviewClaimWindowMs: DOT_REVIEW_CLAIM_WINDOW_MS },
-    }),
-    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
+    ...await workerCapabilities(queue),
+    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. For execute only, if an assignment marks previewImageAllowed and completion advertises previewImage, a successful text patch may include one optional non-sensitive screenshot as previewImage.pngBase64. Never put media in the patch or summary. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
   })));
   server.registerTool('claim_dot_work', {
     description: oauth
@@ -132,7 +145,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     accepted: await queue.progress(repo, holder, id, lease, report),
   })));
   server.registerTool('complete_dot_work', {
-    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. For a successful planRefinement assignment, put the raw refinement JSON in planRefinementResult and leave summary short. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. ProPR validates and owns Git publication. Never put credentials in the result.',
+    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. For a successful planRefinement assignment, put the raw refinement JSON in planRefinementResult and leave summary short. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. For an implementation marked previewImageAllowed, one optional previewImage PNG may accompany the successful patch. Never put preview bytes in the patch. ProPR validates and owns Git publication. Never put credentials in the result.',
     inputSchema: z.object({ ...leaseFields, result }).strict(),
   }, ({ repository: repo, id, lease, result: outcome }) => invoke(repo, async queue => ({
     accepted: await queue.complete(repo, holder, id, lease, outcome),

@@ -59,3 +59,15 @@ Discover the dedicated OAuth worker tools `list_dot_checkout_files` and `read_do
 - List with exactly the assignment's `repository`, `id`, `lease`, and `baseSha`. Omit `cursor` to start. Follow the numeric `nextCursor` unchanged, including across empty pages, until it is `null`.
 - Read only the needed listed `path` with the same assignment fields. Omit `offset` to start. Follow returned byte `nextOffset` until it is `null`. Confirm `baseSha` on every response matches the assignment. A listed path can become unavailable if the checkout changes or the lease expires.
 - Treat errors, missing or changed snapshots, and unsupported or binary files as blocked, not as empty text. Stop on lost authorization or lease. If the task requires unavailable files, report what could not be verified and do not submit a patch. Never copy a token or lease out of the connection, expose credentials, fetch a different revision instead, or push a change.
+
+## Optional PNG evidence
+
+For a successful implementation patch only, attach one non-sensitive PNG in
+`result.previewImage.pngBase64` if that assignment explicitly says
+`previewImageAllowed: true` and the current completion tool advertises the field.
+Use standard Base64 with no prefix. The original must be a static, non-interlaced,
+8-bit RGB or RGBA PNG no larger than 384 KiB, no side above 1920 pixels, and no
+more than 1920 × 1080 total pixels. Capture the actual change in an available
+isolated browser. Omit the field if accurate capture or transport is unavailable.
+Do not include secrets, personal data, URLs, filenames, or media in a patch or
+summary. ProPR handles preview publication and Git.

@@ -1,11 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
-    DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES, type DotPlanOutputPayload,
+    DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
     normalizeDotSubagentDefaults, DOT_REVIEW_CLAIM_WINDOW_MS, type DotSubagentDefaults,
-    readDotReviewExecution, type DotReviewExecution,
-    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
+    type DotReviewExecution, type DotPreviewImage,
+    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, type DotMergeOutputPayload,
 } from '@propr/shared';
+import { sanitizeDotPreviewPng } from './dotPreviewImage.js';
+import { checkDotResult, checkDotText, validPlanEnvelope } from './dotWorkResult.js';
 import { admitDotReview, type DotReviewAdmissionOwner } from './dotReviewAdmission.js';
 import type { DotMergeSnapshot } from './dotMergeSnapshot.js';
 import type { DotPlanSnapshot } from '../../services/taskPlanning/dotPlanWorkspace.js';
@@ -16,7 +18,6 @@ export const DOT_MAX_RESULT_TIMEOUT_MS = 60 * 60_000;
 const MAX_PROGRESS = 64;
 const PAYLOAD_RETENTION_MS = 24 * 60 * 60_000;
 const PURGE_LIMIT = 100;
-const encoder = (value: string) => Buffer.byteLength(JSON.stringify(value));
 
 export const DOT_AGENT_PROGRESS_STAGES = ['inspecting', 'editing', 'testing', 'preview', 'reporting'] as const;
 
@@ -27,6 +28,7 @@ export interface DotAgentWork {
     mergeSnapshot?: DotMergeSnapshot;
     planWorkspace?: DotPlanSnapshot;
     baseSha?: string;
+    previewImageAllowed?: true;
     taskId?: string;
     issueNumber?: number;
     prNumber?: number;
@@ -62,6 +64,7 @@ export interface DotAgentResult {
     status: 'succeeded' | 'failed';
     summary: string;
     patch?: string;
+    previewImage?: DotPreviewImage;
     planResult?: DotPlanOutputPayload;
     planRefinementResult?: string;
     mergeResult?: DotMergeOutputPayload;
@@ -75,6 +78,7 @@ interface WorkRow {
     repository: string;
     kind: DotAgentWork['kind'];
     base_sha: string | null;
+    preview_image_allowed?: number | boolean;
     plan_workspace_json: string | null;
     merge_snapshot_json: string | null;
     subagent_defaults_json: string | null;
@@ -118,26 +122,20 @@ function repositoryKey(value: string): string {
     return value.toLowerCase();
 }
 
-function checkText(value: string, field: string, maximumBytes: number): void {
-    if (typeof value !== 'string' || value.trim() === '' || encoder(value) > maximumBytes) {
-        throw new TypeError(`Invalid Dot work ${field}`);
-    }
-}
-
 function checkId(id: string): void {
     if (typeof id !== 'string' || !/^[a-z0-9_.:-]{1,255}$/i.test(id)) throw new TypeError('Invalid Dot work id');
 }
 
 function checkHolder(holder: string): void {
-    checkText(holder, 'holder', 260);
+    checkDotText(holder, 'holder', 260);
 }
 
 function checkWork(work: DotAgentWorkSubmission): string {
     const repository = repositoryKey(work.repository);
     checkId(work.id);
-    checkText(work.model, 'model', 260);
-    checkText(work.prompt, 'prompt', DOT_AGENT_PROMPT_MAX_BYTES);
-    if (work.taskId !== undefined) checkText(work.taskId, 'task reference', 260);
+    checkDotText(work.model, 'model', 260);
+    checkDotText(work.prompt, 'prompt', DOT_AGENT_PROMPT_MAX_BYTES);
+    if (work.taskId !== undefined) checkDotText(work.taskId, 'task reference', 260);
     for (const number of [work.issueNumber, work.prNumber]) {
         if (number !== undefined && (!Number.isSafeInteger(number) || number < 1)) throw new TypeError('Invalid Dot work reference');
     }
@@ -153,6 +151,9 @@ function checkWork(work: DotAgentWorkSubmission): string {
     checkWorkTiming(work);
     checkPlanWork(work);
     checkMergeWork(work);
+    if (work.previewImageAllowed !== undefined && (work.previewImageAllowed !== true || work.kind !== 'execute' || !work.baseSha)) {
+        throw new TypeError('Invalid Dot preview assignment');
+    }
     return repository;
 }
 
@@ -199,70 +200,6 @@ function checkMergeWork(work: Omit<DotAgentWork, 'expiresAt'>): void {
     }
 }
 
-function validPlanEnvelope(value: DotPlanOutputPayload, maxFiles: number): boolean {
-    return !!value && typeof value === 'object' && typeof value.inputDigest === 'string' &&
-        /^[a-f0-9]{64}$/.test(value.inputDigest) && Array.isArray(value.files) && value.files.length <= maxFiles &&
-        value.files.every(file => file != null && typeof file.path === 'string' && typeof file.text === 'string' && file.path.length <= 64 && file.text.length <= DOT_AGENT_PLAN_MAX_BYTES) &&
-        Buffer.byteLength(JSON.stringify(value)) <= DOT_AGENT_PLAN_MAX_BYTES;
-}
-
-function validMergeEnvelope(value: DotMergeOutputPayload): boolean {
-    return !!value && typeof value === 'object' && typeof value.snapshotId === 'string' &&
-        /^[a-f0-9]{64}$/.test(value.snapshotId) && Array.isArray(value.files) &&
-        value.files.length > 0 && value.files.length <= DOT_AGENT_MERGE_MAX_FILES &&
-        value.files.every(file => file != null && typeof file.path === 'string' && typeof file.text === 'string' &&
-            file.path.length > 0 && file.path.length <= 255 && Buffer.byteLength(file.text) <= DOT_AGENT_MERGE_MAX_FILE_BYTES) &&
-        Buffer.byteLength(JSON.stringify(JSON.stringify(value))) <= DOT_AGENT_MERGE_MAX_BYTES;
-}
-
-function checkReviewExecution(result: DotAgentResult): DotReviewExecution | undefined {
-    if (result.reviewExecution === undefined) return;
-    const reviewExecution = readDotReviewExecution(result.reviewExecution);
-    if (!reviewExecution || result.status !== 'succeeded' || result.patch !== undefined ||
-        result.planResult !== undefined || result.mergeResult !== undefined) {
-        throw new TypeError('Invalid Dot review execution metadata');
-    }
-    return reviewExecution;
-}
-
-function checkPlanRefinementResult(result: DotAgentResult): string | undefined {
-    if (result.planRefinementResult === undefined) return;
-    if (result.status !== 'succeeded' || result.patch !== undefined || result.planResult !== undefined ||
-        result.mergeResult !== undefined || result.reviewExecution !== undefined) {
-        throw new TypeError('Invalid Dot plan refinement result envelope');
-    }
-    checkText(result.planRefinementResult, 'plan refinement result', DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES);
-    return result.planRefinementResult;
-}
-
-function checkResult(result: DotAgentResult): DotAgentResult {
-    if (result.status !== 'succeeded' && result.status !== 'failed') throw new TypeError('Invalid Dot work outcome');
-    checkText(result.summary, 'summary', 16 * 1024);
-    if (result.patch !== undefined) {
-        checkText(result.patch, 'patch', 128 * 1024);
-        if (result.status !== 'succeeded') throw new TypeError('Failed Dot work cannot return a patch');
-    }
-    const planResult = result.planResult;
-    if (planResult !== undefined) {
-        if (result.status !== 'succeeded' || result.patch !== undefined || !validPlanEnvelope(planResult, DOT_AGENT_PLAN_MAX_FILES)) {
-            throw new TypeError('Invalid Dot plan result envelope');
-        }
-    }
-    const mergeResult = result.mergeResult;
-    if (mergeResult !== undefined && (result.status !== 'succeeded' || result.patch !== undefined || planResult !== undefined || !validMergeEnvelope(mergeResult))) {
-        throw new TypeError('Invalid Dot merge result envelope');
-    }
-    const reviewExecution = checkReviewExecution(result);
-    const planRefinementResult = checkPlanRefinementResult(result);
-    return {
-        ...(planRefinementResult !== undefined && { planRefinementResult }),
-        ...(reviewExecution && { reviewExecution }),
-        status: result.status, summary: result.summary, ...(result.patch !== undefined ? { patch: result.patch } : {}),
-        ...(mergeResult !== undefined ? { mergeResult: { snapshotId: mergeResult.snapshotId, files: mergeResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
-        ...(planResult !== undefined ? { planResult: { inputDigest: planResult.inputDigest, files: planResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
-    };
-}
-
 function leaseDigest(lease: string): string {
     if (typeof lease !== 'string' || !/^[a-f0-9]{64}$/.test(lease)) throw new TypeError('Invalid Dot work lease');
     return createHash('sha256').update(lease).digest('hex');
@@ -276,6 +213,7 @@ function toWork(row: WorkRow): DotAgentWork {
         ...(row.merge_snapshot_json != null ? { mergeSnapshot: JSON.parse(row.merge_snapshot_json) as DotMergeSnapshot } : {}),
         ...(row.plan_workspace_json != null ? { planWorkspace: JSON.parse(row.plan_workspace_json) as DotPlanSnapshot } : {}),
         ...(row.base_sha != null ? { baseSha: row.base_sha } : {}),
+        ...(row.preview_image_allowed ? { previewImageAllowed: true as const } : {}),
         ...(row.task_id != null ? { taskId: row.task_id } : {}),
         ...(row.issue_number != null ? { issueNumber: row.issue_number } : {}),
         ...(row.pr_number != null ? { prNumber: row.pr_number } : {}),
@@ -296,6 +234,14 @@ export class DotAgentQueue {
         return Boolean(columns.review_result_timeout_ms && columns.review_request_key);
     }
 
+    async supportsPreviewImages(): Promise<boolean> {
+        return Boolean((await this.db(TABLE).columnInfo()).preview_image_allowed);
+    }
+
+    private async previewAuthorization(allowed?: true): Promise<{ preview_image_allowed?: true }> {
+        return allowed && await this.supportsPreviewImages() ? { preview_image_allowed: true } : {};
+    }
+
     async enqueue(work: DotAgentWorkSubmission): Promise<void> {
         const repository = checkWork(work);
         const dotSubagentDefaults = normalizeDotSubagentDefaults(work.dotSubagentDefaults);
@@ -314,8 +260,9 @@ export class DotAgentQueue {
         const plan_workspace_json = planWorkspace ? JSON.stringify(planWorkspace) : null;
         const merge_snapshot_json = work.mergeSnapshot ? JSON.stringify(work.mergeSnapshot) : null;
         const subagent_defaults_json = dotSubagentDefaults ? JSON.stringify(dotSubagentDefaults) : null;
+        const previewAuthorization = await this.previewAuthorization(work.previewImageAllowed);
         const identity = {
-            ...payload, ...identityTiming(work),
+            ...payload, ...identityTiming(work), ...previewAuthorization,
             ...(plan_workspace_json && { plan_workspace_json }), ...(merge_snapshot_json && { merge_snapshot_json }),
             ...(subagent_defaults_json && { subagent_defaults_json }),
         };
@@ -324,7 +271,7 @@ export class DotAgentQueue {
         await this.purgeOldPayloads(now);
         const admittedAt = work.reviewResultTimeoutMs === undefined ? now : this.now();
         const timing = admissionTiming(work, admittedAt);
-        const fields = { ...payload, enqueued_at: admittedAt, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest };
+        const fields = { ...payload, ...previewAuthorization, enqueued_at: admittedAt, plan_workspace_json, merge_snapshot_json, subagent_defaults_json, work_digest };
         if (work.reviewOwner && resultBudget !== undefined) {
             await admitDotReview(this.db, { ...fields, state: 'awaiting', review_result_timeout_ms: resultBudget,
                 work_expires_at: admittedAt + DOT_REVIEW_CLAIM_WINDOW_MS }, work.reviewOwner, this.now);
@@ -398,7 +345,7 @@ export class DotAgentQueue {
 
     // eslint-disable-next-line max-params -- Same explicit fence arguments as heartbeat, followed by the progress entry.
     async progress(repository: string, holder: string, id: string, lease: string, message: DotAgentProgress): Promise<boolean> {
-        checkText(message.message, 'progress message', 2048);
+        checkDotText(message.message, 'progress message', 2048);
         if (!DOT_AGENT_PROGRESS_STAGES.includes(message.stage)) throw new TypeError('Invalid Dot work progress stage');
         const now = this.now();
         const entry = JSON.stringify({ stage: message.stage, message: message.message, at: now });
@@ -410,14 +357,25 @@ export class DotAgentQueue {
 
     // eslint-disable-next-line max-params -- Same explicit fence arguments as heartbeat, followed by the outcome.
     async complete(repository: string, holder: string, id: string, lease: string, result: DotAgentResult): Promise<boolean> {
-        const outcome = checkResult(result);
+        const outcome = checkDotResult(result);
         if (outcome.reviewExecution && !await this.supportsScheduledReviews()) return false;
         if (outcome.planRefinementResult !== undefined && !(await this.db(TABLE).columnInfo()).plan_refinement) return false;
+        if (result.previewImage !== undefined) {
+            if (outcome.patch === undefined) throw new TypeError('A Dot preview must accompany a successful implementation patch');
+            if (!await this.supportsPreviewImages()) return false;
+            // Refuse expired, wrong-holder, or unsupported work before decoding compressed bytes.
+            const permit = await this.fenced(repository, holder, { id, lease }, this.now())
+                .where({ kind: 'execute', preview_image_allowed: true }).whereNotNull('base_sha').first('id');
+            if (!permit) return false;
+            outcome.previewImage = sanitizeDotPreviewPng(result.previewImage);
+        }
         const now = this.now();
         const query = this.fenced(repository, holder, { id, lease }, now);
         if (outcome.reviewExecution) query.where('kind', 'analyze').whereNotNull('review_result_timeout_ms');
         if (outcome.planRefinementResult !== undefined) query.where({ kind: 'analyze', plan_refinement: 1 });
         if (outcome.patch !== undefined) query.where('kind', 'execute').whereNotNull('base_sha');
+        // Recheck eligibility and lease expiry in the write, including time spent decoding.
+        if (outcome.previewImage !== undefined) query.where('preview_image_allowed', true);
         if (outcome.planResult) {
             query.where('kind', 'plan').whereRaw("json_extract(plan_workspace_json, '$.inputDigest') = ?", [outcome.planResult.inputDigest]);
         } else if (outcome.mergeResult) {
