@@ -63,7 +63,8 @@ test("the deploy rejects a differently owned POSIX token file before contacting 
   const tokenFile = join(dir, "synthetic-token");
   writeFileSync(tokenFile, "fixture-owner-only\n", { mode: 0o600 });
   const { uid } = statSync(tokenFile);
-  t.mock.method(process, "geteuid", () => uid + 1);
+  const posixProcess = process as NodeJS.Process & { geteuid: () => number };
+  t.mock.method(posixProcess, "geteuid", () => uid + 1);
   const backend = t.mock.method(globalThis, "fetch", async () => assert.fail("backend contacted for an unowned file"));
   await assert.rejects(runDeployFly({ app: "fixture-app", backend: "api", token: "fixture-control-plane", spritesTokenFile: tokenFile }),
     /readable regular file private to your account/);

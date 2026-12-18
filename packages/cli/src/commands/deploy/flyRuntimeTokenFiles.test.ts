@@ -75,7 +75,8 @@ test("a private POSIX token file must be owned by the CLI's effective user, incl
   await writeFile(file, "fixture-owner-only\n", { mode: 0o600 });
   await symlink(file, link);
   const { uid } = await stat(file);
-  const effective = t.mock.method(process, "geteuid", () => uid);
+  const posixProcess = process as NodeJS.Process & { geteuid: () => number };
+  const effective = t.mock.method(posixProcess, "geteuid", () => uid);
   for (const source of [file, link]) {
     assert.deepEqual(await resolveFlyRuntimeTokenFiles({ spritesTokenFile: source }), { PROPR_SPRITES_TOKEN: "fixture-owner-only" });
   }
