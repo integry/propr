@@ -133,7 +133,7 @@ async function currentPublicationTask(job: Job<IssueJobData>, ctx: JobContext, s
     const terminal = await priorTaskPublication(job, ctx, task, saved);
     if (terminal) return terminal;
     if (task?.state === TaskStates.CANCELLED && !isBookkeepingCancellation(task)) {
-        if (!saved.pullRequestNumber) await releaseIssueUpdateDrain(redisClient, issueRef, saved.branch, saved.taskId);
+        if (!saved.pullRequestNumber) await releaseIssueUpdateDrain(redisClient, issueRef, saved.branch, { taskId: saved.taskId });
         return { status: 'cancelled', reason: task.terminalReason, ...(saved.pullRequestNumber ? { pullRequestNumber: saved.pullRequestNumber, commit: saved.commit.commitHash } : {}) };
     }
     if (!task || !activePublicationState(task.state)) throw new Error('Pending publication has no active originating task');
@@ -203,7 +203,7 @@ async function publishAndSettleLabels(
         await persistIssuePublication(next => job.updateData({ ...job.data, issuePublication: next }), progress.saved);
     }
     try {
-        await promoteIssueUpdatePublication(redisClient, ctx.issueRef, saved.branch, saved.taskId, pr.number);
+        await promoteIssueUpdatePublication(redisClient, ctx.issueRef, saved.branch, { taskId: saved.taskId, pr: pr.number });
     } catch (error) { throw new IssuePublicationRetryRequired(error); }
     const labels = await issuePullRequestLabels(ctx.issueRef, ctx.PR_LABEL, ctx.modelName);
     const present = pullRequestLabelNames(pr.labels);
@@ -242,7 +242,7 @@ async function settlePublicationWithdrawal(
     execution: PublicationExecution, { saved, published }: PublicationState, withdrawal: IssuePublicationWithdrawal,
 ): Promise<JobResult> {
     const { job, ctx } = execution;
-    if (!published && !saved.pullRequestNumber) await releaseIssueUpdateDrain(redisClient, ctx.issueRef, saved.branch, saved.taskId);
+    if (!published && !saved.pullRequestNumber) await releaseIssueUpdateDrain(redisClient, ctx.issueRef, saved.branch, { taskId: saved.taskId });
     const prNumber = published?.pr?.number ?? saved.pullRequestNumber;
     // Report what actually escaped the race without overwriting the user's Stop.
     const result = prNumber ? { ...withdrawal.result, pullRequestNumber: prNumber, commit: saved.commit.commitHash } : withdrawal.result;

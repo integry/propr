@@ -31,7 +31,7 @@ async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: numb
   if (!pr) {
     // No PR was opened, so nothing is owed. A failed release is harmless: the
     // sweep finds no PR on the branch and drops the drain when it lapses.
-    await releaseIssueUpdateDrain(redisClient, issueRef, branch, publicationTaskId).catch((error: Error) =>
+    await releaseIssueUpdateDrain(redisClient, issueRef, branch, { taskId: publicationTaskId }).catch((error: Error) =>
       correlatedLogger.warn({ error: error.message }, 'Could not release the retained issue update drain'));
     return;
   }
@@ -121,7 +121,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   const finishIssueUpdates = async (pr: number | undefined) => {
     if (pr) {
       try {
-        await promoteIssueUpdatePublication(redisClient, issueRef, drain.branch, taskId, pr);
+        await promoteIssueUpdatePublication(redisClient, issueRef, drain.branch, { taskId, pr });
       } catch (error) { throw new IssuePublicationRetryRequired(error); }
     }
     // One last checkpoint for arrivals during commit, push or PR creation.

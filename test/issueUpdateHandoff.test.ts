@@ -142,7 +142,7 @@ for (const scenario of ['normal', 'found', 'recreated', 'uncertain'] as const) {
                 await journal.settleIssueUpdateRedirects(redis, { findPullRequest: async () => assert.fail('an exact publication drain cannot route to a same-branch guess'), route });
                 assert.equal(await redis.get('issue-updates:v1:example/widgets#42:pr'), null);
                 assert.deepEqual(notices, []);
-                await journal.promoteIssueUpdatePublication(redis, issueRef, 'fix', 'fixture', pr);
+                await journal.promoteIssueUpdatePublication(redis, issueRef, 'fix', { taskId: 'fixture', pr });
             }
             // Once the worker verifies the exact PR, the sweep can safely finish the handoff.
             for (let run = 0; run < 2; run++) {
@@ -162,11 +162,11 @@ test('a replaced same-branch task cannot promote or release the newer task’s i
     const drain = { branch: 'reused', since: issueRef.issueUpdatesSince, applied: [] };
     await journal.retainIssueUpdateDrain(redis, issueRef, { ...drain, publicationTaskId: 'original' });
     await journal.retainIssueUpdateDrain(redis, issueRef, { ...drain, publicationTaskId: 'replacement' });
-    await journal.promoteIssueUpdatePublication(redis, issueRef, drain.branch, 'original', 88);
-    await journal.releaseIssueUpdateDrain(redis, issueRef, drain.branch, 'original', 88);
+    await journal.promoteIssueUpdatePublication(redis, issueRef, drain.branch, { taskId: 'original', pr: 88 });
+    await journal.releaseIssueUpdateDrain(redis, issueRef, drain.branch, { taskId: 'original', pr: 88 });
     await journal.settleIssueUpdateRedirects(redis, { findPullRequest: async () => assert.fail('same-branch guess forbidden'), route });
     assert.equal(await redis.get('issue-updates:v1:example/widgets#42:pr'), null);
-    await journal.promoteIssueUpdatePublication(redis, issueRef, drain.branch, 'replacement', 89);
+    await journal.promoteIssueUpdatePublication(redis, issueRef, drain.branch, { taskId: 'replacement', pr: 89 });
     await journal.settleIssueUpdateRedirects(redis, { findPullRequest: async () => assert.fail('receipt already verified'), route });
     assert.equal(await redis.get('issue-updates:v1:example/widgets#42:pr'), '89');
 });
