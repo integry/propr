@@ -378,6 +378,23 @@ test('the block is removed when the pull request is merged or closed', async () 
     assert.equal(github.pull.body, HUMAN_BODY);
 });
 
+test('a late owned status block on a closed pull request is removed from the final body', async () => {
+    await addTask('issue', 'completed');
+    assert.equal(await sync(), 'updated');
+    const written = github.pull.body;
+    github.pull = { ...github.pull, state: 'closed', merged: true, body: HUMAN_BODY };
+
+    const request = github.request.bind(github);
+    let pullReads = 0;
+    github.request = async (route, params) => {
+        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}' && ++pullReads === 2) github.pull.body = written;
+        return await request(route, params);
+    };
+    assert.equal(await sync(), 'removed');
+    assert.equal(pullReads, 2, 'the status surfaces may differ even when the pull request facts are stable');
+    assert.equal(github.pull.body, HUMAN_BODY);
+});
+
 test('the block is written in every repository, whatever the title setting says', async () => {
     await addTask('issue', 'completed');
     assert.equal(await sync(), 'updated');

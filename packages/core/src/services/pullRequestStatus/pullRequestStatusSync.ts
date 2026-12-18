@@ -175,10 +175,7 @@ async function desiredStatus(
 ): Promise<DesiredStatus> {
     const { repository, prNumber, pull } = target;
     if (pull.state !== 'open' || pull.merged) {
-        // Do not remove a peer's block or title slot merely because this PR is closed.
-        const hasStatus = hasStatusSlot(pull.title) || extractPullRequestStatusBlock(pull.body) !== null;
-        const isPropr = hasStatus && await isProprCreatedPullRequest(deps.sources.db, repository, { number: prNumber, head: pull.head });
-        return { status: null, checksReadFailed: false, isProprPullRequest: isPropr, epic: null, checksAwaitedForMs: null };
+        return { status: null, checksReadFailed: false, isProprPullRequest: false, epic: null, checksAwaitedForMs: null };
     }
     const facts = await loadPullRequestStatusFacts(repository, prNumber, { now: () => deps.now().getTime(), ...deps.sources, github: deps.github }, pull);
     return { status: computePullRequestStatus(facts), checksReadFailed: facts.checks.readFailed === true, isProprPullRequest: facts.isProprPullRequest, epic: facts.epic, checksAwaitedForMs: facts.checksAwaitedForMs ?? null };
@@ -222,12 +219,17 @@ async function prepareStatusEdit(
     const { pull, status } = desired;
     // An explicitly started manual Ultrafix still has its closed-PR cleanup
     // unless the authenticated repository and PR prove a foreign origin.
-    if (pull.state !== 'open' || pull.merged) {
+    const closed = pull.state !== 'open' || pull.merged;
+    let isProprPullRequest = desired.isProprPullRequest;
+    if (closed) {
+        // A block or slot may appear after the first read; check final surfaces only.
+        const hasStatus = hasStatusSlot(pull.title) || extractPullRequestStatusBlock(pull.body) !== null;
+        isProprPullRequest = hasStatus && await isProprCreatedPullRequest(deps.sources.db, repository, { number: prNumber, head: pull.head });
         await withGitHubCaller('label_sync', () => removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull), true);
     }
     const current = pull.body ?? '';
     const decideTitle = async (titleStatus: PullRequestStatus | null) => await decidePullRequestTitleForSync({
-        repository, prNumber, pull, status: titleStatus, isProprPullRequest: desired.isProprPullRequest, loadSetting: deps.loadTitleStatusSetting, redis: deps.redis,
+        repository, prNumber, pull, status: titleStatus, isProprPullRequest, loadSetting: deps.loadTitleStatusSetting, redis: deps.redis,
     });
     // Sub-PRs left unread may be working: the published state stays, with its merged count updated (undeterminedEpicUpdate).
     // Whatever the state, they are read soon: a working epic has no settle that would read them.
@@ -235,12 +237,12 @@ async function prepareStatusEdit(
         ? await undeterminedEpicUpdate({ pull, status: status! }, deps.now(), decideTitle)
         : {
             // A missing local creation record is not proof that the block is stale.
-            body: desired.isProprPullRequest ? bodyWithStatus(current, status, deps.now(), { repository, prNumber }) : current,
+            body: isProprPullRequest ? bodyWithStatus(current, status, deps.now(), { repository, prNumber }) : current,
             title: await decideTitle(status),
         };
     const nextBlock = extractPullRequestStatusBlock(next);
     const written = nextBlock !== null;
-    const unchangedResult = desired.isProprPullRequest && written ? 'unchanged' : 'skipped';
+    const unchangedResult = isProprPullRequest && written ? 'unchanged' : 'skipped';
     return { current, next, title, nextBlock, written, unchangedResult } as const;
 }
 
