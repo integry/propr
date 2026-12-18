@@ -772,8 +772,21 @@ async function processLockedPRCommentJob(
             await resumeAutomaticPRCommentRetry({ job, taskId, stateManager, correlatedLogger });
             // Re-read under the shared lease: implementation may have adopted while queued.
             state.octokit = octokit;
+            let recoveredUnrelatedPublication = false;
+            const onUnrelatedCompletionWithDeferredInputs = batch?.descriptor.role === 'fallback'
+                ? () => { recoveredUnrelatedPublication = true; } : undefined;
             const recovered = await runWithExecutionAbortSignal(executionSignal,
-                () => recoverPendingPublication({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, redisClient), hashTaskAttemptToken(lockToken));
+                () => recoverPendingPublication({ job, context, llm, taskId, stateManager, state, lockKey, lockToken,
+                    onUnrelatedCompletionWithDeferredInputs }, redisClient), hashTaskAttemptToken(lockToken));
+            if (recoveredUnrelatedPublication) {
+                // Clean up the older task's worktree before re-entering, without
+                // completing, replacing, or transferring the current fallback.
+                capacityRefused = true;
+                return delayAutomaticCiJob(job, Date.now() + 1_000).catch((error: unknown) => {
+                    delayedInPlace = error instanceof DelayedError;
+                    throw error;
+                });
+            }
             if (recovered) {
                 if (state.unprocessedComments.some(comment => comment.automaticCiOverlay)
                     && ['complete', 'partial'].includes(recovered.status)) await settleBatch();
