@@ -140,10 +140,12 @@ export async function retryPluginDelivery(database: Knex, pluginId: string, id: 
   const recordId = typeof id === 'string' && /^[1-9][0-9]{0,15}$/.test(id) ? Number(id) : typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
   if (recordId === null) throw new PluginError(400, 'Invalid delivery id');
   return database.transaction(async trx => {
-    await installedAtOf(trx, pluginId);
+    const installation = await trx('plugin_installations').where({ plugin_id: pluginId }).first('enabled');
+    if (!installation) throw new PluginError(404, 'The plugin is not installed');
     const row = await trx('plugin_deliveries').where({ plugin_id: pluginId, id: recordId }).first() as PluginDeliveryRow | undefined;
     if (!row) throw new PluginError(404, 'Delivery not found');
     if (row.kind !== 'event' || row.status !== 'failed') throw new PluginError(409, 'Only a failed event delivery can be retried');
+    if (!installation.enabled) throw new PluginError(409, 'Enable the plugin before retrying deliveries');
     // A manual retry: one attempt, then final; `manual` lets a dispatcher recover it after a crash mid-attempt.
     await trx('plugin_deliveries').where({ id: recordId, status: 'failed' }).update({ status: 'pending', manual: true, next_attempt_at: now });
     await audit(trx, pluginId, 'retry_delivery', actor, now, { deliveryId: row.delivery_id, eventSeq: Number(row.event_seq), handler: row.handler });

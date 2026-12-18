@@ -1046,8 +1046,8 @@ handler or on Resume) and are deleted when the plugin is uninstalled.
 `deliveryId`, outside the repository's order, and with `manual: true` in the
 event input, so a handler can try again what it gave up on (for example a
 destination that refused it) while skipping what already succeeded. While
-deliveries are paused, the
-retry waits for Resume. A retried delivery of a repository now outside the
+deliveries are paused, the retry waits for Resume. A disabled plugin must be
+enabled before Retry is available. A retried delivery of a repository now outside the
 plugin's limit is not delivered; it is marked failed again.
 
 The same records are available to administrators through the API:
@@ -1055,7 +1055,7 @@ The same records are available to administrators through the API:
 | Route | What it does |
 | --- | --- |
 | `GET /api/instance/plugins/v1/:pluginId/activity` | Delivery health and the newest 100 records. |
-| `POST /api/instance/plugins/v1/:pluginId/activity/:id/retry` | Retry a failed delivery (409 otherwise). |
+| `POST /api/instance/plugins/v1/:pluginId/activity/:id/retry` | Retry a failed event delivery on an enabled plugin (409 otherwise). |
 | `POST /api/instance/plugins/v1/:pluginId/resume` | Resume paused deliveries (409 when not paused). |
 
 Mutations need the same `X-ProPR-Plugins: 1` JSON contract as the other plugin
