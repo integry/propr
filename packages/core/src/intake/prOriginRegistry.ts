@@ -10,7 +10,9 @@ const MAX_BYTES = 256 * 1024;
 const MAX_ISSUERS = 64;
 const MAX_ORIGINS = 2048;
 const GITHUB_ID = /^[1-9][0-9]{0,19}$/;
-const INSTANCE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+// Match the packaged API's canonical t-<id> hostname identity (61 chars).
+// Never normalize an issuer: its exact ID is part of the signed receipt.
+const INSTANCE_ID = /^[a-z0-9](?:[a-z0-9-]{0,59}[a-z0-9])?$/;
 const SPKI_BYTES = 44;
 const SIGNATURE_BYTES = 64;
 type Registry = Map<string, { key: KeyObject; repositories: Set<string> }>;

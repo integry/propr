@@ -185,10 +185,18 @@ receipts on that peer. The owner still applies the existing author, trigger and
 assignment rules. No proof, disagreement, an unreadable snapshot, or an event
 without the authenticated resource identity leaves existing behavior unchanged.
 Changing the repository name or the PR head does not change its GitHub identity.
+An edit still withdraws work from the previous comment revision before the normal
+intake check decides whether to admit the replacement.
 
 This is disabled by default. Give cooperating instances distinct, stable
-`PROPR_INSTANCE_ID` values and point `PROPR_PR_ORIGIN_REGISTRY_FILE` at a small
-regular file at an absolute path on each controller/daemon. Mount this file
+`PROPR_INSTANCE_ID` values: lowercase ASCII DNS labels, 1–61 characters,
+using letters, digits and interior hyphens only. Use this same form in the
+issuer list and receipts because the packaged API uses lowercase identities.
+A noncanonical local ID or configured issuer ID disables the safeguard for
+that snapshot. Do not edit the issuer in a signed receipt; reissue any older
+receipt under its canonical ID after verifying ownership again. Point
+`PROPR_PR_ORIGIN_REGISTRY_FILE` at a small regular file at an absolute path
+on each controller/daemon. Mount this file
 outside agent worktrees and keep it writable only by trusted operators;
 symlinks and files writable by the group or everyone are not used. Replace snapshots atomically
 instead of editing in place. A restored instance should keep its original

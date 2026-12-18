@@ -70,6 +70,39 @@ test('duplicate issuer identities or public keys, missing configuration, and unk
     assert.equal(parsePrOriginRegistry({ ...document, issuers: [issuer(peer, peerKey, ['00'])] }, local), undefined);
 });
 
+test('only canonical packaged instance identities can supply foreign ownership evidence', () => {
+    const mixedCase = 'Production';
+    const mixedSnapshot = {
+        version: 1,
+        issuers: [issuer(mixedCase, localKey), issuer(peer, peerKey)],
+        origins: [origin(mixedCase, localKey)],
+    };
+    // Packaged API/all-in-one lowercases the ID; a split daemon can see it raw.
+    assert.equal(parsePrOriginRegistry(mixedSnapshot, local), undefined);
+    assert.equal(parsePrOriginRegistry(mixedSnapshot, mixedCase), undefined);
+    assert.equal(parsePrOriginRegistry(mixedSnapshot, peer), undefined);
+
+    const collision = { ...mixedSnapshot, issuers: [...mixedSnapshot.issuers, issuer(local, unknownKey)] };
+    assert.equal(parsePrOriginRegistry(collision, local), undefined);
+    assert.equal(parsePrOriginRegistry(registry(), mixedCase), undefined);
+
+    const invalid = ['peer.name', 'peer_name', 'peer:name', '-peer', 'peer-', 'a'.repeat(62)];
+    for (const id of invalid) {
+        assert.equal(parsePrOriginRegistry(registry(), id), undefined);
+        assert.equal(parsePrOriginRegistry({ ...registry(), issuers: [issuer(id, peerKey)] }, local), undefined);
+    }
+
+    for (const id of ['a', 'a-b', 'a'.repeat(61)]) {
+        const document = { version: 1, issuers: [issuer(id, peerKey)], origins: [origin(id, peerKey)] };
+        assert.equal(parsePrOriginRegistry(document, id)?.(repo, 42), 'self');
+        assert.equal(parsePrOriginRegistry(document, local)?.(repo, 42), 'foreign');
+    }
+
+    // Changing only the spelling on a signed receipt cannot create proof.
+    const renamed = { ...origin(mixedCase, localKey), issuer: local };
+    assert.equal(parsePrOriginRegistry(registry([renamed]), peer)?.(repo, 42), 'unknown');
+});
+
 test('only an explicitly configured small regular file is used; atomic replacements and removal are noticed', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'propr-origin-registry-'));
     const path = join(directory, 'registry.json');
@@ -82,6 +115,10 @@ test('only an explicitly configured small regular file is used; atomic replaceme
         assert.equal(await readPrOriginRegistry({ ...env, PROPR_PR_ORIGIN_REGISTRY_FILE: 'relative.json' }), undefined);
         await writeFile(path, JSON.stringify(registry()), { mode: 0o644 });
         assert.equal((await readPrOriginRegistry(env))?.(repo, 42), 'foreign');
+        assert.equal(await readPrOriginRegistry({ ...env, PROPR_INSTANCE_ID: 'Production' }), undefined);
+        await writeFile(path, JSON.stringify({ ...registry(), issuers: [issuer('Production', localKey)] }));
+        assert.equal(await readPrOriginRegistry(env), undefined);
+        await writeFile(path, JSON.stringify(registry()));
         await symlink(path, pathSymlink);
         assert.equal(await readPrOriginRegistry({ ...env, PROPR_PR_ORIGIN_REGISTRY_FILE: pathSymlink }), undefined);
         await chmod(path, 0o666);
