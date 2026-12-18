@@ -52,6 +52,8 @@ describe('Plugin command settings', () => {
     expect(lines).toContain('Adds the /deploy command, which calls the plugin\'s handler and starts no task, a name other plugins may offer too (its specific command: /example-deploy)');
     await open(withCommands(examplePlugin()));
     expect(screen.queryByRole('region', { name: 'Commands' })).toBeNull();
+    expect(screen.getByText(/Command write access is off by default/)).toBeVisible();
+    fireEvent.click(screen.getByText('What it adds', { selector: 'summary' }));
     expect(screen.getByRole('list', { name: 'What it adds' })).toHaveTextContent('It can use write access: off until an administrator switches on');
   });
 

@@ -34,10 +34,36 @@ describe('Plugin detail', () => {
     await open(examplePlugin());
     expect(screen.getAllByTestId('plugin-step').map(s => s.querySelector('h2')?.textContent)).toEqual(['1. InstallTo do', '2. ConnectTo do', '3. ConfigureTo do', '4. EnableTo do']);
     const install = step('Install');
+    const summary = within(install).getByText('What it adds', { selector: 'summary' });
+    expect(summary.parentElement).not.toHaveAttribute('open');
+    fireEvent.click(summary);
+    expect(summary.parentElement).toHaveAttribute('open');
     expect(within(install).getByRole('list', { name: 'What it adds' })).toHaveTextContent('Runs 1 local server inside the task container');
     expect(within(install).getByRole('list', { name: 'Permissions' })).toHaveTextContent('tasks.read: Read tasks and their status');
     expect(screen.getByRole('link', { name: 'Homepage' })).toHaveAttribute('href', 'https://github.com/integry/propr/tree/main/packages/plugins/example-pack');
     expect(badge()).toHaveTextContent('Not installed');
+  });
+
+  it('puts installation after permissions and before optional manifest detail, with deployment conditions visible', async () => {
+    const base = examplePlugin();
+    await open({ ...base, manifest: {
+      ...base.manifest!, id: 'vercel', homepage: 'https://github.com/integry/propr/tree/main/packages/plugins/vercel',
+      description: 'Full manifest details; production only when allowed.',
+      contributes: { ...base.manifest!.contributes, mcpServers: [] },
+    } });
+    expect(screen.getByText('Request a pull request preview on Vercel with a comment.')).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Setup guide' })).toHaveAttribute('href', 'https://github.com/integry/propr/tree/main/packages/plugins/vercel');
+    expect(screen.getByText(/Production requests require an administrator to enable them/)).toBeVisible();
+    const install = step('Install');
+    const action = within(install).getByRole('button', { name: 'Install' });
+    const details = within(install).getByText('What it adds', { selector: 'summary' });
+    const permissions = within(install).getByRole('list', { name: 'Permissions' });
+    expect(permissions.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(action.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(details.parentElement).not.toHaveAttribute('open');
+    fireEvent.click(details);
+    expect(within(install).getByText(/Full manifest details/)).toBeVisible();
+    expect(within(install).getByText('Installation does not enable the plugin.')).toBeVisible();
   });
 
   it('blocks Install until the secret-variable acknowledgement naming the package, version and variables is ticked', async () => {

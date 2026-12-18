@@ -54,6 +54,23 @@ describe('plugin page helpers', () => {
     ]);
   });
 
+  it('describes a matching specific command once, preserving distinct access and targets', () => {
+    const manifest = examplePlugin().manifest!;
+    const original = manifest.contributes.commands[0];
+    const command = { ...original, name: 'deploy', needsWrite: true, shared: true, specific: ['deploy-vercel'] };
+    const specific = { ...command, name: 'deploy-vercel', shared: false, specific: [] };
+    const linesFor = (alias: typeof specific) => describePluginContributions({
+      ...manifest, contributes: { ...manifest.contributes, commands: [command, alias] },
+    }).filter(line => line.startsWith('Adds the /'));
+    const equivalent = linesFor(specific);
+    expect(equivalent).toHaveLength(1);
+    expect(equivalent[0]).toContain('/deploy-vercel');
+    expect(equivalent[0]).toContain('only for commenters with write permission');
+    expect(linesFor({ ...specific, needsWrite: false })).toHaveLength(2);
+    expect(linesFor({ ...specific, servers: ['different'] })).toHaveLength(2);
+    expect(linesFor({ ...specific, where: ['issue'] })).toHaveLength(2);
+  });
+
   it('names the URL settings whose hosts a plugin may call', () => {
     const manifest = examplePlugin().manifest!;
     const webhooks = {

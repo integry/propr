@@ -401,7 +401,7 @@ browser.
 ### Catalog
 
 The catalog shows one card per plugin: an icon for its category, its name,
-one-line description, category and a state badge. Filter by **Category** or
+short description, category and a state badge. Filter by **Category** or
 type in **Search by name**.
 
 | Badge | Meaning |
@@ -424,11 +424,10 @@ needed connection is set.
 Open a card to see the plugin's steps, always in this order, each marked
 **Done** or **To do**:
 
-1. **Install.** The step says what the plugin adds in plain words, for example
-   "Adds 1 MCP server the agent can read from", "Runs 1 local server inside
-   the task container" or "Adds the /example-notes command", and lists the
-   permissions it asks for, each with a one-line explanation. When a local
-   package server receives secret variables, the step shows the package, its
+1. **Install.** Review the requested permissions and any command write-access
+   requirements before installing. Expand **What it adds** for the full manifest
+   description and list of contributions. Installing does not enable a plugin.
+   When a local package server receives secret variables, the step shows the package, its
    exact version and the variable names, with a required checkbox confirming
    that those secrets are readable inside the task container. **Install**
    stays unavailable until it is ticked. After an upgrade that needs approval,
