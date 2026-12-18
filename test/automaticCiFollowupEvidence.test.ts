@@ -17,7 +17,8 @@ const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const merge = 'c'.repeat(40);
 const old = 'd'.repeat(40);
-const url = 'https://github.com/Example/Project/actions/runs/891';
+const runUrl = (runId: string) => 'https://github.com/Example/Project/actions/runs/' + runId;
+const url = runUrl('891');
 const commentBase = { id: 123, updated_at: '2026-12-18T16:07:14Z', issue_url: 'https://api.github.com/repos/example/project/issues/23' };
 const receipt = '<!-- propr:ci-failure-followup key="' + 'e'.repeat(64) + '" -->';
 const headMarker = '<!-- propr:ci-failure-head sha="' + head + '" -->';
@@ -129,12 +130,12 @@ describe('automatic CI report provenance', () => {
     test('never pulls IDs from an embedded link, variant URL, different scope, or nonfailure report', () => {
         for (const replacement of [
             url.replace('Example', 'other'), url.replace('Project', 'other'), url + '?foo=1', url + '#artifacts', url + '/attempts/2',
-            url.replace('891', '0891'), url.replace('891', '9007199254740993'), url.replace('891', '%38%39%31'),
+            runUrl('0891'), runUrl('9007199254740993'), runUrl('%38%39%31'),
             url.replace('https://', 'http://'), url.replace('https://', 'https://user@'), url.replace('github.com', 'github.com.example'),
             url.replace('github.com', 'github.com:443'), url.replace('github.com', 'GITHUB.com'),
         ]) assert.equal(evidence({ ...actions, body: buildBody.replace(url, replacement) }), undefined, replacement);
         assert.equal(evidence({ ...actions, body: buildBody + '\nmore' }), undefined);
-        assert.equal(evidence({ ...actions, body: suiteBody.replace(url + '#artifacts', url.replace('891', '892') + '#artifacts') }), undefined);
+        assert.equal(evidence({ ...actions, body: suiteBody.replace(url + '#artifacts', runUrl('892') + '#artifacts') }), undefined);
         assert.equal(evidence({ ...actions, body: buildBody.replace('### Checks Failed', '### Checks Passed') }), undefined);
     });
 
