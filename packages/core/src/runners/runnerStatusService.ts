@@ -432,6 +432,28 @@ export class RunnerStatusService {
     }
 }
 
+// Commander may print generic parent help and exit zero for an unknown command.
+// Require the intended subcommand and an exact option row from its Options block.
+// Use POSIX builtins: the runner's non-interactive PATH may contain little else.
+const RUNNER_HELP_PROBE = `runner_help_has() {
+    runner_help=$("$1" runner "$2" --help 2>/dev/null) || return 1
+    printf '%s\\n' "$runner_help" | (
+        runner_usage=; runner_options=
+        while IFS= read -r runner_line; do
+            case "$runner_line" in
+                "Usage: propr runner $2"|"Usage: propr runner $2"[[:blank:]]*) runner_usage=1;;
+                Options:) runner_options=1;;
+                "") runner_options=;;
+                [[:blank:]]*)
+                    [ -n "$runner_usage" ] && [ -n "$runner_options" ] || continue
+                    runner_option=\${runner_line#"\${runner_line%%[![:blank:]]*}"}
+                    case "$runner_option" in "$3"|"$3"[[:blank:]]*) exit 0;; esac;;
+            esac
+        done
+        exit 1
+    )
+};`;
+
 /** The join command and its SSH form for a one-time enrolment token. */
 export function runnerJoinInstructions(token: string, expiresAt: string, instanceUrl: string, sshTarget?: string): RunnerJoinInstructions {
     const quoted = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
@@ -442,7 +464,8 @@ export function runnerJoinInstructions(token: string, expiresAt: string, instanc
     const guidance = 'ProPR: a runner-capable propr CLI is missing from this host\'s non-interactive SSH PATH. Update propr-cli or add its bin directory (and node) to PATH; for nvm, load nvm or add the selected version\'s bin directory.';
     const remote = [
         `unset ${RUNNER_JOIN_TOKEN_ENV};`,
-        'runner_capable() { [ -f "$1" ] && [ -x "$1" ] && "$1" runner join --help >/dev/null 2>&1 && "$1" runner install --help >/dev/null 2>&1; };',
+        RUNNER_HELP_PROBE,
+        'runner_capable() { [ -f "$1" ] && [ -x "$1" ] && runner_help_has "$1" join --no-connect && runner_help_has "$1" install --system; };',
         'if [ -n "${HOME:-}" ] && (PATH="$HOME/.local/bin:$PATH"; export PATH; runner_capable "$HOME/.local/bin/propr"); then',
         'runner_propr="$HOME/.local/bin/propr"; PATH="$HOME/.local/bin:$PATH"; export PATH;',
         'else',
