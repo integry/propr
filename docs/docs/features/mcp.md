@@ -21,6 +21,8 @@ Automation and agent runs call ProPR MCP with a per-run grant token, never with 
 
 ## Consent and connected apps
 
+For a Dot worker that picks up ProPR assignments, use its [separate worker connection and grant](./dot-agent.md#connect-dot-to-your-propr-instance) instead of an operator MCP connection.
+
 Connect the client to the instance's `/api/mcp` endpoint. Sign in through the browser and review the requested permissions and repository selection. Optional scopes begin unchecked. Select only the requested capabilities and repositories you intend to grant; refresh cannot expand the grant. A rejected GitHub session returns you to sign-in.
 
 The repository picker shows familiar repository icons, starred repositories, a name filter and selection counts. Filtering does not clear a selected repository.

@@ -8,12 +8,13 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ApiClient, createApiClient } from "./index.js";
-import type { ReasoningLevel } from "@propr/shared";
+import type { DotSubagentDefaults, ReasoningLevel } from "@propr/shared";
 
 /**
  * Agent type identifier.
  */
-export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe" | "pi" | "grok";
+export type { AgentType } from "@propr/shared";
+import type { AgentType } from "@propr/shared";
 
 export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe", "pi", "grok"] as const;
 
@@ -63,6 +64,9 @@ export interface AgentConfig {
    * Default model if none specified.
    */
   defaultModel?: string;
+
+  /** Optional advisory subagent defaults for Dot; not its root model. */
+  dotSubagentDefaults?: DotSubagentDefaults;
 
   /**
    * Environment variables to inject into container. API responses return each

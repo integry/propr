@@ -9,7 +9,8 @@ import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import { useAnchoredPopover } from '../../components/TaskPlanner/useAnchoredPopover';
 import './AgentCard.css';
 import type { AgentHealthState } from './useAgentHealth';
-import AgentHealthFeedback from './AgentHealthFeedback';
+import { AgentCardHealth } from './AgentCardHealth';
+import { AgentHeaderStatus } from './AgentHeaderStatus';
 import AgentCliVersionStatus from './AgentCliVersionStatus';
 
 const AliasChip: React.FC<{ alias: string; modelId: string }> = ({ alias, modelId }) => {
@@ -189,35 +190,13 @@ function getAgentActions({ agent, health, onLogin, onEdit, onEditModels, onDisco
     { label: 'Edit agent', run: onEdit, icon: Pencil },
     { label: 'Delete provider', run: onDelete, icon: Trash2, destructive: true },
   ];
-  const quickActions = modelActions.length && !agent.supportedModels.length ? [login, ...modelActions] : modelActions;
-  return { menuActions, quickActions };
-}
-
-function showHealthFeedback(agent: AgentConfig, health?: AgentHealthState): health is AgentHealthState {
-  return agent.enabled && (health?.status === 'error' || health?.status === 'preparing');
+  return { menuActions, modelActions };
 }
 
 function getPiHealthCredentials(agent: AgentConfig, health?: AgentHealthState) {
   if (!agent.enabled || agent.type !== 'pi' || health?.status === 'checking') return undefined;
   return health?.credentials;
 }
-
-const AgentHeaderStatus: React.FC<{ enabled: boolean; health?: AgentHealthState }> = ({ enabled, health }) => {
-  if (!enabled || health?.status === 'disabled') return (
-    <span role="status" className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-      <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full border border-slate-400" />
-      Inactive
-    </span>
-  );
-  if (health?.status !== 'ready' && health?.status !== 'checking') return null;
-  const ready = health.status === 'ready';
-  return (
-    <span role="status" title={ready ? (health.detail ? `Ready on ${health.detail}` : `Checked with ${formatModelName(health.model || '')}`) : 'Checking agent…'} className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-500">
-      <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${ready ? 'bg-emerald-500' : 'animate-pulse bg-slate-400'}`} />
-      {ready ? 'Ready' : <><span aria-hidden="true">Checking…</span><span className="sr-only">Checking agent…</span></>}
-    </span>
-  );
-};
 
 function AgentRuntimeLabel({ runtime }: { runtime?: string }) {
   if (!runtime || !isBetaAgentRuntime(runtime)) return null;
@@ -231,13 +210,22 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
     agent, executionRuntime, onLogin, onToggle, onSelectModel, readOnly = false,
     health, onRecheck, cliVersionState, cliVersionBecameReady = false,
   } = props;
-  const { menuActions, quickActions } = getAgentActions(props);
+  const { menuActions, modelActions } = getAgentActions(props);
   const [expanded, setExpanded] = useState(agent.type === 'claude' || agent.type === 'codex');
   const [showLegacyModels, setShowLegacyModels] = useState(false);
   const { open: menuOpen, position, toggle, close, containerRef, popoverRef } = useAnchoredPopover({ outsideEvent: 'pointerdown' });
   const modelsId = useId();
   const menuId = useId();
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const modelDisclosureRef = useRef<HTMLButtonElement>(null);
+  // A recheck can remove the report and its button on the next render. Keep
+  // keyboard focus in this card; the Dot guide stays mounted on its own.
+  const recheckHealth = onRecheck && (() => {
+    if (agent.type !== 'dot' && document.activeElement?.matches(':focus-visible')) {
+      modelDisclosureRef.current?.focus({ preventScroll: true });
+    }
+    onRecheck();
+  });
 
   // The top layer escapes the scrolling pane while preserving the trigger's
   // DOM tab order and blur boundary. Reveal before the hook measures the menu.
@@ -309,6 +297,7 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
     <div className="coding-agent-card relative border-b border-slate-100 py-4 first:pt-0">
       <div className="coding-agent-header grid items-center gap-x-2 gap-y-1">
         <button
+          ref={modelDisclosureRef}
           type="button"
           onClick={() => setExpanded(current => !current)}
           aria-expanded={expanded}
@@ -380,28 +369,18 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
           </div>
         </div>
 
-        <code className="coding-agent-path min-w-0 truncate font-mono text-[11px] text-slate-500" title={agent.configPath}>
+        {agent.type === 'dot' ? <span className="coding-agent-path text-[11px] text-slate-500">External worker</span> : <code className="coding-agent-path min-w-0 truncate font-mono text-[11px] text-slate-500" title={agent.configPath}>
           {agent.configPath}
-        </code>
+        </code>}
         <div className="coding-agent-status min-w-0">
-          <AgentHeaderStatus enabled={agent.enabled} health={health} />
+          <AgentHeaderStatus enabled={agent.enabled} type={agent.type} health={health} />
         </div>
       </div>
 
-      {showHealthFeedback(agent, health) && (
-        <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} onRecheck={onRecheck} readOnly={readOnly} />
-      )}
-
-      <AgentRuntimeLabel runtime={executionRuntime} />
-      {agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
-
-      {quickActions.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-2">
-          {quickActions.map(action => (
-            <button key={action.label} type="button" onClick={action.run} disabled={readOnly} className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">{action.label}</button>
-          ))}
-        </div>
-      )}
+      <AgentCardHealth agent={agent} health={health} onLogin={onLogin} onRecheck={recheckHealth}
+        readOnly={readOnly} modelActions={modelActions} />
+      {agent.type !== 'dot' && <AgentRuntimeLabel runtime={executionRuntime} />}
+      {agent.type !== 'dot' && agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
       <div id={modelsId} hidden={!expanded} className="mt-2">
         {currentModels.filter(id => !unavailableModels.includes(id)).map(renderModelRow)}

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { after, describe, mock, test } from 'node:test';
 import fs from 'fs-extra';
 import type { Job } from 'bullmq';
-import { MAX_AUTOMATION_PREVIOUS_REPORTS, type AutomationRunState } from '@propr/shared';
+import { AUTOMATION_AUTONOMY_MODES, DOT_AUTOMATION_REFUSAL, MAX_AUTOMATION_PREVIOUS_REPORTS, type AutomationRunState } from '@propr/shared';
 import type { AgentRunJobData, AgentTaskOptions, StoredAgentDefinition, StoredAgentRun } from '@propr/core';
 import { UsageLimitError } from '../packages/core/src/claude/claudeHelpers.ts';
 import { hashAgentReport } from '../packages/core/src/services/agents/agentRunNovelty.ts';
@@ -1361,6 +1361,111 @@ describe('per-agent capacity', () => {
     const ran = await createAgentRunProcessor({ ...h.deps, checkAgentCapacity: async () => ({ pins: new Map() }) })(deferrable.job);
     assert.equal(ran.status, 'complete');
     assert.equal(h.executeTask.mock.callCount(), 1);
+  });
+
+  for (const autonomyMode of AUTOMATION_AUTONOMY_MODES) {
+    for (const route of ['explicit', 'default', 'reconfigured'] as const) {
+      test(`Dot refuses an automation ${autonomyMode} on the ${route} route without fallback or side effects`, async () => {
+        const { AgentRegistry } = await import('@propr/core');
+        const h = harness({ run: storedRun({
+          autonomyMode, definitionSnapshot: definition({
+            autonomyMode,
+            agentAlias: route === 'explicit' ? 'dot' : route === 'reconfigured' ? 'claude' : null,
+            modelName: route === 'explicit' ? 'dot-gpt-6.3-astra' : route === 'reconfigured' ? 'opus' : null,
+          }),
+        }) });
+        const getAccess = mock.fn(h.deps.getGitHubAccess!);
+        const capacity = mock.fn(async () => undefined);
+        const dot = { config: { type: 'dot', alias: 'dot', defaultModel: 'dot-gpt-6.3-astra' }, executeTask: h.executeTask };
+        const local = { config: { type: 'claude', alias: 'claude', defaultModel: 'opus' }, executeTask: h.executeTask };
+        const stub = mock.method(AgentRegistry, 'getInstance', () => ({
+          ensureInitialized: async () => {},
+          getDefaultAgent: () => dot,
+          getAgentByAlias: (alias: string) => alias === 'dot' || (route === 'reconfigured' && alias === 'claude') ? dot : local,
+        } as unknown as ReturnType<typeof AgentRegistry.getInstance>));
+        try {
+          const { resolveAgent: _unused, ...deps } = h.deps; // Keep the real worker resolver.
+          const outcome = await createAgentRunProcessor({ ...deps, getGitHubAccess: getAccess, checkAgentCapacity: capacity })(job);
+          assert.equal(outcome.status, 'failed');
+          assert.equal(h.run().failureReason, DOT_AUTOMATION_REFUSAL);
+          assert.deepEqual(h.transitions.map(item => item.to), ['failed']);
+          assert.deepEqual(h.stateCalls, []);
+          assert.deepEqual(h.enqueuedActions, []);
+          assert.equal(getAccess.mock.callCount(), 0);
+          assert.equal(capacity.mock.callCount(), 0);
+          assert.equal(h.prepareWorkspace.mock.callCount(), 0);
+          assert.equal(h.executeTask.mock.callCount(), 0);
+        } finally { stub.mock.restore(); }
+      });
+    }
+  }
+
+  test('a pool edited after resolver preflight is refused by real capacity routing before any receipt', async () => {
+    const { AgentRegistry, SyntheticAgent, SyntheticRoutingService } = await import('@propr/core');
+    const { checkAgentRunCapacity } = await import('../src/jobs/agentRuns/capacity.ts');
+    const h = harness({ run: storedRun({ definitionSnapshot: definition({ agentAlias: 'pool', modelName: 'smart' }) }) });
+    const policyEnv = { PROPR_AGENT_RUN_ALIAS_LIMITS: 'dot-worker=1', PROPR_AGENT_RUN_LIMIT: '2', PROPR_INSTANCE_ID: 'offline-policy-test' };
+    const originalPolicyEnv = Object.fromEntries(Object.keys(policyEnv).map(key => [key, process.env[key]]));
+    Object.assign(process.env, policyEnv);
+    const getAccess = mock.fn(h.deps.getGitHubAccess!);
+    const capacityProbe = mock.fn(async () => assert.fail('a Dot route must not check or pin any physical capacity'));
+    const model = 'dot-gpt-6.3-astra';
+    const dot = { config: { alias: 'dot-worker', enabled: true, type: 'dot', supportedModels: [model] }, executeTask: h.executeTask };
+    const config = { id: 'pool-id', alias: 'pool', enabled: true, defaultModel: 'smart',
+      models: [{ id: 'smart', enabled: true, strategy: 'round_robin' as const, members: [
+        { id: 'dot-member', directAgentAlias: 'dot-worker', model, enabled: false, priority: 0 },
+      ] }],
+    };
+    const routing = new SyntheticRoutingService({
+      loadSyntheticConfigs: async () => [config],
+      getDirectAgent: alias => alias === 'dot-worker'
+        ? dot as ReturnType<ConstructorParameters<typeof SyntheticRoutingService>[0]['getDirectAgent']> : undefined,
+      aliasCapacity: capacityProbe,
+    });
+    const pool = new SyntheticAgent(config, routing);
+    const stub = mock.method(AgentRegistry, 'getInstance', () => ({
+      ensureInitialized: async () => {},
+      getAgentByAlias: (alias: string) => alias === 'pool' ? pool : undefined,
+      beginRoutingSession: routing.begin.bind(routing),
+    } as unknown as ReturnType<typeof AgentRegistry.getInstance>));
+    try {
+      const { resolveAgent: _unused, ...deps } = h.deps;
+      const outcome = await createAgentRunProcessor({
+        ...deps, getGitHubAccess: getAccess,
+        checkAgentCapacity: (job, agent) => {
+          config.models[0].members[0].enabled = true;
+          return checkAgentRunCapacity(job, agent);
+        },
+      })(job);
+      assert.equal(outcome.status, 'failed');
+      assert.equal(h.run().failureReason, DOT_AUTOMATION_REFUSAL);
+      assert.deepEqual(h.transitions.map(item => item.to), ['failed']);
+      assert.deepEqual(h.stateCalls, []);
+      assert.equal(getAccess.mock.callCount(), 0);
+      assert.equal(h.prepareWorkspace.mock.callCount(), 0);
+      assert.equal(capacityProbe.mock.callCount(), 0);
+      assert.equal(h.executeTask.mock.callCount(), 0);
+    } finally {
+      for (const [key, value] of Object.entries(originalPolicyEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      stub.mock.restore();
+    }
+  });
+
+  test('transient resolution is retried after claim and successful preflight is not resolved twice', async () => {
+    for (const initiallyUnavailable of [false, true]) {
+      const h = harness();
+      const resolve = h.deps.resolveAgent!;
+      let calls = 0;
+      h.deps.resolveAgent = async (definition, log) => {
+        if (++calls === 1 && initiallyUnavailable) throw new Error('Configuration temporarily unavailable');
+        return resolve(definition, log);
+      };
+      assert.equal((await createAgentRunProcessor(h.deps)(job)).status, 'complete');
+      assert.equal(calls, initiallyUnavailable ? 2 : 1);
+    }
   });
 
   test('an unresolvable agent is not deferred: the post-claim path fails the run as before', async () => {

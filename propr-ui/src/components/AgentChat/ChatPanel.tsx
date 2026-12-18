@@ -1,4 +1,4 @@
-import { runtimeForAgent, runtimeNames } from '@propr/shared';
+import { DOT_PLAYGROUND_REFUSAL, runtimeForAgent, runtimeNames, syntheticModelMayRouteToDot } from '@propr/shared';
 import { RuntimeCapabilityNote } from '../AgentExecutionRuntime';
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
 import { formatModelName } from '../../utils/modelDisplay';
@@ -52,7 +52,13 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
     const runtime = runtimeForAgent(runtimeData, selection.agentId);
     return runtime && !runtime.playgroundWithoutRepository ? [runtime.runtime] : [];
   }))];
+  const dotBlocked = selectedModels.some(({ agentId, modelId }) => {
+    if (agents.some(agent => agent.id === agentId && agent.type === 'dot')) return true;
+    const pool = syntheticAgents.find(candidate => candidate.id === agentId);
+    return pool ? syntheticModelMayRouteToDot(pool, modelId, alias => agents.find(agent => agent.alias === alias)) : false;
+  });
   const runtimeBlocked = unsupportedRuntimes.length > 0;
+  const invocationBlocked = runtimeBlocked || dotBlocked;
   const { messages, input, setInput, isLoading } = session;
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -117,7 +123,7 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
   }, [messages]);
 
   const handleSend = () => {
-    if (!input.trim() || selectedModels.length === 0 || disabled || runtimeBlocked) return;
+    if (!input.trim() || selectedModels.length === 0 || disabled || invocationBlocked) return;
 
     // Build queries with agent+model combinations
     const queries: ChatQuery[] = selectedModels.map(selection => {
@@ -156,6 +162,10 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
         onSelectedModelsChange={onSelectedModelsChange}
         onClear={session.clear}
       />
+
+      {dotBlocked && <RuntimeCapabilityNote className="mx-3 sm:mx-4">
+        {DOT_PLAYGROUND_REFUSAL}
+      </RuntimeCapabilityNote>}
 
       {runtimeBlocked && <RuntimeCapabilityNote className="mx-3 sm:mx-4">
         Unavailable on {runtimeNames(unsupportedRuntimes)}. Playground analysis without a repository needs a bind-mounted workspace.
@@ -211,13 +221,13 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
                         <div className="mb-1 flex min-w-0 items-center gap-1.5 text-[10px] font-medium text-gray-500">
                           {res.virtualAgentAlias
                             ? <Layers3 className="h-3 w-3" aria-hidden="true" />
-                            : <ProviderLogo provider={res.agentAlias} className="w-3 h-3" />}
+                            : <ProviderLogo provider={res.agentAlias} modelId={res.model} className="w-3 h-3" />}
                           <span className="flex-shrink-0">{res.virtualAgentAlias || res.agentAlias}</span>
                           <span className="truncate text-gray-400">· {formatModelName(res.virtualModel || res.model || '')}</span>
                         </div>
                         {res.physicalAgentAlias && (
                           <div className="mb-1 flex min-w-0 items-center gap-1 text-[10px] text-slate-500">
-                            <ProviderLogo provider={res.physicalAgentAlias} className="h-3 w-3" />
+                            <ProviderLogo provider={res.physicalAgentAlias} modelId={res.physicalModel} className="h-3 w-3" />
                             <span className="truncate">Executed by {res.physicalAgentAlias} · {res.physicalModel}</span>
                             {res.attemptNumber && <span>· attempt {res.attemptNumber}</span>}
                           </div>
@@ -266,13 +276,13 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            disabled={isLoading || selectedModels.length === 0 || disabled || runtimeBlocked}
+            disabled={isLoading || selectedModels.length === 0 || disabled || invocationBlocked}
           />
           {/* Keyboard shortcut hint */}
           <span className="mr-1 hidden flex-shrink-0 self-center text-xs text-gray-400 md:block">↵</span>
           <button
             onClick={handleSend}
-            disabled={isLoading || !input.trim() || selectedModels.length === 0 || disabled || runtimeBlocked}
+            disabled={isLoading || !input.trim() || selectedModels.length === 0 || disabled || invocationBlocked}
             aria-label="Send message"
             className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-md bg-indigo-600 text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-gray-300"
           >

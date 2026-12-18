@@ -12,7 +12,7 @@ import { planAgentRunMcpTransport } from '../packages/core/src/agents/runtime/ag
 import { DOCKER_RUNTIME_CAPABILITIES } from '../packages/core/src/agents/runtime/dockerRuntime.ts';
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.ts';
 import { assertAgentRuntimeSupports } from '../packages/core/src/agents/runtime/registry.ts';
-import { generateSpritesMcpKeyPair, SpritesMcpForward, SpritesMcpForwardError } from '../packages/core/src/agents/runtime/sprites/spritesMcpForward.ts';
+import { SpritesMcpForward, SpritesMcpForwardError, generateSpritesMcpKeyPair } from '../packages/core/src/agents/runtime/sprites/spritesMcpForward.ts';
 import {
     SPRITES_MCP_FORWARD_PORT, SPRITES_MCP_SSHD_DEAD_PEER_MS, SPRITES_MCP_SSHD_PORT, isSpritesMcpForwardUrl, spritesMcpAuthorizedKey, spritesMcpForwardTarget, spritesMcpSshdConfig,
     type SpritesMcpForwardTarget,

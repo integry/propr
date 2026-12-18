@@ -10,8 +10,10 @@ import { isDemoMode } from '../demoMode.js';
 import type { GitHubUser } from '../authTypes.js';
 import { McpOAuthProvider, type McpGrant, type PendingAuthorization } from './oauth.js';
 import { loadMcpGrantActivity, MCP_ACCESS_LOG_RECENT_MS, type McpGrantActivity } from './accessLog.js';
-import { MCP_SCOPES } from './config.js';
+import { DOT_WORKER_SCOPE, MCP_SCOPES, type DotWorkerScope, type McpScope } from './config.js';
+import { canAuthorizeDotWorker, type DotOAuthProvider } from './dotOAuth.js';
 import { digest, secret } from './store.js';
+import { consentDestination, redirectConsentResponse, setConsentPageCsp } from './consentNavigation.js';
 import type { Artifact } from './toolsArtifacts.js';
 
 const escape = (text: unknown): string => String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -116,6 +118,8 @@ export function renderMcpPage(title: string, body: string, nonce?: string, optio
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)} · ProPR</title><style${nonce ? ` nonce="${escape(nonce)}"` : ''}>body{font:16px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;background:#F8F9FA;color:#1F2937;margin:0;padding:24px}main{max-width:640px;margin:5vh auto;padding:32px;border:1px solid #E2E8F0;border-radius:8px;background:#fff;box-shadow:0 4px 6px -1px rgba(0,0,0,.1),0 2px 4px -2px rgba(0,0,0,.1)}.brand{display:flex;align-items:center;gap:10px;padding-bottom:16px;border-bottom:1px solid #E2E8F0}.brand-name{font-size:22px;font-weight:700;color:#1F2937;letter-spacing:-.02em}.brand-name b{color:#24A3A3;font-weight:700}.brand small{margin-left:auto}h1{font-size:24px;font-weight:600;color:#111827}h2{font-size:16px;font-weight:600;color:#111827}p,li{line-height:1.6;overflow-wrap:anywhere}p{color:#4B5563}label{display:block;padding:12px;border:1px solid #E2E8F0;border-radius:6px;margin:8px 0;color:#1F2937;overflow-wrap:anywhere}label:hover{background:#F8F9FA}input{margin-right:10px;accent-color:#1D8A8A}button,a{font:inherit}button{background:#1D8A8A;color:#fff;border:1px solid transparent;border-radius:6px;padding:12px 18px;margin:12px 12px 0 0;font-weight:500;cursor:pointer}button:hover:not(:disabled){background:#167575}a{color:#1D8A8A}.secondary{background:#fff;color:#374151;border-color:#D1D5DB}.secondary:hover:not(:disabled){background:#F8F9FA}small{color:#64748B}.selection-tools:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:12px}.selection-tools button{width:auto;margin:0 8px 0 0;min-height:44px}.selection-tools small{display:block}button:disabled{opacity:.55;cursor:default}button[aria-disabled="true"]{opacity:.55;cursor:progress}.consent-status:not([hidden]){display:flex;align-items:center;gap:10px;margin:16px 0 0;color:#1F2937}.consent-status::before{content:"";flex:none;width:16px;height:16px;border:2px solid #CBD5E1;border-top-color:#1D8A8A;border-radius:50%;animation:consent-spin .8s linear infinite}@keyframes consent-spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.consent-status::before{animation:none}}button:focus-visible,input:focus-visible{outline:3px solid #24A3A3;outline-offset:3px}article{border-top:1px solid #E2E8F0;margin-top:24px;padding-top:8px}@media(max-width:480px){body{padding:12px}main{margin:12px auto;padding:20px}button{width:100%}}${options.flat ? appsStyle : ''}${options.repositories ? repositoryListStyles + consentRepositoryStyle : ''}</style>${options.flat ? '<body class="flat">' : ''}<main>${brandHeader}<h1>${escape(title)}</h1>${body}</main></html>`;
 }
 
+type ConnectedAppGrant = McpGrant<DotWorkerScope | McpScope>;
+
 /** Connected apps listed on one /mcp/apps page. */
 export const CONNECTED_APPS_PAGE_SIZE = 50;
 const GRANT_SCAN_BATCH = 200;
@@ -132,15 +136,15 @@ export async function loadConnectedAppsPage(
   oauth: Pick<McpOAuthProvider, 'store'>,
   ownerId: string,
   cursor: string,
-  { now = Date.now(), include = () => true }: { now?: number; include?: (grant: McpGrant) => boolean } = {},
-): Promise<{ grants: McpGrant[]; next: string | null }> {
-  const grants: McpGrant[] = [];
+  { now = Date.now(), include = () => true }: { now?: number; include?: (grant: ConnectedAppGrant) => boolean } = {},
+): Promise<{ grants: ConnectedAppGrant[]; next: string | null }> {
+  const grants: ConnectedAppGrant[] = [];
   let after = cursor;
   let lastListed = cursor;
   for (let scanned = 0; scanned < GRANT_SCAN_LIMIT;) {
     const rows: Array<{ id: string; value: string }> = await oauth.store.db('mcp_records').where({ kind: 'grant', owner_id: ownerId }).where('id', '>', after).orderBy('id').limit(GRANT_SCAN_BATCH).select('id', 'value');
     for (const row of rows) {
-      const grant = oauth.store.unseal<McpGrant>(row.value);
+      const grant = oauth.store.unseal<ConnectedAppGrant>(row.value);
       if (grant.ownerId !== ownerId || grant.revoked || grant.expiresAt <= now || !include(grant)) continue;
       // One more active grant than the page holds proves another page exists.
       if (grants.length === CONNECTED_APPS_PAGE_SIZE) return { grants, next: lastListed };
@@ -197,7 +201,7 @@ function activityMeta(activity: McpGrantActivity | null | undefined): string {
 }
 
 /** `activity` is `undefined` when the access log holds no rows for the grant, `null` when it could not be read. */
-export function renderConnectedApp(grant: McpGrant, csrfField: string, activity?: McpGrantActivity | null): string {
+export function renderConnectedApp(grant: ConnectedAppGrant, csrfField: string, activity?: McpGrantActivity | null): string {
   const seen = new Set<string>();
   const repositories = grant.repositories.filter(repo => !seen.has(repo.toLowerCase()) && !!seen.add(repo.toLowerCase()));
   const hidden = repositories.slice(REPOSITORY_PREVIEW_LIMIT);
@@ -206,7 +210,7 @@ export function renderConnectedApp(grant: McpGrant, csrfField: string, activity?
     + `<form method="post" action="/mcp/apps/revoke">${csrfField}<input type="hidden" name="grant" value="${escape(grant.id)}"><button class="revoke" aria-label="Revoke access for ${escape(grant.clientName)} (ID: ${escape(grant.id)})">Revoke access</button></form></div>`
     + `<div class="app-body"><p class="meta"><span title="${connected}">Connected ${relativeTime(grant.createdAt)}</span>${activityMeta(activity)}<span aria-hidden="true">•</span><span class="meta-id">ID: <span class="chip" title="${escape(grant.id)}">${escape(grant.id)}</span></span></p>`
     + `<div role="group" aria-labelledby="scopes-${escape(grant.id)}"><p class="label" id="scopes-${escape(grant.id)}">Permissions</p><ul class="chips">${orderScopes(grant.scopes).map(scope => `<li><span class="scope">${escape(scope)}</span></li>`).join('')}</ul></div>`
-    + `<div role="group" aria-labelledby="repos-${escape(grant.id)}"><p class="label" id="repos-${escape(grant.id)}">Repositories</p>${chipList(repositories.slice(0, REPOSITORY_PREVIEW_LIMIT))}`
+    + `<div role="group" aria-labelledby="repos-${escape(grant.id)}"><p class="label" id="repos-${escape(grant.id)}">Repositories</p>${grant.scopes.includes(DOT_WORKER_SCOPE) ? '<p>Enabled monitored repositories, only through assigned work.</p>' : chipList(repositories.slice(0, REPOSITORY_PREVIEW_LIMIT))}`
     + (hidden.length ? `<details class="more"><summary><span class="collapsed">+ ${hidden.length} more ${hidden.length === 1 ? 'repository' : 'repositories'}</span><span class="expanded">Show fewer</span></summary>${chipList(hidden)}</details>` : '')
     + '</div></div></li>';
 }
@@ -214,7 +218,28 @@ export function renderConnectedApp(grant: McpGrant, csrfField: string, activity?
 /** The session's GitHub token was rejected (revoked or expired); only a fresh browser sign-in can replace it. */
 export class GitHubReauthRequired extends Error {}
 
-export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides: { accessibleRepositories?: (user: GitHubUser) => Promise<string[]>; repositoryPresentation?: (names: string[], userId: string) => Promise<RepositoryOption[]> } = {}): void {
+function renderDotConsent(
+  pending: PendingAuthorization, requestId: string, csrfField: string, { instance, nonce }: { instance: string; nonce: string },
+): string {
+  return renderMcpPage('Authorize a Dot worker', `
+    <p><strong>${escape(pending.client.client_name || pending.client.client_id)}</strong> requests a separate worker connection for ${escape(instance)}.</p>
+    <p>This worker may claim ProPR-assigned work for all enabled monitored repositories, including repositories enabled later.
+    It cannot browse unrelated repositories, publish Git changes, merge, or deploy. ProPR owns dispatch and publication.</p>
+    <p>Only approve a worker you trust to see assigned task context. You can revoke access under Connected apps.
+    Signing in to an ordinary ChatGPT or Codex connector does not authorize a worker.</p>
+    <p><small>Return address: ${escape(pending.params.redirectUri)}</small></p>
+    <form method="post" action="/mcp/consent" data-consent-form>${csrfField}<input type="hidden" name="request" value="${escape(requestId)}">
+      <button type="submit" name="decision" value="approve">Allow Dot worker access</button>
+      <button type="submit" name="decision" class="secondary" value="deny">Deny</button>
+      <p class="consent-status" role="status" data-consent-status hidden></p>
+    </form><script nonce="${nonce}">${consentScript}</script>`, nonce);
+}
+
+export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides: {
+  accessibleRepositories?: (user: GitHubUser) => Promise<string[]>;
+  repositoryPresentation?: (names: string[], userId: string) => Promise<RepositoryOption[]>;
+  dotWorker?: DotOAuthProvider;
+} = {}): void {
   // A consent form POST cannot be replayed after sign-in, so it returns to the consent page instead.
   const loginUrl = (req: Request): string => {
     const target = req.method === 'POST' && req.path === '/consent' && typeof req.body?.request === 'string'
@@ -255,14 +280,38 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
     return allowed;
   }
 
+  const expired = (res: Response) => res.status(400).type('html').send(
+    renderMcpPage('Request expired', '<p>Return to your chat client and connect again.</p>'));
+  async function readConsent(id: string, res: Response) {
+    const pending = await oauth.store.get<PendingAuthorization>('pending', digest(id));
+    if (!pending) { expired(res); return; }
+    const destination = consentDestination(pending, oauth.config.resource, overrides.dotWorker);
+    if (!destination) res.status(400).type('html').send(renderMcpPage('Authorization unavailable',
+      '<p>This request no longer matches an available connection. Return to your chat client and connect again.</p>'));
+    return destination;
+  }
+
   app.get('/mcp/consent', async (req, res) => {
     const id = typeof req.query.request === 'string' ? req.query.request : '';
-    const pending = await oauth.store.get<PendingAuthorization>('pending', digest(id));
-    if (!pending) { res.status(400).send(renderMcpPage('Request expired', '<p>Return to your chat client and connect again.</p>')); return; }
+    const destination = await readConsent(id, res);
+    if (!destination) return;
+    const { pending, worker, callbackOrigin } = destination;
+    if (worker) {
+      if (!worker.allowedScopes().has(DOT_WORKER_SCOPE)) {
+        res.status(403).send(renderMcpPage('Dot worker access is disabled', '<p>Allow Execute in this instance’s MCP scope settings before connecting a worker.</p>')); return;
+      }
+      if (!await canAuthorizeDotWorker(req.user!.id, oauth.store.db)) {
+        res.status(403).send(renderMcpPage('Instance administrator required', '<p>Use a saved administrator account from Settings → Access. A bootstrap-only administrator cannot authorize an unattended worker.</p>')); return;
+      }
+      const nonce = secret();
+      setConsentPageCsp(res, callbackOrigin, nonce);
+      res.type('html').send(renderDotConsent(pending, id, csrf(req), { instance: oauth.config.instanceId, nonce }));
+      return;
+    }
     const repos = await repositories(req);
     const presentation = await (overrides.repositoryPresentation || ((names, userId) => loadConsentRepositories(names, userId, oauth.store.db)))(repos, req.user!.id);
     const nonce = secret();
-    res.set('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src https://raw.githubusercontent.com; form-action 'self' ${new URL(pending.params.redirectUri).origin}; frame-ancestors 'none'; base-uri 'none'`);
+    setConsentPageCsp(res, callbackOrigin, nonce, true);
     res.type('html').send(renderMcpPage('Connect an app', `
       <p><strong>${escape(pending.client.client_name || pending.client.client_id)}</strong> wants access to this ProPR instance as <strong>${escape(req.user!.username)}</strong>.</p>
       <p>Instance: ${escape(oauth.config.instanceId)}</p>
@@ -287,16 +336,33 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
   });
 
   app.post('/mcp/consent', async (req, res) => {
-    if (typeof req.body.request !== 'string') { res.status(400).send('Invalid request'); return; }
-    if (!['approve', 'deny'].includes(req.body.decision)) { res.status(400).send('Choose allow or deny.'); return; }
+    if (typeof req.body.request !== 'string') { expired(res); return; }
+    if (!['approve', 'deny'].includes(req.body.decision)) {
+      res.status(400).type('html').send(renderMcpPage('Choose allow or deny', '<p>Return to your chat client and connect again.</p>')); return;
+    }
+    const destination = await readConsent(req.body.request, res);
+    if (!destination) return;
     if (req.body.decision === 'deny') {
       const pending = await oauth.store.db.transaction(tx => oauth.store.take<PendingAuthorization>('pending', digest(req.body.request), tx));
-      if (!pending) { res.status(400).send('Request expired'); return; }
+      if (!pending) { expired(res); return; }
       const url = new URL(pending.params.redirectUri); url.searchParams.set('error', 'access_denied');
       url.searchParams.set('iss', `${oauth.config.origin}/`);
       if (pending.params.state) url.searchParams.set('state', pending.params.state);
-      res.set('Content-Security-Policy', `default-src 'none'; form-action 'self' ${url.origin}; frame-ancestors 'none'; base-uri 'none'`);
-      res.redirect(url.href); return;
+      redirectConsentResponse(res, url.href, destination.callbackOrigin); return;
+    }
+    if (destination.worker) {
+      if (!await canAuthorizeDotWorker(req.user!.id, oauth.store.db) || !destination.worker.allowedScopes().has(DOT_WORKER_SCOPE)) {
+        res.status(403).type('html').send(renderMcpPage('Dot worker authorization is not permitted',
+          '<p>Check your saved administrator role and this instance’s MCP permissions.</p>')); return;
+      }
+      try {
+        const url = await destination.worker.approve(req.body.request, req.user!, [], { membershipSource: 'dot-worker', selectedScopes: [DOT_WORKER_SCOPE] });
+        redirectConsentResponse(res, url, destination.callbackOrigin);
+      } catch {
+        res.status(400).type('html').send(renderMcpPage('Dot worker authorization could not be saved',
+          '<p>The request may have expired or the MCP permissions may have changed. Return to your chat client and connect again.</p>'));
+      }
+      return;
     }
     const selected = Array.isArray(req.body.repositories) ? req.body.repositories : [req.body.repositories].filter(Boolean);
     const allowed = await repositories(req);
@@ -306,8 +372,7 @@ export function mountMcpBrowser(app: Router, oauth: McpOAuthProvider, overrides:
     let redirect: string;
     try { redirect = await oauth.approve(req.body.request, req.user!, [...new Set(selected)] as string[], { membershipSource: authorization.source, selectedScopes }); }
     catch { res.status(400).send('Request expired or invalid permission selection. Select only requested permissions, including read.'); return; }
-    res.set('Content-Security-Policy', `default-src 'none'; form-action 'self' ${new URL(redirect).origin}; frame-ancestors 'none'; base-uri 'none'`);
-    res.redirect(redirect);
+    redirectConsentResponse(res, redirect, destination.callbackOrigin);
   });
 
   app.get('/mcp/apps', async (req, res) => {

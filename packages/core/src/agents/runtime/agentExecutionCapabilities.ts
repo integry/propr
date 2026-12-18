@@ -1,4 +1,4 @@
-import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
+import { AGENT_EXECUTION_RUNTIME_LABELS, LOCAL_AGENT_TYPES as AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
 import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
 import { DEFAULT_CONFIG_PATHS, remoteExistingConfigRefusal } from '../../config/agentConfigPaths.js';
@@ -103,7 +103,8 @@ export function buildAgentExecutionCapabilities(
 ): Omit<AgentExecutionCapabilities, 'flyBetaDismissed'> {
     const runtimes = registeredAgentRuntimes().map(kind => describeAgentExecutionRuntime(kind, environment, networkMode));
     const runtimeEnvironment = { [AGENT_RUNTIME_ENV]: defaultRuntime };
-    const agents = configs.map(config => {
+    const localConfigs = configs.filter(config => config.type !== 'dot');
+    const agents = localConfigs.map(config => {
         const runtime = selectedAgentRuntimeName(config, runtimeEnvironment);
         const descriptor = runtimes.find(item => item.runtime === runtime);
         const typeSupported = descriptor?.agentTypes.includes(config.type);
@@ -119,7 +120,7 @@ export function buildAgentExecutionCapabilities(
         if (typeSupported && descriptor?.cliVersion === 'image') result.cliVersionRefusal = flyCliVersionRefusal(config);
         return result;
     });
-    const activeRuntimes = [...new Set(agents.filter((_, index) => configs[index].enabled !== false).map(agent => agent.runtime))];
+    const activeRuntimes = [...new Set(agents.filter((_, index) => localConfigs[index].enabled !== false).map(agent => agent.runtime))];
     return {
         defaultRuntime,
         activeRuntimes: activeRuntimes.length ? activeRuntimes : [defaultRuntime],

@@ -255,6 +255,7 @@ const AiAgentsPage: React.FC = () => {
     onCloseAddModal: handleCloseModal,
     readOnly: isDemoMode,
     recheck: agentHealth.recheck,
+    health: agentHealth.health,
     getReturnFocusFallback: getEditorReturnFocus,
   });
 

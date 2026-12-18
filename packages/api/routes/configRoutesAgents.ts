@@ -1,6 +1,7 @@
 import { assertConfigRevision } from './configRevision.js';
+import { reconcileDotSubagentDefaults } from './configDotSubagentDefaults.js';
 import { Request, Response } from 'express';
-import { db, logger } from '@propr/core';
+import { db, isStockDotAgent, logger, planStockDotAgentSave, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from '@propr/core';
 import * as configManager from '@propr/core';
 import { AgentRegistry } from '@propr/core';
 import type { AgentConfig } from '@propr/core';
@@ -20,9 +21,7 @@ import { createAgentRuntimePatch } from './configRoutesAgentRuntimePatch.js';
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { validateDefaultAgentSetting } from './configRoutesAgentDefaults.js';
-function buildAgentPreparationError(error: string, code?: string): { code?: string; error: string } {
-  return code ? { code, error } : { error };
-}
+const buildAgentPreparationError = (error: string, code?: string) => code ? { code, error } : { error };
 function validateDirectAgentUpdateIntegrity(
   previousAgents: AgentConfig[],
   processedAgents: AgentConfig[],
@@ -64,6 +63,7 @@ async function rollbackAgentConfigState({
     const { settingsWereUpdated } = await persistAgentConfigurationAtomically({
       configStore,
       agents: previousAgents,
+      previousAgents,
       settingsPatch: defaultChanged ? { default_agent_alias: currentDefault } : null,
       database,
       lock
@@ -87,12 +87,16 @@ async function rollbackAgentConfigState({
 async function persistAgentConfigurationAtomically({
   configStore,
   agents,
+  previousAgents,
+  isAliasReferenced,
   settingsPatch,
   database,
   lock
 }: {
   configStore: AgentConfigStore;
   agents: AgentConfig[];
+  previousAgents: AgentConfig[];
+  isAliasReferenced?: (alias: string) => boolean;
   settingsPatch: Record<string, unknown> | null;
   database: Pick<Knex, 'transaction'>;
   lock?: ConfigLockContext;
@@ -105,13 +109,16 @@ async function persistAgentConfigurationAtomically({
       : buildMergedSettings(stripSpecializedSettings(await loadPersistedSettingsRecord(configStore)), settingsPatch);
     const settingsWereUpdated = mergedSettings !== null;
     trx = await database.transaction();
-    const transaction = trx;
-    await configManager.saveConfig('agents', agents, transaction);
+    const persisted = planStockDotAgentSave(agents, previousAgents, isAliasReferenced);
+    await configManager.saveConfig('agents', persisted.agents, trx);
+    if (persisted.stockDefaults !== undefined) {
+      await configManager.saveConfig(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, persisted.stockDefaults, trx);
+    }
     if (settingsWereUpdated) {
-      await configManager.saveConfig('settings', mergedSettings, transaction);
+      await configManager.saveConfig('settings', mergedSettings, trx);
     }
     await lock?.assertLockHeld();
-    await transaction.commit();
+    await trx.commit();
     committed = true;
     lock?.markCommitted();
     return { settingsWereUpdated };
@@ -157,7 +164,6 @@ async function applyCommittedAgentsUpdate({
     await registry.refresh({ afterConfigWrite: true, ...(runtimeOnly && { runtimeOnly }) });
     await lock?.assertLockHeld();
     if (!runtimeOnly) registry.setDefaultAgentAlias(newDefault ?? null);
-    return;
   } catch (refreshError) {
     const rollbackSucceeded = await rollbackAgentConfigState({
       configStore,
@@ -217,6 +223,7 @@ async function resolveAgentUpdateDefaults(
   configStore: AgentConfigStore,
   processedAgents: AgentConfig[],
   syntheticAgents: SyntheticAgentConfig[],
+  previousAgents: AgentConfig[],
 ): Promise<ApplyAgentsUpdateResult | {
   currentDefault: string | undefined;
   newDefault: string | undefined;
@@ -230,9 +237,23 @@ async function resolveAgentUpdateDefaults(
     processedAgents,
   );
   if (defaultError) return { status: 409, body: { error: defaultError } };
-  const newDefault = resolveUpdatedDefaultAgent(processedAgents, syntheticAgents, currentDefault);
+  // The no-config Claude agent is registered at runtime, not in the Settings rows.
+  const preservesImplicitDefault = currentDefault === 'default' && previousAgents.length === 1
+    && planStockDotAgentSave(processedAgents, previousAgents).agents.length === 0;
+  const newDefault = preservesImplicitDefault ? currentDefault : resolveUpdatedDefaultAgent(processedAgents, syntheticAgents, currentDefault);
   return { currentDefault, newDefault, defaultChanged: newDefault !== currentDefault };
 }
+
+function disableRemovedStockDotAgent(previousAgents: AgentConfig[], processedAgents: AgentConfig[]): ApplyAgentsUpdateResult | undefined {
+  const stock = previousAgents.find(isStockDotAgent);
+  if (!stock || processedAgents.some(agent => agent.id === stock.id)) return;
+  if (processedAgents.some(agent => agent.alias === stock.alias)) {
+    return { status: 409, body: { error: 'Disable the stock Dot agent before reusing its alias.' } };
+  }
+  // Persist the disabled row so it isn't generated again on the next configuration read.
+  processedAgents.push({ ...stock, enabled: false });
+}
+
 export async function applyAgentsUpdate({
   agents,
   processedAgents: providedProcessedAgents,
@@ -261,16 +282,21 @@ export async function applyAgentsUpdate({
   // Clients only ever see redacted env values; resolve unchanged markers under the lock.
   const restored = restoreRedactedAgentEnvVars(preparedAgents.processedAgents, previousAgents);
   if (restored.error !== undefined) return { status: 400, body: { error: restored.error } };
-  const processedAgents = restored.agents;
+  const dotDefaults = reconcileDotSubagentDefaults(restored.agents, agents, previousAgents);
+  if (dotDefaults.error !== undefined) return { status: 400, body: { error: dotDefaults.error } };
+  const processedAgents = dotDefaults.agents;
+  const stockError = disableRemovedStockDotAgent(previousAgents, processedAgents);
+  if (stockError) return stockError;
   const syntheticAgents = await loadSyntheticAgents(configStore);
   const integrityError = validateDirectAgentUpdateIntegrity(previousAgents, processedAgents, syntheticAgents);
   if (integrityError) return integrityError;
-  const defaults = await resolveAgentUpdateDefaults(configStore, processedAgents, syntheticAgents);
+  const defaults = await resolveAgentUpdateDefaults(configStore, processedAgents, syntheticAgents, previousAgents);
   if ('status' in defaults) return defaults;
   const { currentDefault, newDefault, defaultChanged } = defaults;
 
   const failed = await commitPreparedAgentUpdate({ processedAgents, previousAgents, currentDefault, newDefault, defaultChanged,
-    configStore, registry, database, lock, username, publishConfigUpdate, logActivityHelper });
+    configStore, registry, database, lock, username, publishConfigUpdate, logActivityHelper,
+    isAliasReferenced: alias => alias === newDefault || findSyntheticReferencesToDirectAgent(syntheticAgents, alias).length > 0 });
   if (failed) return failed;
   return { status: 200, body: await buildAgentsUpdateSuccessBody(configStore, registry, processedAgents) };
 }
@@ -278,12 +304,18 @@ export async function applyAgentsUpdate({
 /** Shared commit, live refresh, failure reconciliation and publication for already prepared agents. */
 async function commitPreparedAgentUpdate({
   processedAgents, previousAgents, currentDefault, newDefault, defaultChanged, configStore, registry, database, lock,
-  username, publishConfigUpdate, logActivityHelper, runtimeOnly,
-}: PublishAgentUpdatesParams & Omit<RollbackAgentConfigStateParams, 'errorContext'> & { newDefault: string | undefined }): Promise<ApplyAgentsUpdateResult | undefined> {
+  username, publishConfigUpdate, logActivityHelper, runtimeOnly, isAliasReferenced,
+}: PublishAgentUpdatesParams & Omit<RollbackAgentConfigStateParams, 'errorContext'> & {
+  newDefault: string | undefined;
+  /** Keeps a referenced stock Dot agent as an explicit row instead of dropping it back to its projection. */
+  isAliasReferenced?: (alias: string) => boolean;
+}): Promise<ApplyAgentsUpdateResult | undefined> {
   try {
     const { settingsWereUpdated } = await persistAgentConfigurationAtomically({
       configStore,
       agents: processedAgents,
+      previousAgents,
+      isAliasReferenced,
       settingsPatch: defaultChanged ? { default_agent_alias: newDefault } : null,
       database,
       lock
@@ -300,9 +332,7 @@ async function commitPreparedAgentUpdate({
       lock,
       runtimeOnly,
     });
-    if (liveApplyResult) {
-      return liveApplyResult;
-    }
+    if (liveApplyResult) return liveApplyResult;
   } catch (syncError) {
     if (lock?.hasLockBeenLost()) {
       throw syncError;
@@ -316,7 +346,6 @@ async function commitPreparedAgentUpdate({
     };
   }
 
-  let publishResult: ApplyAgentsUpdateResult | null = null;
   try {
     await publishAgentUpdates({ processedAgents, defaultChanged, publishConfigUpdate, logActivityHelper, username, runtimeOnly });
   } catch (error) {
@@ -324,7 +353,7 @@ async function commitPreparedAgentUpdate({
       throw error;
     }
     console.error('Failed to publish agent configuration updates after commit:', error);
-    publishResult = {
+    return {
       status: 500,
       body: {
         error: 'Agent configuration was saved, but publishing the config update notification failed. Other processes may still be using stale configuration.',
@@ -333,7 +362,7 @@ async function commitPreparedAgentUpdate({
     };
   }
 
-  return publishResult ?? undefined;
+  return undefined;
 }
 
 export function createAgentsRoutes(deps: AgentsRoutesDeps) {

@@ -18,6 +18,7 @@ export const AGENT_CLI_PACKAGES: Record<AgentType, string> = {
     antigravity: 'https://antigravity.google/cli/install.sh',
     opencode: '@opencode/cli',
     vibe: 'mistral-vibe',
+    dot: '',
     grok: 'https://x.ai/cli/unified/install.sh',
     pi: '@earendil-works/pi-coding-agent'
 } as const;
@@ -33,6 +34,7 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
     opencode: ['latest', 'beta', 'dev'],
     vibe: ['latest'],
     grok: ['latest'],
+    dot: [],
     pi: ['latest']
 };
 
@@ -47,6 +49,7 @@ export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     opencode: '2.6.0',
     vibe: '3.2.4',
     grok: '2.0.21',
+    dot: '',
     pi: '1.10.0'
 };
 

@@ -19,6 +19,7 @@
       "@propr/core": ["packages/core/src/index.ts"],
       "@propr/core/diagnostics": ["packages/core/src/diagnostics/index.ts"],
       "@propr/core/fly-machines": ["packages/core/src/agents/runtime/fly/api.ts"],
+      "@propr/core/mcp": ["packages/core/src/services/mcp/index.ts"],
       "@propr/shared": ["packages/shared/src/index.ts"]
     }
   },

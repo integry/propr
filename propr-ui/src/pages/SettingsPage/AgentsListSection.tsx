@@ -161,7 +161,7 @@ export const AgentsList: React.FC<AgentListProps> = ({
 export default function AgentsListSection(props: AgentsListSectionProps) {
   const localHealth = useAgentHealth(props.agents, props.loading || props.readOnly || Boolean(props.agentHealth));
   const agentHealth = props.agentHealth ?? localHealth;
-  const editor = useAgentListEditor({ ...props, recheck: agentHealth.recheck });
+  const editor = useAgentListEditor({ ...props, recheck: agentHealth.recheck, health: agentHealth.health });
   return (
     <>
       <AgentsList {...props} agentHealth={agentHealth} editor={editor} />

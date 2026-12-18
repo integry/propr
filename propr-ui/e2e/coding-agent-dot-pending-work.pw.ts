@@ -1,0 +1,64 @@
+import { expect, test } from '@playwright/test';
+import type { AgentHealthResult } from '../src/api/agentHealthApi';
+import type { AgentConfig } from '../src/api/proprTypes';
+import { mockConfiguration } from './coding-agents-configuration.fixtures';
+
+const dot: AgentConfig = {
+  id: 'dot-queue-fixture', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',
+  supportedModels: ['dot-gpt-6.3-astra'],
+};
+const enqueuedAt = '2026-12-18T00:00:00.000Z';
+
+for (const width of [1440, 320]) {
+  test.describe(`Dot queue at ${width}px`, () => {
+    test.use({ hasTouch: width === 320 });
+    test('opens without new requests and displays claim eligibility after an explicit refresh', async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      const healthChecks: string[] = [];
+      await mockConfiguration(page, [dot], (route, { pathname, searchParams }) => {
+        if (pathname !== `/api/agents/${dot.id}/health`) return;
+        const fresh = searchParams.get('fresh') === 'true';
+        healthChecks.push(fresh ? 'fresh' : 'ordinary');
+        return route.fulfill({ json: {
+          agentId: dot.id, status: 'ready', dotSetupStatus: 'configured',
+          dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: 'verified' },
+          dotWorkerSetup: { endpointUrl: 'https://worker-fixture.invalid/api/mcp/dot', oauthAuthorization: 'authorized',
+            oauthPolling: 'recent', lastOAuthPollAt: enqueuedAt },
+          ...(fresh && { dotPendingWork: {
+            status: 'checked', hasMore: false, entries: [
+              { enqueuedAt, kind: 'review', eligibility: 'eligible' },
+              { enqueuedAt, kind: 'execute', eligibility: 'not_claimable' },
+            ],
+          } }),
+        } satisfies AgentHealthResult });
+      });
+      await page.goto('/ai-agents');
+      if (width === 320) await page.getByRole('button', { name: 'Configuration', exact: true }).tap();
+      const disclosures = width === 320 ? page.locator('details:visible')
+        : page.getByTestId('ai-agents-configuration-pane').locator('details');
+      const pending = disclosures.filter({ has: page.getByText('Pending work', { exact: true }) });
+      await expect(pending.getByText('Not checked')).toBeVisible();
+      const summary = pending.locator('summary');
+      if (width === 320) await summary.tap();
+      else {
+        await summary.focus();
+        await page.keyboard.press('Enter');
+      }
+      const refresh = pending.getByRole('button', { name: 'Check pending work' });
+      await expect(refresh).toBeVisible();
+      expect(healthChecks).toEqual(['ordinary']);
+      if (width === 320) await refresh.tap();
+      else {
+        await page.keyboard.press('Tab');
+        await expect(refresh).toBeFocused();
+        await page.keyboard.press('Enter');
+      }
+      await expect(pending.getByText('2 pending')).toBeVisible();
+      await expect(pending.getByText('Awaiting pickup')).toBeVisible();
+      await expect(pending.getByText('No eligible worker')).toBeVisible();
+      await expect(pending.locator('time')).toHaveCount(2);
+      expect(healthChecks).toEqual(['ordinary', 'fresh']);
+      expect(await pending.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    });
+  });
+}

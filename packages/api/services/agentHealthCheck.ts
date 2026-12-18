@@ -1,10 +1,12 @@
-import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
+import type { DotPendingWork } from './dotPendingWork.js';
+import type { DotSetupChecklist, DotSetupChecks, DotWorkerSetup } from './dotSetupChecklist.js';
+import type { Agent, AgentConfig, AgentCredentialCheckResult, DotWorkerSetupStatus, RemoteRuntimeReadiness } from '@propr/core';
 import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
 // Codex login accounts may not offer API-only nano models, so prefer Luna.
-const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
+const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi' | 'dot'>, string[]> = {
   claude: ['claude-haiku-5-5', 'claude-haiku-4-5-20251001', ...AGENT_MODELS.claude.map(model => model.id).filter(id => id.includes('sonnet'))],
   grok: ['grok-4.7'],
   codex: ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.3-codex-spark', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-nano', 'gpt-5-mini', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol'],
@@ -15,7 +17,7 @@ const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
 
 export function agentHealthModel(config: AgentConfig): string | undefined {
   // Pi checks credentials for one provider without invoking a model.
-  if (config.type === 'pi') return config.defaultModel || config.supportedModels[0];
+  if (config.type === 'pi' || config.type === 'dot') return config.defaultModel || config.supportedModels[0];
   const current = (id: string) => config.type === 'antigravity'
     ? getAntigravityCompatibilityRoute(id)?.model ?? id
     : id;
@@ -32,6 +34,12 @@ export interface AgentHealthResult {
   model?: string;
   error?: string;
   errorCode?: 'auth_required' | 'rate_limit' | 'unknown' | 'preparation_failed' | 'runtime_unavailable';
+  /** Registration prerequisites only; `configured` does not mean a worker is connected. */
+  dotSetupStatus?: DotWorkerSetupStatus;
+  /** Last authenticated poll evidence is recent, not a persistent connection check. */
+  dotSetupChecks?: DotSetupChecks;
+  dotWorkerSetup?: DotWorkerSetup;
+  dotPendingWork?: DotPendingWork;
   /** The remote runtime the agent runs on (`sprites`, `fly-machines`); absent for Docker. */
   runtime?: string;
   /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
@@ -52,6 +60,18 @@ export interface AgentHealthCredentials {
   /** Provider-reported reason code, e.g. `credentials_not_configured`. */
   reason?: string;
   providerStatuses?: AgentCredentialCheckResult['providerStatuses'];
+}
+
+function dotHealthResult(agentId: string, dotSetupStatus: DotWorkerSetupStatus): AgentHealthResult {
+  if (dotSetupStatus === 'configured') {
+    return { agentId, dotSetupStatus, status: 'ready', detail: 'Dot worker registration is configured. ProPR has not verified a live worker connection.' };
+  }
+  const descriptions = {
+    worker_not_configured: 'Authorize a Dot worker from a compatible MCP client, or configure PROPR_DOT_WORKERS for a trusted bearer worker.',
+    repository_not_configured: 'Enable a repository monitored by this instance and authorized for the Dot worker.',
+    unavailable: 'Could not check the repository configuration for Dot. Check the ProPR instance and try again.',
+  };
+  return { agentId, dotSetupStatus, status: 'error', errorCode: 'runtime_unavailable', error: descriptions[dotSetupStatus] };
 }
 
 function healthCredentials(credentials: AgentCredentialCheckResult): AgentHealthCredentials {
@@ -90,6 +110,8 @@ function credentialCheckResult(agentId: string, model: string, credentials: Agen
 
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
+  readDotWorkerSetupStatus?: () => Promise<DotWorkerSetupStatus>;
+  readDotSetup?: (includePending: boolean) => Promise<DotSetupChecklist>;
   createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
   imageExists?: (image: string) => Promise<boolean>;
   prepareImage?: (image: string) => Promise<void>;
@@ -187,7 +209,25 @@ export function createAgentHealthCheck(dependencies: {
     pruneUnusedPreparations(agents);
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
+    if (config.type === 'dot' && dependencies.readDotSetup) {
+      const { dotSetupStatus, dotSetupChecks, dotWorkerSetup, dotPendingWork } = await dependencies.readDotSetup(fresh && config.enabled).catch(() => ({
+        dotPendingWork: { status: 'unavailable' as const },
+        dotSetupStatus: 'unavailable' as const, dotWorkerSetup: { oauthAuthorization: 'unknown' as const }, dotSetupChecks: { mcpHttps: 'unknown', workerRegistration: 'unknown', workerPolling: 'unknown' } as const,
+      }));
+      if (!config.enabled) return { agentId, status: 'disabled', dotSetupChecks, ...(dotWorkerSetup && { dotWorkerSetup }) };
+      return { ...dotHealthResult(agentId, dotSetupStatus), dotSetupChecks, ...(dotWorkerSetup && { dotWorkerSetup }),
+        ...(fresh && dotPendingWork && { dotPendingWork }),
+        ...(dotSetupChecks.workerPolling === 'verified' ? { detail: 'Recent authenticated Dot worker activity verified.' } : {}) };
+    }
     if (!config.enabled) return { agentId, status: 'disabled' };
+    if (config.type === 'dot') {
+      const setup = await (dependencies.readDotWorkerSetupStatus ?? (await import('@propr/core')).getDotWorkerSetupStatus)();
+      return dotHealthResult(agentId, setup);
+    }
+    return checkLocalOrRemote(agentId, config, fresh);
+  }
+
+  async function checkLocalOrRemote(agentId: string, config: AgentConfig, fresh: boolean): Promise<AgentHealthResult | undefined> {
     const remote = await remoteCheck(config, fresh);
     if (remote) return currentRemoteResult(config, fresh, remote);
     const key = JSON.stringify(config);

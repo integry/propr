@@ -12,6 +12,8 @@ import { SyntheticAgentRegistry, type BeginSyntheticRoutingOptions, type Synthet
 import { createAgentFromConfig } from './createAgentFromConfig.js';
 import { isAwaitingWorkerImagePreparation } from './agentCliVersionState.js';
 import { instrumentAgentRuntimeEvents } from './agentRuntimeEvent.js';
+import { isProjectedStockDotAgent } from '../config/stockDotAgent.js';
+import { createConfiguredAgent, refreshDotAgentsAfterImageRefusal } from './dot/dotAgentRegistration.js';
 import { resolveDefaultAgentConfig, resolveUnifiedAgentImage } from './agentImagePreparation.js';
 import { dockerAgentRuntimeInUse } from './runtime/runtimeSelection.js';
 import { closeAgentImagePreparationQueue, enqueueAgentImagePreparation } from './agentImagePreparationQueue.js';
@@ -126,39 +128,30 @@ export class AgentRegistry {
                 this.defaultAgentAlias = null;
             }
 
-            if (configs.length === 0) {
+            if (configs.every(isProjectedStockDotAgent)) {
                 // Fallback: Create default Claude agent from ENV vars if no config exists
                 logger.info('No agents configured, creating default Claude agent from environment');
                 await this.registerDefaultAgent(prepareImages);
+                if (configs.length > 0) {
+                    refreshDotAgentsAfterImageRefusal(configs, this.agents, this.agentsByAlias, config => this.createAgentFromConfig(config));
+                    await this.syntheticAgents.register();
+                }
                 await this.captureRuntimePackageStateVersion();
                 this.initialized = true;
                 return;
             }
 
-            if (!configs.some(config => config.enabled)) {
-                // A non-empty, explicitly disabled configuration is different
-                // from an unconfigured installation: there is no execution
-                // runtime to prepare. This keeps no-work installations alive
-                // without weakening the empty-config default-agent fallback or
-                // any startup that has an enabled direct agent.
+            // Unlike an empty configuration, a disabled or Dot-only configuration needs no local image.
+            const local = configs.filter(config => config.type !== 'dot');
+            const localEnabled = local.some(config => config.enabled);
+            const bundleImage = localEnabled ? await this.ensureUnifiedAgentImage(local, prepareImages) : '';
+            if (!localEnabled) {
                 this.unifiedBaseImage.track(undefined, undefined);
                 this.markUnifiedAgentImageReady('');
-                this.agents.clear();
-                this.agentsByAlias.clear();
-                this.goalCapabilityProbe.clear();
-                this.syntheticAgents.clear();
-                await this.syntheticAgents.register();
-                await this.captureRuntimePackageStateVersion();
-                this.initialized = true;
-                logger.info(
-                    { configuredAgentCount: configs.length },
-                    'Agent registry initialized without an execution image because every configured direct agent is disabled',
-                );
-                return;
             }
-
-            const bundleImage = await this.ensureUnifiedAgentImage(configs, prepareImages);
-            if (!bundleImage) {
+            if (bundleImage === null) {
+                refreshDotAgentsAfterImageRefusal(configs, this.agents, this.agentsByAlias, config => this.createAgentFromConfig(config));
+                await this.syntheticAgents.register();
                 await this.captureRuntimePackageStateVersion();
                 this.initialized = true;
                 logger.warn(
@@ -192,9 +185,7 @@ export class AgentRegistry {
                         continue;
                     }
 
-                    config.dockerImage = bundleImage;
-
-                    const agent = instrumentAgentRuntimeEvents(this.createAgentFromConfig(config));
+                    const agent = createConfiguredAgent(config, bundleImage, config => this.createAgentFromConfig(config));
                     this.agents.set(config.id, agent);
                     this.agentsByAlias.set(config.alias, agent);
                     this.configuredDirectAgents.add(agent);

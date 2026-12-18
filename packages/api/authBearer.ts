@@ -93,7 +93,7 @@ async function fetchGitHubUser(token: string): Promise<GitHubUser | null> {
 export async function validateGitHubToken(token: string): Promise<GitHubUser | null> {
     // ProPR OAuth credentials belong exclusively to /api/mcp. Reject them
     // before cache lookup or GitHub forwarding, including when MCP is disabled.
-    if (token.startsWith('propr_mcp_')) return null;
+    if (token.startsWith('propr_mcp_') || token.startsWith('propr_dot_')) return null;
     try {
         const cached = await timeApiStage('auth.bearer-cache-read', () => readCachedGitHubUser(token)).catch(error => {
             console.error('Bearer token cache read error:', error);

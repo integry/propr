@@ -1,10 +1,16 @@
 import { test, mock, describe, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import { sanitizeAgentReport } from '../packages/core/src/agents/agentReportSanitizer.js';
+import type { MergeConflictJobData } from '../packages/core/src/queue/taskQueue.types.js';
+import { DotMergePublicationRefusedError } from '../src/jobs/dotMergePublicationError.js';
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
 
 // --- Mock Setup ---
 const VERIFIED_TARGET_SHA = 'a'.repeat(40);
+const manualDotRoute = { label: 'llm-dot-astra', agentAlias: 'dot', agentId: 'fixture-dot-id', model: 'dot-gpt-6.3-astra' };
+const VERIFY_DOT_ROUTE_FAILURE = 'The selected Dot model changed.';
+let mockPullRequestLabels: string[] = [];
+let mockDotAgentId = manualDotRoute.agentId;
 const liveTargetBase = { ref: 'main', sha: VERIFIED_TARGET_SHA, repo: { full_name: 'test-owner/test-repo' } };
 let mockPullRequestBase: typeof liveTargetBase | undefined = liveTargetBase;
 
@@ -14,6 +20,8 @@ function defaultOctokitRequest(route: string) {
             data: {
                 head: mockPullRequestHead,
                 base: mockPullRequestBase,
+                state: 'open',
+                labels: mockPullRequestLabels.map(name => ({ name })),
                 title: 'Contribution',
                 body: 'PR body',
                 user: { login: 'contributor' },
@@ -183,6 +191,12 @@ const mockAgent = {
     config: { alias: 'claude', type: 'claude', enabled: true, defaultModel: 'claude-sonnet-4-20250514', dockerImage: 'test' },
     executeTask: mock.fn(async () => mockAgentResult),
 };
+const mockDotAgent = {
+    config: { id: manualDotRoute.agentId, alias: 'dot', type: 'dot', enabled: true, defaultModel: manualDotRoute.model },
+    executeTask: mock.fn(async (_options: unknown) => ({ ...mockAgentResult, modelUsed: manualDotRoute.model })),
+};
+let mockPreparePinnedPush: (() => void) | undefined;
+const mockPinnedPush = mock.fn(async (_worktreePath: string, _expectedHead: string, _candidateHead: string) => ({ commitHash: 'abc1234567890' }));
 const mockConfiguredAgent = {
     config: { alias: 'codex', type: 'codex', enabled: true, defaultModel: 'gpt-5.5', dockerImage: 'test' },
     executeTask: mock.fn(async () => ({ ...mockAgentResult, modelUsed: 'gpt-5.5' })),
@@ -270,6 +284,17 @@ await mock.module('@propr/core', {
         recordLLMMetrics: mock.fn(async () => {}),
         issueQueue: { add: mockQueueAdd },
         getDefaultModel: mock.fn(() => 'claude-sonnet-4-20250514'),
+        normalizeLabelNames: (labels: Array<{ name: string }>) => labels.map(({ name }) => name),
+        resolveManualDotMergeRoute: async (labels: string[]) => labels.includes(manualDotRoute.label)
+            ? { route: manualDotRoute, agent: mockDotAgent } : undefined,
+        revalidateManualDotMergeRoute: async (labels: string[], route: typeof manualDotRoute) => {
+            if (!labels.includes('AI') || !labels.includes(route.label) || route.agentId !== mockDotAgentId) {
+                throw new Error(VERIFY_DOT_ROUTE_FAILURE);
+            }
+            return { route, agent: mockDotAgent };
+        },
+        captureDotMergeSnapshot: mock.fn(() => ({ snapshotId: 'safe-snapshot' })),
+        bindDotMergeCarrier: mock.fn((_path: string, snapshot: unknown) => ({ snapshot })),
         getModelName: mock.fn((model: string) => model),
         NoDefaultModelConfiguredError: class NoDefaultModelConfiguredError extends Error { name = 'NoDefaultModelConfiguredError'; },
         loadSettings: mock.fn(async () => mockSettings),
@@ -345,6 +370,19 @@ class MockPullRequestPublication {
         };
     }
 
+    get isOriginalSameRepository() { return !this.target.isFork; }
+    get originalHeadSha() { return this.source.head.sha; }
+
+    async pushPinnedDotMerge(worktreePath: string, expectedHead: string, candidateHead: string, beforePush?: () => Promise<void>) {
+        mockPreparePinnedPush?.();
+        try {
+            await beforePush?.();
+        } catch {
+            throw new DotMergePublicationRefusedError();
+        }
+        return mockPinnedPush(worktreePath, expectedHead, candidateHead);
+    }
+
     private async createWorktree(worktreeDirName: string) {
         const localRepoPath = await mockEnsureRepoCloned({
             owner: this.target.repoOwner,
@@ -374,7 +412,8 @@ class MockPullRequestPublication {
         this.status = `Implementation destination: [continuation PR #100](https://github.com/${this.ref.repoOwner}/${this.ref.repoName}/pull/100).`;
     }
 
-    async prepare(worktreeDirName: string) {
+    async prepare(worktreeDirName: string, { originalDirectOnly = false } = {}) {
+        if (originalDirectOnly && this.target.isFork) throw new Error('Expected original same-repository worktree');
         let prepared = await this.createWorktree(worktreeDirName);
         if (!this.target.isFork) return prepared;
         try {
@@ -477,10 +516,28 @@ function createMockJob(overrides: Partial<{
     } as never;
 }
 
+function createManualDotJob() {
+    const job = createMockJob() as { data: MergeConflictJobData };
+    job.data.triggerSource = 'comment';
+    job.data.commandCommentId = 22;
+    job.data.baseSha = VERIFIED_TARGET_SHA;
+    job.data.manualDotRoute = manualDotRoute;
+    mockPullRequestLabels = ['AI', manualDotRoute.label];
+    mockMergeResult = { outcome: 'conflicts', baseCommit: VERIFIED_TARGET_SHA, conflictedFiles: ['src/index.ts'] };
+    return job;
+}
+
 function resetAllMocks() {
     mockOctokit.request.mock.resetCalls();
     mockOctokit.auth.mock.resetCalls();
     mockPullRequestBase = liveTargetBase;
+    mockPullRequestLabels = [];
+    mockDotAgentId = manualDotRoute.agentId;
+    mockDotAgent.executeTask.mock.resetCalls();
+    mockDotAgent.executeTask.mock.mockImplementation(async () => ({ ...mockAgentResult, modelUsed: manualDotRoute.model }));
+    mockPinnedPush.mock.resetCalls();
+    mockPreparePinnedPush = undefined;
+    mockCapacityChecks.length = 0;
     mockStateManager.createTaskStateIfAbsent.mock.resetCalls();
     mockStateManager.updateTaskState.mock.resetCalls();
     mockMergeBaseIntoBranch.mock.resetCalls();
@@ -516,6 +573,115 @@ describe('processMergeConflictJob', () => {
         mockMergeBaseIntoBranch.mock.mockImplementation(async () => mockMergeResult);
         mockStateManager.getTaskState.mock.mockImplementation(async () => null);
         mockOctokit.request.mock.mockImplementation(async (route: string) => defaultOctokitRequest(route));
+    });
+
+    test('manual Dot uses the same account for capacity, an exact conflict snapshot, execution and pinned publication', async () => {
+        const job = createManualDotJob();
+        const result = await processMergeConflictJob(job as never);
+        assert.equal(result.status, 'complete');
+        assert.equal(mockAgent.executeTask.mock.callCount(), 0, 'do not use the Claude default');
+        assert.equal(mockConfiguredAgent.executeTask.mock.callCount(), 0);
+        assert.deepEqual((mockCapacityChecks[0] as { manualDotRequest: unknown }).manualDotRequest, {
+            agentAlias: manualDotRoute.agentAlias, model: manualDotRoute.model,
+        });
+        const [run] = mockDotAgent.executeTask.mock.calls[0].arguments as [{
+            githubToken: string; model: string; dotMergeCarrier: { snapshot: unknown };
+        }];
+        assert.equal(run.githubToken, '', 'give Dot only the conflict snapshot');
+        assert.equal(run.model, manualDotRoute.model);
+        assert.deepEqual(run.dotMergeCarrier.snapshot, { snapshotId: 'safe-snapshot' });
+        assert.equal(mockPushBranch.mock.callCount(), 0, 'no unpinned publication');
+        assert.equal(mockPinnedPush.mock.calls[0].arguments[1], job.data.headSha);
+    });
+
+    test('manual Dot rejects a changed live label, head/base, or account before capacity', async () => {
+        const job = createManualDotJob();
+        for (const mutation of [
+            () => { mockPullRequestLabels = ['AI']; },
+            () => { mockPullRequestBase = { ...liveTargetBase, sha: 'b'.repeat(40) }; },
+            () => { mockDotAgentId = 'replacement-account'; },
+            () => { mockPullRequestHead = { ...mockPullRequestHead, sha: 'moved-head' }; },
+        ]) {
+            resetAllMocks();
+            createManualDotJob();
+            mutation();
+            await assert.rejects(processMergeConflictJob(job as never), /selected Dot model changed|original open, same-repository/);
+            assert.equal(mockCapacityChecks.length, 0);
+            assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+            assert.equal(mockAgent.executeTask.mock.callCount(), 0);
+            assert.equal(mockPinnedPush.mock.callCount(), 0);
+        }
+    });
+
+    test('a queued manual command without a Dot pin refuses a newly selected Dot label instead of using the default', async () => {
+        const job = createManualDotJob();
+        delete job.data.manualDotRoute;
+        await assert.rejects(processMergeConflictJob(job as never), /not queued with the selected Dot account/);
+        assert.equal(mockAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockPushBranch.mock.callCount(), 0);
+        assert.equal(mockPinnedPush.mock.callCount(), 0);
+    });
+
+    test('a manual non-Dot command and an automatic Dot-labeled update still use the instance default', async () => {
+        for (const triggerSource of ['comment', 'push'] as const) {
+            resetAllMocks();
+            const job = createMockJob() as { data: MergeConflictJobData };
+            job.data.triggerSource = triggerSource;
+            mockPullRequestLabels = ['AI', triggerSource === 'push' ? manualDotRoute.label : 'llm-claude-opus55'];
+            const result = await processMergeConflictJob(job as never);
+            assert.equal(result.status, 'complete');
+            assert.equal(mockAgent.executeTask.mock.callCount(), 1);
+            assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+        }
+    });
+
+    test('a deferred manual Dot job rejects a stale account on retry without reallocating capacity', async () => {
+        const { DelayedError } = await import('bullmq');
+        const job = Object.assign(createManualDotJob(), { token: 'lock-token', moveToDelayed: async () => {} });
+        mockCapacityRefusal = Object.assign(new Error('Waiting for Dot capacity'), { name: 'AgentCapacityError', aliases: ['dot'] });
+        try {
+            await assert.rejects(processMergeConflictJob(job as never), DelayedError);
+        } finally {
+            mockCapacityRefusal = null;
+        }
+        assert.deepEqual(job.data.manualDotRoute, manualDotRoute);
+        assert.equal(mockCapacityChecks.length, 1);
+        assert.equal(mockAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+        mockDotAgentId = 'replacement-account';
+        await assert.rejects(processMergeConflictJob(job as never), /selected Dot model changed/);
+        assert.equal(mockCapacityChecks.length, 1, 'stale delivery did not take another capacity slot');
+    });
+
+    test('manual Dot rechecks the account immediately before sending the prepared snapshot', async () => {
+        const job = createManualDotJob();
+        mockMergeBaseIntoBranch.mock.mockImplementation(async () => {
+            mockDotAgentId = 'replacement-account';
+            return mockMergeResult;
+        });
+        await assert.rejects(processMergeConflictJob(job as never), /selected Dot model changed/);
+        assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockPinnedPush.mock.callCount(), 0);
+    });
+
+    test('manual Dot rechecks the selected label at the pinned pre-send guard', async () => {
+        const job = createManualDotJob();
+        // Simulate a relabel while publication prepares authenticated Git, after the agent returned.
+        mockPreparePinnedPush = () => { mockPullRequestLabels = ['AI']; };
+        await assert.rejects(processMergeConflictJob(job as never), DotMergePublicationRefusedError);
+        assert.equal(mockDotAgent.executeTask.mock.callCount(), 1);
+        assert.equal(mockPinnedPush.mock.callCount(), 0);
+        assert.equal(mockPushBranch.mock.callCount(), 0);
+    });
+
+    test('manual Dot refuses a different fetched base before admitting a conflict snapshot', async () => {
+        const job = createManualDotJob();
+        mockMergeResult = { ...mockMergeResult, baseCommit: 'b'.repeat(40) };
+        await assert.rejects(processMergeConflictJob(job as never), /base moved before Dot/);
+        assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockPinnedPush.mock.callCount(), 0);
     });
 
     test('a saturated default agent defers before the starting comment and releases the PR lock', async () => {

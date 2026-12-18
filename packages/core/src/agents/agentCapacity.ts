@@ -1,3 +1,4 @@
+import type { RestrictedDotInvocation } from '../services/syntheticRoutingTypes.js';
 /**
  * Per-agent capacity outside the physical admission boundary.
  *
@@ -456,7 +457,7 @@ export interface AgentCapacityReservation {
 }
 
 interface RoutingRegistry {
-    beginRoutingSession(options: { requestedAgentAlias: string; requestedModel?: string; pinnedMemberId?: string; deferOnCapacity?: boolean }): {
+    beginRoutingSession(options: { requestedAgentAlias: string; requestedModel?: string; pinnedMemberId?: string; deferOnCapacity?: boolean; rejectDotFor?: RestrictedDotInvocation }): {
         select(): Promise<{ physicalAgentAlias: string; physicalModel: string; memberId?: string; synthetic: boolean }>;
     };
 }
@@ -470,11 +471,12 @@ interface RoutingRegistry {
  * is configured: the request then routes lazily exactly as before.
  */
 export async function reserveAgentCapacity(
-    registry: RoutingRegistry, request: { agentAlias: string; model?: string; pinnedMemberId?: string },
+    registry: RoutingRegistry, request: { agentAlias: string; model?: string; pinnedMemberId?: string; rejectDotFor?: RestrictedDotInvocation },
 ): Promise<AgentCapacityReservation | null> {
     if (!agentCapacityPolicyConfigured()) return null;
     const session = registry.beginRoutingSession({
         requestedAgentAlias: request.agentAlias, requestedModel: request.model, pinnedMemberId: request.pinnedMemberId, deferOnCapacity: true,
+        ...(request.rejectDotFor ? { rejectDotFor: request.rejectDotFor } : {}),
     });
     let selection: Awaited<ReturnType<ReturnType<RoutingRegistry['beginRoutingSession']>['select']>>;
     try {

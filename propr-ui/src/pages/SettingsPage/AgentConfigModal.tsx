@@ -1,31 +1,31 @@
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
-import React, { useState, useEffect, useCallback, useId } from 'react';
+import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
 import { AgentConfig, CliVersionType } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
+  DOT_MODEL_ID,
   getManagedAgentConfigPath,
   isAgentLoginSupported,
   isManagedAgentConfigPath,
-  type AgentExecutionCapabilities,
   type ReasoningLevel,
 } from '@propr/shared';
 import { getAgentVersions, AvailableVersionsResponse } from '../../api/agentVersionApi';
 import AgentCredentialSetup from './AgentCredentialSetup';
 import { AgentConfigDialog } from './AgentConfigDialog';
+import { DotConfigFields } from './DotConfigFields';
+import type { AgentHealthState } from './useAgentHealth';
 import AgentPastedCredentials, { type PendingAgentCredential } from './AgentPastedCredentials';
 import AgentEnabledToggle from './AgentEnabledToggle';
 import MistralApiKeyField from './MistralApiKeyField';
 import {
-  createNewAgentFormData,
-  buildAgentConfig,
+  createNewAgentFormData, buildAgentConfig,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
   showsPastedCredentials, storedCredentialAgentId, agentRuntimeIds,
   updateModelReasoningLevel,
   applyCredentialSetup, credentialSetupConfigPath, credentialSetupState, setupAfterAgentTypeChange, setupNeedsManagedPath,
   validateAgentFormData,
-  type AgentFormData,
-  type CredentialSetup,
+  type AgentFormData, type CredentialSetup,
 } from './agentCredentialSetupUtils';
 import AgentTypeSelector from './AgentTypeSelector';
 import { AgentRunnerOrderPicker } from './AgentRunnerOrderPicker';
@@ -38,6 +38,7 @@ import {
   envVarsAfterTypeChange, getPiDiscoveryFormState, isPiModelReady, resolveDefaultModel, savedDefaultChoice, updatePiApiKey,
 } from './piAgentFieldsUtils';
 import { buildStandardSelectableModels } from './modelSelectionHelpers';
+import { runtimeFormState } from './agentEditorRuntime';
 import { useOpenCodeModelDiscovery } from './useOpenCodeModelDiscovery';
 
 interface AgentConfigModalProps {
@@ -50,22 +51,8 @@ interface AgentConfigModalProps {
   modelsOnly?: boolean;
   refreshPiModels?: boolean;
   onStoredCredentialRemoved?: (agentId: string) => void;
-}
-
-function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, formData: AgentFormData, agent: AgentConfig | null) {
-  // With a runner list, its preferred (first) runner.
-  const runtimeName = agentRuntimeIds(formData.runtime)[0] || runtimeData?.defaultRuntime;
-  const runtime = runtimeData?.runtimes.find(item => item.runtime === runtimeName);
-  const typeUnsupported = !!runtime && !runtime.agentTypes.includes(formData.type);
-  const savedRuntime = runtimeData?.agents.find(item => item.id === agent?.id && item.runtime === runtimeName);
-  const pinnedVersion = agent?.type === formData.type ? savedRuntime?.pinnedCliVersion : undefined;
-  const cliRestriction = runtime?.cliVersion === 'pinned'
-    ? 'Sprites uses the pinned CLI version'
-    : runtime?.cliVersion === 'image' ? 'Fly Machines uses the CLI version in its agent image' : undefined;
-  const savedCliSelection = agent && agent.type === formData.type
-    && agent.cliVersionType === formData.cliVersionType && agent.cliVersion === formData.cliVersion;
-  const refusal = savedCliSelection ? savedRuntime?.cliVersionRefusal || undefined : undefined;
-  return { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal };
+  dotHealth?: AgentHealthState;
+  onDotRecheck?: () => void;
 }
 
 const getCliVersionType = (agent: AgentFormData): CliVersionType => agent.cliVersionType || 'default';
@@ -87,8 +74,14 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
   };
 }
 
-function getModelFields(pi: boolean, isEditing: boolean, modelsOnly?: boolean) {
-  if (pi) return isEditing ? 'pi' : undefined;
+function getDialogTitle(agent: AgentConfig | null, modelsOnly?: boolean) {
+  if (modelsOnly) return `Edit models for ${agent?.alias}`;
+  return agent ? 'Edit agent' : 'Add new agent';
+}
+
+function getModelFields(type: AgentType, isEditing: boolean, modelsOnly?: boolean) {
+  if (type === 'dot') return;
+  if (type === 'pi') return isEditing ? 'pi' : undefined;
   if (!modelsOnly) return 'standard';
 }
 
@@ -102,13 +95,14 @@ function getAvailableModelIds(agent: AgentConfig | null, type: AgentType, discov
 }
 
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels,
+  agent, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels, dotHealth, onDotRecheck,
 }) => {
   const isEditing = agent !== null;
   const formId = useId();
-  const runtimeData = useAgentExecutionCapabilities();
+  const instanceRuntimeData = useAgentExecutionCapabilities();
 
   const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
+  const enabledBeforeDot = useRef<boolean | undefined>(undefined);
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
   const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
 
@@ -116,12 +110,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
   const { models: discoveredOpenCodeModels, notice: openCodeDiscoveryNotice } = useOpenCodeModelDiscovery(formData.type, formData.id);
+  const runtimeData = formData.type === 'dot' ? undefined : instanceRuntimeData;
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
-  // The default the user picked from the radios (or the saved one), forgotten once it is unchecked; defaults the form picks itself may be replaced.
   const [explicitDefaultModel, setExplicitDefaultModel] = useState(() => savedDefaultChoice(agent));
   const pi = formData.type === 'pi';
-  const modelFields = getModelFields(pi, isEditing, modelsOnly);
+  const dot = formData.type === 'dot';
+  const modelFields = getModelFields(formData.type, isEditing, modelsOnly);
   const { agentId: piAgentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors } =
     getPiDiscoveryFormState(formData, agent, piDiscovery, errors);
   const defaultModelContext = { agent, discovery, explicitDefault: explicitDefaultModel };
@@ -140,10 +135,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!cliRestriction) void loadVersionData(formData.type);
+    if (formData.type !== 'dot' && !cliRestriction) void loadVersionData(formData.type);
   }, [cliRestriction, formData.type, loadVersionData]);
 
   useEffect(() => {
+    enabledBeforeDot.current = undefined;
     if (!agent) return;
     setCredentialSetup('existing');
     setExplicitDefaultModel(savedDefaultChoice(agent));
@@ -152,6 +148,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const handleTypeChange = (newType: AgentType) => {
     if (newType === formData.type) return;
+    // Dot starts disabled for safety without changing the prior local draft.
+    if (newType === 'dot') enabledBeforeDot.current = formData.enabled;
+    const enabled = newType !== 'dot' && (enabledBeforeDot.current ?? formData.enabled);
+    if (newType !== 'dot') enabledBeforeDot.current = undefined;
+    setErrors(current => ({ ...current, dotSubagentModel: '' }));
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);
@@ -166,10 +167,12 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => ({
       ...prev,
       type: newType,
-      // Update alias to new default if it was the previous default alias (for new agents)
+      dotSubagentDefaults: undefined,
+      enabled,
+      runtime: newType === 'dot' ? undefined : prev.runtime,
       alias: prev.alias === prevDefaults.defaultAlias ? defaults.defaultAlias : prev.alias,
       dockerImage: defaults.dockerImage, // Docker image is predefined and not editable
-      configPath: (
+      configPath: newType === 'dot' ? '' : (
         (!isEditing && usesManagedPath)
         || isManagedAgentConfigPath(prev.configPath)
       ) && isAgentLoginSupported(newType)
@@ -179,13 +182,17 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           : prev.configPath,
       supportedModels: newType === 'pi' ? [] : defaults.defaultModels,
       defaultModel: newType === 'pi' ? undefined : defaults.defaultModels[0],
-      // The previous type's provider keys have no field in the new type.
       envVars: envVarsAfterTypeChange(prev.type, prev),
-      // Reset version to default when changing agent type
       cliVersionType: 'default',
       cliVersion: undefined,
       cliVersionResolved: defaults.defaultCliVersion
     }));
+  };
+
+  const handleEnabledChange = (enabled: boolean) => {
+    // An explicit toggle supersedes the automatic, reversible Dot default.
+    enabledBeforeDot.current = undefined;
+    setFormData(prev => ({ ...prev, enabled }));
   };
 
   const handleCredentialSetupChange = useCallback((next: CredentialSetup) => {
@@ -208,7 +215,6 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFormData(prev => ({
       ...prev,
       cliVersion: version,
-      // The resolved version will be set by the backend
       cliVersionResolved: undefined
     }));
   };
@@ -254,7 +260,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const isPiSetup = pi && !modelsOnly && (agent?.type !== 'pi' || agent.supportedModels.length === 0);
     const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isPiSetup);
     if (defaultModelError) newErrors.supportedModels = defaultModelError;
-    if (!isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
+    if (formData.type !== 'dot' && !isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
       newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
     }
     setErrors(newErrors);
@@ -304,8 +310,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   return (
     <AgentConfigDialog
-      title={modelsOnly ? `Edit models for ${agent?.alias}` : isEditing ? 'Edit agent' : 'Add new agent'}
-      headerActions={!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={enabled => setFormData(prev => ({ ...prev, enabled }))} />}
+      title={getDialogTitle(agent, modelsOnly)}
+      headerActions={!modelsOnly && <AgentEnabledToggle checked={formData.enabled} onChange={handleEnabledChange} />}
       formId={formId}
       onClose={onClose}
       getReturnFocusFallback={getReturnFocusFallback}
@@ -313,13 +319,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       submitDisabled={Boolean(submitDisabled)}
       submitLabel={getAgentSubmitLabel(Boolean(saving), isEditing, activeSetup, formData.type)}
     >
-      <form id={formId} onSubmit={handleSubmit} className="min-h-0 flex-1 overflow-y-auto p-4 space-y-4">
+      <form id={formId} onSubmit={handleSubmit} className={`min-h-0 flex-1 overflow-y-auto p-4 space-y-4 ${formData.type === 'dot' ? '[&_[data-testid=agent-runner-order]]:hidden' : ''}`}>
         {!modelsOnly && <>
           <AgentRunnerOrderPicker capabilities={runtimeData} value={agentRuntimeIds(formData.runtime)}
             onChange={ids => setFormData(current => ({ ...current, runtime: agentRuntimeValue(ids) }))} />
           <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
-          <AgentCredentialSetup
+          {formData.type !== 'dot' && <AgentCredentialSetup
             isEditing={isEditing}
             type={formData.type}
             configPath={formData.configPath}
@@ -328,9 +334,9 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
             existingConfigRefusal={existingConfigRefusal}
             onCredentialSetupChange={handleCredentialSetupChange}
             onConfigPathChange={configPath => setFormData(prev => ({ ...prev, configPath }))}
-          />
+          />}
 
-          {showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
+          {formData.type !== 'dot' && showsPastedCredentials(formData.type, isEditing, credentialSetup) && (
             <AgentPastedCredentials
               type={formData.type}
               agentId={storedCredentialAgentId(agent, formData.type)}
@@ -349,7 +355,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
             />
           )}
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div data-agent-type={formData.type} className="grid gap-3 sm:grid-cols-2 data-[agent-type=dot]:sm:grid-cols-1">
             <div>
               <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
                 ID / Alias
@@ -369,7 +375,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 Unique identifier using lowercase letters, numbers, and hyphens only.
               </p>
             </div>
-            <CliVersionSelector
+            {!dot && <CliVersionSelector
               agentType={formData.type}
               restriction={cliRestriction}
               pinnedVersion={pinnedVersion}
@@ -381,9 +387,18 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               versionLoading={versionLoading}
               onVersionTypeChange={handleVersionTypeChange}
               onVersionChange={handleVersionChange}
-            />
+            />}
           </div>
         </>}
+
+        <DotConfigFields type={formData.type} alias={formData.alias} defaults={formData.dotSubagentDefaults}
+          customLabels={formData.modelCustomLabels} modelError={errors.dotSubagentModel}
+          health={dotHealth} onRecheck={onDotRecheck}
+          onDefaultsChange={dotSubagentDefaults => {
+            setFormData(prev => ({ ...prev, dotSubagentDefaults }));
+            setErrors(prev => ({ ...prev, dotSubagentModel: '' }));
+          }}
+          onTriggerChange={label => selector.onCustomLabelChange(DOT_MODEL_ID, label)} />
 
         {modelFields === 'pi' && (
           <PiModelEditor

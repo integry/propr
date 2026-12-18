@@ -165,7 +165,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             >
               {option.syntheticConfigId
                 ? <Layers3 className="h-3 w-3" aria-hidden="true" />
-                : <ProviderLogo provider={option.agentAlias} className="h-3 w-3" />}
+                : <ProviderLogo provider={option.agentAlias} modelId={option.modelId} className="h-3 w-3" />}
               <span className="truncate">{option.modelName}</span>
               <X className="h-3 w-3 text-slate-400" aria-hidden="true" />
             </button>
@@ -216,7 +216,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center">
                   {option.syntheticConfigId
                     ? <Layers3 className="h-4 w-4 text-slate-500" aria-hidden="true" />
-                    : <ProviderLogo provider={option.agentAlias} className="h-4 w-4" />}
+                    : <ProviderLogo provider={option.agentAlias} modelId={option.modelId} className="h-4 w-4" />}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[13px] font-medium text-slate-800">{option.modelName}</span>

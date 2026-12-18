@@ -64,6 +64,7 @@ const sidebars: SidebarsConfig = {
         'features/launching-work',
         'features/goals',
         'features/agents',
+        'features/dot-agent',
         'features/planning',
         'features/inbox',
         'features/mcp',

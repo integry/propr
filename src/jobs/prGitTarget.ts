@@ -17,8 +17,15 @@ export interface PullRequestGitTarget {
     isFork: boolean;
 }
 
+const CONTINUATION_BRANCH_PREFIX = 'propr/continuation-pr-';
+
 export function continuationBranchName(sourcePr: number): string {
-    return `propr/continuation-pr-${sourcePr}`;
+    return `${CONTINUATION_BRANCH_PREFIX}${sourcePr}`;
+}
+
+export function isGeneratedContinuationBranch(branchName: string): boolean {
+    return branchName.startsWith(CONTINUATION_BRANCH_PREFIX) &&
+        /^[1-9]\d*$/.test(branchName.slice(CONTINUATION_BRANCH_PREFIX.length));
 }
 
 export function pullRequestHeadRepository(repository: PullRequestHead['repo']) {

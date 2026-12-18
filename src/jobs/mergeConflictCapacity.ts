@@ -11,15 +11,18 @@ import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
 
 export async function checkMergeConflictAgentCapacity(job: Job<MergeConflictJobData>, options: {
     taskId: string; stateManager: WorkerStateManager; correlatedLogger: Logger;
+    manualDotRequest?: { agentAlias: string; model: string };
 }): Promise<AgentCapacityJobContext | undefined> {
-    let request: { agentAlias: string; model: string };
-    try {
-        const registry = AgentRegistry.getInstance();
-        await registry.ensureInitialized();
-        const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, options.correlatedLogger);
-        request = { agentAlias: resolvedAlias, model: resolvedModel };
-    } catch {
-        return undefined; // The resolver step reports an unusable default agent, as before.
+    let request = options.manualDotRequest;
+    if (!request) {
+        try {
+            const registry = AgentRegistry.getInstance();
+            await registry.ensureInitialized();
+            const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, options.correlatedLogger);
+            request = { agentAlias: resolvedAlias, model: resolvedModel };
+        } catch {
+            return undefined; // The resolver step reports an unusable default agent, as before.
+        }
     }
     try {
         const context = await checkJobAgentCapacity(job, [request]);

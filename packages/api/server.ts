@@ -526,7 +526,7 @@ export function setupRoutes(): void {
   const llmLogsRoutes = createLlmLogsRoutes({ db });
   const plannerRoutes = createPlannerRoutes({ db });
   const relevanceRoutes = createRelevanceRoutes();
-  const agentRoutes = createAgentRoutes();
+  const agentRoutes = createAgentRoutes(redisClient);
   const agentLoginRoutes = createAgentLoginRoutes();
   // The all-time delivery and review-quality aggregations read every PR's history; both routes share one short-lived copy.
   const analyticsCache = createAnalyticsCache();
@@ -895,6 +895,13 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         if (subtype === 'agents_update' || subtype === 'synthetic_agents_update' || subtype === 'agent_runtime_update') {
           invalidateStatusAgentCache?.();
           void import('@propr/core').then(core => core.revalidateAgentRunAdmissionPolicy());
+        } else if (subtype === 'repos_update') {
+          void import('@propr/core').then(async core => {
+            if (core.readDotWorkerConfig().length > 0) {
+              invalidateStatusAgentCache?.();
+              await core.AgentRegistry.getInstance().refresh();
+            }
+          }).catch(error => console.error('Failed to refresh Dot agent availability:', error));
         }
       });
       // Subscribe first, then enqueue the initial load through the same serial

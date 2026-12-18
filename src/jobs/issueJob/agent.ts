@@ -168,6 +168,8 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       }
       return agent.executeTask({
       ...extensions,
+      ...(agent.config.type === 'dot' && visualPreviewSettings.enabled && visualPreviewSettings.types.includes('image') &&
+        { dotPreviewImageAllowed: true }),
       worktreePath: worktreeInfo.worktreePath,
       issueRef: agentIssueRef,
       prompt: [prompt, commandPrompt, workflowPrompt, issueUpdatePrompt].filter(Boolean).join('\n\n'),

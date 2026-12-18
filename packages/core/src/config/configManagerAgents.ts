@@ -3,12 +3,17 @@ import {
     normalizeAgentTankMode,
     type AgentTankMode,
     type AgentType,
+    type DotSubagentDefaults,
     type ReasoningLevel
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
+import { projectStockDotAgent, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './stockDotAgent.js';
+import { hasActiveDotOAuthRegistration } from '../agents/dot/dotOAuthRegistration.js';
+import { readDotWorkerConfig, type DotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
+import type { RepoToMonitor } from './configManager.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
 
 export { migrateAgentConfig } from './configManagerAgentMigrations.js';
@@ -38,6 +43,7 @@ export interface AgentConfig {
     /** Built-in models already offered to this account, independent of its selections. */
     offeredCatalogModels?: string[];
     defaultModel?: string;
+    dotSubagentDefaults?: DotSubagentDefaults;
     envVars?: Record<string, string>;
     modelCustomLabels?: Record<string, string>;
     /** Per-model reasoning levels. Values override the system setting for this agent/model. */
@@ -63,10 +69,50 @@ export function getDefaultConfigPath(agentType: AgentConfig['type']): string {
  * Loads agent configurations from the database.
  * Returns an empty array if no agents are configured.
  */
-export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConfig[]> {
+export async function loadAgents(options?: ConfigReadOptions & { requireDotRegistrationRead?: boolean }): Promise<AgentConfig[]> {
     const agents = await getConfig<AgentConfig[]>('agents', [], options);
     logger.info({ agentCount: agents.length }, 'Successfully loaded agents configuration');
-    return agents;
+    if (agents.some(agent => agent.type === 'dot')) return agents;
+    const workers = readDotWorkerConfig();
+    const oauthRegistered = await hasActiveDotOAuthRegistration(undefined, { strict: options?.requireDotRegistrationRead });
+    if (workers.length === 0 && !oauthRegistered) return agents;
+    const repos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
+    if (!Array.isArray(repos)) return agents;
+    const stockDefaults = await getConfig<unknown>(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, null, options);
+    return projectStockDotAgent(agents, repos, workers, { storedDefaults: stockDefaults, oauthRegistered });
+}
+
+export type DotWorkerSetupStatus = 'configured' | 'worker_not_configured' | 'repository_not_configured' | 'unavailable';
+
+/** Internal registration scope. Consumer-facing status must not serialize worker identities or digests. */
+export interface EligibleDotWorker { worker: DotWorkerConfig; repositories: readonly string[] }
+
+export async function getDotWorkerSetupSnapshot(): Promise<{ status: DotWorkerSetupStatus; eligible: EligibleDotWorker[] }> {
+    const workers = readDotWorkerConfig();
+    if (workers.length === 0) return { status: 'worker_not_configured', eligible: [] };
+    try {
+        const repos = await getConfigStrict<RepoToMonitor[]>('repos_to_monitor', []);
+        if (!Array.isArray(repos)) return { status: 'unavailable', eligible: [] };
+        const monitored = new Set(repos.flatMap(repo => repo?.enabled === true && typeof repo.name === 'string' ? [repo.name.toLowerCase()] : []));
+        const eligible = workers.map(worker => ({ worker, repositories: worker.repositories.filter(repo => monitored.has(repo)) }))
+            .filter(entry => entry.repositories.length > 0);
+        return { status: eligible.length > 0 ? 'configured' : 'repository_not_configured', eligible };
+    } catch {
+        return { status: 'unavailable', eligible: [] };
+    }
+}
+
+/** Registration and repository setup, never a live connection or a provider check. */
+export async function getDotWorkerSetupStatus(): Promise<DotWorkerSetupStatus> {
+    return (await getDotWorkerSetupSnapshot()).status;
+}
+
+/** Instance readiness needs a worker authorized for at least one monitored repository. */
+export async function hasConfiguredDotWorkerRepository(): Promise<boolean> {
+    if (await getDotWorkerSetupStatus() === 'configured') return true;
+    if (!await hasActiveDotOAuthRegistration()) return false;
+    const repos = await getConfigStrict<RepoToMonitor[]>('repos_to_monitor', []).catch(() => []);
+    return Array.isArray(repos) && repos.some(repo => repo?.enabled === true && typeof repo.name === 'string');
 }
 
 /**
@@ -108,7 +154,7 @@ export async function migrateAgentConfigs(): Promise<boolean> {
 
         const bundleImage = generateAgentBundleImageTag(getAgentCliVersionMatrix(agents), computeContentHash());
         for (const agent of agents) {
-            if (agent.dockerImage !== bundleImage) {
+            if (agent.type !== 'dot' && agent.dockerImage !== bundleImage) {
                 agent.dockerImage = bundleImage;
                 migrated = true;
             }

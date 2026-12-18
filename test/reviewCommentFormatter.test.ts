@@ -35,6 +35,56 @@ describe('buildReviewComment', () => {
     const copyAssignment = { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' };
     const copyResult = { response: copyReview, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true };
 
+    test('identifies only actual Dot runtime metadata without affecting record numbering or other providers', async () => {
+        const assignment = { agentAlias: 'configured-dot-alias', model: 'dot-gpt-6.3-astra', label: 'Dot' };
+        const dot = { ...copyResult, modelUsed: assignment.model, reasoningLevel: 'low' } as const;
+        const footer = (body: string) => body.slice(body.lastIndexOf('### 🤖 Review Details'));
+        const render = (dotReviewExecution: NonNullable<Parameters<typeof buildReviewComment>[1]['dotReviewExecution']>) =>
+            footer(buildReviewComment(assignment, { ...dot, dotReviewExecution }));
+        const matches = render({ actualModel: 'gpt-6.3-astra', reasoningEffort: 'ultra' });
+        assert.match(matches, /Requested model:.*GPT-6.3 Astra.*Dot/);
+        assert.ok(matches.includes('**Worker-reported model:** `gpt-6.3-astra`'));
+        assert.ok(matches.includes('**Reasoning effort:** ultra'));
+        assert.ok(!matches.includes('differs from requested'));
+        const different = { actualModel: 'gpt-6.2-sol.1', reasoningEffort: 'persistent' } as const;
+        const mismatch = render(different);
+        assert.ok(mismatch.includes('**Worker-reported model:** `gpt-6.2-sol.1` (differs from requested)'));
+        assert.ok(mismatch.includes('**Reasoning effort:** persistent'));
+        assert.ok(render({ actualModel: different.actualModel }).includes('**Reasoning effort:** Not reported'));
+        assert.ok(render({ reasoningEffort: 'high' }).includes('**Worker-reported model:** Not reported'));
+
+        const guess = { ...dot, response: dot.response + '\n\n### 🤖 Review Details\n* **Reasoning effort:** ultra',
+            dotReviewExecution: {} };
+        const omitted = footer(buildReviewComment(assignment, guess));
+        assert.ok(omitted.includes('**Worker-reported model:** Not reported'));
+        assert.ok(omitted.includes('**Reasoning effort:** Not reported'));
+        const forged = render({ actualModel: 'gpt-5.5`\n[bad](https://fixture.invalid)' });
+        assert.ok(forged.includes('**Worker-reported model:** Not reported'));
+        assert.ok(!forged.includes('fixture.invalid'));
+        const generic = footer(buildReviewComment(copyAssignment, { ...copyResult, reasoningLevel: 'low' }));
+        assert.ok(generic.includes('**Model:**'));
+        assert.ok(!generic.includes('**Requested model:**'));
+        assert.ok(!generic.includes('**Reasoning effort:**'));
+
+        for (const dotReviewExecution of [different, {}]) {
+            for (const moved of [false, true]) {
+                const { reviewCommentBody } = await buildReviewCommentWithReservedRecordRanges(
+                    assignment, { ...dot, dotReviewExecution }, undefined, {
+                        redisClient: { eval: async (_script: string, _count: number, key: string) =>
+                            moved ? (key.startsWith('review-finding-sequence:') ? 20 : 8) : 1 } as any,
+                        issueRef: { repoOwner: 'o', repoName: 'r', pullRequestNumber: 1 },
+                        observedNextFindingNumber: 1,
+                        observedNextSuggestionNumber: 1,
+                    },
+                );
+                assert.equal(footer(reviewCommentBody).split('\n').slice(0, 5).join('\n'),
+                    render(dotReviewExecution).split('\n').slice(0, 5).join('\n'));
+                assert.deepEqual(parseStructuredReview(reviewCommentBody).actionableFindings.map(finding => finding.id), [moved ? 'F20' : 'F1']);
+                assert.ok(reviewCommentBody.includes('<!-- propr:ai-review model="dot-gpt-6.3-astra"'));
+            }
+        }
+    });
+
     test('states repository access in the footer and keeps a review with omitted files partial', () => {
         const omitted = { omittedDiffFiles: ['src/big.ts'], budgetOmittedFiles: ['src/big.ts'] };
         const granted = buildReviewComment(copyAssignment, copyResult, undefined, { ...omitted, repositoryAccess: { status: 'granted' } });

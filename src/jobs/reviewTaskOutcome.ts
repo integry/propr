@@ -25,6 +25,7 @@ export async function settleReviewTask(params: {
     pullRequestNumber: number;
     reviewResults: readonly ReviewResult[];
     ultrafixHistoryMeta?: Record<string, unknown>;
+    canSettle?: () => Promise<boolean>;
 }): Promise<{ result: JobResult; settlement?: ReviewTaskSettlement }> {
     const { taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta } = params;
     const current = await stateManager.getTaskState(taskId);
@@ -51,6 +52,9 @@ export async function settleReviewTask(params: {
     const notificationResults = reviewResults.map((result, index) => ({
         ...result, analysisResult: { ...result.analysisResult, success: reviewHistory[index].success },
     }));
+    if (params.canSettle && !await params.canSettle()) {
+        return { result: reviewProcessorReceipt(observedReviewJobResult(current, pullRequestNumber)) };
+    }
     const updated = await stateManager.updateTaskStateIfCurrentDetailed(taskId, taskStateExpectation(current), settlement.state, {
         reason,
         ...(allFailed && { error: { message: reason } }),

@@ -4,6 +4,7 @@ import type { Logger } from 'pino';
 import {
     claimAgentRunAction,
     createAgentRunCostGate,
+    failUnclaimedAgentRunAction,
     logger,
     pauseUnclaimedAgentRunAction,
     recordAgentRunActingMutations,
@@ -33,6 +34,7 @@ import { definitionReadsRepositories, type AgentRunWorkspace, type PrepareAgentR
 import { deferOnCapacityRefusal as deferCapacityJob } from './capacityDeferral.js';
 import { runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { checkAgentRunCapacityBeforeClaim } from './agentRuns/capacity.js';
+import { executeAgentRunTask, resolveAgentRunPreflight } from './agentRuns/resolveAgent.js';
 import {
     AGENT_RUN_USAGE_LIMIT_REASON,
     agentReportRecap,
@@ -57,6 +59,7 @@ export interface AgentActionProcessorDeps extends Pick<AgentRunProcessorDeps,
     'getRun' | 'transitionRun' | 'validateDefinition' | 'stateManager' | 'getGitHubAccess' | 'resolveAgent' | 'withCostCap' | 'mcpGrants' | 'checkAgentCapacity' | 'evaluateStreak'>, Partial<Pick<AgentRunProcessorDeps, 'extensionsApply'>> {
     /** Records the action task on an `acting` run; null when another delivery claimed it first. */
     claimAction: (runId: string, actionTaskId: string) => Promise<StoredAgentRun | null>;
+    failUnclaimedAction: (runId: string, reason: string) => Promise<StoredAgentRun | null>;
     prepareWorkspace: PrepareAgentRunWorkspace;
     buildPrompt: typeof buildAgentActionPrompt;
     /**
@@ -87,6 +90,7 @@ export const defaultAgentActionProcessorDeps: AgentActionProcessorDeps = {
     checkAgentCapacity: defaultAgentRunProcessorDeps.checkAgentCapacity,
     evaluateStreak: defaultAgentRunProcessorDeps.evaluateStreak,
     claimAction: (runId, actionTaskId) => claimAgentRunAction(runId, actionTaskId),
+    failUnclaimedAction: (runId, reason) => failUnclaimedAgentRunAction(runId, reason),
     prepareWorkspace: defaultAgentRunProcessorDeps.prepareWorkspace,
     buildPrompt: buildAgentActionPrompt,
     gate: createAgentRunCostGate(),
@@ -386,6 +390,20 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
         return { status: 'skipped', runId, reason, correlationId };
     }
 
+    async function refuseUnclaimedAction(context: ActionContext, reason: string): Promise<JobResult> {
+        const { runId, log, correlationId } = context;
+        // Do not fail an action that another delivery claimed while we resolved the route.
+        log.warn({ runId, reason }, 'Agent run acting step refused');
+        let failed: StoredAgentRun | null;
+        try {
+            failed = await deps.failUnclaimedAction(runId, reason);
+        } catch (error) {
+            throw new AgentRunPersistenceError(runId, error);
+        }
+        const result = await taskFollowsRun(context);
+        return failed ? { status: 'failed', runId, reason, correlationId } : result;
+    }
+
     async function gitHubAccessFor(definition: StoredAgentDefinition): Promise<{ token: string; octokit: unknown }> {
         return definitionReadsRepositories(definition) ? deps.getGitHubAccess() : { token: '', octokit: undefined };
     }
@@ -422,16 +440,18 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
             await evaluateEndedRun(await failActingRun(runId, reason, log));
             return { status: 'failed', runId, reason, correlationId };
         }
+        const { resolved, policyRefusal } = await resolveAgentRunPreflight(definition, log, deps.resolveAgent);
+        if (policyRefusal) return refuseUnclaimedAction(context, policyRefusal.message);
         const held = await capacityHold(run, definition);
         if (held) return pauseForApproval(context, held);
 
-        // 3. The receipt in the Tasks UI, then the claim.
+        // 3. Capacity before the claim. Create a receipt for a wait or a runnable route, never for a policy refusal.
         const issueRef = agentRunActionIssueRef(definition);
-        await stateManager.createTaskStateIfAbsent(taskId, issueRef, correlationId, job.id === undefined ? null : String(job.id));
-        // The direct agent must have capacity before the claim, which cannot be handed back.
-        const agentCapacity = await checkAgentRunCapacityBeforeClaim({
-            job, definition, taskId, log, stateManager, resolveAgent: deps.resolveAgent, check: deps.checkAgentCapacity,
+        const { capacity: agentCapacity, policyRefusal: capacityRefusal } = await checkAgentRunCapacityBeforeClaim({
+            job, taskId, log, stateManager, resolved, check: deps.checkAgentCapacity,
+            createReceipt: () => stateManager.createTaskStateIfAbsent(taskId, issueRef, correlationId, job.id === undefined ? null : String(job.id)),
         });
+        if (capacityRefusal) return refuseUnclaimedAction(context, capacityRefusal.message);
         const claimed = await deps.claimAction(runId, taskId);
         if (!claimed) {
             log.info({ runId, taskId }, 'Agent run acting step was claimed or ended by another writer');
@@ -456,6 +476,9 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
             context.actingMutations = revoked?.mutatingOperations ?? null;
         };
         try {
+            // Retry only transient resolution errors, before installation access or checkout.
+            const { agent, alias, model, runtime, agentConfig, recheckAutomationPolicy } = resolved ?? await deps.resolveAgent(definition, log);
+            await recheckAutomationPolicy?.();
             await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Preparing agent workspace' });
             const { token, octokit } = await gitHubAccessFor(definition);
 
@@ -465,7 +488,6 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
 
             // 5. Execute with the action-phase MCP grant, within the spend cap. The
             //    prompt follows the grant, so what it permits is what the tools permit.
-            const { agent, alias, model, runtime, agentConfig } = await deps.resolveAgent(definition, log);
             await stateManager.updateTaskState(taskId, TaskStates.CLAUDE_EXECUTION, agentRunExecutionUpdate(alias, model));
             const current = await deps.getRun(runId);
             if (current?.state !== 'acting') return taskFollowsRun(context);
@@ -473,11 +495,12 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
             if (stopped) return stopped;
             const runWorkspace = workspace;
             const execute = async () => {
+                await recheckAutomationPolicy?.();
                 mcpGrant = await deps.mcpGrants.request(runId, 'action', ...mcpGrantRuntimeOptions(runtime, agentConfig, explicitRunExtensions(definition, issueRef, 'action')));
                 const mergeAllowed = actionMayMerge(definition, mcpGrant, log);
                 const prompt = deps.buildPrompt({ definition, run: { id: runId, triggerEvent: run.triggerEvent }, report: run.report ?? '', operatorNote: run.operatorNote ?? job.data.operatorNote, mergeAllowed });
                 const options = agentTaskOptions({ runId, taskId, definition, issueRef, prompt, model, token, workspace: runWorkspace, mcpGrant, phase: 'action' });
-                return asAgentRunAdmissionParent(mcpGrant, () => agent.executeTask(options));
+                return asAgentRunAdmissionParent(mcpGrant, () => executeAgentRunTask(agent, options));
             };
             const result = await deps.withCostCap(
                 { taskId, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, modelName: model, logger: log },

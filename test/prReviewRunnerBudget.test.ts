@@ -5,6 +5,16 @@
  */
 import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import knex from 'knex';
+import { DotAgent } from '../packages/core/src/agents/impl/DotAgent.js';
+import { closeConnection as closeAgentDatabase } from '../packages/core/src/db/connection.js';
+import { DotAgentQueue, type DotAgentClaim } from '../packages/core/src/agents/dot/DotAgentQueue.js';
+import { up as addDotWork } from '../packages/core/src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as addDotPlan } from '../packages/core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
+import { up as addDotMerge } from '../packages/core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as addDotDefaults } from '../packages/core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+import { up as addDotReviewWindow } from '../packages/core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
+import { DotReviewRun } from '../src/jobs/dotReviewOwnership.js';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
 
 await mock.module('@propr/core', {
@@ -44,7 +54,7 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', {
     },
 });
 
-const { runSingleReview } = await import('../src/jobs/prReviewRunner.js');
+const { runSingleReview, runReviewRoutingOutcomes } = await import('../src/jobs/prReviewRunner.js');
 const { preparePRDiff, preparePRDiffWithOrder } = await import('../src/jobs/prDiffFormatting.js');
 const { ReviewTokenStatsCache } = await import('../src/jobs/reviewTokenEstimator.js');
 
@@ -261,4 +271,104 @@ describe('runSingleReview budgeting', () => {
         assert.deepEqual(Object.keys(rejectionLog.reviewRejection as object).sort(), ['rule', 'section']);
         assert.equal((rejectionLog.reviewRejection as { section: string }).section, 'review');
     });
+});
+test('Dot receives the reviewed SHA and a fitting budget with whole-file omissions', async () => {
+    const prompts = new Map<string, string>();
+    const reviewedHead = 'a'.repeat(40);
+    const ctx = { ...createContext({ dot: { type: 'dot' } }, prompts, []), reviewedHead };
+    const physical = ctx.registry.getAgentByAlias('dot')!;
+    let pin = '';
+    ctx.registry.getAgentByAlias = () => ({
+        ...physical,
+        analyze: async (prompt, options: { model: string; repositoryRevision?: string }) => {
+            pin = options.repositoryRevision ?? '';
+            return physical.analyze(prompt, options);
+        },
+    });
+    const output = await runSingleReview({ agentAlias: 'dot', model: 'dot-gpt-6.3-astra', label: 'Dot' }, ctx as never);
+    assert.equal(output.analysisResult.success, true);
+    assert.equal(output.isPartial, true);
+    assert.equal(pin, reviewedHead);
+    assert.ok(Buffer.byteLength(JSON.stringify(prompts.get('dot'))) <= 96 * 1024);
+    assert.ok((renderCalls.at(-1)?.budgetOmittedFiles as string[]).length > 0);
+});
+
+
+test('the real PR review runner waits for a scheduled Dot claim, then consumes a fenced result after the original wall-clock deadline', async t => {
+    const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    t.after(() => Promise.all([database.destroy(), closeAgentDatabase()]));
+    for (const up of [addDotWork, addDotPlan, addDotMerge, addDotDefaults, addDotReviewWindow]) await up(database);
+    const minute = 60_000;
+    const started = 1_798_000_000_000;
+    let now = started;
+    let assignment: DotAgentClaim | null = null;
+    let allowClaim = true;
+    let hasPRLease = true;
+    const queue = new DotAgentQueue(database, () => now);
+    const head = 'd'.repeat(40);
+    const model = 'dot-gpt-6.3-astra';
+    const reviewExecution = { actualModel: 'gpt-6.2-astra', reasoningEffort: 'high' } as const;
+    const response = ['## Overall Evaluation', 'Looks good.', '## Actionable Findings', 'No actionable findings.',
+        '## Suggestions and Follow-ups', 'No suggestions.', '## Score', 'Score: 9/10'].join('\n');
+    const agent = new DotAgent({ id: 'dot-fixture', alias: 'dot', type: 'dot', enabled: true, configPath: '', dockerImage: '',
+        defaultModel: model, supportedModels: [model] }, {
+        queue, now: () => now, workerConfigured: repository => repository === 'acme/repo',
+        stopCheck: () => ({ check: async () => undefined, close: async () => undefined }),
+        async wait() {
+            if (!allowClaim) { now += 45 * minute; return; }
+            if (!assignment) {
+                now += 31 * minute;
+                assignment = await queue.claim('acme/repo', 'scheduled-fixture', { reviewsOnly: true });
+                assert.ok(assignment, 'a 30-minute poll plus scheduling delay can still claim the review');
+                assert.equal(assignment.baseSha, head);
+                assert.equal(assignment.prNumber, 7);
+                assert.equal(assignment.expiresAt, now + 30 * minute);
+                assert.equal(assignment.leaseExpiresAt, now + 5 * minute);
+                return;
+            }
+            now += 4 * minute;
+            assert.ok(await queue.heartbeat('acme/repo', 'scheduled-fixture', assignment.id, assignment.lease));
+            if (now > started + 45 * minute) {
+                assert.equal(await queue.complete('acme/repo', 'scheduled-fixture', assignment.id, assignment.lease,
+                    { status: 'succeeded', summary: response, reviewExecution }), true);
+            }
+        },
+    });
+    const ctx = { ...createContext({ dot: { type: 'dot' } }, new Map(), []), reviewedHead: head, registry: { getAgentByAlias: () => agent } };
+    const admitted = { ...ctx, dotReviewRun: new DotReviewRun('test-correlated-request', async () => hasPRLease) };
+    const result = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
+    assert.equal(result.analysisResult.success, true, result.analysisResult.error);
+    assert.equal(result.analysisResult.response, response);
+    assert.deepEqual(result.analysisResult.dotReviewExecution, reviewExecution);
+    assert.equal(result.analysisResult.executionTimeMs, 47 * minute);
+    assert.equal(result.commentId, 1);
+
+    allowClaim = false;
+    const expired = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, {
+        ...admitted, dotReviewRun: new DotReviewRun('another-correlated-request', async () => hasPRLease),
+    } as never);
+    assert.equal(expired.analysisResult.success, false);
+    assert.equal(expired.analysisResult.executionTimeMs, 45 * minute);
+    assert.match(expired.analysisResult.error ?? '', /did not claim this review within 45 minutes/);
+    assert.equal(await queue.claim('acme/repo', 'scheduled-fixture', { reviewsOnly: true }), null);
+    hasPRLease = false;
+    const rejected = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
+    assert.equal(rejected.analysisResult.success, false);
+    assert.match(rejected.analysisResult.error ?? '', /could not confirm PR processing ownership/);
+    assert.equal(rejected.commentId, undefined, 'an old PR owner does not post even a failed review');
+
+    // The Dot result has already reached the real runner when the PR lock changes
+    // during publication; neither the old successful result nor a failure may post.
+    now = started;
+    assignment = null;
+    allowClaim = true;
+    let checks = 0;
+    const losing = { ...ctx, dotReviewRun: new DotReviewRun('ownership-lost-while-formatting', async () => ++checks < 4) };
+    const stale = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, losing as never);
+    assert.equal(stale.analysisResult.success, false);
+    assert.equal(stale.commentId, undefined);
+    assert.equal(checks, 4);
+    const remaining = await runReviewRoutingOutcomes([{ status: 'routed', assignment: { agentAlias: 'codex', model: 'gpt-6', label: 'Later local reviewer' } }],
+        { dotReviewRun: losing.dotReviewRun } as never, { firstFindingNumber: 1, firstSuggestionNumber: 1 });
+    assert.deepEqual(remaining, [], 'a mixed panel cannot start later reviewers after observing ownership loss');
 });

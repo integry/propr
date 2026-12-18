@@ -220,7 +220,7 @@ jobs:
     if: ${{ !cancelled() && needs.classify.outputs.cli != 'false' }}
     runs-on: ubuntu-24.04
     container:
-      image: node:22.22.3-bullseye-slim@sha256:f81e523790f0a2c86827ff6356a28fad2edbe0fe36bc3c4275a4d1e16304bf43
+      image: public.ecr.aws/docker/library/node:22.22.3-bullseye-slim@sha256:f81e523790f0a2c86827ff6356a28fad2edbe0fe36bc3c4275a4d1e16304bf43
     permissions:
       contents: read
     steps:
@@ -530,19 +530,32 @@ jobs:
             # actionlint's embedded shellcheck keeps this focused on workflows.
             # Tool containers have their own limits and no network; the rootless
             # pilot also caps each worker user and all sibling containers together.
-            if ! docker image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1; then
-              for attempt in 1 2 3; do
-                if docker pull "$ACTIONLINT_IMAGE"; then
-                  break
-                fi
-                if [ "$attempt" -eq 3 ]; then
-                  echo "Failed to pull actionlint image after $attempt attempts." >&2
-                  exit 1
-                fi
-                delay=$((attempt * 5))
-                echo "Pull attempt $attempt failed; retrying in $delay seconds..." >&2
-                sleep "$delay"
-              done
+            if ! docker image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1 &&
+               ! docker pull "$ACTIONLINT_IMAGE"; then
+              # Docker Hub can rate-limit shared runners. Both runner pools are
+              # Linux x64, so the static releases can run in an empty image.
+              # This fallback has no optional Pyflakes integration.
+              echo "Using pinned GitHub releases for actionlint and ShellCheck (without optional Pyflakes)."
+              tools="$(mktemp -d "$RUNNER_TEMP/lint.XXXXXX")"
+              ACTIONLINT_IMAGE="$(
+                set -e
+                cd "$tools"
+                curl -fsSL --retry 3 -o actionlint.tar.gz \
+                  https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+                curl -fsSL --retry 3 -o shellcheck.tar.xz \
+                  https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+                echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c - >&2
+                echo '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck.tar.xz' | sha256sum -c - >&2
+                mkdir -m 0755 bin
+                tar -xzf actionlint.tar.gz -C bin actionlint
+                tar -xJf shellcheck.tar.xz -C bin --strip-components=1 shellcheck-v0.11.0/shellcheck
+                chmod 0755 bin/actionlint bin/shellcheck
+                # The upstream image runs as guest. A scratch image needs a
+                # numeric non-root identity; it has no passwd database.
+                tar -cf - bin | docker import --change 'USER 65534:65534' \
+                  --change 'ENV PATH=/bin' --change 'ENTRYPOINT ["/bin/actionlint"]' -
+              )"
+              echo "ACTIONLINT_IMAGE=$ACTIONLINT_IMAGE" >> "$GITHUB_ENV"
             fi
             docker run --rm --pull=never \
               --network none --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
@@ -560,7 +573,10 @@ jobs:
           {
             echo
             echo "--- Release shell script lint ---"
-            docker run --rm \
+            if [[ "$ACTIONLINT_IMAGE" == sha256:* ]]; then
+              trap 'docker image rm "$ACTIONLINT_IMAGE" >/dev/null || true' EXIT
+            fi
+            docker run --rm --pull=never \
               --network none --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
               --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
               --workdir /work \
@@ -625,6 +641,10 @@ jobs:
           {
             echo
             echo "--- Dependency installation ---"
+            # Use setup-node's bundled headers so parallel native builds don't
+            # race to populate the same node-gyp cache during npm ci.
+            node_root=$(node -p "require('node:path').resolve(process.execPath, '../..')")
+            export npm_package_config_node_gyp_nodedir="$node_root"
             # Retry interrupted registry downloads (ECONNRESET, timeouts, 5xx);
             # lockfile and other permanent install errors still fail at once.
             node apps/desktop/scripts/retry-transient-download.mjs -- npm ci

@@ -50,6 +50,7 @@ export const AgentOverrideChip: React.FC<AgentOverrideChipProps> = ({
     if (issue.agent_alias !== defaultSelection.agentAlias) await onAgentChange(issueNumber, defaultSelection.agentAlias);
     if (defaultSelection.modelName) await onModelChange(issueNumber, defaultSelection.modelName);
   };
+  const agentType = agents.find(agent => agent.alias === issue.agent_alias)?.type;
   const agentTitle = issue.agent_alias ? `${issue.agent_alias} / ${getModelName(issue.model_name) || 'default model'}` : 'No agent selected';
 
   return (
@@ -68,7 +69,7 @@ export const AgentOverrideChip: React.FC<AgentOverrideChipProps> = ({
         }`}
         data-testid="agent-override-chip"
       >
-        {!isMultiMode && issue.agent_alias && <ProviderLogo provider={issue.agent_alias} className="w-3 h-3 flex-shrink-0" />}
+        {!isMultiMode && issue.agent_alias && <ProviderLogo provider={issue.agent_alias} agentType={agentType} modelId={issue.model_name ?? undefined} className="w-3 h-3 flex-shrink-0" />}
         <span className="truncate">{label}</span>
       </button>
       {position && createPortal(
