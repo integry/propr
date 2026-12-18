@@ -200,6 +200,8 @@ jobs:
           PROPR_E2E_TOKEN: ${{ secrets.PROPR_E2E_TOKEN }}
           PROPR_E2E_REPO: ${{ vars.PROPR_E2E_REPO }}
           PROPR_E2E_MAX_MODEL_PAIRS: ${{ vars.PROPR_E2E_MAX_MODEL_PAIRS || '8' }}
+          # Scheduled coverage tracks the checkout's stock agent types; manual runs can diagnose the full target.
+          PROPR_E2E_MODEL_MATRIX_SCOPE: ${{ github.event_name == 'schedule' && 'stock-checkout' || 'live-catalog' }}
           # Keep enough headroom for slow provider-backed implementations while
           # remaining within the model-matrix and job-level timeout bounds.
           PROPR_E2E_MODEL_TASK_TIMEOUT_MS: ${{ vars.PROPR_E2E_MODEL_TASK_TIMEOUT_MS || '1800000' }}

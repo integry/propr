@@ -1,6 +1,6 @@
 import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapabilities';
 import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
-import { AgentConfig, CliVersionType, getOpenCodeModels } from '../../api/proprApi';
+import { AgentConfig, CliVersionType } from '../../api/proprApi';
 import { AgentType, AGENT_DEFAULTS } from '../../config/modelDefinitions';
 import {
   DOT_MODEL_ID,
@@ -37,6 +37,7 @@ import {
 } from './piAgentFieldsUtils';
 import { buildStandardSelectableModels } from './modelSelectionHelpers';
 import { runtimeFormState } from './agentEditorRuntime';
+import { useOpenCodeModelDiscovery } from './useOpenCodeModelDiscovery';
 
 interface AgentConfigModalProps {
   agent: AgentConfig | null;
@@ -105,7 +106,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
-  const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
+  const { models: discoveredOpenCodeModels, notice: openCodeDiscoveryNotice } = useOpenCodeModelDiscovery(formData.type, formData.id);
   const runtimeData = formData.type === 'dot' ? undefined : instanceRuntimeData;
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
@@ -133,27 +134,6 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   useEffect(() => {
     if (formData.type !== 'dot' && !cliRestriction) void loadVersionData(formData.type);
   }, [cliRestriction, formData.type, loadVersionData]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (formData.type !== 'opencode') {
-      setDiscoveredOpenCodeModels([]);
-      return;
-    }
-
-    getOpenCodeModels(formData.id)
-      .then(data => {
-        if (!cancelled) setDiscoveredOpenCodeModels(data.models);
-      })
-      .catch(error => {
-        console.error('Failed to discover OpenCode models:', error);
-        if (!cancelled) setDiscoveredOpenCodeModels([]);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [formData.type, formData.id]);
 
   useEffect(() => {
     enabledBeforeDot.current = undefined;
@@ -433,6 +413,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           />
         )}
 
+        {openCodeDiscoveryNotice}
         {modelFields === 'standard' && <ModelSelector {...selector} />}
       </form>
     </AgentConfigDialog>

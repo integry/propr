@@ -28,7 +28,7 @@ export const coalescePipelineHistory = (history: HistoryItem[]): HistoryItem[] =
   for (const item of history) {
     // Grant receipts repeat the current state. Exclude them before folding
     // runtime details and measuring elapsed time, not from the source history.
-    if (item.metadata?.event === 'github.token_scope' || resolvedNoExtensions(item.metadata)) continue;
+    if (item.metadata?.event === 'github.token_scope' || item.metadata?.event === 'agent.mcp_policy' || resolvedNoExtensions(item.metadata)) continue;
     const previous = steps[steps.length - 1];
     const folded = foldAgentRuntimeEvent(previous, item);
     if (folded) {

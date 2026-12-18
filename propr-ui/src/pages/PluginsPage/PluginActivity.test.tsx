@@ -27,8 +27,8 @@ const failed = delivery({ id: 3, deliveryId: 'evt-43-onMerged', eventSeq: 43, st
 const retrying = delivery({ id: 2, deliveryId: 'evt-42-onTask', eventSeq: 42, eventType: 'task.completed', handler: 'onTask', status: 'retrying', attempt: 2, nextAttemptAt: AT + 300_000, durationMs: 30_000, timedOut: true, error: 'The handler did not finish within 30 seconds', logs: [] });
 const gap = delivery({ id: 4, deliveryId: 'gap-10-20-acme/web', kind: 'gap', eventSeq: 10, eventType: null, handler: null, status: 'skipped', attempt: 0, durationMs: null, error: 'Events after 9 up to 20 may have left the journal (retention) before they were delivered', logs: [] });
 
-const open = async (activity: PluginActivityView) => {
-  vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...exampleAt('enabled'), audit: [] } });
+const open = async (activity: PluginActivityView, state: 'installed' | 'enabled' = 'enabled') => {
+  vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...exampleAt(state), audit: [] } });
   vi.mocked(getPluginActivity).mockResolvedValue(activity);
   renderPluginsPage('/plugins/example-pack');
   await screen.findByRole('heading', { level: 1, name: /Example pack/ });
@@ -40,6 +40,13 @@ const items = () => within(region()).getAllByTestId('plugin-delivery');
 describe('Plugin activity', () => {
   beforeEach(() => { vi.clearAllMocks(); });
   afterEach(() => { vi.restoreAllMocks(); });
+
+  it('explains why failed event deliveries cannot be retried while the plugin is disabled', async () => {
+    await open({ health: healthy, deliveries: [failed] }, 'installed');
+    expect(region()).toHaveTextContent('Enable the plugin before retrying deliveries.');
+    expect(within(region()).queryByRole('button', { name: /Retry/ })).toBeNull();
+    expect(retryPluginDelivery).not.toHaveBeenCalled();
+  });
 
   it('shows a handler command delivery with its command, repository and issue or pull request, without Retry', async () => {
     const command = delivery({ id: 5, deliveryId: 'cmd-issue-9001', kind: 'command', eventSeq: 42, eventType: 'command.deploy', handler: 'deploy', status: 'failed', attempt: 5, error: 'deploy API answered 500', logs: [] });

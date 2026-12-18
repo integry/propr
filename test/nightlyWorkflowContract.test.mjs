@@ -64,6 +64,14 @@ test('live execution requires the entire prerequisite job and canonical suite ou
   }
 });
 
+test("only the scheduled E2E job uses the checkout's stock model matrix policy", () => {
+  const policy = step(live, 'e2e_tests').env.PROPR_E2E_MODEL_MATRIX_SCOPE.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
+  const forEvent = Function('github', `return (${policy});`);
+  assert.equal(forEvent({ event_name: 'schedule' }), 'stock-checkout');
+  assert.equal(forEvent({ event_name: 'workflow_dispatch' }), 'live-catalog');
+  assert.equal(step(full, 'full_tests').env.PROPR_E2E_MODEL_MATRIX_SCOPE, undefined);
+});
+
 test('each clock is bounded independently; pipeline failures preserve status and terminal output', () => {
   const root = mkdtempSync(join(tmpdir(), 'nightly-contract-'));
   try {

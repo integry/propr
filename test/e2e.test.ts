@@ -4,6 +4,7 @@
  * Requires: PROPR_E2E_API_URL, PROPR_E2E_REPO (+ PROPR_E2E_TOKEN or `gh auth token`)
  * Optional: PROPR_E2E_SKIP_SLOW=1, PROPR_E2E_NO_CLEANUP=1,
  * PROPR_E2E_MODEL_TASK_TIMEOUT_MS=1800000
+ * PROPR_E2E_MODEL_MATRIX_SCOPE=live-catalog (default) or stock-checkout
  */
 
 import { describe, it, before, after } from "node:test";
@@ -12,9 +13,9 @@ import assert from "node:assert/strict";
 import {
   MODEL_TASK_TIMEOUT_MS, API_URL, REPO, SKIP_SLOW, NO_CLEANUP, MISSING_ENV,
   createTestClient, sleep, withE2EWork,
-  type ModelTestResult, type AgentModelPair,
+  type ModelTestResult,
   newModelResult,
-  createAndGeneratePlan, createPlanWithRetries, waitForTasks, pollTasksToCompletion, assertModelTasksSucceeded,
+  createAndGeneratePlan, createPlanWithRetries, dispatchSingleModelAttempts, waitForTasks, pollTasksToCompletion, assertModelTasksSucceeded,
   triggerSequentialImplementation, waitForPlanIssueCondition,
   hasInProgressIssue, getIssueStatusCounts,
   IN_PROGRESS_STATUSES,
@@ -27,8 +28,10 @@ import { modelPhaseBudgetMs, modelMatrixSuiteTimeoutMs, MODEL_MATRIX_FOLLOWUP_BU
 
 import { waitForIndexedRepo, triggerAndWaitForIndexing, INDEXING_BUDGET_MS, INDEXING_TEST_TIMEOUT_MS } from "./e2e/indexing.js";
 
-import { writeReport } from "./e2e/report.js";
-import { parseModelPairLimit, selectAgentModelPairs } from "./e2e/modelMatrix.js";
+import { writeModelMatrixScope, writeReport } from "./e2e/report.js";
+import {
+  escapeModelMatrixControls, modelMatrixSummary, parseModelMatrixScope, parseModelPairLimit, requireModelMatrixPairs, selectLiveModelMatrix,
+} from "./e2e/modelMatrix.js";
 
 import type { ApiClient } from "../packages/cli/src/api/client.js";
 import { getSystemStatus } from "../packages/cli/src/api/system.js";
@@ -38,7 +41,7 @@ import { getSettings } from "../packages/cli/src/api/settings.js";
 import { listLlmLogs } from "../packages/cli/src/api/logs.js";
 import type { LlmLogEntry, ListLlmLogsOptions } from "../packages/cli/src/api/logs.js";
 import { listTasks, stopTask, deleteTask } from "../packages/cli/src/api/tasks.js";
-import { listAgents, type AgentConfig } from "../packages/cli/src/api/agents.js";
+import { listAgents } from "../packages/cli/src/api/agents.js";
 import {
   listTodos, getTodo, createTodo, updateTodo, deleteTodo,
   createCategory, deleteCategory, reorderTodos,
@@ -57,7 +60,6 @@ import { implementIssue, getTaskStatus } from "../packages/cli/src/api/implement
 const MODEL_PHASE_BUDGET_MS = modelPhaseBudgetMs(MODEL_TASK_TIMEOUT_MS);
 
 let client: ApiClient;
-let availableAgents: AgentConfig[] = [];
 
 let greenfieldPlan: Plan | null = null;
 let brownfieldPlan: Plan | null = null;
@@ -73,8 +75,11 @@ let addedRepo = false;
 const planWork = new PlanWorkTracker();
 const modelPairLimit = parseModelPairLimit(process.env.PROPR_E2E_MAX_MODEL_PAIRS);
 
-function allPairs(): AgentModelPair[] {
-  return selectAgentModelPairs(availableAgents, modelPairLimit);
+const modelMatrixScope = parseModelMatrixScope(process.env.PROPR_E2E_MODEL_MATRIX_SCOPE);
+let liveModelMatrix = selectLiveModelMatrix([], modelPairLimit, modelMatrixScope);
+
+function allPairs() {
+  return requireModelMatrixPairs(liveModelMatrix);
 }
 
 async function listAllLlmLogs(options: Omit<ListLlmLogsOptions, "page" | "limit">, logClient = client): Promise<LlmLogEntry[]> {
@@ -221,8 +226,12 @@ describe("ProPR CLI E2E", {
     it("listAgents", async () => {
       const r = await listAgents(client);
       assert.ok(Array.isArray(r.agents));
-      availableAgents = r.agents.filter((a) => a.enabled);
-      console.log(`    Agents: ${availableAgents.map((a) => `${a.alias}(${a.supportedModels.length})`).join(", ")}`);
+      const enabledAgents = r.agents.filter((agent) => agent.enabled);
+      console.log(escapeModelMatrixControls(`    Agents: ${enabledAgents.map((a) => `${a.alias}(${a.supportedModels.length})`).join(", ")}`));
+      liveModelMatrix = selectLiveModelMatrix(r.agents, modelPairLimit, modelMatrixScope);
+      const scopeSummary = modelMatrixSummary(liveModelMatrix, modelPairLimit);
+      for (const line of scopeSummary) console.log(`    ${line}`);
+      writeModelMatrixScope(scopeSummary, process.env.GITHUB_STEP_SUMMARY);
     });
   });
 
@@ -445,10 +454,6 @@ describe("ProPR CLI E2E", {
   describe("11. Model matrix", { timeout: modelMatrixSuiteTimeoutMs(MODEL_TASK_TIMEOUT_MS), skip: SKIP_SLOW ? "SKIP_SLOW" : false }, () => {
     it("create plans with enough issues", { timeout: MODEL_MATRIX_PLAN_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => {
       const pairs = allPairs();
-      if (pairs.length === 0) return;
-      const availableCount = availableAgents.reduce((total, agent) => total + agent.supportedModels.length, 0);
-      console.log(`    Selected ${pairs.length}/${availableCount} agent/model pairs (limit=${modelPairLimit || "all"})`);
-
       const needed = pairs.length + 1;
       let collected: PlanIssue[] = [];
 
@@ -478,14 +483,17 @@ describe("ProPR CLI E2E", {
 
     it("multi-model parallel: all models on one issue", { timeout: MODEL_PHASE_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => withE2EWork(client, t.signal, async (client) => {
       const pairs = allPairs();
-      if (pairs.length < 2) return;
+      if (pairs.length < 2) {
+        console.log("    Parallel model coverage needs at least two selected pairs; the single-model check still runs.");
+        return;
+      }
 
       let pending: PlanIssue[] = [];
       for (const pid of createdPlanIds) {
         const iss = await listPlanIssues(pid, client);
         pending.push(...iss.filter((i) => i.status === "pending"));
       }
-      if (pending.length === 0) { console.log("    No pending issues"); return; }
+      assert.ok(pending.length > 0, "No pending issue available for the selected parallel model matrix");
 
       const target = pending[0];
       console.log(`    Issue #${target.issue_number} x ${pairs.length} models`);
@@ -510,20 +518,21 @@ describe("ProPR CLI E2E", {
         pending.push(...iss.filter((i) => i.status === "pending" && !used.has(i.issue_number)));
       }
 
-      const toTest = pairs.slice(0, pending.length);
-      if (toTest.length === 0) { console.log("    No issues left"); return; }
-      console.log(`    ${toTest.length}/${pairs.length} models`);
+      assert.ok(pending.length >= pairs.length, `Expected ${pairs.length} pending issues for the selected model pairs, got ${pending.length}`);
+      console.log(`    ${pairs.length}/${pairs.length} models`);
 
-      for (let i = 0; i < toTest.length; i++) {
-        const p = toTest[i], iss = pending[i];
-        await implementIssue(iss.draft_id, iss.issue_number, { models: [p] }, client);
-        modelTestResults.push(newModelResult(p, iss.issue_number, "single"));
-      }
+      const attempts = pairs.map((pair, index) => {
+        const { draft_id, issue_number } = pending[index];
+        return { draftId: draft_id, result: newModelResult(pair, issue_number, "single") };
+      });
+      const { possiblyDispatched, dispatchFailures } = await dispatchSingleModelAttempts(attempts, client,
+        (result) => modelTestResults.push(result));
 
-      const sr = modelTestResults.filter((r) => r.testMode === "single");
-      await waitForTasks(sr, REPO!, client);
-      await pollTasksToCompletion(sr, client);
-      assertModelTasksSucceeded(sr);
+      // Discover accepted and uncertain attempts before asserting, so known sibling IDs can be cleaned up.
+      await waitForTasks(possiblyDispatched, REPO!, client);
+      assert.equal(dispatchFailures.length, 0, `Selected model dispatch failed: ${dispatchFailures.join("; ")}`);
+      await pollTasksToCompletion(possiblyDispatched, client);
+      assertModelTasksSucceeded(possiblyDispatched);
     }, planDeadline(MODEL_PHASE_BUDGET_MS)));
 
     it("every model has execution history", { timeout: MODEL_MATRIX_FOLLOWUP_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => withE2EWork(client, t.signal, async (client) => {
@@ -560,7 +569,10 @@ describe("ProPR CLI E2E", {
           .filter((id) => id !== greenfieldDraftId && id !== brownfieldDraftId)
           .map((id) => ({ label: `Model matrix (${id.substring(0, 8)})`, id, plan: null })),
       ];
-      const p = await writeReport({ repo: REPO!, apiUrl: API_URL!, client, planEntries, modelResults: modelTestResults });
+      const p = await writeReport({
+        repo: REPO!, apiUrl: API_URL!, client, planEntries, modelResults: modelTestResults,
+        modelMatrixScope: modelMatrixSummary(liveModelMatrix, modelPairLimit),
+      });
       console.log(`    Report: ${p}`);
     });
 
