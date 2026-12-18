@@ -71,7 +71,7 @@ import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
 import { automaticCiPromptCopy, separateAutomaticCiDiscussion } from './prAutomaticCiPrompt.js';
-import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
+import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay, verifyFreshMissingCollector } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -851,10 +851,29 @@ async function processLockedPRCommentJob(
                 await delayAutomaticCiJob(job, activation.when);
             }
             if (activation.status === 'missing') {
+                // A primary is queued before best-effort registration. If that
+                // registration failed, the original exact evidence still owes a
+                // retry. Never run unpinned or invent evidence for later reports.
+                if (await verifyFreshMissingCollector(job.timestamp)) {
+                    const original = await collectAutomaticCiInputs({
+                        scope: batch.scope, ordinaryComments, activation: { overlay: [] }, verifier,
+                    });
+                    if (original?.comments.length && original.headSha) {
+                        correlatedLogger.warn({ taskId }, 'CI collector unavailable; verifying only the original delayed CI reports');
+                        context.automaticCiHead = original.headSha;
+                        context.automaticCiCohortIds = new Set(ordinaryComments.map(comment => comment.id));
+                        context.automaticCiIds = new Set(original.comments.map(comment => comment.id));
+                        context.commentsToProcess = original.comments;
+                        state.automaticCiRoute = batch.descriptor.route;
+                        return;
+                    }
+                    if (!original) {
+                        capacityRefused = true;
+                        await delayAutomaticCiJob(job, Date.now() + 60_000);
+                    }
+                }
                 capacityRefused = true;
-                // The same missing key may mean expired or lost accepted evidence.
-                // Never re-run only the original owner through an unpinned legacy path.
-                const reason = 'Automatic CI batch could not be verified; no reports were run.';
+                const reason = 'Automatic CI retry could not verify current reports; no reports were run.';
                 await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason });
                 return { status: 'failed', reason: 'automatic_ci_receipts_unavailable', pullRequestNumber };
             }

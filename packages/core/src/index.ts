@@ -974,6 +974,7 @@ export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } f
 export { classifyAutomaticCiReport, inspectAutomaticCiReport, readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead } from './webhook/automaticCiFollowupEvidence.js';
 export type { AutomaticCiEvidenceClient, AutomaticCiHeadProof, AutomaticCiReport, AutomaticCiScope } from './webhook/automaticCiFollowupEvidence.js';
 
+export { MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS } from './webhook/automaticCiCooldownPolicy.js';
 export { onlyAutomaticCiRetryComments, readAutomaticCiCooldownSchedule, verifyAutomaticCiFallbackWake, verifyAutomaticCiCooldownWake } from './queue/automaticCiCooldownWake.js';
 export { getSystemBotUsernames } from './webhook/followupAssignmentGate.js';
 export { automaticCiCooldownReceiptKey, createAutomaticCiCooldownIngress, publishAutomaticCiCooldownIngress } from './webhook/automaticCiCooldownIngress.js';

@@ -200,6 +200,14 @@ export async function delayAutomaticCiJob(job: WorkerJob, when: number): Promise
     throw new DelayedError();
 }
 
+export async function verifyFreshMissingCollector(timestamp: number, now = Date.now()): Promise<boolean> {
+    const { MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS } = await import('@propr/core');
+    // Without a ledger, only the transport's original, recent retry is still
+    // eligible for exact source/head revalidation. Never revive older work.
+    return Number.isSafeInteger(timestamp) && timestamp > 0 && timestamp <= now
+        && now - timestamp < MAX_AUTOMATIC_CI_COOLDOWN_MS + AUTOMATIC_CI_WAKE_SLACK_MS;
+}
+
 export async function retainAutomaticCiQuotaDelay(
     spool: WorkerSpool, handle: BatchHandle, when: number,
 ): Promise<void> {
