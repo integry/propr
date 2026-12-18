@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "vercel",
   "name": "Vercel",
-  "description": "Deploy a pull request to Vercel from a comment: /deploy (or /deploy-vercel) has the agent create a Vercel preview deployment of the branch through Vercel's MCP server and reply with the URL. An explicit production request also requires an administrator to enable it. For preview work, use a dedicated preview project and a Vercel role without production access. A read-only server, a deploy server added only by the command, a skill and a report template; no handlers.",
+  "description": "Deploy a pull request to Vercel from a comment: /deploy (or /deploy-vercel) has the agent create a Vercel preview deployment of the branch through Vercel's MCP server and reply with the URL. An explicit production request also requires an administrator to enable it. For preview work, use a dedicated preview project and a Vercel role without production access. A read-only server, a deploy server not applied automatically by default, a skill and a report template; no handlers.",
   "version": "1.0.0",
   "category": "deployment",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/vercel",
@@ -20,7 +20,7 @@
       "type": "oauth",
       "name": "vercel-deploy",
       "label": "Vercel account for deploying",
-      "help": "Sign in to Vercel with the account /deploy deploys as, and grant it the team that owns the projects. A Developer (or Project Developer) without the Full Production Deployment permission can create previews but not production deployments. Only a /deploy run allowed to use write access gets this server.",
+      "help": "Sign in to Vercel with the account /deploy deploys as, and grant it the team that owns the projects. A Developer (or Project Developer) without the Full Production Deployment permission can create previews but not production deployments. The server is not applied automatically by default. /deploy attaches it only when write access is authorized for the run.",
       "helpUrl": "https://vercel.com/docs/agent-resources/vercel-mcp"
     }
   ],

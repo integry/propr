@@ -20,8 +20,8 @@ apply as to any write server.
   endpoints, so it stays read-only whatever token it is given. `execute`,
   which calls any endpoint, is offered by the write server only.
 - **Write server** `cloudflare-write`: the same server with a **deploy API
-  token**. Never applied automatically; only a `/deploy` run allowed to use
-  write access gets it, for that one run. The agent makes every API call of
+  token**. Not applied automatically by default. The `/deploy` command
+  attaches it only when write access is authorized for that run. The agent makes every API call of
   the deploy through it, the reads included.
 - **Skill** `cloudflare-deploy`: detect a Pages project or a Worker and the
   framework, request a preview of the existing project, and report the URL

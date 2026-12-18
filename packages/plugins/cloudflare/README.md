@@ -31,12 +31,12 @@ skill and the template) and `packages/core/test/deployPlugins.test.ts`
   None of them can call an arbitrary endpoint, so the server stays read-only
   whatever token is pasted into the field: by its tools, not by the token.
   `execute`, which calls any endpoint, is offered by the write server only.
-- **`cloudflare-write` (write, never applied automatically):** the same server
+- **`cloudflare-write` (write, not applied automatically by default):** the same server
   with the **deploy API token**, tools `search`, `execute`, `whoami`. The agent
   makes every API call of a deploy through it, the reads (project, production
   branch, connected repository, the new deployment, Workers Builds) as well
-  as the deploy call. Only a
-  `/deploy` run gets it, and only when an administrator switched on
+  as the deploy call. The `/deploy` command attaches it only when an
+  administrator switched on
   "Allow this command to use write access" for the command and the commenter
   has write permission on the repository. The run uses its single-use grant;
   a retry or later follow-up gets neither server.
@@ -91,8 +91,8 @@ MCP server does not support it):
 
 Cloudflare Pages Edit is the narrowest permission that creates a Pages
 deployment ("Pages Write" on the endpoint). It also allows changing Pages
-projects; the skill tells the agent never to, and only a `/deploy` run allowed
-to use write access holds this token. Do not add Workers Scripts Edit: the
+projects; the skill tells the agent not to. The `/deploy` command attaches
+this connection only when write access is authorized for the run. Do not add Workers Scripts Edit: the
 plugin never uploads Worker code. Account Settings Read lets the server detect
 the account id from an account token.
 

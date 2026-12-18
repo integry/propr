@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "cloudflare",
   "name": "Cloudflare",
-  "description": "Request a pull request preview on Cloudflare. /deploy or /deploy-cloudflare asks the agent to create a Pages or Workers preview and reply with the URL. Production follows the merge into the production branch. Use a separate preview project and credentials without production access for preview work. This plugin adds a read server, a deploy server used only by the command, a skill and a report template.",
+  "description": "Request a pull request preview on Cloudflare. /deploy or /deploy-cloudflare asks the agent to create a Pages or Workers preview and reply with the URL. Production follows the merge into the production branch. Use a separate preview project and credentials without production access for preview work. This plugin adds a read server, a deploy server not applied automatically by default, a skill and a report template.",
   "version": "1.0.0",
   "category": "deployment",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/cloudflare",
@@ -20,7 +20,7 @@
       "type": "token",
       "name": "deploy-token",
       "label": "Deploy API token",
-      "help": "A Cloudflare account API token with Account Settings Read, Cloudflare Pages Edit, Workers Scripts Read and Workers CI Read, limited to the account the projects are in. For preview work, restrict the token to a dedicated preview environment with no production access. Only a /deploy run allowed to use write access gets it. ProPR sends it only to https://mcp.cloudflare.com/mcp, as a Bearer token.",
+      "help": "A Cloudflare account API token with Account Settings Read, Cloudflare Pages Edit, Workers Scripts Read and Workers CI Read, limited to the account the projects are in. For preview work, restrict the token to a dedicated preview environment with no production access. The server is not applied automatically by default. /deploy attaches it only when write access is authorized for the run. ProPR sends it only to https://mcp.cloudflare.com/mcp, as a Bearer token.",
       "helpUrl": "https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/"
     }
   ],

@@ -28,10 +28,10 @@ Tests: `packages/plugins/test/deployPlugins.test.ts` and
   `list_projects`, `get_project`, `list_deployments`, `get_deployment`,
   `get_deployment_build_logs`, `list_deployment_events`, `get_runtime_logs`,
   `get_runtime_errors`, `web_fetch_vercel_url`, `search_vercel_documentation`.
-- **`vercel-write` (write, never applied automatically):** the same server,
+- **`vercel-write` (write, not applied automatically by default):** the same server,
   signed in as **Vercel account for deploying**, tools `create_deployment`,
-  `cancel_deployment`, `get_deployment`. Only a `/deploy` run gets it, and only
-  when an administrator switched on "Allow this command to use write access"
+  `cancel_deployment`, `get_deployment`. The `/deploy` command attaches it
+  only when an administrator switched on "Allow this command to use write access"
   for the command and the commenter has write permission on the repository.
   Tools that create projects (`deploy_to_vercel`, `create_git_project`,
   `create_project`) or change settings, domains, protection or environment

@@ -19,8 +19,8 @@ write server.
   plugin's repositories.
 - **Write server** `vercel-write`: the same server, signed in as **Vercel
   account for deploying**, with `create_deployment`, `cancel_deployment` and
-  `get_deployment`. Never applied automatically; only a `/deploy` run allowed
-  to use write access gets it, for that one run. No tool that creates a
+  `get_deployment`. Not applied automatically by default. The `/deploy` command
+  attaches it only when write access is authorized for that run. No tool that creates a
   project or changes settings, domains, protection or environment variables is
   offered.
 - **Skill** `vercel-deploy`: detect the framework and the linked project, never
