@@ -35,6 +35,8 @@ test('only an authorized exact execute lease can complete with sanitized preview
   assert.deepEqual(toolValue(await complete({ ...allowed, lease: '0'.repeat(64) }, { ...initial, previewImage })), { accepted: false });
   const bad = await complete(allowed, { ...initial, previewImage: { pngBase64: 'aGVsbG8=' } });
   assert.ok(bad.json.error || bad.json.result?.isError);
+  const mixed = await complete(allowed, { ...initial, previewImage, planRefinementResult: 'fixture refinement' });
+  assert.ok(mixed.json.error || mixed.json.result?.isError);
   const noPatch = await complete(allowed, { status: 'succeeded', summary: 'Text', previewImage });
   assert.ok(noPatch.json.error || noPatch.json.result?.isError);
   assert.equal((await f.queue.read(allowed.id))?.state, 'leased');
