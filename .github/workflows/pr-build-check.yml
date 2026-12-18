@@ -324,7 +324,10 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        # Serialize install scripts: concurrent node-gyp builds (better-sqlite3,
+        # ssh2, cpu-features) race on the shared Windows header cache and can
+        # fail with "common.gypi not found".
+        run: npm ci --foreground-scripts
 
       - name: Build discovery workspaces
         shell: bash
