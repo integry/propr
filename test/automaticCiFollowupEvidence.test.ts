@@ -71,6 +71,7 @@ function installation(input: { pr?: unknown; actionsRun?: unknown; mergeCommit?:
 describe('automatic CI report provenance', () => {
     test('binds original and producer-edited ProPR comments to one head but exact distinct revisions', () => {
         const original = accepted(app);
+        assert.equal(original.updatedAt, Date.parse(commentBase.updated_at));
         assert.equal(original.origin, 'propr-app');
         if (original.origin === 'propr-app') assert.equal(original.headSha, head);
         const edited = appendCheckToCiFailureComment(proprBody, {

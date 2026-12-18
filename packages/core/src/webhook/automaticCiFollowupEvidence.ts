@@ -28,6 +28,8 @@ export type AutomaticCiReport = {
     commentId: number;
     authorId: number;
     revision: string;
+    /** GitHub edit time for monotonic spool ordering; revision hashes the exact raw body. */
+    updatedAt: number;
 } & (
     { origin: 'propr-app'; headSha: string }
     | { origin: 'github-actions'; runId: number; workflowPath: typeof BUILD_PATH | typeof SUITE_PATH }
@@ -119,12 +121,13 @@ export function classifyAutomaticCiReport(
         || !positiveId(scope.prNumber) || !positiveId(id) || !positiveId(user?.id)
         || user.type !== 'Bot' || typeof user.login !== 'string'
         || typeof body !== 'string' || body.length > 65_536) return;
-    if (typeof updated !== 'string' || !Number.isFinite(Date.parse(updated))) return;
+    const updatedAt = typeof updated === 'string' ? Date.parse(updated) : NaN;
+    if (!positiveId(updatedAt)) return;
     const issue = typeof issueUrl === 'string' ? ISSUE_URL.exec(issueUrl) : null;
     if (!issue || issue[0] !== issueUrl || !sameRepository(issue[1], issue[2], scope) || issue[3] !== String(scope.prNumber)) return;
 
     const revision = createHash('sha256').update(JSON.stringify([updated, body])).digest('hex');
-    const identity = { scope: { ...scope }, commentId: id, authorId: user.id, revision };
+    const identity = { scope: { ...scope }, commentId: id, authorId: user.id, revision, updatedAt };
     if (user.login === ACTIONS_LOGIN) {
         if (user.id !== ACTIONS_ACTOR_ID) return;
         const actions = readActionsFooter(body, scope);

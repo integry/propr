@@ -971,3 +971,5 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
+export { classifyAutomaticCiReport, rereadAutomaticCiReport, resolveAutomaticCiHead } from './webhook/automaticCiFollowupEvidence.js';
+export type { AutomaticCiEvidenceClient, AutomaticCiHeadProof, AutomaticCiReport, AutomaticCiScope } from './webhook/automaticCiFollowupEvidence.js';
