@@ -44,7 +44,31 @@ export interface AgentCapacityDeferralData {
     agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string }>;
 }
 
+/** Worker-owned checkpoint for a finished implementation whose remote branch is already pushed. */
+export interface IssuePublicationCheckpoint {
+    taskId: string;
+    repository: string;
+    issueNumber: number;
+    triggeringLabel: string;
+    prLabel: string;
+    branch: string;
+    baseBranch: string;
+    defaultBranch?: string;
+    commit: { commitHash: string; commitMessage: string };
+    outcome: { success: boolean; summary: string | null; terminationReason?: import('../agents/types.js').AgentTerminationReason };
+    request: { title: string; body: string; marker: string };
+    retryAt: number;
+    /** A GitHub-confirmed PR; once bound, never create a second PR. */
+    pullRequestNumber?: number;
+    /** Consecutive bound-receipt verification failures, persisted across workers. */
+    boundVerificationFailures?: number;
+    /** New unbound checkpoints are fenced before the first POST; a retry then permits lookup only. */
+    unboundCreateRecovery?: 'initial_unbound' | 'retry_once' | 'lookup_only';
+}
+
 export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
+    /** Resume publication only; never invoke an agent for this job. */
+    issuePublication?: IssuePublicationCheckpoint;
     /** Same task waiting for repository capacity, rather than a failed execution retry. */
     repositoryWorkflowDeferred?: boolean;
     /** Stable GitHub user ID when a verified triggering recipient is known. */

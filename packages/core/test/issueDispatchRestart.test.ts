@@ -119,6 +119,52 @@ test('proof that the worker stopped is not proof its runtime stopped; then settl
     assert.equal(JSON.parse(terminal.metadata).prResult.prNumber, 104);
 });
 
+test('a stopped implementation with an exact publication checkpoint is redriven without terminalizing its task', async t => {
+    const { db, dispatch, child } = await fixture(t);
+    const owner = await child();
+    const raw = {
+        repoOwner: 'owner', repoName: 'repo', number: 13,
+        issuePublication: { taskId: 'task', repository: 'owner/repo', issueNumber: 13,
+            commit: { commitHash: 'a'.repeat(40) }, pullRequestNumber: 104, boundVerificationFailures: 2 },
+    };
+    assert.ok(await dispatch.recordExecutionStart(owner, true));
+    assert.ok(await dispatch.saveRuntimePayload(owner, raw));
+    const dependencies = { workerStatus: stopped, prepareTask: async () => assert.fail('publication never terminalizes the existing task on recovery') };
+    assert.equal(await recoverInterruptedIssueDispatch(db, owner, dependencies), 'held', 'a dead worker alone is not a stopped agent');
+    assert.ok(await dispatch.recordExecutionStop(owner));
+    assert.equal(await recoverInterruptedIssueDispatch(db, owner, { ...dependencies, workerStatus: unknown }), 'held');
+    const results = await Promise.all([0, 1].map(() => recoverInterruptedIssueDispatch(db, owner, dependencies)));
+    assert.deepEqual(results.sort(), ['requeued', 'stale']);
+    assert.equal(await dispatch.saveRuntimePayload(owner, {}), false, 'the previous owner cannot remove the checkpoint');
+    const resumed = await dispatch.claimDelivery(owner.identity, owner.jobId, 'execution', 'runner-child');
+    assert.deepEqual(resumed?.payload, raw);
+    assert.deepEqual(await db('task_history').pluck('state'), ['processing']);
+});
+
+test('a stopped publication successor cannot replay a task cancelled before successor binding', async t => {
+    const { db, dispatch, child } = await fixture(t);
+    const original = await child();
+    const raw = {
+        repoOwner: 'owner', repoName: 'repo', number: 13,
+        issuePublication: { taskId: 'task', repository: 'owner/repo', issueNumber: 13, commit: { commitHash: 'a'.repeat(40) } },
+    };
+    const next = { payload: raw, notBefore: 0, reason: 'github_cooldown' };
+    const handoff = await dispatch.handoffExecution(original, next);
+    assert.ok(handoff.outcome === 'accepted');
+    assert.deepEqual(await dispatch.handoffExecution(original, next), { outcome: 'replay', jobId: handoff.jobId });
+    const owner = await dispatch.admit(original.identity, handoff.jobId, 'runner-publication');
+    assert.ok(owner);
+    assert.ok(await dispatch.beginEffects(owner, worker));
+    await db('task_history').insert({ task_id: 'task', state: 'cancelled', metadata: JSON.stringify({ terminalReason: 'cancelled_issue_closed' }) });
+    const dependencies = { workerStatus: stopped, prepareTask: async () => assert.fail('known terminal task must not be re-opened') };
+    assert.equal(await recoverInterruptedIssueDispatch(db, owner, dependencies), 'settled');
+    assert.deepEqual(await db('issue_dispatch_jobs').where({ id: handoff.jobId }).first('state', 'reason'), {
+        state: 'failed', reason: 'cancelled_issue_closed',
+    });
+    assert.equal(await dispatch.claimDelivery(owner.identity, handoff.jobId, 'execution', 'runner-publication'), null);
+    assert.deepEqual(await db('task_history').orderBy('history_id').pluck('state'), ['processing', 'cancelled']);
+});
+
 test('only an exact no-launch withdrawal exit permits reconciliation while the worker is still alive', async t => {
     const { db, dispatch, child } = await fixture(t);
     const owner = await child();
