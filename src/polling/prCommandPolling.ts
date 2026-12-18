@@ -32,12 +32,13 @@ interface ListedComment {
 async function dispatchPolledCommand(
     context: { owner: string; repo: string; correlationId: string },
     pr: { number: number; labels: { name: string }[]; head: { ref: string } },
-    comment: ListedComment, config: CommentEventConfig,
+    comment: ListedComment, options: { config: CommentEventConfig; onDeferred: () => void },
 ): Promise<void> {
     // REST has the original author and the current body, but not who edited
     // it. Never authorize changed instructions as if their creator wrote them.
     if (comment.updated_at && comment.updated_at !== comment.created_at) return;
     const { owner, repo, correlationId } = context;
+    const { config, onDeferred } = options;
     const review = comment.pull_request_review_id !== undefined;
     const payload = {
         action: 'created',
@@ -46,7 +47,15 @@ async function dispatchPolledCommand(
         comment: { ...comment, body: comment.body ?? '', updated_at: comment.updated_at ?? comment.created_at },
         ...(review ? { pull_request: pr } : { issue: { number: pr.number, pull_request: {} } }),
     } as CommentPayload;
-    await processCommentEvent(payload, review ? 'pull_request_review_comment' : 'issue_comment', correlationId, config);
+    const result = await processCommentEvent(payload, review ? 'pull_request_review_comment' : 'issue_comment', correlationId, {
+        ...config,
+        readIntakeBlocker: async () => {
+            const blocker = await config.readIntakeBlocker?.();
+            if (blocker) onDeferred();
+            return blocker ?? null;
+        },
+    });
+    if (result?.status === 'blocked') onDeferred();
 }
 
 export function hasReceipt(commentsByTime: ListedComment[], comment: ListedComment, botUsername: string): boolean {
@@ -66,14 +75,16 @@ export async function interceptPolledCommand(comment: ListedComment, options: {
     commentsByTime: ListedComment[];
     commentContext: Parameters<typeof dispatchPolledCommand>[0] & { botUsername: string };
     config: CommentEventConfig & { commandsSince: number };
+    onDeferred: () => void;
 }): Promise<boolean> {
     if (comment.body?.trim() === '<!-- propr-parent-execution-pending -->') return true;
     if (!isCommandCandidate(comment.body)) return false;
-    const { commentContext, config, pr, commentsByTime } = options;
+    const { commentContext, config, pr, commentsByTime, onDeferred } = options;
     if (Date.parse(comment.created_at) >= config.commandsSince && !hasReceipt(commentsByTime, comment, commentContext.botUsername)) {
         try {
-            await dispatchPolledCommand(commentContext, pr, comment, config);
+            await dispatchPolledCommand(commentContext, pr, comment, { config, onDeferred });
         } catch (error) {
+            onDeferred();
             // A transient failure for one command must not starve other PRs or ordinary follow-ups.
             logger.withCorrelation(commentContext.correlationId).warn({
                 repository: `${commentContext.owner}/${commentContext.repo}`, pr: pr.number, commentId: comment.id,
