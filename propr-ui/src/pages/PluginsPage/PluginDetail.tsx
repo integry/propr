@@ -10,8 +10,8 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginIcon, PluginStateBadge } from './PluginBits';
-import { CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
+import { ExternalLink, PluginCategory, PluginMark, PluginStateBadge } from './PluginBits';
+import { PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
 import { isOfficialPlugin, pluginPresentation } from './pluginPresentation';
@@ -28,7 +28,7 @@ function PluginDetailHeader({ view, health }: { view: PluginView; health?: Plugi
   const presentation = manifest ? pluginPresentation(manifest) : null;
   return (
     <header className="flex gap-3">
-      <PluginIcon category={manifest?.category} />
+      <PluginMark id={view.id} />
       <div className="min-w-0 space-y-1">
         <PageHeading className="flex flex-wrap items-center gap-2">
           <span className="[overflow-wrap:anywhere]">{manifest?.name ?? view.id}</span>
@@ -37,7 +37,7 @@ function PluginDetailHeader({ view, health }: { view: PluginView; health?: Plugi
         </PageHeading>
         {presentation && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{presentation.summary}</p>}
         <p className="flex flex-wrap gap-x-3 text-xs text-slate-500">
-          {manifest && <span>{CATEGORY_LABELS[manifest.category]}</span>}
+          {manifest && <PluginCategory category={manifest.category} />}
           {manifest && <span>Version {manifest.version}</span>}
           {homepage && <ExternalLink href={homepage}>{manifest && isOfficialPlugin(manifest.id) ? 'Setup guide' : 'Homepage'}</ExternalLink>}
         </p>

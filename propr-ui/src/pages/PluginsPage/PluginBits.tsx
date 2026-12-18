@@ -1,19 +1,39 @@
-import { Activity, BookOpen, CircleCheck, CircleDashed, MessageSquare, Puzzle, Rocket, Ticket } from 'lucide-react';
+import { Activity, BookOpen, CircleCheck, CircleDashed, MessageSquare, Puzzle, Rocket, Ticket, Webhook } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
-import { BADGES, pluginBadge } from './pluginUi';
+import { BADGES, CATEGORY_LABELS, pluginBadge } from './pluginUi';
+import discordMark from './marks/discord.png';
+import jiraMark from './marks/jira.png';
+import linearMark from './marks/linear.png';
+
+const PROVIDER_MARKS = new Map([
+  ['discord', discordMark], ['jira', jiraMark], ['linear', linearMark],
+]);
 
 const CATEGORY_ICONS = {
   messaging: MessageSquare, 'issue-tracking': Ticket, observability: Activity,
   deployment: Rocket, context: BookOpen, other: Puzzle,
 } as const;
 
-/** ProPR draws the icon from the plugin's category; no plugin-supplied image or markup is rendered. */
-export function PluginIcon({ category }: { category?: PluginManifestView['category'] }) {
-  const Icon = (category && CATEGORY_ICONS[category]) || Puzzle;
+/** Render only ProPR-bundled provider images; never load manifest image markup or URLs. */
+export function PluginMark({ id }: { id: string }) {
+  const logo = PROVIDER_MARKS.get(id);
+  const Fallback = id === 'webhooks' ? Webhook : Puzzle;
   return (
-    <span aria-hidden="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-teal-700">
-      <Icon className="h-5 w-5" />
+    <span aria-hidden="true" data-testid="plugin-mark" data-brand={logo ? id : undefined}
+      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600">
+      {logo ? <img src={logo} alt="" width={24} height={24} className="h-6 w-6 object-contain" />
+        : <Fallback className="h-5 w-5" />}
+    </span>
+  );
+}
+
+export function PluginCategory({ category }: { category: PluginManifestView['category'] }) {
+  const Icon = CATEGORY_ICONS[category];
+  return (
+    <span data-testid="plugin-category" className="inline-flex max-w-full items-center gap-1.5 text-xs text-slate-600">
+      <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+      <span>{CATEGORY_LABELS[category]}</span>
     </span>
   );
 }
