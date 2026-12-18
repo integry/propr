@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from '@propr/shared';
-import { db } from '../../db/connection.js';
+import type { Knex } from 'knex';
 import logger from '../../utils/logger.js';
 import type { AgentRunSpec } from './types.js';
 
@@ -24,13 +24,14 @@ export function dockerClaudeConnectorBlock(spec: AgentRunSpec | undefined, args:
 /** One policy receipt per physical launch after a provider initialization record.
  * Never copy the provider's raw record or enumerate the account's connectors.
  */
-export function claudeConnectorReporter(taskId: string | undefined, configured: boolean, database = db) {
+export function claudeConnectorReporter(taskId: string | undefined, configured: boolean, database?: Knex) {
     let written: Promise<void> | undefined;
     async function record(id: string): Promise<void> {
         try {
+            const connection = database ?? (await import('../../db/connection.js')).db;
             // One statement copies the latest non-terminal state without racing a
             // concurrent settlement between reading history and inserting the receipt.
-            await database.raw(`INSERT INTO task_history (task_id, state, timestamp, reason, metadata)
+            await connection.raw(`INSERT INTO task_history (task_id, state, timestamp, reason, metadata)
                 SELECT task_id, state, ?, ?, ? FROM (
                     SELECT h.task_id, h.state FROM task_history h JOIN tasks t ON t.task_id = h.task_id
                     WHERE h.task_id = ? ORDER BY h.timestamp DESC, h.history_id DESC LIMIT 1
