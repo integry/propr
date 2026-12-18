@@ -355,8 +355,7 @@ test('narrative route returns idle prose and validates the repository filter', a
 test('disabled narrative short-circuits data reads and model resolution', async () => {
   const routes = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
     db: (() => { throw new Error('Must not query'); }) as unknown as Knex,
-    redisClient: {} as never, taskQueue: {} as never,
-    narrativeAvailable: true,
+    redisClient: {} as never, taskQueue: {} as never, narrativeAvailable: true,
     isSummaryEnabled: async () => false,
     narrativeModel: async () => { assert.fail('Must not resolve model'); },
   });
@@ -372,11 +371,7 @@ test('narrative route degrades a live-detail projection failure to lifecycle pro
   });
   let prompt = '';
   const route = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
-    db: database,
-    redisClient: {} as never,
-    taskQueue: {} as never,
-    now: () => NOW,
-    narrativeAvailable: true,
+    db: database, redisClient: {} as never, taskQueue: {} as never, now: () => NOW, narrativeAvailable: true,
     liveDetails: async () => { throw new Error('Stream unavailable'); },
     narrativeModel: async () => ({
       id: 'configured',

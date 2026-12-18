@@ -10,11 +10,9 @@ import { SUMMARY_COALESCE_MS } from './Dashboard/useDashboardSummary';
 import {
   getDashboardNarrative, getDashboardNarrativeStatus, getDashboardActive, getDashboardAttention, getDashboardOutcomes, getDashboardStats,
 } from '../api/dashboardApi';
-// The envelope these frames imitate is the one `activityEvents` declares:
-// `entityId` and a resolved `terminal`, which is what the server publishes.
-import type { ActivityChange, ActivityDomain, ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
+import type { ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
 import {
-  activeItem, activeResponse, attentionItem, attentionResponse, outcomeItem, outcomesResponse, statsResponse,
+  activeItem, activeResponse, activity, attentionItem, attentionResponse, outcomeItem, outcomesResponse, statsResponse,
 } from './Dashboard.fixtures';
 
 vi.mock('../api/usageTipsApi', () => ({ getUsageTips: vi.fn(async () => ({ enabled: true, tips: [] })), dismissUsageTip: vi.fn(), USAGE_TIPS_SETTINGS_CHANGED: 'tips-settings-changed' }));
@@ -37,14 +35,6 @@ vi.mock('../contexts/useSocket', () => ({
     },
   }),
 }));
-
-/** One pushed activity frame, in the envelope the server publishes. */
-const activity = (domain: ActivityDomain, change: ActivityChange, overrides: Partial<ActivityUpdatePayload> = {}): ActivityUpdatePayload => ({
-  eventType: 'activity:update', domain, change, entityId: 'task-1', repository: 'acme/app',
-  terminal: change === 'completed' || change === 'failed' || change === 'cancelled',
-  occurredAt: new Date().toISOString(),
-  ...overrides,
-});
 
 /** Delivers one frame in its own flush, so only coalescing can collapse a burst. */
 async function push(payload: ActivityUpdatePayload): Promise<void> {
