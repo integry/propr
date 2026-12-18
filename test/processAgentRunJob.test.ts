@@ -4,7 +4,7 @@ import path from 'node:path';
 import { after, describe, mock, test } from 'node:test';
 import fs from 'fs-extra';
 import type { Job } from 'bullmq';
-import { DOT_AUTOMATION_REFUSAL, MAX_AUTOMATION_PREVIOUS_REPORTS, type AutomationRunState } from '@propr/shared';
+import { AUTOMATION_AUTONOMY_MODES, DOT_AUTOMATION_REFUSAL, MAX_AUTOMATION_PREVIOUS_REPORTS, type AutomationRunState } from '@propr/shared';
 import type { AgentRunJobData, AgentTaskOptions, StoredAgentDefinition, StoredAgentRun } from '@propr/core';
 import { UsageLimitError } from '../packages/core/src/claude/claudeHelpers.ts';
 import { hashAgentReport } from '../packages/core/src/services/agents/agentRunNovelty.ts';
@@ -1335,28 +1335,42 @@ describe('per-agent capacity', () => {
     assert.equal(h.executeTask.mock.callCount(), 1);
   });
 
-  test('a stale definition accepted by config validation but resolved to Dot by the live registry fails before any receipt or checkout', async () => {
-    const { AgentRegistry } = await import('@propr/core');
-    const h = harness();
-    const getAccess = mock.fn(h.deps.getGitHubAccess!);
-    const capacity = mock.fn(async () => undefined);
-    const stub = mock.method(AgentRegistry, 'getInstance', () => ({
-      ensureInitialized: async () => {},
-      getAgentByAlias: (alias: string) => alias === 'claude' ? { config: { type: 'dot' }, executeTask: h.executeTask } : undefined,
-    } as unknown as ReturnType<typeof AgentRegistry.getInstance>));
-    try {
-      const { resolveAgent: _unused, ...deps } = h.deps; // Keep the real worker resolver.
-      const outcome = await createAgentRunProcessor({ ...deps, getGitHubAccess: getAccess, checkAgentCapacity: capacity })(job);
-      assert.equal(outcome.status, 'failed');
-      assert.equal(h.run().failureReason, DOT_AUTOMATION_REFUSAL);
-      assert.deepEqual(h.transitions.map(item => item.to), ['failed']);
-      assert.deepEqual(h.stateCalls, []);
-      assert.equal(getAccess.mock.callCount(), 0);
-      assert.equal(capacity.mock.callCount(), 0);
-      assert.equal(h.prepareWorkspace.mock.callCount(), 0);
-      assert.equal(h.executeTask.mock.callCount(), 0);
-    } finally { stub.mock.restore(); }
-  });
+  for (const autonomyMode of AUTOMATION_AUTONOMY_MODES) {
+    for (const route of ['explicit', 'default'] as const) {
+      test(`Dot refuses an automation ${autonomyMode} on the ${route} route without fallback or side effects`, async () => {
+        const { AgentRegistry } = await import('@propr/core');
+        const h = harness({ run: storedRun({
+          autonomyMode, definitionSnapshot: definition({
+            autonomyMode,
+            agentAlias: route === 'explicit' ? 'dot' : null,
+            modelName: route === 'explicit' ? 'dot-gpt-6.3-astra' : null,
+          }),
+        }) });
+        const getAccess = mock.fn(h.deps.getGitHubAccess!);
+        const capacity = mock.fn(async () => undefined);
+        const dot = { config: { type: 'dot', alias: 'dot', defaultModel: 'dot-gpt-6.3-astra' }, executeTask: h.executeTask };
+        const local = { config: { type: 'claude', alias: 'claude', defaultModel: 'opus' }, executeTask: h.executeTask };
+        const stub = mock.method(AgentRegistry, 'getInstance', () => ({
+          ensureInitialized: async () => {},
+          getDefaultAgent: () => dot,
+          getAgentByAlias: (alias: string) => alias === 'dot' ? dot : local,
+        } as unknown as ReturnType<typeof AgentRegistry.getInstance>));
+        try {
+          const { resolveAgent: _unused, ...deps } = h.deps; // Keep the real worker resolver.
+          const outcome = await createAgentRunProcessor({ ...deps, getGitHubAccess: getAccess, checkAgentCapacity: capacity })(job);
+          assert.equal(outcome.status, 'failed');
+          assert.equal(h.run().failureReason, DOT_AUTOMATION_REFUSAL);
+          assert.deepEqual(h.transitions.map(item => item.to), ['failed']);
+          assert.deepEqual(h.stateCalls, []);
+          assert.deepEqual(h.enqueuedActions, []);
+          assert.equal(getAccess.mock.callCount(), 0);
+          assert.equal(capacity.mock.callCount(), 0);
+          assert.equal(h.prepareWorkspace.mock.callCount(), 0);
+          assert.equal(h.executeTask.mock.callCount(), 0);
+        } finally { stub.mock.restore(); }
+      });
+    }
+  }
 
   test('a pool edited after resolver preflight is refused by real capacity routing before any receipt', async () => {
     const { AgentRegistry, SyntheticAgent, SyntheticRoutingService } = await import('@propr/core');
