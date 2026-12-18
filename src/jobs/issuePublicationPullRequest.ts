@@ -14,15 +14,27 @@ export class IssuePublicationWithdrawal extends Error {
     }
 }
 
-export function selectPublicationPullRequest(saved: IssuePublicationCheckpoint, pull: Pull): Pull {
-    const exact = (pr: Pull) => Number.isSafeInteger(pr.number) && pr.number > 0
-        && pr.head?.ref === saved.branch && pr.head.sha === saved.commit.commitHash
-        && pr.head.repo?.full_name.toLowerCase() === saved.repository.toLowerCase()
-        && pr.base?.ref === saved.baseBranch && pr.base.repo?.full_name.toLowerCase() === saved.repository.toLowerCase()
-        && pr.body?.includes(saved.request.marker);
-    if (!exact(pull)) throw new Error('Pending publication no longer matches the original pull request and commit');
+export class BoundPublicationScopeMismatch extends Error {
+    constructor() { super('Pending publication returned a pull request outside its bound scope'); }
+}
+
+function matchesPublicationScope(saved: IssuePublicationCheckpoint, pull: Pull): boolean {
+    const repository = saved.repository.toLowerCase();
+    return Number.isSafeInteger(pull.number) && pull.number > 0
+        && pull.head?.ref === saved.branch && pull.head.repo?.full_name.toLowerCase() === repository
+        && pull.base?.ref === saved.baseBranch && pull.base.repo?.full_name.toLowerCase() === repository;
+}
+
+function requireOpenPublicationPullRequest(pull: Pull): Pull {
     if (pull.state !== 'open') throw new IssuePublicationWithdrawal({ status: 'cancelled', reason: 'cancelled_pr_closed' });
     return pull;
+}
+
+export function selectPublicationPullRequest(saved: IssuePublicationCheckpoint, pull: Pull): Pull {
+    if (!matchesPublicationScope(saved, pull) || pull.head.sha !== saved.commit.commitHash || !pull.body?.includes(saved.request.marker)) {
+        throw new Error('Pending publication no longer matches the original pull request and commit');
+    }
+    return requireOpenPublicationPullRequest(pull);
 }
 
 export async function lookupPendingPullRequest(
@@ -55,8 +67,12 @@ export async function replayPendingPullRequest(
         const { data } = await octokit.request<{ data: Pull }>('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             ...target, pull_number: saved.pullRequestNumber,
         });
-        if (data.number !== saved.pullRequestNumber) throw new Error('Pending publication returned a different pull request number');
-        return selectPublicationPullRequest(saved, data);
+        // The worker already verified the creation receipt. A follow-up commit
+        // or a PR-body edit does not invalidate its bound identity.
+        if (data.number !== saved.pullRequestNumber || !matchesPublicationScope(saved, data)) {
+            throw new BoundPublicationScopeMismatch();
+        }
+        return requireOpenPublicationPullRequest(data);
     }
     const existing = await lookupPendingPullRequest(octokit, saved, target);
     if (existing) return existing;

@@ -15,22 +15,26 @@ import { issuePullRequestLabels, pullRequestLabelNames } from './pullRequestProc
 import { releasedTriggerLabels } from './issueJobCompletionLabels.js';
 
 import { IssuePublicationRetryRequired, persistIssuePublication } from './issuePublicationCheckpoint.js';
-import { IssuePublicationWithdrawal, replayPendingPullRequest } from './issuePublicationPullRequest.js';
+import { BoundPublicationScopeMismatch, IssuePublicationWithdrawal, replayPendingPullRequest } from './issuePublicationPullRequest.js';
 
 export { replayPendingPullRequest } from './issuePublicationPullRequest.js';
 
 type GitHub = { request: <T = unknown>(route: string, args: Record<string, unknown>) => Promise<T> };
+const BOUND_PUBLICATION_RECHECK_DELAY_MS = 60_000;
+const MAX_BOUND_VERIFICATION_FAILURES = 3;
+
 const isAbsent = (error: unknown) => (error as { status?: number } | null)?.status === 404;
 
 export async function deferIssuePublication(
     job: Job<IssueJobData>, ctx: JobContext, saved: IssuePublicationCheckpoint,
+    reason?: 'publication_verification_pending',
 ): Promise<JobResult> {
     const retryAt = Math.max(saved.retryAt, Date.now() + 1_000);
     const payload = { ...job.data, issuePublication: { ...saved, retryAt } };
     if (ctx.lifecycle) {
         // This transaction requires a verified runtime stop, fences the
         // old claim, and publishes only a single delayed continuation.
-        await ctx.lifecycle.waitForRateLimit(payload, retryAt);
+        await ctx.lifecycle.waitForRateLimit(payload, retryAt, reason);
     } else {
         await job.updateData(payload);
         await job.moveToDelayed(retryAt, job.token);
@@ -39,7 +43,7 @@ export async function deferIssuePublication(
         const task = await ctx.stateManager.getTaskState(ctx.taskId);
         if (task && activePublicationState(task.state)) {
             await ctx.stateManager.updateTaskStateIfCurrent(ctx.taskId, task, TaskStates.POST_PROCESSING, {
-                reason: 'Waiting to finish publishing the pull request',
+                reason: reason ? 'Waiting to verify the published pull request before updating GitHub' : 'Waiting to finish publishing the pull request',
                 historyMetadata: { githubPublicationRetryAt: retryAt, commitHash: saved.commit.commitHash },
             });
         }
@@ -47,7 +51,10 @@ export async function deferIssuePublication(
         ctx.correlatedLogger.warn({ error }, 'Could not record the publication wait in the task timeline');
     }
     if (!ctx.lifecycle) throw new DelayedError();
-    return { status: 'requeued', reason: 'github_publication_rate_limit' };
+    return {
+        status: 'requeued', reason: reason ?? 'github_publication_rate_limit',
+        ...(saved.pullRequestNumber ? { pullRequestNumber: saved.pullRequestNumber, commit: saved.commit.commitHash } : {}),
+    };
 }
 
 function outcomeFor(saved: IssuePublicationCheckpoint): ClaudeCodeResponse {
@@ -79,19 +86,25 @@ function validateCheckpoint(ctx: JobContext, saved: IssuePublicationCheckpoint):
     }
 }
 
-function publishedResult(saved: IssuePublicationCheckpoint, number: number): JobResult {
-    const status = saved.outcome.success && !saved.outcome.terminationReason ? 'complete_with_pr' : 'partial_with_pr';
+function publishedResult(saved: IssuePublicationCheckpoint, number: number, finalizationHeld = false): JobResult {
+    const status = !finalizationHeld && saved.outcome.success && !saved.outcome.terminationReason ? 'complete_with_pr' : 'partial_with_pr';
     return { status, reason: `${status}:${number}`, pullRequestNumber: number, commit: saved.commit.commitHash };
 }
 
 type PublicationHistory = { state: string; prResult?: unknown; terminalReason?: string };
 
+function expectedTerminalStatus(saved: IssuePublicationCheckpoint, finalizationHeld: boolean): string {
+    if (finalizationHeld || saved.outcome.terminationReason) return 'partial_with_pr';
+    return saved.outcome.success ? 'complete_with_pr' : 'claude_processing_failed';
+}
+
 function exactTerminalPublication(state: PublicationHistory, saved: IssuePublicationCheckpoint): JobResult | null {
     if (state.state !== TaskStates.COMPLETED && state.state !== TaskStates.FAILED) return null;
     const receipt = state.prResult as {
-        prCreated?: boolean; prNumber?: number; prUrl?: string; status?: string; commitResult?: { commitHash?: string };
+        prCreated?: boolean; prNumber?: number; prUrl?: string; status?: string; commitResult?: { commitHash?: string }; publicationHold?: string;
     } | undefined;
-    const expectedStatus = saved.outcome.terminationReason ? 'partial_with_pr' : saved.outcome.success ? 'complete_with_pr' : 'claude_processing_failed';
+    const finalizationHeld = Boolean(saved.pullRequestNumber && receipt?.publicationHold);
+    const expectedStatus = expectedTerminalStatus(saved, finalizationHeld);
     const expectedState = expectedStatus === 'claude_processing_failed' ? TaskStates.FAILED : TaskStates.COMPLETED;
     if (state.state !== expectedState || receipt?.status !== expectedStatus || receipt.prCreated !== true
         || receipt.commitResult?.commitHash !== saved.commit.commitHash || !Number.isSafeInteger(receipt.prNumber) || !receipt.prNumber
@@ -99,7 +112,7 @@ function exactTerminalPublication(state: PublicationHistory, saved: IssuePublica
     const url = receipt.prUrl?.toLowerCase();
     const repo = saved.repository.toLowerCase();
     if (url !== `https://github.com/${repo}/pull/${receipt.prNumber}` && url !== `https://api.github.com/repos/${repo}/pulls/${receipt.prNumber}`) return null;
-    return publishedResult(saved, receipt.prNumber);
+    return publishedResult(saved, receipt.prNumber, finalizationHeld);
 }
 
 async function priorTaskPublication(job: Job<IssueJobData>, ctx: JobContext, task: TaskStateData | null, saved: IssuePublicationCheckpoint): Promise<JobResult | null> {
@@ -197,8 +210,8 @@ async function publishAndSettleLabels(
         }),
     });
     progress.published = { success: true, pr: { number: pr.number, url: pr.html_url, title: stripStatusSlot(pr.title) }, updatedLabels: [] };
-    if (!saved.pullRequestNumber) {
-        progress.saved = { ...saved, pullRequestNumber: pr.number };
+    if (!saved.pullRequestNumber || saved.boundVerificationFailures) {
+        progress.saved = { ...saved, pullRequestNumber: pr.number, boundVerificationFailures: undefined };
         // Persist first, so a later cooldown never creates another PR.
         await persistIssuePublication(next => job.updateData({ ...job.data, issuePublication: next }), progress.saved);
     }
@@ -268,6 +281,7 @@ async function settlePublicationFailure(
     if (error instanceof GitHubRateLimitError || error instanceof IssuePublicationRetryRequired) return deferIssuePublication(job, ctx, { ...saved, retryAt: error.retryAt });
     if (error instanceof IssuePublicationWithdrawal) return settlePublicationWithdrawal(execution, progress, error);
     const details = (error as Error).message;
+    if (!published && saved.pullRequestNumber) return settleUnverifiedBoundPublication(execution, progress, saved.pullRequestNumber, error);
     ctx.correlatedLogger.warn({ taskId: ctx.taskId, error: details }, 'Deferred issue publication failed');
     const cooldown = await releaseFailedProcessing(execution);
     if (cooldown instanceof GitHubRateLimitError) return deferIssuePublication(job, ctx, { ...saved, retryAt: cooldown.retryAt });
@@ -278,6 +292,36 @@ async function settlePublicationFailure(
         postProcessingResult: { success: false, pr: null, updatedLabels: [], error: details, failedStep: 'pull_request' },
     });
     return { status: 'publication_failed', reason: 'publication_failed', commit: saved.commit.commitHash };
+}
+
+async function settleUnverifiedBoundPublication(
+    execution: PublicationExecution, progress: PublicationState, prNumber: number, error: unknown,
+): Promise<JobResult> {
+    const { ctx, job } = execution;
+    const { saved } = progress;
+    const stopped = await taskPublicationCancellation(execution);
+    if (stopped) return settlePublicationWithdrawal(execution, progress, stopped);
+    const previous = saved.boundVerificationFailures ?? 0;
+    const failures = Number.isSafeInteger(previous) && previous >= 0 ? previous + 1 : MAX_BOUND_VERIFICATION_FAILURES;
+    const scopeChanged = error instanceof BoundPublicationScopeMismatch;
+    if (!scopeChanged && failures < MAX_BOUND_VERIFICATION_FAILURES) {
+        ctx.correlatedLogger.warn({ taskId: ctx.taskId, prNumber, failures }, 'Could not verify the published pull request; retrying cleanup');
+        return deferIssuePublication(job, ctx, {
+            ...saved, boundVerificationFailures: failures, retryAt: Date.now() + BOUND_PUBLICATION_RECHECK_DELAY_MS * failures,
+        }, 'publication_verification_pending');
+    }
+    const detail = scopeChanged ? 'its current repository, branches or PR number did not match' : 'GitHub could not verify it after three attempts';
+    const publicationHold = `PR #${prNumber} was published, but ProPR could not finish updating the GitHub labels because ${detail}. Check the PR and issue labels in GitHub.`;
+    await markTaskComplete({
+        ...ctx, dispatchManaged: !!ctx.lifecycle, currentIssueLabels: [], claudeResult: outcomeFor(saved),
+        commitResult: saved.commit, postProcessingResult: {
+            success: true, updatedLabels: [], publicationHold,
+            pr: { number: prNumber, url: `https://github.com/${saved.repository}/pull/${prNumber}`, title: stripStatusSlot(saved.request.title) },
+        },
+    });
+    const after = await taskPublicationCancellation(execution);
+    if (after) return settlePublicationWithdrawal(execution, progress, after);
+    return publishedResult(saved, prNumber, true);
 }
 
 async function taskPublicationCancellation({ ctx }: PublicationExecution): Promise<IssuePublicationWithdrawal | undefined> {

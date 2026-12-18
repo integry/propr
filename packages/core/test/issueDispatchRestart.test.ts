@@ -125,7 +125,7 @@ test('a stopped implementation with an exact publication checkpoint is redriven 
     const raw = {
         repoOwner: 'owner', repoName: 'repo', number: 13,
         issuePublication: { taskId: 'task', repository: 'owner/repo', issueNumber: 13,
-            commit: { commitHash: 'a'.repeat(40) }, pullRequestNumber: 104 },
+            commit: { commitHash: 'a'.repeat(40) }, pullRequestNumber: 104, boundVerificationFailures: 2 },
     };
     assert.ok(await dispatch.recordExecutionStart(owner, true));
     assert.ok(await dispatch.saveRuntimePayload(owner, raw));

@@ -59,6 +59,8 @@ export interface IssuePublicationCheckpoint {
     retryAt: number;
     /** A GitHub-confirmed PR; once bound, never create a second PR. */
     pullRequestNumber?: number;
+    /** Consecutive bound-receipt verification failures, persisted across workers. */
+    boundVerificationFailures?: number;
 }
 
 export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {

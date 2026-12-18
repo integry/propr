@@ -57,6 +57,8 @@ export interface PostProcessingResult {
     failedStep?: PostProcessingStep;
     /** A checkpointed attempt was reconciled already; never adopt or retarget by branch alone. */
     noUncheckedPrRecovery?: boolean;
+    /** The PR landed, but ProPR could not safely finish its GitHub updates. */
+    publicationHold?: string;
 }
 
 type Octokit = {

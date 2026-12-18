@@ -62,6 +62,7 @@ function fixture() {
     let stop = false;
     let stopAfterLabels = false;
     let failFinalRead = false;
+    let boundReadError: Error | undefined;
     let useLocalRetry = false;
     let refuseReceipt = false;
     let refuseProgress = false;
@@ -74,6 +75,7 @@ function fixture() {
     let lostResponse = false;
     const retryAt = Date.now() + 90_000;
     const requested: string[] = [];
+    const handoffReasons: Array<string | undefined> = [];
     const completed = mock.fn(async () => undefined);
     const request = async (route: string, args: Record<string, unknown>) => {
         requested.push(route);
@@ -83,7 +85,10 @@ function fixture() {
                 if (failFinalRead && !labels.has('AI')) throw new Error('injected final transport read failure');
                 return { data: { state: closeSource ? 'closed' : 'open', labels: [...labels].map(name => ({ name })) } };
             case 'GET /repos/{owner}/{repo}/pulls': return { data: found ? [found] : [] };
-            case 'GET /repos/{owner}/{repo}/pulls/{pull_number}': return { data: found };
+            case 'GET /repos/{owner}/{repo}/pulls/{pull_number}':
+                assert.equal(args.pull_number, 41);
+                if (boundReadError) throw boundReadError;
+                return { data: found };
             case 'GET /repos/{owner}/{repo}/git/ref/{ref}': return { data: { object: { sha: branchSha } } };
             case 'POST /repos/{owner}/{repo}/pulls':
                 if (limitCreate) throw new GitHubRateLimitError(retryAt);
@@ -126,7 +131,7 @@ function fixture() {
         },
         lifecycle: {
             startWork: () => { agentCalls++; assert.fail('must not launch the agent'); },
-            waitForRateLimit: async (next: object, when: number) => { snapshots.push(next); if (useLocalRetry) assert.ok(when >= Date.now() + 55_000); else assert.equal(when, retryAt); },
+            waitForRateLimit: async (next: object, when: number, reason?: string) => { handoffReasons.push(reason); snapshots.push(next); if (useLocalRetry) assert.ok(when >= Date.now() + 55_000); else assert.equal(when, retryAt); },
         },
     };
     const api = { request: request as never };
@@ -137,10 +142,11 @@ function fixture() {
             : !source.data.labels.some(label => label.name === 'AI' || label.name === 'AI-done') ? { status: 'cancelled', reason: 'cancelled_label_removed' } : null,
     );
     return {
-        run, api, labels, requested, retryAt, counts: () => ({ creates, agentCalls }),
+        run, api, labels, requested, retryAt, handoffReasons, counts: () => ({ creates, agentCalls }),
         limitCreate: (value: boolean) => { limitCreate = value; }, limitLabel: (value: boolean) => { limitLabel = value; },
         changeBranch: (sha: string) => { branchSha = sha; }, setPull: (pull: typeof validPull) => { found = pull; },
         closeIssue: () => { closeSource = true; }, stopTask: () => { stop = true; }, dropReply: () => { lostResponse = true; },
+        failBoundRead: (error?: Error) => { useLocalRetry = true; boundReadError = error; },
         failReadAfterSettle: () => { failFinalRead = true; },
         missProgress: () => { refuseProgress = true; },
         missReceipt: () => { useLocalRetry = true; refuseReceipt = true; },
@@ -178,6 +184,130 @@ test('PR confirmed before a second cooldown is reused rather than being opened a
     f.limitLabel(false);
     assert.equal((await f.run(retry)).status, 'complete_with_pr');
     assert.deepEqual(f.counts(), { creates: 1, agentCalls: 0 });
+});
+
+test('a bound PR remains the published result after its head advances and its body marker is removed', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.limitLabel(true);
+    assert.equal((await f.run()).status, 'requeued');
+    const pending = (snapshots.at(-1) as { issuePublication: IssuePublicationCheckpoint }).issuePublication;
+    assert.equal(pending.pullRequestNumber, 41);
+    f.limitLabel(false);
+    f.changeBranch('b'.repeat(40));
+    f.setPull({ ...validPull, head: { ...validPull.head, sha: 'b'.repeat(40) }, body: 'Edited PR description' });
+    f.requested.length = 0;
+    assert.deepEqual(await f.run(pending), {
+        status: 'complete_with_pr', reason: 'complete_with_pr:41', pullRequestNumber: 41, commit: saved.commit.commitHash,
+    });
+    assert.ok(!f.requested.includes('GET /repos/{owner}/{repo}/pulls') && !f.requested.includes('GET /repos/{owner}/{repo}/git/ref/{ref}'));
+    assert.deepEqual(f.counts(), { creates: 1, agentCalls: 0 });
+    assert.deepEqual([...f.labels], ['AI-done']);
+});
+
+test('a failed bound PR read defers its receipt and never touches labels before verification', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.setPull(validPull);
+    f.failBoundRead(Object.assign(new Error('temporary GitHub read failure'), { status: 503 }));
+    const completionCount = markTaskComplete.mock.callCount();
+    const held = await f.run({ ...saved, pullRequestNumber: 41 });
+    assert.equal(held.status, 'requeued');
+    assert.equal(held.reason, 'publication_verification_pending');
+    assert.equal(held.pullRequestNumber, 41);
+    assert.deepEqual(f.handoffReasons, ['publication_verification_pending']);
+    assert.equal(markTaskComplete.mock.callCount(), completionCount);
+    assert.deepEqual([...f.labels], ['AI', 'AI-processing']);
+    assert.ok(!f.requested.some(route => /^(?:POST|PATCH|DELETE)/.test(route)));
+    const pending = (snapshots.at(-1) as { issuePublication: IssuePublicationCheckpoint }).issuePublication;
+    assert.equal(pending.pullRequestNumber, 41);
+    f.failBoundRead();
+    assert.equal((await f.run(pending)).reason, 'complete_with_pr:41');
+    assert.deepEqual(f.counts(), { creates: 0, agentCalls: 0 });
+});
+
+test('a permanent bound PR mismatch finalizes the original receipt once without touching GitHub', async () => {
+    const pending = { ...saved, pullRequestNumber: 41 };
+    const mismatches = [
+        { ...validPull, number: 42 },
+        { ...validPull, head: { ...validPull.head, ref: 'other' } },
+        { ...validPull, head: { ...validPull.head, repo: { full_name: 'owner/fork' } } },
+        { ...validPull, base: { ...validPull.base, ref: 'other' } },
+        { ...validPull, base: { ...validPull.base, repo: { full_name: 'owner/other' } } },
+    ];
+    for (const mismatch of mismatches) {
+        const f = fixture();
+        f.setPull(mismatch);
+        assert.equal((await f.run(pending)).reason, 'partial_with_pr:41');
+        assert.deepEqual(f.handoffReasons, []);
+        assert.ok(!f.requested.some(route => /^(?:POST|PATCH|DELETE)/.test(route)));
+        const last = markTaskComplete.mock.calls.at(-1)?.arguments[0] as { postProcessingResult: { pr: { number: number }; publicationHold: string } };
+        assert.equal(last.postProcessingResult.pr.number, 41);
+        assert.match(last.postProcessingResult.publicationHold, /Check the PR and issue labels/);
+    }
+});
+
+test('closing the exact bound PR still withdraws with its recorded receipt, even after edits', async () => {
+    const f = fixture();
+    f.setPull({ ...validPull, head: { ...validPull.head, sha: 'b'.repeat(40) }, body: 'Edited PR description', state: 'closed' });
+    assert.deepEqual(await f.run({ ...saved, pullRequestNumber: 41 }), {
+        status: 'cancelled', reason: 'cancelled_pr_closed', pullRequestNumber: 41, commit: saved.commit.commitHash,
+    });
+    assert.deepEqual(f.counts(), { creates: 0, agentCalls: 0 });
+});
+
+test('transient bound verification has a finite budget carried only in the persisted receipt', async () => {
+    let pending: IssuePublicationCheckpoint & { pullRequestNumber: number } = { ...saved, pullRequestNumber: 41 };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        const f = fixture(); // A new worker has no local retry counter.
+        f.failBoundRead(Object.assign(new Error('GitHub returned an ambiguous 404'), { status: 404 }));
+        const result = await f.run(pending);
+        assert.equal(result.pullRequestNumber, 41);
+        assert.ok(!f.requested.some(route => /^(?:POST|PATCH|DELETE)/.test(route)));
+        if (attempt === 3) {
+            assert.equal(result.reason, 'partial_with_pr:41');
+            assert.deepEqual(f.handoffReasons, []);
+            break;
+        }
+        assert.equal(result.reason, 'publication_verification_pending');
+        assert.deepEqual(f.handoffReasons, ['publication_verification_pending']);
+        pending = (snapshots.at(-1) as { issuePublication: typeof pending }).issuePublication;
+        assert.equal(pending.pullRequestNumber, 41);
+        assert.equal(pending.boundVerificationFailures, attempt);
+    }
+});
+
+test('verified bound identity clears a retry counter before handing off later label cooldown', async () => {
+    const f = fixture();
+    f.setPull(validPull);
+    f.limitLabel(true);
+    assert.equal((await f.run({ ...saved, pullRequestNumber: 41, boundVerificationFailures: 2 })).reason, 'github_publication_rate_limit');
+    const pending = (snapshots.at(-1) as { issuePublication: IssuePublicationCheckpoint }).issuePublication;
+    assert.equal(pending.pullRequestNumber, 41);
+    assert.equal(pending.boundVerificationFailures, undefined);
+});
+
+test('a local partial-publication terminal receipt remains authoritative after restart', async () => {
+    const f = fixture();
+    f.terminal(null);
+    terminalHistory = { state: 'completed', metadata: JSON.stringify({ prResult: {
+        status: 'partial_with_pr', prCreated: true, prNumber: 41, prUrl: validPull.html_url, commitResult: saved.commit,
+        publicationHold: 'PR #41 was published; check the PR and issue labels.',
+    } }) };
+    assert.equal((await f.run({ ...saved, pullRequestNumber: 41 })).reason, 'partial_with_pr:41');
+    assert.deepEqual(f.requested, []);
+});
+
+test('an already-recorded Stop takes precedence over any bound verification and preserves the PR', async () => {
+    const f = fixture();
+    f.stopTask();
+    const completionCount = markTaskComplete.mock.callCount();
+    assert.deepEqual(await f.run({ ...saved, pullRequestNumber: 41, boundVerificationFailures: 2 }), {
+        status: 'cancelled', reason: 'cancelled_by_user', pullRequestNumber: 41, commit: saved.commit.commitHash,
+    });
+    assert.deepEqual(f.requested, []);
+    assert.deepEqual(f.handoffReasons, []);
+    assert.equal(markTaskComplete.mock.callCount(), completionCount);
 });
 
 test('ambiguous successful POST reconciles the exact marked PR', async () => {
