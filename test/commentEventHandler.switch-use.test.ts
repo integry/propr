@@ -1,6 +1,7 @@
 import { test, mock, describe, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
 import { createHash } from 'node:crypto';
+import type { CollectAutomaticCiReport } from '../packages/core/src/webhook/automaticCiCooldownIngress.js';
 import type { IssueCommentEvent, Label } from '@octokit/webhooks-types';
 import { UnrecoverableError } from 'bullmq';
 import { createWebhookIssueCommentCreatedEvent, createWebhookPRReviewCommentCreatedEvent, createMockLabel } from './testHelpers.js';
@@ -369,6 +370,83 @@ describe('commentEventHandler — automatic CI follow-up marker', () => {
 
         assert.strictEqual(mockQueueAdd.mock.callCount(), 0);
         assert.deepStrictEqual(disposition, { status: 'ignored', reason: 'filtered_author' });
+    });
+});
+
+describe('commentEventHandler — guarded automatic CI intake', () => {
+    const head = 'a'.repeat(40);
+    function report() {
+        const receipt = '<!-- propr:ci-failure-followup key="' + 'e'.repeat(64) + '" -->';
+        const headMarker = '<!-- propr:ci-failure-head sha="' + head + '" -->';
+        const event = createPRCommentEvent([
+            'CI failed: fixtures', '', 'Please investigate and fix this CI failure.', '', 'Synthetic failure.', '', receipt, headMarker,
+        ].join('\n'));
+        event.comment.user.login = 'propr-dev[bot]';
+        event.comment.user.type = 'Bot';
+        return event;
+    }
+
+    beforeEach(() => {
+        mockQueueAdd.mock.resetCalls();
+        mockActiveJobs = [];
+        mockWaitingJobs = [];
+        mockDelayedJobs = [];
+        mockFilterCommentByAuthor.mock.mockImplementation(() => ({ shouldFilter: true }));
+        mockCheckCommentTrigger.mock.mockImplementation(() => ({ isTriggered: false }));
+        mockOctokit.request.mock.mockImplementation(async () => ({
+            data: { head: { ref: 'feature-branch' }, labels: [{ name: 'llm-sonnet' }, { name: 'level-high' }] },
+        }));
+    });
+
+    test('an authorized exact report goes to the collector without touching ordinary queue or pending comments', async () => {
+        const collectAutomaticCiReport = mock.fn<CollectAutomaticCiReport>(async () => true);
+        const config = createTestConfig({ collectAutomaticCiReport });
+        const event = report();
+        const result = await processCommentEvent(event, 'issue_comment', 'corr-ci-spool', config);
+
+        assert.equal(result.status, 'accepted');
+        assert.equal(collectAutomaticCiReport.mock.callCount(), 1);
+        const input = collectAutomaticCiReport.mock.calls[0].arguments[0];
+        assert.equal(input.evidence.origin, 'propr-app');
+        if (input.evidence.origin === 'propr-app') assert.equal(input.evidence.headSha, head);
+        assert.equal(input.route.branchName, 'feature-branch');
+        assert.equal(input.route.llm, 'sonnet');
+        assert.equal(input.route.reasoningLevel, 'high');
+        assert.equal(config.redisClient.rpush.mock.callCount(), 0);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        assert.deepEqual(result.billing, { seatConsumed: false });
+    });
+
+    test('if no eligible collector owns the report, ordinary intake preserves only compact trusted provenance', async () => {
+        const collectAutomaticCiReport = mock.fn<CollectAutomaticCiReport>(async () => false);
+        const config = createTestConfig({ collectAutomaticCiReport });
+        const result = await processCommentEvent(report(), 'issue_comment', 'corr-ci-ordinary', config);
+
+        assert.equal(result.status, 'accepted');
+        assert.equal(collectAutomaticCiReport.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        const job = mockQueueAdd.mock.calls[0].arguments[1] as {
+            comments: Array<{ body: string; agentAdmissionParentProof?: string; automaticCiReport?: { headSha: string } }>;
+        };
+        assert.equal(job.comments[0].automaticCiReport?.headSha, head);
+        assert.equal(job.comments[0].agentAdmissionParentProof, undefined);
+        assert.doesNotMatch(job.comments[0].body, /<!-- propr:ci-failure-/);
+    });
+
+    test('an unrelated bot and a real manual review never use the automatic collector', async () => {
+        const collectAutomaticCiReport = mock.fn<CollectAutomaticCiReport>(async () => true);
+        const config = createTestConfig({ collectAutomaticCiReport });
+        const unrelated = report();
+        unrelated.comment.user.login = 'unrelated-app[bot]';
+        const refusal = await processCommentEvent(unrelated, 'issue_comment', 'corr-ci-unrelated', config);
+        assert.deepEqual(refusal, { status: 'ignored', reason: 'filtered_author' });
+
+        mockFilterCommentByAuthor.mock.mockImplementation(() => ({ shouldFilter: false }));
+        const review = await processCommentEvent(createPRCommentEvent('/review sonnet'), 'issue_comment', 'corr-ci-manual-review', config);
+        assert.equal(review.status, 'accepted');
+        assert.equal(collectAutomaticCiReport.mock.callCount(), 0);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.equal((mockQueueAdd.mock.calls[0].arguments[1] as { commandMode: string }).commandMode, 'review');
     });
 });
 
