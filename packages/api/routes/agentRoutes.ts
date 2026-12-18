@@ -20,7 +20,7 @@ import {
   type AgentRegistry,
   SyntheticAgent,
 } from '@propr/core';
-import { AGENT_DEFAULTS, isManagedAgentConfigPath } from '@propr/shared';
+import { AGENT_DEFAULTS, DOT_PLAYGROUND_REFUSAL, isManagedAgentConfigPath } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
 import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
@@ -190,9 +190,20 @@ async function executeChatQuery(
     };
   }
 
+  if (agent.config.type === 'dot') {
+    return {
+      agentId: requestedAgentId,
+      ...(query.syntheticConfigId ? { syntheticConfigId: query.syntheticConfigId } : {}),
+      agentAlias: agent.config.alias,
+      model: canonicalChatModel(agent, query.model),
+      error: DOT_PLAYGROUND_REFUSAL,
+      durationMs: 0,
+    };
+  }
+
   const start = Date.now();
   const routingSession = agent instanceof SyntheticAgent
-    ? agent.beginRoutingSession(query.model)
+    ? agent.beginRoutingSession(query.model, 'playground')
     : undefined;
 
   try {
@@ -253,7 +264,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
   const router = Router();
   const checkAgentHealth = createAgentHealthCheck({
     loadAgents,
-    readDotSetup: () => readDotSetupChecklist(redis),
+    readDotSetup: includePending => readDotSetupChecklist(redis, { includePending }),
     imageExists: agentDockerImageExists,
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
@@ -269,6 +280,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
+      if (result.dotPendingWork) res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch {
       res.status(500).json({ error: 'Could not check agent health' });

@@ -3,7 +3,7 @@ import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
 import type { AgentRunComputeUsage } from './runtime/computeUsage.js';
-import type { AgentType as SharedAgentType, DotPlanOutputPayload, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
+import type { AgentType as SharedAgentType, DotPlanOutputPayload, DotReviewExecution, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
 import type { DotPlanInput } from '../services/taskPlanning/dotPlanWorkspace.js';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 
@@ -107,6 +107,8 @@ export interface AgentTaskOptions {
     dotMergeCarrier?: DotMergeCarrier;
     /** Worker-generated plan scratch inputs. Only the Dot adapter consumes this; not a tool/issue argument. */
     dotPlanInput?: DotPlanInput;
+    /** Server-authorized by effective image preview settings for issue and follow-up implementation only. */
+    dotPreviewImageAllowed?: boolean;
     /**
      * Resolve instance extension library items for this run at launch: items
      * that apply automatically (when `autoApply`) plus the explicitly added
@@ -334,6 +336,8 @@ export interface AnalysisResult {
     sessionId?: string;
     /** Effective reasoning level passed to the agent runtime, when configured. */
     reasoningLevel?: ReasoningLevel;
+    /** Present on a successful Dot PR review, empty if the worker reported no actual settings. */
+    dotReviewExecution?: DotReviewExecution;
     /** Optional error message if failed */
     error?: string;
 }
@@ -346,6 +350,8 @@ export interface AnalyzeOptions {
     taskNumber?: number;
     /** The GitHub PR number when this call is part of a PR follow-up. */
     prNumber?: number;
+    /** Internal owner fence for a Dot review; never serialized to the worker. */
+    dotReviewOwner?: { key: string; isCurrent(): Promise<boolean> };
     /** Type of execution for container naming (e.g., 'plan-generation', 'context-analysis') */
     executionType?: string;
     /** Correlation ID for log tracking */

@@ -10,7 +10,8 @@ import logger from '../utils/logger.js';
 import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { computeContentHash, generateAgentBundleImageTag, getAgentCliVersionMatrix } from '../agents/version/versionService.js';
 import { effectiveAgentBaseImage } from '../agents/managedAgentPin.js';
-import { hasDotWorkerRepository, projectStockDotAgent, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './stockDotAgent.js';
+import { projectStockDotAgent, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './stockDotAgent.js';
+import { hasActiveDotOAuthRegistration } from '../agents/dot/dotOAuthRegistration.js';
 import { readDotWorkerConfig, type DotWorkerConfig } from '../agents/dot/dotWorkerConfig.js';
 import type { RepoToMonitor } from './configManager.js';
 import { migrateAgentConfig } from './configManagerAgentMigrations.js';
@@ -68,15 +69,17 @@ export function getDefaultConfigPath(agentType: AgentConfig['type']): string {
  * Loads agent configurations from the database.
  * Returns an empty array if no agents are configured.
  */
-export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConfig[]> {
+export async function loadAgents(options?: ConfigReadOptions & { requireDotRegistrationRead?: boolean }): Promise<AgentConfig[]> {
     const agents = await getConfig<AgentConfig[]>('agents', [], options);
     logger.info({ agentCount: agents.length }, 'Successfully loaded agents configuration');
+    if (agents.some(agent => agent.type === 'dot')) return agents;
     const workers = readDotWorkerConfig();
-    if (workers.length === 0 || agents.some(agent => agent.type === 'dot')) return agents;
+    const oauthRegistered = await hasActiveDotOAuthRegistration(undefined, { strict: options?.requireDotRegistrationRead });
+    if (workers.length === 0 && !oauthRegistered) return agents;
     const repos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
-    if (!Array.isArray(repos) || !hasDotWorkerRepository(repos, workers)) return agents;
+    if (!Array.isArray(repos)) return agents;
     const stockDefaults = await getConfig<unknown>(STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY, null, options);
-    return projectStockDotAgent(agents, repos, workers, stockDefaults);
+    return projectStockDotAgent(agents, repos, workers, { storedDefaults: stockDefaults, oauthRegistered });
 }
 
 export type DotWorkerSetupStatus = 'configured' | 'worker_not_configured' | 'repository_not_configured' | 'unavailable';
@@ -106,7 +109,10 @@ export async function getDotWorkerSetupStatus(): Promise<DotWorkerSetupStatus> {
 
 /** Instance readiness needs a worker authorized for at least one monitored repository. */
 export async function hasConfiguredDotWorkerRepository(): Promise<boolean> {
-    return await getDotWorkerSetupStatus() === 'configured';
+    if (await getDotWorkerSetupStatus() === 'configured') return true;
+    if (!await hasActiveDotOAuthRegistration()) return false;
+    const repos = await getConfigStrict<RepoToMonitor[]>('repos_to_monitor', []).catch(() => []);
+    return Array.isArray(repos) && repos.some(repo => repo?.enabled === true && typeof repo.name === 'string');
 }
 
 /**

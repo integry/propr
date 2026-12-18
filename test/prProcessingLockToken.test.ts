@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import Redis from 'ioredis-mock';
 import {
-    acquireCurrentPRProcessingLock, createPRProcessingLockToken, persistPRProcessingLockToken,
+    acquireCurrentPRProcessingLock, createPRProcessingLockToken, isCurrentPRProcessingLock, persistPRProcessingLockToken,
     releasePRProcessingLock, renewPRProcessingLock, startPRProcessingLockHeartbeat,
 } from '../src/jobs/prProcessingLock.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -86,4 +86,37 @@ test('heartbeat stop is idempotent and drains an awaited renewal', async () => {
     await stop();
     await delay(5);
     assert.equal(renewals, 1);
+});
+
+
+test('Dot review ownership is affirmed only by the live exact processing lock', async () => {
+    const attempt = new AbortController();
+    const lease = { lockKey: 'lock:pr:acme:web:3', lockToken: 'one-owner-token', signal: attempt.signal };
+    assert.equal(await isCurrentPRProcessingLock({ get: async key => {
+        assert.equal(key, lease.lockKey);
+        return lease.lockToken;
+    } }, lease), true);
+    assert.equal(await isCurrentPRProcessingLock({ get: async () => 'successor-token' }, lease), false);
+    assert.equal(await isCurrentPRProcessingLock({ get: async () => null }, lease), false);
+    assert.equal(await isCurrentPRProcessingLock({ get: async () => { throw new Error('Redis unavailable'); } }, lease), false);
+    const stillReading = isCurrentPRProcessingLock({ get: async () => {
+        attempt.abort();
+        return lease.lockToken;
+    } }, lease);
+    assert.equal(await stillReading, false, 'even a same-token reply cannot affirm a stopped attempt');
+});
+
+test('an unanswered Dot review ownership lookup times out and an eventual old reply cannot affirm it', async () => {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    const lease = { lockKey: 'lock:pr:acme:web:4', lockToken: 'slow-owner-token', signal: new AbortController().signal };
+    const checked = isCurrentPRProcessingLock({ get: () => promise }, lease);
+    // Production uses an unref'ed deadline; this referenced guard lets an isolated suite wait for it.
+    const guard = new AbortController();
+    try {
+        assert.equal(await Promise.race([checked, delay(5_000, 'test deadline', { signal: guard.signal })]), false);
+    } finally {
+        guard.abort();
+    }
+    resolve(lease.lockToken);
+    assert.equal(await checked, false);
 });

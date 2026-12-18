@@ -1,3 +1,4 @@
+import { assertDotReviewCanPublish, dotReviewCanPublish, dotReviewOptions, isStoppedDotReview, type DotReviewRun } from './dotReviewOwnership.js';
 import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import type { EpicCoverage } from './epicCoverageGit.js';
 import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
@@ -63,6 +64,7 @@ export interface RunReviewsContext {
     repoName: string;
     taskId: string;
     taskUrl: string;
+    dotReviewRun?: DotReviewRun;
     reviewedHead?: string;
     reviewedRepository?: { repoOwner: string; repoName: string };
     combinedCommentBody: string;
@@ -206,10 +208,6 @@ async function analyzeAsAssigned({ assignment, registry, agent }: { assignment: 
     return assignment.routingSession ? assignment.routingSession.analyze(prompt, options) : agent.analyze(prompt, options);
 }
 
-function isStoppedDotReview(agent: Agent, error: unknown): boolean {
-    return agent.config.type === 'dot' && (error as Error).name === 'ExecutionAbortedError';
-}
-
 function propagatePinnedReviewError(assignment: ReviewAssignment, error: unknown) {
     if ((error as Error).name === 'UnavailableUltrafixPin' || (assignment.pin && (error as Error).name === 'UsageLimitError')) throw error;
 }
@@ -306,6 +304,7 @@ export async function runSingleReview(
             executionType: 'pr-review',
             repositoryRevision: ctx.reviewedHead,
             responseFormat: 'text',
+            ...dotReviewOptions(ctx.dotReviewRun, assignment),
             reasoningLevel: ctx.reasoningLevel,
             timeoutMs: REVIEW_TIMEOUT_MS,
             // The scout's sandbox: a read-only mount and read-only repository tools only.
@@ -327,6 +326,7 @@ export async function runSingleReview(
 
         const costUsd = await calculateReviewCost(analysisResult, analysisResult.modelUsed || model, correlatedLogger);
         const { coverage, remaining, truncated, isPartial } = assessOmissions(promptResult, ctx.subReviewCoverage);
+        await assertDotReviewCanPublish(ctx.dotReviewRun);
         const { reviewCommentBody, findingCount, suggestionCount } = await buildReviewCommentWithReservedRecordRanges(
             assignment, analysisResult, taskUrl, {
                 reviewedHead: ctx.reviewedHead, taskId,
@@ -349,6 +349,7 @@ export async function runSingleReview(
         const body = rewriteWorkspaceLinks(reviewCommentBody, {
             ...(ctx.reviewedRepository ?? { repoOwner, repoName }), headSha: ctx.reviewedHead,
         });
+        await assertDotReviewCanPublish(ctx.dotReviewRun);
         const reviewComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner: repoOwner, repo: repoName, issue_number: pullRequestNumber, body,
         });
@@ -358,7 +359,7 @@ export async function runSingleReview(
     } catch (reviewError) {
         propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;
-        if (isStoppedDotReview(agent, reviewError)) {
+        if (await isStoppedDotReview(agent.config.type, reviewError, ctx.dotReviewRun)) {
             return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, error: errorMsg };
         }
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
@@ -468,6 +469,7 @@ export async function runReviewRoutingOutcomes(
     let nextFindingNumber = startNumbers.firstFindingNumber;
     let nextSuggestionNumber = startNumbers.firstSuggestionNumber;
     for (const outcome of routingOutcomes) {
+        if (!await dotReviewCanPublish(reviewCtx.dotReviewRun)) break;
         if (outcome.status === 'failed') {
             reviewResults.push(outcome.result);
             continue;

@@ -585,6 +585,8 @@ Post:
 
 In both cases ProPR then scans the tree to confirm no conflict markers remain before pushing. If markers remain, the task fails and the broken merge stays unpushed.
 
+On an explicitly Dot-labeled PR, a manual `/merge` uses that Dot account rather than the instance default. Dot can resolve bounded text conflicts on the original same-repository branch. If the selected account or PR changes while queued, request a new `/merge`. Use a local agent when a clean merge requires agent verification or a conflict is not supported by Dot. Automatic conflict resolution still uses the instance default.
+
 ProPR posts a status comment on the PR when the merge starts and updates it with the result.
 
 Use `/merge` before final review when the base branch has moved or the PR has conflicts.

@@ -10,7 +10,7 @@ import type { RouteMethod } from '../routeRegistry.js';
  * - `public`: no credentials; discovery, pairing bootstrap and login flows.
  * - `instanceToken`: possession of the desktop instance token being acted on.
  * - `mcp`: an MCP OAuth access token; the tool decides the required scope.
- * - `dotWorker`: a dedicated registered Dot worker bearer, distinct from MCP OAuth.
+ * - `dotWorker`: a dedicated Dot worker OAuth access token or legacy registered worker bearer, never an ordinary MCP token.
  * - `webhook`: a GitHub webhook signature (`X-Hub-Signature-256`).
  * - `browserSession`: a browser session cookie only (HTML consent pages).
  * - `fleetSecret`: the hosted Fleet control secret (`x-propr-fleet-secret`).

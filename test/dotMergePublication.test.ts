@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { closeConnection, performConflictResolution, pushPinnedMergeHead } from '@propr/core';
+import { applyDotMergeResolutions } from '../packages/core/src/agents/dot/dotMergeApply.js';
+import { bindDotMergeCarrier, captureDotMergeSnapshot, type DotMergeSnapshot } from '../packages/core/src/agents/dot/dotMergeSnapshot.js';
 import { DotMergePublicationRefusedError, PullRequestPublication } from '../src/jobs/prPublication.js';
 
 after(closeConnection);
@@ -61,6 +63,58 @@ test('Dot can only publish a two-parent fast-forward at the exact untouched remo
         commitMessage: 'not committed', push: async () => assert.fail('publisher must not run'),
     });
     assert.deepEqual(rejected, { status: 'head_moved', previousHeadSha: mergeHead, expectedHeadSha: expectedRemoteHead });
+});
+
+test('a Dot text conflict resolves and publishes only to the pinned PR branch', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dot-merge-workflow-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const repo = join(dir, 'repo');
+    const remote = join(dir, 'remote');
+    const path = 'example.txt';
+    mkdirSync(repo); mkdirSync(remote);
+    git(remote, 'init', '--bare', '-b', 'main');
+    git(repo, 'init', '-b', 'main');
+    git(repo, 'remote', 'add', 'origin', remote);
+    git(repo, 'config', 'user.name', 'Fixture');
+    git(repo, 'config', 'user.email', 'fixture@example.com');
+    const commit = (text: string) => {
+        writeFileSync(join(repo, path), text);
+        git(repo, 'add', '--', path);
+        git(repo, 'commit', '-m', text.trim());
+        return git(repo, 'rev-parse', 'HEAD');
+    };
+    commit('Original title\n');
+    git(repo, 'branch', 'feature');
+    const baseCommit = commit('Main title\n');
+    git(repo, 'switch', 'feature');
+    const previousHeadSha = commit('Feature title\n');
+    git(repo, 'push', 'origin', 'main', 'feature');
+
+    let snapshot: DotMergeSnapshot | undefined;
+    const outcome = await performConflictResolution({
+        worktreePath: repo, expectedHeadSha: previousHeadSha, baseBranch: 'main', branchName: 'feature',
+        onMerged: context => { snapshot = captureDotMergeSnapshot(context); },
+        resolveConflicts: async context => {
+            assert.ok(snapshot);
+            assert.deepEqual(context.conflictedFiles, [path]);
+            const carrier = bindDotMergeCarrier(context.worktreePath, snapshot);
+            assert.equal(carrier.snapshot.files[0]?.ours, 'Feature title\n');
+            assert.equal(carrier.snapshot.files[0]?.theirs, 'Main title\n');
+            return applyDotMergeResolutions(context.worktreePath, carrier, {
+                snapshotId: snapshot.snapshotId, files: [{ path, text: 'Main title with feature\n' }],
+            });
+        },
+        commitMessage: 'Combine titles',
+        push: async ({ worktreePath, branchName, headSha }) => pushPinnedMergeHead(worktreePath, branchName, {
+            expectedRemoteHead: previousHeadSha, mergeHead: headSha,
+        }),
+    });
+    assert.equal(outcome.status, 'resolved');
+    assert.equal(git(remote, 'rev-parse', 'main'), baseCommit);
+    const published = git(remote, 'rev-parse', 'feature');
+    assert.deepEqual(git(remote, 'rev-list', '--parents', '-1', 'feature').split(' '), [published, previousHeadSha, baseCommit]);
+    assert.equal(git(remote, 'show', `feature:${path}`), 'Main title with feature');
+    assert.equal(git(repo, 'ls-files', '-u'), '');
 });
 
 test('a same-repository continuation target cannot launder a fork source into Dot eligibility', async () => {

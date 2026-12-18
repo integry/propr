@@ -96,12 +96,12 @@ test('preferences never turn saved identity into trusted stock or create reposit
     const previous = projectStockDotAgent([], repos, workers);
     const stock = { ...previous[0], dotSubagentDefaults: defaults };
     assert.deepEqual(planStockDotAgentSave([stock], previous), { agents: [], stockDefaults: defaults });
-    const projectedAfterSave = projectStockDotAgent([], repos, workers, defaults);
+    const projectedAfterSave = projectStockDotAgent([], repos, workers, { storedDefaults: defaults });
     assert.ok(projectedAfterSave.every(isProjectedStockDotAgent));
     assert.deepEqual(projectedAfterSave[0].dotSubagentDefaults, defaults);
-    assert.deepEqual(projectStockDotAgent([], [], workers, defaults), []);
-    assert.deepEqual(projectStockDotAgent([], repos, [], defaults), []);
-    assert.ok(!('dotSubagentDefaults' in projectStockDotAgent([], repos, workers, { model: 'sk-invalid' })[0]));
+    assert.deepEqual(projectStockDotAgent([], [], workers, { storedDefaults: defaults }), []);
+    assert.deepEqual(projectStockDotAgent([], repos, [], { storedDefaults: defaults }), []);
+    assert.ok(!('dotSubagentDefaults' in projectStockDotAgent([], repos, workers, { storedDefaults: { model: 'sk-invalid' } })[0]));
     assert.deepEqual(planStockDotAgentSave([stock], [stock]), { agents: [stock] });
     const disabled = { ...stock, enabled: false };
     assert.deepEqual(planStockDotAgentSave([disabled], previous), { agents: [disabled], stockDefaults: null });
@@ -109,4 +109,13 @@ test('preferences never turn saved identity into trusted stock or create reposit
     const stillReferenced = { ...collided[1], dotSubagentDefaults: defaults };
     assert.deepEqual(planStockDotAgentSave([stillReferenced], collided, alias => alias === 'dot-2'),
         { agents: [stillReferenced], stockDefaults: null });
+});
+
+test('verified OAuth registration can expose stock Dot only for enabled monitored repos without replacing a local choice', () => {
+    const local = agent({ alias: 'my-local-agent' });
+    const withOAuth = { oauthRegistered: true };
+    const [existing, dot] = projectStockDotAgent([local], [{ name: 'Acme/Monitored', enabled: true }], [], withOAuth);
+    assert.equal(existing, local);
+    assert.equal(dot.type, 'dot');
+    assert.deepEqual(projectStockDotAgent([local], [{ name: 'Acme/Disabled', enabled: false }], [], withOAuth), [local]);
 });

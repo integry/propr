@@ -2,6 +2,7 @@ import { LogIn, type LucideIcon } from 'lucide-react';
 import type { AgentConfig } from '../../api/proprApi';
 import AgentHealthFeedback from './AgentHealthFeedback';
 import { AgentHealthAction, AgentHealthNotice } from './AgentHealthNotice';
+import { DotPendingWork } from './DotPendingWork';
 import { DotSetupGuide } from './DotSetupGuide';
 import type { AgentHealthState } from './useAgentHealth';
 
@@ -19,7 +20,10 @@ function DotCardHealth({ agent, health, onLogin, onRecheck, readOnly }: CardHeal
   if (!agent.enabled) return null;
   return (
     <>
-      <div className="mt-2 min-w-0"><DotSetupGuide health={health} onRecheck={onRecheck} readOnly={readOnly} /></div>
+      <div className="mt-2 min-w-0 space-y-1">
+        <DotSetupGuide health={health} onRecheck={onRecheck} readOnly={readOnly} />
+        {!readOnly && <DotPendingWork health={health} onRecheck={onRecheck} />}
+      </div>
       {health?.status === 'error' && health.errorCode !== 'runtime_unavailable' &&
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} readOnly={readOnly} />}
     </>

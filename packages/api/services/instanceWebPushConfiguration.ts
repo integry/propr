@@ -3,22 +3,14 @@ import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync,
   mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   validVapidSubject, validateWebPushConfiguration, webPushConfigurationFromEnvironment,
   type ValidatedWebPushConfiguration,
 } from './webPushConfiguration.js';
 
-// The existing SQLite data mount is durable in native, launcher and Compose runs.
-// Do not import the DB connection: resolving paths must not open/migrate a database.
-export function instanceDataDirectory(environment: NodeJS.ProcessEnv, feature: string): string {
-  if (environment.DB_FILENAME === ':memory:' || environment.DB_FILENAME?.startsWith('file:')) {
-    throw new Error(`${feature} requires a durable data directory`);
-  }
-  return environment.DB_FILENAME
-    ? dirname(resolve(environment.DB_FILENAME))
-    : environment.DATA_DIR ?? join(process.cwd(), 'data');
-}
+import { instanceDataDirectory } from '@propr/core/mcp';
+export { instanceDataDirectory };
 
 export function instanceWebPushDirectory(environment: NodeJS.ProcessEnv): string {
   return join(instanceDataDirectory(environment, 'Web Push'), 'web-push');

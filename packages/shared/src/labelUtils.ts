@@ -42,8 +42,9 @@ export function buildDynamicLlmLabel(agentKey: string, modelId: string): string 
 /**
  * Builds the long GitHub label for a model as exposed by a configured agent.
  * Static catalog labels retain their short model suffix while replacing the
- * built-in agent type with the configured alias. Dynamic labels are rebuilt so
- * their length and hash account for the alias as well.
+ * built-in agent type with the configured alias. Custom Dot aliases use an
+ * explicit account/model pin instead of claiming another account's bare alias.
+ * Dynamic labels are rebuilt so their length and hash account for the alias.
  */
 export function buildAgentModelLlmLabel(
     agentType: string,
@@ -51,6 +52,10 @@ export function buildAgentModelLlmLabel(
     model: { id: string; githubLabel: string }
 ): string {
     const effectiveAlias = agentAlias || agentType;
+    if (agentType === 'dot' && effectiveAlias.toLowerCase() !== 'dot') {
+        return buildDynamicLlmLabel(effectiveAlias, model.id);
+    }
+
     const dynamicPrefix = `llm-${agentType}~`;
     if (model.githubLabel.startsWith(dynamicPrefix)) {
         return buildDynamicLlmLabel(effectiveAlias, model.id);

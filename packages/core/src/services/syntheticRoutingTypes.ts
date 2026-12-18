@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import type { SyntheticAgentConfig, SyntheticUsageLimits } from '@propr/shared';
+import { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, type SyntheticAgentConfig, type SyntheticUsageLimits } from '@propr/shared';
 import type { Agent } from '../agents/types.js';
 
 export interface SyntheticUsageSnapshot {
@@ -45,6 +45,15 @@ export interface SyntheticPhysicalSelection {
   synthetic: boolean;
 }
 
+export type RestrictedDotInvocation = 'automation' | 'playground';
+
+export class UnsupportedDotInvocationError extends Error {
+  constructor(invocation: RestrictedDotInvocation) {
+    super(invocation === 'automation' ? DOT_AUTOMATION_REFUSAL : DOT_PLAYGROUND_REFUSAL);
+    this.name = 'UnsupportedDotInvocationError';
+  }
+}
+
 export interface BeginSyntheticRoutingOptions {
   requestedAgentAlias: string;
   requestedModel?: string;
@@ -55,6 +64,8 @@ export interface BeginSyntheticRoutingOptions {
   callId?: string;
   /** Reject physical agents that cannot satisfy call-specific runtime constraints. */
   physicalAgentEligibility?: (agent: Agent) => boolean;
+  /** Refuse the entire route, not merely the Dot member, for these invocation types. */
+  rejectDotFor?: RestrictedDotInvocation;
   /**
    * A member chosen by an earlier capacity pre-check (possibly before a job
    * deferral). The first selection reuses it without advancing the round-robin

@@ -102,6 +102,7 @@ export type { PlanIssueDefaultSelection } from './config/planIssueDefaultSelecti
 export { getPlanIssueDefaultSelection } from './config/planIssueDefaultSelection.js';
 export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection.js';
 export { resolveConfiguredModel } from './config/configuredModel.js';
+export { resolveManualDotMergeRoute, revalidateManualDotMergeRoute, type ManualDotMergeRoute, type ManualDotMergeSelection } from './config/manualDotMergeRoute.js';
 export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
 export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, GROK_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
@@ -232,6 +233,7 @@ export {
     evaluateOpenPullRequests,
     getMergeConflictSweepIntervalMs,
     isProprManagedPullRequest,
+    normalizeLabelNames,
     maybeQueueConflictResolution,
     pollMergeability,
     sweepConflictedPullRequests,
@@ -546,8 +548,9 @@ export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetectio
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
-export { DotCheckoutStore } from './agents/dot/DotCheckoutStore.js';
-export { makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
+export { DotCheckoutStore, type DotCheckoutPin } from './agents/dot/DotCheckoutStore.js';
+export { DotCheckoutTreePolicyError, makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
+export { DOT_CHECKOUT_TEXT_LIMITS, listDotCheckoutTextFiles, readDotCheckoutTextFile } from './agents/dot/dotCheckoutText.js';
 export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
@@ -690,6 +693,7 @@ export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNe
 export { getConfigWithClient, saveConfig } from './config/configStore.js';
 export { getDotWorkerSetupSnapshot, getDotWorkerSetupStatus, hasConfiguredDotWorkerRepository, type DotWorkerSetupStatus, type EligibleDotWorker } from './config/configManagerAgents.js';
 export { isStockDotAgent, omitUnmodifiedStockDotAgent, planStockDotAgentSave, STOCK_DOT_AGENT_ID, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './config/stockDotAgent.js';
+export { activeDotOAuthRegistrationIds, activeDotOAuthRegistrations, canAuthorizeDotWorker, matchesDotOAuthRegistration, reserveDotOAuthRegistration, type ActiveDotOAuthRegistration } from './agents/dot/dotOAuthRegistration.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
 export { resolveVibeExecutionConfigPath } from './config/agentConfigPaths.js';

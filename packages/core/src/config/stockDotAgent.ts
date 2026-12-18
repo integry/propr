@@ -74,10 +74,11 @@ export function projectStockDotAgent(
     agents: AgentConfig[],
     repositories: readonly { name: string; enabled: boolean }[],
     workers: readonly DotWorkerConfig[] = readDotWorkerConfig(),
-    storedDefaults?: unknown,
+    { storedDefaults, oauthRegistered = false }: { storedDefaults?: unknown; oauthRegistered?: boolean } = {},
 ): AgentConfig[] {
-    if (agents.some(agent => agent.type === 'dot' || agent.id === STOCK_DOT_AGENT_ID)
-        || !hasDotWorkerRepository(repositories, workers)) return agents;
+    const eligible = hasDotWorkerRepository(repositories, workers)
+        || (oauthRegistered && repositories.some(repo => repo?.enabled === true && typeof repo.name === 'string'));
+    if (agents.some(agent => agent.type === 'dot' || agent.id === STOCK_DOT_AGENT_ID) || !eligible) return agents;
     const stock: AgentConfig = {
         id: STOCK_DOT_AGENT_ID, type: 'dot', alias: stockAlias(agents), enabled: true, configPath: '', dockerImage: '',
         supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID,

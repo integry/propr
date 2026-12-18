@@ -5,24 +5,34 @@ import { InvalidGrantError, InvalidTokenError, InvalidRequestError, InvalidScope
 import type { Response, RequestHandler } from 'express';
 import type { Knex } from 'knex';
 import type { GitHubUser } from '../authTypes.js';
-import { MCP_SCOPES, McpError, type McpConfig, type McpScope } from './config.js';
+import { DOT_OAUTH_REGISTRATION_KIND } from '@propr/shared';
+import { DOT_WORKER_SCOPE, MCP_SCOPES, McpError, type McpConfig, type McpScope, type DotWorkerScope } from './config.js';
 import { McpStore, digest, secret } from './store.js';
 import { createClientsStore } from './clients.js';
 
-export interface McpGrant {
+type OAuthScope = McpScope | DotWorkerScope;
+
+export interface WorkerOAuthProfile<S extends OAuthScope> {
+  scope: S;
+  enabled: () => boolean;
+  current: (database: Knex) => Promise<boolean>;
+  canAuthorize: (ownerId: string, database: Knex) => Promise<boolean>;
+}
+
+export interface McpGrant<S extends OAuthScope = McpScope> {
   id: string; ownerId: string; clientId: string; clientName: string;
-  instanceId: string; resource: string; scopes: McpScope[]; repositories: string[];
+  instanceId: string; resource: string; scopes: S[]; repositories: string[];
   createdAt: number; expiresAt: number; revoked: boolean; membershipSource: string;
 }
 interface Code { grantId: string; clientId: string; challenge: string; redirect: string; resource: string }
-interface Token { grantId: string; clientId: string; expiresAt: number; used?: boolean }
+interface Token { grantId: string; clientId: string; expiresAt: number; used?: boolean; workerGeneration?: string }
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 export interface PendingAuthorization {
   client: OAuthClientInformationFull;
   params: Omit<AuthorizationParams, 'resource'> & { resource: string };
 }
 
-export class McpOAuthProvider implements OAuthServerProvider {
+export class McpOAuthProvider<S extends OAuthScope = McpScope> implements OAuthServerProvider {
   // Validate PKCE inside the same transaction that consumes the code. The SDK
   // passes the verifier through when this flag is set; validation is never skipped.
   readonly skipLocalPkceValidation = true;
@@ -30,10 +40,19 @@ export class McpOAuthProvider implements OAuthServerProvider {
   // The ceiling is read through a callback so an admin change applies to live
   // grants and refreshes without restarting the process.
   constructor(readonly store: McpStore, readonly config: McpConfig,
-    private readonly scopeCeiling: () => McpScope[] | undefined = () => config.scopeCeiling) { this.clientsStore = createClientsStore(store); }
+    private readonly scopeCeiling: () => McpScope[] | undefined = () => config.scopeCeiling,
+    private readonly worker?: WorkerOAuthProfile<S>) { this.clientsStore = createClientsStore(store); }
+
+  private requiredScope(): string { return this.worker?.scope ?? 'read'; }
+  private scopesValid(requested: unknown): requested is S[] {
+    const known: readonly string[] = this.worker ? [this.worker.scope] : MCP_SCOPES;
+    return Array.isArray(requested) && requested.length <= known.length && requested.includes(this.requiredScope())
+      && requested.every(scope => typeof scope === 'string' && known.includes(scope));
+  }
 
   /** Scopes this instance permits. 'read' is always grantable; no ceiling means every scope. */
   allowedScopes(): Set<string> {
+    if (this.worker) return new Set(this.worker.enabled() ? [this.worker.scope] : []);
     const ceiling = this.scopeCeiling();
     return new Set<string>(ceiling ? [...ceiling, 'read'] : MCP_SCOPES);
   }
@@ -42,8 +61,9 @@ export class McpOAuthProvider implements OAuthServerProvider {
     if (!client.redirect_uris.includes(params.redirectUri)) throw new InvalidRequestError('Exact registered redirect_uri required');
     if (params.resource?.href !== this.config.resource) throw new InvalidRequestError('resource must match this MCP endpoint');
     if (!/^[A-Za-z0-9_-]{43}$/.test(params.codeChallenge)) throw new InvalidRequestError('A valid S256 PKCE challenge is required');
-    const scopes = params.scopes?.length ? params.scopes : ['read'];
-    if (!Array.isArray(scopes) || !scopes.includes('read') || scopes.length > MCP_SCOPES.length || scopes.some(scope => typeof scope !== 'string' || !MCP_SCOPES.includes(scope as McpScope))) throw new InvalidScopeError('Unknown scope');
+    const scopes = params.scopes?.length ? params.scopes : [this.requiredScope()];
+    if (!this.scopesValid(scopes)) throw new InvalidScopeError('Unknown scope for this resource');
+    if (this.worker && (!this.worker.enabled() || !await this.worker.current(this.store.db))) throw new InvalidScopeError('Instance policy disables Dot worker authorization');
     // Requests above the ceiling are narrowed rather than rejected, so a client
     // asking for more than this instance permits still gets a usable grant.
     const allowed = this.allowedScopes();
@@ -56,23 +76,30 @@ export class McpOAuthProvider implements OAuthServerProvider {
   async approve(pendingId: string, user: GitHubUser, repositories: string[], { membershipSource, selectedScopes }: { membershipSource: string; selectedScopes?: unknown }): Promise<string> {
     return this.store.db.transaction(async tx => {
       const pending = await this.store.take<PendingAuthorization>('pending', digest(pendingId), tx);
-      if (!pending || !user.accessToken || !/^\d+$/.test(user.id)) throw new InvalidGrantError('Authorization expired or GitHub credential unavailable');
+      if (!pending || pending.params.resource !== this.config.resource || !user.accessToken || !/^\d+$/.test(user.id)) {
+        throw new InvalidGrantError('Authorization expired or GitHub credential unavailable');
+      }
       const scopes = selectedScopes === undefined ? pending.params.scopes : selectedScopes;
       const allowed = this.allowedScopes();
-      if (!Array.isArray(scopes) || !scopes.length || scopes.length > MCP_SCOPES.length || !scopes.includes('read')
-        || scopes.some(scope => typeof scope !== 'string' || !pending.params.scopes?.includes(scope) || !allowed.has(scope))) {
-        throw new InvalidScopeError('Select read and only permissions originally requested by the app and permitted by this instance');
+      if (!this.scopesValid(scopes) || scopes.some(scope => !pending.params.scopes?.includes(scope) || !allowed.has(scope))) {
+        throw new InvalidScopeError('Select only the permissions requested for this resource and permitted by this instance');
       }
-      const grant: McpGrant = {
+      const grant: McpGrant<S> = {
         id: randomUUID(), ownerId: user.id, clientId: pending.client.client_id,
         clientName: pending.client.client_name || pending.client.client_id,
         instanceId: this.config.instanceId, resource: this.config.resource,
-        scopes: [...new Set(scopes)] as McpScope[], repositories,
+        scopes: [...new Set(scopes)], repositories: this.worker ? [] : repositories,
         createdAt: Date.now(), expiresAt: Date.now() + 30 * 86400_000, revoked: false, membershipSource,
       };
       const code = secret();
+      if (this.worker) {
+        if (!await this.worker.current(tx) || !await this.worker.canAuthorize(grant.ownerId, tx)) {
+          throw new InvalidGrantError('Only a saved instance administrator may authorize a Dot worker under the current MCP policy');
+        }
+      } else {
+        await this.store.put('credential', user.id, user, { database: tx });
+      }
       await this.store.put('grant', grant.id, grant, { database: tx });
-      await this.store.put('credential', user.id, user, { database: tx });
       await this.store.put('code', digest(code), {
         grantId: grant.id, clientId: grant.clientId, challenge: pending.params.codeChallenge,
         redirect: pending.params.redirectUri, resource: grant.resource,
@@ -96,6 +123,7 @@ export class McpOAuthProvider implements OAuthServerProvider {
     credential: GitHubUser; clientId: string; clientName: string; scopes: McpScope[]; repositories: string[];
     membershipSource: string; ttlMs: number; database?: Knex;
   }): Promise<{ grant: McpGrant; accessToken: string }> {
+    if (this.worker) throw new InvalidGrantError('Dot workers require explicit browser approval');
     if (!credential.accessToken || !/^\d+$/.test(credential.id)) throw new InvalidGrantError('GitHub credential unavailable');
     const allowed = this.allowedScopes();
     const permitted = [...new Set<McpScope>(['read', ...scopes])].filter(scope => allowed.has(scope));
@@ -109,7 +137,7 @@ export class McpOAuthProvider implements OAuthServerProvider {
       await this.store.put('grant', grant.id, grant, { database: tx });
       // Never replace a credential a browser consent or refresh already stored.
       if (!await this.store.get('credential', credential.id, tx)) await this.store.put('credential', credential.id, credential, { database: tx });
-      return { grant, accessToken: await this.putAccessToken(grant, tx, permitted, grant.expiresAt) };
+      return { grant, accessToken: await this.putAccessToken(grant, tx, permitted, { expiresAt: grant.expiresAt }) };
     });
   }
 
@@ -128,54 +156,98 @@ export class McpOAuthProvider implements OAuthServerProvider {
         || !verifier || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)
         || createHash('sha256').update(verifier).digest('base64url') !== record.challenge) throw new InvalidGrantError('Invalid code, PKCE, redirect or resource');
       if (!await this.store.take('code', digest(code), tx)) throw new InvalidGrantError('Code already consumed');
-      return this.issue(await this.grant(record.grantId, tx), tx);
+      const grant = await this.grant(record.grantId, tx);
+      return this.issue(grant, tx);
     });
   }
 
-  async grant(id: string, tx: Knex = this.store.db): Promise<McpGrant> {
-    const grant = await this.store.get<McpGrant>('grant', id, tx);
+  async grant(id: string, tx: Knex = this.store.db): Promise<McpGrant<S>> {
+    const grant = await this.store.get<McpGrant<S>>('grant', id, tx);
     if (!grant || grant.revoked || grant.expiresAt <= Date.now() || grant.instanceId !== this.config.instanceId || grant.resource !== this.config.resource) throw new InvalidTokenError('Grant expired or revoked');
+    if (this.worker && (!this.worker.enabled() || !this.scopesValid(grant.scopes) ||
+      !await this.worker.current(tx) || !await this.worker.canAuthorize(grant.ownerId, tx))) {
+      throw new InvalidTokenError('Dot worker authorization is no longer available');
+    }
     return grant;
   }
 
-  private async putAccessToken(grant: McpGrant, tx: Knex, scopes: McpScope[], expiresAt: number): Promise<string> {
+  private async putAccessToken(grant: McpGrant<OAuthScope>, tx: Knex, scopes: OAuthScope[], {
+    expiresAt, workerGeneration,
+  }: { expiresAt: number; workerGeneration?: string }): Promise<string> {
     const access = `propr_mcp_${secret()}`;
-    await this.store.put('access', digest(access), { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt }, { expiresAt, database: tx });
+    await this.store.put('access', digest(access), { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt, workerGeneration }, { expiresAt, database: tx });
     return access;
   }
 
-  private async issue(grant: McpGrant, tx: Knex, scopes = grant.scopes): Promise<OAuthTokens> {
+  private async issue(grant: McpGrant<S>, tx: Knex.Transaction, scopes = grant.scopes): Promise<OAuthTokens> {
+    let registration: { kind: string; generation: string } | undefined;
+    if (this.worker) {
+      if (!this.scopesValid(scopes)) throw new InvalidScopeError('Dot worker token requires worker scope');
+      const { reserveDotOAuthRegistration } = await import('@propr/core');
+      registration = await reserveDotOAuthRegistration(tx, this.config, grant.id);
+      if (!registration) throw new InvalidGrantError('Dot worker registration is unavailable; review instance policy or revoke an existing connection');
+    }
     const refresh = secret();
-    const access = await this.putAccessToken(grant, tx, scopes, Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000);
+    const access = await this.putAccessToken(grant, tx, scopes, {
+      expiresAt: Date.now() + ACCESS_TOKEN_TTL_SECONDS * 1000, workerGeneration: registration?.generation,
+    });
     // Retain spent refresh tokens until the grant expires, to detect reuse.
-    await this.store.put('refresh', digest(refresh), { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt: grant.expiresAt, used: false }, { expiresAt: grant.expiresAt, database: tx });
+    const refreshId = digest(refresh);
+    await this.store.put('refresh', refreshId, { grantId: grant.id, clientId: grant.clientId, scopes, expiresAt: grant.expiresAt, used: false }, { expiresAt: grant.expiresAt, database: tx });
+    if (registration) {
+      // Consent alone is not a renewable connection. Create/rotate this
+      // linkage only in the same commit that issues the worker credentials.
+      await this.store.put(registration.kind, grant.id, { ownerId: grant.ownerId, refreshId, generation: registration.generation },
+        { database: tx, expiresAt: grant.expiresAt });
+    }
     return { access_token: access, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS, refresh_token: refresh, scope: scopes.join(' ') };
   }
 
   async exchangeRefreshToken(client: OAuthClientInformationFull, refresh: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
     const result = await this.store.db.transaction(async tx => {
-      const token = await this.store.get<Token & { scopes: McpScope[] }>('refresh', digest(refresh), tx);
+      const token = await this.store.get<Token & { scopes: S[] }>('refresh', digest(refresh), tx);
       if (!token || token.clientId !== client.client_id || resource?.href !== this.config.resource) throw new InvalidGrantError('Invalid refresh token or resource');
       const grant = await this.grant(token.grantId, tx);
       if (token.used) {
-        await this.store.put('grant', grant.id, { ...grant, revoked: true }, { database: tx });
+        await this.storeRevocation(grant, tx);
         return null; // Commit revocation before reporting the error.
       }
-      if (scopes !== undefined && (!Array.isArray(scopes) || !scopes.length || !scopes.includes('read') || scopes.length > MCP_SCOPES.length || scopes.some(scope => typeof scope !== 'string' || !token.scopes.includes(scope as McpScope)))) throw new InvalidScopeError('Scope escalation is forbidden');
-      await this.store.put('refresh', digest(refresh), { ...token, used: true }, { expiresAt: token.expiresAt, database: tx });
+      if (scopes !== undefined && (!this.scopesValid(scopes) || scopes.some(scope => !token.scopes.includes(scope)))) throw new InvalidScopeError('Scope escalation is forbidden');
       const allowed = this.allowedScopes();
-      return this.issue(grant, tx, (scopes?.length ? scopes as McpScope[] : token.scopes).filter(scope => allowed.has(scope)));
+      // While holding the write lock, the still-live previous marker can
+      // carry an active worker's admission generation to the successor.
+      const successor = await this.issue(grant, tx, (scopes?.length ? scopes as S[] : token.scopes).filter(scope => allowed.has(scope)));
+      await this.store.put('refresh', digest(refresh), { ...token, used: true }, { expiresAt: token.expiresAt, database: tx });
+      return successor;
     });
     if (!result) throw new InvalidGrantError('Refresh reuse detected; grant revoked');
     return result;
   }
 
-  async verifyAccessToken(token: string) {
-    const record = await this.store.get<Token & { scopes: McpScope[] }>('access', digest(token));
+  async verifyAccessToken(token: string, database: Knex = this.store.db) {
+    if (!this.worker) return this.readAccessToken(token, database);
+    // Use the same durable snapshot for grant, current policy, and renewable
+    // registration. Scoped tool operations already supply their write fence.
+    return database.isTransaction
+      ? this.readAccessToken(token, database as Knex.Transaction)
+      : database.transaction(tx => this.readAccessToken(token, tx));
+  }
+
+  private async readAccessToken(token: string, database: Knex) {
+    const record = await this.store.get<Token & { scopes: S[] }>('access', digest(token), database);
     if (!record || record.expiresAt <= Date.now()) throw new InvalidTokenError('Invalid access token');
-    const grant = await this.grant(record.grantId);
+    const grant = await this.grant(record.grantId, database);
     const allowed = this.allowedScopes();
-    return { token, clientId: grant.clientId, scopes: record.scopes.filter(scope => grant.scopes.includes(scope) && allowed.has(scope)), expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(grant.resource), extra: { grantId: grant.id } };
+    const scopes = record.scopes.filter(scope => grant.scopes.includes(scope) && allowed.has(scope));
+    if (this.worker) {
+      const { matchesDotOAuthRegistration } = await import('@propr/core');
+      if (!this.scopesValid(scopes) || !record.workerGeneration ||
+          !await matchesDotOAuthRegistration(database as Knex.Transaction, this.config, grant.id, record.workerGeneration)) {
+        throw new InvalidTokenError('Dot worker registration is no longer available');
+      }
+    }
+    return { token, clientId: grant.clientId, scopes, expiresAt: Math.floor(record.expiresAt / 1000), resource: new URL(grant.resource),
+      extra: { grantId: grant.id, ...(this.worker && { workerGeneration: record.workerGeneration }) } };
   }
 
   async revokeToken(client: OAuthClientInformationFull, request: { token: string }): Promise<void> {
@@ -190,10 +262,10 @@ export class McpOAuthProvider implements OAuthServerProvider {
    * other complete. Undefined when no row exists, null when the row cannot be
    * decoded.
    */
-  private async readGrantRow(id: string, tx: Knex): Promise<McpGrant | null | undefined> {
+  private async readGrantRow(id: string, tx: Knex): Promise<McpGrant<OAuthScope> | null | undefined> {
     const row = await tx('mcp_records').where({ kind: 'grant', id }).first('value');
     if (!row) return undefined;
-    try { return this.store.unseal<McpGrant>(row.value); } catch { return null; }
+    try { return this.store.unseal<McpGrant<OAuthScope>>(row.value); } catch { return null; }
   }
 
   /**
@@ -212,11 +284,19 @@ export class McpOAuthProvider implements OAuthServerProvider {
     }
   }
 
+  private async storeRevocation(grant: McpGrant<OAuthScope>, tx: Knex): Promise<void> {
+    await this.store.put('grant', grant.id, { ...grant, revoked: true }, { database: tx });
+    if (grant.scopes.includes(DOT_WORKER_SCOPE)) {
+      await tx('mcp_records').where('id', grant.id).andWhere(markers => markers
+        .where('kind', DOT_OAUTH_REGISTRATION_KIND).orWhereRaw('?? GLOB ?', ['kind', `${DOT_OAUTH_REGISTRATION_KIND}:*`])).delete();
+    }
+  }
+
   async revokeGrant(id: string, ownerId?: string, database: Knex = this.store.db): Promise<void> {
     await database.transaction(async tx => {
       // Under the write lock: an admission in flight commits its receipt first or sees the revocation.
       const grant = await this.readGrantRow(id, tx);
-      if (grant && (!ownerId || grant.ownerId === ownerId)) await this.store.put('grant', id, { ...grant, revoked: true }, { database: tx });
+      if (grant && (!ownerId || grant.ownerId === ownerId)) await this.storeRevocation(grant, tx);
     });
   }
 }

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, mock, test } from 'node:test';
 import type { TaskState, TaskStateData, TaskStateExpectation, UpdateMetadata } from '@propr/core';
+import type { DotReviewRun } from '../src/jobs/dotReviewOwnership.js';
 import type { ExecuteReviewParams, ReviewResult } from '../src/jobs/prCommentReviewJob.js';
 import { buildWorkEvidenceMarker } from '../src/shared/workEvidenceMarker.js';
 
@@ -32,6 +33,8 @@ const octokit = {
     },
 };
 let reviewResults: ReviewResult[] = [];
+let dotParticipates = false;
+let metricsRecorded = 0;
 const scoreRows: ReturnType<typeof buildReviewScoreInputs>[] = [];
 const verdicts: ReturnType<typeof buildReviewStatusVerdict>[] = [];
 const continuations: Array<{ currentReviewCommentIds: number[]; currentReviewResultCount: number }> = [];
@@ -43,7 +46,10 @@ await mock.module('@propr/core', { namedExports: { ...core,
     withRetry: async (fn: () => unknown) => fn(),
 } });
 await mock.module('../src/jobs/prReviewRunner.js', { namedExports: {
-    routeReviewAssignments: async () => [], runReviewRoutingOutcomes: async () => reviewResults,
+    routeReviewAssignments: async () => [], runReviewRoutingOutcomes: async (_routes: unknown, context: { dotReviewRun?: DotReviewRun }) => {
+        if (dotParticipates) await context.dotReviewRun?.isCurrent();
+        return reviewResults;
+    },
 } });
 await mock.module('../src/jobs/reviewModelResolution.js', { namedExports: {
     resolveReviewAssignments: async () => reviewResults.map(result => result.assignment), buildReviewPanelOptions: () => undefined,
@@ -58,7 +64,7 @@ await mock.module('../src/jobs/prCommentJobUtils.js', { namedExports: { ...jobUt
 await mock.module('../src/jobs/prCommentAgentUtils.js', { namedExports: { ...agentUtils, generateSummaryTitle: async () => 'Review' } });
 await mock.module('../src/jobs/networkEgress.js', { namedExports: { runWithNetworkPolicy: async (_options: unknown, run: () => unknown) => run() } });
 await mock.module('../src/jobs/repositoryWorkflow.js', { namedExports: { prepareRepositoryWorkflow: async () => undefined } });
-await mock.module('../src/jobs/reviewResultMetrics.js', { namedExports: { recordReviewMetrics: async () => undefined } });
+await mock.module('../src/jobs/reviewResultMetrics.js', { namedExports: { recordReviewMetrics: async () => { metricsRecorded += 1; } } });
 await mock.module('../src/jobs/reviewScorePersistence.js', { namedExports: {
     persistReviewScores: async (...args: Parameters<typeof buildReviewScoreInputs>) => { scoreRows.push(buildReviewScoreInputs(args[0], args[1])); },
 } });
@@ -111,8 +117,18 @@ const bad = (model: string, error: string, id?: number): ReviewResult => ({
 type TerminalWinner = 'completed' | 'failed' | 'cancelled' | 'missing' | 'changed';
 type Replacement = 'before continuation' | 'during continuation' | 'SQLite only';
 
-async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; winner?: TerminalWinner; skipped?: boolean; partialPublication?: boolean; replacement?: Replacement; taskId?: string } = {}) {
+async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; winner?: TerminalWinner; skipped?: boolean; partialPublication?: boolean; replacement?: Replacement; taskId?: string;
+    dotParticipates?: boolean; ownershipChecks?: Array<boolean | 'unavailable'> } = {}) {
     reviewResults = results;
+    dotParticipates = options.dotParticipates ?? false;
+    metricsRecorded = 0;
+    const ownershipChecks = options.ownershipChecks;
+    let ownershipReadCount = 0;
+    const isCurrentPRLease = ownershipChecks && (async () => {
+        const value = ownershipChecks[ownershipReadCount++] ?? true;
+        if (value === 'unavailable') throw new Error('Synthetic Redis unavailable');
+        return value;
+    });
     patched.length = scoreRows.length = verdicts.length = continuations.length = 0;
     const states: Array<{ state: TaskState; metadata: UpdateMetadata }> = [];
     const historyPatches: Array<{ state: string; metadata: Record<string, unknown> }> = [];
@@ -147,7 +163,7 @@ async function run(results: ReviewResult[], options: { ultrafix?: boolean; cance
     const result = await executeReviewProcessing({
         job: { id: 'job', data: { commandMode: 'review', ...(options.ultrafix && { ultrafixMeta: { goal: 8, maxCycles: 5, workEpoch: 1 } }) } },
         context: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 42, correlationId: 'review', correlatedLogger: { info() {}, warn() {}, error() {}, debug() {} } },
-        taskId, llm: null, redisClient: { get: async () => null }, state: {},
+        taskId, llm: null, redisClient: { get: async () => null }, state: {}, isCurrentPRLease,
         stateManager: {
             updateTaskState: async (_id: string, state: TaskState, metadata: UpdateMetadata) => {
                 if (options.winner && state !== 'processing') { applyDisposition(options.winner); return currentTask; }
@@ -173,7 +189,7 @@ async function run(results: ReviewResult[], options: { ultrafix?: boolean; cance
         validatePRAndComments: async () => options.skipped ? { skip: true, reason: 'already_processed' }
             : { skip: false, prData, unprocessedComments: [{ id: 123, body: '/review', author: 'owner', type: 'issue' }] },
     } as unknown as ExecuteReviewParams);
-    return { result, states, historyPatches, terminal: states.findLast(entry => entry.state !== 'processing') };
+    return { result, states, historyPatches, ownershipReadCount, terminal: states.findLast(entry => entry.state !== 'processing') };
 }
 
 test('all failed reviewers fail the job and task, preserving failure evidence, notifications and Ultrafix accounting', async () => {
@@ -348,3 +364,37 @@ for (const replacement of ['before continuation', 'during continuation', 'SQLite
         assert.deepEqual(newest, { [REVIEW_SETTLEMENT_ID]: 'replacement-marker' });
     });
 }
+
+
+test('a Dot review with lost or unverified ownership cannot publish or settle the job, even with other reviewer results', async () => {
+    for (const ownershipChecks of [[false, true], ['unavailable', true], [true, false, true]] as Array<Array<boolean | 'unavailable'>>) {
+        const { result, terminal, ownershipReadCount } = await run([good('gpt-6', 300), bad('dot-gpt-6.3-astra', 'Dot ownership was not confirmed')], {
+            ultrafix: true, dotParticipates: true, ownershipChecks,
+        });
+        assert.equal(result.status, 'review_settlement_unconfirmed');
+        assert.equal(terminal, undefined);
+        assert.equal(ownershipReadCount, ownershipChecks.indexOf(true) === 0 ? 2 : 1, 'ownership loss must latch even if a later read would recover');
+        assert.equal(metricsRecorded, 0);
+        assert.deepEqual([patched, scoreRows, verdicts, continuations], [[], [], [], []]);
+    }
+});
+
+test('Dot review ownership guards each publication step, without changing live, local-only, or explicit cancel outcomes', async () => {
+    const results = [good('gpt-6', 300), good('dot-gpt-6.3-astra', 301)];
+    const partial = await run(results, { ultrafix: true, dotParticipates: true, ownershipChecks: [true, true, false] });
+    assert.equal(partial.result.status, 'review_settlement_unconfirmed');
+    assert.equal(metricsRecorded, 1);
+    assert.deepEqual([patched, scoreRows, verdicts, continuations], [[], [], [], []]);
+    const live = await run(results, { ultrafix: true, dotParticipates: true, ownershipChecks: [true] });
+    assert.equal(live.result.status, 'complete');
+    assert.equal(live.result.reviewsPosted, 2);
+    assert.equal(continuations.length, 1);
+    const local = await run([good('gpt-6', 300)], { ownershipChecks: ['unavailable'] });
+    assert.equal(local.result.status, 'complete');
+    assert.equal(local.ownershipReadCount, 0, 'non-Dot review does not depend on the new Redis guard');
+    const cancelled = await run(results, { cancelled: true, dotParticipates: true, ownershipChecks: [false] });
+    assert.equal(cancelled.result.status, 'cancelled');
+    assert.equal(cancelled.result.reason, 'cancelled_by_user');
+    assert.equal(metricsRecorded, 0);
+    assert.deepEqual([patched, scoreRows, verdicts, continuations], [[], [], [], []]);
+});
