@@ -5,6 +5,7 @@ import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { resolveDotLabel } from './dotModelLabelResolution.js';
 import { resolveHashedVibeLabel } from './hashedVibeLabel.js';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
@@ -139,7 +140,9 @@ function resolveBySupportedModelId(label: string, agents: { config: AgentConfig 
 
 function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }[], requireModelMatch = false): LlmLabelResolution | null {
     const lowerLabel = label.toLowerCase();
-    const agentTypes: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok', 'dot'];
+    // Dot is resolved before this legacy prefix fallback so it cannot
+    // displace an exact alias or select an unavailable account.
+    const agentTypes: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok'];
 
     for (const agentType of agentTypes) {
         if (!lowerLabel.startsWith(`${agentType}-`)) {
@@ -300,6 +303,7 @@ export class UnknownAgentAliasError extends Error {
 /**
  * Resolves an LLM label (e.g., "gemini-pro", "claude-opus", "codex") to an agent alias and model.
  *
+ * Dot routes must match an enabled Dot account with the model selected.
  * Strict account pins (alias:model) resolve only on the named account. Otherwise:
  * 1. Check if label is an exact configured model ID, including prefixed dynamic OpenCode IDs like "opencode-openai/gpt-5.5"
  * 2. Check explicit "agentAlias:modelId" format (used by settings UI for pr_review_model)
@@ -319,13 +323,20 @@ async function resolveLlmLabel(label: string, options: {
     /** Explicit slash reviews must not dispatch a known Vibe model the account did not select. */
     requireSelectedVibeModel?: boolean;
 } = {}): Promise<LlmLabelResolution> {
-    if (options.requireConfiguredAgent
+    const needsConfiguredAgent = options.requireConfiguredAgent
         && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
-        && (await loadSyntheticAgents()).length === 0) {
-        throw new UnknownAgentAliasError(label.split(':', 1)[0]);
-    }
+        && (await loadSyntheticAgents()).length === 0;
+    const unknownAgent = () => new UnknownAgentAliasError(label.split(':', 1)[0]);
+    // Stock Dot is projected after a worker connects; it need not have a
+    // persisted agent row. Keep the existing guard before initializing the
+    // environment's fallback agent for explicit, non-Dot issue labels.
+    if (needsConfiguredAgent && !/^dot(?:$|[-:~])/i.test(label)) throw unknownAgent();
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
+    const dot = await resolveDotLabel(label, registry);
+    if (dot === null) throw new ReviewModelResolutionError([label]);
+    if (dot) return dot;
+    if (needsConfiguredAgent) throw unknownAgent();
 
     // A strict alias:model pin names one account, even when OpenCode would
     // also recognize the entire label as a bare model route. A colon after

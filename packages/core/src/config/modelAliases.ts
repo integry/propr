@@ -365,6 +365,7 @@ function getAgentTypeFromModel(modelId: string): AgentType {
     const lowerModel = modelId.toLowerCase();
     if (isOpenCodeModelId(lowerModel)) return 'opencode';
     if (lowerModel.startsWith('grok-')) return 'grok';
+    if (lowerModel.startsWith('dot-')) return 'dot';
     if (isPiModelId(lowerModel)) return 'pi';
     if (lowerModel.startsWith('antigravity')) return 'antigravity';
     if (lowerModel.startsWith('claude')) return 'claude';
