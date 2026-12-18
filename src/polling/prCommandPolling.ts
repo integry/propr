@@ -64,7 +64,7 @@ export function hasReceipt(commentsByTime: ListedComment[], comment: ListedComme
 export async function interceptPolledCommand(comment: ListedComment, options: {
     pr: Parameters<typeof dispatchPolledCommand>[1];
     commentsByTime: ListedComment[];
-    commentContext: Parameters<typeof dispatchPolledCommand>[0] & { botUsername: string };
+    commentContext: Parameters<typeof dispatchPolledCommand>[0] & { botUsername: string; isForeignOrigin?: (commentId: number) => Promise<boolean> };
     config: CommentEventConfig & { commandsSince: number };
 }): Promise<boolean> {
     if (comment.body?.trim() === '<!-- propr-parent-execution-pending -->') return true;
@@ -72,7 +72,7 @@ export async function interceptPolledCommand(comment: ListedComment, options: {
     const { commentContext, config, pr, commentsByTime } = options;
     if (Date.parse(comment.created_at) >= config.commandsSince && !hasReceipt(commentsByTime, comment, commentContext.botUsername)) {
         try {
-            await dispatchPolledCommand(commentContext, pr, comment, config);
+            if (!await commentContext.isForeignOrigin?.(comment.id)) await dispatchPolledCommand(commentContext, pr, comment, config);
         } catch (error) {
             // A transient failure for one command must not starve other PRs or ordinary follow-ups.
             logger.withCorrelation(commentContext.correlationId).warn({

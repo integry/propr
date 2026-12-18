@@ -36,13 +36,15 @@ export function useTaskRunLogs({ taskId, taskInfo, history, runNumber, logsPath,
 
   const scopes = taskInfo?.githubGrants;
   const hasGrants = Boolean(scopes?.entries.length);
-  const progress = history.filter(item => item.metadata?.event === 'github.token_scope'
-    ? !hasGrants
-    : item.state?.toUpperCase() === 'PROCESSING');
+  const connectorBlocks = history.filter(item => item.metadata?.event === 'agent.mcp_policy' && item.metadata.accountConnectors === 'blocked').length;
+  const progress = history.filter(item => {
+    if (item.metadata?.event === 'agent.mcp_policy') return false;
+    return item.metadata?.event === 'github.token_scope' ? !hasGrants : item.state?.toUpperCase() === 'PROCESSING';
+  });
   const authRejected = history.some(item => item.metadata?.pushFailure?.diagnosis.classification === 'auth');
   const latestScopes = scopes?.entries.filter((scope, index, entries) => entries.findIndex(entry => entry.kind === scope.kind) === index);
   const scopeLimited = latestScopes?.some(scope => scope.droppedOptionalPermissions.length > 0) ?? false;
-  const hasDiagnostics = hasGrants || progress.length > 0 || authRejected;
+  const hasDiagnostics = hasGrants || progress.length > 0 || authRejected || connectorBlocks > 0;
   const warning = (authRejected || scopeLimited) && (
     <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-amber-900">
       <span>{authRejected ? rejectedMessage : 'Some optional GitHub permissions were unavailable for this run.'}</span>
@@ -56,6 +58,13 @@ export function useTaskRunLogs({ taskId, taskInfo, history, runNumber, logsPath,
     <section aria-label="Run diagnostics" className="space-y-2">
       {authRejected && <p className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">{rejectedMessage}</p>}
       <RunGitHubAccessDiagnostics scopes={scopes} defaultOpen={viewer?.showGitHub} />
+      {connectorBlocks > 0 && (
+        <details className="rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700">
+          <summary className="cursor-pointer font-medium">Diagnostics · MCP access</summary>
+          <p className="mt-2 text-xs">Claude.ai account connectors: <strong>Blocked by launch policy</strong></p>
+          <p className="mt-1 text-xs text-slate-500">{connectorBlocks} confirmed {connectorBlocks === 1 ? 'Claude launch' : 'Claude launches'}. This does not inspect the account or block MCP servers configured separately by ProPR.</p>
+        </details>
+      )}
       <RunProgressDiagnostics events={progress} taskInfo={taskInfo} />
     </section>
   ) : undefined;

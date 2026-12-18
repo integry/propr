@@ -97,6 +97,8 @@ export interface HistoryItemMetadata {
   networkEgress?: NetworkEgressSummary;
   /** `agent.runtime`: the agent CLI version and image a run used. */
   agentRuntime?: AgentRuntimeSummary;
+  /** `agent.mcp_policy`: account connectors blocked at a confirmed Claude launch. */
+  accountConnectors?: 'blocked';
   pushFailure?: PushFailure;
   pushSalvage?: PushSalvageEvent;
   model?: string;

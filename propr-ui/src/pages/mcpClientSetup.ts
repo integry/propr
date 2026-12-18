@@ -9,8 +9,8 @@ interface McpClientSetup {
   instruction: string;
   signIn: string;
   snippets: SetupSnippet[];
-  version: string;
-  docs: string;
+  version?: string;
+  docs?: string;
   requiresPublicUrl?: boolean;
 }
 
@@ -86,5 +86,12 @@ export const mcpClients: McpClientSetup[] = [
     snippets: [{ label: 'opencode.jsonc', content: url => JSON.stringify({ mcp: { servers: { propr: { type: 'remote', url } } } }, null, 2) }],
     version: 'OpenCode 2.6.0',
     docs: 'https://opencode.ai/docs/mcp-servers/',
+  },
+  {
+    id: 'other',
+    name: 'Other MCP clients',
+    instruction: 'Add ProPR as a remote MCP server in a client that supports Streamable HTTP and OAuth.',
+    signIn: 'Follow your client’s sign-in prompt and grant the repository access and permissions it needs.',
+    snippets: [{ label: 'MCP server URL', content: url => url }],
   },
 ];

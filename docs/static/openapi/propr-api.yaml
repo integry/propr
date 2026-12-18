@@ -6205,7 +6205,7 @@ paths:
   /api/instance/plugins/v1/{pluginId}/activity/{deliveryId}/retry:
     post:
       operationId: retryPluginDelivery
-      summary: "Retry a failed event delivery: it gets one more attempt, with the same delivery id, the next time the dispatcher runs (after Resume while deliveries are paused). Refused (409) for a delivery that has not failed."
+      summary: "Retry a failed event delivery: it gets one more attempt, with the same delivery id, the next time the dispatcher runs (after Resume while deliveries are paused). Refused (409) if the plugin is disabled or the delivery is not a failed event."
       description: |-
         Durable instance administrator with instance.manage_settings required. Mutations require application/json and X-ProPR-Plugins: 1, and are recorded in the plugin audit trail. Connection secrets are never returned.
 

@@ -70,6 +70,7 @@ async function fixture(t: TestContext, options: { advertise?: SyntheticOAuthOpti
   await identityMigration(database); await grantMigration(database); await libraryMigration(database); await oauthMigration(database); await pluginMigration(database); await pluginStateMigration(database); await journalMigration(database); await deliveriesMigration(database); await webhookKeysMigration(database); await commandSettingsMigration(database);
   const environment = { SYSTEM_TASK_SECRET: 'synthetic-plugin-custody', PROPR_EXTENSION_NPM_REGISTRY: registry.url, PROPR_EGRESS_SOCKET_DIR: path.join(root, 'egress'), PATH: process.env.PATH };
   let manifests = [exampleManifest()];
+  let registryAvailable = true;
   const catalog = async () => manifests;
   /** Skill assets as shipped, unless a test makes them unavailable or changes them. */
   let skillAssets: 'shipped' | 'unavailable' | 'changed' = 'shipped';
@@ -82,7 +83,7 @@ async function fixture(t: TestContext, options: { advertise?: SyntheticOAuthOpti
       return files.map(file => (file.path === 'SKILL.md' ? { ...file, content: Buffer.from(`${Buffer.from(file.content, 'base64').toString()}\nChanged by an upgrade.\n`).toString('base64') } : file));
     },
   };
-  const plugins = new PluginStore(database, environment, catalog, Date.now, new PluginContributions(new ExtensionLibraryStore(database, environment), assets));
+  const plugins = new PluginStore(database, environment, catalog, Date.now, new PluginContributions(new ExtensionLibraryStore(database, environment, async () => registryAvailable ? catalog() : undefined), assets));
   const library = plugins.library;
   const synthetic = syntheticOAuthProvider({ advertise: options.advertise ?? { dynamic: true } });
   setExtensionOAuth(library, new ExtensionOAuthStore(library, { transport: synthetic.transport, retryDelayMs: 1 }));
@@ -131,7 +132,7 @@ async function fixture(t: TestContext, options: { advertise?: SyntheticOAuthOpti
     const current = await head();
     return library.saveLibrary('1', mutate({ version: 1, servers: current.servers, skills: current.skills }), secrets, current.revision);
   };
-  return { environment, assets, database, plugins, library, cache, registry, synthetic, run, connect, enable, head, save, catalog, installs: () => installs, setCatalog: (next: PluginManifest[]) => { manifests = next; }, setSkillAssets: (next: typeof skillAssets) => { skillAssets = next; } };
+  return { environment, assets, database, plugins, library, cache, registry, synthetic, run, connect, enable, head, save, catalog, installs: () => installs, setCatalog: (next: PluginManifest[]) => { manifests = next; }, setRegistryAvailable: (next: boolean) => { registryAvailable = next; }, setSkillAssets: (next: typeof skillAssets) => { skillAssets = next; } };
 }
 
 /** A refusal with this status: plugin refusals are PluginError, library refusals ExtensionError. */
@@ -231,6 +232,52 @@ test('enabling the example plugin adds managed library items and its template; r
   assert.deepEqual([removed.servers, removed.skills], [[], []]);
   assert.equal((await f.database('extension_oauth_connections').select()).length, 0, 'the OAuth connection goes with its server');
   assert.equal((await f.run()).launched.toolPolicy, undefined);
+});
+
+test('a removed plugin contributes nothing to later launches without changing the saved library', async t => {
+  const f = await fixture(t);
+  await f.enable();
+  await f.connect();
+  await f.save(input => ({ ...input, servers: [...input.servers, {
+    kind: 'https', name: 'my-library-server', url: OAUTH_MCP_URL, enabled: true, tools: [], capability: 'read',
+    authentication: 'none', repositories: [], agents: [], autoApply: true,
+  }] }));
+  const saved = await f.head();
+  const context = {
+    agentAlias: claude.alias, runtime: 'claude', repositories: ['team/repo'], allowWrite: false,
+    additional: { servers: ['example-local'], skills: [saved.skills[0].bundleId] },
+  };
+  const initial = await f.library.resolveLaunch(context, false);
+  assert.deepEqual(initial.set.servers.map(server => server.name), ['example-local', 'example-remote', 'my-library-server']);
+  assert.equal(initial.set.skills.length, 1);
+
+  // The newer manifest does not replace the pinned version just by being observed.
+  f.setCatalog([exampleManifest(input => {
+    input.version = '0.2.0';
+    input.contributes.mcpServers[1].version = '1.0.1';
+  })]);
+  assert.deepEqual(await f.library.resolveLaunch(context, false), initial);
+
+  // A failed registry read is not proof of removal.
+  f.setCatalog([]);
+  f.setRegistryAvailable(false);
+  assert.deepEqual(await f.library.resolveLaunch(context, false), initial);
+  assert.equal(await f.library.assertPreparedLaunch(initial, context), saved.revision);
+
+  f.setRegistryAvailable(true);
+  assert.equal((await f.plugins.get('1', ID)).manifest, null);
+  const queries: string[] = [];
+  const capture = ({ sql }: { sql: string }) => queries.push(sql);
+  f.database.on('query', capture);
+  const removed = await f.library.resolveLaunch(context, false).finally(() => f.database.off('query', capture));
+  assert.ok(queries.every(sql => !sql.includes('extension_oauth_connections')), 'removed OAuth servers do not read connection rows');
+  assert.deepEqual(removed.set.servers.map(server => server.name), ['my-library-server']);
+  assert.deepEqual(removed.set.skills, []);
+  assert.deepEqual(removed.set.skipped.map(item => [item.kind, item.reason]), [['server', 'disabled'], ['skill', 'disabled']]);
+  assert.equal(await f.library.assertPreparedLaunch(removed, context), saved.revision);
+  await assert.rejects(f.library.assertPreparedLaunch(initial, context), refused(409, /plugin is no longer available/));
+  assert.deepEqual(await f.head(), saved);
+  assert.equal(f.installs(), 0, 'resolving a launch never installs the package');
 });
 
 test('a missing package secret skips the server for the run; without a current acknowledgement it is never launched', async t => {

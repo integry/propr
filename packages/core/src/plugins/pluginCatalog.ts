@@ -10,13 +10,18 @@ interface PluginRegistryModule { officialPlugins(): { manifest: PluginManifest }
 const REGISTRY_MODULE = '@propr/plugins';
 let warned = false;
 
-/** The official plugin registry (`@propr/plugins`), subject to its development flag. */
-export const officialPluginCatalog: PluginCatalogSource = async () => {
+/** An unavailable registry is not evidence that an installed plugin was removed. */
+export type PluginCatalogSnapshotSource = () => Promise<readonly PluginManifest[] | undefined>;
+
+export const readOfficialPluginCatalog: PluginCatalogSnapshotSource = async () => {
   try {
     const registry = await import(REGISTRY_MODULE) as PluginRegistryModule;
     return registry.officialPlugins().map(plugin => plugin.manifest);
   } catch (error) {
     if (!warned) { warned = true; logger.warn({ error: error instanceof Error ? error.message : String(error) }, '[plugins] Official plugin registry unavailable; no plugins are offered'); }
-    return [];
+    return undefined;
   }
 };
+
+/** The plugins offered by management and dispatch, subject to the development flag. */
+export const officialPluginCatalog: PluginCatalogSource = async () => await readOfficialPluginCatalog() ?? [];

@@ -2,6 +2,7 @@ import { extensionSkillPath, resolveRunEnvironment } from '../sprites/spritesRun
 import { EXTENSION_SKILLS_ROOT, type ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
 import path from 'node:path';
 import { claudeCodeConnectorEnvironment } from '@propr/shared';
+import { claudeConnectorBlockConfigured } from '../claudeConnectorDiagnostic.js';
 import { credentialEnvNames, redactableSecrets, storeFileSecrets } from '../remoteRunSecrets.js';
 import { randomUUID } from 'node:crypto';
 import { claudeConfigSeedScript, CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/claudeConfigSeed.js';
@@ -86,7 +87,7 @@ function prepareMounts(mounts: readonly AgentRunMount[], provider: RemoteAgentTy
         if (m.credentialStore) {
             const { store } = m.credentialStore;
             if (m.credentialStore.provider !== provider || storePaths.has(store)) throw new Error('Mismatched Fly credential store');
-            requests.push({ provider, id: store, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly });
+            requests.push({ provider, id: store, store, canonicalRoot: m.source, readOnly: m.readOnly && (provider === 'pi' || provider === 'opencode') });
             storePaths.set(store, provider === 'pi' ? PI_REMOTE_SOURCE_DIR : m.target);
         } else if (m.target === SEED) {
             const file = readRegularFileInside(path.dirname(m.source), path.basename(m.source), MAX_RETURNED_CREDENTIAL_BYTES);
@@ -222,7 +223,7 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     const extensionStaged = stageExtension(extension, add);
     const secrets = redactableSecrets([transportToken, ...extensionStaged.secrets, ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(k => env.get(k))]);
     setProviderEnv(provider, env, storePaths);
-    const environment = { PATH, ...Object.fromEntries(env), ...bundle.secretEnv, HOME: '/home/node', USER: 'node', LOGNAME: 'node',
+    const environment: Record<string, string> = { PATH, ...Object.fromEntries(env), ...bundle.secretEnv, HOME: '/home/node', USER: 'node', LOGNAME: 'node',
         ...claudeCodeConnectorEnvironment(provider) };
     // Only trusted values enter the root shell. Provider settings such as
     // BASH_ENV, PATH and LD_PRELOAD take effect after dropping privileges.
@@ -249,6 +250,7 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     } };
     validateMachineConfig(launch, config.token, extension);
     return { launch, credentialPath,
+        claudeConnectorBlock: claudeConnectorBlockConfigured(spec, environment.ENABLE_CLAUDEAI_MCP_SERVERS === 'false'),
         /** The canonical stores a refreshed token of this run is written back to. */
         credentialRoots: returning.map(store => store.canonicalRoot),
         /** What recovery in a later worker process needs to write this run's refreshed tokens back (see `credentialRecovery.ts`). */

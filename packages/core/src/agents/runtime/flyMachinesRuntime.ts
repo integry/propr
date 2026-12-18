@@ -221,6 +221,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                     },
                 },
                 command: this.kind, markerArgs: prepared.markerArgs, diagnosticArgs: [], secrets: prepared.secrets,
+                claudeConnectorBlock: prepared.claudeConnectorBlock,
                 attempt: ownership?.attemptGeneration, stopForWatchdog: () => requestStop(),
                 stopForCostCap: message => { costMessage = message; requestStop(); },
                 invokeExecutionCallback: cb => { callbacks.push(Promise.resolve().then(cb).catch(error => { callbackError = error; requestStop(); })); },
