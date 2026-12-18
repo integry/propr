@@ -85,9 +85,12 @@ systemctl --user enable --now propr-runner.service
 loginctl enable-linger "$USER"   # start at boot, before anyone logs in
 ```
 
-For a system unit in `/etc/systemd/system`, use
-`sudo propr runner install --system --user <account>`, then
+For a system unit in `/etc/systemd/system`, join as the account the runner
+runs as (`sudo -u <account> propr runner join ...`), then use
+`sudo propr runner install --system --user <account>` and
 `sudo systemctl daemon-reload && sudo systemctl enable --now propr-runner.service`.
+The unit gets that account's home and its `~/.propr/runner` (or `--config-dir`,
+which must be owned by the account), never root's.
 Logs: `journalctl --user -u propr-runner -f`, or without `--user` for a
 system unit.
 

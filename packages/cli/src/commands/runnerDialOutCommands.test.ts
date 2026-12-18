@@ -131,6 +131,34 @@ test("`propr runner join` without a URL or token says which variables to set", a
   await assert.rejects(runCli(["join", "https://x.example.com", "--no-connect"], { environment: { PROPR_RUNNER_HOME: configDir }, log: () => undefined }), /PROPR_RUNNER_TOKEN/);
 });
 
+test("`sudo propr runner install --system --user bob` uses bob's home and joined config, never root's", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "propr-runner-bob-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bobConfig = join(home, ".propr", "runner");
+  // As sudo leaves it: root's HOME and runner home in the environment.
+  const environment = { HOME: "/root", PROPR_RUNNER_HOME: "/root/.propr/runner", PATH: "/usr/bin" };
+  const unitPath = join(home, "propr-runner.service");
+  const uid = process.getuid?.() ?? 0;
+  const install = (account: { uid: number }) => runCli(["install", "--system", "--user", "bob", "--output", unitPath], {
+    environment, platform: "linux", serviceCommand: ["/usr/bin/node", "/opt/propr/cli.js"], out: () => undefined,
+    currentUser: "root", lookupAccount: name => ({ name, home, ...account }),
+  });
+  await assert.rejects(install({ uid }), /has not joined an instance \(config directory .*propr-runner-bob-.*\/\.propr\/runner\); run `sudo -u bob propr runner join`/);
+  await runCli(["join", "https://propr.example.com", "--token", "prre_build-box.secret", "--no-connect"], {
+    environment: { PROPR_RUNNER_HOME: bobConfig }, fetchImpl: fakeEnrolment([]), log: () => undefined,
+  });
+  await install({ uid });
+  const unit = readFileSync(unitPath, "utf8");
+  assert.match(unit, /^User=bob$/m);
+  assert.match(unit, new RegExp(`^Environment=PROPR_RUNNER_HOME=${bobConfig}$`, "m"));
+  assert.match(unit, new RegExp(`^Environment=HOME=${home}$`, "m"));
+  assert.doesNotMatch(unit, /\/root/);
+  // A config bob does not own (joined as root and copied, say) would not be readable by his service.
+  rmSync(unitPath);
+  await assert.rejects(install({ uid: uid + 1 }), /is not owned by bob/);
+  assert.equal(existsSync(unitPath), false);
+});
+
 test("`propr runner install` writes a systemd unit on Linux and a launchd user agent on macOS", async (t) => {
   const configDir = mkdtempSync(join(tmpdir(), "propr-runner-install-"));
   t.after(() => rmSync(configDir, { recursive: true, force: true }));

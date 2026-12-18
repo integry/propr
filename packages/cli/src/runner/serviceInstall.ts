@@ -3,8 +3,9 @@
  * at boot and restarts it when it exits. On Linux a systemd unit; on macOS a
  * launchd user agent, since Docker Desktop runs in the user's session.
  */
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -172,4 +173,22 @@ export function runnerServiceDefinition(input: RunnerServiceInput): RunnerServic
     };
   }
   throw new Error(`propr runner install supports Linux (systemd) and macOS (launchd), not ${input.platform}`);
+}
+
+/** A local account a system unit runs as. */
+export interface ServiceAccount { name: string; uid: number; home: string }
+
+/** The account `name` from the system's user database (`getent passwd`, else /etc/passwd). */
+export function lookupServiceAccount(name: string): ServiceAccount {
+  if (!/^[a-z_][a-z0-9_.-]*\$?$/i.test(name)) throw new Error(`Invalid account name ${JSON.stringify(name)}`);
+  let entry: string | undefined;
+  try {
+    entry = execFileSync("getent", ["passwd", name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n")[0];
+  } catch {
+    entry = readFileSync("/etc/passwd", "utf8").split("\n").find(line => line.split(":")[0] === name);
+  }
+  const fields = entry?.split(":") ?? [];
+  const uid = Number(fields[2]);
+  if (fields[0] !== name || !Number.isInteger(uid) || !fields[5]) throw new Error(`No local account ${name}; create it before installing a system unit for it`);
+  return { name, uid, home: fields[5] };
 }
