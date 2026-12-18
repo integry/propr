@@ -357,6 +357,8 @@ async function runProviderAgent(
             return extensionRuntimeSupportKey(await extensionRuntimeSupport({ runtime: runner.id }, filter.networkMode), filter.classes);
         },
         requireAdmission: !!admission?.config,
+        connected: async (runner, runtime) => runtime instanceof RemoteRunnerRuntime
+            ? (await import('./remoteRunnerRuntime.js')).remoteRunnerConnected(runtime.runnerId, agentRunnerEnvironment(runner)) : true,
     });
     if (placement.candidates.length === 1 || !admission?.config) {
         // One capable runner, or a probe outside admission: the first capable runner, admitted as before.

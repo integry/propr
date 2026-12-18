@@ -80,6 +80,11 @@ export interface AgentRunPlacementDeps {
     extensionSupportKey?(runner: AgentRunnerDefinition, filter: ExtensionRuntimeFilter): Promise<string>;
     /** Whether candidates must offer admission hooks (admission is enabled and the run takes part in it). */
     requireAdmission?: boolean;
+    /**
+     * Whether a runner can be reached now: false for an enrolled remote runner without a live
+     * session (asleep, stopped, revoked). Optional; without it every capable runner is a candidate.
+     */
+    connected?(runner: AgentRunnerDefinition, runtime: ProviderAgentRuntime): Promise<boolean>;
     environment?: NodeJS.ProcessEnv;
 }
 
@@ -200,5 +205,23 @@ export async function planAgentRunPlacement(request: AgentRunPlacementRequest, d
         if (listed.length === 1 && placement.refusals[0]) throw placement.refusals[0].error;
         throw new AgentRunPlacementError(spec, placement.refusals);
     }
-    return placement;
+    return preferConnected(placement, deps);
+}
+
+/**
+ * Among several capable runners, an unreachable one is refused while another can be reached:
+ * admission would otherwise hand the run a free slot on a runner asleep or stopped, and the
+ * launch would fail instead of spilling down the list. With one candidate, or none reachable,
+ * the candidates stay as they are and the launch reports the runner's own state.
+ */
+async function preferConnected(placement: AgentRunPlacement, deps: AgentRunPlacementDeps): Promise<AgentRunPlacement> {
+    if (!deps.connected || placement.candidates.length < 2) return placement;
+    const reachable = await Promise.all(placement.candidates.map(candidate =>
+        deps.connected!(candidate.runner, candidate.runtime).catch(() => true)));
+    if (!reachable.some(Boolean) || reachable.every(Boolean)) return placement;
+    const candidates = placement.candidates.filter((_, index) => reachable[index]);
+    const refusals = [...placement.refusals, ...placement.candidates.flatMap((candidate, index) => reachable[index] ? [] : [{
+        runner: candidate.runner.id, reason: 'is not connected', error: new Error(`Runner ${candidate.runner.id} is not connected`),
+    }])];
+    return { candidates, refusals };
 }
