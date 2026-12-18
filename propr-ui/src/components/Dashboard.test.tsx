@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { getUsageTips, dismissUsageTip } from '../api/usageTipsApi';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, within, act, fireEvent } from '@testing-library/react';
@@ -9,11 +10,9 @@ import { SUMMARY_COALESCE_MS } from './Dashboard/useDashboardSummary';
 import {
   getDashboardNarrative, getDashboardNarrativeStatus, getDashboardActive, getDashboardAttention, getDashboardOutcomes, getDashboardStats,
 } from '../api/dashboardApi';
-// The envelope these frames imitate is the one `activityEvents` declares:
-// `entityId` and a resolved `terminal`, which is what the server publishes.
-import type { ActivityChange, ActivityDomain, ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
+import type { ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
 import {
-  activeItem, activeResponse, attentionItem, attentionResponse, outcomeItem, outcomesResponse, statsResponse,
+  activeItem, activeResponse, activity, attentionItem, attentionResponse, outcomeItem, outcomesResponse, statsResponse,
 } from './Dashboard.fixtures';
 
 vi.mock('../api/usageTipsApi', () => ({ getUsageTips: vi.fn(async () => ({ enabled: true, tips: [] })), dismissUsageTip: vi.fn(), USAGE_TIPS_SETTINGS_CHANGED: 'tips-settings-changed' }));
@@ -36,14 +35,6 @@ vi.mock('../contexts/useSocket', () => ({
     },
   }),
 }));
-
-/** One pushed activity frame, in the envelope the server publishes. */
-const activity = (domain: ActivityDomain, change: ActivityChange, overrides: Partial<ActivityUpdatePayload> = {}): ActivityUpdatePayload => ({
-  eventType: 'activity:update', domain, change, entityId: 'task-1', repository: 'acme/app',
-  terminal: change === 'completed' || change === 'failed' || change === 'cancelled',
-  occurredAt: new Date().toISOString(),
-  ...overrides,
-});
 
 /** Delivers one frame in its own flush, so only coalescing can collapse a burst. */
 async function push(payload: ActivityUpdatePayload): Promise<void> {
@@ -337,6 +328,14 @@ describe('Dashboard', () => {
     expect(within(running).getByRole('link', { name: 'View all' })).toHaveAttribute('href', '/tasks?status=active&repository=acme%2Fweb');
   });
 
+  it.skipIf(DASHBOARD_AI_ACTIVITY_AVAILABLE)('mounts no activity strip and makes no narrative requests even with an enabled response', async () => {
+    await renderLoadedDashboard();
+    expect(screen.queryByTestId('dashboard-summary')).not.toBeInTheDocument();
+    expect(getDashboardNarrativeStatus).not.toHaveBeenCalled();
+    expect(getDashboardNarrative).not.toHaveBeenCalled();
+    expect(screen.getByTestId('historical-stats-section')).toBeInTheDocument();
+  });
+
   it('coalesces terminal and attention events per section and narrative without refetching or dismissing tips', async () => {
     // The clock is held still for the burst. Each frame is still delivered in
     // its own flush, so only the scheduler's coalescing can collapse them —
@@ -350,7 +349,7 @@ describe('Dashboard', () => {
     expect(screen.getByTestId('historical-stats-section')).toBeInTheDocument();
     expect(mockActive).toHaveBeenCalledTimes(1);
     expect(activityHandler).not.toBeNull();
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(1);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
 
     for (let index = 0; index < 10; index += 1) {
       const change = (['completed', 'failed', 'cancelled', 'blocked'] as const)[index % 4];
@@ -365,7 +364,7 @@ describe('Dashboard', () => {
     // And nothing trails in behind the coalesced read.
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expectSectionReads(2);
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(2);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 2 : 0);
     expect(getUsageTips).toHaveBeenCalledTimes(1);
     expect(dismissUsageTip).not.toHaveBeenCalled();
   });
@@ -377,7 +376,7 @@ describe('Dashboard', () => {
     vi.useFakeTimers();
     render(dashboardTree('/?repository=acme/app'));
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(1);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
 
     expect(mockAttention).toHaveBeenCalledWith('acme/app');
     expect(mockActive).toHaveBeenCalledWith('acme/app');
@@ -387,7 +386,7 @@ describe('Dashboard', () => {
     await push(activity('task', 'completed', { entityId: 'outside', repository: 'acme/web' }));
 
     await act(async () => { await vi.advanceTimersByTimeAsync(SUMMARY_COALESCE_MS * 4); });
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(1);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
   });
 
   it('does not reorder running work under a pointer when live updates arrive', async () => {

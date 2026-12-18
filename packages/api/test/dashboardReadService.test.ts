@@ -108,7 +108,7 @@ for (const mode of ['memory', 'disabled', 'legacy'] as const) {
       assert.deepEqual(await service.load.summary!('integry/propr', query), await loadCompletedRows(db, 'integry/propr', query));
       const routes = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver, db, redisClient: {} as never,
         taskQueue: { isPaused: async () => false, getActiveCount: async () => 0 },
-        liveDetails: async () => null, completedRows: service.load, now: () => NOW,
+        liveDetails: async () => null, completedRows: service.load, now: () => NOW, narrativeAvailable: true,
         narrativeModel: async () => ({ id: 'test', generate: async prompt => {
           assert.match(prompt, /Shipped the change/);
           return 'Recent work shipped.';
@@ -152,7 +152,7 @@ test('outcomes and narrative route their completion reads through the supplied s
   const routes = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
     db: data.db, redisClient: {} as never,
     taskQueue: { isPaused: async () => false, getActiveCount: async () => 0 },
-    liveDetails: async () => null,
+    liveDetails: async () => null, narrativeAvailable: true,
     completedRows: (repository, options) => {
       calls.push({ repository, ...options });
       return service.load(repository, options);
@@ -192,7 +192,7 @@ for (const summaryLoader of ['supplied', 'direct'] as const) {
       : legacy;
     const routes = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver, db: data.db, redisClient: {} as never,
       taskQueue: { isPaused: async () => false, getActiveCount: async () => 0 },
-      liveDetails: async () => null, completedRows, now: () => NOW,
+      liveDetails: async () => null, completedRows, now: () => NOW, narrativeAvailable: true,
       narrativeModel: async () => ({ id: 'test', generate: async prompt => {
         assert.match(prompt, /Shipped the change/);
         assert.doesNotMatch(prompt, /Outside repository/);

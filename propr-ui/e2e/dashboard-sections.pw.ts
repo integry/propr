@@ -1,8 +1,9 @@
 import { expect, test } from '@playwright/test';
-import { USAGE_TIPS_CATALOG } from '@propr/shared';
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE, USAGE_TIPS_CATALOG } from '@propr/shared';
 import { now, minutesAgo, running, attention, outcomes, user, dashboardResponses, fixture, respond, openDashboard, captureTarget, capture } from './dashboard-sections.fixture';
 
 test('the activity briefing gives a concise overview and sits flush against the panes', async ({ page }) => {
+  test.skip(!DASHBOARD_AI_ACTIVITY_AVAILABLE, 'The activity strip is paused in this release.');
   await fixture(page, { width: 1440, height: 900 });
   // Exercise the admin-only detection wrapper that formerly left an empty gap.
   await page.route('**/api/auth/user', route => route.fulfill({ json: { ...user, permissions: ['instance.manage_agents'] } }));
@@ -19,6 +20,7 @@ test('the activity briefing gives a concise overview and sits flush against the 
 });
 
 test('the summary reserves space while loading and restores cached prose on reload', async ({ page }) => {
+  test.skip(!DASHBOARD_AI_ACTIVITY_AVAILABLE, 'The activity strip is paused in this release.');
   await fixture(page, { width: 1440, height: 900 });
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -314,8 +316,10 @@ for (const width of [1440, 390]) {
     const more = panel.getByRole('button', { name: 'Show 4 more' });
     await expect(more).toBeVisible();
     const summary = page.getByTestId('dashboard-summary');
-    for (const name of ['Pause automatic summary updates', 'Refresh activity summary'])
-      await expect(summary.getByRole('button', { name })).toHaveAttribute('title', name);
+    if (DASHBOARD_AI_ACTIVITY_AVAILABLE) {
+      for (const name of ['Pause automatic summary updates', 'Refresh activity summary'])
+        await expect(summary.getByRole('button', { name })).toHaveAttribute('title', name);
+    } else await expect(summary).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     // Only the dashboard itself: omit unrelated navigation and account data.
     await capture(page, `dashboard-cleanup-${width}`, true);
@@ -342,6 +346,7 @@ for (const width of [1440, 390]) {
   });
 
   test(`summary telemetry stays compact with live controls at ${width}px`, async ({ page }) => {
+    test.skip(!DASHBOARD_AI_ACTIVITY_AVAILABLE, 'The activity strip is paused in this release.');
     await fixture(page, { width, height: 900 });
     await respond(page, 'dashboard/narrative', { enabled: true,
       summary: 'Dashboard improvements are being tested, while recent fixes await review.',
@@ -446,11 +451,13 @@ test('phone summary actions stay tappable and large metrics stay inside their co
   });
   await page.goto('/');
   const summary = page.getByTestId('dashboard-summary');
-  await expect(summary.getByText('Live')).toBeVisible();
-  for (const button of await summary.getByRole('button').all()) {
-    const box = await button.boundingBox();
-    expect(Math.min(box!.width, box!.height)).toBeGreaterThanOrEqual(32);
-  }
+  if (DASHBOARD_AI_ACTIVITY_AVAILABLE) {
+    await expect(summary.getByText('Live')).toBeVisible();
+    for (const button of await summary.getByRole('button').all()) {
+      const box = await button.boundingBox();
+      expect(Math.min(box!.width, box!.height)).toBeGreaterThanOrEqual(32);
+    }
+  } else await expect(summary).toHaveCount(0);
   const spend = page.getByTestId('stat-spend');
   await expect(spend).toHaveText('$1,234,567.89');
   expect(await spend.evaluate(cell => cell.scrollWidth <= cell.clientWidth)).toBe(true);

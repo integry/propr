@@ -3,6 +3,7 @@ import {
   isUsageTipEventId, parseUsageTipCandidates, parseUsageTipsSettings, resolveUsageTips, USAGE_TIPS_BY_ID,
   type UsageTipSelection, type UsageTipDismissal, type UsageTipsResponse,
 } from '@propr/shared';
+import { INDEXING_TIP_ID, INDEXING_TIP_WINDOW_MS, indexingUsageTipReason, readIndexingTipSignals } from './indexingEvidence.js';
 
 function validateSelection(selection: UsageTipSelection): UsageTipSelection {
   if (!Number.isSafeInteger(selection.rotationEpoch) || selection.rotationEpoch < 0
@@ -40,10 +41,20 @@ export function createUsageTipsStore(database: Knex, now = Date.now) {
       if (!config.enabled) return { enabled: false, tips: [] };
       const selection = await current();
       if (!selection) return { enabled: true, tips: [] };
-      const ids = selection.candidates.map(c => c.id);
+      const time = now();
+      // Do not show stale/legacy evidence until rotation replaces it. Keep the
+      // rest of the pool and its saved dismissals unchanged.
+      const canRecheckIndexing = selection.generatedAt <= time && selection.generatedAt >= time - INDEXING_TIP_WINDOW_MS
+        && indexingUsageTipReason(selection.signals) !== null;
+      let candidates = selection.candidates.filter(c => c.id !== INDEXING_TIP_ID || canRecheckIndexing);
+      const ids = candidates.map(c => c.id);
       const dismissals: UsageTipDismissal[] = ids.length ? await database('usage_tip_dismissals')
         .where({ user_id: userId }).whereIn('tip_id', ids).select('tip_id', 'dismissed_at', 'dismissal_count') : [];
-      return { enabled: true, tips: resolveUsageTips(selection.candidates, dismissals, now()) };
+      if (ids.includes(INDEXING_TIP_ID)) {
+        const reason = indexingUsageTipReason(await readIndexingTipSignals(database, time));
+        candidates = candidates.flatMap(c => c.id !== INDEXING_TIP_ID ? [c] : reason ? [{ ...c, reason }] : []);
+      }
+      return { enabled: true, tips: resolveUsageTips(candidates, dismissals, time) };
     },
     async persist(selection: UsageTipSelection, previousEpoch: number | null): Promise<boolean> {
       selection = validateSelection(selection);

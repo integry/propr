@@ -170,6 +170,7 @@ export function createTestDashboardRoutes(
   return createDashboardRoutes({
     repositoryScope,
     db: database,
+    narrativeAvailable: true,
     redisClient,
     taskQueue: {
       isPaused: async () => queue.paused ?? false,
