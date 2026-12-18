@@ -162,3 +162,17 @@ test('stale cohort IDs remain available to scrub history even when an eligible s
     assert.deepEqual(result.cohortIds, [2, 8]);
     assert.deepEqual(result.overlay.map(comment => comment.id), [8]);
 });
+
+test('missing or expired receipts never fall back to restarting original CI unpinned', async () => {
+    const { handle } = make('primary');
+    const verify = async () => assert.fail('no ledger, no executable reports');
+    assert.deepEqual(await activateAutomaticCiBatch({
+        ...defaults, handle, verify, spool: makeSpool({ claim: async () => ({ status: 'missing' }) }),
+    }), { status: 'missing' });
+    assert.deepEqual(await activateAutomaticCiBatch({
+        ...defaults, handle, verify, spool: makeSpool({ readHandoff: async () => ({ status: 'missing' }) }),
+    }), { status: 'missing' });
+    assert.deepEqual(await activateAutomaticCiBatch({
+        ...defaults, handle: make('fallback').handle, verify, spool: makeSpool({ claim: async () => ({ status: 'missing' }) }),
+    }), { status: 'skip' });
+});

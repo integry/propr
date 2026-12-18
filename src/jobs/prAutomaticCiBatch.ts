@@ -38,7 +38,7 @@ export type VerifiedAutomaticCiOverlay =
     | { status: 'unverified' };
 
 type Activation =
-    | { status: 'legacy' | 'skip' }
+    | { status: 'missing' | 'skip' }
     | { status: 'wait'; when: number }
     | { status: 'ready'; handle: BatchHandle; overlay: UnprocessedComment[]; cohortIds: number[]; headSha?: string };
 
@@ -142,6 +142,7 @@ async function readVerifiedOverlay(params: ActivationParams): Promise<Activation
     const { scope, lease, descriptor } = handle;
     const handoff = await spool.readHandoff(scope, lease);
     if (handoff.status === 'terminal') return { status: 'skip' };
+    if (handoff.status === 'missing') return { status: descriptor.role === 'primary' ? 'missing' : 'skip' };
     if (handoff.status !== 'sealed') return waitForBatch(now);
     const overlay: UnprocessedComment[] = [];
     let headSha: string | undefined;
@@ -169,7 +170,7 @@ export async function activateAutomaticCiBatch(params: ActivationParams): Promis
     const claim = await obtainAutomaticCiClaim(params);
     switch (claim.status) {
         case 'missing':
-            return { status: handle.descriptor.role === 'primary' ? 'legacy' : 'skip' };
+            return { status: handle.descriptor.role === 'primary' ? 'missing' : 'skip' };
         case 'deferred':
             return { status: 'wait', when: claim.resumeAt };
         case 'terminal':

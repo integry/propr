@@ -391,7 +391,8 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // request is awaited: publication re-checks both before its mutation, and
     // they are re-checked again before restoring the claimed comments, or a
     // cancelled request would be requeued (or a successor's raced).
-    const holdAutomaticCi = parseClaimedComments(record).some(comment => comment.automaticCiOverlay);
+    const claims = parseClaimedComments(record);
+    const holdAutomaticCi = claims.some(comment => comment.automaticCiExact || comment.automaticCiOverlay);
     const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record, holdAutomaticCi));
     if ('done' in notice) return notice.done;
     if (notice.delivery === 'normal_completion') {
@@ -409,9 +410,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     }
     const hold = await cancellationHold(params, record);
     if (hold) return hold;
-    const allClaims = parseClaimedComments(record);
-    const ordinaryClaims = allClaims.filter(comment => comment.automaticCiOverlay !== true);
-    if (ordinaryClaims.length) await params.restoreComments(record, ordinaryClaims);
+    if (claims.length) await params.restoreComments(record, claims);
     // A successor that adopts this phase restores (deduplicated) and schedules
     // again. A cancellation that landed while the restoration was awaited must
     // not schedule replacement work: the restored claims are withdrawn from
@@ -420,7 +419,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // withdrawal is reconciled by the next pass's initial cancellation hold.
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return lateHold;
-    if (ordinaryClaims.length) await params.scheduleRestoredComments?.(record);
+    if (claims.length) await params.scheduleRestoredComments?.(record);
     // The user can cancel while the follow-up job is being queued, too. The
     // finalizer's state read is the last one before cleanup: a cancellation it
     // finds withdraws the restored claims and holds the handoff, so the job

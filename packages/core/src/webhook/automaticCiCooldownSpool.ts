@@ -81,7 +81,7 @@ if op == 'open' or op == 'extend' then
         if op == 'open' then return {'conflict'} end
         if wake <= current or wake <= now or wake > tonumber(redis.call('HGET', key, 'maxWake'))
             or redis.call('HEXISTS', key, 'sealedBy') == 1 then return {'closed'} end
-        local expires = wake + tonumber(ARGV[6])
+        local expires = math.max(tonumber(redis.call('HGET', key, 'expires')), wake + tonumber(ARGV[6]))
         redis.call('HSET', key, 'wake', ARGV[2], 'expires', expires)
         redis.call('HDEL', key, 'owner', 'token', 'until')
         redis.call('HINCRBY', key, 'version', 1)
@@ -156,6 +156,10 @@ if op == 'append' or op == 'withdraw' then
     redis.call('HSET', key, payloadKey, ARGV[4])
     if KEYS[4] then
         local retain = tonumber(redis.call('HGET', key, 'maxWake')) + tonumber(ARGV[12])
+        -- A held PR lease can outlast the first wake. Its accepted payload
+        -- cannot expire sooner than the receipt that suppresses its redelivery.
+        redis.call('HSET', key, 'expires', retain)
+        redis.call('PEXPIREAT', key, retain)
         redis.call('SET', KEYS[4], ARGV[11], 'PXAT', retain, 'NX')
     end
     return {'stored'}

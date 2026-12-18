@@ -576,8 +576,8 @@ function followUpJobStatus(result: { partial: boolean; blocked?: boolean }): { s
 
 // Follow-ups, /fix, ultrafix cycles and reviews run, and record how they end, under their spend cap.
 export const processPullRequestCommentJob = (job: Job<CommentJobData>): Promise<JobResult> =>
-    job.data.automaticCiCooldown?.role === 'fallback' && !automaticCiBatchHandle(job, '', '')
-        ? Promise.resolve({ status: 'skipped', reason: 'automatic_ci_fallback_not_verified' })
+    job.data.automaticCiCooldown && !automaticCiBatchHandle(job, '', '')
+        ? Promise.resolve({ status: 'skipped', reason: 'automatic_ci_batch_not_verified' })
         : deferRepositoryWorkflowJob(job, () => withRunCostCap(pullRequestRunCostCapTarget(job), () => processAdmittedPRCommentJob(job)));
 
 /** Rehydrate the authoritative role pair even for a delayed or retried step. */
@@ -849,6 +849,14 @@ async function processLockedPRCommentJob(
             if (activation.status === 'wait') {
                 capacityRefused = true;
                 await delayAutomaticCiJob(job, activation.when);
+            }
+            if (activation.status === 'missing') {
+                capacityRefused = true;
+                // The same missing key may mean expired or lost accepted evidence.
+                // Never re-run only the original owner through an unpinned legacy path.
+                const reason = 'Automatic CI batch could not be verified; no reports were run.';
+                await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason });
+                return { status: 'failed', reason: 'automatic_ci_receipts_unavailable', pullRequestNumber };
             }
             if (activation.status === 'skip') {
                 capacityRefused = true;

@@ -117,7 +117,13 @@ withRedis('accepts only after both exact delayed owners are advertised, storing 
     const [, stored] = appendGuarded.mock.calls[0].arguments;
     assert.deepEqual(JSON.parse(stored.payload), { evidence, headSha: HEAD });
     assert.equal(stored.revision, evidence.updatedAt);
-    assert.equal(await f.redis.get(automaticCiCooldownReceiptKey(evidence)), f.scope.generation);
+    const receipt = automaticCiCooldownReceiptKey(evidence);
+    assert.equal(await f.redis.get(receipt), f.scope.generation);
+    const [storage] = await f.redis.keys(f.prefix + '*:' + f.scope.generation);
+    assert.ok(storage, 'durable spool exists');
+    const horizon = await f.redis.pexpiretime(receipt);
+    assert.equal(await f.redis.pexpiretime(storage), horizon);
+    assert.ok(horizon > f.schedule.wakeAt + 3_600_000, 'accepted reports survive a busy PR beyond wake plus an hour');
 });
 
 withRedis('rejects new head, stale report, or branch changes without swallowing ordinary intake', async f => {
