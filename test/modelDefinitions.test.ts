@@ -288,7 +288,7 @@ test('GPT-6.3 Astra is the preferred Codex default', () => {
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.shortAlias, 'astra');
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.openRouterId, 'openai/gpt-6.3-astra');
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.minAgentVersion, '0.177.0');
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.178.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.179.0');
 });
 
 test('GPT-6.2 Astra stays selectable as a legacy Codex model under its versioned alias and label', () => {
@@ -337,7 +337,7 @@ test('Claude Code CLI default supports every catalog model', () => {
 });
 
 test('Codex CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.178.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.179.0');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, AGENT_DEFAULT_VERSIONS.codex);
     for (const { id, minAgentVersion } of CODEX_MODELS) {
         if (!minAgentVersion) continue;

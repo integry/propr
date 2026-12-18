@@ -38,7 +38,7 @@ export const mcpClients: McpClientSetup[] = [
       { label: 'Terminal', content: url => `codex mcp add propr --url ${shellArgument(url)}` },
       { label: '~/.codex/config.toml', content: url => `[mcp_servers.propr]\nurl = ${JSON.stringify(url)}` },
     ],
-    version: 'Codex CLI 0.178.0',
+    version: 'Codex CLI 0.179.0',
     docs: 'https://developers.openai.com/codex/mcp',
   },
   {
@@ -84,7 +84,7 @@ export const mcpClients: McpClientSetup[] = [
     instruction: 'Add the propr entry under mcp.servers in your OpenCode project config.',
     signIn: 'Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.',
     snippets: [{ label: 'opencode.jsonc', content: url => JSON.stringify({ mcp: { servers: { propr: { type: 'remote', url } } } }, null, 2) }],
-    version: 'OpenCode 2.6.0',
+    version: 'OpenCode 2.6.3',
     docs: 'https://opencode.ai/docs/mcp-servers/',
   },
   {
