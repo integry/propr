@@ -11,6 +11,7 @@ import { up as addPlanWorkspace } from '../src/db/migrations/20261216010000_add_
 import { up as addMergeSnapshot } from '../src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addSubagentDefaults } from '../src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { up as addReviewWindow, down as dropReviewWindow } from '../src/db/migrations/20261217233000_add_dot_review_claim_window.js';
+import { up as addStartAck } from '../src/db/migrations/20261219000000_add_dot_implementation_start_ack.js';
 
 const NOW = 1_798_000_000_000;
 const MINUTE = 60_000;
@@ -383,4 +384,85 @@ test('retry fences an old lease and cannot restart or extend the original execut
     await worker.enqueue(correlatedReview('too-late', '3'));
     assert.equal((await coax.read('too-late'))?.state, 'expired');
     assert.equal(await worker.claim(REPO, 'scheduled', { reviewsOnly: true }), null);
+});
+
+test('unstarted implementation reservations reappear in FIFO order with a new lease', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    await addStartAck(coordinatorDb);
+    const first = make('start-first');
+    await coax.enqueue(first);
+    advance(1);
+    await coax.enqueue(make('start-second'));
+    const lanes = { ackImplementationStart: true };
+    const claim = await worker.claim(REPO, 'worker-a', lanes);
+    assert.ok(claim?.startRequired);
+    assert.equal(claim.id, first.id);
+    assert.equal(claim.leaseExpiresAt, NOW + 1 + MINUTE);
+    const inspecting = { stage: 'inspecting', message: 'Started inspecting the assigned change.' } as const;
+    assert.equal(await worker.heartbeat(REPO, 'worker-a', first.id, claim.lease), null);
+    assert.equal(await worker.checkoutPin(REPO, 'worker-a', first.id, claim.lease), null);
+    assert.equal(await worker.complete(REPO, 'worker-a', first.id, claim.lease, { status: 'succeeded', summary: 'Done' }), false);
+    assert.equal(await worker.progress(REPO, 'worker-a', first.id, claim.lease, { ...inspecting, stage: 'editing' }), false);
+    assert.equal(await worker.progress(REPO, 'different-worker', first.id, claim.lease, inspecting), false);
+    assert.equal(await worker.progress('example/other', 'worker-a', first.id, claim.lease, inspecting), false);
+
+    advance(MINUTE);
+    assert.equal((await coax.read(first.id))?.state, 'pending');
+    assert.equal(await worker.progress(REPO, 'worker-a', first.id, claim.lease, inspecting), false);
+    const [again, other] = await Promise.all([worker.claim(REPO, 'worker-a', lanes), coax.claim(REPO, 'worker-b', lanes)]);
+    assert.ok(again && other);
+    const reclaimed = again.id === first.id ? again : other;
+    const owner = again.id === first.id ? 'worker-a' : 'worker-b';
+    assert.deepEqual([again.id, other.id].sort(), ['start-first', 'start-second']);
+    assert.notEqual(reclaimed.lease, claim.lease);
+    assert.equal(reclaimed.expiresAt, first.expiresAt);
+    assert.equal(await worker.progress(REPO, 'worker-a', first.id, claim.lease, inspecting), false);
+    assert.equal(await worker.progress(REPO, owner, first.id, reclaimed.lease, inspecting), true);
+    assert.equal(await worker.heartbeat(REPO, owner, first.id, reclaimed.lease), NOW + 1 + 6 * MINUTE);
+    assert.equal((await worker.checkoutPin(REPO, owner, first.id, reclaimed.lease))?.baseSha, BASE);
+    advance(2 * MINUTE);
+    assert.deepEqual((await coax.read(first.id))?.progress.map(step => step.stage), ['inspecting']);
+    assert.equal(await coax.claim(REPO, 'worker-c', { reviewsOnly: true }), null);
+    assert.equal((await coax.claim(REPO, 'worker-c', lanes))?.id, 'start-second', 'a confirmed start is not reclaimed on the short deadline');
+    assert.equal(await worker.complete(REPO, owner, first.id, reclaimed.lease, { status: 'succeeded', summary: 'Done' }), true);
+    assert.equal((await coax.read(first.id))?.result?.status, 'succeeded');
+});
+
+test('implementation start is negotiated without changing legacy, review, Stop, or task deadlines', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    const first = make('compat', { expiresAt: NOW + 5_000 });
+    await coax.enqueue(first);
+    await assert.rejects(worker.claim(REPO, 'new-worker', { ackImplementationStart: true }), /not available/);
+    await addStartAck(coordinatorDb);
+    const claim = await worker.claim(REPO, 'new-worker', { ackImplementationStart: true });
+    assert.ok(claim?.startRequired);
+    assert.equal(claim.leaseExpiresAt, first.expiresAt);
+    assert.equal(await worker.progress(REPO, 'new-worker', first.id, claim.lease, {
+        stage: 'inspecting', message: 'Started inspecting the assigned change.',
+    }), true);
+    assert.equal(await worker.heartbeat(REPO, 'new-worker', first.id, claim.lease), first.expiresAt);
+    advance(5_000);
+    assert.equal(await worker.complete(REPO, 'new-worker', first.id, claim.lease, { status: 'succeeded', summary: 'Done' }), false);
+    assert.equal((await coax.read(first.id))?.state, 'expired');
+
+    await coax.enqueue(make('legacy'));
+    const legacy = await worker.claim(REPO, 'old-worker');
+    assert.ok(legacy);
+    assert.equal(legacy.startRequired, undefined);
+    assert.ok(await worker.heartbeat(REPO, 'old-worker', legacy.id, legacy.lease));
+
+    await coax.enqueue(make('stopped'));
+    const stopped = await worker.claim(REPO, 'new-worker', { ackImplementationStart: true });
+    assert.ok(stopped?.startRequired);
+    assert.equal(await coax.cancel(stopped.id), true);
+    advance(MINUTE);
+    assert.equal(await worker.claim(REPO, 'new-worker', { ackImplementationStart: true }), null);
+    assert.equal((await coax.read(stopped.id))?.state, 'cancelled');
+
+    const { expiresAt: _, ...review } = make('review-no-start', { kind: 'analyze', prNumber: 40, responseFormat: 'text' });
+    await coax.enqueue({ ...review, reviewResultTimeoutMs: 20 * MINUTE });
+    const readOnly = await worker.claim(REPO, 'reviewer', { reviewsOnly: true, ackImplementationStart: true });
+    assert.ok(readOnly?.prReview);
+    assert.equal(readOnly.startRequired, undefined);
+    assert.ok(await worker.heartbeat(REPO, 'reviewer', readOnly.id, readOnly.lease));
 });

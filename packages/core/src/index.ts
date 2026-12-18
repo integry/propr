@@ -551,6 +551,7 @@ export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 export { DotCheckoutStore, type DotCheckoutPin } from './agents/dot/DotCheckoutStore.js';
 export { DotCheckoutTreePolicyError, makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
 export { DOT_CHECKOUT_TEXT_LIMITS, listDotCheckoutTextFiles, readDotCheckoutTextFile } from './agents/dot/dotCheckoutText.js';
+export { DOT_IMPLEMENTATION_START_ACK_MS } from './agents/dot/dotLeaseTiming.js';
 export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
