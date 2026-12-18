@@ -287,6 +287,9 @@ export class PluginStore {
       if (problem) throw new PluginError(400, problem);
       if (value === null) {
         if (row.enabled && requiredPluginConnections(manifest).includes(connection.name)) throw new PluginError(409, `Connection ${connection.name} is required while the plugin is enabled; disable it first`);
+        // A disabled plugin still destroys its machines with this connection: clearing it would leave them billing.
+        const machines = await liveProviderMachineCount(trx, pluginId);
+        if (machines > 0) throw new PluginError(409, `The plugin still has ${machines} runner machine(s) up, and destroying them needs connection ${connection.name}; wait until they are destroyed (Runners page), then clear it`);
         await trx('plugin_secrets').where({ plugin_id: pluginId, connection_name: connection.name }).delete();
         await trx('plugin_installations').where({ plugin_id: pluginId }).update(this.touched(actor, loaded));
         return { action: 'clear_connection', detail: { connection: connection.name } };

@@ -66,12 +66,13 @@ export async function evaluateWorkerIntakeReadiness(deps: WorkerIntakeReadinessD
 
     const model = (agent: AgentConfig) => agent.defaultModel?.trim()
         || (legacyDefault ? getPreferredModelForAgent(agent) ?? undefined : undefined);
-    const candidates = defaultRoutes
-        ? defaultRoutes.flatMap(route => {
-            const agent = runnable.find(candidate => candidate.alias === route.alias && candidate.supportedModels.includes(route.model));
-            return agent ? [{ agent, model: route.model }] : [];
-        })
-        : runnable.map(agent => ({ agent, model: model(agent) }));
+    const routed = defaultRoutes?.flatMap(route => {
+        const agent = runnable.find(candidate => candidate.alias === route.alias && candidate.supportedModels.includes(route.model));
+        return agent ? [{ agent, model: route.model }] : [];
+    });
+    // A default pool with every member down is not the instance down: work assigned to another runnable agent
+    // still goes on (as with a single default agent below), and the pool's own runs report their runners' state.
+    const candidates = routed?.length ? routed : runnable.map(agent => ({ agent, model: model(agent) }));
 
     if (!candidates.length) return 'runtime_unavailable';
     const authenticated = (await Promise.all(candidates.map(async candidate =>

@@ -340,8 +340,9 @@ runs on the worker and does all the scaling:
   A failed `destroy` is retried with backoff and surfaced to operators, since
   a surviving machine keeps costing money. Machines already up are still
   checked and destroyed after their plugin is disabled, and a disabled runner
-  or plugin keeps no machine warm. A plugin cannot be uninstalled while any of
-  its machines is up, since destroying one needs its connection.
+  or plugin keeps no machine warm. A plugin cannot be uninstalled, nor its
+  connection cleared, while any of its machines is up, since destroying one
+  needs that connection.
 - **Machines that stop before joining.** A starting machine that the service
   reports failed or gone (an image whose entrypoint exits, a crash at boot), or
   that is still not joined when the join timeout passes (it boots but cannot

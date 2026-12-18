@@ -212,8 +212,11 @@ test('a plugin whose runner machines are still up cannot be uninstalled: destroy
   await f.database('runner_provider_machines').insert(machine);
   await assert.rejects(f.store.uninstall('1', ID, ID), refused(409, /still has 1 runner machine\(s\) up/));
   assert.equal((await f.database('plugin_installations').count({ n: '*' }))[0].n, 1, 'the installation and its connection stay');
-  // Disabling stays possible: machines already up are still destroyed.
+  // Disabling stays possible: machines already up are still destroyed, with the connection, which cannot be cleared meanwhile.
   assert.equal((await f.store.setEnabled('1', ID, false)).state, 'installed');
+  await f.store.setConnection('1', ID, 'example-token', SENTINEL);
+  await assert.rejects(f.store.setConnection('1', ID, 'example-token', null), refused(409, /destroying them needs connection example-token/));
+  assert.equal(Number((await f.database('plugin_secrets').count({ n: '*' }))[0].n), 1, 'the connection stays');
   await f.database('runner_provider_machines').where({ provisioning_id: 'p-1' }).update({ state: 'destroyed' });
   assert.equal((await f.store.uninstall('1', ID, ID)).state, 'available');
 });

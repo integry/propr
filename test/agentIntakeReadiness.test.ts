@@ -360,6 +360,16 @@ test('a synthetic default uses its enabled members for runtime and credential ch
     assert.equal(state, 'ready');
 });
 
+test('a default pool with every member down still lets work for another runnable agent in', async () => {
+    const outside: AgentConfig = { ...agent, id: 'codex', alias: 'codex', type: 'codex', supportedModels: ['gpt-6'], defaultModel: 'gpt-6' };
+    const defaultAgent = { ...agent, id: 'synthetic', alias: 'routing', defaultModel: 'balanced' };
+    const config = { agents: [agent, outside], defaultAgent, defaultRoutes: [{ alias: agent.alias, model: agent.defaultModel! }], credentialsReady: readyCredentials };
+    // Every runner of the pool's member is offline; an agent outside the pool is up and signed in.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex' }), 'ready');
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex', credentialsReady: async () => false }), 'agent_credentials_missing');
+});
+
 test('an agent is runnable when any runner it lists is ready, so a revoked or offline first runner does not block intake', async () => {
     const { anyListedRunnerReady } = await import('../src/workerIntakeReadiness.js');
     const runner = (id: string) => ({ id, kind: 'remote', settings: {}, enabled: true });
