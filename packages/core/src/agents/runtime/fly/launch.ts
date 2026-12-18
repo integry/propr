@@ -87,7 +87,7 @@ function prepareMounts(mounts: readonly AgentRunMount[], provider: RemoteAgentTy
         if (m.credentialStore) {
             const { store } = m.credentialStore;
             if (m.credentialStore.provider !== provider || storePaths.has(store)) throw new Error('Mismatched Fly credential store');
-            requests.push({ provider, id: store, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly });
+            requests.push({ provider, id: store, store, canonicalRoot: m.source, readOnly: m.readOnly && (provider === 'pi' || provider === 'opencode') });
             storePaths.set(store, provider === 'pi' ? PI_REMOTE_SOURCE_DIR : m.target);
         } else if (m.target === SEED) {
             const file = readRegularFileInside(path.dirname(m.source), path.basename(m.source), MAX_RETURNED_CREDENTIAL_BYTES);

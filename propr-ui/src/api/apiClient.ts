@@ -182,7 +182,7 @@ export const getDesktopSocketConfigurationKey = (): string => {
 };
 export const INSTANCE_AUTHORIZATION_CHANGED_EVENT = 'propr:instance-authorization-changed';
 const TOKEN_REFRESHED_CODE = 'TOKEN_REFRESHED';
-const SAFE_PUBLIC_ERROR_CODES = new Set(['AGENT_VERSION_LOOKUP_UNAVAILABLE']);
+const SAFE_PUBLIC_ERROR_CODES = new Set(['AGENT_VERSION_LOOKUP_UNAVAILABLE', 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE']);
 
 export class DemoModeReadOnlyError extends Error {
   readonly code = DEMO_MODE_READ_ONLY_CODE;
