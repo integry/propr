@@ -124,9 +124,10 @@ When you can reach the machine over SSH, bootstrap it from your workstation.
 
 - **Join over SSH.** Use `propr runner add <name> --ssh user@host`, or
   `propr runner token <id> --ssh user@host` for an existing runner. Either
-  prints an SSH command that prefers `~/.local/bin` to the remote shell’s
-  default `PATH`. It checks that the remote CLI supports both `runner join`
-  and `runner install` before using the enrolment token.
+  prints an SSH command that tries `~/.local/bin` before the remote shell’s
+  default `PATH`. If the personal installation is missing or stale, it checks
+  the default `PATH` instead. Both `runner join` and `runner install` must be
+  supported by the same CLI before it uses the enrolment token.
 
   If the check fails, install or update `propr-cli` on the remote user’s
   non-interactive `PATH`. For an `nvm` install, open an interactive SSH shell,

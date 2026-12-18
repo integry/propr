@@ -386,6 +386,45 @@ test('printed SSH join works with a non-interactive PATH and never consumes a to
     assert.equal(installed.stdout, `join url=${url} env=${token}\ninstalled\n`);
 });
 
+test('printed SSH join falls back to the original PATH when the personal CLI is stale', { skip: process.platform === 'win32' }, t => {
+    const root = mkdtempSync(joinPath(tmpdir(), 'propr-runner-ssh-fallback-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const home = joinPath(root, 'account with spaces');
+    const system = joinPath(root, 'system with spaces');
+    const local = joinPath(home, '.local', 'bin');
+    mkdirSync(system);
+    mkdirSync(local, { recursive: true });
+    writeFileSync(joinPath(system, 'ssh'), '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = ops@build-1 ] || exit 99\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    writeFileSync(joinPath(local, 'propr'), [
+        '#!/bin/sh',
+        'if [ "$2" = join ] && [ "$3" = --help ]; then exit 0; fi',
+        'printf "personal CLI incompatible\\n" >&2',
+        'exit 2',
+    ].join('\n'), { mode: 0o700 });
+    writeFileSync(joinPath(system, 'propr'), [
+        '#!/bin/sh',
+        '[ "$1" = runner ] && [ "$(command -v node)" = "$FIXTURE_NODE" ] || exit 7',
+        'if [ "$3" = --help ]; then [ -z "${PROPR_RUNNER_TOKEN-}" ]; exit "$?"; fi',
+        'case "$2" in',
+        'join) [ "$#" = 4 ] && [ "$4" = --no-connect ] && [ "$PROPR_RUNNER_TOKEN" = "$FIXTURE_TOKEN" ] || exit 5; printf "system joined\\n";;',
+        'install) [ "$#" = 2 ] && [ -z "${PROPR_RUNNER_TOKEN-}" ] || exit 6; printf "system installed\\n";;',
+        '*) exit 8;;',
+        'esac',
+    ].join('\n'), { mode: 0o700 });
+    const node = joinPath(system, 'node');
+    writeFileSync(node, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    writeFileSync(joinPath(local, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    const token = "fixture'; $not_expanded";
+    const { sshCommand } = runnerJoinInstructions(token, 'unused', 'https://propr.example.com', 'ops@build-1');
+    const installed = spawnSync('/bin/sh', ['-c', sshCommand], {
+        encoding: 'utf8',
+        env: { HOME: home, PATH: system, FIXTURE_NODE: node, FIXTURE_TOKEN: token, PROPR_RUNNER_TOKEN: 'stale-env-token' },
+    });
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.equal(installed.stdout, 'system joined\nsystem installed\n');
+    assert.doesNotMatch(installed.stderr, /fixture|stale-env-token|personal CLI incompatible/);
+});
+
 test('load samples are aggregated per runner and published at most once per throttle window', async () => {
     resetRunnerLoad();
     const published: RunnerUpdatePayload[] = [];
