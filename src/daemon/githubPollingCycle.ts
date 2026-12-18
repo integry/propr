@@ -11,6 +11,7 @@ import {
     handleError,
     logger,
     readAgentIntakeBlocker,
+    readPrOriginRegistry,
     retryConfigs,
     withRetry,
 } from '@propr/core';
@@ -72,6 +73,7 @@ export async function runGitHubPollingCycle(
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN: modelLabelPattern,
                     readIntakeBlocker: readBlocker,
+                    readPrOrigins: readPrOriginRegistry,
                 });
             }
 

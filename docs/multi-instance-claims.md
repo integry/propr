@@ -173,6 +173,54 @@ handoff, publication through a fenced writer, takeover notices
 and live intake remain out of scope. Never use these records to decide who
 may run a task or remove a processing label.
 
+### Optional PR comment origin receipts
+
+The narrow comment-intake safeguard does not use any of the shadow tables.
+For a GitHub.com repository, an operator can provision a local snapshot of
+signed origin receipts. When the snapshot proves exactly one trusted issuer for
+the authenticated repository ID and pull request number, only that instance
+admits actionable PR conversation or inline review comments. A verified foreign
+receipt prevents queueing, refusal or command replies and per-comment admission
+receipts on that peer. The owner still applies the existing author, trigger and
+assignment rules. No proof, disagreement, an unreadable snapshot, or an event
+without the authenticated resource identity leaves existing behavior unchanged.
+Changing the repository name or the PR head does not change its GitHub identity.
+
+This is disabled by default. Give cooperating instances distinct, stable
+`PROPR_INSTANCE_ID` values and point `PROPR_PR_ORIGIN_REGISTRY_FILE` at a small
+regular file at an absolute path on each controller/daemon. Mount this file
+outside agent worktrees and keep it writable only by trusted operators;
+symlinks and files writable by the group or everyone are not used. Replace snapshots atomically
+instead of editing in place. A restored instance should keep its original
+instance ID and trust configuration. Only enable where every cooperating peer
+uses the same evidence and the origin receives the GitHub events independently;
+a local ignore is not a delivery or failover request.
+
+The deployment supplies the snapshot. Its JSON has `version: 1`, `issuers`
+and `origins` arrays:
+
+- Each issuer has `id` (its stable instance ID), `publicKey` (a canonical unpadded
+  base64url Ed25519 SPKI DER public key), and `repositories` (decimal-string
+  GitHub repository IDs it is authorized to attest for). Do not share signing
+  keys between instances or with coding agents.
+- Each origin has `host: "github.com"`, `repositoryId` (decimal string),
+  `pullRequestNumber` (positive integer), `issuer`, and `signature` (canonical
+  unpadded base64url Ed25519 over the UTF-8 bytes of compact JSON
+  `["propr-pr-origin-v1","github.com",repositoryId,pullRequestNumber,issuer]`).
+  Mint only after the trusted publisher confirms the exact PR creation or
+  verifies its own authenticated creation record. Do not sign a PR just because
+  of a GitHub author, branch, description, label, or missing local task.
+- Keep the file at most 256 KiB and at most 64 issuers and 2,048 receipts.
+  Duplicate receipts are harmless; distinct trusted issuers for the same PR
+  leave ownership unknown. Revoking a key or removing a receipt restores the
+  unknown path, not ownership by another peer.
+
+There is no automatic minting, registration, distribution, lease or transfer
+protocol in this increment. Existing queued work, CI-triggered work, branch and
+conflict sweeps, status updates, direct API submissions and delivery policy are
+not governed by this check. Do not treat this as safe shared-repository mode;
+without an independently verified setup, keep repository lists disjoint.
+
 ### Rollout boundary
 
 Leave single-instance repositories on today's path with no coordination call.

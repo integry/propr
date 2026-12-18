@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, mock, test } from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWebhookIssueCommentCreatedEvent, createWebhookPRReviewCommentCreatedEvent } from './testHelpers.js';
 import { parentExecutionMarker, parentScopeFromCommentJob, parentScopeFromIssueBody } from '../packages/core/src/agents/agentRunNesting.js';
+import { readPrOriginRegistry } from '../packages/core/src/intake/prOriginRegistry.js';
 
 const root = await mkdtemp(path.join(tmpdir(), 'followup-gate-'));
 process.env.DATA_DIR = root;
@@ -663,8 +665,10 @@ describe('processCommentEvent with the assignment gate', () => {
 
 // ========== Polling intake ==========
 
+const originRepository = { id: 377, html_url: `https://github.com/${OWNER}/${REPO}` };
+
 describe('pollForPullRequestComments with the assignment gate', () => {
-    const openPr = { number: PR, title: 'PR', labels: [{ name: 'AI' }], head: { ref: 'feature-branch' } };
+    const openPr = { number: PR, title: 'PR', labels: [{ name: 'AI' }], head: { ref: 'feature-branch' }, base: { repo: originRepository } };
     const comments = [
         { id: 1, body: 'from alice', user: ALICE, created_at: '2026-10-09T10:00:00Z' },
         { id: 2, body: 'from bob', user: BOB, created_at: '2026-10-09T10:01:00Z' },
@@ -686,10 +690,65 @@ describe('pollForPullRequestComments with the assignment gate', () => {
             resolveReceiptAuthor,
             PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
             MODEL_LABEL_PATTERN: '^llm-(.+)$',
+            readPrOrigins: readPrOriginRegistry,
         });
         const jobs = mockQueueAdd.mock.calls.map(call => (call.arguments as unknown[])[1] as { comments: Array<{ id: number }> });
         return jobs.flatMap(job => job.comments.map(comment => comment.id));
     }
+
+    test('only the verified owner admits actionable comments across independent webhook and polling instances', async t => {
+        const owner = 'staging';
+        const keys = generateKeyPairSync('ed25519');
+        const registryPath = path.join(root, 'test-pr-origins.json');
+        const receipt = { host: 'github.com', repositoryId: String(originRepository.id), pullRequestNumber: PR, issuer: owner };
+        const message = Buffer.from(JSON.stringify(['propr-pr-origin-v1', receipt.host, receipt.repositoryId, receipt.pullRequestNumber, receipt.issuer]));
+        await writeFile(registryPath, JSON.stringify({
+            version: 1,
+            issuers: [{ id: owner, publicKey: keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'), repositories: [receipt.repositoryId] }],
+            origins: [{ ...receipt, signature: sign(null, message, keys.privateKey).toString('base64url') }],
+        }), { mode: 0o644 });
+        const previousPath = process.env.PROPR_PR_ORIGIN_REGISTRY_FILE;
+        const previousIdentity = process.env.PROPR_INSTANCE_ID;
+        t.after(() => {
+            if (previousPath === undefined) delete process.env.PROPR_PR_ORIGIN_REGISTRY_FILE;
+            else process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = previousPath;
+            if (previousIdentity === undefined) delete process.env.PROPR_INSTANCE_ID;
+            else process.env.PROPR_INSTANCE_ID = previousIdentity;
+        });
+        process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = registryPath;
+        process.env.PROPR_INSTANCE_ID = 'production';
+        gateEnabled = true;
+        github.assignees.set(PR, [ALICE]);
+
+        const other = createMockRedis();
+        const prose = prCommentEvent('please fix', ALICE);
+        const command = prCommentEvent('/review', ALICE);
+        const manual = prCommentEvent('please fix this manual PR', ALICE);
+        const inline = createWebhookPRReviewCommentCreatedEvent({
+            comment: { id: 900, body: 'please fix', user: ALICE }, pullRequest: { number: PR },
+        });
+        for (const event of [prose, command, inline]) Object.assign(event.repository, originRepository);
+        Object.assign(manual.repository, originRepository, { id: 378 });
+        command.comment.updated_at = command.comment.created_at;
+
+        for (const event of [prose, command]) {
+            assert.deepEqual(await processCommentEvent(event, 'issue_comment', 'other', createConfig(other)), { status: 'ignored', reason: 'foreign_pr_origin' });
+        }
+        assert.deepEqual(await processCommentEvent(inline, 'pull_request_review_comment', 'other', createConfig(other)), { status: 'ignored', reason: 'foreign_pr_origin' });
+        assert.deepEqual(await poll(other, [{ ...prose.comment, user: ALICE }, { ...command.comment, user: ALICE }]), []);
+        assert.equal(assigneeReads(), 0);
+        assert.equal(github.posted.length, 0);
+        assert.equal(other._store.size, 1); // only general polling watermark, no claims or receipts
+
+        assert.equal((await processCommentEvent(manual, 'issue_comment', 'manual', createConfig(other))).status, 'accepted');
+        process.env.PROPR_INSTANCE_ID = owner;
+        const owningRedis = createMockRedis();
+        assert.equal((await processCommentEvent(prose, 'issue_comment', 'owner', createConfig(owningRedis))).status, 'accepted');
+        assert.equal((await processCommentEvent(command, 'issue_comment', 'owner', createConfig(owningRedis))).status, 'accepted');
+        const polledOnly = prCommentEvent('please fix this from the poll', ALICE);
+        await poll(owningRedis, [{ ...polledOnly.comment, user: ALICE }]);
+        assert.equal(mockQueueAdd.mock.callCount(), 4); // one manual PR plus three jobs on the owning instance
+    });
 
     for (const repoSpelling of [`${OWNER}/${REPO}`, `${OWNER}/${REPO}`.toUpperCase()]) {
         test(`one /review when a poll of ${repoSpelling} races its webhook`, async () => {
