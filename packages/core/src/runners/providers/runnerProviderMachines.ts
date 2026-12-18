@@ -13,6 +13,14 @@ export const PROVIDER_MACHINE_STATES = ['provisioning', 'starting', 'ready', 'de
 export type ProviderMachineState = typeof PROVIDER_MACHINE_STATES[number];
 /** States in which a machine may exist on the service and cost money: it keeps its slots. */
 export const LIVE_PROVIDER_MACHINE_STATES: readonly ProviderMachineState[] = ['provisioning', 'starting', 'ready', 'destroying'];
+
+/** How many machines of plugin `pluginId` are not destroyed yet (none on a database without the table, as some tests use). */
+export async function liveProviderMachineCount(database: Knex, pluginId: string): Promise<number> {
+    if (!await database.schema.hasTable('runner_provider_machines')) return 0;
+    const row = await database('runner_provider_machines').where({ plugin_id: pluginId }).whereIn('state', [...LIVE_PROVIDER_MACHINE_STATES])
+        .count<{ count: string | number }[]>({ count: '*' }).first();
+    return Number(row?.count ?? 0);
+}
 /** Why a machine is destroyed. */
 export type ProviderMachineDestroyReason =
     | 'join_timeout' | 'idle' | 'run_ended' | 'revoked' | 'provision_failed' | 'failed' | 'runner_removed' | 'settings_changed' | 'orphan';

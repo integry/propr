@@ -1,7 +1,7 @@
 import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_CONNECTION_VALUE_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
+  PLUGIN_CONNECTION_VALUE_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
   type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
@@ -14,10 +14,12 @@ import { extensionOAuth, type ExtensionOAuthUrls } from '../extensions/extension
 import { discardOAuthConnectionsOf, oauthConnectionStates } from '../extensions/extensionOAuthState.js';
 import { PluginContributions, oauthServersOf, pluginContributionViews, type PluginOAuthClient } from './pluginContributions.js';
 import { pluginTemplateIds } from './pluginTemplates.js';
+import { parseOAuthClient, parseRepositories } from './pluginStoreInput.js';
 import { pluginSettingHostProblems } from './pluginSettingHosts.js';
 import { checkPluginConnection, providerTokenRefusals, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
+import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
 import { pluginCommandConflicts } from './pluginCommands.js';
@@ -32,7 +34,6 @@ export { PluginError } from './pluginState.js';
 const AUDIT_LIMIT = 50;
 const SECRET_COLUMNS = ['plugin_id', 'connection_name', 'set_by', 'set_at'] as const;
 /** A pre-registered OAuth client id, as the extension library accepts it. */
-const CLIENT_ID_PATTERN = /^[\x21-\x7e]{1,512}$/;
 
 interface Loaded { manifest: PluginManifest | null; row: PluginInstallationRow | undefined; secrets: PluginSecretRow[] }
 type Change = { action: PluginAuditAction; detail?: Record<string, unknown>; resetRepositories?: boolean; deactivateOnly?: boolean };
@@ -397,6 +398,9 @@ export class PluginStore {
     return this.write(actor, id, async (trx, loaded, pluginId) => {
       const row = PluginStore.installed(loaded);
       if (confirm !== pluginId) throw new PluginError(400, 'Confirm the uninstall by repeating the plugin id; settings and connections are deleted');
+      // Destroying a runner machine needs this installation and its connection: removing them would leave the machines billing.
+      const machines = await liveProviderMachineCount(trx, pluginId);
+      if (machines > 0) throw new PluginError(409, `The plugin still has ${machines} runner machine(s) up. Disable or remove the runners it provides and wait until their machines are destroyed (Runners page), then uninstall it`);
       await trx('plugin_secrets').where({ plugin_id: pluginId }).delete();
       // The installation row first: a concurrent ctx.state write holds it until it commits (so its row is deleted below) or finds it gone.
       await trx('plugin_installations').where({ plugin_id: pluginId }).delete();
@@ -494,21 +498,4 @@ export class PluginStore {
     await this.auditOnly(target.pluginId, 'disconnect_oauth', actor, { connection: target.connection, servers: target.servers.map(s => s.name) });
     return this.view(target.pluginId, await this.load(target.pluginId, this.database, true));
   }
-}
-
-function parseOAuthClient(value: unknown): PluginOAuthClient | null {
-  if (value === null) return null;
-  const invalid = () => new PluginError(400, 'client must be null or { clientId, clientSecret? }: a client id of 1 to 512 printable characters without spaces and an optional secret of 1 to 4096');
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => key !== 'clientId' && key !== 'clientSecret')) throw invalid();
-  const { clientId, clientSecret } = value as Record<string, unknown>;
-  if (typeof clientId !== 'string' || !CLIENT_ID_PATTERN.test(clientId)) throw invalid();
-  if (clientSecret !== undefined && clientSecret !== null && (typeof clientSecret !== 'string' || !PLUGIN_SECRET_PATTERN.test(clientSecret))) throw invalid();
-  return { clientId, ...(typeof clientSecret === 'string' ? { clientSecret } : {}) };
-}
-
-function parseRepositories(value: unknown): string[] | null {
-  if (value === null) return null;
-  if (!Array.isArray(value) || value.length > PLUGIN_REPOSITORY_LIMIT || value.some(item => typeof item !== 'string' || !PLUGIN_REPOSITORY_PATTERN.test(item))) throw new PluginError(400, `repositories must be null or up to ${PLUGIN_REPOSITORY_LIMIT} owner/repo names`);
-  const unique = [...new Set(value as string[])];
-  return unique.length ? unique : null;
 }

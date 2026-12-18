@@ -203,6 +203,21 @@ test('a changed package version needs the secret acknowledgement again before en
   assert.equal((await f.store.setEnabled('1', ID, true)).state, 'enabled');
 });
 
+test('a plugin whose runner machines are still up cannot be uninstalled: destroying them needs its connection', async t => {
+  const f = await fixture(t);
+  await f.store.install('1', ID, ['example-local']);
+  const { up } = await import('../src/db/migrations/20261213000000_create_runner_provider_machines.js');
+  await up(f.database);
+  const machine = { provisioning_id: 'p-1', runner: 'cloud', plugin_id: ID, provider_id: 'vm', mode: 'host', state: 'ready', requested_at: 1, updated_at: 1 };
+  await f.database('runner_provider_machines').insert(machine);
+  await assert.rejects(f.store.uninstall('1', ID, ID), refused(409, /still has 1 runner machine\(s\) up/));
+  assert.equal((await f.database('plugin_installations').count({ n: '*' }))[0].n, 1, 'the installation and its connection stay');
+  // Disabling stays possible: machines already up are still destroyed.
+  assert.equal((await f.store.setEnabled('1', ID, false)).state, 'installed');
+  await f.database('runner_provider_machines').where({ provisioning_id: 'p-1' }).update({ state: 'destroyed' });
+  assert.equal((await f.store.uninstall('1', ID, ID)).state, 'available');
+});
+
 test('a plugin an upgrade removed from the registry can only be disabled or uninstalled', async t => {
   const f = await fixture(t);
   await f.store.install('1', ID, ['example-local']);

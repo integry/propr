@@ -41,7 +41,7 @@ const definition = (settings: Record<string, string | number | boolean> = {}, id
 interface Harness {
   database: Knex; fake: FakeRunnerProvider; controller: RunnerProviderController; clock: { now: number };
   runners: Map<string, EnrolledMachineRunner>; tokens: string[]; retired: string[]; notices: ProviderMachine[];
-  health: { usable: boolean; reason?: string; generation?: string }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
+  health: { usable: boolean; reason?: string; generation?: string; retiring?: boolean }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
   join(provisioningId?: string): Promise<void>;
   restart(): RunnerProviderController;
 }
@@ -71,7 +71,7 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
   const runners = new Map<string, EnrolledMachineRunner>();
   const tokens: string[] = []; const retired: string[] = []; const notices: ProviderMachine[] = [];
   const invocations: Harness['invocations'] = [];
-  const health = { usable: true, generation: 'a'.repeat(64) } as { usable: boolean; reason?: string; generation?: string };
+  const health = { usable: true, generation: 'a'.repeat(64) } as { usable: boolean; reason?: string; generation?: string; retiring?: boolean };
   const definitions = options.definitions ?? [definition()];
   const build = () => new RunnerProviderController({
     database, now: () => clock.now, instanceId: 'test-instance', instanceUrl: INSTANCE_URL, environment: options.environment ?? {},
@@ -86,7 +86,7 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
       }
       return run;
     },
-    pluginHealth: async () => ({ usable: health.usable, reason: health.reason }),
+    pluginHealth: async () => ({ usable: health.usable, reason: health.reason, ...(health.retiring ? { retiring: true } : {}) }),
     credentialGeneration: async (_plugin, connection) => connection === 'api-token' ? health.generation ?? null : null,
     createMachineRunner: async ({ id }) => { runners.set(id, { state: 'pending', connected: false }); const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
     mintMachineRunnerToken: async id => { const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
@@ -223,6 +223,42 @@ test('an idle host machine is destroyed after the idle time, keeping minWarm mac
   assert.equal(h.fake.machines.size, 1, 'one idle machine destroyed, minWarm kept');
   const destroyed = (await h.controller.store.all()).filter(m => m.state === 'destroyed');
   assert.deepEqual(destroyed.map(m => m.destroyReason), ['idle']);
+});
+
+test('a disabled runner, or one whose plugin is disabled, keeps no machine warm', async t => {
+  for (const turnOff of ['runner', 'plugin'] as const) {
+    const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 2 })] });
+    await h.controller.tick();
+    await h.join();
+    assert.equal(h.fake.machines.size, 1, `${turnOff}: minWarm starts one machine`);
+    if (turnOff === 'runner') h.definitions[0] = { ...h.definitions[0], enabled: false };
+    else Object.assign(h.health, { usable: false, retiring: true, reason: 'plugin acme-cloud is disabled' });
+    h.clock.now += 121_000;
+    await h.controller.tick();
+    await h.controller.tick();
+    assert.equal(h.fake.machines.size, 0, `${turnOff}: the warm machine is destroyed once idle`);
+    assert.deepEqual((await h.controller.store.all()).map(m => m.destroyReason), ['idle'], turnOff);
+  }
+});
+
+test('machines that boot but whose runner never joins are not replaced without end: three join timeouts block the runner', async t => {
+  // A machine that cannot reach the instance (wrong URL, firewall) runs until the join timeout; each one used to be
+  // replaced while a run waited, a new billable machine every five minutes without limit.
+  const h = await harness(t);
+  h.fake.handlers.status = async () => ({ state: 'running' });
+  let settled = false;
+  const waiting = h.controller.acquire('cloud', { pollMs: 10, signal: AbortSignal.timeout(10_000) }).finally(() => { settled = true; });
+  const rejected = assert.rejects(waiting, /3 machines in a row did not get their runner joined; the last: its runner did not join within 300 s/);
+  for (let round = 0; round < 5 && !settled; round++) {
+    await h.controller.tick();
+    h.clock.now += 301_000;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  await rejected;
+  const rows = await h.database('runner_provider_machines').select('state', 'destroy_reason');
+  assert.equal(rows.length, PROVISION_MAX_ATTEMPTS, 'no machine after the third');
+  assert.ok(rows.every(row => row.state === 'destroyed' && row.destroy_reason === 'join_timeout'));
+  assert.equal(h.controller.availabilityOf('cloud').usable, false);
 });
 
 test('an ephemeral machine runs one run and is destroyed when it ends', async t => {
@@ -742,7 +778,7 @@ test('machines that stop before their runner joins are not replaced without end:
   let settled = false;
   const waiting = h.controller.acquire('cloud', { pollMs: 10, signal: AbortSignal.timeout(10_000) }).finally(() => { settled = true; });
   const rejected = assert.rejects(waiting,
-    /its last machine could not be provisioned \(3 machines in a row stopped before their runner joined; the last: Acme machine stopped \(exit code 64\)\)/);
+    /its last machine could not be provisioned \(3 machines in a row did not get their runner joined; the last: Acme machine stopped \(exit code 64\)\)/);
   // One status ask per machine a minute; stop before the cooldown (after which the runner is rightly tried again).
   for (let minute = 0; minute < 4 && !settled; minute++) {
     await h.controller.tick();
