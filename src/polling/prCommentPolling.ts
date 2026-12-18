@@ -119,6 +119,7 @@ export async function pollForPullRequestComments(
         // A missing issue snapshot must not interrupt PR comment processing.
         if (octokit.graphql) {
             for (const pr of prs) {
+                if (inCooldown()) return;
                 try {
                     await pollPublishedIssueUpdates({ owner, repo }, pr.number, {
                         github: { graphql: octokit.graphql }, redis: config.redisClient, correlationId,
@@ -130,8 +131,9 @@ export async function pollForPullRequestComments(
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.
-        if (await config.readIntakeBlocker?.()) return;
+        if (inCooldown() || await config.readIntakeBlocker?.()) return;
         for (const pr of prs) {
+            if (inCooldown()) return;
             await reconcileUltrafixForPR(pr, repoContext, config.redisClient);
         }
     } catch (error) {

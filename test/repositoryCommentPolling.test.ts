@@ -164,7 +164,8 @@ test('later page failures, denied access and cooldown leave the old cursor intac
     data.set(reviewFeed, [hint('review', 3, boundary, 500)]);
     for (const status of [503, 429, 403, 422]) {
         fail.set(`${issueFeed}:2`, status);
-        await assert.rejects(pollRepositoryCommentChanges({ ...options, process }), { status });
+        // Feed-only errors defer this selection without aborting unrelated recovery.
+        await pollRepositoryCommentChanges({ ...options, process });
         assert.equal(storage.get(key()), initial);
         assert.deepEqual(seen, []);
     }

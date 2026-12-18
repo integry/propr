@@ -212,8 +212,16 @@ async function planPoll<T extends CommentPollPR>(
         for (const pr of o.prs) if (state.open[pr.number] !== open[pr.number]) selected.add(pr.number);
         return { mode: 'incremental', selected, feedPages: hints.pages, fullModeUntil };
     } catch (error) {
-        if (!usableFallback(error) || o.inCooldown()) throw error;
-        return { ...full, mode: 'fallback', fullModeUntil: now + COMMENT_POLL_RECONCILE_MS };
+        if (o.inCooldown()) return;
+        if (usableFallback(error)) {
+            return { ...full, mode: 'fallback', fullModeUntil: now + COMMENT_POLL_RECONCILE_MS };
+        }
+        // Only comment discovery is deferred. Do not select any history,
+        // advance the checkpoint, or interfere with independent recovery.
+        const status = (error as { status?: number } | null)?.status;
+        o.logger.warn({ repository: `${o.owner}/${o.repo}`, status },
+            'Repository PR comment feed unavailable; retaining the old checkpoint');
+        return;
     }
 }
 
