@@ -878,10 +878,16 @@ async function processLockedPRCommentJob(
                 await job.moveToDelayed(wakeAt, job.token);
                 delayedInPlace = true;
                 capacityRefused = true;
-                await checkpointExecutionHandoffUsageLimitRetry(state, 'scheduled', correlatedLogger);
-                await settleExecutionHandoffAfterError({ ref: context, taskId, error: error as Error,
-                    cancelledState: latest, cancelledStateName: TaskStates.CANCELLED, correlatedLogger });
-                return { status: 'requeued', reason: 'automatic_ci_limit' };
+                try {
+                    await checkpointExecutionHandoffUsageLimitRetry(state, 'scheduled', correlatedLogger);
+                    await settleExecutionHandoffAfterError({ ref: context, taskId, error,
+                        cancelledState: latest, cancelledStateName: TaskStates.CANCELLED, correlatedLogger });
+                } catch {
+                    // Queue accepted the delay. If the checkpoint could not
+                    // confirm, recovery owns the existing ambiguous handoff.
+                    correlatedLogger.warn({ taskId }, 'Automatic CI quota retry was delayed but its handoff checkpoint is unconfirmed');
+                }
+                throw new DelayedError();
             }
             try {
                 await failJob(error as Error);
@@ -910,14 +916,17 @@ async function processLockedPRCommentJob(
             if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
-            try {
+            const finishAttempt = async () => {
                 await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
                 // Only now is branch release provable; the handoff retires against that
                 // evidence, or stays at cleanup_pending for recovery to release it.
                 await retireExecutionHandoffAfterCleanup(state, correlatedLogger);
-            } finally {
-                if (delayedInPlace) throw new DelayedError();
-            }
+            };
+            // BullMQ must see DelayedError after an accepted move, even if an
+            // unrelated cleanup failure leaves the existing handoff recoverable.
+            if (delayedInPlace) {
+                await finishAttempt().catch(() => correlatedLogger.warn({ taskId }, 'Delayed automatic CI attempt needs cleanup recovery'));
+            } else await finishAttempt();
         }
     });
 }
