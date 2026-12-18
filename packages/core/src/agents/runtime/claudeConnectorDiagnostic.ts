@@ -29,12 +29,13 @@ export function claudeConnectorReporter(taskId: string | undefined, configured: 
     async function record(id: string): Promise<void> {
         try {
             const connection = database ?? (await import('../../db/connection.js')).db;
-            // One statement copies the latest non-terminal state without racing a
-            // concurrent settlement between reading history and inserting the receipt.
+            // History IDs are the durable insert order; recovered settlements can
+            // keep an older timestamp. Check and insert in one statement so a
+            // concurrent terminal transition cannot be followed by a stale receipt.
             await connection.raw(`INSERT INTO task_history (task_id, state, timestamp, reason, metadata)
                 SELECT task_id, state, ?, ?, ? FROM (
                     SELECT h.task_id, h.state FROM task_history h JOIN tasks t ON t.task_id = h.task_id
-                    WHERE h.task_id = ? ORDER BY h.timestamp DESC, h.history_id DESC LIMIT 1
+                    WHERE h.task_id = ? ORDER BY h.history_id DESC LIMIT 1
                 ) WHERE lower(state) NOT IN ('completed', 'failed', 'cancelled')`, [
                 new Date().toISOString(),
                 'Claude.ai account connectors blocked by launch policy',

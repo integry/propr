@@ -27,9 +27,8 @@ test('Claude launch receipts require the restrictive settings and effective envi
     assert.equal(claudeConnectorBlockConfigured({ ...spec, profile: { ...spec.profile, agentType: 'codex' } }, true), false);
 });
 
-test('record only for one confirmed initialized Claude launch, not unavailable or terminal runs', async t => {
+async function receiptDatabase() {
     const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-    t.after(() => database.destroy());
     await database.schema.createTable('tasks', table => table.string('task_id').primary());
     await database.schema.createTable('task_history', table => {
         table.increments('history_id');
@@ -39,6 +38,12 @@ test('record only for one confirmed initialized Claude launch, not unavailable o
         table.text('reason');
         table.text('metadata');
     });
+    return database;
+}
+
+test('record only for one confirmed initialized Claude launch, not unavailable or terminal runs', async t => {
+    const database = await receiptDatabase();
+    t.after(() => database.destroy());
     const start = () => claudeConnectorReporter('task-1', true, database);
     await database('tasks').insert({ task_id: 'task-1' });
     const taskState = (state: string) => database('task_history').insert({ task_id: 'task-1', state, timestamp: new Date().toISOString() });
@@ -65,4 +70,33 @@ test('record only for one confirmed initialized Claude launch, not unavailable o
     assert.equal(rows.length, 1);
     assert.equal(rows[0].state, 'claude_execution');
     assert.deepEqual(JSON.parse(rows[0].metadata), { event: 'agent.mcp_policy', accountConnectors: 'blocked' });
+});
+
+test('backdated settlement is authoritative; a subsequent running attempt can still report once', async t => {
+    const database = await receiptDatabase();
+    t.after(() => database.destroy());
+    const taskId = 'task-recovered';
+    await database('tasks').insert({ task_id: taskId });
+    const history = () => database('task_history').where({ task_id: taskId });
+    const latest = () => history().orderBy('history_id', 'desc').first('state', 'metadata');
+    await history().insert({ task_id: taskId, state: 'claude_execution', timestamp: '2026-12-18T00:02:00.000Z' });
+    // Restart recovery saves durable terminal evidence with its original timestamp.
+    await history().insert({ task_id: taskId, state: 'completed', timestamp: '2026-12-18T00:01:00.000Z' });
+
+    const late = claudeConnectorReporter(taskId, true, database);
+    late.init();
+    await late.flush();
+    assert.equal((await latest()).state, 'completed');
+    assert.equal((await history().whereNotNull('metadata')).length, 0);
+
+    // A genuinely restarted attempt is a new history record even with an older timestamp.
+    await history().insert({ task_id: taskId, state: 'claude_execution', timestamp: '2026-12-18T00:00:00.000Z' });
+    const restarted = claudeConnectorReporter(taskId, true, database);
+    restarted.init();
+    restarted.init();
+    await restarted.flush();
+    assert.equal((await latest()).state, 'claude_execution');
+    const receipts = await history().whereNotNull('metadata');
+    assert.equal(receipts.length, 1);
+    assert.deepEqual(JSON.parse(receipts[0].metadata), { event: 'agent.mcp_policy', accountConnectors: 'blocked' });
 });
