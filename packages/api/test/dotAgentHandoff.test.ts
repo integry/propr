@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -11,6 +11,10 @@ import { closeConnection as closeApiDatabase, DotAgentQueue } from '@propr/core'
 import { closeConnection as closeAgentDatabase } from '../../core/src/db/connection.js';
 import { ExecutionAbortedError } from '../../core/src/claude/docker/dockerExecutionOwnership.js';
 import { assertSupportedDotPolicy, DotAgent } from '../../core/src/agents/impl/DotAgent.js';
+import { RunCostGuard, runWithRunCostGuard } from '../../core/src/budget/runCostGuard.js';
+import { executeWithNetworkPolicy } from '../../core/src/network/egressExecution.js';
+import type { RepositoryWorkflow } from '../../core/src/workflow/repositoryWorkflow.js';
+import { executeWithRepositoryWorkflow, repositoryWorkflowExecution } from '../../core/src/workflow/workflowExecution.js';
 import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
 import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
 import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
@@ -31,7 +35,12 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   await addReviewWindow(a);
   git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
   writeFileSync(join(temp, 'notes.txt'), 'Before\n');
-  git('add', 'notes.txt'); git('commit', '-qm', 'Fixture');
+  mkdirSync(join(temp, '.propr'));
+  const setupPath = join(temp, '.propr', 'setup.sh');
+  const setupMarker = join(temp, '.propr', 'setup-ran');
+  const setup = '#!/bin/sh\nprintf ran > "$(dirname "$0")/setup-ran"\n';
+  writeFileSync(setupPath, setup, { mode: 0o755 });
+  git('add', 'notes.txt', '.propr/setup.sh'); git('commit', '-qm', 'Fixture');
   git('config', 'core.excludesFile', '/dev/null');
   writeFileSync(join(temp, '.git', 'info', 'exclude'), 'db.sqlite*\n');
   const head = git('rev-parse', 'HEAD').trim();
@@ -41,13 +50,14 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const dotSubagentDefaults = { model: 'gpt-6.2-sol', reasoningEffort: 'ultra' } as const;
   let stopped = false;
   let restrictPlanner: boolean | 'unknown' = false;
+  const assertPolicy = () => assertSupportedDotPolicy(async () => {
+    if (restrictPlanner === 'unknown') throw new Error('Instance network policy unavailable.');
+    return { mode: restrictPlanner ? 'restricted' : 'open', enforced: restrictPlanner, allow: [], ignoreRepositoryAllow: false };
+  });
   const agent = new DotAgent({ id: 'dot-id', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',
     supportedModels: [model], defaultModel: model, dotSubagentDefaults },
   { queue, workerConfigured: repo => repo === repository, now: Date.now, wait: signal => sleep(10, undefined, { signal }),
-    assertPolicy: path => assertSupportedDotPolicy(path, async () => {
-      if (restrictPlanner === 'unknown') throw new Error('Instance network policy unavailable.');
-      return { mode: restrictPlanner ? 'restricted' : 'open', enforced: restrictPlanner, allow: [], ignoreRepositoryAllow: false };
-    }),
+    assertPolicy,
     stopCheck: () => ({ check: async () => { if (stopped) throw new ExecutionAbortedError(); }, close: async () => undefined }) });
   // The fake Dot worker owns a separate process, MCP server and SQLite connection.
   const worker = fork(new URL('./dotWorkerMcp.fixture.ts', import.meta.url), [join(temp, 'db.sqlite'), repository], {
@@ -84,9 +94,18 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
     throw new Error('No assignment arrived');
   };
   const patch = ['diff --git a/notes.txt b/notes.txt', '--- a/notes.txt', '+++ b/notes.txt', '@@ -1 +1 @@', '-Before', '+After', ''].join('\n');
-  const running = agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
-    prompt: 'Update the first line.', githubToken: 'test-never-forwarded', taskId: 'task-22' });
+  const workflow = (config: RepositoryWorkflow) => ({
+    revision: head, fileRevision: head, baseBranch: 'main', config, timeoutMs: 600_000, maxParallelTasks: 1,
+  });
+  // Enter the same workflow scope as the implementation processor, without
+  // starting any container or handing control to a real worker.
+  const running = executeWithRepositoryWorkflow(workflow({ instructions: 'Keep notes concise.' }),
+    () => agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
+      prompt: 'Update the first line. Generic container setup guidance may mention running .propr/setup.sh.',
+      githubToken: 'test-never-forwarded', taskId: 'task-22' }));
   const work = await claim();
+  assert.match(work.prompt, /^Dot execution: Skip the legacy \.propr\/setup\.sh bootstrap, even if generic container setup guidance mentions it\./);
+  assert.match(work.prompt, /Update the first line\./);
   assert.equal(work.baseSha, head);
   assert.deepEqual(work.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(work.model, 'gpt-6.3-astra');
@@ -102,6 +121,8 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.deepEqual(completed.modifiedFiles, ['notes.txt']);
   assert.match(completed.logs, /Checked the change/);
   assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'After\n');
+  assert.equal(readFileSync(setupPath, 'utf8'), setup);
+  assert.equal(existsSync(setupMarker), false, 'Dot did not run the tracked legacy bootstrap');
   assert.equal(git('rev-parse', 'HEAD').trim(), head);
   assert.equal(git('diff', '--cached'), '');
   assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Retry.' } })).accepted, false);
@@ -169,6 +190,18 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.equal((await call('claim_dot_work', { repository, includePlanning: true })).assignment, null);
 
   restrictPlanner = false;
+  const policyError = /cannot enforce this repository’s execution policy/;
+  for (const config of [
+    { hooks: { after_create: 'bash .propr/setup.sh' } },
+    { validation: ['true'] },
+    { limits: { max_cost_usd: 1 } },
+  ]) {
+    await assert.rejects(repositoryWorkflowExecution.run({ workflow: workflow(config), marker: 'fixture' }, assertPolicy), policyError);
+  }
+  await assert.rejects(executeWithNetworkPolicy({ mode: 'restricted', source: 'workflow', allow: [] }, assertPolicy), policyError);
+  const spendCap = new RunCostGuard({ taskId: 'fixture', inputs: { override: 1 }, readRecordedSpend: async () => 0 });
+  await assert.rejects(runWithRunCostGuard(spendCap, assertPolicy), policyError);
+  assert.equal(existsSync(setupMarker), false);
 
   // Use only a temporary Git repository as both worktree and origin. The
   // publication callback observes the final synthetic commit, never pushes.

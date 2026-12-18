@@ -72,6 +72,8 @@ Each invocation (including provider retries with a new container) has its own li
 
 When `after_create` is omitted, `.propr/setup.sh` remains implicit if present and keeps its existing nonfatal failure behavior (`PROPR_REPO_SETUP_STRICT=1` makes failures fatal). A multi-line hook is one `bash -c` script whose exit status is that of its last command, so start it with `set -euo pipefail` to make every step count. An explicit `after_create` replaces it. Repositories **without a workflow file keep the existing setup execution unchanged**, including its timeout behavior.
 
+**External Dot workers** skip the implicit `.propr/setup.sh` bootstrap. The file’s presence alone does not block a task. If required dependencies are unavailable, Dot reports the limitation or fails the task if it cannot complete it. Explicit hooks and validation still require a compatible local agent.
+
 ### Fresh worktrees
 
 Every attempt starts from a fresh worktree of the base commit in a new container. Anything that is not committed is absent: `.env` files, generated clients, build outputs and installed dependencies. Anything an earlier container created inside itself is gone too. Several runs of one repository can be active at once (see `limits.max_parallel_tasks`), so anything outside the container that is addressed by a fixed name, such as a test database on a shared server, a Docker volume or a host path, collides across runs. Use `after_create` to rebuild the worktree's ignored state and to name shared resources per run, and `before_remove` to remove them.
