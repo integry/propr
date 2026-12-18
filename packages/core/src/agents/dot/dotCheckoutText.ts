@@ -1,5 +1,5 @@
 import { redactSecrets } from '../../utils/secretRedaction.js';
-import { readDotCheckoutBlobs, readDotCheckoutTree, type DotCheckoutTreeEntry } from './dotCheckoutArchive.js';
+import { readDotCheckoutBlobs, readDotCheckoutTree, readDotNamedCheckoutEntries, type DotCheckoutTreeEntry } from './dotCheckoutArchive.js';
 
 export const DOT_CHECKOUT_TEXT_LIMITS = Object.freeze({
     defaultPage: 32, maxPage: 64, maxCursor: 12_000, maxFileBytes: 128 * 1024,
@@ -73,4 +73,25 @@ export async function readDotCheckoutTextFile(worktree: string, baseSha: string,
     signal.throwIfAborted();
     return { baseSha, path, offset, text: utf8.decode(content.subarray(offset, end)),
         size: content.length, nextOffset: end < content.length ? end : null };
+}
+
+/**
+ * Return bounded, screened excerpts only for server-nominated tracked paths.
+ * Internal preparation only: the caller must authorize the repository and pin
+ * and fence handoff against cancellation or revocation; no worker paths here.
+ */
+export async function readDotNamedCheckoutExcerpts(worktree: string, baseSha: string, signal: AbortSignal, paths: readonly string[]) {
+    const entries = (await readDotNamedCheckoutEntries(worktree, baseSha, signal, paths)).filter(permittedFile);
+    const contents = await readDotCheckoutBlobs(worktree, entries, signal);
+    const files = entries.flatMap(({ path, size }, index) => {
+        signal.throwIfAborted();
+        const content = contents[index];
+        // Inspect the entire eligible blob, including text outside the excerpt.
+        if (!readable(content)) return [];
+        let end = Math.min(content.length, DOT_CHECKOUT_TEXT_LIMITS.defaultSlice);
+        while (!utf8Boundary(content, end)) end--;
+        return [{ path, text: utf8.decode(content.subarray(0, end)), truncated: size > end }];
+    });
+    signal.throwIfAborted();
+    return { baseSha, files };
 }
