@@ -112,20 +112,27 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
         return runnerIds.map(id => this.deps.machineRuntime(id, this.runner, this.provider));
     }
 
+    /**
+     * Confirms `handle` gone from every machine that may hold it. A machine that does not hold
+     * it says so, but that confirms nothing about another one: while any candidate cannot be
+     * reached (an unknown handle after a restart is searched on every live machine) the removal
+     * stays unconfirmed. No live machine left means every one was destroyed, the run with it.
+     */
     private async removeExecution(handle: string): Promise<void> {
         const failures: unknown[] = [];
         const runtimes = await this.machineRuntimesFor(handle);
         for (const runtime of runtimes) {
             try { await runtime.admission?.removeExecution(handle); } catch (error) { failures.push(error); }
         }
-        if (runtimes.length && failures.length === runtimes.length) throw failures[0];
+        if (failures.length) throw failures[0];
     }
 
-    private async confirmExecutionGone(handle: string): Promise<void> {
+    private async confirmExecutionGone(handle: string): Promise<void | 'lease_elapsed'> {
         const known = this.handles.get(handle);
-        if (!known) return;
+        // Not started here (or this process restarted): confirmed only as a removal would be.
+        if (!known) return this.removeExecution(handle);
         const admission = this.deps.machineRuntime(known, this.runner, this.provider).admission;
-        try { await admission?.confirmExecutionGone?.(handle); } finally { this.handles.delete(handle); }
+        try { return await admission?.confirmExecutionGone?.(handle); } finally { this.handles.delete(handle); }
     }
 
     /**
