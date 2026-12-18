@@ -36,7 +36,7 @@ import {
 
 export { RunnerPressureTracker, processRunnerPressure, reportSustainedRunnerPressure, runnerIsFull } from './runnerStatusModel.js';
 import {
-    defaultCapabilities, defaultInferLimit, defaultPackages, defaultPluginManifests, defaultRate, defaultTestConnection, enrolledRunnerIdOf,
+    defaultCapabilities, defaultInferLimit, defaultPackages, defaultPluginManifests, defaultRate, defaultTestConnection, enrolledRunnerIdOf, reportedRunnerLimit,
 } from './runnerStatusDefaults.js';
 
 export { enrolledRunnerIdOf };
@@ -145,7 +145,10 @@ export class RunnerStatusService {
         }
     }
 
-    private async inferredLimit(runner: AgentRunnerDefinition): Promise<RunnerInferredLimit> {
+    private async inferredLimit(runner: AgentRunnerDefinition, enrolled: EnrolledRow | undefined): Promise<RunnerInferredLimit> {
+        if (REMOTE_KINDS.has(runner.kind) && !this.deps.inferLimit) {
+            return reportedRunnerLimit(runner, enrolled, this.environment);
+        }
         const cached = this.capacityCache.get(runner.id);
         if (cached && this.now() - cached.at < CAPACITY_CACHE_MS) return cached.value;
         const infer = this.deps.inferLimit ?? defaultInferLimit;
@@ -210,7 +213,7 @@ export class RunnerStatusService {
         const now = this.now();
         const { enrolled } = context;
         const [inferred, capabilities, rate, connection] = await Promise.all([
-            def.enabled ? this.inferredLimit(def) : Promise.resolve({ limit: null, source: 'disabled' }),
+            def.enabled ? this.inferredLimit(def, enrolled) : Promise.resolve({ limit: null, source: 'disabled' }),
             (this.deps.capabilities ?? defaultCapabilities)(def).catch(() => [] as string[]),
             (this.deps.rate ?? defaultRate)(def).catch(() => fallbackRate(def)),
             this.connectionOf(def, enrolled),
@@ -419,12 +422,18 @@ export class RunnerStatusService {
         });
     }
 
-    /** Check that the runner can take a run now: its readiness (connected, agent image) or its capacity report. */
+    /** Check the enrolled session or, for other runners, the runtime's capacity. */
     async testConnection(id: string): Promise<{ runner: string; ok: boolean; detail: string; testedAt: string }> {
-        const { definitions } = await this.listDefinitions();
+        const { definitions, enrolled } = await this.listDefinitions();
         const def = definitions.find(runner => runner.id === id);
         if (!def) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
-        const test = this.deps.testConnection ?? defaultTestConnection;
+        const connected = async (runnerId: string): Promise<boolean> => {
+            if (!enrolled.some(row => row.id === runnerId && row.state === 'active')) return false;
+            if (this.deps.connected) return this.deps.connected(runnerId);
+            const { remoteRunnerConnected } = await import('../agents/runtime/remoteRunnerRuntime.js');
+            return remoteRunnerConnected(runnerId, this.environment);
+        };
+        const test = this.deps.testConnection ?? (runner => defaultTestConnection(runner, connected));
         let outcome: { ok: boolean; detail: string };
         try { outcome = await test(def); } catch (error) { outcome = { ok: false, detail: (error as Error).message }; }
         this.capacityCache.delete(id);

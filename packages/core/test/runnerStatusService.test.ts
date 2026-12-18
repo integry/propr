@@ -136,6 +136,42 @@ test('status and the runtime agree on the machine, even for non-string, empty an
     }
 });
 
+test('default remote limits follow the enrolled host report without caching missing or stale data', async () => {
+    const settings = { PROPR_REMOTE_RUNNER_ID: 'physical', AGENT_CONTAINER_CPU_LIMIT: '2', AGENT_CONTAINER_MEMORY_LIMIT: '2g' };
+    const h = await harness({ inferLimit: undefined, connected: async id => id === 'physical' }, [
+        { id: 'remote-alias', kind: 'remote', enabled: true, settings, limit: 3 },
+        { id: 'bad-resource', kind: 'remote', enabled: true, settings: { ...settings, AGENT_CONTAINER_CPU_LIMIT: 'garbage' }, limit: 6 },
+        { id: 'one-shot', kind: 'ephemeral', enabled: true, settings: {} },
+        { id: 'off', kind: 'remote', enabled: false, settings: {} },
+    ]);
+    await enrol(h.db, 'physical', { reported_capacity: 'bad json' });
+    await enrol(h.db, 'remote-alias', { reported_capacity: JSON.stringify({ host: { cpus: 48, memoryBytes: 64 * 1024 ** 3 } }) });
+    await enrol(h.db, 'one-shot', { kind: 'ephemeral', reported_capacity: JSON.stringify({ limit: 1 }) });
+    await enrol(h.db, 'off');
+    const remote = async () => (await h.service.get('remote-alias'))!;
+    assert.equal((await remote()).limits.inferred, null, 'never takes a report from the alias’s unbound machine');
+    assert.equal((await remote()).limits.effective, 3, 'an operator limit still applies without a report');
+    await h.db('runners').where({ id: 'physical' }).update({
+        reported_capacity: JSON.stringify({ host: { cpus: 8, memoryBytes: 16 * 1024 ** 3 } }),
+    });
+    assert.equal((await remote()).limits.inferred, 4);
+    assert.deepEqual((await h.service.get('bad-resource'))?.limits, {
+        inferred: null, inferredSource: 'Runner resource settings are invalid', operator: 6, effective: 6,
+    });
+    assert.equal((await remote()).limits.effective, 3);
+    await h.db('runners').where({ id: 'physical' }).update({
+        reported_capacity: JSON.stringify({ host: { cpus: 12, memoryBytes: 4 * 1024 ** 3 } }),
+    });
+    assert.equal((await remote()).limits.effective, 2, 'uses the new report immediately');
+    assert.equal((await h.service.get('one-shot'))?.limits.inferred, 1);
+    assert.equal((await h.service.get('off'))?.limits.inferredSource, 'disabled');
+    assert.equal((await h.service.testConnection('remote-alias')).ok, true);
+    assert.equal((await h.service.testConnection('one-shot')).ok, false);
+    assert.match((await h.service.testConnection('off')).detail, /disabled/);
+    await h.db('runners').where({ id: 'physical' }).update({ state: 'revoked' });
+    assert.equal((await h.service.testConnection('remote-alias')).ok, false, 'a stale session record is not enough after revocation');
+});
+
 test('load follows only the enrolled machine, never a colliding or unbound definition', async () => {
     const h = await harness({
         load: id => ({ cpuCores: id === 'mac-1' ? 2 : 9, cpuTotal: 12, memoryBytes: null, memoryTotalBytes: null, sampledAt: new Date(NOW).toISOString() }),

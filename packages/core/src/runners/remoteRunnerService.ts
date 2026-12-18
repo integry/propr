@@ -316,7 +316,7 @@ export class RemoteRunnerService {
 
     /**
      * Record the outcome of a run probe of the agent image on a runner (kept
-     * with what it reports about itself): Settings and the connection test show
+     * with what it reports about itself): the runner details in Settings show
      * an emulated runner as such, and a refused one with why.
      */
     async recordAgentImageStatus(runnerId: string, status: RemoteRunnerAgentImageStatus): Promise<void> {

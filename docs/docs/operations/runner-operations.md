@@ -65,8 +65,10 @@ pricing them, and keeping them healthy. For how runners work, see
    - `propr runner status` on the runner shows it connected;
    - `propr runner list` on your workstation shows `connected`, and its health
      is `ok`;
-   - **Test connection** in Settings shows the image ready, and `emulated` on
-     a Mac.
+   - **Test connection** in Settings verifies the runner session without
+     interrupting a run. It does not check protocol compatibility, image readiness, or available slots.
+     The runner row shows the last recorded image and emulation details, when
+     available; `propr runner join` probes the image during setup.
 4. Add the runner to an agent: choose its runners and their order in the agent
    editor.
 
@@ -354,8 +356,10 @@ runner supervisors during that rollout.
    `npm install -g propr-cli@<version>`, then restart the service:
    - Linux: `systemctl --user restart propr-runner`;
    - macOS: `launchctl kickstart -k gui/$(id -u)/dev.propr.runner`.
-4. Run **Test connection**. A runner with the wrong protocol version is
-   refused with a message naming both versions. Then `propr runner enable <id>`.
+4. Confirm the CLI matches the instance version, then run **Test connection**
+   to verify the runner session. Run `propr runner enable <id>` and verify a
+   disposable task on that runner. A protocol mismatch is refused when the
+   worker opens its run-control channel, not by the connection check.
 
 A restart without a protocol change does not need a drain: the new process
 adopts the running containers by their labels. The service file records the

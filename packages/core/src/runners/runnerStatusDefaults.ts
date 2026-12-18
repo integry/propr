@@ -6,6 +6,9 @@
 import {
     type AgentRunnerDefinition, type AgentRunnerRate, type PluginManifest, type RunnerPackageStatus, type RunnerRateSource,
 } from '@propr/shared';
+import { dockerCapacityFromResources } from '../agents/runtime/dockerCapacity.js';
+import { agentRunnerEnvironment } from '../agents/runtime/runtimeSelection.js';
+import { parseObject, type EnrolledRow } from './runnerStatusModel.js';
 import type { RunnerInferredLimit } from './runnerStatusService.js';
 
 const REMOTE_KINDS = new Set(['remote', 'ephemeral']);
@@ -17,10 +20,40 @@ export function enrolledRunnerIdOf(runner: Pick<AgentRunnerDefinition, 'id' | 's
     return String(runner.settings?.PROPR_REMOTE_RUNNER_ID ?? runner.id);
 }
 
+/**
+ * Status does not own the runner's protocol channel. Use the host report left
+ * by the worker, even when the API and worker live in different processes.
+ */
+export function reportedRunnerLimit(
+    runner: AgentRunnerDefinition, enrolled: EnrolledRow | undefined, environment: NodeJS.ProcessEnv,
+): RunnerInferredLimit {
+    const report = parseObject(enrolled?.reported_capacity ?? null);
+    if (enrolled && report.limit === 1 && (enrolled.kind === 'ephemeral' || runner.kind === 'ephemeral')) {
+        return { limit: 1, source: 'ephemeral runner' };
+    }
+    const host = report.host as { cpus?: unknown; memoryBytes?: unknown } | null | undefined;
+    const { cpus, memoryBytes } = host ?? {};
+    if (typeof cpus !== 'number' || typeof memoryBytes !== 'number'
+        || !Number.isFinite(cpus) || !Number.isFinite(memoryBytes) || cpus <= 0 || memoryBytes <= 0) {
+        return { limit: null, source: 'Runner has not reported capacity yet' };
+    }
+    try {
+        const inferred = dockerCapacityFromResources({ cpus, memoryBytes }, agentRunnerEnvironment(runner, environment));
+        return { limit: inferred.limit, source: `Last host report: ${inferred.source.replace(/^docker info: /, '')}` };
+    } catch {
+        // A bad per-run resource setting must not hide this runner or the rest of the status report.
+        return { limit: null, source: 'Runner resource settings are invalid' };
+    }
+}
+
 export async function defaultInferLimit(runner: AgentRunnerDefinition): Promise<RunnerInferredLimit> {
+    // Never open a run-control channel from a generic status/capacity lookup.
+    if (REMOTE_KINDS.has(runner.kind)) return { limit: null, source: 'Runner has not reported capacity yet' };
     const { getAgentRunnerRuntime, agentRunnerCapacity } = await import('../agents/runtime/registry.js');
     const runtime = getAgentRunnerRuntime(runner.id);
     if (!runtime) return { limit: null, source: 'this process does not run this runner' };
+    // Definitions and the in-memory registry can briefly differ during reload.
+    if (REMOTE_KINDS.has(runtime.kind)) return { limit: null, source: 'Runner has not reported capacity yet' };
     const capacity = await agentRunnerCapacity(runtime);
     return { limit: capacity.limit, source: capacity.source };
 }
@@ -72,14 +105,17 @@ export async function defaultPluginManifests(): Promise<PluginManifest[]> {
     return listInstalledPluginManifests();
 }
 
-export async function defaultTestConnection(runner: AgentRunnerDefinition): Promise<{ ok: boolean; detail: string }> {
+export async function defaultTestConnection(
+    runner: AgentRunnerDefinition, connected: (runnerId: string) => Promise<boolean>,
+): Promise<{ ok: boolean; detail: string }> {
     if (!runner.enabled) return { ok: false, detail: `Runner ${runner.id} is disabled` };
     if (REMOTE_KINDS.has(runner.kind)) {
-        const { remoteRunnerConnected } = await import('../agents/runtime/remoteRunnerRuntime.js');
         const enrolledId = enrolledRunnerIdOf(runner);
-        if (!await remoteRunnerConnected(enrolledId)) {
+        if (!await connected(enrolledId)) {
             return { ok: false, detail: `Runner ${enrolledId} is not connected. Start it with propr runner run (or install it as a service), then test again.` };
         }
+        // This verifies the live session, not image readiness or available slots.
+        return { ok: true, detail: `Runner ${enrolledId} is connected. Protocol compatibility, image readiness, and available slots were not checked.` };
     }
     const capacity = await defaultInferLimit(runner);
     if (capacity.limit === 0) return { ok: false, detail: capacity.source ?? 'The runner reports no capacity' };
