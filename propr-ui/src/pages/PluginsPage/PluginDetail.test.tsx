@@ -245,6 +245,31 @@ describe('Plugin detail', () => {
     expect(uninstallPlugin).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps uninstall confirmation only for the installation it was opened for', async () => {
+    const installed = exampleAt('connected');
+    vi.spyOn(window, 'open').mockReturnValue({ opener: {}, location: { href: '' }, close: vi.fn() } as unknown as Window);
+    await open(installed);
+    vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
+    const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Reconnect' })); });
+    fireEvent.click(screen.getByRole('button', { name: 'Uninstall…' }));
+
+    const refreshAt = async (installedAt: number) => {
+      vi.mocked(getPlugin).mockResolvedValueOnce(detail({
+        ...installed, installation: { ...installed.installation!, installedAt, updatedAt: installedAt + 1 },
+      }));
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+    };
+    await refreshAt(installed.installation!.installedAt);
+    expect(screen.getByTestId('plugin-uninstall-confirm')).toBeVisible();
+
+    await refreshAt(installed.installation!.installedAt + 2);
+    expect(getPlugin).toHaveBeenCalledTimes(3);
+    expect(screen.queryByTestId('plugin-uninstall-confirm')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Uninstall…' })).toBeVisible();
+    expect(uninstallPlugin).not.toHaveBeenCalled();
+  });
+
   it('shows the error when an action is refused and when the plugin cannot be read', async () => {
     await open(exampleAt('connected'));
     vi.mocked(setPluginEnabled).mockRejectedValue(new PluginApiError(409, 'The plugin cannot be enabled: Required setting Verbosity (verbosity) is missing'));

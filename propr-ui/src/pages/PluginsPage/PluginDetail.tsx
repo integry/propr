@@ -61,6 +61,7 @@ export function PluginDetail({ id }: { id: string }) {
       </div>
     );
   }
+  const installationKey = view.installation ? `installed:${view.installation.installedAt}` : 'not-installed';
   return (
     <div className="space-y-4">
       {back}
@@ -68,7 +69,7 @@ export function PluginDetail({ id }: { id: string }) {
       {detail.errors.general && <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-800 [overflow-wrap:anywhere]">{detail.errors.general}</p>}
       {detail.notice && <p role="status" className="text-sm text-teal-800">{detail.notice}</p>}
       {/* A completed install/uninstall is a new consent lifecycle, not another render of the same form. */}
-      <PluginInstallStep key={view.installation ? 'installed' : 'not-installed'} view={view} busy={detail.busy}
+      <PluginInstallStep key={`install:${installationKey}`} view={view} busy={detail.busy}
         onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
       <PluginConnections view={view} actions={{
         redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
@@ -79,7 +80,7 @@ export function PluginDetail({ id }: { id: string }) {
       <PluginContributions view={view} />
       <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
       {view.installation && <PluginActivity activity={activity} />}
-      {view.installation && <PluginUninstall view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />}
+      {view.installation && <PluginUninstall key={`uninstall:${installationKey}`} view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />}
     </div>
   );
 }
