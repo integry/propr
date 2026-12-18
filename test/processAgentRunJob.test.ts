@@ -1336,14 +1336,14 @@ describe('per-agent capacity', () => {
   });
 
   for (const autonomyMode of AUTOMATION_AUTONOMY_MODES) {
-    for (const route of ['explicit', 'default'] as const) {
+    for (const route of ['explicit', 'default', 'reconfigured'] as const) {
       test(`Dot refuses an automation ${autonomyMode} on the ${route} route without fallback or side effects`, async () => {
         const { AgentRegistry } = await import('@propr/core');
         const h = harness({ run: storedRun({
           autonomyMode, definitionSnapshot: definition({
             autonomyMode,
-            agentAlias: route === 'explicit' ? 'dot' : null,
-            modelName: route === 'explicit' ? 'dot-gpt-6.3-astra' : null,
+            agentAlias: route === 'explicit' ? 'dot' : route === 'reconfigured' ? 'claude' : null,
+            modelName: route === 'explicit' ? 'dot-gpt-6.3-astra' : route === 'reconfigured' ? 'opus' : null,
           }),
         }) });
         const getAccess = mock.fn(h.deps.getGitHubAccess!);
@@ -1353,7 +1353,7 @@ describe('per-agent capacity', () => {
         const stub = mock.method(AgentRegistry, 'getInstance', () => ({
           ensureInitialized: async () => {},
           getDefaultAgent: () => dot,
-          getAgentByAlias: (alias: string) => alias === 'dot' ? dot : local,
+          getAgentByAlias: (alias: string) => alias === 'dot' || (route === 'reconfigured' && alias === 'claude') ? dot : local,
         } as unknown as ReturnType<typeof AgentRegistry.getInstance>));
         try {
           const { resolveAgent: _unused, ...deps } = h.deps; // Keep the real worker resolver.
