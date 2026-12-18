@@ -46,7 +46,7 @@ async function fixture(t: TestContext, wakeIn = 250) {
     const fallback = { jobId: 'ci-spool-wake-17', lockKey, lockToken: 'attempt:fallback' };
     const [seconds, micros] = (await redis.time()).map(Number);
     const now = seconds * 1000 + Math.floor(micros / 1000);
-    const schedule = { wakeAt: now + wakeIn, primaryJobId: primary.jobId, deliveryJobId: fallback.jobId };
+    const schedule = { wakeAt: now + wakeIn, primaryJobId: primary.jobId, fallbackJobId: fallback.jobId };
     const wake = async (when = schedule.wakeAt) => {
         const [seconds, micros] = (await redis.time()).map(Number);
         await sleep(Math.max(0, when - (seconds * 1000 + Math.floor(micros / 1000))) + 10);
@@ -76,6 +76,8 @@ function withFixture(name: string, run: (f: Fixture) => Promise<void>, wakeIn?: 
     });
 }
 
+const takeFallback = { primaryState: 'primary-unavailable' } as const;
+
 const comment = (id: number, revision = 1, payload = `Report ${id} rev ${revision}`) => ({ id, revision, payload });
 
 withFixture('deduplicates revisions and isolates actual PR, branch, route and collector generation', async f => {
@@ -94,10 +96,10 @@ withFixture('deduplicates revisions and isolates actual PR, branch, route and co
     ]) assert.equal((await spool.append({ ...scope, ...other }, comment(2))).status, 'missing');
 
     await f.acquire(fallback);
-    assert.deepEqual(await spool.claim(scope, fallback), { status: 'not-ready' });
+    assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'not-ready' });
     await f.wake();
     assert.equal((await spool.append(scope, comment(4))).status, 'closed');
-    const claim = await spool.claim(scope, fallback);
+    const claim = await spool.claim(scope, fallback, takeFallback);
     assert.equal(claim.status, 'claimed');
     if (claim.status !== 'claimed') throw new Error('Expected claimed');
     assert.deepEqual(await spool.seal(scope, fallback, claim), { status: 'sealed' });
@@ -112,15 +114,15 @@ withFixture('primary death before seal preserves data; a changed PR lock fences 
     await spool.append(scope, comment(2));
     await f.wake();
     await f.acquire(primary);
-    const stale = await spool.claim(scope, primary, 50);
+    const stale = await spool.claim(scope, primary, { leaseMs: 50 });
     if (stale.status !== 'claimed') throw new Error('Expected claimed');
-    assert.equal((await spool.readHandoff(scope, primary)).status, 'wrong-owner');
+    assert.equal((await spool.readHandoff(scope, primary)).status, 'not-ready');
     // Simulate process death before a durable acknowledgement.
     await f.acquire(fallback);
     const afterRestart = new AutomaticCiCooldownSpool(await f.connect(), f.prefix);
     assert.equal((await afterRestart.seal(scope, primary, stale)).status, 'lease-lost');
     await sleep(60);
-    const recovered = await afterRestart.claim(scope, fallback);
+    const recovered = await afterRestart.claim(scope, fallback, takeFallback);
     if (recovered.status !== 'claimed') throw new Error('Expected recovered claim');
     assert.ok(recovered.fence > stale.fence);
     assert.equal((await afterRestart.seal(scope, fallback, stale)).status, 'fenced');
@@ -130,10 +132,10 @@ withFixture('primary death before seal preserves data; a changed PR lock fences 
     // Lost reply after seal must not select a second destination or repeat the transfer.
     const afterLostReply = new AutomaticCiCooldownSpool(await f.connect(), f.prefix);
     await f.acquire(primary);
-    assert.deepEqual(await afterLostReply.claim(scope, primary), { status: 'sealed', deliveryJobId: fallback.jobId });
+    assert.deepEqual(await afterLostReply.claim(scope, primary), { status: 'sealed', executionJobId: fallback.jobId });
     assert.equal((await afterLostReply.readHandoff(scope, primary)).status, 'wrong-owner');
     await f.acquire(fallback);
-    assert.deepEqual(await afterLostReply.claim(scope, fallback), { status: 'sealed', deliveryJobId: fallback.jobId });
+    assert.deepEqual(await afterLostReply.claim(scope, fallback), { status: 'sealed', executionJobId: fallback.jobId });
     assert.deepEqual(await afterLostReply.readHandoff(scope, fallback), { status: 'sealed', comments: [comment(1), comment(2)] });
 });
 
@@ -155,11 +157,11 @@ withFixture('cancelling the original owner releases its exact fence; per-ID with
     assert.equal((await spool.release(scope, primary, initial.fence)).status, 'released');
     assert.equal((await spool.seal(scope, primary, initial)).status, 'fenced');
     await f.acquire(fallback);
-    const alternate = await spool.claim(scope, fallback);
+    const alternate = await spool.claim(scope, fallback, takeFallback);
     if (alternate.status !== 'claimed') throw new Error('Expected fallback ownership');
     assert.equal((await spool.withdraw(scope, 2, 1)).status, 'withdrawn');
     assert.equal((await spool.seal(scope, fallback, alternate)).status, 'changed');
-    const refreshed = await spool.claim(scope, fallback);
+    const refreshed = await spool.claim(scope, fallback, takeFallback);
     if (refreshed.status !== 'claimed') throw new Error('Expected refreshed version');
     assert.equal(refreshed.fence, alternate.fence);
     assert.equal((await spool.seal(scope, fallback, refreshed)).status, 'sealed');
@@ -177,7 +179,7 @@ withFixture('cancelling the original owner releases its exact fence; per-ID with
     assert.equal((await spool.settleHandoff(scope, fallback)).status, 'terminal');
     assert.equal((await spool.settleHandoff(scope, fallback)).status, 'terminal');
     await f.acquire(primary);
-    assert.deepEqual(await spool.claim(scope, primary), { status: 'terminal', deliveryJobId: fallback.jobId });
+    assert.deepEqual(await spool.claim(scope, primary), { status: 'terminal', executionJobId: fallback.jobId });
     await f.acquire(fallback);
     assert.equal((await spool.readHandoff(scope, fallback)).status, 'terminal');
     assert.equal((await spool.append(scope, comment(1, 2))).status, 'superseded');
@@ -203,9 +205,9 @@ withFixture('bounded payload/count, no shortening/revival, and an extension prev
     assert.equal((await spool.extend(scope, schedule)).status, 'closed');
     await f.wake();
     await f.acquire(fallback);
-    assert.equal((await spool.claim(scope, fallback)).status, 'not-ready');
+    assert.equal((await spool.claim(scope, fallback, takeFallback)).status, 'not-ready');
     await f.wake(later.wakeAt);
-    const grant = await spool.claim(scope, fallback);
+    const grant = await spool.claim(scope, fallback, takeFallback);
     if (grant.status !== 'claimed') throw new Error('Expected claimed at extended wake');
     assert.equal((await spool.seal(scope, fallback, grant)).status, 'sealed');
     assert.equal((await spool.extend(scope, { ...later, wakeAt: later.wakeAt + 250 })).status, 'closed');
@@ -216,3 +218,30 @@ withFixture('bounded payload/count, no shortening/revival, and an extension prev
     assert.equal((await spool.readHandoff(scope, fallback)).status, 'missing');
     assert.equal((await spool.open(scope, later)).status, 'closed');
 }, 1_000);
+
+withFixture('primary and overlay share one execution; fallback waits, then cannot run or settle a sealed primary batch', async f => {
+    const { spool, scope, primary, fallback } = f;
+    await spool.open(scope, f.schedule);
+    await spool.append(scope, comment(39));
+    await f.wake();
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback), { status: 'primary-pending' });
+    await f.acquire(primary);
+    const grant = await spool.claim(scope, primary);
+    if (grant.status !== 'claimed') throw new Error('Expected primary claim');
+    assert.equal((await spool.seal(scope, primary, grant)).status, 'sealed');
+    assert.deepEqual(await spool.readHandoff(scope, primary), { status: 'sealed', comments: [comment(39)] });
+
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'sealed', executionJobId: primary.jobId });
+    assert.equal((await spool.readHandoff(scope, fallback)).status, 'wrong-owner');
+    assert.equal((await spool.settleHandoff(scope, fallback)).status, 'wrong-owner');
+    const retry = { ...primary, lockToken: 'attempt:primary-retried' };
+    await f.acquire(retry);
+    assert.deepEqual(await spool.claim(scope, retry), { status: 'sealed', executionJobId: primary.jobId });
+    assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'sealed', comments: [comment(39)] });
+    assert.equal((await spool.settleHandoff(scope, retry)).status, 'terminal');
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'terminal', executionJobId: primary.jobId });
+    assert.equal((await spool.readHandoff(scope, fallback)).status, 'wrong-owner');
+});

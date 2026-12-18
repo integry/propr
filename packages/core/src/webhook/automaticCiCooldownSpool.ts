@@ -21,8 +21,8 @@ export type AutomaticCiSpoolSchedule = {
     /** Authoritative BullMQ delayed-set wake; never inferred from untrusted input. */
     wakeAt: number;
     primaryJobId: string;
-    /** Stable, durably queued fallback and sole execution identity for this generation. */
-    deliveryJobId: string;
+    /** Stable, durably queued recovery job for this generation. */
+    fallbackJobId: string;
 };
 
 export type AutomaticCiSpoolComment = {
@@ -35,12 +35,12 @@ export type AutomaticCiSpoolComment = {
 
 type MutationStatus = 'created' | 'duplicate' | 'stored' | 'withdrawn' | 'superseded'
     | 'closed' | 'missing' | 'full' | 'not-ready' | 'wrong-owner' | 'busy' | 'fenced'
-    | 'changed' | 'conflict' | 'sealed' | 'released' | 'lease-lost' | 'extended' | 'terminal';
+    | 'changed' | 'conflict' | 'sealed' | 'released' | 'lease-lost' | 'extended' | 'terminal' | 'primary-pending';
 type Mutation = { status: MutationStatus };
 type Claim =
     | { status: 'claimed'; fence: number; version: number }
-    | { status: 'sealed' | 'terminal'; deliveryJobId: string }
-    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' };
+    | { status: 'sealed' | 'terminal'; executionJobId: string }
+    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
 type Handoff =
     | { status: 'sealed'; comments: AutomaticCiSpoolComment[] }
     | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
@@ -63,7 +63,7 @@ if op == 'open' or op == 'extend' then
     if alive then
         local current = tonumber(redis.call('HGET', key, 'wake'))
         if redis.call('HGET', key, 'primary') ~= ARGV[3]
-            or redis.call('HGET', key, 'delivery') ~= ARGV[4] then return {'conflict'} end
+            or redis.call('HGET', key, 'fallback') ~= ARGV[4] then return {'conflict'} end
         if current == wake then return {'duplicate'} end
         if op == 'open' then return {'conflict'} end
         if wake <= current or wake <= now or wake > tonumber(redis.call('HGET', key, 'maxWake'))
@@ -79,7 +79,7 @@ if op == 'open' or op == 'extend' then
     local maxWake = now + tonumber(ARGV[5])
     if wake <= now or wake > maxWake then return {'closed'} end
     local expires = wake + tonumber(ARGV[6])
-    redis.call('HSET', key, 'wake', ARGV[2], 'primary', ARGV[3], 'delivery', ARGV[4],
+    redis.call('HSET', key, 'wake', ARGV[2], 'primary', ARGV[3], 'fallback', ARGV[4],
         'maxWake', maxWake, 'expires', expires, 'version', 0, 'fence', 0, 'count', 0)
     redis.call('PEXPIREAT', key, expires)
     return {'created'}
@@ -89,8 +89,10 @@ if (op == 'read' or op == 'claim' or op == 'release' or op == 'seal' or op == 's
     and redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
 
 local wake = tonumber(redis.call('HGET', key, 'wake'))
-local delivery = redis.call('HGET', key, 'delivery')
-local sealed = redis.call('HEXISTS', key, 'sealedBy') == 1
+local primary = redis.call('HGET', key, 'primary')
+local fallback = redis.call('HGET', key, 'fallback')
+local executor = redis.call('HGET', key, 'sealedBy')
+local sealed = executor ~= false
 local terminal = redis.call('HEXISTS', key, 'terminal') == 1
 
 if op == 'append' or op == 'withdraw' then
@@ -130,8 +132,11 @@ if op == 'append' or op == 'withdraw' then
 end
 
 if op == 'read' or op == 'settle' then
-    if ARGV[2] ~= delivery then return {'wrong-owner'} end
-    if not sealed then return {'not-ready'} end
+    if not sealed then
+        if ARGV[2] == primary or ARGV[2] == fallback then return {'not-ready'} end
+        return {'wrong-owner'}
+    end
+    if ARGV[2] ~= executor then return {'wrong-owner'} end
     if terminal then return {'terminal'} end
     if op == 'settle' then
         redis.call('HSET', key, 'terminal', '1')
@@ -153,9 +158,9 @@ if op == 'read' or op == 'settle' then
 end
 
 local job = ARGV[2]
-if job ~= delivery and job ~= redis.call('HGET', key, 'primary') then return {'wrong-owner'} end
-if terminal then return {'terminal', delivery} end
-if sealed then return {'sealed', delivery} end
+if job ~= fallback and job ~= primary then return {'wrong-owner'} end
+if terminal then return {'terminal', executor} end
+if sealed then return {'sealed', executor} end
 if now < wake then return {'not-ready'} end
 
 local token = ARGV[3]
@@ -163,6 +168,9 @@ local version = redis.call('HGET', key, 'version')
 local leaseUntil = tonumber(redis.call('HGET', key, 'until') or '0')
 local ownerMatches = job == redis.call('HGET', key, 'owner') and token == redis.call('HGET', key, 'token')
 if op == 'claim' then
+    -- Before sealing, a wake at the same timestamp may not out-race the
+    -- original retry. The trusted caller checks durable primary state first.
+    if job == fallback and ARGV[5] ~= 'primary-unavailable' then return {'primary-pending'} end
     if leaseUntil > now then
         if not ownerMatches then return {'busy'} end
         return {'claimed', redis.call('HGET', key, 'fence'), version}
@@ -179,8 +187,8 @@ if op == 'release' then
     return {'released'}
 end
 if ARGV[5] ~= version then return {'changed'} end
--- This is the durable ownership acknowledgement, not authority to execute.
--- The stable destination is recorded before removing the old collection.
+-- This is durable transfer, not a side-effect receipt. The exact winner
+-- is recorded before removing the old collection and never changes.
 redis.call('HSET', key, 'sealedBy', job)
 for _, field in ipairs(redis.call('HKEYS', key)) do
     if string.sub(field, 1, 2) == 'p:' then
@@ -189,7 +197,7 @@ for _, field in ipairs(redis.call('HKEYS', key)) do
     end
 end
 redis.call('HDEL', key, 'owner', 'token', 'until')
-return {'sealed', delivery}
+return {'sealed', job}
 `;
 
 function positiveInteger(value: number, label: string): void {
@@ -209,11 +217,12 @@ export type AutomaticCiSpoolLease = { jobId: string; lockKey: string; lockToken:
 
 /**
  * Storage only; admission must confirm a durable same-generation wake job
- * before accepting any append. The primary/fallback may seal under the regular
- * PR lock; neither runs these reports on seal. Only the exact delivery job may
- * read them while holding the regular PR lock. Its normal durable execution
- * journal, cancellation/revision recheck, and retry policy must gate side
- * effects (read is repeatable and is intentionally not an execution receipt).
+ * before accepting any append. The primary gets first opportunity to seal
+ * under the regular PR lock, together with its own original work. The fallback
+ * may seal only when the caller can verify the exact primary is unavailable.
+ * Only the recorded winner may read under the regular PR lock. Use its normal
+ * durable execution journal, cancellation/revision recheck, and retry policy
+ * to gate side effects; a repeatable read is not an execution receipt.
  */
 export class AutomaticCiCooldownSpool {
     constructor(private readonly redis: Pick<Redis, 'eval'>, private readonly keyPrefix = 'pr-auto-ci-cooldown:v1:') {}
@@ -255,9 +264,9 @@ export class AutomaticCiCooldownSpool {
     private async setSchedule(scope: AutomaticCiSpoolScope, schedule: AutomaticCiSpoolSchedule, operation: 'open' | 'extend'): Promise<Mutation> {
         positiveInteger(schedule.wakeAt, 'wake time');
         jobIdentity(schedule.primaryJobId);
-        jobIdentity(schedule.deliveryJobId);
-        if (schedule.primaryJobId === schedule.deliveryJobId) throw new RangeError('Expected distinct scheduled jobs');
-        const result = await this.call(scope, operation, undefined, schedule.wakeAt, schedule.primaryJobId, schedule.deliveryJobId,
+        jobIdentity(schedule.fallbackJobId);
+        if (schedule.primaryJobId === schedule.fallbackJobId) throw new RangeError('Expected distinct scheduled jobs');
+        const result = await this.call(scope, operation, undefined, schedule.wakeAt, schedule.primaryJobId, schedule.fallbackJobId,
             MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS);
         return { status: result[0] as MutationStatus };
     }
@@ -277,13 +286,18 @@ export class AutomaticCiCooldownSpool {
         return { status: result[0] as MutationStatus };
     }
 
-    async claim(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, leaseMs = MAX_LEASE_MS): Promise<Claim> {
+    async claim(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, options?: {
+        leaseMs?: number;
+        /** Set only after verifying the exact original retry cannot still run. */
+        primaryState?: 'primary-unavailable';
+    }): Promise<Claim> {
+        const leaseMs = options?.leaseMs ?? MAX_LEASE_MS;
         positiveInteger(leaseMs, 'lease duration');
         if (leaseMs > MAX_LEASE_MS) throw new RangeError('Claim duration exceeds limit');
-        const [status, a, b] = await this.call(scope, 'claim', lease, leaseMs);
+        const [status, a, b] = await this.call(scope, 'claim', lease, leaseMs, options?.primaryState ?? '');
         if (status === 'claimed') return { status, fence: Number(a), version: Number(b) };
-        if (status === 'sealed' || status === 'terminal') return { status, deliveryJobId: a };
-        return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' };
+        if (status === 'sealed' || status === 'terminal') return { status, executionJobId: a };
+        return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
     }
 
     async release(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, fence: number): Promise<Mutation> {
@@ -299,7 +313,7 @@ export class AutomaticCiCooldownSpool {
         return { status: result[0] as MutationStatus };
     }
 
-    /** Call only after the stable job's completion/cancellation is durably recorded. */
+    /** Call only after the winning job's completion/cancellation is durably recorded. */
     async settleHandoff(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease): Promise<Mutation> {
         const [status] = await this.call(scope, 'settle', lease);
         return { status: status as MutationStatus };
