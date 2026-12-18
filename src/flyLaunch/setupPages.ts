@@ -270,7 +270,7 @@ setTimeout(waitForDashboard, 2000);`,
 <ul>
 <li>${signIn ? 'Add' : 'Sign in with GitHub and add'} a model provider in <strong>Settings → Agents</strong>.</li>
 <li>Label an issue <code>AI</code> to get a pull request.</li>
-<li><a href="/connect-agent">Connect a coding agent</a> to drive ProPR from your CLI or editor.</li>
+<li><a href="/connect-agent">Connect via MCP</a> to use ProPR from a compatible chat app, CLI, or editor.</li>
 </ul>`,
     });
 }
