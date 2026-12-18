@@ -13,7 +13,7 @@ import { MAX_PROVIDER_OUTPUT_BYTES } from '../impl/utils/boundedProviderOutput.j
 import { LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { MachinesClient, type MachinesApi } from './fly/api.js';
 import { FlyMachineSlot, flySlotCharge } from './fly/capacity.js';
-import { flyConfig, type FlyConfig } from './fly/config.js';
+import { flyConfig } from './fly/config.js';
 import { FlyRunnerCapacity, type FlyMachinesRunner, type FlyRunnerUsage } from './fly/flyRunnerCapacity.js';
 import { FlyPackageImages } from './fly/derivedImage.js';
 import { createFlyAgentMachine, dispatchFlyRun } from './fly/dispatch.js';
@@ -78,11 +78,6 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         return this.limits.capacity();
     }
 
-    /** The run configuration, with the runner's shared usage set while agent-run admission is on. */
-    private config(): FlyConfig {
-        return this.limits.config();
-    }
-
     unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec) {
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
@@ -119,7 +114,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
      */
     async startLogin(request: RemoteLoginRequest): Promise<RemoteLoginProcess> {
         if (!flyLoginSupported(request.agentType)) throw new Error(`Fly Machines cannot run the ${request.agentType} login`);
-        const config = this.config();
+        const config = this.limits.config();
         const { startFlyLogin } = await import('./fly/flyLogin.js');
         return startFlyLogin(this.client ?? new MachinesClient(config), config, request);
     }
@@ -145,7 +140,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         if (extensionRefusal) throw extensionRefusal;
         assertFlyRunNetwork(spec);
         assertNativeLogAdmission(options.diagnostics);
-        const config = this.config();
+        const config = this.limits.config();
         // Credentials recovered from an orphaned Machine after this point make the ones staged here stale (see execute).
         const credentials = new FlyRunCredentials(name => prepareLaunch(spec, options, config, { extension, name }), { app: config.app, provider: spec.profile.agentType, taskId: options.taskId, run: spec.name });
         let prepared = credentials.prepared;
