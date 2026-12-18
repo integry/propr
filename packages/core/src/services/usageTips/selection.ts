@@ -1,10 +1,7 @@
 import { USAGE_TIPS_CATALOG, MAX_USAGE_TIP_CANDIDATES, parseUsageTipCandidates, rotateUsageTipCandidates, usageTipKind,
   type UsageTipSignals, type UsageTipCandidate, type UsageTipSelection } from '@propr/shared';
 
-function indexingUsageTipReason(hasFailures: boolean): string {
-  const observation = hasFailures ? 'Recent indexing failures are recorded' : 'Indexing calls are taking at least two minutes';
-  return `${observation}. Review indexing agent and fallback options to help keep repository context available for your tasks.`;
-}
+import { INDEXING_TIP_ID, indexingUsageTipReason } from './indexingEvidence.js';
 
 export const DISCOVERY_RULES = [
   { id: 'mcp-chat-control', usage: 'mcpUsage', prerequisite: 'tasks', minimum: 3, score: 78,
@@ -47,8 +44,8 @@ export function heuristicUsageTipCandidates(s: UsageTipSignals): UsageTipCandida
   add('goals-launch', has('oneOffTasks', 3) && gap('goals'), 85, 'Several one-off tasks are recorded, but few goals. Group related work in a Goal to manage an ongoing objective without coordinating each task separately.');
   add('planner-studio', has('oneOffTasks', 3) && gap('plans'), 85, 'Review and refine related work in Planner Studio before approving implementation. Several one-off tasks are recorded, but few plans.');
   add('repository-todos', has('tasks', 3) && gap('todos'), 65, 'Capture follow-up ideas in To-Dos to track maintenance alongside the repository. Recent task activity includes few repository to-dos.');
-  add('indexing-options', has('indexingFailures') || has('indexingSlow'), 95,
-    indexingUsageTipReason(has('indexingFailures')));
+  const indexingReason = indexingUsageTipReason(s);
+  if (indexingReason) result.push({ id: INDEXING_TIP_ID, score: 80, reason: indexingReason });
   add('agent-model-selection', has('tasks', 3) && gap('distinctAgents') && gap('distinctModels')
     && !has('distinctAgents', 2) && !has('distinctModels', 2), 65, 'Recent activity uses at most one agent and model. Choose a model per phase to tailor implementation and review to different needs.');
   add('agent-tank', has('tasks', 3) && s.tankEnabled === false && gap('tankRecords'), 65, 'Agent Tank is disabled despite recent task activity. Enable it to see provider capacity and per-call usage and plan work around available limits.');
@@ -64,6 +61,7 @@ export async function selectUsageTips(options: {
   const { signals, epoch, generate } = options;
   const relevant = heuristicUsageTipCandidates(signals);
   const allowed = new Set(relevant.map(c => c.id));
+  const indexingCandidate = relevant.find(c => c.id === INDEXING_TIP_ID);
   const prompt = `Score only relevant documentation tips from this bounded pool. Return JSON {"candidates":[{"id":"...","score":1,"reason":"..."}]}.
 Scores are integers 1–100.
 Each catalog entry has a kind: corrective or discovery. Propose a discovery tip only when its usage signal is exactly 0 and its prerequisite holds. Unknown or positive usage excludes discovery. Discovery scores must be 70–79; strong corrective gaps rank above them.
@@ -87,7 +85,12 @@ Candidates: ${JSON.stringify(USAGE_TIPS_CATALOG.filter(t => allowed.has(t.id)))}
       const output = JSON.parse(response.text.trim().replace(/^```(?:json)?\s*\n?/, '').replace(/\s*```$/, ''));
       candidates = parseUsageTipCandidates(output.candidates).filter(c => allowed.has(c.id)
         && (usageTipKind(c.id) !== 'discovery' || isDiscoveryTipApplicable(c.id, signals)))
-        .map(c => usageTipKind(c.id) === 'discovery' ? { ...c, score: Math.max(70, Math.min(79, c.score)) } : c);
+        // Indexing has a canonical fact-only reason and bounded priority. Do not
+        // use model-written counts, causes or configuration advice for this tip.
+        .map(c => {
+          if (c.id === INDEXING_TIP_ID && indexingCandidate) return indexingCandidate;
+          return usageTipKind(c.id) === 'discovery' ? { ...c, score: Math.max(70, Math.min(79, c.score)) } : c;
+        });
       // A valid empty answer remains empty. Supplement only usable model advice.
       if (candidates.length && !candidates.some(c => usageTipKind(c.id) === 'discovery')) {
         candidates.push(...discoveryUsageTipCandidates(signals).slice(0, Math.min(2, MAX_USAGE_TIP_CANDIDATES - candidates.length)));

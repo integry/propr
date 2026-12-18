@@ -7,6 +7,9 @@ import { USAGE_TIPS_CATALOG, USAGE_TIPS_DAY_MS as DAY, isUsageTipEligible,
 import { createUsageTipsStore } from '../src/services/usageTips/store.js';
 import { selectUsageTips, heuristicUsageTipCandidates } from '../src/services/usageTips/selection.js';
 import { collectUsageTipSignals, usageSignalTimestamp } from '../src/services/usageTips/signals.js';
+import { INDEXING_TIP_WINDOW_MS, indexingUsageTipReason } from '../src/services/usageTips/indexingEvidence.js';
+import { up as createLlmLogs } from '../src/db/migrations/20260209000000_create_llm_logs_table.js';
+import { up as addLlmWorkReferences } from '../src/db/migrations/20260423000000_add_work_reference_to_llm_logs.js';
 import { up, down } from '../src/db/migrations/20260928000000_add_usage_tips.js';
 import { up as removeCooldownSetting } from '../src/db/migrations/20261008000000_remove_usage_tips_cooldown_setting.js';
 
@@ -106,7 +109,7 @@ test('event insertion rolls back if dismissal update fails', async () => fixture
 }));
 
 test('model validation, fallback, deterministic heuristics, valid empty and exclusions', async () => {
-  const signals = { tasks: 12, manualCycles: 4, ultrafix: 0, oneOffTasks: 8, goals: 0, plans: 0, indexingFailures: 2, review: 8 };
+  const signals = { tasks: 12, manualCycles: 4, ultrafix: 0, oneOffTasks: 8, goals: 0, plans: 0, indexingRepeatedFailures: true, review: 8 };
   const aliases: string[] = [];
   const options = { signals, epoch: 3, agentAlias: 'primary', fallbackAgentAlias: 'fallback', now: () => 99 };
   const result = await selectUsageTips({ ...options, generate: async alias => {
@@ -155,11 +158,12 @@ test('personalized model advice survives persistence and replaces catalog copy w
 }));
 
 test('offline advice explains the observed workflow and benefit, including slow-only indexing', async () => {
-  const selected = await selectUsageTips({ signals: { indexingSlow: 2, indexingFailures: null }, epoch: 0,
+  const selected = await selectUsageTips({ signals: { indexingRepeatedSlowBatches: true, indexingRepeatedFailures: null }, epoch: 0,
     generate: async () => { throw new Error('offline'); } });
   const [tip] = resolveUsageTips(selected.candidates, [], Date.now());
-  assert.match(tip.body, /Indexing calls are taking at least two minutes/);
-  assert.match(tip.body, /keep repository context available for your tasks/);
+  assert.match(tip.body, /Consecutive indexing batches took at least two minutes each in the last 7 days/);
+  assert.match(tip.body, /Check recent indexing runs/);
+  assert.doesNotMatch(tip.body, /fallback|quota|agent/i);
   assert.doesNotMatch(tip.body, /failures/);
   assert.equal(selected.source, 'heuristic');
 });
@@ -351,18 +355,20 @@ test('model discovery is post-filtered, band-limited and supplemented without ov
       assert.match(prompt, /"kind":"discovery"/);
       return { text: JSON.stringify({ candidates: output }), model: 'test' };
     } });
-  const corrective = { id: 'indexing-options', score: 95, reason: 'Indexing failures are recorded.' };
-  const signals = { ...unusedDiscovery, indexingFailures: 2 };
-  const supplemented = await run(signals, [corrective]);
+  const modelClaim = { id: 'indexing-options', score: 95, reason: '653 quota failures. Configure a fallback.' };
+  const signals = { ...unusedDiscovery, indexingRepeatedFailures: true };
+  const corrective = { id: 'indexing-options', score: 80, reason: indexingUsageTipReason(signals)! };
+  const supplemented = await run(signals, [modelClaim]);
   assert.equal(supplemented.source, 'model');
   assert.deepEqual(supplemented.candidates.map(c => c.id), [corrective.id, ...discoveryIds.slice(0, 2)]);
+  assert.deepEqual(supplemented.candidates[0], corrective);
   assert.deepEqual((await run(signals, [])).candidates, []);
   const filtered = await run({ ...signals, mcpUsage: null }, [discoveryPool[0], discoveryPool[1]]);
   assert.deepEqual(filtered.candidates.map(c => c.id), ['visual-previews']);
   assert.deepEqual((await run({ ...signals, mcpUsage: 1 }, [discoveryPool[0]])).candidates, []);
   assert.deepEqual((await run({ ...signals, tasks: 0 }, [discoveryPool[0], discoveryPool[3]])).candidates, [discoveryPool[3]]);
   for (const score of [1, 100]) {
-    const result = await run(signals, [{ ...discoveryPool[0], score, kind: 'corrective' }, corrective]);
+    const result = await run(signals, [{ ...discoveryPool[0], score, kind: 'corrective' }, modelClaim]);
     assert.equal(result.candidates[0].id, corrective.id);
     assert.ok(result.candidates[1].score >= 70 && result.candidates[1].score <= 79);
     assert.equal('kind' in result.candidates[1], false);
@@ -417,4 +423,100 @@ test('discovery signals use guarded adoption metadata and never infer zero from 
   const bounded = await collectUsageTipSignals(db);
   assert.equal(bounded.epicPlans, null);
   assert.equal(bounded.visualPreviewRepos, null);
+}));
+
+const indexTime = Date.parse('2026-12-18T12:00:00Z');
+function indexFixture(completedAt: string | number = new Date(indexTime - 1000).toISOString(), values: Record<string, unknown> = {}) {
+  return {
+    execution_type: 'summarization', agent_alias: 'codex', model_name: 'fixture',
+    repository: 'owner/notes', work_type: 'repository', work_repository: 'owner/notes',
+    start_time: completedAt, end_time: completedAt, success: false, duration_ms: 1_000,
+    metadata: JSON.stringify({ phase: 'batch_summarization', privateFixtureText: 'not an aggregate' }),
+    error_message: 'internal detail that should not enter tips',
+    ...values,
+  };
+}
+
+test('indexing evidence excludes 653 narrative failures and noncanonical, stale, or unverified work', async () => fixture(async db => {
+  await createLlmLogs(db);
+  await addLlmWorkReferences(db);
+  const dashboard = indexFixture(undefined, { metadata: '{"source":"dashboard-narrative","repository":"owner/notes"}' });
+  await db.batchInsert('llm_logs', Array.from({ length: 653 }, () => dashboard), 150);
+  await db('llm_logs').insert([
+    indexFixture(indexTime - INDEXING_TIP_WINDOW_MS - 1),
+    indexFixture(indexTime - INDEXING_TIP_WINDOW_MS - 2),
+    indexFixture(indexTime + 1), indexFixture(indexTime + 2),
+    indexFixture(undefined, { metadata: 'not-json' }),
+    indexFixture(undefined, { metadata: '{"phase":"batch_summarization","source":"dashboard-narrative"}' }),
+    indexFixture(undefined, { work_type: null }),
+    indexFixture(undefined, { work_repository: 'other/repo' }),
+    indexFixture(undefined, { metadata: '{"phase":"not-indexing"}' }),
+    indexFixture(undefined, { execution_type: 'other' }),
+    indexFixture(undefined, { success: null }),
+    indexFixture('unknown'),
+  ]);
+  const signals = await collectUsageTipSignals(db, indexTime);
+  assert.equal(signals.indexingRepeatedFailures, false);
+  assert.equal(signals.indexingRepeatedSlowBatches, false);
+  assert.equal(heuristicUsageTipCandidates(signals).some(c => c.id === 'indexing-options'), false);
+  assert.doesNotMatch(JSON.stringify(signals), /owner\/notes|internal detail|privateFixtureText|653/);
+}));
+
+test('only repeated current batching trouble in the same repository and phase counts; a healthy batch clears it', async () => fixture(async db => {
+  await createLlmLogs(db);
+  await addLlmWorkReferences(db);
+  const inspect = () => collectUsageTipSignals(db, indexTime);
+  await db('llm_logs').insert([
+    indexFixture(indexTime - 3_000),
+    indexFixture(indexTime - 2_000, { metadata: '{"phase":"directory_aggregation"}' }),
+    indexFixture(indexTime - 1_000, { repository: 'other/repo', work_repository: 'other/repo' }),
+  ]);
+  assert.equal((await inspect()).indexingRepeatedFailures, false);
+  await db('llm_logs').insert(indexFixture('2026-12-18 11:59:59.500'));
+  assert.equal((await inspect()).indexingRepeatedFailures, true);
+  await db('llm_logs').insert(indexFixture('2026-12-18T11:59:59.600Z', { success: true }));
+  assert.equal((await inspect()).indexingRepeatedFailures, false);
+  await db('llm_logs').insert([
+    indexFixture(indexTime - 300, { success: true, duration_ms: 120_000 }),
+    indexFixture(indexTime - 200, { success: true, duration_ms: 130_000 }),
+  ]);
+  const slow = await inspect();
+  assert.equal(slow.indexingRepeatedSlowBatches, true);
+  assert.equal(slow.indexingRepeatedFailures, false);
+  await db('llm_logs').insert(indexFixture(indexTime - 100, { success: null }));
+  assert.equal((await inspect()).indexingRepeatedSlowBatches, false);
+}));
+
+test('reading a persisted indexing tip suppresses legacy and recovered evidence without discarding other tips or dismissals', async () => fixture(async db => {
+  let time = indexTime;
+  const store = createUsageTipsStore(db, () => time);
+  const legacy = { id: 'indexing-options', score: 95, reason: '653 old failures; configure a fallback.' };
+  assert.equal(await store.persist({ ...selection, generatedAt: time, candidates: [legacy, ...candidates],
+    signals: { indexingFailures: 653 } }, null), true);
+  const ids = async (user = 'bob') => (await store.get(user)).tips.map(tip => tip.id);
+  assert.deepEqual(await ids(), candidates.slice(0, 3).map(c => c.id), 'no llm_logs table is needed to hide a legacy candidate');
+  await store.dismiss('alice', candidates[0].id, randomUUID());
+  await store.dismiss('alice', legacy.id, randomUUID());
+
+  await createLlmLogs(db);
+  await addLlmWorkReferences(db);
+  await db('llm_logs').insert([indexFixture(time - 2000), indexFixture(time - 1000)]);
+  const current = { ...selection, rotationEpoch: 1, generatedAt: time, candidates: [legacy, ...candidates],
+    signals: { indexingRepeatedFailures: true } };
+  assert.equal(await store.persist(current, 0), true);
+  const tips = (await store.get('bob')).tips;
+  assert.equal(tips[0].id, legacy.id);
+  assert.match(tips[0].body, /last 7 days/);
+  assert.doesNotMatch(tips[0].body, /653|fallback/);
+  assert.deepEqual(await ids('alice'), candidates.slice(1, 4).map(c => c.id));
+
+  await db('llm_logs').insert(indexFixture(time, { success: true }));
+  assert.deepEqual(await ids(), candidates.slice(0, 3).map(c => c.id));
+  assert.deepEqual(await ids('alice'), candidates.slice(1, 4).map(c => c.id));
+  assert.deepEqual((await store.current())?.candidates, current.candidates);
+  assert.equal((await db('usage_tip_dismissals').where({ user_id: 'alice' })).length, 2);
+
+  time += INDEXING_TIP_WINDOW_MS + 1;
+  await db('llm_logs').insert([indexFixture(time - 2000), indexFixture(time - 1000)]);
+  assert.deepEqual(await ids(), candidates.slice(0, 3).map(c => c.id), 'an expired snapshot cannot be revived by unrelated future failures');
 }));
