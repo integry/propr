@@ -3,6 +3,7 @@ import type { Knex } from 'knex';
 import {
     DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
     normalizeDotSubagentDefaults, DOT_REVIEW_CLAIM_WINDOW_MS, type DotSubagentDefaults,
+    readDotReviewExecution, type DotReviewExecution,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
 } from '@propr/shared';
 import { admitDotReview, type DotReviewAdmissionOwner } from './dotReviewAdmission.js';
@@ -44,6 +45,8 @@ export type DotAgentWorkSubmission =
 type DotClaimLanes = { includePlanning?: boolean; includeMergeConflicts?: boolean; reviewsOnly?: boolean };
 
 export interface DotAgentClaim extends DotAgentWork {
+    /** Server-classified exact-head PR review, not inferred from a PR reference. */
+    prReview?: true;
     lease: string;
     leaseExpiresAt: number;
 }
@@ -59,6 +62,7 @@ export interface DotAgentResult {
     patch?: string;
     planResult?: DotPlanOutputPayload;
     mergeResult?: DotMergeOutputPayload;
+    reviewExecution?: DotReviewExecution;
 }
 
 // 'awaiting' is invisible to old claimers during rolling upgrades.
@@ -199,6 +203,16 @@ function validMergeEnvelope(value: DotMergeOutputPayload): boolean {
         Buffer.byteLength(JSON.stringify(JSON.stringify(value))) <= DOT_AGENT_MERGE_MAX_BYTES;
 }
 
+function checkReviewExecution(result: DotAgentResult): DotReviewExecution | undefined {
+    if (result.reviewExecution === undefined) return;
+    const reviewExecution = readDotReviewExecution(result.reviewExecution);
+    if (!reviewExecution || result.status !== 'succeeded' || result.patch !== undefined ||
+        result.planResult !== undefined || result.mergeResult !== undefined) {
+        throw new TypeError('Invalid Dot review execution metadata');
+    }
+    return reviewExecution;
+}
+
 function checkResult(result: DotAgentResult): DotAgentResult {
     if (result.status !== 'succeeded' && result.status !== 'failed') throw new TypeError('Invalid Dot work outcome');
     checkText(result.summary, 'summary', 16 * 1024);
@@ -216,7 +230,9 @@ function checkResult(result: DotAgentResult): DotAgentResult {
     if (mergeResult !== undefined && (result.status !== 'succeeded' || result.patch !== undefined || planResult !== undefined || !validMergeEnvelope(mergeResult))) {
         throw new TypeError('Invalid Dot merge result envelope');
     }
+    const reviewExecution = checkReviewExecution(result);
     return {
+        ...(reviewExecution && { reviewExecution }),
         status: result.status, summary: result.summary, ...(result.patch !== undefined ? { patch: result.patch } : {}),
         ...(mergeResult !== undefined ? { mergeResult: { snapshotId: mergeResult.snapshotId, files: mergeResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
         ...(planResult !== undefined ? { planResult: { inputDigest: planResult.inputDigest, files: planResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
@@ -332,7 +348,10 @@ export class DotAgentQueue {
             lease_expires_at: this.db.raw(`min(${expiry}, ?)`, [...expiryBindings, now + LEASE_MS]),
             attempts: this.db.raw('attempts + 1'), progress_json: '[]',
         }).returning('*');
-        return row ? { ...toWork(row), lease, leaseExpiresAt: row.lease_expires_at! } : null;
+        return row ? {
+            ...toWork(row), lease, leaseExpiresAt: row.lease_expires_at!,
+            ...(reviewSupported && row.kind === 'analyze' && row.review_result_timeout_ms !== null && { prReview: true }),
+        } : null;
     }
 
     /** Exact checkout authorization, excluding analyses and every other worker lane. */
@@ -366,8 +385,10 @@ export class DotAgentQueue {
     // eslint-disable-next-line max-params -- Same explicit fence arguments as heartbeat, followed by the outcome.
     async complete(repository: string, holder: string, id: string, lease: string, result: DotAgentResult): Promise<boolean> {
         const outcome = checkResult(result);
+        if (outcome.reviewExecution && !await this.supportsScheduledReviews()) return false;
         const now = this.now();
         const query = this.fenced(repository, holder, { id, lease }, now);
+        if (outcome.reviewExecution) query.where('kind', 'analyze').whereNotNull('review_result_timeout_ms');
         if (outcome.patch !== undefined) query.where('kind', 'execute').whereNotNull('base_sha');
         if (outcome.planResult) {
             query.where('kind', 'plan').whereRaw("json_extract(plan_workspace_json, '$.inputDigest') = ?", [outcome.planResult.inputDigest]);

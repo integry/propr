@@ -307,6 +307,7 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
     const queue = new DotAgentQueue(database, () => now);
     const head = 'd'.repeat(40);
     const model = 'dot-gpt-6.3-astra';
+    const reviewExecution = { actualModel: 'gpt-6.2-astra', reasoningEffort: 'high' } as const;
     const response = ['## Overall Evaluation', 'Looks good.', '## Actionable Findings', 'No actionable findings.',
         '## Suggestions and Follow-ups', 'No suggestions.', '## Score', 'Score: 9/10'].join('\n');
     const agent = new DotAgent({ id: 'dot-fixture', alias: 'dot', type: 'dot', enabled: true, configPath: '', dockerImage: '',
@@ -329,7 +330,7 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
             assert.ok(await queue.heartbeat('acme/repo', 'scheduled-fixture', assignment.id, assignment.lease));
             if (now > started + 45 * minute) {
                 assert.equal(await queue.complete('acme/repo', 'scheduled-fixture', assignment.id, assignment.lease,
-                    { status: 'succeeded', summary: response }), true);
+                    { status: 'succeeded', summary: response, reviewExecution }), true);
             }
         },
     });
@@ -338,6 +339,7 @@ test('the real PR review runner waits for a scheduled Dot claim, then consumes a
     const result = await runSingleReview({ agentAlias: 'dot', model, label: 'Dot' }, admitted as never);
     assert.equal(result.analysisResult.success, true, result.analysisResult.error);
     assert.equal(result.analysisResult.response, response);
+    assert.deepEqual(result.analysisResult.dotReviewExecution, reviewExecution);
     assert.equal(result.analysisResult.executionTimeMs, 47 * minute);
     assert.equal(result.commentId, 1);
 
