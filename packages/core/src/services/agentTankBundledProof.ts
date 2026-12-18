@@ -18,7 +18,15 @@ type ProbeSnapshotRuntime = {
     fs: typeof import('node:fs');
     path: typeof import('node:path');
     createHash: typeof import('node:crypto').createHash;
+    scryptSync: typeof import('node:crypto').scryptSync;
 };
+
+/** Fingerprint of a Claude OAuth token for probe identity and proof. Uses a
+ * memory-hard KDF rather than a fast digest because the input is a bearer
+ * secret. Self-contained, as it is also serialized into the probe bootstrap. */
+export function usageTokenDigest(scrypt: typeof import('node:crypto').scryptSync, token: string): string {
+    return scrypt(token, 'propr-usage-probe-token', 32).toString('hex');
+}
 
 function readBoundUsageFile(root: string, relative: string, { fs, path }: ProbeSnapshotRuntime): Buffer | undefined {
     let fd: number | undefined;
@@ -41,16 +49,16 @@ function boundClaudeSettingsToken(io: ProbeFileIO): string | undefined {
 }
 
 function verifyAndStageLogin(proof: BundledUsageProof, selected: { provider: string; explicit?: string }, io: ProbeFileIO,
-    sha: (value: string | Buffer) => string): void {
+    { sha, tokenDigest }: { sha: (value: string | Buffer) => string; tokenDigest: (token: string) => string }): void {
     const { provider, explicit } = selected;
     if (proof.kind === 'configured') {
-        if (provider !== 'claude' || !explicit || sha(explicit) !== proof.digest) throw new Error('credential');
+        if (provider !== 'claude' || !explicit || tokenDigest(explicit) !== proof.digest) throw new Error('credential');
         return;
     }
     if (proof.kind === 'pasted') {
         if (provider !== 'claude') throw new Error('provider');
         const token = explicit || boundClaudeSettingsToken(io);
-        if (!token || sha(token) !== proof.digest) throw new Error('credential');
+        if (!token || tokenDigest(token) !== proof.digest) throw new Error('credential');
         // When the native gate already forwarded the selected token, the
         // image uses that exact environment input rather than a settings file.
         if (!explicit) io.write('settings.json', JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: token } }));
@@ -84,7 +92,7 @@ function stageDisplayContext(provider: string, onboardingPath: string, claudePro
  * rather than re-reading a host bind which may have changed since inspection. */
 function stageVerifiedUsageInputs(configFile: string, onboardingPath: string, claudeProfileKeys: string[],
     runtime: ProbeSnapshotRuntime) {
-    const { fs, path, createHash } = runtime;
+    const { fs, path, createHash, scryptSync } = runtime;
     const proof = JSON.parse(fs.readFileSync(0, 'utf8')) as BundledUsageProof;
     const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     if (config.agents.length !== 1 || !/^[0-9a-f]{64}$/.test(proof.digest)) throw new Error('proof');
@@ -101,7 +109,7 @@ function stageVerifiedUsageInputs(configFile: string, onboardingPath: string, cl
         },
     };
     verifyAndStageLogin(proof, { provider: agent.provider, explicit: process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() }, io,
-        value => createHash('sha256').update(value).digest('hex'));
+        { sha: value => createHash('sha256').update(value).digest('hex'), tokenDigest: token => usageTokenDigest(scryptSync, token) });
     stageDisplayContext(agent.provider, onboardingPath, claudeProfileKeys, io);
     agent.configPath = root;
     fs.writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
@@ -116,10 +124,10 @@ export function isUsageProofMismatch(proof: BundledUsageProof | undefined, exitC
 export function verifiedCredentialBootstrap(): string {
     return [
         'const __name = fn => fn;',
-        ...[readBoundUsageFile, boundClaudeSettingsToken, verifyAndStageLogin, stageDisplayContext].map(fn => fn.toString()),
+        ...[usageTokenDigest, readBoundUsageFile, boundClaudeSettingsToken, verifyAndStageLogin, stageDisplayContext].map(fn => fn.toString()),
         'try {',
         `  (${stageVerifiedUsageInputs.toString()})(process.argv[1], ${JSON.stringify(AGENT_TANK_AGY_ONBOARDING.path)}, ${JSON.stringify(AGENT_TANK_CLAUDE_PROFILE_KEYS)},`,
-        "    { fs: require('node:fs'), path: require('node:path'), createHash: require('node:crypto').createHash });",
+        "    { fs: require('node:fs'), path: require('node:path'), createHash: require('node:crypto').createHash, scryptSync: require('node:crypto').scryptSync });",
         `} catch { console.error('${UNVERIFIED_DOCKER_USAGE}'); process.exit(78); }`,
     ].join('\n');
 }

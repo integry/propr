@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, scryptSync } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentConfig } from '../agents/types.js';
@@ -7,7 +7,7 @@ import { readCredentialStoreFile } from '../agents/credentials/credentialStoreWr
 import { resolveAgentTankCredentialPath } from '../config/agentConfigPaths.js';
 import { getConfigStrict, saveConfig } from '../config/configStore.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
-import type { BundledUsageProof } from './agentTankBundledProof.js';
+import { usageTokenDigest, type BundledUsageProof } from './agentTankBundledProof.js';
 import { AGENT_TANK_LOGIN_FILES } from './agentTankBundledConfig.js';
 import { CLAUDE_PROBE_SETTINGS, configuredClaudeProbeToken, pastedClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
@@ -103,7 +103,7 @@ async function verifiedClaudeSettings(root: string): Promise<{ file?: string; to
 async function tokenIdentity(key: string, origin: 'configured' | 'pasted', token: string, file?: string) {
     const revision = await getConfigStrict(key, '');
     if (unverifiedRevisions.has(key)) throw new Error('Current usage login is not verified');
-    const login = createHash('sha256').update(token).digest('hex');
+    const login = usageTokenDigest(scryptSync, token);
     return { scope: JSON.stringify([revision, origin, login]), probe: JSON.stringify([revision, origin, login, file]),
         proof: { kind: origin, digest: login, file: CLAUDE_PROBE_SETTINGS } };
 }

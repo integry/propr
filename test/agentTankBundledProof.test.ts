@@ -1,12 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, scryptSync } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildClaudeRefreshScript } from '../packages/core/src/services/agentTankClaudeOAuthRefresh.js';
-import { UNVERIFIED_DOCKER_USAGE, verifiedCredentialBootstrap } from '../packages/core/src/services/agentTankBundledProof.js';
+import { UNVERIFIED_DOCKER_USAGE, usageTokenDigest, verifiedCredentialBootstrap } from '../packages/core/src/services/agentTankBundledProof.js';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 test('the bootstrap refuses a rotated mount and passes only the exact verified login bytes to the old image wrapper', async t => {
@@ -49,7 +49,7 @@ test('Claude explicit OAuth overrides mounted settings and a pasted token cannot
   const run = async (kind: 'configured' | 'pasted' | 'file', expected: string, explicit = '') => {
     await writeFile(config, JSON.stringify({ agents: [{ provider: 'claude', configPath: mount }] }));
     return spawnSync(process.execPath, ['-e', verifiedCredentialBootstrap(), config], {
-      input: JSON.stringify({ kind, file: kind === 'file' ? '.credentials.json' : 'settings.json', digest: hash(expected) }),
+      input: JSON.stringify({ kind, file: kind === 'file' ? '.credentials.json' : 'settings.json', digest: kind === 'file' ? hash(expected) : usageTokenDigest(scryptSync, expected) }),
       env: { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: explicit }, encoding: 'utf8',
     });
   };
