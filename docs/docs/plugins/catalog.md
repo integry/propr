@@ -23,7 +23,7 @@ works and [Writing a plugin](./authoring.md) to add one.
 | [Jira Cloud](./jira.md) (`jira`) | Issue tracking | Hands Jira Cloud tickets to ProPR and keeps them in sync. |
 | [Sentry](./sentry.md) (`sentry`) | Observability | Turns Sentry errors into GitHub issues for ProPR. |
 | [Notion](./notion.md) (`notion`) | Context | Lets the agent read the Notion pages an issue or pull request links to, such as specifications, through Notion's hosted MCP server. |
-| [Cloudflare](./cloudflare.md) (`cloudflare`) | Deployment | Deploy a pull request to Cloudflare from a comment: /deploy (or /deploy-cloudflare) has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL. |
+| [Cloudflare](./cloudflare.md) (`cloudflare`) | Deployment | Request a pull request preview on Cloudflare. /deploy or /deploy-cloudflare asks the agent to create a Pages or Workers preview and reply with the URL. |
 | [Vercel](./vercel.md) (`vercel`) | Deployment | Deploy a pull request to Vercel from a comment: /deploy (or /deploy-vercel) has the agent create a Vercel preview deployment of the branch through Vercel's MCP server and reply with the URL. |
 
 ## By category
@@ -45,7 +45,7 @@ works and [Writing a plugin](./authoring.md) to add one.
 
 ### Deployment
 
-- [Cloudflare](./cloudflare.md): Deploy a pull request to Cloudflare from a comment: /deploy (or /deploy-cloudflare) has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL.
+- [Cloudflare](./cloudflare.md): Request a pull request preview on Cloudflare. /deploy or /deploy-cloudflare asks the agent to create a Pages or Workers preview and reply with the URL.
 - [Vercel](./vercel.md): Deploy a pull request to Vercel from a comment: /deploy (or /deploy-vercel) has the agent create a Vercel preview deployment of the branch through Vercel's MCP server and reply with the URL.
 
 ### Context

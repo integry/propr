@@ -3,6 +3,8 @@ import type { PluginConnectionView, PluginView } from '../../api/pluginsApi';
 import { ExtensionOAuthConnection } from '../SettingsPage/extensions/ExtensionOAuthConnection';
 import { ExternalLink, PluginStep } from './PluginBits';
 import { PluginWebhookUrls } from './PluginWebhookUrls';
+import { PluginOAuthProgress } from './PluginOAuthProgress';
+import type { PluginOAuthAttempt } from './pluginOAuthUi';
 import { dangerButtonClass, formatWhen, inputClass, neededConnections, primaryButtonClass, safeHttpsUrl } from './pluginUi';
 
 export interface PluginConnectionActions {
@@ -10,6 +12,8 @@ export interface PluginConnectionActions {
   redirectUri: string | null;
   busy: boolean;
   oauthBusy: (name: string) => boolean;
+  signIn?: PluginOAuthAttempt | null;
+  onRefreshSignIn?: () => void;
   onConnect: (name: string) => void;
   onDisconnect: (name: string) => void;
   /** Store (`value`) or clear (`null`) a write-only secret; resolves true once saved. */
@@ -62,8 +66,11 @@ function ConnectionRow({ connection, help, helpUrl, actions, locked, webhookHost
       {help && <p className="text-slate-600 [overflow-wrap:anywhere]">{help}</p>}
       {helpUrl && <p className="text-xs"><ExternalLink href={helpUrl}>How to get it</ExternalLink></p>}
       {connection.type === 'oauth' ? (
-        <ExtensionOAuthConnection name={connection.label} status={{ state: connection.state }} redirectUri={actions.redirectUri}
-          busy={actions.oauthBusy(connection.name)} onConnect={() => actions.onConnect(connection.name)} onDisconnect={() => actions.onDisconnect(connection.name)} />
+        <>
+          <ExtensionOAuthConnection name={connection.label} status={{ state: connection.state }} scopeDetailsAvailable={false} redirectUri={actions.redirectUri}
+            busy={actions.oauthBusy(connection.name)} onConnect={() => actions.onConnect(connection.name)} onDisconnect={() => actions.onDisconnect(connection.name)} />
+          {actions.signIn?.name === connection.name && actions.onRefreshSignIn && <PluginOAuthProgress attempt={actions.signIn} onRefresh={actions.onRefreshSignIn} />}
+        </>
       ) : <SecretField connection={connection} actions={actions} locked={locked} webhookHosts={webhookHosts} />}
     </li>
   );
@@ -92,7 +99,7 @@ export function PluginConnections({ view, actions }: { view: PluginView; actions
         </ul>
       )}
       {installed && view.connections.some(c => c.type === 'oauth' && c.state !== 'connected') && (
-        <p className="text-xs text-slate-600">Sign-in opens in a new tab. This page refreshes when you come back.</p>
+        <p className="text-xs text-slate-600">After signing in with the provider, return here to check the saved connection status.</p>
       )}
       {installed && Boolean(view.manifest?.contributes.webhooks.length) && <PluginWebhookUrls pluginId={view.id} installed={installed} />}
     </PluginStep>
