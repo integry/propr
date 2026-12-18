@@ -26,7 +26,7 @@ interface GatedComment {
  * cannot be recorded is not definitive: it posts no notice, and the next poll
  * asks the gate again.
  */
-export function createPollingGate(prNumber: number, commentContext: GateContext, redisClient: Redis) {
+export function createPollingGate(prNumber: number, commentContext: GateContext, redisClient: Redis, onDeferred: () => void) {
     const { owner, repo, correlationId } = commentContext;
     const pullRequest = { repoOwner: owner, repoName: repo, pullRequestNumber: prNumber };
     let evaluator: Promise<FollowupGateEvaluator> | null = null;
@@ -43,13 +43,17 @@ export function createPollingGate(prNumber: number, commentContext: GateContext,
         if (decision.allowed) return true;
         // An unreadable assignment is ProPR's outage, not a verdict on the
         // author: leave the comment unremembered so the next poll asks again.
-        if (decision.reason !== 'author_not_assigned') return false;
+        if (decision.reason !== 'author_not_assigned') {
+            onDeferred();
+            return false;
+        }
         try {
             await rememberRefusedComment(redisClient, { owner, repo, prNumber, commentId: comment.id });
         } catch (error) {
             // Not remembered, so not definitive: tell nobody it was refused,
             // and let the next poll ask the gate about it again.
             logger.withCorrelation(correlationId).warn({ pullRequestNumber: prNumber, commentId: comment.id, error: (error as Error).message }, 'Failed to record a refused PR comment');
+            onDeferred();
             return false;
         }
         if (!refused.has(authorLogin.toLowerCase())) {

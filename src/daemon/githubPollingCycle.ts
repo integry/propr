@@ -6,6 +6,9 @@ import {
     generateCorrelationId,
     getAuthenticatedOctokit,
     getFollowupKeywords,
+    getBotUsername,
+    getPrimaryProcessingLabels,
+    getUserWhitelist,
     getGitHubPollingRetryAt,
     getRepos,
     handleError,
@@ -73,6 +76,8 @@ export async function runGitHubPollingCycle(
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN: modelLabelPattern,
                     readIntakeBlocker: readBlocker,
+                    inCooldown: () => Boolean(signal?.aborted) || getGitHubPollingRetryAt() > Date.now(),
+                    routingPolicy: [getPrimaryProcessingLabels(), getUserWhitelist(), getBotUsername(), process.env.GITHUB_USER_BLACKLIST],
                     readPrOrigins: readPrOriginRegistry,
                 });
             }

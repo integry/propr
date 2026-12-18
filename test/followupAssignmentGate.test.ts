@@ -805,6 +805,71 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         assert.equal(mockQueueAdd.mock.callCount(), 1);
     });
 
+    test('repository hints keep an unreadable assignment eligible after the overlap and recheck authenticated receipts', async t => {
+        gateEnabled = true;
+        github.assignees.set(PR, [ALICE]);
+        github.failRead = true;
+        let now = Date.parse('2026-12-10T12:00:00Z');
+        t.mock.method(Date, 'now', () => now);
+        const redis = createMockRedis();
+        const rawEval = async (script: string, key: string, token: string) => {
+            if (redis._store.get(key) !== token) return 0;
+            if (script.includes("redis.call('DEL'")) redis._store.delete(key);
+            return 1;
+        };
+        redis.eval.mock.mockImplementation(async (script: string, _keyCount: number, key: string, previous: string, next?: string) => {
+            if (!key.startsWith('pr-comment-incremental:')) return rawEval(script, key, previous);
+            if ((redis._store.get(key) ?? '') !== previous) return 0;
+            redis._store.set(key, next!);
+            return 1;
+        });
+        const paths: string[] = [];
+        const recorded = [{ id: 8, body: 'already delivered', user: ALICE, created_at: '2026-12-10T11:59:01Z' },
+            { id: 9, body: '8✓', user: { login: BOT_LOGIN, id: 999 }, created_at: '2026-12-10T11:59:01Z' }];
+        const candidate = { ...comments[0], created_at: '2026-12-10T11:59:59Z' };
+        const octokit = {
+            ...pollingOctokit([]),
+            request: (async (route: string) => {
+                paths.push(route);
+                return { data: route.includes('issue_number') ? [candidate, ...recorded] : [], headers: {} };
+            }) as unknown as NonNullable<Parameters<typeof pollForPullRequestComments>[0]['request']>,
+        };
+        const config = {
+            redisClient: redis as never, resolveReceiptAuthor: async () => BOT_LOGIN,
+            PR_FOLLOWUP_TRIGGER_KEYWORDS: [], MODEL_LABEL_PATTERN: '^llm-(.+)$',
+        };
+
+        await pollForPullRequestComments(octokit, `${OWNER}/${REPO}`, 'cold', config);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const key = [...redis._store.keys()].find(k => k.startsWith('pr-comment-incremental:'))!;
+        assert.deepEqual(JSON.parse(redis._store.get(key)!).retry, [PR]);
+        paths.length = 0;
+        github.failRead = false;
+        now += 3 * 60_000;
+        await pollForPullRequestComments({ ...octokit }, `${OWNER}/${REPO}`, 'restart', config);
+        assert.deepEqual(paths, [
+            'GET /repos/{owner}/{repo}/issues/comments', 'GET /repos/{owner}/{repo}/pulls/comments',
+            'GET /repos/{owner}/{repo}/issues/{issue_number}/comments', 'GET /repos/{owner}/{repo}/pulls/{pull_number}/comments',
+        ]);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.deepEqual((mockQueueAdd.mock.calls[0].arguments[1] as unknown as { comments: Array<{ id: number }> }).comments.map(x => x.id), [candidate.id]);
+        assert.deepEqual(JSON.parse(redis._store.get(key)!).retry, []);
+        paths.length = 0;
+        now += 60_000;
+        await pollForPullRequestComments(octokit, `${OWNER}/${REPO}`, 'quiet', config);
+        assert.deepEqual(paths, ['GET /repos/{owner}/{repo}/issues/comments', 'GET /repos/{owner}/{repo}/pulls/comments']);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+
+        const prior = redis._store.get(key);
+        paths.length = 0;
+        now += 60_000;
+        await assert.rejects(pollForPullRequestComments({
+            ...octokit, paginate: async () => { throw new Error('incomplete open PR listing'); },
+        }, `${OWNER}/${REPO}`, 'listing-failed', config), /incomplete open PR listing/);
+        assert.equal(redis._store.get(key), prior);
+        assert.deepEqual(paths, []);
+    });
+
     test('an inline command, conversation command and distinct edits own separate claims and queue IDs', async () => {
         const redis = createMockRedis();
         const event = prCommentEvent('/review', ALICE);

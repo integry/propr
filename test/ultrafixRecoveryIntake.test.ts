@@ -6,6 +6,9 @@
 
 import { after, beforeEach, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Octokit } from '@octokit/core';
+import { createGitHubRateMonitor } from '../packages/core/src/auth/githubRateLimit.js';
+import { commentPollPolicy, commentPollStateKey } from '../src/polling/repositoryCommentPolling.js';
 import { createUltrafixRedis } from './fixtures/ultrafixRedisDouble.js';
 import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
 import { parentScopeFromCommentJob, parentScopeFromIssueBody } from '../packages/core/src/agents/agentRunNesting.js';
@@ -132,13 +135,14 @@ const mockGetCurrentPRHead = mock.fn(async () => prHead);
 
 const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 const { checkCommentIgnore } = await import('../packages/core/src/utils/commentFilters.js');
+const mockPollPublishedIssueUpdates = mock.fn(async (_repo: { owner: string; repo: string }, _pr: number) => undefined);
 // Epic finalization has its own tests (test/epicPrFinalization.test.ts).
 await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
 await mock.module('@propr/core', {
     namedExports: {
         processCommentEvent: async () => ({ status: 'accepted' }),
         skipAgentIntake,
-        pollPublishedIssueUpdates: async () => undefined,
+        pollPublishedIssueUpdates: mockPollPublishedIssueUpdates,
         checkCommentIgnore,
         loadFollowupIgnoreKeywords: async () => [],
         parentScopeFromCommentJob,
@@ -278,6 +282,7 @@ describe('Ultrafix recovery through the real intake entry points', () => {
         mockAreAllChecksPassing.mock.resetCalls();
         mockGetCheckRunsStatusForRepo.mock.resetCalls();
         mockGetCurrentPRHead.mock.resetCalls();
+        mockPollPublishedIssueUpdates.mock.resetCalls();
         setCheckRunDeps({
             areAllChecksPassing: mockAreAllChecksPassing,
             getCurrentPRHead: mockGetCurrentPRHead,
@@ -447,6 +452,45 @@ describe('Ultrafix recovery through the real intake entry points', () => {
         assert.equal(reviewJobs(212).length, 1);
         assert.equal(reviewJobs(213).length, 1);
     });
+
+    for (const status of [403, 422, 503, 429]) {
+        test(`repository comment feed HTTP ${status} leaves unrelated recovery alone unless the REST cooldown trips`, async t => {
+            const throttled = status === 429;
+            const key = commentPollStateKey(OWNER, REPO);
+            const now = Date.now();
+            const previous = JSON.stringify({
+                since: now - 60_000, lastFull: now - 60_000, fullModeUntil: 0,
+                policy: commentPollPolicy([undefined, [], '', []]), open: {}, retry: [214],
+            });
+            redis.store.set(key, previous);
+            await strandLoop(214);
+            ciStatus = GREEN;
+            const listed = [{ number: 214, title: 'PR', labels: [{ name: 'ultrafix' }], head: { ref: 'branch', sha: 'listed-sha' } }];
+
+            const calls: string[] = [];
+            const monitor = createGitHubRateMonitor('test-installation', async input => {
+                calls.push(new URL(String(input)).pathname);
+                return Response.json({ message: 'Synthetic GitHub error' }, { status, headers: throttled ? { 'retry-after': '60' } : {} });
+            });
+            const client = new Octokit({ auth: 'ghs_local_test', request: { fetch: monitor.fetch } });
+            monitor.attach(client);
+            const inCooldown = () => monitor.retryAt('core', false) > Date.now();
+            const paginate = t.mock.fn(async () => listed);
+
+            await pollForPullRequestComments({ paginate, request: client.request, graphql: client.graphql } as never, `${OWNER}/${REPO}`, 'cid-feed', {
+                redisClient: redis as never, inCooldown,
+                resolveReceiptAuthor: async () => 'verified[bot]', PR_FOLLOWUP_TRIGGER_KEYWORDS: [], MODEL_LABEL_PATTERN: '',
+            });
+
+            assert.equal(paginate.mock.callCount(), 1);
+            assert.deepEqual(calls, [`/repos/${OWNER}/${REPO}/issues/comments`], 'no follow-on aggregate or per-PR history read');
+            assert.equal(redis.store.get(key), previous, 'failed feed cannot clear a previously dirty PR or advance the checkpoint');
+            assert.equal(inCooldown(), throttled, 'only a rate limit sets the REST cooldown');
+            assert.equal(mockPollPublishedIssueUpdates.mock.callCount(), throttled ? 0 : 1);
+            assert.equal(mockGetCheckRunsStatusForRepo.mock.callCount(), throttled ? 0 : 1);
+            assert.equal(reviewJobs(214).length, throttled ? 0 : 1, 'a due Ultrafix review remains eligible on a feed-only failure');
+        });
+    }
 
     test('the polling reconciler leaves a loop alone while its checks are red', async () => {
         await strandLoop(205);

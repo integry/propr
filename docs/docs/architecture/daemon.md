@@ -66,6 +66,14 @@ The daemon checks:
 - PR comments that should trigger follow-up work
 - State labels that show whether work is already running or complete
 
+### PR comment polling
+
+In polling mode, the daemon normally checks two repository-wide GitHub comment feeds: [conversation comments](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository) and [inline review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-in-a-repository). Both use a time cursor with a two-minute overlap. An item in either feed is only a signal to check its currently open PR. For that PR, the daemon still revalidates both complete histories with ETags and applies its existing author, receipt, edit, assignment, and queue rules. It never uses the feed to execute comments or follows a URL in a comment entry.
+
+Redis retains the per-repository cursor, open-PR change fingerprints, and PR numbers deferred for retry across restarts. It does not store GitHub comment bodies as part of this polling state. A new, reopened, or changed PR and a PR with deferred intake are checked even if the feeds show nothing. A failed or interrupted scan cannot advance the cursor. A first scan, expired or missing state, and routine reconciliation every 15 minutes check all open PRs; this also covers deletions and changes that the feeds do not represent. An unsupported or unrecognized feed falls back to authenticated conditional history polling. Transient errors, permission denials, and rate limits do not trigger a sudden full scan. An aggregate-only failure defers comment discovery without interrupting issue-handoff and Ultrafix recovery, unless the active GitHub cooldown also pauses that work.
+
+On a steady-state repository with no comment or PR changes, comment retrieval now needs one page per feed rather than two history requests per PR. A burst can require more pages and history checks for the PRs it touches. Debug logs report the poll mode, feed pages, and reconciled and deferred PR counts; the GitHub request budget monitor records REST route usage. Webhook and Routing WebSocket intake and non-comment polling are unchanged.
+
 ## Label Detection
 
 Primary labels decide whether an issue should be processed. Examples include:
