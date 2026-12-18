@@ -125,6 +125,7 @@ export async function withCredentialRecoveryIssues(agents: Record<string, AgentS
     for (const issue of issues) {
         if (scoped) {
             for (const [alias, status] of Object.entries(marked)) {
+                if (status.identityUnverified) continue;
                 const root = localUsageCredentialRoot(status);
                 const scope = (status as AgentStatusResponse & {accountScope?: string}).accountScope;
                 if (scope && root === path.resolve(issue.canonicalRoot) && status.accountProvider === issue.provider) {

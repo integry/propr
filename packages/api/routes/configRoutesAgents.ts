@@ -17,6 +17,7 @@ import {
 import { withConfigLock, SETTINGS_CONFIG_LOCK_KEY, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext } from './configHelpers.js';
 import type { AgentConfigStore, AgentRegistrySync, AgentsRoutesDeps, ApplyAgentsUpdateParams, ApplyAgentsUpdateResult, PersistAgentConfigurationResult, PublishAgentUpdatesParams, RollbackAgentConfigStateParams } from './configRoutesAgentsTypes.js';
 import { DEFAULT_PREPARATION_DEPS, loadProcessedAgents, prepareAgentsUpdate, resolveDefaultAgentAlias } from './configRoutesAgentsPreparation.js';
+import { publishUsageAccountConfigChanged } from '../services/agentUsageConfigUpdate.js';
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { validateDefaultAgentSetting } from './configRoutesAgentDefaults.js';
@@ -194,9 +195,7 @@ async function publishAgentUpdates({
   username
 }: PublishAgentUpdatesParams): Promise<void> {
   await publishConfigUpdate('agents_update');
-  if (defaultChanged) {
-    await publishConfigUpdate('settings_update');
-  }
+  if (defaultChanged) await publishConfigUpdate('settings_update');
   try {
     await logActivityHelper(`Updated agents configuration (${processedAgents.length} agents)`, 'agents-update', 'agents_updated', username);
   } catch (error) {
@@ -325,6 +324,7 @@ export async function applyAgentsUpdate({
     };
   }
 
+  publishUsageAccountConfigChanged(previousAgents, processedAgents);
   try {
     await publishAgentUpdates({ processedAgents, defaultChanged, publishConfigUpdate, logActivityHelper, username });
   } catch (error) {

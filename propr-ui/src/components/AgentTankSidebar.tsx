@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { ChevronDown, ChevronRight, Gauge, RefreshCw } from 'lucide-react';
 import { getAgentTankUsage, refreshAgentTank, AgentTankUsageResponse, AgentUsageData } from '../api/revertApi';
 import { ProviderLogo } from './ui/ProviderLogo';
@@ -12,6 +12,7 @@ import {
   type UsageMetric,
 } from './agentTankMetrics';
 import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/sidebarIconStroke';
+import { useAgentUsageAccountRevision } from '../hooks/useAgentUsageAccountRevision';
 import { useLiveResource } from '../hooks/useLiveResource';
 import { UsageMetricHistoryTrigger } from './usageHistory/UsageMetricHistoryOverlay';
 import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory';
@@ -301,17 +302,29 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   expandAll = false,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshNotice, setRefreshNotice] = useState('');
+  const accountRevision = useAgentUsageAccountRevision();
+  useEffect(() => setRefreshNotice(''), [accountRevision]);
   const [savedExpansion, setSavedExpansion] = useState<Set<string> | null>(() => loadExpandedAgents());
 
   const { data: usage, error: usageError, isLoading: loading, refreshNow } = useLiveResource<AgentTankUsageResponse>({
     read: signal => getAgentTankUsage({ signal }),
-    scopeKey: 'agent-tank-usage',
-    snapshotResource: 'usage',
+    // A receipt predating an account switch may still be on the wire.
+    // Use push-triggered, cancellable reads instead of unordered snapshots.
+    scopeKey: `agent-tank-usage:${accountRevision}`,
     interest: { usage: true },
   });
   // A failed read keeps the last good numbers; with nothing read yet the widget
   // stays out of the sidebar rather than showing an empty frame.
   const data = usage ?? (usageError ? { enabled: false } : null);
+  const lastMeasured = useRef('');
+  const newestMeasurement = Object.values(usage?.measuredAt ?? {}).sort().at(-1) ?? '';
+  useEffect(() => {
+    if (newestMeasurement && newestMeasurement > lastMeasured.current) {
+      lastMeasured.current = newestMeasurement;
+      setRefreshNotice(previous => previous === 'No new usage reading yet.' ? '' : previous);
+    }
+  }, [newestMeasurement]);
   // Enabled usage means history is back too, after an earlier read found it off.
   useEffect(() => {
     if (usage?.enabled) noteAgentTankUsageEnabled();
@@ -321,14 +334,17 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
 
   const handleManualRefresh = useCallback(async () => {
     setRefreshing(true);
+    setRefreshNotice('Refreshing usage…');
     try {
       // The button asks the backend to re-probe the providers; the immediate
       // read keeps it responsive instead of waiting for the published event.
-      await refreshAgentTank();
-      await refreshNow();
+      const result = await refreshAgentTank();
+      setRefreshNotice(result?.success === false ? 'No new usage reading yet.' : '');
     } catch (err) {
       console.error('Failed to refresh Agent Tank usage:', err);
+      setRefreshNotice('Could not refresh usage.');
     } finally {
+      await refreshNow();
       setRefreshing(false);
     }
   }, [refreshNow]);
@@ -392,6 +408,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
           </span>
           {refreshButton}
         </div>
+        {refreshNotice && <p role="status" className="mb-1 text-[11px] text-slate-500">{refreshNotice}</p>}
         <UsagePanelBody freshness={freshness} scrollable={false}>
           {agents.map(agent => (
             <AgentRow
@@ -439,6 +456,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
         </span>
         {refreshButton}
       </div>
+      {refreshNotice && <p role="status" className="mb-1 text-[11px] text-slate-500">{refreshNotice}</p>}
       <UsagePanelBody freshness={freshness} scrollable={scrollable}>{agentRows}</UsagePanelBody>
     </div>
   );

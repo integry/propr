@@ -1,18 +1,19 @@
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
-import path from 'node:path';
-import { resolveAgentTankCredentialPath } from '../config/agentConfigPaths.js';
+import { usageCredentialIdentity, usageCredentialRoot } from './accountUsageCredentialIdentity.js';
 import { bundledProbeTimeoutMs } from './agentTankBundledConfig.js';
 import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
 import type { AgentConfig } from '../agents/types.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
-import { AccountUsageLedger, ACCOUNT_USAGE_FRESH_MS, usageAccount, type AccountUsage, type UsageAccount, type UsageSample } from './accountUsageLedger.js';
-import { classifyUsageFailure, describeUsageFailure, type UsageFailure } from './accountUsageFailure.js';
+import { AccountUsageLedger, ACCOUNT_USAGE_FRESH_MS, usageAccount, type AccountUsage, type UsageAccount, type UsageSample, type UsageMeasurement } from './accountUsageLedger.js';
+import { classifyUsageFailure, describeUsageFailure } from './accountUsageFailure.js';
 import { windowMetricKey } from './accountUsageDelta.js';
 import { normalizeUsageWindows } from './agentTankAccountUsage.js';
 import { isCanonicalAgentTankProvider, parseAgentTankStatus, supportsAgentTankUsage, toAgentTankAgent, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 type Settings = Awaited<ReturnType<typeof loadAgentTankSettings>>;
-interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; legacyAgy: boolean }
+import type { BundledUsageProof } from './agentTankBundledProof.js';
+
+interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; credentialProbe?: string; credentialProof?: BundledUsageProof; unverified?: boolean; legacyAgy: boolean }
 interface ReadOptions {
   refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean;
   retryPartial?: (sample: UsageSample) => boolean;
@@ -21,35 +22,38 @@ const HTTP_BUDGET = 25_000;
 const probeBudget = (settings: Settings) => settings.mode === 'bundled' ? bundledProbeTimeoutMs() : HTTP_BUDGET;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
 
-async function resolveSources(settings: Settings): Promise<Source[]> {
+async function resolveSources(settings: Settings, alias?: string): Promise<Source[]> {
   if (settings.mode === 'disabled') return [];
-  const agents = await loadAgents();
+  const agents = await loadAgents({ fresh: true });
   // Even a disabled sibling owns its ID. Never borrow its quota.
   const agyClaimed = agents.some(agent => agent.alias === 'agy');
   // Only probe providers with a subscription endpoint. External daemons can
   // still report their own display-only rows through the aggregate /status.
-  return agents.filter(agent => agent.enabled && supportsAgentTankUsage(toAgentTankAgent(agent.type))).map(agent => {
+  return Promise.all(agents.filter(agent => agent.enabled && (!alias || agent.alias === alias) && supportsAgentTankUsage(toAgentTankAgent(agent.type))).map(async agent => {
     const provider = toAgentTankAgent(agent.type);
     // Replacing an alias or changing its credential store/transport must invalidate its old observations.
-    let credentialRoot: string | undefined;
-    if (settings.mode === 'bundled') {
-      try {
-        const root = resolveAgentTankCredentialPath(agent.type, agent.configPath);
-        if (root) credentialRoot = path.resolve(root);
-      } catch { /* Missing host mapping: do not infer a different provider's credentials. */ }
-    }
+    const credentialRoot = settings.mode === 'bundled' ? usageCredentialRoot(agent) : undefined;
+    const credential = settings.mode === 'bundled' ? await usageCredentialIdentity(agent, credentialRoot).catch(() => undefined) : undefined;
+    const unverified = settings.mode === 'bundled' && !credential;
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
     // Invalidate pre-fix observations and fence in-flight fallbacks when a sibling is configured.
     const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
       settings.mode, settings.mode === 'external' ? settings.url : '',
+      ...(credential ? [credential.scope] : unverified ? ['unverified-credential'] : []),
       ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);
-    return { account, agent, settings, credentialRoot, legacyAgy };
-  });
+    return { account, agent, settings, credentialRoot, credentialProbe: credential?.probe, credentialProof: credential?.proof, unverified, legacyAgy };
+  }));
 }
 
 export async function configuredUsageHistoryScopes(settings: Settings): Promise<Map<string, string>> {
-  return new Map((await resolveSources(settings)).map(({ account }) => [account.alias, account.scope]));
+  const sources = await resolveSources(settings);
+  const store = sources.length && settings.mode === 'bundled' ? await ledger() : undefined;
+  const scoped = await Promise.all(sources.map(async ({ account, unverified }) => {
+    const withheld = unverified || (await store?.read(account))?.identityUnverified;
+    return [account.alias, usageViewScope(account, withheld)] as const;
+  }));
+  return new Map(scoped);
 }
 
 async function externalMeasurement(source: Source) {
@@ -74,11 +78,40 @@ async function externalMeasurement(source: Source) {
   return exact === null && source.legacyAgy ? probe('agy') : exact;
 }
 
-async function measure(source: Source, options: ReadOptions, lastSuccessAt?: number): Promise<UsageSample | UsageFailure | undefined> {
+async function currentProbeSource(source: Source): Promise<Source | undefined> {
+  const settings = await loadAgentTankSettings({ fresh: true });
+  const [current] = await resolveSources(settings, source.account.alias);
+  return current;
+}
+
+const matchesProbe = (source: Source, current: Source | undefined): boolean =>
+  !current?.unverified && current?.account.scope === source.account.scope && current.credentialProbe === source.credentialProbe;
+
+async function settleProbeRotation(source: Source, options: ReadOptions, lastSuccessAt: number | undefined, mayRetry: boolean): Promise<UsageMeasurement> {
+  const current = await currentProbeSource(source);
+  if (!current || current.account.scope !== source.account.scope) {
+    // A changed scope starts its own observation and must never commit to the
+    // old claim. Ask connected views to refresh even though this probe discards.
+    void getEventPublisher().publishUsageUpdate({ accountChanged: true }).catch(() => undefined);
+    return 'discarded';
+  }
+  if (mayRetry && !current.unverified && current.credentialProbe !== source.credentialProbe) {
+    return measure(current, options, lastSuccessAt, false);
+  }
+  // The host changed, but the backend did not see a corresponding input; it
+  // cannot safely retain the old numbers or re-probe the stale mounted file.
+  return 'identity_unverified';
+}
+
+async function measure(source: Source, options: ReadOptions, lastSuccessAt?: number, mayRetry = true): Promise<UsageMeasurement> {
   const { agent, account, settings } = source;
+  if (!matchesProbe(source, await currentProbeSource(source))) return 'discarded';
   const status = settings.mode === 'bundled'
-    ? await (await import('./agentTankBundledRunner.js')).probeBundledUsageAccount(agent, options.operator, lastSuccessAt)
+    ? await (await import('./agentTankBundledRunner.js')).probeBundledUsageAccount(agent, options.operator, lastSuccessAt, source.credentialProof ?? null)
     : await externalMeasurement(source);
+  if (status?.credentialProbeAdvanced) return settleProbeRotation(source, options, lastSuccessAt, mayRetry);
+  if (!matchesProbe(source, await currentProbeSource(source))) return 'discarded';
+  if (status?.identityUnverified) return 'identity_unverified';
   if (status?.error && settings.mode === 'bundled' && account.provider === 'claude') return classifyUsageFailure(status.error);
   if (!status || status.error || status.isRefreshing || !status.lastUpdated) return;
   const captured = new Date(status.lastUpdated);
@@ -99,6 +132,7 @@ async function readFromStore(source: Source, options: ReadOptions): Promise<Acco
     retryPartial, operator: options.operator, force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
     onSettled: async () => {
       try {
+        if ((await currentProbeSource(source))?.account.scope !== source.account.scope) return;
         const sample = await store.read(source.account);
         if (sample.state === 'fresh') {
           const { recordAgentTankUsageHistory } = await import('./agentTankUsageHistory.js');
@@ -109,51 +143,71 @@ async function readFromStore(source: Source, options: ReadOptions): Promise<Acco
   });
 }
 
+const UNVERIFIED_USAGE_IDENTITY = 'ProPR can’t verify the active account from this credential store.';
+function unknownUsage(source: Source): AccountUsage {
+  return { account: source.account, state: 'unknown', ...(source.unverified ? { identityUnverified: true } : {}) };
+}
+
 async function readSource(source: Source, options: ReadOptions): Promise<AccountUsage> {
+  if (source.unverified) return unknownUsage(source);
   try { return await readFromStore(source, options); }
   catch { return { account: source.account, state: 'error' }; }
 }
 
 export async function readAccountUsageForAlias(alias: string, options: ReadOptions = {}): Promise<AccountUsage | undefined> {
   const start = performance.now();
-  const settings = await loadAgentTankSettings();
-  const source = (await resolveSources(settings)).find(s => s.account.alias === alias);
+  const settings = await loadAgentTankSettings({ fresh: true });
+  const [source] = await resolveSources(settings, alias);
   if (!source) return;
   // Execution and failover cannot requeue: allow the transport's full probe budget
   // unless the caller has a shorter deadline (e.g. queue preflight).
   const waitMs = options.waitMs ?? probeBudget(settings);
   const result = await readSource(source, { ...options, waitMs: Math.max(0, waitMs - (performance.now() - start)) });
   // A concurrent account edit must not release a sample for its former credentials to an admission reader.
-  if (!options.waitMs && options.refresh === false) return result;
-  const current = (await resolveSources(await loadAgentTankSettings())).find(s => s.account.alias === alias);
-  return current?.account.scope === result.account.scope ? result : current && { account: current.account, state: 'unknown' };
+  const [current] = await resolveSources(await loadAgentTankSettings({ fresh: true }), alias);
+  return current?.account.scope === result.account.scope ? result : current && unknownUsage(current);
+}
+
+function usageViewScope(account: UsageAccount, unverified?: boolean): string {
+  return unverified ? usageAccount(account.alias, account.provider, [account.scope, 'identity-unverified']).scope : account.scope;
 }
 
 export function accountUsageStatus(result: AccountUsage, credentialRoot?: string): AgentStatusResponse {
   const status: AgentStatusResponse = { name: result.account.alias, accountProvider: toProprAgent(result.account.provider),
     accountState: result.state, usage: {}, windows: result.sample?.windows ?? [],
     ...(result.sample && { lastUpdated: new Date(result.sample.measuredAt).toISOString() }),
-    ...(result.state === 'error' && { error: describeUsageFailure(result.failure, result.retryAt) }) };
-  return bindAccountUsageIdentity(status, result.account.scope, credentialRoot);
+    ...(result.state === 'error' && { error: describeUsageFailure(result.failure, result.retryAt) }),
+    ...(result.identityUnverified && { identityUnverified: true, error: UNVERIFIED_USAGE_IDENTITY }) };
+  if (result.operatorRefreshVerified) Object.defineProperty(status, 'operatorRefreshVerified', { value: true });
+  return bindAccountUsageIdentity(status, usageViewScope(result.account, result.identityUnverified),
+    result.identityUnverified ? undefined : credentialRoot);
 }
 
 /** Normal reads return immediately; competing workers join the same SQLite-fenced account refresh. */
-export async function readAccountUsageForDisplay(settings: Settings, refresh: boolean): Promise<Record<string, AgentStatusResponse> | undefined> {
+export async function readAccountUsageForDisplay(settings: Settings, refresh: boolean, cacheOnly = false): Promise<Record<string, AgentStatusResponse> | undefined> {
   const sources = await resolveSources(settings);
   if (!sources.length) return;
-  const entries: [string, AgentStatusResponse][] = [];
+  const results = new Map<string, AccountUsage>();
   const deadline = performance.now() + probeBudget(settings);
   let next = 0;
   async function visit() {
     while (next < sources.length) {
       const source = sources[next++], remaining = deadline - performance.now();
-      const result = await readSource(source, { refresh: !refresh || remaining > 0, force: refresh, operator: refresh,
+      const result = await readSource(source, { refresh: !cacheOnly && (!refresh || remaining > 0), force: refresh, operator: refresh,
         freshMs: ACCOUNT_USAGE_FRESH_MS, waitMs: refresh ? Math.max(0, remaining) : 0 });
-      entries.push([source.account.alias, accountUsageStatus(result, source.credentialRoot)]);
+      results.set(source.account.alias, result);
     }
   }
   await Promise.all([visit(), visit()]);
-  return Object.fromEntries(entries);
+  const current = await resolveSources(await loadAgentTankSettings({ fresh: true }));
+  return Object.fromEntries(current.map(source => {
+    const reading = results.get(source.account.alias);
+    if (reading?.account.scope === source.account.scope) return [source.account.alias, accountUsageStatus(reading, source.credentialRoot)];
+    // The operator changed accounts during a long read. Show no measurement
+    // for the new scope and enqueue its normal non-blocking refresh.
+    if (!cacheOnly) void readSource(source, { waitMs: 0 });
+    return [source.account.alias, accountUsageStatus(unknownUsage(source), source.credentialRoot)];
+  }));
 }
 
 /** Compatibility shape for task delta accounting. This does not rebase reset times or mix model scopes. */

@@ -3,17 +3,26 @@ import { EventEmitter, once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import knex from 'knex';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { up } from './helpers/accountUsageSnapshots.js';
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);
+await (await import('../packages/core/src/db/migrations/20251217000000_add_system_configs.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
-after(() => db.destroy());
+const fixtureRoot = await mkdtemp(path.join(tmpdir(), 'propr-synthetic-probe-'));
+after(async () => { await db.destroy(); await rm(fixtureRoot, { recursive: true, force: true }); });
 const accounts: AgentConfig[] = ['primary', 'fallback'].map(alias => ({
-  id: alias, alias, enabled: true, type: 'codex', configPath: alias, dockerImage: 'agent', supportedModels: ['gpt-5-mini'],
+  id: alias, alias, enabled: true, type: 'codex', configPath: path.join(fixtureRoot, alias), dockerImage: 'agent', supportedModels: ['gpt-5-mini'],
 }));
+for (const account of accounts) {
+  await mkdir(account.configPath);
+  await writeFile(path.join(account.configPath, 'auth.json'), JSON.stringify({ fixture: account.alias }));
+}
 let probe: () => Promise<number>;
 let mode: 'bundled' | 'external';
 const previousTimeout = process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
@@ -27,6 +36,11 @@ afterEach(() => {
   if (previousTimeout === undefined) delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
   else process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = previousTimeout;
 });
+await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
+  loadConfiguredDefaultAgentAlias: async () => null,
+} });
+await mock.module('../packages/core/src/config/configManagerAgents.js', { namedExports: { loadAgents: async () => accounts } });
+await mock.module('../packages/core/src/config/configManagerSyntheticAgents.js', { namedExports: { loadSyntheticAgents: async () => [] } });
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
   loadAgents: async () => accounts, loadSyntheticAgents: async () => [], getConfig: async () => undefined,
   loadAgentTankSettings: async () => ({ mode, enabled: true, url: 'https://tank.invalid' }),
@@ -48,7 +62,10 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { n
   }),
 } });
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { estimateTokens: () => 1 } });
-await mock.module('../packages/core/src/agents/agentCapacity.js', { namedExports: { AgentCapacityError: Error, agentAliasHasCapacity: async () => true } });
+const capacityModule = await import('../packages/core/src/agents/agentCapacity.js');
+await mock.module('../packages/core/src/agents/agentCapacity.js', { namedExports: {
+  ...capacityModule, agentAliasHasCapacity: async () => true,
+} });
 const { SyntheticRoutingService, inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } =
   await import('../packages/core/src/services/syntheticRoutingService.js');
 await mock.module('@propr/core', { namedExports: { inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } });
@@ -81,9 +98,6 @@ function route(aliases: string[], failPrimary?: () => Promise<void>) {
 }
 
 test('a failed refresh preserves a recent cost brake but cannot authorize capped routing', async () => {
-  await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
-    loadConfiguredDefaultAgentAlias: async () => null,
-  } });
   const { evaluateProviderCapacity } = await import('../packages/core/src/services/agents/agentRunCostGate.js');
   const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
   const capacity = () => evaluateProviderCapacity('fallback', 90, { loadAgents: async () => accounts });

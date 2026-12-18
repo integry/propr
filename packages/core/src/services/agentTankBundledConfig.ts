@@ -29,17 +29,26 @@ export interface BundledAgentTankEntry {
     configPath: string;
 }
 
+/** One login input that the bundled probe actually stages for each provider. */
+export const AGENT_TANK_LOGIN_FILES: Readonly<Record<string, string>> = Object.freeze({
+    claude: '.credentials.json',
+    codex: 'auth.json',
+    grok: 'auth.json',
+    agy: 'antigravity-cli/antigravity-oauth-token',
+    opencode: 'auth.json',
+});
+
 /**
  * The only files Agent Tank reads per provider, relative to the config home:
  * `PROVIDER_FILES` of `scripts/agent-tank-runtime.mjs`. Sessions, SQLite
  * databases, MCP servers and plugins are never copied.
  */
 export const AGENT_TANK_PROVIDER_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
-    claude: ['.credentials.json'],
-    codex: ['auth.json'],
-    grok: ['auth.json'],
-    agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
-    opencode: ['auth.json'],
+    claude: [AGENT_TANK_LOGIN_FILES.claude],
+    codex: [AGENT_TANK_LOGIN_FILES.codex],
+    grok: [AGENT_TANK_LOGIN_FILES.grok],
+    agy: [AGENT_TANK_LOGIN_FILES.agy, 'antigravity-cli/cache/onboarding.json'],
+    opencode: [AGENT_TANK_LOGIN_FILES.opencode],
 });
 
 /** Keys of `.claude.json` kept for Claude (`CLAUDE_PROFILE_KEYS` of `scripts/agent-tank-runtime.mjs`). */

@@ -9,6 +9,7 @@
  * metric keys, so the client cannot tell them apart except by `source`.
  */
 
+import { accountUsageViewRevision } from './accountUsageIdentity.js';
 import {
     AGENT_TANK_HISTORY_RETENTION_DAYS,
     type AgentTankHistoryAgent,
@@ -144,21 +145,32 @@ function withDownsampledPoints(agents: AgentTankHistoryAgent[]): AgentTankHistor
  *   await readAgentTankUsageHistory({ since: Date.now() - 10 * 3600_000, until: Date.now(), agents: ['claude'] });
  *   // => { enabled: true, source: 'propr', agents: [{ agent: 'claude', series: [{ key: 'session', ... }] }] }
  */
-export async function readAgentTankUsageHistory(query: UsageHistoryQuery): Promise<AgentTankHistoryResponse> {
-    const settings = await loadAgentTankSettings();
+export async function readAgentTankUsageHistory(requestedQuery: UsageHistoryQuery): Promise<AgentTankHistoryResponse> {
+    const query = { ...requestedQuery, since: Math.max(requestedQuery.since, Date.now() - AGENT_TANK_HISTORY_RETENTION_DAYS * 24 * 60 * 60_000) };
+    const settings = await loadAgentTankSettings({ fresh: true });
     if (settings.mode === 'disabled') return { enabled: false, agents: [] };
 
     const { configuredUsageHistoryScopes } = await import('./accountUsageSources.js');
     const scopes = await configuredUsageHistoryScopes(settings);
+    const scopeRevision = await accountUsageViewRevision(scopes);
+    const settle = async (result: AgentTankHistoryResponse): Promise<AgentTankHistoryResponse> => {
+        const current = await loadAgentTankSettings({ fresh: true });
+        if (current.mode === 'disabled') return { enabled: false, agents: [] };
+        const revision = await accountUsageViewRevision(await configuredUsageHistoryScopes(current));
+        if (settings.mode !== current.mode || settings.url !== current.url || revision !== scopeRevision) {
+            return { enabled: true, agents: [], ...(revision ? { scopeRevision: revision } : {}) };
+        }
+        return { ...result, ...(scopeRevision ? { scopeRevision } : {}) };
+    };
     const local = await readLocalAgentTankUsageHistory(query, undefined, scopes);
     const onlyScoped = !!query.agents?.length && query.agents.every(agent => scopes.has(agent));
     if (onlyScoped || settings.mode !== 'external') {
-        return {
+        return settle({
             enabled: true,
             source: 'propr',
             retentionDays: AGENT_TANK_HISTORY_RETENTION_DAYS,
             agents: withDownsampledPoints(local),
-        };
+        });
     }
 
     // The daemon is asked about every agent it currently reports plus every
@@ -183,10 +195,10 @@ export async function readAgentTankUsageHistory(query: UsageHistoryQuery): Promi
         const series = daemon ?? localByAgent.get(proprAgent);
         if (series?.length) agents.push({ agent: proprAgent, series });
     }
-    return {
+    return settle({
         enabled: true,
         source,
         retentionDays: AGENT_TANK_HISTORY_RETENTION_DAYS,
         agents: withDownsampledPoints(agents),
-    };
+    });
 }

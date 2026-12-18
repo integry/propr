@@ -249,7 +249,7 @@ export async function getStatusForAlias(
  * is available, so callers can hide the UI rather than render an error.
  */
 export async function getAllStatuses(
-    options: { refresh?: boolean } = {}
+    options: { refresh?: boolean; cacheOnly?: boolean } = {}
 ): Promise<Record<string, AgentStatusResponse> | undefined> {
     const agents = await readAllStatuses(options);
     // Every aggregate read - the sidebar, the usage watcher, the MCP tool - is
@@ -257,7 +257,7 @@ export async function getAllStatuses(
     // recorder is loaded lazily so the database stays out of this module's
     // static graph: per-call usage tracking imports this router in processes
     // (and tests) that never open the database.
-    if (agents) {
+    if (agents && !options.cacheOnly) {
         const { recordAgentTankUsageHistory } = await import('./agentTankUsageHistory.js');
         await recordAgentTankUsageHistory(agents);
         // A provider whose refreshed login a lost worker could not write back fails to authenticate
@@ -269,28 +269,34 @@ export async function getAllStatuses(
 }
 
 async function readAllStatuses(
-    options: { refresh?: boolean }
+    options: { refresh?: boolean; cacheOnly?: boolean }
 ): Promise<Record<string, AgentStatusResponse> | undefined> {
-    const settings = await loadAgentTankSettings();
+    const settings = await loadAgentTankSettings({ fresh: true });
     if (settings.mode === 'disabled') return undefined;
     const { readAccountUsageForDisplay } = await import('./accountUsageSources.js');
-    const configured = await readAccountUsageForDisplay(settings, options.refresh === true);
-    if (configured && settings.mode === 'bundled') return configured;
+    const configured = await readAccountUsageForDisplay(settings, options.refresh === true, options.cacheOnly === true);
+    if (configured && (settings.mode === 'bundled' || options.cacheOnly)) return configured;
     // Legacy standalone daemons need not correspond to a configured ProPR account. These
     // display-only rows are not a source of account-scoped admission decisions.
     if (settings.mode === 'bundled') {
         // An explicit refresh is a person asking: it waits for the probe and is
         // not held back by the remote probe interval. Every other read answers
         // at once and lets a background refresh push the new snapshot.
-        const agents = options.refresh === true
-            ? await refreshBundledStatuses({ force: true, operator: true })
-            : readBundledStatusesWithoutWaiting();
+        const agents = options.cacheOnly
+            ? (await import('./agentTankBundledRunner.js')).getCachedBundledStatuses?.({ maxAgeMs: Number.MAX_SAFE_INTEGER })
+            : options.refresh === true ? await refreshBundledStatuses({ force: true, operator: true }) : readBundledStatusesWithoutWaiting();
         return agents ? normalizeAgentTankAgents(agents) : undefined;
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), configured ? 2500 : DEFAULT_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), configured || options.cacheOnly ? 2500 : DEFAULT_TIMEOUT_MS);
     try {
+        // Configured accounts were already refreshed by their own exact
+        // endpoints. Legacy standalone installs need their aggregate trigger.
+        if (options.refresh && !configured) {
+            const refreshed = await fetch(`${settings.url}/refresh`, { method: 'POST', signal: controller.signal });
+            if (!refreshed.ok) return undefined;
+        }
         const response = await fetch(`${settings.url}/status`, { signal: controller.signal });
         if (!response.ok) return configured;
         const unbound = normalizeAgentTankAgents(parseAgentTankStatusMap(await response.json()));

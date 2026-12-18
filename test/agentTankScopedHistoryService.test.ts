@@ -8,6 +8,9 @@ let aggregateReads = 0;
 await mock.module('../packages/core/src/config/configManager.js', {
   namedExports: { loadAgentTankSettings: async () => ({ mode: 'external', url: 'http://tank.test' }) },
 });
+await mock.module('../packages/core/src/services/accountUsageIdentity.js', {
+  namedExports: { accountUsageViewRevision: async () => 'fixture-browser-version' },
+});
 await mock.module('../packages/core/src/services/accountUsageSources.js', {
   namedExports: { configuredUsageHistoryScopes: async () => scopes },
 });

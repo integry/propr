@@ -340,6 +340,8 @@ export interface UsageUpdatePayload {
   eventType: typeof USAGE_UPDATE;
   /** Provider whose capacity moved, when the producer knows it. */
   provider?: string;
+  /** Confirmed account replacement: old usage must be hidden before re-reading. */
+  accountChanged?: true;
   occurredAt: string;
 }
 
@@ -422,7 +424,8 @@ export function isShellUsageUpdatePayload(value: unknown): value is UsageUpdateP
   if (candidate.eventType !== USAGE_UPDATE) return false;
   if (!isActivityTimestamp(candidate.occurredAt)) return false;
   if (candidate.source !== undefined && !isShellMember(USAGE_SOURCES, candidate.source)) return false;
-  return candidate.provider === undefined || isShellIdentifier(candidate.provider);
+  return (candidate.accountChanged === undefined || candidate.accountChanged === true)
+    && (candidate.provider === undefined || isShellIdentifier(candidate.provider));
 }
 
 /** Union type for all event payloads */

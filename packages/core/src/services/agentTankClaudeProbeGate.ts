@@ -9,7 +9,8 @@ import { usageAccount } from './accountUsageLedger.js';
 import { classifyUsageFailure } from './accountUsageFailure.js';
 import logger from '../utils/logger.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
-import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../agents/credentials/broker.js';
+import type { BundledUsageProof } from './agentTankBundledProof.js';
+import { configuredClaudeProbeToken, pastedClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
 import {
     buildClaudeRefreshScript,
     ensureFreshClaudeCredentials,
@@ -27,24 +28,6 @@ import type { BundledCredentialSource } from './agentTankBundledSources.js';
 const cooldowns = new Map<string, { started: number; until: number }>();
 function cooldownKey({ entry, agent, hostPath }: BundledCredentialSource): string {
     return usageAccount(entry.alias, entry.provider, [agent.id, agent.configPath, hostPath, agent.runtime ?? 'docker']).scope;
-}
-
-function readPastedClaudeOAuthToken(hostPath: string): string | undefined {
-    if (!backendSharesHostFilesystem()) return undefined;
-    try {
-        const file = readRegularFileInside(hostPath, 'settings.json', MAX_RETURNED_CREDENTIAL_BYTES);
-        if (!file || file === 'oversized') return undefined;
-        const parsed = JSON.parse(file.content.toString('utf8')) as { env?: Record<string, unknown> };
-        const token = parsed?.env?.CLAUDE_CODE_OAUTH_TOKEN;
-        return typeof token === 'string' && token.trim() ? token.trim() : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
-/** The account's long-lived Claude token, from its env vars or a pasted `settings.json`. */
-function resolveClaudeOAuthToken(source: BundledCredentialSource): string | undefined {
-    return source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim() || readPastedClaudeOAuthToken(source.hostPath);
 }
 
 export function recordClaudeRateLimitCooldown(source: BundledCredentialSource | undefined, status: AgentStatusResponse | undefined): void {
@@ -104,15 +87,17 @@ async function refreshClaudeCredentials(
     source: BundledCredentialSource,
     image: string,
     refreshTimeoutMs: number,
+    proof?: BundledUsageProof,
 ): Promise<ClaudeOAuthRefreshStatus> {
     if (backendSharesHostFilesystem()) {
-        const local = await ensureFreshClaudeCredentials(source.hostPath);
+        const local = await ensureFreshClaudeCredentials(source.hostPath, { expectedDigest: proof?.digest });
         if (local !== 'unwritable' && local !== 'inaccessible') return local;
     }
 
     try {
+        const refreshProgram = buildClaudeRefreshScript(source.hostPath, source.entry.configPath, undefined, !!proof);
         const result = await executeDockerCommand('docker', [
-            'run', '--rm', '--user', '0:0', '--entrypoint', 'node',
+            'run', '--rm', ...(proof ? ['--interactive'] : []), '--user', '0:0', '--entrypoint', 'node',
             '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
             '-e', 'PROPR_AGENT_TYPE=agent-tank',
             '--mount', [
@@ -121,9 +106,10 @@ async function refreshClaudeCredentials(
                 mountField('target', source.entry.configPath),
             ].join(','),
             image,
-            '-e', buildClaudeRefreshScript(source.hostPath, source.entry.configPath),
+            '-e', refreshProgram,
         ], {
             timeout: refreshTimeoutMs, costCapExempt: true,
+            ...(proof ? { stdinData: JSON.stringify(proof) } : {}),
             networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
         });
         // 125: the daemon never started the container, so no token was spent.
@@ -151,11 +137,19 @@ async function claudeProbeAuth(
     source: BundledCredentialSource,
     image: string,
     refreshTimeoutMs: number,
+    proof?: BundledUsageProof,
 ): Promise<ClaudeProbeAuth | undefined> {
-    const token = resolveClaudeOAuthToken(source);
+    const token = configuredClaudeProbeToken(source.agent)
+        || (backendSharesHostFilesystem() ? pastedClaudeProbeToken(source.hostPath) : undefined);
     if (token) return { kind: 'token', token };
-    const status = await refreshClaudeCredentials(source, image, refreshTimeoutMs);
+    // A daemon-side pasted token is verified by the read-only bootstrap. It
+    // must not fall through to a writable refresh of an unrelated file login.
+    if (proof?.kind === 'pasted') return { kind: 'mounted' };
+    if (proof?.kind === 'configured') return { kind: 'unverified' };
+    const status = await refreshClaudeCredentials(source, image, refreshTimeoutMs, proof);
+    if (status === 'identity_unverified') return { kind: 'unverified' };
     await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
+    if (proof && status === 'refreshed') return { kind: 'advanced' };
     if (status === 'pasted') return { kind: 'mounted' };
     if (PROBEABLE_CLAUDE_STATUSES.has(status)) return { kind: 'login' };
     logger.debug({ agentAlias: source.entry.alias, status },
@@ -163,13 +157,13 @@ async function claudeProbeAuth(
     return undefined;
 }
 
-type ClaudeProbeAuth = { kind: 'login' } | { kind: 'mounted' } | { kind: 'token'; token: string };
+type ClaudeProbeAuth = { kind: 'login' } | { kind: 'mounted' } | { kind: 'unverified' } | { kind: 'advanced' } | { kind: 'token'; token: string };
 
 // A missing mount retry may have dropped Claude from the probe. Never give
 // the remaining providers the old token or attribute a result to a file login.
 export function stageClaudeProbeAuth(source: BundledCredentialSource | undefined, auth: ClaudeProbeAuth | undefined):
     { args: string[]; token?: string; login?: ClaudeProbeLogin } {
-    if (!source || !auth) return { args: [] };
+    if (!source || !auth || auth.kind === 'unverified' || auth.kind === 'advanced') return { args: [] };
     if (auth.kind === 'mounted') return { args: ['-e', 'PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN=1'] };
     if (auth.kind === 'token') return { args: ['-e', 'CLAUDE_CODE_OAUTH_TOKEN'], token: auth.token };
     return { args: [], login: stageClaudeProbeLogin(source.agent.id, source.hostPath) };
@@ -194,20 +188,27 @@ export interface AdmittedProbeSources {
 export async function admitBundledProbeSources(
     sources: BundledCredentialSource[],
     image: string,
-    options: { operator?: boolean; lastSuccessAt?: number; refreshTimeoutMs: number },
+    options: { operator?: boolean; lastSuccessAt?: number; ledgerManaged?: boolean; refreshTimeoutMs: number; proof?: BundledUsageProof },
 ): Promise<AdmittedProbeSources> {
     const admitted: AdmittedProbeSources = { probeable: [], unmeasured: {}, backedOffStatuses: {}, backedOffAliases: {} };
     for (const source of sources) {
         const provider = source.entry.provider;
         if (provider === 'claude') {
-            const backedOff = claudeRateLimitBackoff(source, options);
+            // Exact-account reads already enforce their credential-scoped SQLite throttle.
+            const backedOff = options.ledgerManaged ? undefined : claudeRateLimitBackoff(source, options);
             if (backedOff) {
                 admitted.unmeasured[provider] = backedOff.error ?? '';
                 admitted.backedOffStatuses[provider] = backedOff;
                 admitted.backedOffAliases[provider] = source.entry.alias;
                 continue;
             }
-            admitted.claudeAuth = await claudeProbeAuth(source, image, options.refreshTimeoutMs);
+            admitted.claudeAuth = await claudeProbeAuth(source, image, options.refreshTimeoutMs, options.proof);
+            if (admitted.claudeAuth?.kind === 'unverified' || admitted.claudeAuth?.kind === 'advanced') {
+                admitted.backedOffStatuses[provider] = { name: provider, usage: {}, ...(admitted.claudeAuth.kind === 'unverified'
+                    ? { identityUnverified: true } : { credentialProbeAdvanced: true }) };
+                admitted.backedOffAliases[provider] = source.entry.alias;
+                continue;
+            }
             if (!admitted.claudeAuth) {
                 admitted.unmeasured[provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
                 continue;

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UsageUpdatePayload } from '@propr/shared';
+import { notifyAgentUsageAccountChanged } from '../api/agentUsageEvents';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
 import { formatDateTime } from '../utils/dateFormat';
@@ -32,11 +33,13 @@ vi.mock('../contexts/useSocket', () => ({
 }));
 
 /** Delivers `usage:update` the way the server publishes it when a quota moves. */
-async function pushUsageUpdate(): Promise<void> {
+async function pushUsageUpdate(accountChanged?: true): Promise<void> {
   await act(async () => {
+    if (accountChanged) notifyAgentUsageAccountChanged();
     socketState.usageCallbacks.forEach(callback => callback({
       eventType: 'usage:update',
       provider: 'claude',
+      ...(accountChanged ? { accountChanged } : {}),
       occurredAt: '2026-09-26T12:00:00.000Z',
     }));
   });
@@ -339,6 +342,40 @@ describe('AgentTankSidebar usage refresh', () => {
 
     await waitFor(() => expect(mockRefreshAgentTank).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockGetAgentTankUsage).toHaveBeenCalledTimes(2));
+  });
+
+  it('hides the old account immediately and rejects a late response from before the switch', async () => {
+    await renderSidebar(<AgentTankSidebar expandAll />);
+    expect(screen.getByText('58%')).toBeInTheDocument();
+    let finishOld!: (value: AgentTankUsageResponse) => void;
+    let finishNew!: (value: AgentTankUsageResponse) => void;
+    let staleSignal: AbortSignal | undefined;
+    mockGetAgentTankUsage.mockImplementationOnce(({ signal } = {}) => {
+      staleSignal = signal;
+      return new Promise(resolve => { finishOld = resolve; });
+    }).mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+    await pushUsageUpdate();
+    await waitFor(() => expect(finishOld).toBeDefined());
+    await pushUsageUpdate(true);
+    expect(screen.queryByText('58%')).not.toBeInTheDocument();
+    expect(staleSignal?.aborted).toBe(true);
+    await waitFor(() => expect(finishNew).toBeDefined());
+    await act(async () => finishOld(usageResponse()));
+    expect(screen.queryByText('58%')).not.toBeInTheDocument();
+    const next = usageResponse();
+    next.agents!.claude.usage!.weeklyAll = { percent: 9 };
+    await act(async () => finishNew(next));
+    expect(await screen.findByText('9%')).toBeInTheDocument();
+  });
+
+  it('shows that the refresh button started a probe and did not get a new reading', async () => {
+    await renderSidebar();
+    let done!: (value: { success: boolean; error?: string }) => void;
+    mockRefreshAgentTank.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh usage' }));
+    expect(screen.getByText('Refreshing usage…')).toBeInTheDocument();
+    await act(async () => done({ success: false, error: 'no_new_usage' }));
+    expect(screen.getByText('No new usage reading yet.')).toBeInTheDocument();
   });
 
   it('polls while the socket is unavailable so a client without one still updates', async () => {

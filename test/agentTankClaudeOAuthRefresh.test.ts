@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { scryptSync } from 'node:crypto';
+import { createHash, scryptSync } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import {
@@ -676,6 +676,25 @@ test('a refresh held by another process is waited for, not repeated', async () =
     assert.equal(await ensureFreshClaudeCredentials(dir, { fetchImpl, lockWaitMs: 5_000 }), 'fresh');
     assert.equal(calls, 0);
     assert.equal(readOauth(file).refreshToken, 'refresh-2');
+});
+
+test('a scoped refresh rechecks its exact file under the lock before spending a replaced login', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const lock = path.join(dir, '.credentials.json.lock');
+    fs.writeFileSync(lock, 'other-process');
+    const expectedDigest = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => { calls++; return new Response('{}'); };
+    const pending = ensureFreshClaudeCredentials(dir, { expectedDigest, fetchImpl, lockWaitMs: 2000 });
+
+    // The first synchronous snapshot matched A, but releasing the competing
+    // lock supplies a different expired B. It must not be sent upstream.
+    writeExpired(dir, Date.now() - 3_600_000, 'fixture-different-refresh');
+    fs.rmSync(lock);
+    assert.equal(await pending, 'identity_unverified');
+    assert.equal(calls, 0);
+    assert.equal(readOauth(file).refreshToken, 'fixture-different-refresh');
 });
 
 test('a lock abandoned by a dead process is taken over', async () => {

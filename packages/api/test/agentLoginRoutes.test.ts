@@ -224,7 +224,12 @@ describe('agent login session manager', () => {
       stdin += chunk.toString();
     });
     const dockerCalls: string[][] = [];
-    const manager = managerWith(child, dockerCalls);
+    let releaseUsage!: () => void;
+    let invalidated = false;
+    const manager = managerWith(child, dockerCalls, async () => {
+      invalidated = true;
+      await new Promise<void>(resolve => { releaseUsage = resolve; });
+    });
 
     const started = await manager.start(agent(), 'owner');
     assert.equal(started.status, 'running');
@@ -246,6 +251,11 @@ describe('agent login session manager', () => {
     assert.equal(stdin, 'ABCD-1234\n');
 
     child.emit('close', 0);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(invalidated, true);
+    assert.equal(manager.get(started.id, 'owner').status, 'succeeded', 'saved login succeeds while quota invalidation is pending');
+    releaseUsage();
+    await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(manager.get(started.id, 'owner').status, 'succeeded');
   });
 
