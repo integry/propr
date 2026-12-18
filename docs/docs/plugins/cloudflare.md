@@ -126,7 +126,7 @@ smoke-test checklist.
 
 ProPR does not ship a Netlify plugin. The official MCP server's
 [direct `deploy-site` tool](https://github.com/netlify/netlify-mcp/blob/4cb0266758ceef6a234a481a0b2980a55b314b39/src/tools/deploy-tools/deploy-site.ts#L17-L34)
-publishes to an existing site and has no preview target.
+returns a command to publish to an existing site and offers no preview target.
 [Netlify Agent Runners](https://github.com/netlify/netlify-mcp/blob/4cb0266758ceef6a234a481a0b2980a55b314b39/src/tools/agent-runner-tools/start-run.ts#L20-L35)
 can build previews of their own changes, but that is not a direct preview
 deploy of the exact pull request head that ProPR selected.
