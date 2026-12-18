@@ -38,6 +38,15 @@ describe('agent runtime Sprites cleanup', () => {
     expect(api.getInstanceSprites).not.toHaveBeenCalled();
   });
 
+  it('gives admins the runtime token remediation without offering a fake in-app connection', async () => {
+    vi.mocked(api.getInstanceSprites).mockResolvedValue({ configured: false, prefix: null, count: 0, busy: 0, sprites: [] });
+    render(view());
+    expect(await screen.findByText(/Fly can list a new secret before the app container receives it/)).toHaveTextContent('propr deploy fly');
+    expect(screen.getByText(/On other hosts/)).toHaveTextContent('app and worker environment');
+    expect(screen.getByRole('link', { name: 'Fly runtime token setup' })).toHaveAttribute('href', expect.stringContaining('#add-secrets-after-deployment'));
+    expect(screen.queryByRole('button', { name: /connect/i })).not.toBeInTheDocument();
+  });
+
   it('lists the instance Sprites and confirms with the count before removing them', async () => {
     vi.mocked(api.removeInstanceSprites).mockResolvedValue({ deleted: 2, failed: [] });
     render(view());
