@@ -167,6 +167,10 @@ describe('automatic CI exact head proof (offline installation fixtures)', () => 
         ]]);
         assert.deepEqual(await resolveAutomaticCiHead(accepted(app), installation({ pr: { ...pull, state: 'closed' } })), unverified);
         assert.deepEqual(await resolveAutomaticCiHead(accepted(app), installation({ pr: { ...pull, head: { ...pull.head, sha: old } } })), { status: 'stale' });
+        // Do not enroll fork contributions: the pinned direct-publish path cannot adopt them.
+        assert.deepEqual(await resolveAutomaticCiHead(accepted(app), installation({
+            pr: { ...pull, head: { ...pull.head, repo: { id: 999, full_name: 'fork/project' } } },
+        })), { status: 'unverified' });
     });
 
     test('matches exact Actions run, known workflow, actual PR and current head using fixed API routes', async () => {

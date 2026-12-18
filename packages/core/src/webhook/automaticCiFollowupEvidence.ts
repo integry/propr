@@ -254,7 +254,7 @@ async function getOpenPr(scope: AutomaticCiScope, github: AutomaticCiEvidenceCli
 export async function readAutomaticCiOpenPRHead(scope: AutomaticCiScope, github: AutomaticCiEvidenceClient): Promise<{ headSha: string; headRef: string } | undefined> {
     try {
         const pr = await getOpenPr(scope, github);
-        if (pr) return { headSha: pr.headSha, headRef: pr.headRef };
+        if (pr && pr.headRepoId === pr.repoId) return { headSha: pr.headSha, headRef: pr.headRef };
     } catch { return undefined; }
 }
 
@@ -302,7 +302,7 @@ export async function resolveAutomaticCiHead(
     try {
         const parameters = { owner, repo };
         const pr = await getOpenPr(report.scope, github);
-        if (!pr || (options?.expectedBranch && pr.headRef !== options.expectedBranch)) return unverified;
+        if (!pr || pr.headRepoId !== pr.repoId || (options?.expectedBranch && pr.headRef !== options.expectedBranch)) return unverified;
         const current = { status: 'current', headSha: pr.headSha } as const;
         if (report.origin === 'propr-app') {
             if (!isSha(report.headSha)) return unverified;

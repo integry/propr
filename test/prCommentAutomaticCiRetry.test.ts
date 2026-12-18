@@ -187,7 +187,7 @@ test('verifies exact live head for every original source; same-run proof dedupli
         assert.equal(method, 'GET /repos/{owner}/{repo}/pulls/{pull_number}');
         assert.equal(args.pull_number, route.pullRequestNumber);
         assert.ok((args.request as { signal: AbortSignal }).signal instanceof AbortSignal);
-        return { data: { state: 'open', number: route.pullRequestNumber, id: 897, head: { sha: liveHead, ref: route.branchName },
+        return { data: { state: 'open', number: route.pullRequestNumber, id: 897, head: { sha: liveHead, ref: route.branchName, repo: { id: 10 } },
             base: { ref: 'main', sha: 'e'.repeat(40), repo: { id: 10, full_name: `${route.repoOwner}/${route.repoName}` } } } };
     } };
     assert.equal(await verifyOriginalAutomaticCiHead([source, sibling], github), headSha);
