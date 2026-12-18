@@ -5,6 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import type { Worker, WorkerOptions } from 'node:worker_threads';
 import { setTimeout as delay } from 'node:timers/promises';
 import knex from 'knex';
 import { up as createCommandSettings } from '../src/db/migrations/20261116120000_plugin_command_settings.js';
@@ -465,6 +467,134 @@ test('historical customer content containing a configured Fleet control secret i
   f.db.prepare('INSERT INTO customer(body) VALUES(?)').run('historical log: ' + process.env.PROPR_FLEET_CONTROL_SECRET);
   const job = await f.start(); assert.equal((await settled(f.exports, job.operationId)).state, 'failed');
   await assert.rejects(f.exports.redeem('instance', f.exports.generation, job.operationId, 'admin', allow));
+});
+
+class StalledExportBootstrap extends EventEmitter {
+  readonly sent: unknown[] = [];
+  terminated = false;
+  unreferenced = false;
+  postMessage(message: unknown) { this.sent.push(message); }
+  unref() { this.unreferenced = true; }
+  async terminate() { this.terminated = true; this.emit('exit', 1); return 1; }
+  worker() { return this as unknown as Worker; }
+}
+
+test('cancelling a stalled bootstrap drains the lease without ever sending source data or terminating native startup', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const root = path.join(f.root, 'exports');
+  const stalled = [new StalledExportBootstrap(), new StalledExportBootstrap()];
+  const factory = (_: string, options?: WorkerOptions) => {
+    assert.deepEqual(Object.keys(options?.workerData ?? {}), ['sqliteModule']);
+    return stalled.shift()!.worker();
+  };
+  const boots = [...stalled];
+  t.after(() => { for (const boot of boots) boot.emit('exit', 0); });
+  const exports = new DatabaseExports(f.source, root, factory);
+  for (const boot of boots) {
+    const job = await exports.start('instance', 'admin', allow);
+    await exports.cancel('instance', exports.generation, job.operationId, 'admin', allow);
+    assert.deepEqual(boot.sent, [{ start: false }]);
+    assert.equal(boot.terminated, false);
+    assert.equal(boot.unreferenced, true);
+    assert.deepEqual(await fs.readdir(root), []);
+    boot.emit('message', { loaded: true });
+    assert.deepEqual(boot.sent, [{ start: false }], 'late readiness never authorizes file access');
+  }
+  await assert.rejects(new DatabaseExports(f.source, root).start('instance', 'admin', allow), DatabaseExportLockError);
+  boots[0].emit('error', Error('synthetic bootstrap error'));
+  await assert.rejects(new DatabaseExports(f.source, root).start('instance', 'admin', allow), DatabaseExportLockError);
+  boots[0].emit('exit', 1);
+  const resumed = await f.start();
+  assert.equal((await settled(f.exports, resumed.operationId)).state, 'ready');
+});
+
+test('the export deadline settles a stalled bootstrap without a late start', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const root = path.join(f.root, 'exports');
+  const boot = new StalledExportBootstrap();
+  t.after(() => boot.emit('exit', 0));
+  const exports = new DatabaseExports(f.source, root, () => boot.worker());
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback: (...args: unknown[]) => void, ms: number, ...args: unknown[]) => schedule(callback, ms === 60_000 ? 10 : ms, ...args));
+  const job = await exports.start('instance', 'admin', allow);
+  assert.equal((await settled(exports, job.operationId)).state, 'failed');
+  await exports.cancel('instance', exports.generation, job.operationId, 'admin', allow);
+  assert.deepEqual(await fs.readdir(root), []);
+  assert.deepEqual(boot.sent, [{ start: false }]);
+  assert.equal(boot.terminated, false);
+  assert.equal(boot.unreferenced, true);
+  boot.emit('message', { loaded: true });
+  assert.deepEqual(boot.sent, [{ start: false }], 'timeout cannot later send a start');
+});
+
+test('a concurrent redemption cannot overtake cancellation while its authority check is pending', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const job = await f.start();
+  assert.equal((await settled(f.exports, job.operationId)).state, 'ready');
+  let release!: () => void;
+  let checking!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { checking = resolve; });
+  t.after(() => release());
+  const download = f.exports.redeem('instance', f.exports.generation, job.operationId, 'admin', async () => {
+    checking(); await gate;
+  });
+  const refused = assert.rejects(download, /unavailable or expired/);
+  await reached;
+  await f.exports.cancel('instance', f.exports.generation, job.operationId, 'admin', allow);
+  release();
+  await refused;
+  assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
+});
+
+test('cancellation while initial authorization is pending does not launch a worker', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  let launchCount = 0;
+  let release!: () => void;
+  let checking!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { checking = resolve; });
+  t.after(() => release());
+  const exports = new DatabaseExports(f.source, path.join(f.root, 'exports'), () => {
+    launchCount++;
+    throw Error('unexpected launch');
+  });
+  let checks = 0;
+  const job = await exports.start('instance', 'admin', async () => {
+    if (++checks === 2) { checking(); await gate; }
+  });
+  await reached;
+  await exports.cancel('instance', exports.generation, job.operationId, 'admin', allow);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(launchCount, 0);
+  assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
+});
+
+test('revocation while ready authorization is pending never sends the export inputs', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const boot = new StalledExportBootstrap();
+  t.after(() => boot.emit('exit', 0));
+  let release!: () => void;
+  let checking!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { checking = resolve; });
+  const exports = new DatabaseExports(f.source, path.join(f.root, 'exports'), () => boot.worker());
+  let checks = 0;
+  const job = await exports.start('instance', 'admin', async () => {
+    if (++checks === 3) { checking(); await gate; }
+  });
+  assert.deepEqual(boot.sent, []);
+  boot.emit('message', { loaded: true });
+  await reached;
+  await assert.rejects(exports.status('instance', exports.generation, job.operationId, 'admin', async () => {
+    throw Error('revoked');
+  }), /revoked/);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(boot.sent, []);
+  assert.equal(boot.terminated, true, 'the ready worker can be terminated safely');
+  assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
 });
 
 test('cancelling an in-flight export removes its private files and permits another export', async t => {

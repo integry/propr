@@ -15,6 +15,12 @@ export { DatabaseExportLockError };
 const require = createRequire(import.meta.url);
 const MAX_BYTES = 512 * 1024 ** 2;
 const TTL = EXPORT_TTL;
+type ExportWorkerFactory = (source: string, options: ConstructorParameters<typeof Worker>[1]) => Worker;
+const launchExportWorker: ExportWorkerFactory = (source, options) => new Worker(source, options);
+// A cancelled bootstrap can outlive its request. Across all service instances
+// in this process, do not accumulate workers if native initialisation stalls.
+const pendingBootstraps = new Set<Worker>();
+const MAX_PENDING_BOOTSTRAPS = 2;
 // Recollect at job execution, including credentials absent from current agents.
 // Preserve exact values (whitespace may be significant); never expose this set
 // through job metadata, diagnostics, or errors.
@@ -36,14 +42,14 @@ function exportRequest(args: ExportOperationArgs): ExportRequest {
   const [instanceId, generation, operationId, actor, authorize] = args;
   return { instanceId, generation, operationId, actor, authorize };
 }
-interface ExportJob { token: string; actor: string; status: DatabaseExportStatus; directory: string; worker?: Worker; stopWorker?: () => Promise<void>; disposed?: Promise<void>; removing?: Promise<void>; identity?: { dev: number; ino: number }; ancestry: Array<{ path: string; dev: number; ino: number }> }
+interface ExportJob { token: string; actor: string; status: DatabaseExportStatus; directory: string; stopWorker?: () => Promise<void>; disposed?: Promise<void>; removing?: Promise<void>; identity?: { dev: number; ino: number }; ancestry: Array<{ path: string; dev: number; ino: number }> }
 
 /** Private, bounded, process-generation-bound jobs. Never accepts a caller path. */
 export class DatabaseExports {
   readonly generation = randomUUID();
   private job?: ExportJob;
   private admitting = false;
-  constructor(private readonly source: string, private readonly root: string) {
+  constructor(private readonly source: string, private readonly root: string, private readonly launchWorker = launchExportWorker) {
     // Old process generations are never redeemable. Recover expired locks left by a
     // crash, restart or another runtime; never steal a live, unexpired job.
     const timer = setTimeout(() => { void this.reap().catch(() => undefined); }, TTL);
@@ -66,7 +72,7 @@ export class DatabaseExports {
   }
 
   async start(instanceId: string, actor: string, authorize: StorageAuthority): Promise<DatabaseExportStatus> {
-    if (this.admitting) throw new DatabaseExportLockError('Another database export is in progress. Wait for it to finish or expire, then try again.');
+    if (this.admitting || pendingBootstraps.size >= MAX_PENDING_BOOTSTRAPS) throw new DatabaseExportLockError('Another database export is in progress. Wait for it to finish or expire, then try again.');
     const previous = this.job;
     if (previous && Date.parse(previous.status.expiresAt) > Date.now()) throw new DatabaseExportLockError('Another database export is in progress. Wait for it to finish or expire, then try again.');
     // Claimed synchronously, before any await: concurrent starts cannot both pass the guard.
@@ -123,27 +129,58 @@ export class DatabaseExports {
     let revocation: NodeJS.Timeout | undefined;
     try {
       await authorize();
-      const worker = new Worker(databaseExportWorker, { eval: true, resourceLimits: { maxOldGenerationSizeMb: 128 }, workerData: {
-        sqliteModule: require.resolve('better-sqlite3'), source: this.source,
-        forbiddenSecrets: configuredExportSecrets(),
-        ancestry: job.ancestry, identity: { dev: original.dev, ino: original.ino },
-        target: path.join(job.directory, 'database.sqlite'), maxBytes: MAX_BYTES,
-      } });
-      job.worker = worker;
-      // Terminating a worker while it is still initialising the native SQLite addon aborts the whole
-      // API process (Node 24: "FATAL ERROR: Error::New napi_get_last_error_info"). The worker reports
-      // once the addon has loaded; stopping waits for that report (or for the worker to have ended).
-      const loaded = new Promise<void>(resolve => {
-        worker.once('exit', () => resolve()); worker.once('error', () => resolve());
-        worker.on('message', value => { if (value?.loaded) resolve(); });
+      if (job.disposed) return;
+      if (pendingBootstraps.size >= MAX_PENDING_BOOTSTRAPS) throw new DatabaseExportLockError('Another database export worker is still starting');
+      const worker = this.launchWorker(databaseExportWorker, {
+        eval: true, resourceLimits: { maxOldGenerationSizeMb: 128 }, workerData: { sqliteModule: require.resolve('better-sqlite3') },
       });
-      job.stopWorker = async () => { await loaded; await worker.terminate(); };
+      pendingBootstraps.add(worker);
+      const releaseBootstrap = () => { pendingBootstraps.delete(worker); };
+      let ready = false;
+      let exited = false;
+      let stopped = false;
+      let stopping: Promise<void> | undefined;
+      let rejectResult!: (error: Error) => void;
+      worker.once('exit', () => { exited = true; releaseBootstrap(); });
+      // Before readiness the worker has no permission to touch either path.
+      // Let a cancelled startup leave on its own rather than terminating native
+      // initialisation or making cancel/timeout wait for code it cannot interrupt.
+      job.stopWorker = () => stopping ??= (async () => {
+        stopped = true;
+        rejectResult(new Error('Export stopped'));
+        if (exited) return;
+        if (!ready) {
+          // A closed channel cannot receive a later start either.
+          try { worker.postMessage({ start: false }); } catch { /* already stopped */ }
+          worker.unref();
+          return;
+        }
+        await worker.terminate();
+      })();
       const metadata = await new Promise<Partial<DatabaseExportStatus>>((resolve, reject) => {
+        rejectResult = reject;
         deadline = setTimeout(() => reject(new Error('Export timed out')), 60_000);
         revocation = setInterval(() => { void authorize().catch(reject); }, 250);
         worker.once('error', reject);
         worker.once('exit', () => reject(new Error('Export interrupted')));
-        worker.on('message', value => { if (value?.loaded) return; if (value.failed) reject(new Error('Export failed')); else resolve(value); });
+        worker.on('message', value => {
+          if (value?.loaded) {
+            if (stopped || ready) return;
+            ready = true;
+            releaseBootstrap();
+            void authorize().then(() => {
+              if (stopped || exited || job.disposed || this.job !== job || Date.parse(job.status.expiresAt) <= Date.now()) {
+                reject(new Error('Export unavailable or expired'));
+                return;
+              }
+              worker.postMessage({ start: {
+                source: this.source, forbiddenSecrets: configuredExportSecrets(), ancestry: job.ancestry,
+                identity: { dev: original.dev, ino: original.ino }, target: path.join(job.directory, 'database.sqlite'), maxBytes: MAX_BYTES,
+              } });
+            }).catch(reject);
+          } else if (value?.failed) reject(new Error('Export failed'));
+          else if (ready && !stopped) resolve(value);
+        });
       });
       await authorize();
       await assertRealDirectory(path.dirname(this.source));
@@ -151,6 +188,7 @@ export class DatabaseExports {
       if (!current.isFile() || current.nlink !== 1 || current.dev !== original.dev || current.ino !== original.ino) throw new Error('Source changed');
       await this.checkAncestry(job);
       const snapshot = await fs.lstat(path.join(job.directory, 'database.sqlite'));
+      if (job.disposed) return;
       job.identity = { dev: snapshot.dev, ino: snapshot.ino };
       Object.assign(job.status, metadata, { state: 'ready' });
     } catch {
@@ -159,14 +197,14 @@ export class DatabaseExports {
       await this.removeFiles(job);
     } finally {
       clearTimeout(deadline); clearInterval(revocation);
-      await job.stopWorker?.(); job.worker = undefined; job.stopWorker = undefined;
+      await job.stopWorker?.(); job.stopWorker = undefined;
     }
   }
 
   private selected(request: ExportRequest): ExportJob {
     const { instanceId, generation, operationId, actor } = request;
     const job = this.job;
-    if (!job || job.actor !== actor || job.status.instanceId !== instanceId || generation !== this.generation || job.status.operationId !== operationId || Date.parse(job.status.expiresAt) <= Date.now()) throw new StorageContractError(410, 'Export unavailable or expired');
+    if (!job || job.disposed || job.actor !== actor || job.status.instanceId !== instanceId || generation !== this.generation || job.status.operationId !== operationId || Date.parse(job.status.expiresAt) <= Date.now()) throw new StorageContractError(410, 'Export unavailable or expired');
     return job;
   }
   async status(...args: ExportOperationArgs) {
@@ -174,13 +212,14 @@ export class DatabaseExports {
     const job = this.selected(request);
     const { authorize } = request;
     try { await authorize(); } catch (error) { await this.discard(job); throw error; }
-    return { ...job.status };
+    return { ...this.selected(request).status };
   }
   async redeem(...args: ExportOperationArgs) {
     const request = exportRequest(args);
     const job = this.selected(request);
     const { authorize } = request;
     await authorize();
+    this.selected(request);
     // A consumed redemption is a definitive refusal (410); an unready job is retained (409).
     if (job.status.state === 'redeemed') throw new StorageContractError(410, 'Export unavailable or expired');
     if (job.status.state !== 'ready') throw new StorageContractError(409, 'Export not ready for download');
@@ -193,6 +232,7 @@ export class DatabaseExports {
         const stat = await file.stat();
         if (!stat.isFile() || stat.nlink !== 1 || stat.size !== job.status.sizeBytes || stat.dev !== job.identity?.dev || stat.ino !== job.identity?.ino) throw new Error('Unsafe export');
         await authorize();
+        this.selected(request);
         return { file, status: { ...job.status }, dispose: () => this.discard(job) };
       } catch (error) { await file.close(); throw error; }
     } catch (error) {
