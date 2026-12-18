@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 403
-    documented: 163
+    total: 404
+    documented: 164
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -1314,6 +1314,60 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "409":
           description: A built-in runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/release-runs:
+    post:
+      operationId: releaseRevokedRunnerRuns
+      summary: Release a revoked runner's run slots
+      description: |-
+        Revocation fences a runner's running executions but keeps charging them against the instance, alias and runner limits until their removal is confirmed, and a revoked runner can never confirm it. After checking that nothing of those runs is left on the machine (the runner stops and removes them itself once their leases lapse), the operator confirms it here, and the slots are released. Only for a revoked runner. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The run slots still held by the revoked runner are released.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerRunsRelease"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The runner is not revoked; code `RUNNER_NOT_REVOKED`. Its own removal confirmations release its runs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The admission ledger could not be updated; code `RUNNER_RELEASE_FAILED`. Try again.
           content:
             application/json:
               schema:
@@ -21169,6 +21223,19 @@ components:
         - fencedHolders
       additionalProperties: false
       description: Result of revoking a runner.
+    RemoteRunnerRunsRelease:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        releasedHolders:
+          type: integer
+          description: Admission ledger holders of the revoked runner released on this confirmation.
+      required:
+        - runner
+        - releasedHolders
+      additionalProperties: false
+      description: Result of releasing a revoked runner's run slots.
     RemoteRunnerTokenRequest:
       type: object
       properties:

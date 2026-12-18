@@ -68,6 +68,12 @@ export interface RevokeRunnerResponse {
   fencedHolders: number;
 }
 
+/** What `POST /api/admin/runners/:id/release-runs` returns (`RemoteRunnerRunsRelease`). */
+export interface ReleaseRunnerRunsResponse {
+  runner: RevokedRunnerRecord;
+  releasedHolders: number;
+}
+
 /** The route of one runner, with its id encoded. */
 export function runnerPath(id: string, action: string): string {
   return `${RUNNERS_API_BASE}/${encodeURIComponent(id)}/${action}`;
@@ -113,6 +119,11 @@ export async function setRunnerEnabled(id: string, enabled: boolean, options: Ru
 /** Revoke a runner's enrolment: its connections close and its holders are fenced. */
 export async function revokeRunner(id: string, options: RunnerApiOptions = {}): Promise<RevokeRunnerResponse> {
   return (await (await clientOf(options)).post<RevokeRunnerResponse>(runnerPath(id, "revoke"), { body: {} })).data;
+}
+
+/** Release the run slots a revoked runner still holds, on the operator's confirmation that its runs are gone. */
+export async function releaseRunnerRuns(id: string, options: RunnerApiOptions = {}): Promise<ReleaseRunnerRunsResponse> {
+  return (await (await clientOf(options)).post<ReleaseRunnerRunsResponse>(runnerPath(id, "release-runs"), { body: {} })).data;
 }
 
 export interface RotateRunnerTokenRequest {

@@ -2758,6 +2758,13 @@ export interface RemoteRunnerRevocation {
   fencedHolders: number;
 }
 
+/** Result of releasing a revoked runner's run slots. */
+export interface RemoteRunnerRunsRelease {
+  runner: RemoteRunner;
+  /** Admission ledger holders of the revoked runner released on this confirmation. */
+  releasedHolders: number;
+}
+
 /** Issue a new enrolment token. */
 export interface RemoteRunnerTokenRequest {
   /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */

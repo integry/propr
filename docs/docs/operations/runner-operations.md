@@ -294,8 +294,26 @@ Revocation is immediate:
 - A provider machine whose runner is revoked is destroyed.
 
 If fencing failed (`RUNNER_FENCE_FAILED`), run `revoke` again: it repeats the
-closing and fencing. To reuse the machine, add a new runner and join again
-with a new token, after removing `~/.propr/runner/config.json`.
+closing and fencing. To reuse the machine, add a new runner and run its join
+command there with the new token: the machine enrols as the new runner and the
+old identity is moved to `~/.propr/runner/replaced/`.
+
+### Release the slots of a revoked runner's runs
+
+A revoked runner can never confirm that its fenced runs are gone, so their
+slots stay charged against the instance, alias and runner limits. Once you
+have checked that nothing of those runs is left on the machine (the runner
+process removes them itself when their leases lapse; `docker ps` there shows
+no `propr-runner-*` container), confirm it:
+
+```bash
+propr runner release <id>      # asks first; --yes skips the question
+```
+
+Only the slots of that revoked machine are released, nested executions first.
+The command is refused for a runner that is not revoked: an active runner
+confirms its own removals. Do not run it while a run of that machine may still
+be going; it would then no longer count against the run limits.
 
 ## Upgrade the runner process
 
@@ -347,9 +365,10 @@ also continue to block new starts until cleanup is confirmed. For a runner
 revoked before this behavior was available, repeating revocation can apply the
 fence again if the enrolled runner record still exists. Do not delete admission
 keys or assume a stopped supervisor or expired lease stopped its containers.
-If cleanup cannot be confirmed through the runner, involve the instance operator
-for verified infrastructure cleanup and a coordinated admission drain. The
-quarantine does not provide an automatic slot release in that case.
+If cleanup cannot be confirmed through the runner, the instance operator
+verifies the machine and confirms it with `propr runner release <id>` (see
+[Release the slots of a revoked runner's runs](#release-the-slots-of-a-revoked-runners-runs)).
+The quarantine never releases a slot automatically.
 
 A runner can also be connected but still unable to confirm removal. If a
 container creation lost its Docker client reply, or the supervisor died while

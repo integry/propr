@@ -2,8 +2,8 @@ import type { Redis } from 'ioredis';
 import { DelayedError, type Job } from 'bullmq';
 import {
     AgentRegistry, DURABLE_ISSUE_JOB, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
-    loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRunner, selectedAgentRunner,
-    type AgentConfig, type AgentIntakeReadiness, type JobResult,
+    loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRunnerList, selectedAgentRunner,
+    type AgentConfig, type AgentIntakeReadiness, type JobResult, type ListedAgentRunner,
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
 import { probeDockerApi } from './workerDockerReadiness.js';
@@ -86,6 +86,20 @@ export async function evaluateWorkerIntakeReadiness(deps: WorkerIntakeReadinessD
     return authenticated.some(({ agent }) => agent.id === defaultAgent.id) ? 'ready' : 'agent_credentials_missing';
 }
 
+/**
+ * Whether any runner an agent lists can take its work, checked in list order and
+ * skipping runners that refuse (disabled, a failing provider plugin, revoked).
+ */
+export async function anyListedRunnerReady(
+    listed: readonly Pick<ListedAgentRunner, 'runner' | 'refusal'>[], ready: (runnerId: string) => Promise<boolean>,
+): Promise<boolean> {
+    for (const entry of listed) {
+        if (entry.refusal) continue;
+        if (await ready(entry.runner.id)) return true;
+    }
+    return false;
+}
+
 export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promise<AgentIntakeReadiness> {
     const [configs, settings, syntheticAgents] = await Promise.all([loadAgents(), loadSettings(), loadSyntheticAgents()]);
     const explicit = typeof settings.default_agent_alias === 'string'
@@ -100,10 +114,10 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
     const defaultRoutes = syntheticModel?.members.filter(member => member.enabled)
         .map(member => ({ alias: member.directAgentAlias, model: member.model }));
     let docker: Promise<boolean> | undefined;
-    const runtimeReady = async (agent?: AgentConfig): Promise<boolean> => {
+    const runnerReady = async (runnerId: string, agent?: AgentConfig): Promise<boolean> => {
         try {
             // The runner's own settings (e.g. its token) configure the check, as they configure its runs.
-            const { kind: runtime, environment, id } = selectedAgentRunner(resolveAgentRunner(agent).id);
+            const { kind: runtime, environment, id } = selectedAgentRunner(runnerId);
             if (runtime === 'docker') {
                 docker ??= probeDockerApi().then(() => true, () => false);
                 return docker;
@@ -116,6 +130,17 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
         } catch {
             return false;
         }
+    };
+    /**
+     * An agent can take work when any runner it lists can: placement skips refused
+     * runners and spills down the list, so a revoked or disconnected first runner
+     * (a laptop asleep, say) must not mark the agent, and through the default agent
+     * the whole instance, unavailable while a later runner is ready.
+     */
+    const runtimeReady = async (agent?: AgentConfig): Promise<boolean> => {
+        let listed: ListedAgentRunner[];
+        try { listed = resolveAgentRunnerList(agent); } catch { return false; }
+        return anyListedRunnerReady(listed, id => runnerReady(id, agent));
     };
     const readiness = await evaluateWorkerIntakeReadiness({
         agents, defaultAgent, legacyDefault, defaultRoutes, runtimeReady,

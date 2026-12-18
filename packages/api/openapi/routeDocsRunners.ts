@@ -60,6 +60,11 @@ const RemoteRunnerRevocation = component('RemoteRunnerRevocation', z.object({
   fencedHolders: z.number().int().describe('Admission ledger holders on this runner that were fenced.'),
 }), 'Result of revoking a runner.');
 
+const RemoteRunnerRunsRelease = component('RemoteRunnerRunsRelease', z.object({
+  runner: RemoteRunner,
+  releasedHolders: z.number().int().describe('Admission ledger holders of the revoked runner released on this confirmation.'),
+}), "Result of releasing a revoked runner's run slots.");
+
 const RemoteRunnerEnrolRequest = component('RemoteRunnerEnrolRequest', z.object({
   token: z.string().describe('The one-time enrolment token.'),
   ephemeral: z.boolean().optional().describe('Required for a runner of kind ephemeral.'),
@@ -364,6 +369,19 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
       200: { description: 'The runner is revoked.', schema: RemoteRunnerRevocation },
       404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
       503: { description: 'The runner is revoked, but its admission holders could not be fenced; code `RUNNER_FENCE_FAILED`. Revoke again to retry.' },
+    },
+  },
+  'POST /api/admin/runners/:runnerId/release-runs': {
+    operationId: 'releaseRevokedRunnerRuns',
+    summary: "Release a revoked runner's run slots",
+    description: `Revocation fences a runner's running executions but keeps charging them against the instance, alias and runner limits until their removal is confirmed, and a revoked runner can never confirm it. After checking that nothing of those runs is left on the machine (the runner stops and removes them itself once their leases lapse), the operator confirms it here, and the slots are released. Only for a revoked runner. ${ADMIN_ONLY}`,
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    responses: {
+      200: { description: 'The run slots still held by the revoked runner are released.', schema: RemoteRunnerRunsRelease },
+      404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
+      409: { description: 'The runner is not revoked; code `RUNNER_NOT_REVOKED`. Its own removal confirmations release its runs.' },
+      503: { description: 'The admission ledger could not be updated; code `RUNNER_RELEASE_FAILED`. Try again.' },
     },
   },
   'DELETE /api/admin/runners/:runnerId': {

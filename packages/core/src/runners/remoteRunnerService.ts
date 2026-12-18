@@ -6,7 +6,7 @@ import {
     type RemoteRunnerEnrolmentResult, type RemoteRunnerEnrolmentToken, type RemoteRunnerState
 } from '@propr/shared';
 import logger from '../utils/logger.js';
-import { fenceAgentRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
+import { fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
 import { INSTANCE_SYSTEM_AUDIT_ACTOR, writeInstanceAudit, type InstanceAuditParty } from '../services/instanceAudit.js';
 import { closeRunnerConnections } from './runnerConnections.js';
 import { requireUsableRunnerHostKey } from './runnerHostKey.js';
@@ -84,6 +84,8 @@ export interface RemoteRunnerServiceDeps {
     fenceHolders?: (runnerId: string) => Promise<number>;
     /** Close the live connections of a runner; defaults to this process's connection registry. */
     closeConnections?: (runnerId: string, reason: string) => Promise<number>;
+    /** Release a revoked runner's remaining admission holders; defaults to the Redis admission ledger. */
+    releaseHolders?: (runnerId: string) => Promise<number>;
 }
 
 function toIso(value: string | number | Date | null): string | null {
@@ -161,6 +163,7 @@ export class RemoteRunnerService {
     private readonly now: () => number;
     private readonly fenceHolders: (runnerId: string) => Promise<number>;
     private readonly closeConnections: (runnerId: string, reason: string) => Promise<number>;
+    private readonly releaseHolders: (runnerId: string) => Promise<number>;
 
     constructor(deps: RemoteRunnerServiceDeps) {
         this.database = deps.database;
@@ -168,6 +171,7 @@ export class RemoteRunnerService {
         this.now = deps.now ?? Date.now;
         this.fenceHolders = deps.fenceHolders ?? (runnerId => fenceAgentRunnerHolders(runnerId, { enrolled: true }));
         this.closeConnections = deps.closeConnections ?? closeRunnerConnections;
+        this.releaseHolders = deps.releaseHolders ?? releaseRevokedRunnerHolders;
     }
 
     private nowIso(): string {
@@ -480,6 +484,31 @@ export class RemoteRunnerService {
         }
         logger.info({ runnerId: id, closedConnections, fencedHolders }, 'Runner revoked');
         return { runner, closedConnections, fencedHolders };
+    }
+
+    /**
+     * Release the run slots still charged to a revoked runner (administrator action).
+     * Revocation fences its runs and refuses its reconnects, so the runner can never
+     * confirm their removal and they keep counting against the instance's limits. The
+     * operator confirms instead, after checking that nothing of those runs is left on
+     * the machine (the runner stops and removes them itself when their leases lapse).
+     * Refused for a runner that is not revoked: its own confirmation is still possible.
+     */
+    async releaseRevokedRunnerRuns(actor: InstanceAuditParty, id: string): Promise<{ runner: RemoteRunner; releasedHolders: number }> {
+        const row = await this.requireRow(this.database, id);
+        if (row.state !== 'revoked') {
+            throw new RemoteRunnerError(`Runner ${id} is not revoked; its runs are released when the runner confirms their removal`, 409, 'RUNNER_NOT_REVOKED');
+        }
+        let releasedHolders: number;
+        try {
+            releasedHolders = await this.releaseHolders(id);
+        } catch (error) {
+            logger.error({ runnerId: id, error: String(error) }, 'Could not release the admission holders of a revoked runner');
+            throw new RemoteRunnerError('Could not release the runner\'s run slots; try again', 503, 'RUNNER_RELEASE_FAILED');
+        }
+        if (releasedHolders > 0) await writeInstanceAudit(this.database, { actor, target: runnerParty(row), action: 'runner_runs_released' });
+        logger.info({ runnerId: id, releasedHolders }, 'Released the run slots of a revoked runner');
+        return { runner: toRunner(row), releasedHolders };
     }
 
     /**

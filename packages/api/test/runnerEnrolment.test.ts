@@ -236,6 +236,37 @@ describe('runner revocation', () => {
         await refusedWith(failing.deleteRunner(admin, 'fence'), 'RUNNER_FENCE_FAILED');
     });
 
+    test("releasing a runner's run slots needs it revoked, then frees them once with one audit entry", async () => {
+        const released: string[] = [];
+        const releasing = new RemoteRunnerService({
+            database, environment, now: () => clock,
+            fenceHolders: async () => 1,
+            closeConnections: async () => 0,
+            releaseHolders: async id => { released.push(id); return released.length === 1 ? 1 : 0; },
+        });
+        const { enrolment } = await releasing.createRunner(admin, { name: 'Laptop', id: 'laptop' });
+        await releasing.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey });
+
+        // An active runner confirms its own removals: the operator shortcut is refused.
+        await refusedWith(releasing.releaseRevokedRunnerRuns(admin, 'laptop'), 'RUNNER_NOT_REVOKED');
+        await refusedWith(releasing.releaseRevokedRunnerRuns(admin, 'missing'), 'RUNNER_NOT_FOUND');
+        assert.deepEqual(released, []);
+
+        await releasing.revokeRunner(admin, 'laptop');
+        assert.equal((await releasing.releaseRevokedRunnerRuns(admin, 'laptop')).releasedHolders, 1);
+        assert.equal((await releasing.releaseRevokedRunnerRuns(admin, 'laptop')).releasedHolders, 0);
+        assert.deepEqual(released, ['laptop', 'laptop']);
+        const audit = await database('instance_role_audit').where({ action: 'runner_runs_released' });
+        assert.equal(audit.length, 1, 'only a release that freed something is audited');
+        assert.equal(audit[0].target_github_user_id, 'runner:laptop');
+
+        const failing = new RemoteRunnerService({
+            database, environment, now: () => clock, fenceHolders: async () => 0, closeConnections: async () => 0,
+            releaseHolders: async () => { throw new Error('Redis unavailable'); },
+        });
+        await refusedWith(failing.releaseRevokedRunnerRuns(admin, 'laptop'), 'RUNNER_RELEASE_FAILED');
+    });
+
     test('deleting an enrolled runner revokes and fences it first', async () => {
         const { enrolment } = await service.createRunner(admin, { name: 'Gone', id: 'gone' });
         await service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey });
