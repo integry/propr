@@ -63,7 +63,7 @@ describe('full-suite coverage of the deduplicated build-check suites', () => {
 
     test('every focused UI suite names propr-ui files the workspace parts cover', () => {
         const parts = plan.allUnits.filter(unit => unit.kind === 'workspace' && unit.workspace === 'propr-ui');
-        assert.equal(parts.length, 4, 'propr-ui runs as four workspace parts');
+        assert.equal(parts.length, 8, 'propr-ui runs as eight workspace parts');
 
         const vitestConfig = readFileSync(join(REPOSITORY, 'propr-ui', 'vite.config.ts'), 'utf8');
         const excluded = vitestConfig.slice(vitestConfig.indexOf('exclude:'), vitestConfig.indexOf('\n', vitestConfig.indexOf('exclude:')));
