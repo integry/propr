@@ -432,13 +432,51 @@ export class RunnerStatusService {
     }
 }
 
+// Commander may print generic parent help and exit zero for an unknown command.
+// Require the intended subcommand and an exact option row from its Options block.
+// Use POSIX builtins: the runner's non-interactive PATH may contain little else.
+const RUNNER_HELP_PROBE = `runner_help_has() {
+    runner_help=$("$1" runner "$2" --help 2>/dev/null) || return 1
+    printf '%s\\n' "$runner_help" | (
+        runner_usage=; runner_options=
+        while IFS= read -r runner_line; do
+            case "$runner_line" in
+                "Usage: propr runner $2"|"Usage: propr runner $2"[[:blank:]]*) runner_usage=1;;
+                Options:) runner_options=1;;
+                "") runner_options=;;
+                [[:blank:]]*)
+                    [ -n "$runner_usage" ] && [ -n "$runner_options" ] || continue
+                    runner_option=\${runner_line#"\${runner_line%%[![:blank:]]*}"}
+                    case "$runner_option" in "$3"|"$3"[[:blank:]]*) exit 0;; esac;;
+            esac
+        done
+        exit 1
+    )
+};`;
+
 /** The join command and its SSH form for a one-time enrolment token. */
 export function runnerJoinInstructions(token: string, expiresAt: string, instanceUrl: string, sshTarget?: string): RunnerJoinInstructions {
     const quoted = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
     const command = `propr runner join ${quoted(instanceUrl)} --token ${quoted(token)} --no-connect && propr runner install`;
-    const target = sshTarget?.trim() && /^[A-Za-z0-9._@:-]+$/.test(sshTarget.trim()) ? sshTarget.trim() : '<user@host>';
-    // Keep the token out of the runner argv. The SSH command itself still contains it.
-    const remote = `${RUNNER_JOIN_TOKEN_ENV}=${quoted(token)} propr runner join ${quoted(instanceUrl)} --no-connect && propr runner install`;
-    return { token, expiresAt, instanceUrl, command, sshCommand: `ssh ${target} ${quoted(remote)}` };
+    const target = sshTarget?.trim() && /^[A-Za-z0-9._@:][A-Za-z0-9._@:-]*$/.test(sshTarget.trim()) ? sshTarget.trim() : '<user@host>';
+    // Probe the per-user install with its own PATH, but retain the original one if that CLI is stale.
+    // Use the chosen path for both preflight commands and keep the enrolment token out of every probe.
+    const guidance = 'ProPR: a runner-capable propr CLI is missing from this host\'s non-interactive SSH PATH. Update propr-cli or add its bin directory (and node) to PATH; for nvm, load nvm or add the selected version\'s bin directory.';
+    const remote = [
+        `unset ${RUNNER_JOIN_TOKEN_ENV};`,
+        RUNNER_HELP_PROBE,
+        'runner_capable() { [ -f "$1" ] && [ -x "$1" ] && runner_help_has "$1" join --no-connect && runner_help_has "$1" install --system; };',
+        'if [ -n "${HOME:-}" ] && (PATH="$HOME/.local/bin:$PATH"; export PATH; runner_capable "$HOME/.local/bin/propr"); then',
+        'runner_propr="$HOME/.local/bin/propr"; PATH="$HOME/.local/bin:$PATH"; export PATH;',
+        'else',
+        'runner_propr=$(command -v propr 2>/dev/null) || runner_propr=;',
+        'case "$runner_propr" in /*|"") ;; *) runner_propr="./$runner_propr";; esac;',
+        'if ! runner_capable "$runner_propr"; then runner_propr=; fi;',
+        'fi;',
+        `if [ -z "$runner_propr" ]; then printf '%s\\n' ${quoted(guidance)} >&2; exit 1; fi;`,
+        // Keep the token out of the runner argv. The SSH command itself still contains it.
+        `${RUNNER_JOIN_TOKEN_ENV}=${quoted(token)} "$runner_propr" runner join ${quoted(instanceUrl)} --no-connect && "$runner_propr" runner install`,
+    ].join(' ');
+    return { token, expiresAt, instanceUrl, command, sshCommand: `ssh ${target} ${quoted(`/bin/sh -c ${quoted(remote)}`)}` };
 }
 

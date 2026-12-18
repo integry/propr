@@ -135,21 +135,29 @@ When you can reach the machine over SSH, bootstrap it from your workstation.
 
 - **Join over SSH.** Use `propr runner add <name> --ssh user@host`, or
   `propr runner token <id> --ssh user@host` for an existing runner. Either
-  prints a ready-to-run command:
+  prints an SSH command that tries `~/.local/bin` before the remote shell’s
+  default `PATH`. If the personal installation is missing or stale, it checks
+  the default `PATH` instead. Both `runner join` and `runner install` must be
+  supported by the same CLI before it uses the enrolment token.
 
-  ```bash
-  ssh user@host 'PROPR_RUNNER_TOKEN='\''prre_…'\'' propr runner join '\''https://propr.example.com'\'' --no-connect && propr runner install'
-  ```
+  If the check fails, install or update `propr-cli` on the remote user’s
+  non-interactive `PATH`. For an `nvm` install, open an interactive SSH shell,
+  select the Node version there, and run the separately printed local join
+  command in that shell. Alternatively, add the selected version’s bin directory
+  to the remote `PATH` before rerunning the SSH command. Joining this way still
+  writes absolute Node and CLI paths into the service definition.
 
-  The runner reads the token from its environment, but the SSH command
-  itself contains it. Treat both printed commands as secrets: they can
-  appear in process arguments and shell history. Then run the printed service commands over the same SSH connection,
+  The generated SSH command supplies the token in the remote runner's
+  environment, but the SSH command itself contains it. Treat both printed
+  commands as secrets: they can appear in process arguments and shell
+  history. Then run the printed service commands over the same SSH connection,
   for example `ssh user@host 'systemctl --user enable --now propr-runner.service && loginctl enable-linger $USER'`.
   The runner then dials out like any joined runner: SSH is only the bootstrap.
 - **macOS over SSH.** `launchctl bootstrap gui/<uid>` needs the user's GUI
   session, so the user must be logged in at the Mac. A non-interactive SSH
-  session also lacks Homebrew and Docker Desktop on `PATH`. Prefix the
-  command with `PATH=/opt/homebrew/bin:/usr/local/bin:$PATH`.
+  session may also lack Homebrew and Docker Desktop on `PATH`. In an SSH
+  shell on the Mac, run `export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH`
+  before using the separately printed local join command if needed.
 - **Driving a runner directly over SSH.** `ssh user@host propr runner run --transport stdio`
   speaks the runner protocol on the SSH session's stdin and stdout. ProPR's
   live acceptance suite (`test/remoteRunner.live.test.ts`) uses this to test

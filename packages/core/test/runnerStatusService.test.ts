@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
 import knex, { type Knex } from 'knex';
 import { parseAgentRunnerDefinitions, parsePluginManifest, type AgentRunnerDefinition, type PluginManifest, type RunnerUpdatePayload } from '@propr/shared';
 import { up as runnersMigration } from '../src/db/migrations/20261207000000_create_runners.js';
@@ -338,8 +342,119 @@ test('an admin-added ephemeral runner is defined with a kind the runtime registr
 test('join instructions carry the token in the command and in the SSH form', () => {
     const join = runnerJoinInstructions('prre_x.secret', '2026-12-13T13:00:00.000Z', 'https://propr.example.com', 'ops@build-1');
     assert.equal(join.command, "propr runner join 'https://propr.example.com' --token 'prre_x.secret' --no-connect && propr runner install");
-    assert.equal(join.sshCommand, `ssh ops@build-1 'PROPR_RUNNER_TOKEN='\\''prre_x.secret'\\'' propr runner join '\\''https://propr.example.com'\\'' --no-connect && propr runner install'`);
+    assert.match(join.sshCommand, /^ssh ops@build-1 '\/bin\/sh -c /);
     assert.match(runnerJoinInstructions('t', 'e', 'https://x', 'bad target; rm').sshCommand, /^ssh <user@host> /, 'an unsafe target is not interpolated');
+    assert.match(runnerJoinInstructions('t', 'e', 'https://x', '-V').sshCommand, /^ssh <user@host> /, 'an SSH option is not a host');
+});
+
+const runnerHelpFixture = [
+    'if [ "$3" = --help ]; then',
+    '    [ -z "${PROPR_RUNNER_TOKEN-}" ] || exit 9',
+    '    case "$2" in join) runner_option=--no-connect;; install) runner_option=--system;; *) exit 8;; esac',
+    '    printf "Usage: propr runner %s [options]\\n\\nOptions:\\n  %s  description\\n" "$2" "$runner_option"',
+    '    exit 0',
+    'fi',
+].join('\n');
+
+test('printed SSH join works with a non-interactive PATH and never consumes a token on preflight failure', { skip: process.platform === 'win32' }, t => {
+    const root = mkdtempSync(joinPath(tmpdir(), 'propr-runner-ssh-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const home = joinPath(root, 'account with spaces');
+    const system = joinPath(root, 'system');
+    const local = joinPath(home, '.local', 'bin');
+    mkdirSync(system);
+    mkdirSync(local, { recursive: true });
+
+    // Execute the generated command via a substitute for ssh, not a network connection.
+    writeFileSync(joinPath(system, 'ssh'), '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = ops@build-1 ] || exit 99\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    const token = "fixture'; $not_expanded";
+    const url = "https://propr.example.com/a'b?x=$not_expanded";
+    const { sshCommand } = runnerJoinInstructions(token, 'unused', url, 'ops@build-1');
+    const execute = () => spawnSync('/bin/sh', ['-c', sshCommand], { encoding: 'utf8', env: { HOME: home, PATH: system } });
+    const missing = execute();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /non-interactive SSH PATH.*nvm/);
+    assert.doesNotMatch(missing.stderr, /fixture/);
+
+    writeFileSync(joinPath(system, 'propr'), '#!/bin/sh\nprintf "unsupported runner\\n" >&2\nexit 2\n', { mode: 0o700 });
+    const obsolete = execute();
+    assert.equal(obsolete.status, 1);
+    assert.match(obsolete.stderr, /Update propr-cli/);
+    assert.doesNotMatch(obsolete.stderr, /fixture|unsupported runner/);
+
+    writeFileSync(joinPath(local, 'propr'), [
+        '#!/bin/sh',
+        runnerHelpFixture,
+        'case "$2" in',
+        'join) [ "$#" = 4 ] && [ "$4" = --no-connect ] || exit 5; printf "join url=%s env=%s\\n" "$3" "$PROPR_RUNNER_TOKEN";;',
+        'install) [ "$#" = 2 ] && [ -z "${PROPR_RUNNER_TOKEN-}" ] || exit 6; printf "installed\\n";;',
+        'esac',
+    ].join('\n'), { mode: 0o700 });
+    const installed = execute();
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.equal(installed.stdout, `join url=${url} env=${token}\ninstalled\n`);
+});
+
+test('printed SSH join falls back to the original PATH when the personal CLI is stale', { skip: process.platform === 'win32' }, t => {
+    const root = mkdtempSync(joinPath(tmpdir(), 'propr-runner-ssh-fallback-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const home = joinPath(root, 'account with spaces');
+    const system = joinPath(root, 'system with spaces');
+    const local = joinPath(home, '.local', 'bin');
+    mkdirSync(system);
+    mkdirSync(local, { recursive: true });
+    writeFileSync(joinPath(system, 'ssh'), '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = ops@build-1 ] || exit 99\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    writeFileSync(joinPath(system, 'propr'), [
+        '#!/bin/sh',
+        '[ "$1" = runner ] && [ "$(command -v node)" = "$FIXTURE_NODE" ] || exit 7',
+        runnerHelpFixture,
+        'case "$2" in',
+        'join) [ "$#" = 4 ] && [ "$4" = --no-connect ] && [ "$PROPR_RUNNER_TOKEN" = "$FIXTURE_TOKEN" ] || exit 5; printf "system joined\\n";;',
+        'install) [ "$#" = 2 ] && [ -z "${PROPR_RUNNER_TOKEN-}" ] || exit 6; printf "system installed\\n";;',
+        '*) exit 8;;',
+        'esac',
+    ].join('\n'), { mode: 0o700 });
+    const node = joinPath(system, 'node');
+    writeFileSync(node, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    writeFileSync(joinPath(local, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    const token = "fixture'; $not_expanded";
+    const { sshCommand } = runnerJoinInstructions(token, 'unused', 'https://propr.example.com', 'ops@build-1');
+    const execute = () => spawnSync('/bin/sh', ['-c', sshCommand], {
+        encoding: 'utf8',
+        env: { HOME: home, PATH: system, FIXTURE_NODE: node, FIXTURE_TOKEN: token, PROPR_RUNNER_TOKEN: 'stale-env-token' },
+    });
+    const joinOnly = [
+        'if [ "$2" = join ]; then',
+        '    printf "Usage: propr runner join [options] [instance-url]\\n\\nOptions:\\n  --no-connect       Do not connect\\n"',
+        'else printf "Usage: propr runner [options] [command]\\n\\nCommands:\\n  join [options] [instance-url]\\n  help [command]\\n"; fi',
+    ].join('\n');
+    const staleCases = {
+        // Commander exits 0 and prints generic help for an unknown subcommand.
+        'no runner command': 'printf "Usage: propr [options]\\n\\nOptions:\\n  --system  An unrelated top-level option\\n"',
+        'join only': joinOnly,
+        'similar but incompatible flag': 'printf "Usage: propr runner %s [options]\\n\\nOptions:\\n  --no-connect-later  Different option\\n" "$2"',
+        'help errors after printing the expected text': 'printf "Usage: propr runner join [options]\\n\\nOptions:\\n  --no-connect  Do not connect\\n"; exit 2',
+    };
+    function writeStale(help: string): void {
+        writeFileSync(joinPath(local, 'propr'), [
+            '#!/bin/sh', 'if [ "$3" = --help ]; then', '[ -z "${PROPR_RUNNER_TOKEN-}" ] || exit 9', help,
+            'exit 0; fi', 'printf "personal CLI unexpectedly invoked\\n"; exit 2',
+        ].join('\n'), { mode: 0o700 });
+    }
+    for (const [description, help] of Object.entries(staleCases)) {
+        writeStale(help);
+        const installed = execute();
+        assert.equal(installed.status, 0, `${description}: ${installed.stderr}`);
+        assert.equal(installed.stdout, 'system joined\nsystem installed\n', description);
+        assert.doesNotMatch(installed.stderr, /fixture|stale-env-token|personal CLI/);
+    }
+    rmSync(joinPath(system, 'propr'));
+    writeStale(joinOnly);
+    const incompatible = execute();
+    assert.equal(incompatible.status, 1);
+    assert.equal(incompatible.stdout, '', 'do not attempt join or disclose probe help if install is unavailable');
+    assert.match(incompatible.stderr, /Update propr-cli/);
+    assert.doesNotMatch(incompatible.stderr, /fixture|stale-env-token|--no-connect/);
 });
 
 test('load samples are aggregated per runner and published at most once per throttle window', async () => {
