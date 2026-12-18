@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { open } from "node:fs/promises";
 import { addAbortSignal, type Readable } from "node:stream";
 
@@ -45,24 +45,36 @@ function formatToken(bytes: Buffer, flag: TokenFlag): string {
   return token;
 }
 
+function isPrivateTokenFile(stat: Stats): boolean {
+  if (!stat.isFile()) return false;
+  // Permissions alone do not prove ownership for a privileged POSIX CLI.
+  return process.platform === "win32" || (stat.uid === process.geteuid?.() && (stat.mode & 0o077) === 0);
+}
+
+async function readPrivateTokenFile(source: string, buffer: Buffer): Promise<number> {
+  // Opening nonblocking avoids waiting on a FIFO where the platform supports it.
+  const file = await open(source, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    // A symlink does not change the opened target being checked and read.
+    if (!isPrivateTokenFile(await file.stat())) throw new Error();
+    let count = 0;
+    while (count < buffer.length) {
+      const { bytesRead } = await file.read(buffer, count, buffer.length - count, null);
+      if (!bytesRead) break;
+      count += bytesRead;
+    }
+    return count;
+  } finally {
+    await file.close();
+  }
+}
+
 async function tokenFile(input: TokenInput): Promise<string> {
   const buffer = Buffer.alloc(MAX_TOKEN_BYTES + 1);
   try {
-    let count = 0;
+    let count: number;
     try {
-      // Opening nonblocking avoids waiting on a FIFO where the platform supports it.
-      const file = await open(input.source, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-      try {
-        const stat = await file.stat();
-        if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o077) !== 0)) throw new Error();
-        while (count < buffer.length) {
-          const { bytesRead } = await file.read(buffer, count, buffer.length - count, null);
-          if (!bytesRead) break;
-          count += bytesRead;
-        }
-      } finally {
-        await file.close();
-      }
+      count = await readPrivateTokenFile(input.source, buffer);
     } catch {
       // Raw fs errors contain the source path, which can itself contain a secret.
       throw new Error("Could not read the token for " + input.flag + ". Use a readable regular file private to your account (chmod 600 on Unix).");

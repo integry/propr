@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -63,4 +63,26 @@ test("unreadable paths, directories and shared files are not treated as token so
     await chmod(file, 0o644);
     await assert.rejects(resolveFlyRuntimeTokenFiles({ agentFlyTokenFile: file }), /chmod 600/);
   }
+});
+
+test("a private POSIX token file must be owned by the CLI's effective user, including through a symlink", {
+  skip: process.platform === "win32" || typeof process.geteuid !== "function",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "propr-fly-token-owner-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "synthetic-token");
+  const link = join(dir, "token-link");
+  await writeFile(file, "fixture-owner-only\n", { mode: 0o600 });
+  await symlink(file, link);
+  const { uid } = await stat(file);
+  const effective = t.mock.method(process, "geteuid", () => uid);
+  for (const source of [file, link]) {
+    assert.deepEqual(await resolveFlyRuntimeTokenFiles({ spritesTokenFile: source }), { PROPR_SPRITES_TOKEN: "fixture-owner-only" });
+  }
+  effective.mock.mockImplementation(() => uid + 1);
+  for (const source of [file, link]) {
+    await assert.rejects(resolveFlyRuntimeTokenFiles({ spritesTokenFile: source }), /readable regular file private to your account/);
+  }
+  assert.deepEqual(await resolveFlyRuntimeTokenFiles({ spritesTokenFile: "-" }, Readable.from(["fixture-pipe"])),
+    { PROPR_SPRITES_TOKEN: "fixture-pipe" });
 });

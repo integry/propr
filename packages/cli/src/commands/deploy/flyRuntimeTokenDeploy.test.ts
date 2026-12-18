@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -53,4 +53,19 @@ test("the deploy reads private token files, overrides stack values, and uploads 
   assert.deepEqual(calls.map(call => call.key), ["GET ", "GET /secrets"]);
   assert.doesNotMatch(readFileSync(join(out, "propr-machine.json"), "utf8"), /never-print/);
   assert.doesNotMatch(lines.join("\n"), /never-print|private-sprites|private-agent/);
+});
+
+test("the deploy rejects a differently owned POSIX token file before contacting the backend", {
+  skip: process.platform === "win32" || typeof process.geteuid !== "function",
+}, async (t) => {
+  const dir = mkdtempSync(join(os.tmpdir(), "propr-fly-token-owner-deploy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "synthetic-token");
+  writeFileSync(tokenFile, "fixture-owner-only\n", { mode: 0o600 });
+  const { uid } = statSync(tokenFile);
+  t.mock.method(process, "geteuid", () => uid + 1);
+  const backend = t.mock.method(globalThis, "fetch", async () => assert.fail("backend contacted for an unowned file"));
+  await assert.rejects(runDeployFly({ app: "fixture-app", backend: "api", token: "fixture-control-plane", spritesTokenFile: tokenFile }),
+    /readable regular file private to your account/);
+  assert.equal(backend.mock.callCount(), 0);
 });
