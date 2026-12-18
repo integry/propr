@@ -291,17 +291,13 @@ export async function handleMergeWithAgent(options: {
         // A final fork rejection can be stricter than the dry-run preflight (for example,
         // when this merge introduces workflow commits). Preserve this exact HEAD and adopt
         // it into a ProPR-owned continuation rather than rerunning conflict resolution.
-        push: async ({ worktreePath, headSha }) => {
-            if (expectedHeadSha) {
-                await options.manualDot?.verifyBeforePush();
-                return publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha);
-            }
-            return publication.push(worktreePath, undefined, {
+        push: ({ worktreePath, headSha }) => expectedHeadSha
+            ? publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha, options.manualDot?.verifyBeforePush)
+            : publication.push(worktreePath, undefined, {
                 // Rebasing replays individual commits and can drop the merge commit.
                 rebaseOnNonFastForward: false,
                 salvage: { taskId, onEvent: recordPushSalvageEvent(stateManager, taskId, correlatedLogger) },
-            });
-        },
+            }),
     });
 
     if (outcome.status === 'unresolved') {
