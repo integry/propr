@@ -10,12 +10,12 @@ function holdFreshCheck() {
   const pending = new Promise<void>(resolve => { complete = resolve; });
   return {
     respond: () => { requests += 1; return pending; },
-    async verify(setup: Locator) {
-      const check = setup.getByRole('button', { name: 'Check again' });
+    async verify(scope: Locator, setup: Locator) {
+      const check = scope.getByRole('button', { name: 'Refresh status' });
       await check.focus();
       await check.press('Enter');
       try {
-        await expect(setup).toContainText('Checking setup…');
+        await expect(setup).toContainText('Checking…');
         await expect(check).toBeFocused();
         await expect(check).toHaveAttribute('aria-disabled', 'true');
         await check.press('Enter');
@@ -75,11 +75,11 @@ for (const width of [1440, 320]) {
       await expect(added.getByRole('table')).toHaveCount(0);
       const setup = added.locator('details').filter({ hasText: 'Dot worker setup' });
       await expect(setup).not.toHaveAttribute('open', '');
-      await expect(setup).toContainText('0 of 3 verified');
+      await expect(setup).toContainText('Not checked');
       await setup.locator('summary').focus();
       await page.keyboard.press('Enter');
-      await expect(setup.getByText('Could not verify', { exact: true })).toHaveCount(3);
-      await expect(setup.getByRole('button', { name: 'Check again' })).toHaveCount(0);
+      await expect(setup.getByText('Unverified', { exact: true })).toHaveCount(3);
+      await expect(added.getByRole('button', { name: 'Refresh status' })).toHaveCount(0);
       await page.keyboard.press('Enter');
       await expect(added.getByText('Subagent defaults', { exact: true })).toBeVisible();
       await expect(added.getByRole('combobox', { name: 'Subagent reasoning effort' })).toHaveValue('');
@@ -126,18 +126,19 @@ for (const width of [1440, 320]) {
       const editor = page.getByRole('dialog', { name: 'Edit agent' });
       const editSetup = editor.locator('details').filter({ hasText: 'Dot worker setup' });
       if (mobile) {
-        await expect(editSetup).toContainText('0 of 3 verified');
+        await expect(editSetup).toContainText('Not checked');
         expect(healthRequests).toBe(0);
         await editSetup.locator('summary').tap();
-        await expect(editSetup.getByText('Could not verify', { exact: true })).toHaveCount(3);
+        await expect(editSetup.getByText('Unverified', { exact: true })).toHaveCount(3);
       } else {
-        await expect(editSetup).toContainText('2 of 3 verified. Next: start the external worker loop.');
+        await expect(editSetup).toContainText('Setup complete');
         await editSetup.locator('summary').click();
-        await expect(editSetup.getByText('Not seen yet', { exact: true })).toBeVisible();
+        await expect(editSetup.getByText('No recent activity', { exact: true })).toBeVisible();
       }
-      await freshCheck.verify(editSetup);
-      await expect(editSetup).toContainText('3 of 3 verified');
-      await expect(editSetup.getByText('Verified', { exact: true })).toHaveCount(3);
+      await freshCheck.verify(editor, editSetup);
+      await expect(editSetup).toContainText('Setup complete');
+      await expect(editSetup.getByText('Verified', { exact: true })).toHaveCount(2);
+      await expect(editSetup.getByText('Recent activity', { exact: true })).toBeVisible();
       await expect(editSetup.getByRole('link', { name: 'Dot worker setup guide' })).toBeVisible();
       await capture(page, editor, `dot-setup-checklist-${width}`);
       await editSetup.locator('summary').click();
@@ -181,11 +182,11 @@ for (const legacyHealth of [false, true]) {
     const setup = workspace.locator('details').filter({ hasText: 'Dot worker setup' });
     await setup.locator('summary').click();
     await expect(workspace.getByText(/Enable this instance’s MCP endpoint over HTTPS/)).toBeVisible();
-    await expect(workspace.getByText(/Register a trusted Dot worker/)).toBeVisible();
+    await expect(workspace.getByText(/Register a worker/)).toBeVisible();
     await expect(workspace.getByText('/api/mcp', { exact: true })).toBeVisible();
     await expect(workspace.getByRole('link', { name: 'Dot worker setup guide' })).toHaveAttribute('href', 'https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once');
     await expect(workspace.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
-    await freshCheck.verify(setup);
+    await freshCheck.verify(workspace, setup);
     await expect(workspace.getByText('Configured', { exact: true })).toBeVisible();
     await expect(workspace.getByText('Configured', { exact: true })).toHaveAttribute('title', /checks the connection when a task is claimed/);
     await expect(workspace.getByText('Connected', { exact: true })).toHaveCount(0);

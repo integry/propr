@@ -4,6 +4,7 @@ import AgentHealthFeedback from './AgentHealthFeedback';
 import { AgentHealthAction, AgentHealthNotice } from './AgentHealthNotice';
 import { DotPendingWork } from './DotPendingWork';
 import { DotSetupGuide } from './DotSetupGuide';
+import { DotStatusRefresh } from './DotStatusRefresh';
 import type { AgentHealthState } from './useAgentHealth';
 
 interface ModelAction { label: string; run: () => void; icon: LucideIcon }
@@ -21,8 +22,9 @@ function DotCardHealth({ agent, health, onLogin, onRecheck, readOnly }: CardHeal
   return (
     <>
       <div className="mt-2 min-w-0 space-y-1">
-        <DotSetupGuide health={health} onRecheck={onRecheck} readOnly={readOnly} />
-        {!readOnly && <DotPendingWork health={health} onRecheck={onRecheck} />}
+        <DotSetupGuide health={health} />
+        {!readOnly && <DotPendingWork health={health} />}
+        <DotStatusRefresh checking={health?.status === 'checking'} onRefresh={onRecheck} readOnly={readOnly} includesPendingWork={!readOnly} />
       </div>
       {health?.status === 'error' && health.errorCode !== 'runtime_unavailable' &&
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} readOnly={readOnly} />}

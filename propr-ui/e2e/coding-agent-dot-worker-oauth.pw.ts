@@ -10,10 +10,11 @@ const dot: AgentConfig = {
   supportedModels: [primary], defaultModel: primary,
 };
 
-for (const width of [1440, 320]) {
-  test.describe(`Dot worker OAuth at ${width}px`, () => {
-    test.use({ hasTouch: width === 320 });
-    test('open-chat checks are separate from OAuth, and the URL is keyboard-copyable', async ({ page }) => {
+for (const width of [1440, 690, 390, 320]) {
+  test.describe(`Dot worker status at ${width}px`, () => {
+    test.use({ hasTouch: width < 768 });
+    test('separates setup, work checks and queue; copy and refresh stay keyboard accessible', async ({ page }) => {
+      const narrow = width < 768;
       await page.setViewportSize({ width, height: 900 });
       await page.addInitScript(() => {
         Object.defineProperty(navigator, 'clipboard', { value: {
@@ -21,33 +22,44 @@ for (const width of [1440, 320]) {
         } });
       });
       const healthRequests: string[] = [];
+      const lastOAuthPollAt = new Date(Date.now() - 12 * 60_000).toISOString();
+      let releaseRefresh: () => void = () => undefined;
+      const awaitedRefresh = new Promise<void>(resolve => { releaseRefresh = resolve; });
       await mockConfiguration(page, [dot], (route, { pathname, searchParams }) => {
         if (pathname !== `/api/agents/${dot.id}/health`) return;
         const fresh = searchParams.get('fresh') === 'true';
         healthRequests.push(fresh ? 'fresh' : 'ordinary');
-        return route.fulfill({ json: {
+        const fulfill = () => route.fulfill({ json: {
           agentId: dot.id, status: 'ready', dotSetupStatus: 'configured',
           dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: 'verified' },
-          dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: fresh ? 'recent' : 'not_seen' },
+          dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: fresh ? 'recent' : 'not_seen',
+            lastOAuthPollAt: fresh ? undefined : lastOAuthPollAt },
+          ...(fresh && { dotPendingWork: { status: 'checked', hasMore: false, entries: [] } }),
         } satisfies AgentHealthResult });
+        return fresh ? awaitedRefresh.then(fulfill) : fulfill();
       });
       await page.goto('/ai-agents');
-      if (width === 320) await page.getByRole('button', { name: 'Configuration', exact: true }).tap();
-      const disclosures = width === 320 ? page.locator('details:visible')
-        : page.getByTestId('ai-agents-configuration-pane').locator('details');
+      if (narrow) await page.getByRole('button', { name: 'Configuration', exact: true }).tap();
+      const disclosures = page.locator('details:visible');
       const setup = disclosures.filter({ hasText: 'Dot worker setup' });
-      await expect(setup).toContainText('2 of 3 verified. Next: check for work in an open chat.');
-      const summary = setup.locator('summary');
-      if (width === 320) await summary.tap();
+      const pending = disclosures.filter({ hasText: 'Pending work' });
+      const setupSummary = setup.locator('summary');
+      await expect(setupSummary.getByText('Setup complete')).toBeVisible();
+      const stamp = setupSummary.locator('time');
+      await expect(stamp).toHaveText('Last checked 12m ago');
+      await expect(stamp).toHaveAttribute('datetime', lastOAuthPollAt);
+      await expect(stamp).toHaveAttribute('title', /Last checked for work: .+local time/);
+      if (narrow) await setupSummary.tap();
       else {
-        await summary.focus();
+        await setupSummary.focus();
         await page.keyboard.press('Enter');
       }
       await expect(setup.getByText('Authorized', { exact: true })).toBeVisible();
-      await expect(setup.getByText('Not seen yet', { exact: true })).toBeVisible();
+      await expect(setup.getByRole('list', { name: 'Activity' }).getByText('No recent activity', { exact: true })).toBeVisible();
+      await expect(setup.locator('time')).toHaveCount(1);
 
       const copy = setup.getByRole('button', { name: 'Copy Dot MCP URL' });
-      if (width === 320) await copy.focus();
+      if (narrow) await copy.focus();
       else await page.keyboard.press('Tab');
       await expect(copy).toBeFocused();
       await page.keyboard.press('Enter');
@@ -56,12 +68,36 @@ for (const width of [1440, 320]) {
       await expect(page.locator('html')).toHaveAttribute('data-fixture-clipboard', endpoint);
       const geometry = await setup.evaluate(node => ({ content: node.scrollWidth, visible: node.clientWidth }));
       expect(geometry.content).toBeLessThanOrEqual(geometry.visible + 1);
-      await capture(page, setup, `dot-worker-oauth-${width}`);
+      const codeBox = (await setup.getByText(endpoint, { exact: true }).boundingBox())!;
+      const copyBox = (await copy.boundingBox())!;
+      if (width >= 390) {
+        expect(copyBox.x).toBeGreaterThanOrEqual(codeBox.x + codeBox.width);
+        expect(copyBox.y).toBeLessThan(codeBox.y + codeBox.height);
+      }
+      await expect(page.getByRole('button', { name: 'Refresh status' })).toHaveCount(1);
+      await expect(pending.getByText('Not checked')).toBeVisible();
+      const refresh = page.getByRole('button', { name: 'Refresh status' });
+      const card = setup.locator('..');
+      await capture(page, card, `dot-worker-status-${width}`);
 
-      await setup.getByRole('button', { name: 'Check again' }).click();
-      await expect(setup.getByText('OAuth worker seen recently')).toBeVisible();
-      await expect(setup.getByText(/does not prove this chat is still connected/)).toBeVisible();
+      await refresh.focus();
+      await page.keyboard.press('Enter');
+      try {
+        await expect(refresh).toBeFocused();
+        await expect(refresh).toHaveAttribute('aria-disabled', 'true');
+        await expect(pending.getByText('Checking…')).toBeVisible();
+        await page.keyboard.press('Space');
+        expect(healthRequests).toEqual(['ordinary', 'fresh']);
+      } finally {
+        releaseRefresh();
+      }
+      await expect(refresh).not.toHaveAttribute('aria-disabled', 'true');
+      await expect(refresh).toBeFocused();
+      await expect(setup.getByText('Recent activity', { exact: true })).toBeVisible();
+      await expect(setup.getByText(/does not confirm a live connection/)).toBeVisible();
+      await expect(setup.locator('time')).toHaveCount(0);
       await expect(setup.getByText('Connected', { exact: true })).toHaveCount(0);
+      await expect(pending.getByText('No pending work')).toBeVisible();
       expect(healthRequests).toEqual(['ordinary', 'fresh']);
     });
   });

@@ -44,7 +44,8 @@ for (const width of [1440, 320]) {
         await summary.focus();
         await page.keyboard.press('Enter');
       }
-      const refresh = pending.getByRole('button', { name: 'Check pending work' });
+      const refresh = page.getByRole('button', { name: 'Refresh status' });
+      await expect(pending.getByRole('button')).toHaveCount(0);
       await expect(refresh).toBeVisible();
       expect(healthChecks).toEqual(['ordinary']);
       if (width === 320) await refresh.tap();
