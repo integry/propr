@@ -4,7 +4,7 @@ import {
     type RemoteRunner, type RemoteRunnerAgentImageStatus, type RemoteRunnerCapacity, type RemoteRunnerEnrolmentResult
 } from '@propr/shared';
 import logger from '../utils/logger.js';
-import { fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
+import { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
 import { INSTANCE_SYSTEM_AUDIT_ACTOR, writeInstanceAudit, type InstanceAuditParty } from '../services/instanceAudit.js';
 import { closeRunnerConnections } from './runnerConnections.js';
 import { requireUsableRunnerHostKey } from './runnerHostKey.js';
@@ -31,6 +31,8 @@ export interface RemoteRunnerServiceDeps {
     closeConnections?: (runnerId: string, reason: string) => Promise<number>;
     /** Release a revoked runner's remaining admission holders; defaults to the Redis admission ledger. */
     releaseHolders?: (runnerId: string) => Promise<number>;
+    /** Fenced holders a revoked runner still charges (see `countRevokedRunnerHolders`); a delete waits for their release. */
+    countHeldHolders?: (runnerId: string) => Promise<number>;
 }
 
 /**
@@ -49,6 +51,7 @@ export class RemoteRunnerService {
     private readonly fenceHolders: (runnerId: string) => Promise<number>;
     private readonly closeConnections: (runnerId: string, reason: string) => Promise<number>;
     private readonly releaseHolders: (runnerId: string) => Promise<number>;
+    private readonly countHeldHolders: (runnerId: string) => Promise<number>;
 
     constructor(deps: RemoteRunnerServiceDeps) {
         this.database = deps.database;
@@ -57,6 +60,7 @@ export class RemoteRunnerService {
         this.fenceHolders = deps.fenceHolders ?? (runnerId => fenceAgentRunnerHolders(runnerId, { enrolled: true }));
         this.closeConnections = deps.closeConnections ?? closeRunnerConnections;
         this.releaseHolders = deps.releaseHolders ?? releaseRevokedRunnerHolders;
+        this.countHeldHolders = deps.countHeldHolders ?? countRevokedRunnerHolders;
     }
 
     private nowIso(): string {
@@ -403,7 +407,8 @@ export class RemoteRunnerService {
      * remove an enrolled identity unfenced. A runner that ever enrolled is
      * revoked (or, if already revoked, fenced again) first, so its connections
      * close and its holders are fenced before the record goes; when fencing
-     * fails the record stays, revoked.
+     * fails, or fenced holders still await `releaseRevokedRunnerRuns`, the
+     * record stays, revoked.
      */
     async deleteRunner(actor: InstanceAuditParty, id: string): Promise<void> {
         const deletedUnenrolled = await this.database.transaction(async trx => {
@@ -420,6 +425,15 @@ export class RemoteRunnerService {
         // Revocation is terminal and moves the runner out of `pending`, so no
         // enrolment can follow it; fencing failure throws and keeps the record.
         await this.revokeRunner(actor, id);
+        // Releasing its fenced slots looks the runner up: deleting it first would strand them for good.
+        let held: number;
+        try { held = await this.countHeldHolders(id); } catch (error) {
+            logger.error({ runnerId: id, error: String(error) }, 'Could not count the run slots of a runner being deleted');
+            throw new RemoteRunnerError('Could not check the runner\'s run slots; it stays revoked, try the delete again', 503, 'RUNNER_RELEASE_FAILED');
+        }
+        if (held > 0) {
+            throw new RemoteRunnerError(`Runner ${id} is revoked but still holds ${held} run slot(s). Once nothing of its runs is left on the machine, run 'propr runner release ${id}', then delete it.`, 409, 'RUNNER_RUNS_HELD');
+        }
         await this.database.transaction(async trx => {
             const row = await this.requireRow(trx, id);
             const removed = await trx('runners').where({ id, state: 'revoked' }).delete();

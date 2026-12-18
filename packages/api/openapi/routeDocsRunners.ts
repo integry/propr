@@ -393,7 +393,8 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       204: { description: 'The runner is deleted.' },
       404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
-      503: { description: 'The runner was revoked, but its admission holders could not be fenced, so it was not deleted; code `RUNNER_FENCE_FAILED`.' },
+      409: { description: 'The runner is revoked but still holds run slots, so it was not deleted; code `RUNNER_RUNS_HELD`. Release them (`POST /api/admin/runners/{runnerId}/release-runs`) once nothing of its runs is left on the machine, then delete it.' },
+      503: { description: 'The runner was revoked, but its admission holders could not be fenced or counted, so it was not deleted; code `RUNNER_FENCE_FAILED` or `RUNNER_RELEASE_FAILED`.' },
     },
   },
   'POST /api/runners/enrol': {

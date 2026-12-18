@@ -15,7 +15,7 @@ import { Redis } from 'ioredis';
 import {
     agentAdmissionKeys, prepareAdmittedAgent, type AdmissionConfig, type AdmissionDocker,
 } from '../packages/core/src/agents/agentRunAdmission.js';
-import { fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../packages/core/src/agents/agentRunAdmissionRunnerFence.js';
+import { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../packages/core/src/agents/agentRunAdmissionRunnerFence.js';
 import { agentAdmissionRunnersKey } from '../packages/core/src/agents/agentRunAdmissionLedger.js';
 
 const required = process.env.PROPR_REQUIRE_REDIS_INTEGRATION === '1';
@@ -136,6 +136,7 @@ test("an operator's release frees a revoked machine's quarantined slots, nested 
         'other', record({ state: 'recovering', runner: 'server', id: 'run-3' }),
         'live', record({ state: 'running', runner: 'server', id: 'run-4' }));
     const woken: string[] = [];
+    assert.equal(await countRevokedRunnerHolders('laptop-machine', { client: redis!, config }), 2);
     const released = await releaseRevokedRunnerHolders('laptop-machine', { client: redis!, config, wake: async alias => { woken.push(alias); } });
     assert.equal(released, 2);
     assert.deepEqual((await holders(config.instance)).map(holder => holder.token).sort(), ['live', 'other']);
@@ -143,6 +144,7 @@ test("an operator's release frees a revoked machine's quarantined slots, nested 
     // Repeating finds nothing; another machine's holders are untouched.
     assert.equal(await releaseRevokedRunnerHolders('laptop-machine', { client: redis!, config, wake: async () => {} }), 0);
     assert.equal(await releaseRevokedRunnerHolders('nobody', { client: redis!, config, wake: async () => {} }), 0);
+    assert.equal(await countRevokedRunnerHolders('laptop-machine', { client: redis!, config }), 0);
     assert.deepEqual((await holders(config.instance)).map(holder => holder.token).sort(), ['live', 'other']);
 });
 

@@ -315,6 +315,10 @@ The command is refused for a runner that is not revoked: an active runner
 confirms its own removals. Do not run it while a run of that machine may still
 be going; it would then no longer count against the run limits.
 
+Deleting the runner waits for this: while a revoked runner still holds slots,
+`propr runner delete` is refused (`RUNNER_RUNS_HELD`) and the runner stays
+revoked, since the release needs its record. Release the slots, then delete it.
+
 ## Upgrade the runner process
 
 Upgrade the instance and its runners together. Keep work drained when switching

@@ -326,7 +326,7 @@ export * from './runners/runnerStatusService.js';
 export * from './runners/runnerEvents.js';
 export * from './runners/runnerDependents.js';
 export { listInstalledPluginManifests } from './runners/providers/runnerProviders.js';
-export { fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from './agents/agentRunAdmissionRunnerFence.js';
+export { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from './agents/agentRunAdmissionRunnerFence.js';
 export { parseRunnerPublicKey, verifyRunnerSignature, type RunnerPublicKey } from './runners/runnerKeys.js';
 export { PLANNER_SYSTEM_PROMPT, GRANULARITY_INSTRUCTIONS, getPlannerPrompt, REFINER_SYSTEM_PROMPT } from './claude/prompts/plannerPrompts.js';
 export type { Plan, PlanItem, RefinementResponse } from './claude/prompts/plannerPrompts.js';

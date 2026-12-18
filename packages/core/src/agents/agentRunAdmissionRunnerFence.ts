@@ -54,6 +54,35 @@ export interface RevokedRunnerReleaseOptions {
 
 interface HolderRecord { state?: string; runner?: string; parent?: string; alias?: string; revokedIdentity?: string }
 
+/** The `recovering` holders pinned to the enrolled machine `runnerId`: what {@link releaseRevokedRunnerHolders} would release. */
+async function revokedRunnerHolders(client: Pick<AdmissionRedis, 'hgetall'>, holders: string, runnersKey: string, runnerId: string) {
+    const machine = `remote:${runnerId}`;
+    const [records, identities] = await Promise.all([client.hgetall(holders), client.hgetall(runnersKey)]);
+    const pinned = (record: HolderRecord) => record.revokedIdentity === machine
+        || (record.runner !== undefined && (identities[record.runner] ?? `remote:${record.runner}`) === machine);
+    return Object.entries(records).flatMap(([token, value]) => {
+        let record: HolderRecord;
+        try { record = JSON.parse(value) as HolderRecord; } catch { return []; }
+        return record.state === 'recovering' && pinned(record) ? [{ token, record }] : [];
+    });
+}
+
+/**
+ * How many fenced holders the revoked enrolled machine `runnerId` still charges:
+ * the slots `releaseRevokedRunnerHolders` would release. Deleting the runner while
+ * any remain would strand them, since the release looks the runner up.
+ */
+export async function countRevokedRunnerHolders(runnerId: string, options: Omit<RevokedRunnerReleaseOptions, 'wake'> = {}): Promise<number> {
+    const config = options.config === undefined ? resolveAgentRunAdmission() : options.config;
+    if (!config) return 0;
+    const ownedClient = options.client ? undefined : createAdmissionClient();
+    const client = options.client ?? ownedClient!;
+    try {
+        const [holders] = agentAdmissionKeys(config.instance);
+        return (await revokedRunnerHolders(client, holders, agentAdmissionRunnersKey(config.instance), runnerId)).length;
+    } finally { ownedClient?.disconnect(); }
+}
+
 /**
  * Release the admission holders still charged to the revoked enrolled machine
  * `runnerId`, on the operator's confirmation that nothing of those runs is left on
@@ -72,16 +101,8 @@ export async function releaseRevokedRunnerHolders(runnerId: string, options: Rev
     const client = options.client ?? ownedClient!;
     const [holders, configKey, , parents] = agentAdmissionKeys(config.instance);
     const runnersKey = agentAdmissionRunnersKey(config.instance);
-    const machine = `remote:${runnerId}`;
     try {
-        const [records, identities] = await Promise.all([client.hgetall(holders), client.hgetall(runnersKey)]);
-        const pinned = (record: HolderRecord) => record.revokedIdentity === machine
-            || (record.runner !== undefined && (identities[record.runner] ?? `remote:${record.runner}`) === machine);
-        const held = Object.entries(records).flatMap(([token, value]) => {
-            let record: HolderRecord;
-            try { record = JSON.parse(value) as HolderRecord; } catch { return []; }
-            return record.state === 'recovering' && pinned(record) ? [{ token, record }] : [];
-        });
+        const held = await revokedRunnerHolders(client, holders, runnersKey, runnerId);
         // Nested executions first: the script refuses a parent while a child remains.
         held.sort((a, b) => Number(Boolean(b.record.parent)) - Number(Boolean(a.record.parent)));
         let released = 0;
