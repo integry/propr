@@ -33,6 +33,7 @@ import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, r
 import { enqueueCommentPluginCommand } from '../plugins/pluginCommandDeliveries.js';
 import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendingCommentDrain.js';
 import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
+import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 
 export interface UltrafixDeps {
     loadIndependent?: () => Promise<boolean>;
@@ -1136,7 +1137,7 @@ async function explainUnsupportedCommand({ owner, repo, prNumber }: RepoContext,
     return { status: 'ignored', reason: 'unsupported_pr_command' };
 }
 
-async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'> & { parsedCommand: ReturnType<typeof parseSlashCommand> },
+async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'> & { parsedCommand: ReturnType<typeof parseSlashCommand>; isForeignOrigin: () => Promise<boolean> },
     skipIfPaused: () => Promise<DeliveryDisposition | null>): Promise<DeliveryDisposition | null> {
     const { parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
     const { owner, repo, prNumber } = gateCheck.repoContext;
@@ -1147,6 +1148,7 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
     // next scan of this PR's entire history. Keep revisions and GitHub's two
     // comment ID namespaces separate; only command-shaped comments allocate keys.
     if (!commandName) return null;
+    if (await opts.isForeignOrigin()) return { status: 'ignored', reason: 'foreign_pr_origin' };
     const key = commandReceiptKey({ owner, repo, prNumber }, eventType, comment);
     if (await redisClient.get(key)) return { status: 'ignored', reason: 'duplicate_delivery' };
     // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
@@ -1246,9 +1248,15 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
+    const isForeignOrigin = async (): Promise<boolean> => {
+        const lookup = await readPrOriginRegistry();
+        if (lookup?.(payload.repository, prNumber) !== 'foreign') return false;
+        correlatedLogger.debug({ repository: repoFullName, pullRequestNumber: prNumber, commentId: comment.id }, 'Ignoring PR comment for a verified foreign origin');
+        return true;
+    };
     const command = await processPrCommand({
         parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId,
-        correlatedLogger, configuredBotUsernames, gateCheck,
+        correlatedLogger, configuredBotUsernames, gateCheck, isForeignOrigin,
     }, skipIfPaused);
     if (command) return command;
 
@@ -1263,6 +1271,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return { status: 'ignored', reason: 'no_comment_trigger' };
     }
 
+    if (await isForeignOrigin()) return { status: 'ignored', reason: 'foreign_pr_origin' };
     const skipped = await skipIfPaused();
     if (skipped) return skipped;
 
