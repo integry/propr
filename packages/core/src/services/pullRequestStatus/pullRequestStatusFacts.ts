@@ -36,8 +36,8 @@ export interface PullRequestStatusPull {
     title?: string | null;
     /** `repo` is null when the fork the pull request came from was deleted. */
     head: { sha: string; ref: string; repo?: { full_name?: string | null } | null };
-    /** The branch the pull request merges into; `sha` is its tip as GitHub last compared it. */
-    base?: { ref?: string; sha?: string };
+    /** The base branch, the tip last compared by GitHub, and the authenticated base repository identity. */
+    base?: { ref?: string; sha?: string; repo?: { id?: number; html_url?: string } | null };
     labels?: Array<{ name?: string | null } | null> | null;
 }
 

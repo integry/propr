@@ -19,7 +19,7 @@ import { pullRequestBodyKey as prKey, PullRequestBodyLockLostError, withPullRequ
 import { decideStatusBodyEdit, recordStatusEdit } from './pullRequestStatusEditPacing.js';
 import { recordPullRequestStatusWrite } from './pullRequestStatusProvenance.js';
 import { observeRateBudget, type RateBudget } from './pullRequestStatusRateBudget.js';
-import { sameStatusSubject } from './pullRequestStatusSubject.js';
+import { PullRequestChangedDuringStatusSyncError, readPull, statusForLatestPull } from './pullRequestStatusSubject.js';
 import { decidePullRequestTitleForSync, recordPendingPullRequestTitleSlot, recordPullRequestTitleSlot } from './pullRequestStatusTitle.js';
 import {
     setPullRequestStatusBaseSyncRunner, setPullRequestStatusCommitSyncRunner, setPullRequestStatusRedisProvider, setPullRequestStatusSyncRunner,
@@ -55,6 +55,8 @@ import {
     type PullRequestStatusPull,
     type PullRequestStatusSources,
 } from './pullRequestStatusFacts.js';
+
+export { PullRequestChangedDuringStatusSyncError };
 
 /** The body lock needs set/eval; the status facts read Ultrafix state with get. */
 type LockRedis = Pick<Redis, 'set' | 'eval' | 'get'>;
@@ -159,11 +161,6 @@ async function findOpenPullRequestsForCommit(repository: string, sha: string): P
 
 // --- Body sync ---
 
-async function readPull(github: PullRequestStatusGitHub, repository: string, prNumber: number): Promise<PullRequestStatusPull> {
-    const [owner, repo] = repository.split('/');
-    return (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: prNumber })).data as PullRequestStatusPull;
-}
-
 /**
  * The status to write, whether a GitHub check read rejected while its facts
  * were read (PullRequestStatusChecks.readFailed), and whether ProPR created the
@@ -178,9 +175,9 @@ async function desiredStatus(
 ): Promise<DesiredStatus> {
     const { repository, prNumber, pull } = target;
     if (pull.state !== 'open' || pull.merged) {
-        await withGitHubCaller('label_sync', () => removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull), true);
-        // Ownership decides only whether a slot left in the title is removed; a title without one is never read for it.
-        const isPropr = hasStatusSlot(pull.title) && await isProprCreatedPullRequest(deps.sources.db, repository, { number: prNumber, head: pull.head });
+        // Do not remove a peer's block or title slot merely because this PR is closed.
+        const hasStatus = hasStatusSlot(pull.title) || extractPullRequestStatusBlock(pull.body) !== null;
+        const isPropr = hasStatus && await isProprCreatedPullRequest(deps.sources.db, repository, { number: prNumber, head: pull.head });
         return { status: null, checksReadFailed: false, isProprPullRequest: isPropr, epic: null, checksAwaitedForMs: null };
     }
     const facts = await loadPullRequestStatusFacts(repository, prNumber, { now: () => deps.now().getTime(), ...deps.sources, github: deps.github }, pull);
@@ -206,44 +203,6 @@ interface SyncOutcome extends Pick<DesiredStatus, 'checksAwaitedForMs'> {
 }
 
 
-/** Times the facts are read again because the pull request changed (sameStatusSubject) while they were read. */
-const MAX_STATUS_READS = 3;
-
-/**
- * The pull request changed on every facts read (sameStatusSubject): the status is
- * left unwritten and the update runs again.
- */
-export class PullRequestChangedDuringStatusSyncError extends Error {
-    constructor() {
-        super('The pull request kept changing while its status was read');
-        this.name = 'PullRequestChangedDuringStatusSyncError';
-    }
-}
-
-/**
- * The status of the pull request and the pull request as GitHub has it after
- * the facts were read. People edit the description without ProPR's body lock,
- * and the facts read takes a while (database, Redis, queue and GitHub checks),
- * so the body read before it may already be stale: the block is applied to
- * the body read after it. A change of state, head, base or mergeability
- * meanwhile reads the facts again. A person can still save, or the base
- * branch move, between this read and the PATCH; GitHub offers no conditional
- * body update, so that window stays.
- */
-async function statusForLatestPull(
-    deps: PullRequestStatusSyncDeps, repository: string, prNumber: number,
-): Promise<DesiredStatus & { pull: PullRequestStatusPull }> {
-    let read = await readPull(deps.github, repository, prNumber);
-    for (let attempt = 1; attempt <= MAX_STATUS_READS; attempt++) {
-        const desired = await desiredStatus(deps, { repository, prNumber, pull: read });
-        const latest = await readPull(deps.github, repository, prNumber);
-        if (sameStatusSubject(read, latest)) return { ...desired, pull: latest };
-        read = latest;
-    }
-    throw new PullRequestChangedDuringStatusSyncError();
-}
-
-
 async function syncPullRequestStatusOnce(
     repository: string, prNumber: number, overrides: Partial<PullRequestStatusSyncDeps>,
 ): Promise<SyncOutcome> {
@@ -252,26 +211,49 @@ async function syncPullRequestStatusOnce(
     const budget = observeRateBudget(await resolved.github());
     const deps: PullRequestStatusSyncDeps = { ...resolved, github: budget.github };
     const { notes, ...outcome } = await syncUnderBodyLock(deps, repository, prNumber, budget.latest);
-    await syncEpicSideOfStatus(deps.github, deps.redis, { repository, prNumber }, notes);
+    if (notes) await syncEpicSideOfStatus(deps.github, deps.redis, { repository, prNumber }, notes);
     return outcome;
 }
 
-async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: string, prNumber: number, budget: () => RateBudget | null): Promise<SyncOutcome & { notes: EpicSyncNotes }> {
+async function prepareStatusEdit(
+    deps: PullRequestStatusSyncDeps, target: { repository: string; prNumber: number }, desired: DesiredStatus & { pull: PullRequestStatusPull },
+) {
+    const { repository, prNumber } = target;
+    const { pull, status } = desired;
+    // An explicitly started manual Ultrafix still has its closed-PR cleanup
+    // unless the authenticated repository and PR prove a foreign origin.
+    if (pull.state !== 'open' || pull.merged) {
+        await withGitHubCaller('label_sync', () => removeLeftoverUltrafixLabel(deps.github, repository, prNumber, pull), true);
+    }
+    const current = pull.body ?? '';
+    const decideTitle = async (titleStatus: PullRequestStatus | null) => await decidePullRequestTitleForSync({
+        repository, prNumber, pull, status: titleStatus, isProprPullRequest: desired.isProprPullRequest, loadSetting: deps.loadTitleStatusSetting, redis: deps.redis,
+    });
+    // Sub-PRs left unread may be working: the published state stays, with its merged count updated (undeterminedEpicUpdate).
+    // Whatever the state, they are read soon: a working epic has no settle that would read them.
+    const { body: next, title } = isUndeterminedPullRequestStatus(status)
+        ? await undeterminedEpicUpdate({ pull, status: status! }, deps.now(), decideTitle)
+        : {
+            // A missing local creation record is not proof that the block is stale.
+            body: desired.isProprPullRequest ? bodyWithStatus(current, status, deps.now(), { repository, prNumber }) : current,
+            title: await decideTitle(status),
+        };
+    const nextBlock = extractPullRequestStatusBlock(next);
+    const written = nextBlock !== null;
+    const unchangedResult = desired.isProprPullRequest && written ? 'unchanged' : 'skipped';
+    return { current, next, title, nextBlock, written, unchangedResult } as const;
+}
+
+async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: string, prNumber: number, budget: () => RateBudget | null): Promise<SyncOutcome & { notes: EpicSyncNotes | null }> {
     return await withPullRequestBodyLock(repository, prNumber, deps.redis, async lease => {
-        const desired = await statusForLatestPull(deps, repository, prNumber);
+        const desired = await statusForLatestPull(prNumber, () => readPull(deps.github, repository, prNumber),
+            pull => desiredStatus(deps, { repository, prNumber, pull }));
+        if (!desired) return {
+            result: 'skipped', awaitingMergeability: false, open: false, baseSha: null,
+            checksReadFailed: false, checksAwaitedForMs: null, titleSettleInMs: null, notes: null,
+        };
         const { status, pull, checksReadFailed } = desired;
-        const current = pull.body ?? '';
-        const decideTitle = async (titleStatus: PullRequestStatus | null) => await decidePullRequestTitleForSync({
-            repository, prNumber, pull, status: titleStatus, isProprPullRequest: desired.isProprPullRequest, loadSetting: deps.loadTitleStatusSetting, redis: deps.redis,
-        });
-        // Sub-PRs left unread may be working: the published state stays, with its merged count updated (undeterminedEpicUpdate).
-        // Whatever the state, they are read soon: a working epic has no settle that would read them.
-        const { body: next, title } = isUndeterminedPullRequestStatus(status)
-            ? await undeterminedEpicUpdate({ pull, status: status! }, deps.now(), decideTitle)
-            : { body: bodyWithStatus(current, status, deps.now(), { repository, prNumber }), title: await decideTitle(status) };
-        const nextBlock = extractPullRequestStatusBlock(next);
-        const written = nextBlock !== null;
-        const unchangedResult = written ? 'unchanged' : 'skipped';
+        const { current, next, title, nextBlock, written, unchangedResult } = await prepareStatusEdit(deps, { repository, prNumber }, desired);
         const { bodyChanged, paceInMs } = await decideStatusBodyEdit(deps.redis, { repository, prNumber }, { current, next, renames: title.title !== null, budget: budget() }, deps.now().getTime());
         const read = {
             awaitingMergeability: status?.state === 'working' && status.detail.activity === 'checking_mergeability',
@@ -307,9 +289,9 @@ async function syncUnderBodyLock(deps: PullRequestStatusSyncDeps, repository: st
 /**
  * Brings the status block of one pull request up to date: writes it on every
  * open ProPR PR, in every repository, and removes it once the PR is closed or
- * merged. There is no setting for it. The title slot (prTitleStatus) changes
- * in the same write. Sends no PATCH when the rendered status and the title
- * are unchanged.
+ * merged. Unowned blocks are left alone, and a verified foreign PR is not
+ * maintained even if it matches a local record. The title slot (prTitleStatus)
+ * changes in the same write. Sends no PATCH when the status and title are unchanged.
  */
 export async function syncPullRequestStatus(
     repository: string, prNumber: number, overrides: Partial<PullRequestStatusSyncDeps> = {},
