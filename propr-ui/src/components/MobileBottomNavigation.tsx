@@ -105,7 +105,6 @@ const getMoreGroups = (user: CurrentUser | null) => ({
     ...(userHasPermission(user, 'instance.manage_agents')
       ? [{ label: 'Coding agents', to: '/ai-agents', icon: Bot }]
       : []),
-    { label: 'Connect an agent', to: '/connect-agent', icon: Plug },
     { label: 'Settings', to: '/settings', icon: Settings },
     ...(canManagePlugins(user)
       ? [{ label: 'Plugins', to: '/plugins', icon: Puzzle }]
@@ -365,6 +364,9 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
             <ListSection title="Configuration">
               {groups.configuration.map(item => <MoreLink key={item.to} item={item} currentPath={morePath} onNavigate={closeForNavigation} />)}
             </ListSection>
+            <ul className="border-t border-slate-100">
+              <MoreLink item={{ label: 'Connect via MCP', to: '/connect-agent', icon: Plug }} currentPath={morePath} onNavigate={closeForNavigation} />
+            </ul>
           </nav>
         </BottomSheet>
       )}

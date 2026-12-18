@@ -19,12 +19,12 @@ export function ConnectAgentPromo({ userId, setup }: { userId: string; setup?: M
         <div className="flex min-w-0 flex-1 items-start gap-3">
           <Plug className="mt-0.5 h-5 w-5 shrink-0 text-primary-700" aria-hidden="true" />
           <div>
-            <h2 id="connect-agent-promo" className="text-sm font-semibold text-slate-900">Drive ProPR from your coding agent</h2>
-            <p className="mt-1 text-sm text-slate-600">Create tasks, check progress, and review pull requests from your CLI or editor.</p>
+            <h2 id="connect-agent-promo" className="text-sm font-semibold text-slate-900">Use ProPR from an MCP client</h2>
+            <p className="mt-1 text-sm text-slate-600">Connect a chat app, CLI, or editor to check progress and use ProPR from there.</p>
           </div>
         </div>
-        <Link to="/connect-agent" className="touch-hit inline-flex items-center gap-1.5 whitespace-nowrap text-sm font-semibold text-primary-700 hover:underline">Connect an agent <ArrowRight className="h-4 w-4" aria-hidden="true" /></Link>
-        <button type="button" className="touch-hit absolute right-3 top-2.5 rounded p-1 text-slate-500 hover:bg-primary-100 hover:text-slate-900" aria-label="Dismiss Connect an agent card" onClick={() => {
+        <Link to="/connect-agent" className="touch-hit inline-flex items-center gap-1.5 whitespace-nowrap text-sm font-semibold text-primary-700 hover:underline">Connect via MCP <ArrowRight className="h-4 w-4" aria-hidden="true" /></Link>
+        <button type="button" className="touch-hit absolute right-3 top-2.5 rounded p-1 text-slate-500 hover:bg-primary-100 hover:text-slate-900" aria-label="Dismiss MCP connection card" onClick={() => {
           setDismissed(true);
           try { window.localStorage.setItem(key, 'true'); }
           catch { /* Dismiss for this visit when storage is unavailable. */ }

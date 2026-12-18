@@ -18,7 +18,7 @@ async function installFixture(page: Page, readSetup: () => McpSetup, admin = fal
       '/api/auth/demo-mode': { demoMode: false },
       '/api/auth/user': {
         id: '1001', login: 'workshop', username: 'workshop', displayName: 'Workshop', email: null, avatarUrl: null,
-        role: admin ? 'admin' : 'member', permissions: admin ? ['instance.manage_settings'] : [], authorizationSource: 'local',
+        role: admin ? 'admin' : 'member', permissions: admin ? ['instance.manage_settings', 'instance.manage_members', 'instance.manage_agents'] : [], authorizationSource: 'local',
       },
       '/api/instance/mcp/setup': readSetup(),
       ...dashboardResponses([], []),
@@ -62,6 +62,51 @@ for (const [name, id] of clients) {
     expect(await panel.ariaSnapshot()).toMatchSnapshot(`${id}.yml`);
   });
 }
+
+test('desktop keeps the MCP connection last and separate from Coding agents', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installFixture(page, () => publicSetup, true);
+  await page.goto('/connect-agent');
+
+  const nav = page.getByRole('navigation').filter({ has: page.getByRole('link', { name: 'Access', exact: true }) });
+  await expect(nav.getByRole('link', { name: /^Coding agents/ })).toHaveAttribute('href', '/ai-agents');
+  await expect(nav.getByRole('link').last()).toHaveText('Connect via MCP');
+  await expect(nav.getByRole('link').last()).toHaveAttribute('href', '/connect-agent');
+  await expect(nav.getByRole('link').last()).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByRole('heading', { name: 'Connect via MCP' })).toBeVisible();
+  await expect(page).toHaveTitle(/Connect via MCP/);
+  const main = page.getByRole('main');
+  await expect(main.getByText('Connect ChatGPT, Codex, or another MCP client', { exact: false })).toBeVisible();
+  await expect(main.getByRole('link', { name: 'Coding agents', exact: true })).toHaveAttribute('href', '/ai-agents');
+  await expect(main.getByText('Review PR #34 and summarize any findings')).toBeVisible();
+  await expect(nav.getByRole('heading')).toHaveCount(0);
+  await capture(page, 'connect-via-mcp-desktop.png');
+});
+
+test('phone menu keeps the member-accessible MCP connection last', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await installFixture(page, () => publicSetup);
+  await page.goto('/');
+
+  await page.getByRole('button', { name: 'More', exact: true }).click();
+  const menu = page.getByRole('navigation', { name: 'More navigation' });
+  await expect(menu.getByRole('link', { name: 'Coding agents', exact: true })).toHaveCount(0);
+  const connect = menu.getByRole('link').last();
+  await expect(connect).toHaveText('Connect via MCP');
+  await connect.scrollIntoViewIfNeeded();
+  await capture(page, 'connect-via-mcp-phone-menu.png');
+  await connect.click();
+  await expect(page).toHaveURL(/\/connect-agent$/);
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Connect via MCP' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('link', { name: 'Coding agents', exact: true })).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Other MCP clients' }).click();
+  const panel = page.getByRole('tabpanel', { name: 'Other MCP clients' });
+  await expect(panel).toContainText(resource);
+  await expect(panel.getByRole('button', { name: 'Copy MCP server URL' })).toBeVisible();
+  expect(await page.getByRole('main').evaluate(main => main.scrollWidth <= main.clientWidth + 1)).toBe(true);
+  await capture(page, 'connect-via-mcp-phone.png');
+});
 
 test('public setup shows app activity and supports copying a snippet', async ({ page, context }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -123,24 +168,24 @@ test('dashboard card disappears after the member connects an app', async ({ page
   await installFixture(page, () => setup);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/');
-  const promo = page.getByRole('region', { name: 'Drive ProPR from your coding agent' });
+  const promo = page.getByRole('region', { name: 'Use ProPR from an MCP client' });
   await expect(promo).toBeVisible();
   await capture(promo, 'mcp-connect-dashboard-card.png');
-  await promo.getByRole('link', { name: 'Connect an agent' }).click();
-  await expect(page.getByRole('heading', { name: 'Connect a coding agent' })).toBeVisible();
+  await promo.getByRole('link', { name: 'Connect via MCP' }).click();
+  await expect(page.getByRole('heading', { name: 'Connect via MCP' })).toBeVisible();
   setup = { ...publicSetup, apps: [{ id: 'grant-1', name: 'Cursor', lastUsedAt: null }] };
   await page.getByRole('navigation').getByRole('link', { name: 'Dashboard', exact: true }).click();
   await expect(promo).toHaveCount(0);
-  await expect(page.getByRole('navigation').getByRole('link', { name: 'Connect an agent' })).toBeVisible();
+  await expect(page.getByRole('navigation').getByRole('link', { name: 'Connect via MCP' })).toBeVisible();
 });
 
 test('dashboard dismissal survives a reload', async ({ page }) => {
   await installFixture(page, () => publicSetup, true);
   await page.goto('/');
-  await page.getByRole('button', { name: 'Dismiss Connect an agent card' }).click();
+  await page.getByRole('button', { name: 'Dismiss MCP connection card' }).click();
   await page.reload();
-  await expect(page.getByRole('navigation').getByRole('link', { name: 'Connect an agent' })).toBeVisible();
-  await expect(page.getByRole('region', { name: 'Drive ProPR from your coding agent' })).toHaveCount(0);
+  await expect(page.getByRole('navigation').getByRole('link', { name: 'Connect via MCP' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Use ProPR from an MCP client' })).toHaveCount(0);
 });
 
 test('hosted tunnel setup uses the ProPR Connect MCP endpoint', async ({ page }) => {

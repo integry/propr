@@ -236,7 +236,7 @@ COPY packages/shared/src/tarArchive.ts ./packages/shared/src/tarArchive.ts
 COPY packages/cli/src/agentRunner.ts ./packages/cli/src/agentRunner.ts
 COPY scripts/agent-entrypoint.sh ./scripts/agent-entrypoint.sh
 COPY scripts/agent-tank-runtime.mjs ./scripts/agent-tank-runtime.mjs
-COPY patches/agent-tank-0.10.0.patch ./patches/agent-tank-0.10.0.patch
+COPY patches/agent-tank-0.11.0.patch ./patches/agent-tank-0.11.0.patch
 COPY scripts/claude-entrypoint.sh ./scripts/claude-entrypoint.sh
 COPY scripts/codex-entrypoint.sh ./scripts/codex-entrypoint.sh
 COPY scripts/antigravity-entrypoint.sh ./scripts/antigravity-entrypoint.sh
