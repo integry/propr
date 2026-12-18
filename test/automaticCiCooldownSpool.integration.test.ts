@@ -320,3 +320,58 @@ withFixture('a later provider quota keeps the exact sealed batch through fresh l
     assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'sealed', comments: [comment(7)] });
     assert.equal((await spool.deferExecution(scope, retry, when + MAX_AUTOMATIC_CI_COOLDOWN_MS)).status, 'closed');
 });
+
+test('BullMQ second quota uses the same durable job ID and does not count a failure attempt', { timeout: 8000 }, async t => {
+    const port = process.env.PROPR_TEST_AUTO_CI_REDIS_PORT;
+    if (!port) {
+        t.skip('An explicitly isolated Redis port is required for the real BullMQ fixture');
+        return;
+    }
+    const { Queue, QueueEvents, Worker, DelayedError } = await import('bullmq');
+    const { delayAutomaticCiJob } = await import('../src/jobs/prAutomaticCiBatch.js');
+    const f = await fixture(t);
+    await f.spool.open(f.scope, f.schedule);
+    await f.spool.append(f.scope, comment(11));
+    await f.wake();
+    const name = `test-auto-ci-${randomUUID()}`;
+    const connection = { host: '127.0.0.1', port: Number(port), maxRetriesPerRequest: null };
+    const queue = new Queue(name, { connection });
+    const events = new QueueEvents(name, { connection });
+    let calls = 0;
+    const queueIds: string[] = [];
+    const worker = new Worker(name, async job => {
+        calls++;
+        queueIds.push(job.id!);
+        const lease = { ...f.primary, lockToken: `test-worker-attempt-${calls}` };
+        await f.acquire(lease);
+        assert.equal(job.attemptsMade, 0);
+        if (calls === 1) {
+            const claim = await f.spool.claim(f.scope, lease);
+            if (claim.status !== 'claimed') throw new Error('Expected initial owner');
+            await f.spool.seal(f.scope, lease, claim);
+            const then = Date.now() + 1_100;
+            assert.equal((await f.spool.deferExecution(f.scope, lease, then)).status, 'deferred');
+            // Exact BullMQ token is available on the active job, not inferred.
+            try {
+                await delayAutomaticCiJob(job, then);
+            } catch (error) {
+                assert.ok(error instanceof DelayedError);
+                throw error;
+            }
+        }
+        assert.deepEqual(await f.spool.readHandoff(f.scope, lease), { status: 'sealed', comments: [comment(11)] });
+        await f.spool.settleHandoff(f.scope, lease);
+        return 'settled';
+    }, { connection });
+    t.after(async () => {
+        await worker.close();
+        await events.close();
+        await queue.obliterate({ force: true });
+        await queue.close();
+    });
+    await events.waitUntilReady();
+    const job = await queue.add('fixture', { ...f.scope }, { jobId: f.primary.jobId, attempts: 2 });
+    assert.equal(await job.waitUntilFinished(events, 5_000), 'settled');
+    assert.deepEqual(queueIds, [f.primary.jobId, f.primary.jobId]);
+    assert.equal((await queue.getJobCounts('completed')).completed, 1);
+});

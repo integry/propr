@@ -95,7 +95,7 @@ export async function validateAndFilterComments(
             continue;
         }
 
-        if (comment.automaticCiReport && (!currentComment.updated_at
+        if (comment.automaticCiExact && (!comment.automaticCiReport || !currentComment.updated_at
             || currentComment.body !== comment.body
             || createHash('sha256').update(JSON.stringify([currentComment.updated_at, currentComment.body])).digest('hex') !== comment.automaticCiReport.revision)) {
             continue; // An edit after exact proof is a different request, never import its new text here.

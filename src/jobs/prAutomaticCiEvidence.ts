@@ -1,6 +1,6 @@
 import {
     extractLlmFromKeywords, getBotUsername, getFollowupKeywords, parseSlashCommand,
-    rereadAutomaticCiReport, resolveAutomaticCiHead,
+    readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead,
     type AutomaticCiEvidenceClient, type AutomaticCiReport, type AutomaticCiSpoolComment, type AutomaticCiSpoolScope,
 } from '@propr/core';
 import type { VerifiedAutomaticCiOverlay } from './prAutomaticCiBatch.js';
@@ -22,33 +22,24 @@ export function parseStoredAutomaticCiReport(scope: AutomaticCiSpoolScope, row: 
     }
 }
 
-type LiveHead = { headSha: string; branch: string };
-
 export function createAutomaticCiVerifier(github: AutomaticCiEvidenceClient, expectedHeadSha: string) {
-    // All reports in this cohort are for one known PR. Do not fetch a PR
-    // snapshot for each row merely to reject reports pinned to its old head.
-    let checked: Promise<LiveHead | undefined> | undefined;
-    const liveHead = (scope: AutomaticCiSpoolScope) => checked ??= (async () => {
-        const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
-            owner: scope.repoOwner, repo: scope.repoName, pull_number: scope.pullRequestNumber,
-        });
-        const pr = data as { number?: number; state?: string; base?: { repo?: { full_name?: string } }; head?: { sha?: string; ref?: string } } | undefined;
-        if (pr?.state !== 'open' || pr.number !== scope.pullRequestNumber
-            || pr.base?.repo?.full_name?.toLowerCase() !== `${scope.repoOwner}/${scope.repoName}`.toLowerCase()
-            || !pr.head?.ref || !pr.head.sha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pr.head.sha)) return;
-        return { headSha: pr.head.sha, branch: pr.head.ref };
-    })().catch(() => undefined);
+    // All reports in this cohort are for the same PR; one authenticated
+    // snapshot rejects every report pinned to an earlier head.
+    let checked: ReturnType<typeof readAutomaticCiOpenPRHead> | undefined;
+    const liveHead = (scope: AutomaticCiSpoolScope) => checked ??= readAutomaticCiOpenPRHead({
+        owner: scope.repoOwner, repo: scope.repoName, prNumber: scope.pullRequestNumber,
+    }, github);
 
     async function verify(
         scope: AutomaticCiSpoolScope, evidence: AutomaticCiReport, isOverlay: boolean,
     ): Promise<VerifiedAutomaticCiOverlay> {
         const snapshot = await liveHead(scope);
         if (!snapshot) return { status: 'unverified' };
-        if (snapshot.branch !== scope.branchName || snapshot.headSha !== expectedHeadSha
+        if (snapshot.headRef !== scope.branchName || snapshot.headSha !== expectedHeadSha
             || evidence.origin === 'propr-app' && snapshot.headSha !== evidence.headSha) return { status: 'stale' };
         const bot = getBotUsername();
         const keywords = getFollowupKeywords();
-        const live = await rereadAutomaticCiReport(evidence.scope, evidence.commentId, github, new Set(bot ? [bot] : []),
+        const live = await rereadAutomaticCiReport(evidence.scope, evidence.commentId, github, new Set(bot ? [bot, 'propr-dev[bot]'] : ['propr-dev[bot]']),
             body => ({ hasExplicitCommand: Boolean(parseSlashCommand(body)), hasExplicitModel: Boolean(extractLlmFromKeywords(body, keywords)) }));
         if (!live) return { status: 'unverified' };
         if (live.evidence.revision !== evidence.revision || live.evidence.authorId !== evidence.authorId) return { status: 'stale' };
@@ -58,8 +49,8 @@ export function createAutomaticCiVerifier(github: AutomaticCiEvidenceClient, exp
         return {
             status: 'current', headSha: head.headSha,
             comment: {
-                id: evidence.commentId, author: live.evidence.origin === 'github-actions' ? 'github-actions[bot]' : bot!,
-                type: 'issue', body: live.body, automaticCiReport: live.evidence,
+                id: evidence.commentId, author: live.author,
+                type: 'issue', body: live.body, automaticCiReport: live.evidence, automaticCiExact: true,
                 ...(isOverlay ? { automaticCiOverlay: true as const } : {}),
             },
         };

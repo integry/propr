@@ -249,6 +249,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 export interface UnprocessedComment {
     /** Compact authenticated source evidence; not execution authority. */
     automaticCiReport?: AutomaticCiReport;
+    /** A verified live batch revision which normal validation must not replace after an edit. */
+    automaticCiExact?: true;
     /** Handoff receipt only. Never return this live overlay to the generic pending queue. */
     automaticCiOverlay?: true;
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */
