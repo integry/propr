@@ -49,9 +49,15 @@ test('the install review of a runner provider plugin says it starts billable mac
   await installFixture(page, state);
   await page.goto('/plugins/example-pack');
   const install = step(page, 'Install');
-  await expect(install.getByRole('list', { name: 'What it adds' })).toContainText('Adds the runner type Example VM: starts billable machines that each run several tasks on its service, which receive repository and agent credentials');
+  // The essential consent warning is visible without opening the supplementary details.
   const permission = install.getByRole('list', { name: 'Permissions' }).getByRole('listitem').filter({ hasText: 'runners.provision' });
+  await expect(permission).toBeVisible();
   await expect(permission).toContainText('billable machines');
   await expect(permission).toContainText('will receive repository and agent credentials');
-  await capture(page, 'plugins-runner-provider-install-review-desktop', install.getByText('What it adds'));
+  const contributionSummary = install.getByText('What it adds', { exact: true });
+  await contributionSummary.click();
+  const contributions = install.getByRole('list', { name: 'What it adds' });
+  await expect(contributions).toBeVisible();
+  await expect(contributions).toContainText('Adds the runner type Example VM: starts billable machines that each run several tasks on its service, which receive repository and agent credentials');
+  await capture(page, 'plugins-runner-provider-install-review-desktop', install);
 });
