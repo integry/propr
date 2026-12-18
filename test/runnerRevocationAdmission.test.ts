@@ -15,7 +15,8 @@ import { Redis } from 'ioredis';
 import {
     agentAdmissionKeys, prepareAdmittedAgent, type AdmissionConfig, type AdmissionDocker,
 } from '../packages/core/src/agents/agentRunAdmission.js';
-import { fenceAgentRunnerHolders } from '../packages/core/src/agents/agentRunAdmissionRunnerFence.js';
+import { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../packages/core/src/agents/agentRunAdmissionRunnerFence.js';
+import { agentAdmissionRunnersKey } from '../packages/core/src/agents/agentRunAdmissionLedger.js';
 
 const required = process.env.PROPR_REQUIRE_REDIS_INTEGRATION === '1';
 const binary = process.env.PROPR_TEST_REDIS_SERVER || 'redis-server';
@@ -120,6 +121,36 @@ test('revoking a runner fences its holders in the admission ledger and leaves ot
     await revoked.finish();
     await other.finish();
     assert.deepEqual(await holders(config.instance), []);
+});
+
+test("an operator's release frees a revoked machine's quarantined slots, nested ones first, and nothing else", integration(), async () => {
+    const config: AdmissionConfig = { instance: instance('release'), limit: 4 };
+    const [holdersKey] = agentAdmissionKeys(config.instance);
+    // As revocation leaves them: the machine's runs fenced (`recovering`) and quarantined, and
+    // a nested execution charged under the parent. A revoked runner can never confirm removal.
+    await redis!.hset(agentAdmissionRunnersKey(config.instance), 'laptop', 'remote:laptop-machine', 'server', 'remote:server-machine');
+    const record = (fields: Record<string, unknown>) => JSON.stringify({ deadline: 1, admitted: 1, generation: 0, alias: 'opencode', ...fields });
+    await redis!.hset(holdersKey,
+        'parent', record({ state: 'recovering', runner: 'laptop', id: 'run-1', revokedIdentity: 'remote:laptop-machine' }),
+        'child', record({ state: 'recovering', runner: 'laptop', id: 'run-2', parent: 'parent', depth: 1 }),
+        'other', record({ state: 'recovering', runner: 'server', id: 'run-3' }),
+        'live', record({ state: 'running', runner: 'server', id: 'run-4' }));
+    const woken: string[] = [];
+    assert.equal(await countRevokedRunnerHolders('laptop-machine', { client: redis!, config }), 2);
+    const released = await releaseRevokedRunnerHolders('laptop-machine', { client: redis!, config, wake: async alias => { woken.push(alias); } });
+    assert.equal(released, 2);
+    assert.deepEqual((await holders(config.instance)).map(holder => holder.token).sort(), ['live', 'other']);
+    assert.deepEqual(woken, ['opencode']);
+    // Repeating finds nothing; another machine's holders are untouched.
+    assert.equal(await releaseRevokedRunnerHolders('laptop-machine', { client: redis!, config, wake: async () => {} }), 0);
+    assert.equal(await releaseRevokedRunnerHolders('nobody', { client: redis!, config, wake: async () => {} }), 0);
+    assert.equal(await countRevokedRunnerHolders('laptop-machine', { client: redis!, config }), 0);
+    assert.deepEqual((await holders(config.instance)).map(holder => holder.token).sort(), ['live', 'other']);
+});
+
+test('releasing is a no-op when agent-run admission is not configured', async () => {
+    assert.equal(await releaseRevokedRunnerHolders('laptop', { config: null }), 0);
+    await assert.rejects(releaseRevokedRunnerHolders(' ', { config: null }), /runner id is required/);
 });
 
 test('fencing is a no-op when agent-run admission is not configured', async () => {

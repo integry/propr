@@ -38,7 +38,12 @@ export async function resolveProviderTargets(deps: Pick<RunnerProviderController
 }
 
 /** Whether a provider-backed runner may take new runs now, and why not. */
-export interface ProviderRunnerAvailability { usable: boolean; reason?: string }
+export interface ProviderRunnerAvailability {
+    usable: boolean;
+    reason?: string;
+    /** Turned off for good (the runner or its plugin disabled, or the plugin uninstalled): machines still up drain, none is kept warm. */
+    retiring?: boolean;
+}
 
 export type ProviderPluginHealth = ProviderRunnerAvailability;
 

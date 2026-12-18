@@ -1,12 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
-    AGENT_RUNNER_ID_PATTERN, REMOTE_RUNNER_IMAGE_SETTING, RUNNER_ENROLMENT_TOKEN_PREFIX, isDigestImageReference,
-    type RemoteRunner, type RemoteRunnerAgentImageStatus, type RemoteRunnerCapacity,
-    type RemoteRunnerEnrolmentResult, type RemoteRunnerEnrolmentToken, type RemoteRunnerState
+    REMOTE_RUNNER_IMAGE_SETTING, isDigestImageReference,
+    type RemoteRunner, type RemoteRunnerAgentImageStatus, type RemoteRunnerCapacity, type RemoteRunnerEnrolmentResult
 } from '@propr/shared';
 import logger from '../utils/logger.js';
-import { fenceAgentRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
+import { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';
 import { INSTANCE_SYSTEM_AUDIT_ACTOR, writeInstanceAudit, type InstanceAuditParty } from '../services/instanceAudit.js';
 import { closeRunnerConnections } from './runnerConnections.js';
 import { requireUsableRunnerHostKey } from './runnerHostKey.js';
@@ -14,67 +12,14 @@ import { constantTimeEqual, parseRunnerPublicKey, verifyRunnerSignature } from '
 import {
     RemoteRunnerError, invalid, normalizeId, normalizeKind, normalizeLabels, normalizeName, normalizeTtl, optionalText
 } from './remoteRunnerInput.js';
+import { parseJson, runnerParty, toIso, toRunner, type RunnerRow } from './remoteRunnerRow.js';
+import {
+    TOKEN_REFUSED, hashToken, newToken, tokenRunnerId,
+    type CreateRemoteRunnerInput, type RemoteRunnerConnectionAttempt, type RemoteRunnerRevocation, type RemoteRunnerWithToken
+} from './remoteRunnerTypes.js';
 
 export { RemoteRunnerError };
-
-interface RunnerRow {
-    id: string;
-    name: string;
-    kind: string;
-    public_key: string | null;
-    public_key_fingerprint: string | null;
-    enrolment_token_hash: string | null;
-    enrolment_token_expires_at: string | number | Date | null;
-    state: RemoteRunnerState;
-    last_seen_at: string | number | Date | null;
-    connected_at?: string | number | Date | null;
-    disconnected_at?: string | number | Date | null;
-    reported_capacity: string | null;
-    labels: string;
-    provider_plugin: string | null;
-    provider_machine_id: string | null;
-    created_by_user_id: string | null;
-    enrolled_at: string | number | Date | null;
-    revoked_at: string | number | Date | null;
-    created_at: string | number | Date;
-    updated_at: string | number | Date;
-}
-
-export interface CreateRemoteRunnerInput {
-    name: string;
-    /** Runner id; generated when absent. Shares the runner id syntax of `agent_runners`. */
-    id?: string;
-    kind?: string;
-    labels?: string[];
-    /** Enrolment token lifetime; defaults to one hour, at most one day. */
-    tokenTtlMs?: number;
-    /** Set for a runner a provider plugin provisions. */
-    providerPlugin?: string;
-    providerMachineId?: string;
-}
-
-export interface RemoteRunnerWithToken {
-    runner: RemoteRunner;
-    enrolment: RemoteRunnerEnrolmentToken;
-}
-
-export interface RemoteRunnerRevocation {
-    runner: RemoteRunner;
-    /** Live connections of this runner closed in this process. */
-    closedConnections: number;
-    /** Admission holders on this runner fenced by this revocation. */
-    fencedHolders: number;
-}
-
-export interface RemoteRunnerConnectionAttempt {
-    runnerId: string;
-    /** The public key the connecting runner presents. */
-    publicKey: string;
-    /** The challenge the instance issued for this connection. */
-    challenge: Buffer | string;
-    /** The runner's Ed25519 signature of the challenge (base64 or bytes). */
-    signature: Buffer | string;
-}
+export type { CreateRemoteRunnerInput, RemoteRunnerConnectionAttempt, RemoteRunnerRevocation, RemoteRunnerWithToken };
 
 export interface RemoteRunnerServiceDeps {
     database: Knex;
@@ -84,67 +29,11 @@ export interface RemoteRunnerServiceDeps {
     fenceHolders?: (runnerId: string) => Promise<number>;
     /** Close the live connections of a runner; defaults to this process's connection registry. */
     closeConnections?: (runnerId: string, reason: string) => Promise<number>;
+    /** Release a revoked runner's remaining admission holders; defaults to the Redis admission ledger. */
+    releaseHolders?: (runnerId: string) => Promise<number>;
+    /** Fenced holders a revoked runner still charges (see `countRevokedRunnerHolders`); a delete waits for their release. */
+    countHeldHolders?: (runnerId: string) => Promise<number>;
 }
-
-function toIso(value: string | number | Date | null): string | null {
-    if (value === null || value === undefined) return null;
-    const date = value instanceof Date ? value : new Date(typeof value === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? `${value.replace(' ', 'T')}Z` : value);
-    return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
-}
-
-function parseJson<T>(value: string | null, fallback: T): T {
-    if (!value) return fallback;
-    try { return JSON.parse(value) as T; } catch { return fallback; }
-}
-
-function toRunner(row: RunnerRow): RemoteRunner {
-    const labels = parseJson<unknown>(row.labels, []);
-    const capacity = parseJson<unknown>(row.reported_capacity, null);
-    return {
-        id: row.id,
-        name: row.name,
-        kind: row.kind,
-        state: row.state,
-        publicKeyFingerprint: row.public_key_fingerprint,
-        enrolmentTokenExpiresAt: row.enrolment_token_hash ? toIso(row.enrolment_token_expires_at) : null,
-        lastSeenAt: toIso(row.last_seen_at),
-        connectedAt: toIso(row.connected_at ?? null),
-        disconnectedAt: toIso(row.disconnected_at ?? null),
-        reportedCapacity: capacity && typeof capacity === 'object' && !Array.isArray(capacity) ? capacity as RemoteRunnerCapacity : null,
-        labels: Array.isArray(labels) ? labels.filter((label): label is string => typeof label === 'string') : [],
-        providerPlugin: row.provider_plugin,
-        providerMachineId: row.provider_machine_id,
-        createdByUserId: row.created_by_user_id,
-        enrolledAt: toIso(row.enrolled_at),
-        revokedAt: toIso(row.revoked_at),
-        createdAt: toIso(row.created_at) ?? '',
-        updatedAt: toIso(row.updated_at) ?? ''
-    };
-}
-
-function runnerParty(row: Pick<RunnerRow, 'id' | 'name'>): InstanceAuditParty {
-    return { id: `runner:${row.id}`, username: row.name };
-}
-
-function hashToken(token: string): string {
-    return createHash('sha256').update(token).digest('hex');
-}
-
-function newToken(runnerId: string): string {
-    return `${RUNNER_ENROLMENT_TOKEN_PREFIX}${runnerId}.${randomBytes(32).toString('base64url')}`;
-}
-
-/** The runner id an enrolment token names, or null when it is not one. */
-function tokenRunnerId(token: string): string | null {
-    if (!token.startsWith(RUNNER_ENROLMENT_TOKEN_PREFIX)) return null;
-    const body = token.slice(RUNNER_ENROLMENT_TOKEN_PREFIX.length);
-    const separator = body.indexOf('.');
-    if (separator <= 0) return null;
-    const runnerId = body.slice(0, separator);
-    return AGENT_RUNNER_ID_PATTERN.test(runnerId) ? runnerId : null;
-}
-
-const TOKEN_REFUSED = () => new RemoteRunnerError('The enrolment token is invalid or has already been used', 401, 'ENROLMENT_TOKEN_INVALID');
 
 /**
  * Remote runner enrolment, identity and revocation.
@@ -161,6 +50,8 @@ export class RemoteRunnerService {
     private readonly now: () => number;
     private readonly fenceHolders: (runnerId: string) => Promise<number>;
     private readonly closeConnections: (runnerId: string, reason: string) => Promise<number>;
+    private readonly releaseHolders: (runnerId: string) => Promise<number>;
+    private readonly countHeldHolders: (runnerId: string) => Promise<number>;
 
     constructor(deps: RemoteRunnerServiceDeps) {
         this.database = deps.database;
@@ -168,6 +59,8 @@ export class RemoteRunnerService {
         this.now = deps.now ?? Date.now;
         this.fenceHolders = deps.fenceHolders ?? (runnerId => fenceAgentRunnerHolders(runnerId, { enrolled: true }));
         this.closeConnections = deps.closeConnections ?? closeRunnerConnections;
+        this.releaseHolders = deps.releaseHolders ?? releaseRevokedRunnerHolders;
+        this.countHeldHolders = deps.countHeldHolders ?? countRevokedRunnerHolders;
     }
 
     private nowIso(): string {
@@ -483,13 +376,39 @@ export class RemoteRunnerService {
     }
 
     /**
+     * Release the run slots still charged to a revoked runner (administrator action).
+     * Revocation fences its runs and refuses its reconnects, so the runner can never
+     * confirm their removal and they keep counting against the instance's limits. The
+     * operator confirms instead, after checking that nothing of those runs is left on
+     * the machine (the runner stops and removes them itself when their leases lapse).
+     * Refused for a runner that is not revoked: its own confirmation is still possible.
+     */
+    async releaseRevokedRunnerRuns(actor: InstanceAuditParty, id: string): Promise<{ runner: RemoteRunner; releasedHolders: number }> {
+        const row = await this.requireRow(this.database, id);
+        if (row.state !== 'revoked') {
+            throw new RemoteRunnerError(`Runner ${id} is not revoked; its runs are released when the runner confirms their removal`, 409, 'RUNNER_NOT_REVOKED');
+        }
+        let releasedHolders: number;
+        try {
+            releasedHolders = await this.releaseHolders(id);
+        } catch (error) {
+            logger.error({ runnerId: id, error: String(error) }, 'Could not release the admission holders of a revoked runner');
+            throw new RemoteRunnerError('Could not release the runner\'s run slots; try again', 503, 'RUNNER_RELEASE_FAILED');
+        }
+        if (releasedHolders > 0) await writeInstanceAudit(this.database, { actor, target: runnerParty(row), action: 'runner_runs_released' });
+        logger.info({ runnerId: id, releasedHolders }, 'Released the run slots of a revoked runner');
+        return { runner: toRunner(row), releasedHolders };
+    }
+
+    /**
      * Delete a runner (administrator action). A runner that never enrolled is
      * deleted only while it still has no key: the delete is conditional on
      * that, so an enrolment committing concurrently makes it miss rather than
      * remove an enrolled identity unfenced. A runner that ever enrolled is
      * revoked (or, if already revoked, fenced again) first, so its connections
      * close and its holders are fenced before the record goes; when fencing
-     * fails the record stays, revoked.
+     * fails, or fenced holders still await `releaseRevokedRunnerRuns`, the
+     * record stays, revoked.
      */
     async deleteRunner(actor: InstanceAuditParty, id: string): Promise<void> {
         const deletedUnenrolled = await this.database.transaction(async trx => {
@@ -506,6 +425,15 @@ export class RemoteRunnerService {
         // Revocation is terminal and moves the runner out of `pending`, so no
         // enrolment can follow it; fencing failure throws and keeps the record.
         await this.revokeRunner(actor, id);
+        // Releasing its fenced slots looks the runner up: deleting it first would strand them for good.
+        let held: number;
+        try { held = await this.countHeldHolders(id); } catch (error) {
+            logger.error({ runnerId: id, error: String(error) }, 'Could not count the run slots of a runner being deleted');
+            throw new RemoteRunnerError('Could not check the runner\'s run slots; it stays revoked, try the delete again', 503, 'RUNNER_RELEASE_FAILED');
+        }
+        if (held > 0) {
+            throw new RemoteRunnerError(`Runner ${id} is revoked but still holds ${held} run slot(s). Once nothing of its runs is left on the machine, run 'propr runner release ${id}', then delete it.`, 409, 'RUNNER_RUNS_HELD');
+        }
         await this.database.transaction(async trx => {
             const row = await this.requireRow(trx, id);
             const removed = await trx('runners').where({ id, state: 'revoked' }).delete();

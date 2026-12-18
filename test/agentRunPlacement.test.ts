@@ -119,6 +119,31 @@ test('placement skips runners that cannot run the run and keeps the order of the
     }
 });
 
+test('an unreachable runner is passed over while another listed runner can be reached', async () => {
+    const runtimes = { laptop: fake('remote'), server: fake('remote'), docker: fake('docker') };
+    const plan = (listed: string[], up: string[]) => planAgentRunPlacement({ listed: listed.map(id => runner(id)), config: null, spec: spec(), options: {} },
+        { ...deps(runtimes), connected: async (definition: { id: string }) => up.includes(definition.id) });
+
+    // The first runner is asleep: the run is placed on the next one instead of failing there.
+    let placement = await plan(['laptop', 'server'], ['server']);
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['server']);
+    assert.deepEqual(placement.refusals.map(refusal => [refusal.runner, refusal.reason]), [['laptop', 'is not connected']]);
+
+    // All reachable, or none: the candidates stay in order and the launch reports the runner's own state.
+    placement = await plan(['laptop', 'server', 'docker'], ['laptop', 'server', 'docker']);
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['laptop', 'server', 'docker']);
+    placement = await plan(['laptop', 'server'], []);
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['laptop', 'server']);
+    assert.deepEqual(placement.refusals, []);
+
+    // A single candidate is never second-guessed, and a failing check counts as reachable.
+    placement = await plan(['laptop'], []);
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['laptop']);
+    placement = await planAgentRunPlacement({ listed: [runner('laptop'), runner('server')], config: null, spec: spec(), options: {} },
+        { ...deps(runtimes), connected: async (definition: { id: string }) => { if (definition.id === 'laptop') throw new Error('Redis down'); return false; } });
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['laptop']);
+});
+
 test('a read-only run (a review or plan analysis) is never placed on a clone-only runner; alone it is refused before a machine is asked for', async () => {
     const readOnly = { ...spec(), workspace: { ...spec().workspace, readOnly: true } };
     const runtimes = { remote: fake('remote', { supportsBindMounts: false, workspaceTransports: ['clone'] }), docker: fake('docker') };

@@ -1,4 +1,5 @@
 import { startRunPipeline } from '../../agents/runtime/runPipeline.js';
+import { dockerClaudeConnectorBlock } from '../../agents/runtime/claudeConnectorDiagnostic.js';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import { assertNativeLogAdmission, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 import { createExecutionDeadline, type ExecutionDeadline } from './dockerExecutionDeadline.js';
@@ -351,6 +352,7 @@ function runDockerCommand(
         };
         const launch = startRunPipeline(options, {
             markerArgs: args, diagnosticArgs: admission?.args ?? executionArgs, createArgs: executionArgs,
+            claudeConnectorBlock: dockerClaudeConnectorBlock(options.agentRun?.spec, executionArgs),
             environment: { ...options.extraEnvVars, ...admission?.environment }, attempt: ownershipContext?.attemptGeneration,
             command, stopForWatchdog, stopForCostCap, invokeExecutionCallback,
         });

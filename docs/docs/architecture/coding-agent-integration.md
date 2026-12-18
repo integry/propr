@@ -67,6 +67,8 @@ Credential mounts in a spec are tagged with their provider store (`credentialSto
 
 ProPR-managed Claude Code starts with personal claude.ai account connector discovery blocked, including on interactive sign-in and restricted runs. This does not sign Claude Code out, edit the account's connector settings, or change the instance and package MCP servers explicitly configured for the run. The launch policy covers Claude Code fetching its own account connectors, not connectors delivered by a separate Claude host or an unsupported custom CLI.
 
+In a task's **Logs → Diagnostics · MCP access**, ProPR records **Blocked by launch policy** after it receives a Claude initialization record from a run whose runtime passed the block settings. The diagnostic does not read or list the account's connectors. An absent diagnostic is not evidence that connectors were allowed: older runs, sign-in sessions, or runs that did not initialize do not have this task receipt. There is no per-agent opt-in; enabling personal account connections for unattended runs would bypass the run's ProPR-managed grants.
+
 ### Workspace Transport
 
 How the task workspace reaches a run is a `WorkspaceTransport` (`packages/core/src/git/workspaceTransport.ts`), selected per run by `AgentRunSpec.workspace.mode`, then `PROPR_WORKSPACE_TRANSPORT` (`bind` or `clone`), then `bind` on a runtime that can bind-mount and `clone` on one that cannot. Runtimes list the transports they support in the `workspaceTransports` capability; `DockerRuntime` supports both and keeps `bind` as its default.

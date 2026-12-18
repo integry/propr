@@ -26,6 +26,9 @@ import { agentRunnerEnvironment, operatorAgentRunners } from '../../agents/runti
 export { PLUGIN_PROVIDER_AGENT_RUNTIME };
 import type { RemoteRunnerRuntime } from '../../agents/runtime/remoteRunnerRuntime.js';
 
+/** Provider calls that only look after machines already up, which a disabled plugin still answers. */
+const TEARDOWN_HANDLER_KINDS: ReadonlySet<string> = new Set(['runner_destroy', 'runner_list', 'runner_status']);
+
 const manifests = new Map<string, PluginManifest>();
 
 /** Keep the manifests of the plugins that contribute runner providers (placement and capabilities read them synchronously). */
@@ -72,8 +75,8 @@ interface InstallationHealthRow { enabled: number | boolean; granted_permissions
 export async function runnerProviderPluginHealth(database: Knex, pluginId: string): Promise<ProviderPluginHealth> {
     const row = await database('plugin_installations as i').leftJoin('plugin_dispatch as d', 'd.plugin_id', 'i.plugin_id')
         .where('i.plugin_id', pluginId).first('i.enabled', 'i.granted_permissions', 'd.paused_at', 'd.degraded_at') as InstallationHealthRow | undefined;
-    if (!row) return { usable: false, reason: `plugin ${pluginId} is not installed` };
-    if (!row.enabled) return { usable: false, reason: `plugin ${pluginId} is disabled` };
+    if (!row) return { usable: false, retiring: true, reason: `plugin ${pluginId} is not installed` };
+    if (!row.enabled) return { usable: false, retiring: true, reason: `plugin ${pluginId} is disabled` };
     let granted: unknown = [];
     try { granted = JSON.parse(row.granted_permissions ?? '[]'); } catch { /* none */ }
     if (!Array.isArray(granted) || !granted.includes('runners.provision')) return { usable: false, reason: `plugin ${pluginId} is not granted runners.provision` };
@@ -142,6 +145,8 @@ export async function defaultRunnerProviderControllerDeps(options: DefaultContro
             const evidence = trackRunnerCredentialUse();
             const run = await runPluginHandler(pluginId, handler, input, {
                 database, environment, catalog, handlers: options.handlers ?? officialPluginHandlers, secretInputs,
+                // Machines already up are still listed, checked and destroyed after the plugin is disabled: they keep billing otherwise.
+                allowDisabled: TEARDOWN_HANDLER_KINDS.has(input.kind),
                 observeCredential: evidence.observeCredential, onErrorCause: evidence.onErrorCause,
             });
             return { ...run, ...evidence.result() };

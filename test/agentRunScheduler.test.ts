@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { after, afterEach, beforeEach, describe, mock, test } from 'node:test';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, afterEach, before, beforeEach, describe, mock, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import knex, { type Knex } from 'knex';
 import type { AgentConfig, RepoToMonitor, StoredAgentDefinition, TriggerAgentRunInput } from '@propr/core';
@@ -42,41 +41,51 @@ const T0900 = Date.UTC(2026, 9, 6, 9, 0);
 /** Sorts after every random run id, so a run with it is on the last page. */
 const LAST_RUN_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
 
-// Running every migration for each test made this file outlast the per-unit
-// CI timeout. Migrate one template once and give each test a fresh copy.
-let templateDirectory: string;
-let templateFile: string;
-const databaseFiles = new WeakMap<Knex, string>();
+let workDirectory: string | undefined;
+let templatePath: string | undefined;
+let databaseCount = 0;
 
-before(async () => {
-  templateDirectory = mkdtempSync(join(tmpdir(), 'propr-agent-run-scheduler-'));
-  templateFile = join(templateDirectory, 'template.sqlite');
-  const template = knex({ client: 'better-sqlite3', connection: { filename: templateFile }, useNullAsDefault: true });
+after(async () => {
+  await closeConnection();
+  if (workDirectory) await rm(workDirectory, { recursive: true, force: true });
+});
+
+function connect(filename: string): Knex {
+  return knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true });
+}
+
+/**
+ * Running every migration costs seconds, and this file opens a fresh database
+ * for each of its many tests. Migrate one template once and copy it per test so
+ * the file stays well inside the per-unit test timeout.
+ */
+async function migratedTemplate(): Promise<string> {
+  if (templatePath) return templatePath;
+  workDirectory = await mkdtemp(join(tmpdir(), 'propr-agent-run-scheduler-'));
+  const path = join(workDirectory, 'template.sqlite');
+  const template = connect(path);
   try {
+    await template.raw('PRAGMA foreign_keys = ON');
+    await template.raw('PRAGMA synchronous = OFF');
     await template.migrate.latest({ directory: migrations });
   } finally {
     await template.destroy();
   }
-});
-
-after(async () => {
-  await closeConnection();
-  rmSync(templateDirectory, { recursive: true, force: true });
-});
-
-async function openDatabase(): Promise<Knex> {
-  const databaseFile = join(templateDirectory, `${randomUUID()}.sqlite`);
-  copyFileSync(templateFile, databaseFile);
-  const database = knex({ client: 'better-sqlite3', connection: { filename: databaseFile }, useNullAsDefault: true });
-  databaseFiles.set(database, databaseFile);
-  await database.raw('PRAGMA foreign_keys = ON');
-  return database;
+  templatePath = path;
+  return path;
 }
 
-async function closeDatabase(database: Knex): Promise<void> {
-  await database.destroy();
-  const databaseFile = databaseFiles.get(database);
-  if (databaseFile) rmSync(databaseFile, { force: true });
+async function openDatabase(): Promise<Knex> {
+  const template = await migratedTemplate();
+  const filename = join(workDirectory!, `test-${++databaseCount}.sqlite`);
+  await copyFile(template, filename);
+  const database = connect(filename);
+  await database.raw('PRAGMA foreign_keys = ON');
+  // A throwaway copy needs no crash durability; skipping fsync keeps the
+  // bulk-insert tests as fast as they were against an in-memory database.
+  await database.raw('PRAGMA journal_mode = MEMORY');
+  await database.raw('PRAGMA synchronous = OFF');
+  return database;
 }
 
 const agents: AgentConfig[] = [{
@@ -116,7 +125,7 @@ describe('agent run scheduler', () => {
   });
 
   afterEach(async () => {
-    await closeDatabase(database);
+    await database.destroy();
   });
 
   describe('schedule sweep', () => {

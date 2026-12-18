@@ -255,8 +255,21 @@ export class RunnerProviderController {
     /** Not provisioned yet: retried when due, destroyed once the join timeout passed. */
     private async reconcileProvisioning(machine: ProviderMachine, target: ProviderRunnerTarget): Promise<void> {
         const now = this.now();
-        if (now - machine.requestedAt > target.config.joinTimeoutMs) await this.destroy(machine, 'join_timeout');
+        if (now - machine.requestedAt > target.config.joinTimeoutMs) await this.joinTimedOut(machine, target, 'it was not provisioned');
         else if ((machine.nextAttemptAt ?? 0) <= now) await this.provision(machine, target);
+    }
+
+    /**
+     * Past the join timeout: counted like a machine that stopped before joining, so one that boots but can never
+     * reach the instance (wrong URL, firewall, broken bootstrap) blocks the runner after a few in a row instead of
+     * being replaced, and billed, every join timeout for as long as runs wait.
+     */
+    private async joinTimedOut(machine: ProviderMachine, target: ProviderRunnerTarget, what: string): Promise<void> {
+        const detail = `${what} within ${Math.round(target.config.joinTimeoutMs / 1000)} s`;
+        const { count, blocked } = this.provisionBlocks.bootFailed(machine.runner, detail, machine.settings);
+        logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, count, detail }, '[runner-providers] Machine did not join in time');
+        if (blocked) this.availability.set(machine.runner, { usable: false, reason: blocked });
+        await this.destroy(machine, 'join_timeout');
     }
 
     /** Provisioned: ready once its runner joins; destroyed when it does not in time, or the service says it failed. */
@@ -271,7 +284,7 @@ export class RunnerProviderController {
             }
             return;
         }
-        if (now - machine.requestedAt > target.config.joinTimeoutMs) { await this.destroy(machine, 'join_timeout'); return; }
+        if (now - machine.requestedAt > target.config.joinTimeoutMs) { await this.joinTimedOut(machine, target, 'its runner did not join'); return; }
         // The service's own view, at most once a minute per machine: a machine that failed to boot is not waited for.
         const status = await this.liveness.status(machine, target);
         if (status && (status.state === 'failed' || status.state === 'gone')) {
@@ -303,7 +316,8 @@ export class RunnerProviderController {
         if (machine.idleSince === null) { await this.store.transition(machine.provisioningId, ['ready'], { idle_since: now }); return; }
         if (now - machine.idleSince < target.config.idleMs) return;
         // `minWarm` keeps host machines only: an ephemeral machine never used goes once idle.
-        if (machine.mode === 'host') {
+        // A runner or plugin turned off keeps none warm: its machines would bill with nothing to run.
+        if (machine.mode === 'host' && !this.availabilityOf(machine.runner).retiring) {
             const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying' && isCurrentMachine(m, target));
             if (live.length <= target.config.minWarm) return;
         }

@@ -90,7 +90,7 @@ export class ProvisionBlocks {
         const count = (this.bootFailures.get(runner) ?? 0) + 1;
         if (count < PROVISION_MAX_ATTEMPTS) { this.bootFailures.set(runner, count); return { count, blocked: null }; }
         this.bootFailures.delete(runner);
-        return { count, blocked: this.block(runner, `${count} machines in a row stopped before their runner joined; the last: ${detail}`, settings) };
+        return { count, blocked: this.block(runner, `${count} machines in a row did not get their runner joined; the last: ${detail}`, settings) };
     }
 
     /** A machine of `runner` joined: its count of machines that stopped before joining starts over. */
@@ -169,7 +169,7 @@ export class RunnerAvailability {
 
 /** Compute availability from current plugin health and the matching refusal state. */
 export async function readRunnerAvailability(target: ProviderRunnerTarget, deps: Pick<RunnerProviderControllerDeps, 'pluginHealth' | 'instanceUrl'>, calls: RunnerProviderCalls, blocks: ProvisionBlocks): Promise<ProviderRunnerAvailability> {
-    if (!target.definition.enabled) return { usable: false, reason: 'the runner is disabled' };
+    if (!target.definition.enabled) return { usable: false, retiring: true, reason: 'the runner is disabled' };
     const plugin = target.config.plugin;
     const health = await deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message }));
     if (!health.usable) return health;

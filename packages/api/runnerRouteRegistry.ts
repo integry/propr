@@ -25,6 +25,7 @@ export function createRunnerRouteEntries(routes: ReturnType<typeof createRunnerR
     ['post', '/api/admin/runners', requireManageMembers, routes.create],
     ['post', '/api/admin/runners/:runnerId/enrolment-token', requireManageMembers, routes.rotateEnrolmentToken],
     ['post', '/api/admin/runners/:runnerId/revoke', requireManageMembers, routes.revoke],
+    ['post', '/api/admin/runners/:runnerId/release-runs', requireManageMembers, routes.releaseRuns],
     ['delete', '/api/admin/runners/:runnerId', requireManageMembers, routes.remove],
   ] satisfies RouteEntry[]).map(withDemoViewerBoundary);
 }

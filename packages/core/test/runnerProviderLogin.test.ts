@@ -53,3 +53,25 @@ test('a transient release failure is recoverable without starting another machin
     await outcome.retry();
     assert.deepEqual(calls, ['acquire flym2', 'runtime pm-1', 'release claim-1', 'release claim-1']);
 });
+
+test('recovery confirms a provider run gone only when every machine that may hold it answers', async () => {
+    // After a restart the handle is unknown here: every live machine of the runner is asked.
+    const answers: Record<string, () => Promise<void>> = {};
+    const machines = (ids: string[]) => ({
+        controller: async () => ({ store: { live: async () => ids.map(runnerId => ({ runnerId })) } }),
+        provider: () => undefined,
+        machineRuntime: (runnerId: string) => ({ admission: { removeExecution: () => answers[runnerId]() } }),
+    }) as unknown as ProviderRunnerRuntimeDeps;
+
+    // The original machine is unreachable and a replacement does not hold the run: not confirmed.
+    answers['pm-old'] = async () => { throw new Error('Runner pm-old is not connected'); };
+    answers['pm-new'] = async () => {};
+    const both = new ProviderRunnerRuntime(RUNNER, machines(['pm-old', 'pm-new']));
+    await assert.rejects(both.admission!.removeExecution('run-1'), /pm-old is not connected/);
+    await assert.rejects(both.admission!.confirmExecutionGone!('run-1'), /pm-old is not connected/);
+
+    // Every machine answers: confirmed. No live machine left: every one was destroyed, the run with it.
+    answers['pm-old'] = async () => {};
+    await both.admission!.removeExecution('run-1');
+    await new ProviderRunnerRuntime(RUNNER, machines([])).admission!.removeExecution('run-1');
+});

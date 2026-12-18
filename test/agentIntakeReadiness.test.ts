@@ -333,6 +333,17 @@ test('worker pickup defers when readiness drops during the intent check', async 
     assert.equal(job.moveToDelayed.mock.callCount(), 1);
 });
 
+test("the default agent's runners all down stops intake only when no other agent can run", async () => {
+    const other: AgentConfig = { ...agent, id: 'codex', alias: 'codex', type: 'codex', supportedModels: ['gpt-6'], defaultModel: 'gpt-6' };
+    const config = { agents: [agent, other], defaultAgent: agent, credentialsReady: readyCredentials };
+    // Every runner the default agent lists is offline, another agent's runner is up: intake goes on.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex' }), 'ready');
+    // Nothing can run: intake waits.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
+    // The other agent can run but cannot sign in: intake waits too.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex', credentialsReady: async () => false }), 'agent_credentials_missing');
+});
+
 test('an instance without agents reports runtime first, then missing credentials', async () => {
     const config = { agents: [], credentialsReady: readyCredentials };
     assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
@@ -347,4 +358,27 @@ test('a synthetic default uses its enabled members for runtime and credential ch
         credentialsReady: async (target, model) => target.id === agent.id && model === agent.defaultModel,
     });
     assert.equal(state, 'ready');
+});
+
+test('an agent is runnable when any runner it lists is ready, so a revoked or offline first runner does not block intake', async () => {
+    const { anyListedRunnerReady } = await import('../src/workerIntakeReadiness.js');
+    const runner = (id: string) => ({ id, kind: 'remote', settings: {}, enabled: true });
+    const probed: string[] = [];
+    const ready = (up: string[]) => async (id: string) => { probed.push(id); return up.includes(id); };
+
+    // The first runner is offline (revoked, or a laptop asleep): the next one carries the agent.
+    assert.equal(await anyListedRunnerReady([{ runner: runner('laptop') }, { runner: runner('server') }], ready(['server'])), true);
+    assert.deepEqual(probed, ['laptop', 'server']);
+
+    // Stops at the first ready runner; refused runners are not probed.
+    probed.length = 0;
+    assert.equal(await anyListedRunnerReady([
+        { runner: runner('off'), refusal: 'Agent runner "off" is disabled' }, { runner: runner('a') }, { runner: runner('b') },
+    ], ready(['a', 'b'])), true);
+    assert.deepEqual(probed, ['a']);
+
+    // None ready, or all refused: not runnable.
+    assert.equal(await anyListedRunnerReady([{ runner: runner('a') }, { runner: runner('b') }], ready([])), false);
+    assert.equal(await anyListedRunnerReady([{ runner: runner('a'), refusal: 'revoked' }], ready(['a'])), false);
+    assert.equal(await anyListedRunnerReady([], ready(['a'])), false);
 });

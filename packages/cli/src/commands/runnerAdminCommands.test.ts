@@ -9,7 +9,7 @@ import type { ConfigManager } from "../config/index.js";
 import { createRunnerCommand } from "./runnerCommands.js";
 import {
   RUNNER_LIST_HEADERS, addRunnerAdminCommands, buildProviderRunnerRequest, buildRemoteRunnerRequest, runnerIdFromName, buildRunnerRate, coerceSettingValue, formatRunnerRow, formatRunnerTable,
-  buildProviderSettingsRequest, parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke,
+  buildProviderSettingsRequest, parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRelease, runRunnerRevoke,
   runRunnerSet, runRunnerToken, type RunnerSetOptions,
 } from "./runnerAdminCommands.js";
 
@@ -112,6 +112,7 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
   if (request.method === "PUT" && url.endsWith("/rate")) return { status: 200, body: { runner: runner({ id: "mac-mini" }) } };
   if (request.method === "POST" && /\/(enable|disable)$/.test(url)) return { status: 200, body: { runner: runner({ id: "mac-mini", enabled: url.endsWith("/enable") }) } };
   if (request.method === "POST" && url.endsWith("/revoke")) return { status: 200, body: { runner: { id: "mac-mini", name: "Mac mini", kind: "remote", state: "revoked", labels: [], lastSeenAt: null, revokedAt: "2026-12-13T12:00:00.000Z" }, closedConnections: 1, fencedHolders: 2 } };
+  if (request.method === "POST" && url.endsWith("/release-runs")) return { status: 200, body: { runner: { id: "mac-mini", name: "Mac mini", kind: "remote", state: "revoked", labels: [], lastSeenAt: null, revokedAt: "2026-12-13T12:00:00.000Z" }, releasedHolders: 2 } };
   return { status: 404, body: { error: "Not found" } };
 }
 
@@ -154,7 +155,7 @@ const deps = () => ({ client, now: () => NOW });
 test("the operator subcommands join run, join, status and install without clashing", () => {
   const command = addRunnerAdminCommands(createRunnerCommand());
   const names = command.commands.map(sub => sub.name());
-  for (const name of ["run", "join", "status", "install", "list", "add", "token", "set", "limit", "rate", "enable", "disable", "revoke"]) assert.ok(names.includes(name), name);
+  for (const name of ["run", "join", "status", "install", "list", "add", "token", "set", "limit", "rate", "enable", "disable", "revoke", "release"]) assert.ok(names.includes(name), name);
   assert.equal(new Set(names).size, names.length);
   assert.ok(command.commands.find(sub => sub.name() === "revoke")!.options.some(option => option.long === "--yes"));
   // `runnerCommands.ts` stays free of the API client: the agent image bundles it alone.
@@ -402,7 +403,23 @@ test("runner revoke asks first unless --yes, and reports what it closed", async 
   assert.equal(result.code, 0);
   assert.equal(asked, 1, "--yes does not ask");
   assert.equal(result.out[0], "Runner mac-mini revoked: closed 1 connection(s), fenced 2 admission holder(s).");
+  assert.match(result.out[1], /keep counting against the run limits .* run 'propr runner release mac-mini'/, "points at the way to free the fenced slots");
   assert.deepEqual(requests.map(r => `${r.method} ${r.url}`), ["GET /api/admin/runners/status", "POST /api/admin/runners/mac-mini/revoke"]);
+});
+
+test("runner release asks first unless --yes, then frees a revoked runner's run slots", async () => {
+  let asked = 0;
+  let result = await capture(() => runRunnerRelease("mac-mini", {}, { ...deps(), confirm: () => { asked++; return Promise.resolve(false); } }));
+  assert.equal(result.code, 0);
+  assert.equal(asked, 1);
+  assert.match(result.out.join("\n"), /none of its runs is left on the machine/);
+  assert.match(result.out.at(-1)!, /Release cancelled\./);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", "/api/admin/runners/status"]], "cancelling never releases");
+  requests.length = 0;
+  result = await capture(() => runRunnerRelease("mac-mini", { yes: true }, deps()));
+  assert.equal(result.code, 0);
+  assert.equal(result.out[0], "Runner mac-mini: released 2 run slot(s).");
+  assert.deepEqual(requests.map(r => `${r.method} ${r.url}`), ["GET /api/admin/runners/status", "POST /api/admin/runners/mac-mini/release-runs"]);
 });
 
 test("token and revoke follow the listed definition exactly once, even across colliding ids", async () => {

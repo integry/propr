@@ -3,7 +3,7 @@ import {
     generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
     hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
     pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
-    type AgentIntakeBlocker, type CommentJobData, type UnprocessedComment,
+    type AgentIntakeBlocker, type CommentJobData, type PrOriginLookup, type UnprocessedComment,
 } from '@propr/core';
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
@@ -23,6 +23,7 @@ interface PullRequest {
     title: string;
     labels: { name: string }[];
     head: { ref: string; sha?: string };
+    base?: { repo?: { id?: number; html_url?: string } };
 }
 
 interface PRComment {
@@ -43,6 +44,7 @@ interface PollingConfig {
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN: string;
     readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
+    readPrOrigins?: () => Promise<PrOriginLookup | undefined>;
 }
 
 interface RepoContext {
@@ -54,6 +56,7 @@ interface RepoContext {
 
 interface CommentContext extends Omit<RepoContext, 'repoFullName'> {
     botUsername: string;
+    isForeignOrigin: (commentId: number) => Promise<boolean>;
 }
 
 interface CollectResult {
@@ -107,7 +110,12 @@ export async function pollForPullRequestComments(
 
         // One lookup per cycle, and only if a PR has history to reconcile.
         let receiptAuthor: Promise<string> | undefined;
-        const cycleConfig = { ...config, commandsSince, resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor() };
+        let origins: Promise<PrOriginLookup | undefined> | undefined;
+        const cycleConfig = {
+            ...config, commandsSince,
+            resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor(),
+            readPrOrigins: () => origins ??= config.readPrOrigins?.() ?? Promise.resolve(undefined),
+        };
         const repoContext = { owner, repo, repoFullName, correlationId };
         for (const pr of prs) {
             await processPullRequestComments(octokit, pr, repoContext, cycleConfig);
@@ -211,8 +219,14 @@ async function processPullRequestComments(
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
     );
 
+    const isForeignOrigin = async (commentId: number): Promise<boolean> => {
+        const lookup = await config.readPrOrigins?.();
+        if (lookup?.(pr.base?.repo, pr.number) !== 'foreign') return false;
+        correlatedLogger.debug({ repository: repoFullName, pullRequestNumber: pr.number, commentId }, 'Ignoring polled PR comment for a verified foreign origin');
+        return true;
+    };
     const { unprocessedComments, selectedLlm, userId } = await collectUnprocessedComments(
-        commentsByTime, pr, { owner, repo, correlationId, botUsername }, config
+        commentsByTime, pr, { owner, repo, correlationId, botUsername, isForeignOrigin }, config
     );
 
     if (unprocessedComments.length > 0) {
@@ -279,6 +293,7 @@ async function collectUnprocessedComments(
         // Check trigger: PR must have a processing label OR comment must contain trigger keyword
         const triggerResult = checkCommentTrigger(comment.body ?? '', correlationId, PR_FOLLOWUP_TRIGGER_KEYWORDS);
         if (!(hasProcessingLabel || triggerResult.isTriggered)) continue;
+        if (await commentContext.isForeignOrigin(comment.id)) continue;
 
         const commentType = comment.pull_request_review_id ? 'review' : 'issue';
         const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${pr.number}:${comment.id}`;

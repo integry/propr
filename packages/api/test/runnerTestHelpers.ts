@@ -58,7 +58,8 @@ export async function openRunnerFixture(now: () => number): Promise<{ database: 
         database,
         environment,
         now,
-        fenceHolders: async runnerId => { fenced.push(runnerId); return 2; }
+        fenceHolders: async runnerId => { fenced.push(runnerId); return 2; },
+        countHeldHolders: async () => 0,
     });
     return { database, service, fenced };
 }

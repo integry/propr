@@ -1,6 +1,6 @@
 /**
  * Operator subcommands of `propr runner`: `list`, `add`, `token`, `set`,
- * `limit`, `rate`, `enable`, `disable` and `revoke`. Unlike `run`, `join`, `status` and
+ * `limit`, `rate`, `enable`, `disable`, `revoke` and `release`. Unlike `run`, `join`, `status` and
  * `install`, which drive the runner process on this machine, these talk to
  * the instance API (`/api/admin/runners`) like the other CLI commands, and
  * need an instance administrator, as Settings > Runners does.
@@ -14,7 +14,7 @@ import { AGENT_RUNNER_ID_PATTERN, isBuiltInAgentRunnerId, type AgentRunnerRate, 
 import { createApiClient, type ApiClient } from "../api/client.js";
 import { ApiError } from "../api/errors.js";
 import {
-  addProviderRunner, addRemoteRunner, getRunnersStatus, revokeRunner, rotateRunnerEnrolmentToken, setProviderRunnerSettings, setRunnerEnabled,
+  addProviderRunner, addRemoteRunner, getRunnersStatus, releaseRunnerRuns, revokeRunner, rotateRunnerEnrolmentToken, setProviderRunnerSettings, setRunnerEnabled,
   setRunnerLimit, setRunnerRate,
   type AddProviderRunnerRequest, type AddRemoteRunnerRequest, type ProviderRunnerSettingsRequest,
 } from "../api/runners.js";
@@ -561,9 +561,37 @@ export async function runRunnerRevoke(id: string, options: { yes?: boolean; json
     const result = await revokeRunner(machine, { client });
     if (printOutput(result, options.json ?? false)) return 0;
     console.log(`Runner ${target} revoked: closed ${result.closedConnections} connection(s), fenced ${result.fencedHolders} admission holder(s).`);
+    if (result.fencedHolders > 0) {
+      console.log(`Its fenced runs keep counting against the run limits until removal is confirmed, which a revoked runner cannot do. Once nothing of them is left on the machine (the runner removes them itself when their leases lapse), run 'propr runner release ${id}'.`);
+    }
     return 0;
   } catch (error) {
     reportError(error, id, "revoking the runner");
+    return 1;
+  }
+}
+
+/** Run `propr runner release <id>`: free the run slots a revoked runner still holds. Resolves to the exit code. */
+export async function runRunnerRelease(id: string, options: { yes?: boolean; json?: boolean }, deps: RunnerAdminDeps = {}): Promise<number> {
+  try {
+    const { client, machine } = await enrolmentTarget(id, deps);
+    const target = id === machine ? id : `${id} (machine ${machine})`;
+    if (!options.yes) {
+      console.log(`About to release the run slots revoked runner ${target} still holds. Do this only after checking that none of its runs is left on the machine: a run still going there would no longer count against the run limits.`);
+      const confirmed = await (deps.confirm ?? promptConfirm)("Are you sure nothing of its runs is left on the machine?");
+      if (!confirmed) {
+        console.log("Release cancelled.");
+        return 0;
+      }
+    }
+    const result = await releaseRunnerRuns(machine, { client });
+    if (printOutput(result, options.json ?? false)) return 0;
+    console.log(result.releasedHolders > 0
+      ? `Runner ${target}: released ${result.releasedHolders} run slot(s).`
+      : `Runner ${target} holds no run slots.`);
+    return 0;
+  } catch (error) {
+    reportError(error, id, "releasing the runner's run slots");
     return 1;
   }
 }
@@ -675,6 +703,12 @@ Examples:
     .option("-y, --yes", "Skip the confirmation prompt")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: { yes?: boolean; json?: boolean }) => exitWith(await runRunnerRevoke(id, options, deps)));
+
+  runner.command("release <id>")
+    .description("Release the run slots a revoked runner still holds, once none of its runs is left on the machine")
+    .option("-y, --yes", "Skip the confirmation prompt")
+    .option("-j, --json", "Output JSON")
+    .action(async (id: string, options: { yes?: boolean; json?: boolean }) => exitWith(await runRunnerRelease(id, options, deps)));
 
   return runner;
 }

@@ -102,6 +102,8 @@ export interface HistoryItemMetadata {
   agentRunner?: AgentRunnerPlacement;
   /** `agent.runner.startup` / `agent.runner.connection`: a step of a run on a remote runner, and the runner. */
   remoteRunner?: { event?: string; runner?: string; state?: string; step?: string };
+  /** `agent.mcp_policy`: account connectors blocked at a confirmed Claude launch. */
+  accountConnectors?: 'blocked';
   pushFailure?: PushFailure;
   pushSalvage?: PushSalvageEvent;
   model?: string;

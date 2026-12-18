@@ -119,6 +119,16 @@ export function createRunnerRoutes({ database = db, service, operations: given, 
         }
     }
 
+    async function releaseRuns(req: FlatRequest, res: Response): Promise<void> {
+        const actor = requestActor(req, res);
+        if (!actor) return;
+        try {
+            res.json(await runners.releaseRevokedRunnerRuns(actor, req.params.runnerId));
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not release the runner\'s run slots');
+        }
+    }
+
     async function remove(req: FlatRequest, res: Response): Promise<void> {
         const actor = requestActor(req, res);
         if (!actor) return;
@@ -300,7 +310,7 @@ export function createRunnerRoutes({ database = db, service, operations: given, 
     }
 
     return {
-        list, create, rotateEnrolmentToken, revoke, remove, enrol, bootstrap,
+        list, create, rotateEnrolmentToken, revoke, releaseRuns, remove, enrol, bootstrap,
         status, addRemote, addProvider, setLimit, setRate, setSettings, enable: setEnabled(true), disable: setEnabled(false), test,
     };
 }

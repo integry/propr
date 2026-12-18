@@ -5,8 +5,8 @@
  * `propr runner status` reports the stored identity and the live connection;
  * `propr runner install` writes a service definition that starts it at boot.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { probeRestrictedNetwork } from "../runner/egress.js";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -40,7 +40,7 @@ import {
   type RunnerKey,
 } from "../runner/joinConfig.js";
 import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
-import { RUNNER_REFUSED_EXIT_CODE, runnerServiceDefinition, servicePath, writeServiceFile } from "../runner/serviceInstall.js";
+import { RUNNER_REFUSED_EXIT_CODE, lookupServiceAccount, runnerServiceDefinition, servicePath, writeServiceFile, type ServiceAccount } from "../runner/serviceInstall.js";
 import { createOwnedStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { probeAgentImage } from "../runner/runtimeImages.js";
 
@@ -240,6 +240,10 @@ export interface RunnerDialOutDependencies {
   waitBeforeDockerRetry?: DialOutRunnerOptions["waitBeforeDockerRetry"];
   /** The program a service starts (`node <cli entry>`); defaults to this process's. */
   serviceCommand?: string[];
+  /** Looks up the account a system unit runs as (`--user`); defaults to the system's user database. */
+  lookupAccount?: (name: string) => ServiceAccount;
+  /** The account running the command; defaults to this process's. */
+  currentUser?: string;
 }
 
 /** Exchanges the one-time enrolment token and the runner's public key for its identity and the instance host key. */
@@ -592,13 +596,21 @@ ${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
     .description("Write a service definition that starts the joined runner at boot (systemd on Linux, a launchd user agent on macOS)")
     .option("--config-dir <dir>", "Runner config directory (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
     .option("--system", "Linux: write a system unit to /etc/systemd/system (needs root) instead of a user unit")
-    .option("--user <name>", "Linux system unit: the account the runner runs as (default: the current user)")
+    .option("--user <name>", "Linux system unit: the account the runner runs as (default: the current user); its home and ~/.propr/runner are used")
     .option("--output <path>", "Write the definition here instead of the default location")
     .option("--print", "Print the definition instead of writing it")
     .action((options: { configDir?: string; system?: boolean; user?: string; output?: string; print?: boolean }) => {
-      const configDir = configDirOf(options.configDir);
+      // A system unit for another account (`sudo propr runner install --system --user bob`) runs with that account's
+      // home and runner config, never the invoking (root) account's, whose environment the command sees.
+      const account = options.system && options.user && options.user !== (dependencies.currentUser ?? userInfo().username)
+        ? (dependencies.lookupAccount ?? lookupServiceAccount)(options.user) : undefined;
+      const configDir = account && !options.configDir ? join(account.home, ".propr", "runner") : configDirOf(options.configDir);
       const config = readRunnerConfig(configDir);
-      if (!config) throw new Error(`This machine has not joined an instance (config directory ${configDir}); run \`propr runner join\` first.`);
+      const joinAs = account ? `sudo -u ${account.name} propr runner join` : "propr runner join";
+      if (!config) throw new Error(`This machine has not joined an instance (config directory ${configDir}); run \`${joinAs}\` first.`);
+      if (account && statSync(configDir).uid !== account.uid) {
+        throw new Error(`The runner config ${configDir} is not owned by ${account.name}, so its service could not use it; join as that account (\`${joinAs}\`) or pass --config-dir of a joined config it owns.`);
+      }
       const platform = dependencies.platform ?? process.platform;
       const command = dependencies.serviceCommand ?? [process.execPath, resolve(process.argv[1] ?? "propr")];
       const definition = runnerServiceDefinition({
@@ -606,7 +618,7 @@ ${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
         command: [...command, "runner", "run", "--transport", "websocket"],
         environment: {
           PROPR_RUNNER_HOME: configDir,
-          HOME: environment.HOME ?? homedir(),
+          HOME: account?.home ?? environment.HOME ?? homedir(),
           PATH: servicePath(platform, environment.PATH),
         },
         ...(options.system ? { system: true } : {}),
