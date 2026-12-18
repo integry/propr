@@ -7,6 +7,7 @@ import { getExecutionOwnershipContext } from '../../../claude/docker/dockerExecu
 import logger from '../../../utils/logger.js';
 import type { LazyOutputStreams } from '../dockerRuntime.js';
 import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
+import { claudeConnectorBlockConfigured } from '../claudeConnectorDiagnostic.js';
 import { startupStep } from './spritesProvisioning.js';
 import { spriteLauncher, type SpriteLaunch, type prepareSpriteRun } from './spritesRun.js';
 
@@ -123,6 +124,7 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
     let callbackError: unknown;
     const started = startRunPipeline(runOptions, {
         markerArgs: prepared.markerArgs, diagnosticArgs: prepared.markerArgs, environment: prepared.environment,
+        claudeConnectorBlock: claudeConnectorBlockConfigured(spec, prepared.environment.ENABLE_CLAUDEAI_MCP_SERVERS === 'false'),
         attempt: getExecutionOwnershipContext()?.attemptGeneration, secrets: [token, ...prepared.secrets],
         stopForWatchdog: () => { if (cancellation.aborted) return false; stop.abort(); return true; },
         command: 'sprites', stopForCostCap: message => { costMessage = message; stop.abort(); },

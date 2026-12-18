@@ -342,7 +342,7 @@ export default function McpServerSection({ onError }: McpServerSectionProps) {
       status={<SettingsStatus tone={statusTone(data)} role="status">{statusLabel(data)}</SettingsStatus>}
     >
       {inRouter && (
-        <Link to="/connect-agent" className="touch-hit mb-4 inline-block text-sm font-medium text-primary-700 hover:underline">Connect an agent →</Link>
+        <Link to="/connect-agent" className="touch-hit mb-4 inline-block text-sm font-medium text-primary-700 hover:underline">Connect via MCP →</Link>
       )}
       {successMessage && (
         <p className="mb-4 max-w-2xl text-[12px] leading-5 text-slate-500" role="status">{successMessage}</p>

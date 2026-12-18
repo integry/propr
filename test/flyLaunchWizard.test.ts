@@ -1337,6 +1337,11 @@ function assertPageConventions(page: string, name: string): void {
     assert.match(page, /<script src="\/setup\/assets\/wizard.js" defer><\/script>/, `${name}: loads the busy-state script`);
 }
 
+test('setup wizard links to MCP client setup after launch', () => {
+    const $ = load(startingPage({ host: 'propr-test.fly.dev', app: 'propr-test' }));
+    assert.equal($('a[href="/connect-agent"]').text(), 'Connect via MCP');
+});
+
 test('setup wizard keeps primary paragraphs and list rows short', () => {
     const instance = { host: 'propr-test.fly.dev', app: 'propr-test' };
     const waiting = { userCode: 'ABCD-EFGH', verificationUri: 'https://github.com/login/device', interval: 5 };

@@ -92,10 +92,10 @@ export const OnboardingWidget: React.FC<OnboardingWidgetProps> = ({
         />
         <OnboardingStep
           stepNumber={4}
-          title="Connect a coding agent"
-          description="Optional setup for driving ProPR from your CLI or editor"
+          title="Connect via MCP"
+          description="Optional: use ProPR from a chat app, CLI, or editor that supports MCP"
           status={hasConnectedApp ? 'completed' : 'active'}
-          actionLabel="Connect an agent"
+          actionLabel="Connect via MCP"
           onAction={() => navigate('/connect-agent')}
         />
       </div>

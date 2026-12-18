@@ -5,6 +5,8 @@ import path from 'path';
 import { promisify } from 'util';
 import {
   getAgentRegistry,
+  AgentConfigPathUnavailableError,
+  OpenCodeModelProbeError,
   agentDockerImageExists,
   checkRemoteRuntimeReadiness,
   effectiveAgentRuntimeName,
@@ -22,6 +24,7 @@ import { AGENT_DEFAULTS, isManagedAgentConfigPath } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
 import { remoteCredentialProblem } from '../services/agentCredentialStore.js';
+import { createOpenCodeModelDiscovery } from '../services/openCodeModelDiscovery.js';
 import { registerPiModelDiscoveryRoutes } from './piModelDiscoveryRoutes.js';
 
 const execFileAsync = promisify(execFile);
@@ -92,9 +95,7 @@ function inferOpenCodeDataPath(configPath: string, managedCredentials = false): 
   return path.join(os.homedir(), '.local', 'share', 'opencode');
 }
 
-async function discoverOpenCodeModels(agentId?: string): Promise<string[]> {
-  const agents = await loadAgents();
-  const savedAgent = agents.find(agent => agent.type === 'opencode' && (agentId ? agent.id === agentId : true));
+async function discoverLocalOpenCodeModels(savedAgent?: AgentConfig): Promise<string[]> {
   const managedCredentials = Boolean(
     savedAgent && isManagedAgentConfigPath(savedAgent.configPath),
   );
@@ -126,6 +127,8 @@ async function discoverOpenCodeModels(agentId?: string): Promise<string[]> {
     .filter(line => line && !line.includes(' ') && line.includes('/'))
     .map(toProprOpenCodeExternalModelId);
 }
+
+const discoverOpenCodeModels = createOpenCodeModelDiscovery({ localModels: discoverLocalOpenCodeModels });
 
 export async function hasLocalDockerImage(image: string): Promise<boolean> {
   try {
@@ -274,12 +277,21 @@ export function createAgentRoutes() {
   router.get('/opencode/models', requireManageAgents, refuseDemoViewer, async (req: Request, res: Response): Promise<void> => {
     try {
       const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
-      const models = await discoverOpenCodeModels(agentId);
+      const agents = await loadAgents();
+      const saved = agents.find(agent => agent.type === 'opencode' && (!agentId || agent.id === agentId));
+      const models = await discoverOpenCodeModels(saved, Boolean(agentId));
       res.json({ models });
     } catch (error) {
-      const err = error as Error;
-      console.error('Error in /api/agents/opencode/models:', err);
-      res.status(502).json({ error: 'Failed to discover OpenCode models', details: err.message });
+      if (error instanceof OpenCodeModelProbeError) {
+        res.status(error.status).json({ error: error.message, code: 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE' });
+        return;
+      }
+      if (error instanceof AgentConfigPathUnavailableError) {
+        res.status(502).json({ error: 'The OpenCode credential store is not available here. Check the agent credential settings.',
+          code: 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE', details: error.message });
+        return;
+      }
+      res.status(502).json({ error: 'OpenCode could not list models. Check the agent login and runtime, then try again.', code: 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE' });
     }
   });
 
