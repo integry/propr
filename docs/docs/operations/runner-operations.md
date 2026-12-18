@@ -112,6 +112,14 @@ agent**, not a daemon.
 
 3. Logs go to `~/Library/Logs/propr-runner.log`.
 
+If Docker is not reachable at startup, the dial-out runner waits and retries
+instead of letting the service manager restart it. The retry delay backs off
+from 5 seconds to at most 30 seconds; each retry logs one line. Start Docker
+Desktop or the Docker service on that machine. While waiting, `propr runner
+status` shows the reason locally. The instance can only see the runner once it
+has reached Docker and connected. Configuration errors such as a denied Docker
+socket still fail normally.
+
 The agent starts at login and restarts when the process fails. A refused
 runner (revoked, or its key no longer accepted) exits with status 0 under
 launchd, so launchd does not restart it endlessly. When the Mac sleeps, the

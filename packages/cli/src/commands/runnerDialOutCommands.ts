@@ -9,12 +9,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:
 import { homedir, userInfo } from "node:os";
 import { probeRestrictedNetwork } from "../runner/egress.js";
 import { basename, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Command } from "commander";
 import {
   AGENT_RUNNER_ID_PATTERN, DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_AGENT_IMAGE_PLATFORM, RUNNER_ENROLMENT_TOKEN_PREFIX, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
   type RemoteRunnerEnrolmentResult, type RunnerImageProbe,
 } from "@propr/shared";
 import { ProcessRunnerBackend } from "../runner/processBackend.js";
+import { DockerDaemonUnavailableError } from "../runner/dockerBackend.js";
 import type { RunnerExecutionBackend } from "../runner/backend.js";
 import { DialOutConnector, DialOutRefusedError, type DialOutOptions, type DialOutStatus } from "../runner/dialOut.js";
 import {
@@ -60,6 +62,8 @@ export interface DialOutRunnerOptions {
   leaseCheckMs?: number;
   /** Stop on SIGINT and SIGTERM (default true). */
   handleSignals?: boolean;
+  /** Override the Docker startup delay (tests supply an immediate wait). */
+  waitBeforeDockerRetry?: (delayMs: number, signal: AbortSignal) => Promise<void>;
   /** How often a refused runner checks whether its last runs were removed (default 1s). */
   drainCheckMs?: number;
 }
@@ -76,6 +80,31 @@ function writeStatus(path: string | undefined, config: RunnerJoinConfig, status:
   } catch {
     // Status is informational; a full disk must not stop the runner.
   }
+}
+
+async function startWithDockerRetry(runner: ProprRunner, options: DialOutRunnerOptions, signal: AbortSignal): Promise<boolean> {
+  const wait = options.waitBeforeDockerRetry ?? ((ms, abort) => sleep(ms, undefined, { signal: abort }));
+  let delay = 5_000;
+  let failures = 0;
+  let since = 0;
+  while (!signal.aborted) {
+    try {
+      await runner.start();
+      if (!signal.aborted) return true;
+      break;
+    } catch (error) {
+      if (signal.aborted) break;
+      if (!(error instanceof DockerDaemonUnavailableError)) throw error;
+      const now = Date.now();
+      if (failures++ === 0) since = now;
+      options.log(`${error.message} Retrying in ${delay / 1_000}s.`);
+      writeStatus(options.statusPath, options.config, { state: "waiting", since, failures, nextAttemptAt: now + delay, lastError: error.message });
+      await wait(delay, signal).catch((cause: unknown) => { if (!signal.aborted) throw cause; });
+      delay = Math.min(delay * 2, 30_000);
+    }
+  }
+  if (failures) writeStatus(options.statusPath, options.config, { state: "stopped", since: Date.now(), failures });
+  return false;
 }
 
 /**
@@ -108,11 +137,25 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
     }
     throw error;
   }
+  const startup = new AbortController();
+  const stopStarting = () => startup.abort();
+  if (options.handleSignals !== false) {
+    process.on("SIGINT", stopStarting);
+    process.on("SIGTERM", stopStarting);
+  }
+  let started: boolean;
   try {
-    await runner.start();
+    started = await startWithDockerRetry(runner, options, startup.signal);
   } catch (error) {
     await runner.shutdown();
     throw error;
+  } finally {
+    process.off("SIGINT", stopStarting);
+    process.off("SIGTERM", stopStarting);
+  }
+  if (!started) {
+    await runner.shutdown();
+    return;
   }
   options.onRunner?.(runner);
   const connector = new DialOutConnector({
@@ -194,6 +237,7 @@ export interface RunnerDialOutDependencies {
   sampleIntervalMs?: number;
   leaseCheckMs?: number;
   handleSignals?: boolean;
+  waitBeforeDockerRetry?: DialOutRunnerOptions["waitBeforeDockerRetry"];
   /** The program a service starts (`node <cli entry>`); defaults to this process's. */
   serviceCommand?: string[];
   /** Looks up the account a system unit runs as (`--user`); defaults to the system's user database. */
@@ -485,6 +529,7 @@ export function addDialOutRunnerCommands(runner: Command, dependencies: RunnerDi
         ...(dependencies.sampleIntervalMs !== undefined ? { sampleIntervalMs: dependencies.sampleIntervalMs } : {}),
         ...(dependencies.leaseCheckMs !== undefined ? { leaseCheckMs: dependencies.leaseCheckMs } : {}),
         ...(dependencies.handleSignals !== undefined ? { handleSignals: dependencies.handleSignals } : {}),
+        ...(dependencies.waitBeforeDockerRetry ? { waitBeforeDockerRetry: dependencies.waitBeforeDockerRetry } : {}),
       });
     } catch (error) {
       if (!(error instanceof DialOutRefusedError)) throw error;

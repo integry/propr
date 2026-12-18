@@ -15,6 +15,7 @@ import { joinInstance, readRunnerStatus } from "./runnerDialOutCommands.js";
 import { readRunnerConfig, runnerKeyPath, runnerStatusPath, writePrivateFile } from "../runner/joinConfig.js";
 import { runnerServiceDefinition, RUNNER_REFUSED_EXIT_CODE } from "../runner/serviceInstall.js";
 import { createOwnedStreamRunnerChannel, createStreamRunnerChannel } from "../runner/stdioChannel.js";
+import { DockerRunnerBackend } from "../runner/dockerBackend.js";
 import { DockerSimulator } from "../runner/testing/dockerSimulator.js";
 
 const hostKey = String(generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
@@ -239,6 +240,80 @@ test("closing a forwarded protocol channel ends its stream; closing the stdio ch
     assert.equal(channel.closed, true);
     resolve();
   })));
+});
+
+test("`propr runner run` backs off when Docker is down and recovers without exiting or logging stack traces", async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), "propr-runner-docker-wait-"));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const environment = { PROPR_RUNNER_HOME: configDir };
+  await runCli(["join", "https://propr.example.com", "--token", "prre_build-box.secret", "--no-connect"], {
+    environment, fetchImpl: fakeEnrolment([]), log: () => undefined,
+  });
+  let probes = 0;
+  let launched = 0;
+  const logs: string[] = [];
+  const delays: number[] = [];
+  const diagnostics = [
+    "Cannot connect to the Docker daemon at unix:///private/docker.sock. Is the docker daemon running?",
+    'error during connect: Get "http://%2Fvar%2Frun%2Fdocker.sock/_ping": dial unix /var/run/docker.sock: connect: no such file or directory',
+    'error during connect: Get "http://127.0.0.1:2376/_ping": dial tcp 127.0.0.1:2376: connect: connection refused',
+  ];
+  const backend = new DockerRunnerBackend(async args => {
+    assert.equal(args[0], "ps");
+    const attempt = probes++;
+    return attempt < 5 ? { code: 1, stdout: Buffer.alloc(0), stderr: diagnostics[attempt % diagnostics.length] }
+      : { code: 0, stdout: Buffer.alloc(0), stderr: "" };
+  });
+  await runCli(["run", "--transport", "websocket"], {
+    environment, handleSignals: false, createBackend: () => backend, log: line => logs.push(line),
+    onConnector: connector => { launched++; connector.stop(); },
+    waitBeforeDockerRetry: async delay => {
+      assert.equal(launched, 0, "an uninitialized backend is never connected as an available runner");
+      delays.push(delay);
+      const state = readRunnerStatus(configDir);
+      assert.equal(state.process.running, true);
+      assert.equal(state.connection?.state, "waiting");
+      assert.match(state.connection?.lastError ?? "", /Docker is not reachable/);
+    },
+  });
+  assert.equal(probes, 6);
+  assert.equal(launched, 1);
+  assert.deepEqual(delays, [5_000, 10_000, 20_000, 30_000, 30_000]);
+  assert.equal(logs.length, 5);
+  assert.ok(logs.every(line => /^Docker is not reachable\..*Retrying in \d+s\.$/.test(line)));
+  assert.ok(logs.every(line => !line.includes("docker.sock")));
+  assert.equal(readRunnerStatus(configDir).connection?.state, "stopped");
+});
+
+test("Docker startup retries stop on SIGTERM, and permission errors fail normally", async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), "propr-runner-docker-stop-"));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const environment = { PROPR_RUNNER_HOME: configDir };
+  await runCli(["join", "https://propr.example.com", "--token", "prre_build-box.secret", "--no-connect"], {
+    environment, fetchImpl: fakeEnrolment([]), log: () => undefined,
+  });
+  const before = process.listenerCount("SIGTERM");
+  let probes = 0;
+  const failed = (stderr: string) => new DockerRunnerBackend(async () => {
+    probes++;
+    return { code: 1, stdout: Buffer.alloc(0), stderr };
+  });
+  await runCli(["run", "--transport", "websocket"], {
+    environment,
+    createBackend: () => failed("Cannot connect to the Docker daemon at unix:///var/run/docker.sock"),
+    log: () => { queueMicrotask(() => { process.emit("SIGTERM"); }); },
+    onConnector: () => { assert.fail("stopping during startup must not start a connector"); },
+  });
+  assert.equal(probes, 1);
+  assert.equal(process.listenerCount("SIGTERM"), before);
+  assert.equal(readRunnerStatus(configDir).connection?.state, "stopped");
+
+  await assert.rejects(runCli(["run", "--transport", "websocket"], {
+    environment, handleSignals: false,
+    createBackend: () => failed("Cannot connect to the Docker daemon: permission denied"),
+    log: () => { assert.fail("permission errors must not be hidden as retryable"); },
+  }), /docker ps failed: .*permission denied/);
+  assert.equal(probes, 2, "shutdown released the state lock and the permission failure was attempted once");
 });
 
 test("a refused runner exits 78 by default, or the code --refused-exit-code names", async (t) => {
