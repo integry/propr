@@ -390,7 +390,8 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // request is awaited: publication re-checks both before its mutation, and
     // they are re-checked again before restoring the claimed comments, or a
     // cancelled request would be requeued (or a successor's raced).
-    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record));
+    const holdAutomaticCi = parseClaimedComments(record).some(comment => comment.automaticCiOverlay);
+    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record, holdAutomaticCi));
     if ('done' in notice) return notice.done;
     if (notice.delivery === 'normal_completion') {
         // The normal path already delivered its (no-change) completion and the
@@ -399,7 +400,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
         return delivered ? finishPublishedComment(params, delivered) : { outcome: 'superseded' };
     }
     if (notice.delivery === 'normal_failure') return finishDeliveredFailure(params, record, notice.url);
-    if (parseClaimedComments(record).some(comment => comment.automaticCiOverlay)) {
+    if (holdAutomaticCi) {
         // The worker had already crossed the recorded launch boundary. An
         // ambiguous execution may not spawn another identity, or restore its
         // accepted automatic overlay as ordinary generic work.
