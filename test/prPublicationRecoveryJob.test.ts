@@ -17,6 +17,7 @@ import { up as completionUp, down as completionDown } from '../packages/core/src
 import { up as handoffUp } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
+import { isCurrentPRProcessingLock, persistPRProcessingLockToken } from '../src/jobs/prProcessingLock.js';
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
@@ -52,7 +53,7 @@ let failPRCreate = false;
 let losePushResponse = false;
 let comparisonError: Error | undefined;
 let onPRCreated: (() => Promise<void>) | undefined;
-const heldLocks = new Set<string>();
+const heldLocks = new Map<string, string>();
 let forcePushBeforeClone = false;
 let calls: Array<{ operation: string; args: unknown }> = [];
 let cloneIndex = 0;
@@ -89,7 +90,7 @@ const stateManager = {
     },
 };
 await database.schema.createTable('tasks', table => { table.string('task_id'); table.string('commit_hash'); });
-await mock.module('ioredis', { namedExports: { Redis: class {} } });
+await mock.module('ioredis', { namedExports: { Redis: class { async get(key: string) { return heldLocks.get(key) ?? null; } } } });
 // The spend cap is covered by its own suites; this one keeps the run uncapped.
 await mock.module('../src/jobs/runCostCap.js', { namedExports: {
     withRunCostCap: async (_target: unknown, operation: (guard: unknown) => Promise<unknown>) => operation({ setWorkflowCap: async () => undefined }),
@@ -112,7 +113,7 @@ await mock.module('@propr/core', { namedExports: {
     TaskStates: { PROCESSING: 'processing', COMPLETED: 'completed', CLAUDE_EXECUTION: 'claude_execution', FAILED: 'failed', CANCELLED: 'cancelled' },
     ensureGitRepository: async () => { calls.push({ operation: 'ensureGitRepository', args: [] }); }, createLogFiles: noOp, UsageLimitError: class extends Error {},
     recordLLMMetrics: noOp, loadPrimaryProcessingLabels: async () => ['propr'], sanitizeAgentReport,
-    loadRepositoryVisualPreviewSettings: noOp,
+    loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
     refineWorkflowPreviews, repositoryWorkflowPrompt,
     prepareVisualPreviewEvidence: async () => { calls.push({ operation: 'prepareVisualPreviewEvidence', args: [] }); return { evidence: { assets: [], toolSuggestions: [] } }; },
     cleanupPreparedVisualPreviewEvidence: noOp,
@@ -288,7 +289,13 @@ const modules: Record<string, Record<string, unknown>> = {
         pickUpPendingCommentsWithClaim: async (comments: unknown[]) => ({ commentsToProcess: [...comments, ...pendingComments], pickedUpComments: pendingComments }),
         applyPendingCommentCommandContext: noOp,
     },
-    prCommentReviewJob: { executeReviewProcessing: async (params: { context: { pullRequestNumber: number } }) => { events.push(`review:${params.context.pullRequestNumber}`); return { status: 'complete' }; } },
+    prCommentReviewJob: {
+        executeReviewProcessing: async (params: { context: { pullRequestNumber: number }; isCurrentPRLease: () => Promise<boolean> }) => {
+            assert.equal(await params.isCurrentPRLease(), true, 'the review uses this job’s live PR lease');
+            events.push(`review:${params.context.pullRequestNumber}`);
+            return { status: 'complete' };
+        },
+    },
     reviewFollowupRequests: { scopeDecisionsSectionForFix: () => '' },
     // Scope exclusions read the database; covered by test/reviewScopeExclusions.test.ts.
     reviewScopeExclusions: { scopeExclusionsSectionForFix: async () => '' },
@@ -315,17 +322,24 @@ const modules: Record<string, Record<string, unknown>> = {
     prCommentNoAuthorizedFindings: { handleNoAuthorizedFindings: noOp },
     prTaskTitleHelpers: Object.fromEntries(['buildDeterministicPrTaskSubtitle', 'buildPrTaskTitle', 'buildPrTaskTitleContext', 'buildPrTaskTitleContextHistoryMetadata', 'getPrTaskWorkflowLabel', 'resolvePrTaskWorkflow'].map(name => [name, noOp])),
     prProcessingLock: {
-        acquirePRProcessingLock: async (_redis: unknown, key: string) => { events.push(key); if (heldLocks.has(key)) return false; heldLocks.add(key); return true; },
-        acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey, onContended }: { lockKey: string; onContended: (key: string) => void }, resolveLockKey: () => Promise<string>) => {
+        acquirePRProcessingLock: async (_redis: unknown, key: string, token: string) => {
+            events.push(key);
+            if (heldLocks.has(key)) return false;
+            heldLocks.set(key, token);
+            return true;
+        },
+        acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey, lockToken, onContended }: { lockKey: string; lockToken: string; onContended: (key: string) => void }, resolveLockKey: () => Promise<string>) => {
             const key = await resolveLockKey();
             events.push(key);
             if (heldLocks.has(key)) { onContended(key); return null; }
-            heldLocks.add(key);
+            heldLocks.set(key, lockToken);
             void lockKey;
             return key;
         },
         adoptPRProcessingLock: async () => 'adopted',
-        persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => heldLocks.delete(key),
+        isCurrentPRProcessingLock,
+        persistPRProcessingLockToken,
+        releasePRProcessingLock: async (_redis: unknown, key: string, token: string) => heldLocks.get(key) === token && heldLocks.delete(key),
         startPRProcessingLockHeartbeat: () => noOp,
     },
     closedPullRequestHandoffs: { readPullRequestClosure: async () => null, releaseHeldHandoffOfClosedPullRequest: async () => ({ released: false }) },
@@ -374,6 +388,14 @@ beforeEach(async () => {
 after(async () => {
     await completionDown(database); await checkpointDown(database); await down(database);
     await database.destroy(); await rm(root, { recursive: true, force: true });
+});
+
+test('the recovery fixture runs an ordinary review only with its current PR lease', async () => {
+    const request = job('review-task', 6, '/review');
+    const result = await run({ ...request, data: { ...request.data, commandMode: 'review' } });
+    assert.equal(result.status, 'complete');
+    assert.ok(events.includes('review:42'));
+    assert.equal(heldLocks.size, 0);
 });
 
 async function assertSavedCheckpoint() {

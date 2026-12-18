@@ -34,6 +34,8 @@ let continuation: { source_pr: number; continuation_pr: number; branch_name: str
 let preparationError: Error | undefined;
 let onLockAcquired: (() => void) | undefined;
 let blockedLock: string | undefined;
+let onReviewLease: ((isCurrent: () => Promise<boolean>) => Promise<void>) | undefined;
+const currentLockTokens = new Map<string, string>();
 let resolutionError: Error | undefined;
 let handledStartingComment: unknown;
 let handledTaskIds: string[] = [];
@@ -104,6 +106,7 @@ const noOp = async () => {};
 // Pending PR comments live in this list; only the claim and restore scripts are emulated.
 const pendingCommentLists = new Map<string, string[]>();
 await mock.module('ioredis', { namedExports: { Redis: class {
+    async get(key: string) { return currentLockTokens.get(key) ?? null; }
     async lrange(key: string) { return [...pendingCommentLists.get(key) ?? []]; }
     async del(key: string) { pendingCommentLists.delete(key); return 1; }
     async eval(script: string, _keys: number, key: string, _ttl?: string, ...comments: string[]) {
@@ -157,6 +160,7 @@ await mock.module('@propr/core', { namedExports: {
     db: () => { throw new Error('no database in this test'); },
 } });
 // Real helpers for re-entry tests; the rest of the suite keeps their fakes.
+const realProcessingLock = await import('../src/jobs/prProcessingLock.js');
 const realRecovery = await import('../src/jobs/prCommentCollisionRecovery.js');
 const realPending = await import('../src/jobs/prPendingComments.js');
 let realReentryHelpers = false;
@@ -224,7 +228,14 @@ const modules: Record<string, Record<string, unknown>> = {
             ? realPending.pickUpPendingCommentsWithClaim(...args) : { commentsToProcess: args[0], pickedUpComments: [] },
         applyPendingCommentCommandContext: (...args: Parameters<typeof realPending.applyPendingCommentCommandContext>) => { if (realReentryHelpers) realPending.applyPendingCommentCommandContext(...args); },
     },
-    prCommentReviewJob: { executeReviewProcessing: async (params: { context: { pullRequestNumber: number } }) => { observedParents.push(currentAgentAdmissionNesting()?.parent); events.push(`review:${params.context.pullRequestNumber}`); return { status: 'complete' }; } },
+    prCommentReviewJob: {
+        executeReviewProcessing: async (params: { context: { pullRequestNumber: number }; isCurrentPRLease: () => Promise<boolean> }) => {
+            observedParents.push(currentAgentAdmissionNesting()?.parent);
+            events.push(`review:${params.context.pullRequestNumber}`);
+            await onReviewLease?.(params.isCurrentPRLease);
+            return { status: 'complete' };
+        },
+    },
     reviewFollowupRequests: { scopeDecisionsSectionForFix: () => '' },
     // Scope exclusions read the database; covered by test/reviewScopeExclusions.test.ts.
     reviewScopeExclusions: { scopeExclusionsSectionForFix: async () => '' },
@@ -263,25 +274,33 @@ const modules: Record<string, Record<string, unknown>> = {
     prTaskTitleHelpers: Object.fromEntries(['buildDeterministicPrTaskSubtitle', 'buildPrTaskTitle', 'buildPrTaskTitleContext', 'buildPrTaskTitleContextHistoryMetadata', 'getPrTaskWorkflowLabel', 'resolvePrTaskWorkflow'].map(name => [name, noOp])),
     prProcessingLock: {
         acquirePRProcessingLock: async (_redis: unknown, key: string) => { events.push(key); if (key === blockedLock) return false; onLockAcquired?.(); return true; },
-        acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey, onContended }: { lockKey: string; onContended: (key: string) => void }, resolveLockKey: () => Promise<string>) => {
+        acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey, lockToken, onContended }: { lockKey: string; lockToken: string; onContended: (key: string) => void }, resolveLockKey: () => Promise<string>) => {
             for (;;) {
                 events.push(lockKey);
                 if (lockKey === blockedLock) { onContended(lockKey); return null; }
+                currentLockTokens.set(lockKey, lockToken);
                 onLockAcquired?.();
                 let resolved: string;
                 try {
                     resolved = await resolveLockKey();
                 } catch (error) {
                     events.push(`release:${lockKey}`);
+                    currentLockTokens.delete(lockKey);
                     throw error;
                 }
                 if (resolved === lockKey) return lockKey;
                 events.push(`release:${lockKey}`);
+                currentLockTokens.delete(lockKey);
                 lockKey = resolved;
             }
         },
         adoptPRProcessingLock: async () => 'adopted',
-        persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => { events.push(`release:${key}`); return true; },
+        isCurrentPRProcessingLock: realProcessingLock.isCurrentPRProcessingLock,
+        persistPRProcessingLockToken: async () => 'token',
+        releasePRProcessingLock: async (_redis: unknown, key: string, token: string) => {
+            events.push(`release:${key}`);
+            return currentLockTokens.get(key) === token && currentLockTokens.delete(key);
+        },
         startPRProcessingLockHeartbeat: () => async () => { events.push('stop-heartbeat'); },
     },
     // Durable handoff recovery is covered by test/followupHandoffRecovery.test.ts.
@@ -349,7 +368,7 @@ beforeEach(() => {
     onPredecessorGate = undefined;
     process.env.SYSTEM_TASK_SECRET = 'pr-publication-parent-regression-root';
     refuseCapacity = false; refuseAgentCapacity = false; otherRuns = 0; reconciledLimits.length = 0; nothingSelected = false; persistError = undefined; resolvedWorkflow = undefined; policyLoads = 0; processingMetadata.length = 0; agentError = undefined; agentResult = undefined; postExecutionParams = undefined; onAgentExitedCheckpoint = undefined; onUsageLimitCheckpoint = undefined; onHandleJobError = undefined;
-    onLockAcquired = undefined; blockedLock = undefined; resolutionError = undefined; taskStates.clear();
+    onLockAcquired = undefined; blockedLock = undefined; onReviewLease = undefined; currentLockTokens.clear(); resolutionError = undefined; taskStates.clear();
     cancellations.length = 0; deferralHistory.length = 0;
     events = []; continuation = undefined; preparationError = undefined; handledStartingComment = undefined;
     handledTaskIds = []; onPrepare = undefined; onTaskStateRead = undefined; pullRequestState = {};
@@ -468,6 +487,21 @@ for (const mode of ['review', 'fix']) {
         assert.ok(!events.includes('check-gate'));
     });
 }
+
+test('the review receives a live lock check and loses it after the lock is replaced', async () => {
+    let checked = false;
+    onReviewLease = async isCurrent => {
+        assert.equal(await isCurrent(), true);
+        assert.equal(currentLockTokens.size, 1);
+        for (const key of currentLockTokens.keys()) currentLockTokens.set(key, 'successor-token');
+        assert.equal(await isCurrent(), false);
+        checked = true;
+    };
+    const result = await processPullRequestCommentJob(job('review') as never);
+    assert.equal(result.status, 'complete');
+    assert.equal(checked, true);
+    assert.deepEqual([...currentLockTokens.values()], ['successor-token'], 'cleanup must not release a successor’s lock');
+});
 
 test('review on the continuation keeps its own PR context and exact-head check gate', async () => {
     continuation = { source_pr: 42, continuation_pr: 100, branch_name: 'continuation' };
