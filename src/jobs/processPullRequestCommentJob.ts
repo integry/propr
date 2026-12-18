@@ -76,9 +76,6 @@ const redisClient = new Redis({
     maxRetriesPerRequest: null, enableReadyCheck: false,
 });
 
-/** Internal until the paired collector registration and ingress lanes are verified. */
-const automaticCiBatchEnabled = () => process.env.PROPR_INTERNAL_AUTOMATIC_CI_COOLDOWN === '1';
-
 interface PRData { data: Contribution & { labels: Array<{ name: string }>; state?: string; merged?: boolean } }
 interface PRComment { id: number; body: string; body_html?: string; user: { login: string; type?: string }; created_at: string; pull_request_review_id?: number }
 
@@ -118,7 +115,9 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
 
     const primaryProcessingLabels = await loadPrimaryProcessingLabels();
     const isBatchJob = !!comments && Array.isArray(comments);
-    const stagedBatch = automaticCiBatchEnabled() && Boolean(automaticCiBatchHandle(job, '', ''));
+    // The rollout flag controls new admission only. A durable generation
+    // must keep draining if the operator stops admitting new cohorts.
+    const stagedBatch = Boolean(automaticCiBatchHandle(job, '', ''));
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : commentId !== undefined
         ? [{ id: commentId, body: commentBody!, author: commentAuthor!, type: 'issue' as const }] : [];
     const queuedLlm = job.data.llm;
@@ -533,8 +532,8 @@ function followUpJobStatus(result: { partial: boolean; blocked?: boolean }): { s
 
 // Follow-ups, /fix, ultrafix cycles and reviews run, and record how they end, under their spend cap.
 export const processPullRequestCommentJob = (job: Job<CommentJobData>): Promise<JobResult> =>
-    job.data.automaticCiCooldown?.role === 'fallback' && (!automaticCiBatchEnabled() || !automaticCiBatchHandle(job, '', ''))
-        ? Promise.resolve({ status: 'skipped', reason: 'automatic_ci_fallback_not_enabled' })
+    job.data.automaticCiCooldown?.role === 'fallback' && !automaticCiBatchHandle(job, '', '')
+        ? Promise.resolve({ status: 'skipped', reason: 'automatic_ci_fallback_not_verified' })
         : deferRepositoryWorkflowJob(job, () => withRunCostCap(pullRequestRunCostCapTarget(job), () => processAdmittedPRCommentJob(job)));
 
 /** Rehydrate the authoritative role pair even for a delayed or retried step. */
@@ -657,7 +656,7 @@ async function processLockedPRCommentJob(
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger, commentsToProcess } = context;
     let { llm } = context;
     let launchRuntimeUnknown = false;
-    const batch = automaticCiBatchEnabled() ? automaticCiBatchHandle(job, lockKey, lockToken) : undefined;
+    const batch = automaticCiBatchHandle(job, lockKey, lockToken);
     const recovery = await evaluatePRCommentPreExecutionRecovery({
         job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger,
         keepQueueIdentity: Boolean(batch),
@@ -787,7 +786,7 @@ async function processLockedPRCommentJob(
                 checkActive: async () => {
                     const currentState = await stateManager.getTaskState(taskId);
                     return currentState?.state !== TaskStates.CANCELLED && currentState?.state !== TaskStates.COMPLETED
-                        && await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal });
+                        && currentState?.state !== TaskStates.FAILED && await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal });
                 },
             });
             if (activation.status === 'wait') {
