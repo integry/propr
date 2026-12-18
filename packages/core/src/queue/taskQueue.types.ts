@@ -162,7 +162,18 @@ export interface AutoResolveContext {
     triggerSource: 'pull_request' | 'push' | 'auto_merge' | 'comment' | 'sweep';
 }
 
+export type AutomaticCiCooldownJob = {
+    generation: string;
+    role: 'primary' | 'fallback';
+    primaryJobId: string;
+    fallbackJobId: string;
+    /** Original batch route; agent selection can update fields on the live job attempt. */
+    route: { branchName: string; llm?: string | null; reasoningLevel?: ReasoningLevel };
+};
+
 export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
+    /** Internal generation reference; automatic reports stay in a separate Redis ledger. */
+    automaticCiCooldown?: AutomaticCiCooldownJob;
     /** Verified goal parent from the triggering comment; scope alone grants no authority. */
     agentAdmissionParent?: string;
     /** Stable GitHub user ID when a verified triggering recipient is known. */

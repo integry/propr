@@ -33,13 +33,24 @@ export type AutomaticCiSpoolComment = {
     payload: string;
 };
 
+export type AutomaticCiAppendGuard = {
+    indexKey: string;
+    expectedIndexValue: string;
+    delayedKey: string;
+    primaryJobId: string;
+    primaryScore: string;
+    fallbackJobId: string;
+    fallbackScore: string;
+};
+
 type MutationStatus = 'created' | 'duplicate' | 'stored' | 'withdrawn' | 'superseded'
     | 'closed' | 'missing' | 'full' | 'not-ready' | 'wrong-owner' | 'busy' | 'fenced'
-    | 'changed' | 'conflict' | 'sealed' | 'released' | 'lease-lost' | 'extended' | 'terminal' | 'primary-pending';
+    | 'changed' | 'conflict' | 'sealed' | 'released' | 'lease-lost' | 'extended' | 'terminal' | 'primary-pending' | 'deferred';
 type Mutation = { status: MutationStatus };
 type Claim =
     | { status: 'claimed'; fence: number; version: number }
     | { status: 'sealed' | 'terminal'; executionJobId: string }
+    | { status: 'deferred'; resumeAt: number }
     | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
 type Handoff =
     | { status: 'sealed'; comments: AutomaticCiSpoolComment[] }
@@ -85,7 +96,7 @@ if op == 'open' or op == 'extend' then
     return {'created'}
 end
 if not alive then return {'missing'} end
-if (op == 'read' or op == 'claim' or op == 'release' or op == 'seal' or op == 'settle')
+if (op == 'read' or op == 'claim' or op == 'release' or op == 'seal' or op == 'settle' or op == 'defer')
     and redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
 
 local wake = tonumber(redis.call('HGET', key, 'wake'))
@@ -96,6 +107,12 @@ local sealed = executor ~= false
 local terminal = redis.call('HEXISTS', key, 'terminal') == 1
 
 if op == 'append' or op == 'withdraw' then
+    if op == 'append' and KEYS[2] then
+        if redis.call('GET', KEYS[2]) ~= ARGV[6]
+            or primary ~= ARGV[7] or fallback ~= ARGV[9]
+            or redis.call('ZSCORE', KEYS[3], primary) ~= ARGV[8]
+            or redis.call('ZSCORE', KEYS[3], fallback) ~= ARGV[10] then return {'changed'} end
+    end
     local field = 'r:' .. ARGV[2]
     local rev = tonumber(ARGV[3])
     local storedRev = redis.call('HGET', key, field)
@@ -131,7 +148,7 @@ if op == 'append' or op == 'withdraw' then
     return {'stored'}
 end
 
-if op == 'read' or op == 'settle' then
+if op == 'read' or op == 'settle' or op == 'defer' then
     if not sealed then
         if ARGV[2] == primary or ARGV[2] == fallback then return {'not-ready'} end
         return {'wrong-owner'}
@@ -145,6 +162,17 @@ if op == 'read' or op == 'settle' then
         end
         return {'terminal'}
     end
+    if op == 'defer' then
+        local retryAt = tonumber(ARGV[4])
+        local current = tonumber(redis.call('HGET', key, 'resumeAt') or '0')
+        if retryAt == current and retryAt > now then return {'duplicate'} end
+        if retryAt <= now or retryAt < current or retryAt > tonumber(redis.call('HGET', key, 'maxWake')) then return {'closed'} end
+        local expires = math.max(tonumber(redis.call('HGET', key, 'expires')), retryAt + tonumber(ARGV[5]))
+        redis.call('HSET', key, 'resumeAt', ARGV[4], 'expires', expires)
+        redis.call('PEXPIREAT', key, expires)
+        return {'deferred'}
+    end
+    if now < tonumber(redis.call('HGET', key, 'resumeAt') or '0') then return {'not-ready'} end
     local result = {'sealed'}
     for _, field in ipairs(redis.call('HKEYS', key)) do
         if string.sub(field, 1, 2) == 'h:' then
@@ -160,7 +188,11 @@ end
 local job = ARGV[2]
 if job ~= fallback and job ~= primary then return {'wrong-owner'} end
 if terminal then return {'terminal', executor} end
-if sealed then return {'sealed', executor} end
+if sealed then
+    local resumeAt = redis.call('HGET', key, 'resumeAt')
+    if job == executor and resumeAt and now < tonumber(resumeAt) then return {'deferred', resumeAt} end
+    return {'sealed', executor}
+end
 if now < wake then return {'not-ready'} end
 
 local token = ARGV[3]
@@ -227,7 +259,7 @@ export type AutomaticCiSpoolLease = { jobId: string; lockKey: string; lockToken:
 export class AutomaticCiCooldownSpool {
     constructor(private readonly redis: Pick<Redis, 'eval'>, private readonly keyPrefix = 'pr-auto-ci-cooldown:v1:') {}
 
-    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | undefined, ...args: Array<string | number>): Promise<string[]> {
+    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | undefined, ...args: Array<string | number>): Promise<string[]> {
         identity(scope.repoOwner, 'repository owner');
         identity(scope.repoName, 'repository name');
         identity(scope.generation, 'collector generation');
@@ -242,6 +274,9 @@ export class AutomaticCiCooldownSpool {
         ])).digest('hex');
         const storageKey = this.keyPrefix + hash;
         if (!lease) return await this.redis.eval(SPOOL_SCRIPT, 1, storageKey, operation, ...args) as string[];
+        if ('indexKey' in lease) return await this.redis.eval(SPOOL_SCRIPT, 3,
+            storageKey, lease.indexKey, lease.delayedKey, operation, ...args) as string[];
+
         jobIdentity(lease.jobId);
         if (!lease.lockToken || Buffer.byteLength(lease.lockToken, 'utf8') > 512) throw new RangeError('Invalid PR lock token');
         // A continuation may share its source's PR lock. This does not change
@@ -271,11 +306,13 @@ export class AutomaticCiCooldownSpool {
         return { status: result[0] as MutationStatus };
     }
 
-    async append(scope: AutomaticCiSpoolScope, comment: AutomaticCiSpoolComment): Promise<Mutation> {
+    async append(scope: AutomaticCiSpoolScope, comment: AutomaticCiSpoolComment,
+        guard?: AutomaticCiAppendGuard): Promise<Mutation> {
         positiveInteger(comment.id, 'comment ID');
         positiveInteger(comment.revision, 'comment revision');
         if (Buffer.byteLength(comment.payload, 'utf8') > MAX_PAYLOAD_BYTES) return { status: 'full' };
-        const result = await this.call(scope, 'append', undefined, comment.id, comment.revision, comment.payload, MAX_COMMENTS);
+        const result = await this.call(scope, 'append', guard, comment.id, comment.revision, comment.payload, MAX_COMMENTS, guard?.expectedIndexValue ?? '', guard?.primaryJobId ?? '', guard?.primaryScore ?? '',
+            guard?.fallbackJobId ?? '', guard?.fallbackScore ?? '');
         return { status: result[0] as MutationStatus };
     }
 
@@ -295,6 +332,7 @@ export class AutomaticCiCooldownSpool {
         positiveInteger(leaseMs, 'lease duration');
         if (leaseMs > MAX_LEASE_MS) throw new RangeError('Claim duration exceeds limit');
         const [status, a, b] = await this.call(scope, 'claim', lease, leaseMs, options?.primaryState ?? '');
+        if (status === 'deferred') return { status, resumeAt: Number(a) };
         if (status === 'claimed') return { status, fence: Number(a), version: Number(b) };
         if (status === 'sealed' || status === 'terminal') return { status, executionJobId: a };
         return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
@@ -311,6 +349,13 @@ export class AutomaticCiCooldownSpool {
         if (!Number.isSafeInteger(claim.version) || claim.version < 0) throw new RangeError('Invalid claim version');
         const result = await this.call(scope, 'seal', lease, claim.fence, claim.version);
         return { status: result[0] as MutationStatus };
+    }
+
+    /** Durably retains the sealed overlay before delaying this same active queue job. */
+    async deferExecution(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, retryAt: number): Promise<Mutation> {
+        positiveInteger(retryAt, 'retry time');
+        const [status] = await this.call(scope, 'defer', lease, retryAt, AUTOMATIC_CI_WAKE_SLACK_MS);
+        return { status: status as MutationStatus };
     }
 
     /** Call only after the winning job's completion/cancellation is durably recorded. */

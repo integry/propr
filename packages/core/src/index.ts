@@ -178,6 +178,7 @@ export {
 export type {
     IssueJobData,
     AgentCapacityDeferralData,
+    AutomaticCiCooldownJob,
     CommentJobData,
     TaskImportJobData,
     SystemTaskJobData,
@@ -202,6 +203,8 @@ export { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevalua
 export { evaluateAutoMergeEligibilityWithReason, type AutoMergeEvaluationOutcome, type AutoMergeEligibility, type AutoMergeEligibilityReason, type AutoMergeEligibilityResult } from './webhook/autoMergeEvaluation.js';
 export * from './webhook/pullRequestReadiness.js';
 export { recoverCiFailureFollowups } from './webhook/ciFailureRecovery.js';
+export { AutomaticCiCooldownSpool } from './webhook/automaticCiCooldownSpool.js';
+export type { AutomaticCiAppendGuard, AutomaticCiSpoolScope, AutomaticCiSpoolLease, AutomaticCiSpoolComment } from './webhook/automaticCiCooldownSpool.js';
 export { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './webhook/pendingCommentDrain.js';
 export { loadDeferredUpToDateCandidates, settleDeferredUpToDateCandidate, type DeferredUpToDateCandidate } from './webhook/autoMergeUpToDateRetry.js';
 export * from './webhook/ciFailureFollowup.js';
