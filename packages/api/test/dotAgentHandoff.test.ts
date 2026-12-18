@@ -7,111 +7,24 @@ import { refinePlan } from '../../core/src/services/taskPlanning/refinement.js';
 import { tryGeneratePlanWithFiles } from '../../core/src/services/taskPlanning/planFileGeneration.js';
 import { runPlanFileAgent } from '../../core/src/services/taskPlanning/planFileAgent.js';
 import assert from 'node:assert/strict';
-import { execFileSync, fork } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import knex from 'knex';
-import { closeConnection as closeApiDatabase, DotAgentQueue } from '@propr/core';
 import { DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES } from '@propr/shared';
-import { closeConnection as closeAgentDatabase } from '../../core/src/db/connection.js';
 import { ExecutionAbortedError } from '../../core/src/claude/docker/dockerExecutionOwnership.js';
-import { assertSupportedDotPolicy, DotAgent } from '../../core/src/agents/impl/DotAgent.js';
 import { RunCostGuard, runWithRunCostGuard } from '../../core/src/budget/runCostGuard.js';
 import { executeWithNetworkPolicy } from '../../core/src/network/egressExecution.js';
-import type { RepositoryWorkflow } from '../../core/src/workflow/repositoryWorkflow.js';
 import { executeWithRepositoryWorkflow, repositoryWorkflowExecution } from '../../core/src/workflow/workflowExecution.js';
-import { up } from '../../core/src/db/migrations/20261216000000_create_dot_agent_work.js';
-import { up as addPlanWorkspace } from '../../core/src/db/migrations/20261216010000_add_dot_plan_workspace.js';
-import { up as addMergeSnapshot } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
-import { up as addSubagentDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
-import { up as addReviewWindow } from '../../core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
-import { up as addPlanRefinement } from '../../core/src/db/migrations/20261218000500_add_dot_plan_refinement.js';
-import { up as addPreviewImage } from '../../core/src/db/migrations/20261218020000_add_dot_preview_image_allowed.js';
 import { cleanupPreparedVisualPreviewEvidence, prepareVisualPreviewEvidence } from '../../core/src/services/visualPreviewService.js';
 import { dotPngFixture } from '../../core/test/dotPngFixture.js';
 import { performConflictResolution } from '../../core/src/git/conflictResolution.js';
 import { captureDotMergeSnapshot, bindDotMergeCarrier } from '../../core/src/agents/dot/dotMergeSnapshot.js';
+import { startDotHandoff } from './dotAgentHandoff.fixture.js';
 
 test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolution using the real queue', async t => {
-  const temp = mkdtempSync(join(tmpdir(), 'propr-dot-handoff-'));
-  const storage = () => knex({ client: 'better-sqlite3', connection: { filename: join(temp, 'db.sqlite') }, useNullAsDefault: true });
-  const a = storage();
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: temp, encoding: 'utf8' });
-  await up(a);
-  await addPlanWorkspace(a);
-  await addMergeSnapshot(a);
-  await addSubagentDefaults(a);
-  await addReviewWindow(a);
-  await addPlanRefinement(a);
-  await addPreviewImage(a);
-  git('init', '-q'); git('config', 'user.name', 'Dot test'); git('config', 'user.email', 'dot@example.invalid');
-  writeFileSync(join(temp, 'notes.txt'), 'Before\n');
-  mkdirSync(join(temp, '.propr'));
-  const setupPath = join(temp, '.propr', 'setup.sh');
-  const setupMarker = join(temp, '.propr', 'setup-ran');
-  const setup = '#!/bin/sh\nprintf ran > "$(dirname "$0")/setup-ran"\n';
-  writeFileSync(setupPath, setup, { mode: 0o755 });
-  git('add', 'notes.txt', '.propr/setup.sh'); git('commit', '-qm', 'Fixture');
-  git('config', 'core.excludesFile', '/dev/null');
-  writeFileSync(join(temp, '.git', 'info', 'exclude'), 'db.sqlite*\n');
-  const head = git('rev-parse', 'HEAD').trim();
-  const queue = new DotAgentQueue(a);
-  const repository = 'owner/notes';
-  const model = 'dot-gpt-6.3-astra';
-  const dotSubagentDefaults = { model: 'gpt-6.2-sol', reasoningEffort: 'ultra' } as const;
-  let stopped = false;
-  let restrictPlanner: boolean | 'unknown' = false;
-  const assertPolicy = () => assertSupportedDotPolicy(async () => {
-    if (restrictPlanner === 'unknown') throw new Error('Instance network policy unavailable.');
-    return { mode: restrictPlanner ? 'restricted' : 'open', enforced: restrictPlanner, allow: [], ignoreRepositoryAllow: false };
-  });
-  const agent = new DotAgent({ id: 'dot-id', type: 'dot', alias: 'dot', enabled: true, configPath: '', dockerImage: '',
-    supportedModels: [model], defaultModel: model, dotSubagentDefaults },
-  { queue, workerConfigured: repo => repo === repository, now: Date.now, wait: signal => sleep(10, undefined, { signal }),
-    assertPolicy,
-    stopCheck: () => ({ check: async () => { if (stopped) throw new ExecutionAbortedError(); }, close: async () => undefined }) });
-  // The fake Dot worker owns a separate process, MCP server and SQLite connection.
-  const worker = fork(new URL('./dotWorkerMcp.fixture.ts', import.meta.url), [join(temp, 'db.sqlite'), repository], {
-    execArgv: ['--import', 'tsx'],
-    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
-  });
-  const workerExit = once(worker, 'exit');
-  t.after(async () => {
-    if (worker.connected) worker.disconnect();
-    await workerExit.catch(() => undefined);
-    await Promise.all([a.destroy(), closeApiDatabase(), closeAgentDatabase()]);
-    rmSync(temp, { recursive: true, force: true });
-  });
-  const [{ port }] = await Promise.race([
-    once(worker, 'message', { signal: AbortSignal.timeout(60_000) }),
-    workerExit.then(() => { throw new Error('Fake Dot worker stopped before startup'); }),
-  ]);
-  const call = async (name: string, args: object) => {
-    const http = await fetch(`http://127.0.0.1:${port}/api/mcp`, { method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
-    const data = await http.text();
-    const json = JSON.parse(http.headers.get('content-type')?.includes('text/event-stream')
-      ? data.split('\n').find(line => line.startsWith('data:'))!.slice(5) : data);
-    assert.ok(!json.error && !json.result.isError, data);
-    return JSON.parse(json.result.content[0].text);
-  };
-  const claim = async (includePlanning = false, includeMergeConflicts = false, includeSubagentDefaults = true, reviewsOnly = false) => {
-    for (let attempt = 0; attempt < 300; attempt += 1) {
-      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts, ...(reviewsOnly && { reviewsOnly }), ...(includeSubagentDefaults && { includeSubagentDefaults }) });
-      if (assignment) return assignment;
-      await sleep(10);
-    }
-    throw new Error('No assignment arrived');
-  };
-  const patch = ['diff --git a/notes.txt b/notes.txt', '--- a/notes.txt', '+++ b/notes.txt', '@@ -1 +1 @@', '-Before', '+After', ''].join('\n');
-  const workflow = (config: RepositoryWorkflow) => ({
-    revision: head, fileRevision: head, baseBranch: 'main', config, timeoutMs: 600_000, maxParallelTasks: 1,
-  });
+  const { temp, a, git, setupPath, setupMarker, setup, head, queue, repository, model, dotSubagentDefaults,
+    controls, assertPolicy, agent, call, claim, patch, workflow } = await startDotHandoff(t);
   // Enter the same workflow scope as the implementation processor, without
   // starting any container or handing control to a real worker.
   const running = executeWithRepositoryWorkflow(workflow({ instructions: 'Keep notes concise.' }),
@@ -188,13 +101,13 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const rejected = assert.rejects(pending, ExecutionAbortedError);
   const cancellable = await claim(false, false, false);
   assert.equal('dotSubagentDefaults' in cancellable, false, 'legacy worker sees the previous assignment shape');
-  stopped = true;
+  controls.stopped = true;
   await rejected;
   const cancelledLease = { repository, id: cancellable.id, lease: cancellable.lease };
   assert.equal((await call('complete_dot_work', { ...cancelledLease, result: { status: 'succeeded', summary: 'Too late.', patch } })).accepted, false);
   assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Before\n');
   assert.equal(git('rev-parse', 'HEAD').trim(), head);
-  stopped = false;
+  controls.stopped = false;
   const planning = agent.executeTask({
     worktreePath: join(temp, 'must-not-be-opened'), issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 0 },
     prompt: 'Return the numbered plan files.', githubToken: 'plan-credential-never-forwarded',
@@ -369,7 +282,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.match(secretInPlan.error || '', /worker credential/);
   assert.ok(!secretInPlan.error?.includes(knownSecret));
   for (const policy of [true, 'unknown'] as const) {
-    restrictPlanner = policy;
+    controls.restrictPlanner = policy;
     const restricted = await agent.executeTask({
       worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 0 },
       prompt: 'Return the numbered plan files.', githubToken: '', dotPlanInput: { kind: 'generate' },
@@ -379,7 +292,7 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   }
   assert.equal((await call('claim_dot_work', { repository, includePlanning: true })).assignment, null);
 
-  restrictPlanner = false;
+  controls.restrictPlanner = false;
   const policyError = /cannot enforce this repository’s execution policy/;
   for (const config of [
     { hooks: { after_create: 'bash .propr/setup.sh' } },

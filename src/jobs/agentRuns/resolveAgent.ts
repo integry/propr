@@ -46,6 +46,19 @@ export async function resolveAgentRunPreflight(
     }
 }
 
+/** Definition validation, then the final policy check that may refuse a queued run before its claim. */
+export async function preflightAgentRun(
+    definition: StoredAgentDefinition,
+    log: Logger,
+    validate: (definition: StoredAgentDefinition) => Promise<string | null>,
+    resolve: typeof defaultResolveAgent,
+): Promise<{ resolved?: ResolvedAgentRunAgent; reason?: string }> {
+    const invalid = await validate(definition);
+    if (invalid) return { reason: invalid };
+    const { resolved, policyRefusal } = await resolveAgentRunPreflight(definition, log, resolve);
+    return { resolved, reason: policyRefusal?.message };
+}
+
 /** The definition's agent, or the configured default agent when it names none. */
 export async function defaultResolveAgent(definition: StoredAgentDefinition, log: Logger): Promise<ResolvedAgentRunAgent> {
     const registry = AgentRegistry.getInstance();

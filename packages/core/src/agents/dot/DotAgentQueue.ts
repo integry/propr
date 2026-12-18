@@ -144,17 +144,25 @@ function checkWork(work: DotAgentWorkSubmission): string {
         (work.baseSha !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(work.baseSha))) {
         throw new TypeError('Invalid Dot work request');
     }
+    checkRefinementWork(work);
+    checkWorkTiming(work);
+    checkPlanWork(work);
+    checkMergeWork(work);
+    checkPreviewWork(work);
+    return repository;
+}
+
+function checkRefinementWork(work: DotAgentWorkSubmission): void {
     if (work.planRefinement !== undefined && (work.planRefinement !== true || work.kind !== 'analyze' ||
         !work.taskId || work.issueNumber || work.prNumber || work.baseSha || work.reviewResultTimeoutMs !== undefined)) {
         throw new TypeError('Invalid Dot plan refinement assignment');
     }
-    checkWorkTiming(work);
-    checkPlanWork(work);
-    checkMergeWork(work);
+}
+
+function checkPreviewWork(work: DotAgentWorkSubmission): void {
     if (work.previewImageAllowed !== undefined && (work.previewImageAllowed !== true || work.kind !== 'execute' || !work.baseSha)) {
         throw new TypeError('Invalid Dot preview assignment');
     }
-    return repository;
 }
 
 function checkWorkTiming(work: DotAgentWorkSubmission): void {

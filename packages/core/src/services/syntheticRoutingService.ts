@@ -8,6 +8,7 @@ import { loadSyntheticAgents } from '../config/configManager.js';
 import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../agents/types.js';
 import logger from '../utils/logger.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
+import { DEFAULT_OUTPUT_RESERVE_TOKENS, estimateTaskRequiredTokens } from './syntheticTaskTokens.js';
 import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type RestrictedDotInvocation, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
@@ -17,35 +18,7 @@ import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCap
 export * from './syntheticRoutingTypes.js';
 export { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 export { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
-
-const DEFAULT_OUTPUT_RESERVE_TOKENS = 16_000;
-
-/**
- * Estimate every caller-provided field that can become part of an implementation
- * model's input. Keep this calculation call-scoped so an early selection and all
- * subsequent failover attempts use the same context constraint.
- */
-export function estimateTaskRequiredTokens(options: AgentTaskOptions): number {
-  const inputParts = [options.prompt];
-  if (options.systemPrompt) inputParts.push(options.systemPrompt);
-  if (options.retryReason) inputParts.push(options.retryReason);
-  if (options.tools) inputParts.push(options.tools);
-
-  // A missing custom prompt makes the physical adapters generate one from the
-  // task metadata. Account for the token-bearing values used by that path.
-  if (!options.prompt) {
-    inputParts.push(
-      options.issueRef.repoOwner,
-      options.issueRef.repoName,
-      String(options.issueRef.number),
-      options.branchName || '',
-      options.model || '',
-      options.issueDetails ? JSON.stringify(options.issueDetails) || '' : '',
-    );
-  }
-
-  return estimateTokens(inputParts.join('\n')) + DEFAULT_OUTPUT_RESERVE_TOKENS;
-}
+export { estimateTaskRequiredTokens } from './syntheticTaskTokens.js';
 
 interface EligibleMember extends CapacityCandidate {
   member: SyntheticModelMember;

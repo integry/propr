@@ -34,7 +34,7 @@ import { defaultRunCostCapDeps, withRunCostCap, writeTimelineEvent } from './run
 import { deferOnCapacityRefusal as deferCapacityJob } from './capacityDeferral.js';
 import { runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { checkAgentRunCapacity, checkAgentRunCapacityBeforeClaim, type AgentRunCapacityCheck } from './agentRuns/capacity.js';
-import { defaultResolveAgent, executeAgentRunTask, resolveAgentRunPreflight, type ResolvedAgentRunAgent } from './agentRuns/resolveAgent.js';
+import { defaultResolveAgent, executeAgentRunTask, preflightAgentRun, type ResolvedAgentRunAgent } from './agentRuns/resolveAgent.js';
 
 /**
  * Report-run executor for ProPR Agents.
@@ -435,13 +435,6 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
         return taskFollowsEndedRun(context, correlationId);
     }
 
-    async function preflightAgentRun(definition: StoredAgentDefinition, log: Logger) {
-        const invalid = await deps.validateDefinition(definition);
-        if (invalid) return { reason: invalid };
-        const { resolved, policyRefusal } = await resolveAgentRunPreflight(definition, log, deps.resolveAgent);
-        return { resolved, reason: policyRefusal?.message };
-    }
-
     async function refuseQueuedRun(context: RunContext, reason: string, correlationId: string): Promise<JobResult> {
         const { runId, log } = context;
         if (!await failRun(runId, ['queued'], reason, log)) return claimLost(context, correlationId);
@@ -483,7 +476,7 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
         const stateManager = deps.stateManager();
         const context = { runId, taskId: run.reportTaskId ?? taskId, stateManager, log };
         if (!definition) return refuseQueuedRun(context, UNREADABLE_DEFINITION_REASON, correlationId);
-        const { resolved, reason } = await preflightAgentRun(definition, log);
+        const { resolved, reason } = await preflightAgentRun(definition, log, deps.validateDefinition, deps.resolveAgent);
         if (reason) return refuseQueuedRun(context, reason, correlationId);
 
         // 3. Capacity before claim, with a receipt for runnable routes and capacity waits.
