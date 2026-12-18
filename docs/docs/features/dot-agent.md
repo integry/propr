@@ -222,7 +222,7 @@ An issue implementation or PR follow-up that has **Images** enabled by its effec
 
 ProPR stages the accepted screenshot as transient visual evidence after applying the patch, and applies its existing preview type, destination, and visibility rules. The screenshot never goes into the Git commit. Standard configured or GitHub-triggered previews remain separate. This does not add a direct upload surface for video or for other assignment types.
 
-### Automation and Playground eligibility
+## Automation and Playground eligibility
 
 Dot does not accept ProPR Automation runs (including dry runs and the acting
 phase). Those runs depend on ProPR enforcing tool permissions in the agent's
