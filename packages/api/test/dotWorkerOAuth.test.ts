@@ -117,9 +117,9 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   const tokenInfo = await f.workerOAuth.verifyAccessToken(token.access_token);
   const grantIds = [tokenInfo.extra.grantId];
   const mcp = { config: f.config, status: 'verified' as const, endpoint: f.config };
-  const checklist = () => readDotSetupChecklist(f.redis as never, async () => mcp,
-    async () => ({ status: 'worker_not_configured', eligible: [] }),
-    setup => observeOAuthSetup(setup, f.database));
+  const checklist = () => readDotSetupChecklist(f.redis as never, { readMcp: async () => mcp,
+    readRegistration: async () => ({ status: 'worker_not_configured', eligible: [] }),
+    readOAuth: setup => observeOAuthSetup(setup, f.database) });
   assert.deepEqual(await checklist(), {
     dotSetupStatus: 'configured',
     dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
@@ -185,8 +185,9 @@ test('last work check is historical OAuth claim evidence, not a heartbeat, tool 
   const f = await fixture(t);
   const token = (await f.connect()).access_token;
   const mcp = { config: f.config, status: 'verified' as const, endpoint: f.config };
-  const checklist = (redis = f.redis) => readDotSetupChecklist(redis as never, async () => mcp,
-    async () => ({ status: 'worker_not_configured', eligible: [] }), setup => observeOAuthSetup(setup, f.database));
+  const checklist = (redis = f.redis) => readDotSetupChecklist(redis as never, { readMcp: async () => mcp,
+    readRegistration: async () => ({ status: 'worker_not_configured', eligible: [] }),
+    readOAuth: setup => observeOAuthSetup(setup, f.database) });
   const last = async () => (await checklist()).dotWorkerSetup?.lastOAuthPollAt;
   const work = { id: randomUUID(), repository: repo, kind: 'analyze' as const, model: 'fixture',
     prompt: 'Return a harmless fixture marker', expiresAt: Date.now() + 60_000 };

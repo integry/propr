@@ -83,12 +83,12 @@ test('recent worker evidence is exact-scoped, expires, and serializes no identit
   const result = (workerPolling: 'verified' | 'not_verified') => ({ dotSetupStatus: 'configured', dotSetupChecks: {
     mcpHttps: 'verified', workerRegistration: 'verified', workerPolling,
   } });
-  assert.deepEqual(await readDotSetupChecklist(redis, setup, registration), result('not_verified'));
+  assert.deepEqual(await readDotSetupChecklist(redis, { readMcp: setup, readRegistration: registration }), result('not_verified'));
   await recordDotWorkerPoll(redis, endpoint, auth, 'fixture/not-granted');
   assert.equal(records.size, 0);
   await recordDotWorkerPoll(redis, endpoint, auth, repo);
-  assert.deepEqual(await readDotSetupChecklist(redis, setup, registration), result('verified'));
-  for (const marker of [...records.keys(), JSON.stringify(await readDotSetupChecklist(redis, setup, registration))]) {
+  assert.deepEqual(await readDotSetupChecklist(redis, { readMcp: setup, readRegistration: registration }), result('verified'));
+  for (const marker of [...records.keys(), JSON.stringify(await readDotSetupChecklist(redis, { readMcp: setup, readRegistration: registration }))]) {
     for (const raw of [fixtureBearer, worker.tokenSha256, worker.id, repo, endpoint.resource, endpoint.instanceId]) assert.ok(!marker.includes(raw));
   }
   assert.equal(await readDotWorkerPolling(redis, { ...endpoint, instanceId: 'another-instance' }, [{ worker, repositories: [repo] }]), 'not_verified');
@@ -100,6 +100,6 @@ test('recent worker evidence is exact-scoped, expires, and serializes no identit
   assert.equal(await readDotWorkerPolling(redis, endpoint, [{ worker, repositories: ['fixture/other'] }]), 'not_verified');
   assert.equal(await readDotWorkerPolling(redis, endpoint, []), 'not_verified');
   advance((DOT_WORKER_POLL_TTL_SECONDS + 1) * 1000);
-  assert.deepEqual(await readDotSetupChecklist(redis, setup, registration), result('not_verified'));
+  assert.deepEqual(await readDotSetupChecklist(redis, { readMcp: setup, readRegistration: registration }), result('not_verified'));
   assert.equal(await readDotWorkerPolling({ ...redis, isReady: false }, endpoint, [{ worker, repositories: [repo] }]), 'unknown');
 });

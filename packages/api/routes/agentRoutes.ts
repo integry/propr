@@ -250,7 +250,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
   const router = Router();
   const checkAgentHealth = createAgentHealthCheck({
     loadAgents,
-    readDotSetup: () => readDotSetupChecklist(redis),
+    readDotSetup: includePending => readDotSetupChecklist(redis, { includePending }),
     imageExists: agentDockerImageExists,
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
@@ -266,6 +266,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
+      if (result.dotPendingWork) res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch {
       res.status(500).json({ error: 'Could not check agent health' });

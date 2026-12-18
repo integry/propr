@@ -1,4 +1,5 @@
-import type { DotSetupChecks, DotWorkerSetup } from './dotSetupChecklist.js';
+import type { DotPendingWork } from './dotPendingWork.js';
+import type { DotSetupChecklist, DotSetupChecks, DotWorkerSetup } from './dotSetupChecklist.js';
 import type { Agent, AgentConfig, AgentCredentialCheckResult, DotWorkerSetupStatus, RemoteRuntimeReadiness } from '@propr/core';
 import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
 import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
@@ -38,6 +39,7 @@ export interface AgentHealthResult {
   /** Last authenticated poll evidence is recent, not a persistent connection check. */
   dotSetupChecks?: DotSetupChecks;
   dotWorkerSetup?: DotWorkerSetup;
+  dotPendingWork?: DotPendingWork;
   /** The remote runtime the agent runs on (`sprites`, `fly-machines`); absent for Docker. */
   runtime?: string;
   /** What a remote run would use, e.g. "Sprites, claude CLI 2.1.330". */
@@ -109,7 +111,7 @@ function credentialCheckResult(agentId: string, model: string, credentials: Agen
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
   readDotWorkerSetupStatus?: () => Promise<DotWorkerSetupStatus>;
-  readDotSetup?: () => Promise<{ dotSetupStatus: DotWorkerSetupStatus; dotSetupChecks: DotSetupChecks; dotWorkerSetup?: DotWorkerSetup }>;
+  readDotSetup?: (includePending: boolean) => Promise<DotSetupChecklist>;
   createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
   imageExists?: (image: string) => Promise<boolean>;
   prepareImage?: (image: string) => Promise<void>;
@@ -207,11 +209,13 @@ export function createAgentHealthCheck(dependencies: {
     const config = agents.find(agent => agent.id === agentId);
     if (!config) return undefined;
     if (config.type === 'dot' && dependencies.readDotSetup) {
-      const { dotSetupStatus, dotSetupChecks, dotWorkerSetup } = await dependencies.readDotSetup().catch(() => ({
+      const { dotSetupStatus, dotSetupChecks, dotWorkerSetup, dotPendingWork } = await dependencies.readDotSetup(fresh && config.enabled).catch(() => ({
+        dotPendingWork: { status: 'unavailable' as const },
         dotSetupStatus: 'unavailable' as const, dotWorkerSetup: { oauthAuthorization: 'unknown' as const }, dotSetupChecks: { mcpHttps: 'unknown', workerRegistration: 'unknown', workerPolling: 'unknown' } as const,
       }));
       if (!config.enabled) return { agentId, status: 'disabled', dotSetupChecks, ...(dotWorkerSetup && { dotWorkerSetup }) };
       return { ...dotHealthResult(agentId, dotSetupStatus), dotSetupChecks, ...(dotWorkerSetup && { dotWorkerSetup }),
+        ...(fresh && dotPendingWork && { dotPendingWork }),
         ...(dotSetupChecks.workerPolling === 'verified' ? { detail: 'Recent authenticated Dot worker activity verified.' } : {}) };
     }
     if (!config.enabled) return { agentId, status: 'disabled' };

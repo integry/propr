@@ -65,8 +65,8 @@ test('an actual legacy poll does not verify the OAuth checklist step', async t =
   const legacy = { id: 'legacy-worker', tokenSha256: 'a'.repeat(64), repositories: [repo] };
   const config = { status: 'verified' as const, endpoint: f.config, config: f.config };
   const registration = async () => ({ status: 'configured' as const, eligible: [{ worker: legacy, repositories: [repo] }] });
-  const check = () => readDotSetupChecklist(f.redis as never, async () => config, registration,
-    setup => observeOAuthSetup(setup, f.database));
+  const check = () => readDotSetupChecklist(f.redis as never, { readMcp: async () => config, readRegistration: registration,
+    readOAuth: setup => observeOAuthSetup(setup, f.database) });
   await recordDotWorkerPoll(f.redis as never, f.config, legacy, repo);
   const legacyKey = [...f.marked.keys()][0];
   const bearer: Tokens = await f.connect();
@@ -91,8 +91,9 @@ test('an actual legacy poll does not verify the OAuth checklist step', async t =
 test('a pruned worker cannot resume on repromotion until it reacquires a slot and receives new access', async t => {
   const f = await fixture(t);
   const original = await f.connect();
-  const check = () => readDotSetupChecklist(f.redis as never, async () => ({ status: 'verified', endpoint: f.config, config: f.config }),
-    async () => ({ status: 'worker_not_configured', eligible: [] }), setup => observeOAuthSetup(setup, f.database));
+  const check = () => readDotSetupChecklist(f.redis as never, { readMcp: async () => ({ status: 'verified', endpoint: f.config, config: f.config }),
+    readRegistration: async () => ({ status: 'worker_not_configured', eligible: [] }),
+    readOAuth: setup => observeOAuthSetup(setup, f.database) });
   const originalId = (await f.workerOAuth.verifyAccessToken(original.access_token)).extra.grantId;
   await seedConnections(f, f.config, { count: MAX_DOT_OAUTH_REGISTRATIONS - 1, prefix: 'next-owner', ownerId: secondAdmin.id });
   await f.queue.enqueue({ id: randomUUID(), repository: repo, kind: 'analyze', model: 'synthetic-model',
