@@ -30,6 +30,7 @@ await mock.module('../packages/core/src/config/configStore.js', {
     namedExports: {
         getConfig: readStoredConfig,
         getConfigStrict: readStoredConfig,
+        getConfigWithClient: readStoredConfig,
         saveConfig: async (key: string, value: unknown): Promise<void> => {
             storedKey = key;
             storedConfig = value;
