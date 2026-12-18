@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { ChartNoAxesColumn, LogIn } from 'lucide-react';
 import { isAgentLoginSupported } from '@propr/shared';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
@@ -8,6 +8,7 @@ import { getModelDisplayName } from '../../utils/modelDisplay';
 import type { AgentHealthState } from './useAgentHealth';
 import AgentQuotaUsage from './AgentQuotaUsage';
 import InlineCodeText from './InlineCodeText';
+import { AgentHealthAction, AgentHealthNotice } from './AgentHealthNotice';
 import { piProviderLabel } from './piAgentFieldsUtils';
 
 const NOT_SIGNED_IN = /No (?:credentials are|login is) stored|\bnot (?:logged|signed) in\b/i;
@@ -58,15 +59,26 @@ function antigravityDiagnosticMessage(payload: string): string {
     ? safeAntigravityMessage(envelope.short_error) : '';
 }
 
+function formatAntigravityQuotaWait(wait: string): string {
+  const parts = wait.match(/\d+[dhms]/g) ?? [];
+  const secondsPerUnit: Record<string, number> = { d: 86400, h: 3600, m: 60, s: 1 };
+  const fullHours = Math.floor(parts.reduce((seconds, part) =>
+    seconds + Number.parseInt(part, 10) * secondsPerUnit[part.slice(-1)], 0) / 3600);
+  if (fullHours < 24) return parts.filter(part => Number.parseInt(part, 10) > 0).join(' ') || '0s';
+  const days = Math.floor(fullHours / 24);
+  const hours = fullHours % 24;
+  const dayLabel = `${days} ${days === 1 ? 'day' : 'days'}`;
+  return hours ? `${dayLabel} and ${hours} ${hours === 1 ? 'hour' : 'hours'}` : dayLabel;
+}
+
 function simplifyAntigravityQuota(message: string): string {
-  return message.replace(
+  // Format only the known quota-reset sentence, not general timeout or retry advice.
+  const canonical = message.replace(
     /^(?:RESOURCE_EXHAUSTED \(code 429\): )?Individual quota reached\.(?: Please upgrade your subscription to increase your limits\.)? Resets in ((?:\d+[dhms]){1,4})\./,
-    (_sentence, compact: string) => {
-      const units = compact.match(/\d+[dhms]/g) ?? [];
-      const duration = units.filter(unit => Number.parseInt(unit, 10) > 0).join(' ') || '0s';
-      return `Antigravity quota resets in ${duration}.`;
-    },
+    'Antigravity quota resets in $1.',
   );
+  return canonical.replace(/^(Antigravity quota resets in )((?:\d{1,9}[dhms][ \t]*){1,4})\./,
+    (_sentence, prefix: string, wait: string) => `${prefix}${formatAntigravityQuotaWait(wait)}.`);
 }
 
 // The CLI can send both a human message and a diagnostic envelope. Keep the
@@ -104,47 +116,45 @@ function credentialMessage(health: AgentHealthResult, type: AgentConfig['type'])
   return error || 'Agent check failed.';
 }
 
-export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck, readOnly }: {
+export default function AgentHealthFeedback({ agent, health, onLogin, onRecheck, readOnly, setupActions }: {
   agent: AgentConfig;
   health: AgentHealthState;
   onLogin: () => void;
   onRecheck?: () => void;
   readOnly: boolean;
+  setupActions?: ReactNode;
 }) {
   const [showUsage, setShowUsage] = useState(false);
   const usageId = useId();
   if (health.status === 'preparing') return (
-    <div role="status" className="mt-2 min-w-0 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-      <p className="font-medium">Preparing agent image…</p>
-      <p className="mt-1">The worker is preparing this agent. This can take several minutes. Keep the worker running; availability will be checked automatically when preparation finishes.</p>
-    </div>
+    <AgentHealthNotice tone="progress" title="Preparing agent image…"
+      summary="The worker is preparing this agent. This can take several minutes. Keep the worker running; availability is checked automatically when preparation finishes."
+      actions={setupActions} />
   );
   if (health.status !== 'error') return null;
   const rateLimited = health.errorCode === 'rate_limit';
+  const canLogIn = !rateLimited && isAgentLoginSupported(agent.type) && (health.errorCode === 'auth_required' || Boolean(setupActions));
   const title = health.errorCode === 'preparation_failed' ? 'Agent image preparation failed'
     : health.errorCode === 'runtime_unavailable' ? 'Agent runtime unavailable' : rateLimited ? 'Rate limit exceeded'
     : health.errorCode === 'auth_required' ? authRequiredTitle(health) : 'Agent unavailable';
+  const actions = (rateLimited || canLogIn || onRecheck || setupActions) ? <>
+    {rateLimited && (
+      <AgentHealthAction onClick={() => setShowUsage(current => !current)} aria-expanded={showUsage} aria-controls={usageId}>
+        <ChartNoAxesColumn className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />View Quota / Usage
+      </AgentHealthAction>
+    )}
+    {canLogIn && (
+      <AgentHealthAction onClick={onLogin} disabled={readOnly}>
+        <LogIn className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />Log in
+      </AgentHealthAction>
+    )}
+    {setupActions}
+    {onRecheck && <AgentHealthAction onClick={onRecheck} disabled={readOnly}>Check again</AgentHealthAction>}
+  </> : undefined;
   return (
     <>
-      <div className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-        <div role="alert" className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-          <p className="font-medium">{title}</p>
-          <p className="mt-1"><InlineCodeText text={credentialMessage(health, agent.type)} /></p>
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          {rateLimited && (
-            <button type="button" onClick={() => setShowUsage(current => !current)} aria-expanded={showUsage} aria-controls={usageId} className="inline-flex min-h-9 items-center gap-1.5 rounded-md bg-primary-600 px-3 py-1.5 font-medium text-white hover:bg-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2">
-              <ChartNoAxesColumn className="h-3.5 w-3.5" aria-hidden="true" />View Quota / Usage
-            </button>
-          )}
-          {health.errorCode === 'auth_required' && isAgentLoginSupported(agent.type) && (
-            <button type="button" onClick={onLogin} disabled={readOnly} className="inline-flex min-h-9 items-center gap-1.5 rounded-md bg-primary-600 px-3 py-1.5 font-medium text-white hover:bg-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-gray-300">
-              <LogIn className="h-3.5 w-3.5" aria-hidden="true" />Log in
-            </button>
-          )}
-          {onRecheck && <button type="button" onClick={onRecheck} disabled={readOnly} className="min-h-9 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 disabled:cursor-not-allowed">Check again</button>}
-        </div>
-      </div>
+      <AgentHealthNotice role="alert" tone={rateLimited ? 'attention' : 'error'} title={title}
+        summary={<InlineCodeText text={credentialMessage(health, agent.type)} />} actions={actions} />
       {rateLimited && showUsage && <AgentQuotaUsage agent={agent} id={usageId} />}
     </>
   );

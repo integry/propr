@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { MultiSelectMode } from './AgentModelSelectorParts';
+import { MultiSelectMode, SingleSelectMode } from './AgentModelSelectorParts';
 
 describe('MultiSelectMode responsive layout', () => {
   it('keeps multi-agent execution controls shrinkable and wrappable', () => {
@@ -28,5 +28,20 @@ describe('MultiSelectMode responsive layout', () => {
     const chips = screen.getByText('GPT-5.6 Sol').parentElement?.parentElement;
     expect(chips).toHaveClass('min-w-0', 'flex-1', 'flex-wrap');
     expect(screen.getByText('GPT-5.6 Sol').parentElement).toHaveClass('max-w-full', 'min-w-0');
+  });
+});
+
+describe('SingleSelectMode provider identity', () => {
+  const handlers = { onAgentChange: vi.fn(), onModelChange: vi.fn() };
+  const dot = { type: 'dot' as const, alias: 'external-worker', enabled: true, supportedModels: ['dot-gpt-6.3-astra'] };
+  const claude = { type: 'claude' as const, alias: 'dot-team', enabled: true, supportedModels: ['claude-opus-5-5'] };
+
+  it('uses the Dot agent type before a model is selected and avoids guessing from another alias', () => {
+    const props = { compact: true, disabled: false, className: '', enabledAgents: [dot, claude],
+      availableModels: [], showMultiOption: false, selectedModel: null, ...handlers };
+    const { rerender } = render(<SingleSelectMode {...props} selectedAgent={dot.alias} />);
+    expect(screen.getByTestId('dot-provider-logo')).toHaveAttribute('aria-hidden', 'true');
+    rerender(<SingleSelectMode {...props} selectedAgent={claude.alias} selectedModel={dot.supportedModels[0]} />);
+    expect(screen.queryByTestId('dot-provider-logo')).not.toBeInTheDocument();
   });
 });

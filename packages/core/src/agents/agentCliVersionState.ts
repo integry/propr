@@ -68,12 +68,12 @@ function nextAutomaticRetryAt(status: UnifiedImageStatus, now = Date.now()): str
 }
 
 /**
- * Compares each enabled agent's configured CLI version with the version of the
- * agent the live registry runs. Disabled agents have no image to prepare.
+ * Compares enabled, locally image-backed agents' configured CLI versions with the
+ * versions the live registry runs. External Dot workers have no local CLI image.
  */
 export function describeAgentCliVersionStates(configs: AgentConfig[], registry: RegistryView): AgentCliVersionState[] {
     const image = registry.getOperationalStatus().unifiedAgentImage;
-    return configs.filter(config => config.enabled).map(config => {
+    return configs.filter(config => config.enabled && config.type !== 'dot').map(config => {
         const live = registry.getAgentByAlias(config.alias);
         const effective = live && live.config.type === config.type ? configuredCliVersion(live.config) : null;
         const configuredVersion = configuredCliVersion(config);

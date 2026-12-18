@@ -12,7 +12,7 @@ import { planAgentRunMcpTransport } from '../packages/core/src/agents/runtime/ag
 import { DOCKER_RUNTIME_CAPABILITIES } from '../packages/core/src/agents/runtime/dockerRuntime.ts';
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.ts';
 import { assertAgentRuntimeSupports } from '../packages/core/src/agents/runtime/registry.ts';
-import { SpritesMcpForward, SpritesMcpForwardError } from '../packages/core/src/agents/runtime/sprites/spritesMcpForward.ts';
+import { SpritesMcpForward, SpritesMcpForwardError, generateSpritesMcpKeyPair } from '../packages/core/src/agents/runtime/sprites/spritesMcpForward.ts';
 import {
     SPRITES_MCP_FORWARD_PORT, SPRITES_MCP_SSHD_DEAD_PEER_MS, SPRITES_MCP_SSHD_PORT, isSpritesMcpForwardUrl, spritesMcpAuthorizedKey, spritesMcpForwardTarget, spritesMcpSshdConfig,
     type SpritesMcpForwardTarget,
@@ -373,7 +373,7 @@ test('each forward uses its own client and host keys, and an impostor sshd is re
     await Promise.all(forwards.map(forward => forward.close()));
     assert.notEqual(first.sshd.started[0].authorizedKeys, second.sshd.started[0].authorizedKeys);
     const impostor = forwardSprite();
-    impostor.sshd.hostKeyOverride = ssh2.utils.generateKeyPairSync('ed25519').private;
+    impostor.sshd.hostKeyOverride = generateSpritesMcpKeyPair().private;
     await assert.rejects(SpritesMcpForward.start({ sprite: impostor.sprite as never, target: target(), signal: AbortSignal.timeout(10_000), onLost: () => {} }),
         (error: SpritesMcpForwardError) => error.code === 'MCP_TRANSPORT_LOST' && /could not be established/.test(error.message));
     assert.equal(impostor.sshd.authAttempts, 0, 'the worker never authenticates to an unverified host');

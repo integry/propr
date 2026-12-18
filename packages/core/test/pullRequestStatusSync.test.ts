@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import knexFactory, { type Knex } from 'knex';
 import { PR_BODY_MAX_LENGTH } from '@propr/shared';
@@ -70,7 +74,8 @@ class FakeRedis {
 
 interface FakePull {
     state: string; merged: boolean; mergeable: boolean | null; body: string;
-    head: { sha: string; ref: string; repo: { full_name: string } | null }; base: { ref: string; sha: string };
+    head: { sha: string; ref: string; repo: { full_name: string } | null };
+    base: { ref: string; sha: string; repo?: { id: number; html_url: string } };
     labels?: Array<{ name: string }>;
 }
 
@@ -373,6 +378,23 @@ test('the block is removed when the pull request is merged or closed', async () 
     assert.equal(github.pull.body, HUMAN_BODY);
 });
 
+test('a late owned status block on a closed pull request is removed from the final body', async () => {
+    await addTask('issue', 'completed');
+    assert.equal(await sync(), 'updated');
+    const written = github.pull.body;
+    github.pull = { ...github.pull, state: 'closed', merged: true, body: HUMAN_BODY };
+
+    const request = github.request.bind(github);
+    let pullReads = 0;
+    github.request = async (route, params) => {
+        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}' && ++pullReads === 2) github.pull.body = written;
+        return await request(route, params);
+    };
+    assert.equal(await sync(), 'removed');
+    assert.equal(pullReads, 2, 'the status surfaces may differ even when the pull request facts are stable');
+    assert.equal(github.pull.body, HUMAN_BODY);
+});
+
 test('the block is written in every repository, whatever the title setting says', async () => {
     await addTask('issue', 'completed');
     assert.equal(await sync(), 'updated');
@@ -390,6 +412,89 @@ test('pull requests ProPR did not create get no block', async () => {
     assert.equal(await sync(), 'skipped');
     assert.equal(github.writes().length, 0);
     assert.equal(github.pull.body, HUMAN_BODY);
+});
+
+test('a sync without local ownership leaves another status block alone, open or closed', async () => {
+    const ownerTask = await addTask('issue', 'completed');
+    assert.equal(await sync(), 'updated');
+    const ownedBody = github.pull.body;
+    assert.ok(extractPullRequestStatusBlock(ownedBody));
+
+    // The peer is looking at the same GitHub PR with only a review record in its local database.
+    await database('tasks').where({ task_id: ownerTask }).del();
+    await addTask('review', 'completed', {}, PR);
+    resetPullRequestStatusProvenanceForTests();
+    github.calls.length = 0;
+    for (const [state, merged] of [['open', false], ['closed', false], ['closed', true]] as const) {
+        github.pull.state = state;
+        github.pull.merged = merged;
+        assert.equal(await sync(), 'skipped');
+        assert.equal(github.pull.body, ownedBody);
+        assert.equal(github.writes().length, 0, 'does not trigger another edited webhook');
+    }
+    github.pull.labels = [{ name: 'ultrafix' }];
+    assert.equal(await sync(), 'skipped');
+    assert.equal(github.pull.body, ownedBody);
+    assert.deepEqual(github.pull.labels, [], 'still cleans up a manual Ultrafix label on close');
+});
+
+test('verified foreign origin blocks status writes even with a local implementation record', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'propr-status-origin-'));
+    const path = join(directory, 'registry.json');
+    const repositoryId = '377';
+    const issuer = 'status-peer';
+    const key = generateKeyPairSync('ed25519');
+    const host = 'github.com';
+    const message = Buffer.from(JSON.stringify(['propr-pr-origin-v1', host, repositoryId, PR, issuer]));
+    const signature = sign(null, message, key.privateKey).toString('base64url');
+    const env = {
+        PROPR_INSTANCE_ID: process.env.PROPR_INSTANCE_ID,
+        PROPR_PR_ORIGIN_REGISTRY_FILE: process.env.PROPR_PR_ORIGIN_REGISTRY_FILE,
+    };
+    t.after(async () => {
+        for (const [name, value] of Object.entries(env)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+        await rm(directory, { recursive: true, force: true });
+    });
+    await writeFile(path, JSON.stringify({
+        version: 1,
+        issuers: [{ id: issuer, repositories: [repositoryId], publicKey: key.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }],
+        origins: [{ host, repositoryId, pullRequestNumber: PR, issuer, signature }],
+    }), { mode: 0o600 });
+    process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = path;
+    process.env.PROPR_INSTANCE_ID = issuer;
+    github.pull.base.repo = { id: Number(repositoryId), html_url: `https://${host}/${REPOSITORY}` };
+    await addTask('issue', 'completed');
+    assert.equal(await sync(), 'updated', 'the issuer still maintains its own status');
+    const written = github.pull.body;
+    github.calls.length = 0;
+    process.env.PROPR_INSTANCE_ID = 'status-local';
+    github.pull.mergeable = false;
+    assert.equal(await sync(), 'skipped');
+    assert.deepEqual(github.calls.map(call => call.route), ['GET /repos/{owner}/{repo}/pulls/{pull_number}']);
+    assert.equal(github.pull.body, written, 'do not change a positively verified peer status');
+    github.pull.state = 'closed';
+    github.pull.labels = [{ name: 'ultrafix' }];
+    assert.equal(await sync(), 'skipped');
+    assert.equal(github.writes().length, 0);
+    assert.deepEqual(github.pull.labels, [{ name: 'ultrafix' }]);
+
+    const request = github.request.bind(github);
+    let pullReads = 0;
+    github.request = async (route, params) => {
+        const response = await request(route, params);
+        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}' && pullReads++ === 0) delete response.data.base.repo;
+        return response;
+    };
+    assert.equal(await sync(), 'skipped', 'ownership evidence on the final read also stops the sync');
+    assert.equal(pullReads, 2);
+    assert.equal(github.writes().length, 0);
+    github.request = request;
+
+    github.pull.base.repo.id++;
+    assert.equal(await sync(), 'removed', 'a receipt for a different authenticated repository id proves nothing');
 });
 
 test('concurrent transitions do not interleave their body writes', async () => {

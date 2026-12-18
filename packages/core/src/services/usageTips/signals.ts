@@ -1,5 +1,6 @@
 import type { Knex } from 'knex';
 import type { UsageTipSignals } from '@propr/shared';
+import { readIndexingTipSignals } from './indexingEvidence.js';
 
 const LIMIT = 1000;
 const WINDOW_MS = 30 * 86_400_000;
@@ -19,7 +20,7 @@ const json = (raw: unknown): Record<string, unknown> => {
 export async function collectUsageTipSignals(database: Knex, now = Date.now()): Promise<UsageTipSignals> {
   const signals: UsageTipSignals = Object.fromEntries([
     'tasks', 'oneOffTasks', 'review', 'fix', 'switch', 'use', 'merge', 'ultrafix', 'manualCycles',
-    'goals', 'plans', 'todos', 'indexingFailures', 'indexingSlow', 'distinctAgents', 'distinctModels',
+    'goals', 'plans', 'todos', 'distinctAgents', 'distinctModels',
     'tankEnabled', 'tankRecords', 'mcpEnabled', 'mcpGrants', 'notifications', 'inboxActions',
     'mcpUsage', 'visualPreviewRepos', 'repoChatMessages', 'epicPlans',
   ].map(key => [key, null]));
@@ -63,16 +64,14 @@ export async function collectUsageTipSignals(database: Knex, now = Date.now()): 
       signals[key] = rows.length;
     })),
     guarded(async () => {
-      const rows = await database('llm_logs').select('agent_alias', 'model_name', 'execution_type', 'success', 'duration_ms', 'start_time')
+      const rows = await database('llm_logs').select('agent_alias', 'model_name', 'start_time')
         .whereNot('execution_type', 'usage-tips-selection').orderBy('log_id', 'desc').limit(LIMIT);
       if (rows.some(r => !Number.isFinite(usageSignalTimestamp(r.start_time)))) return;
       const logs = rows.filter(r => recent(r.start_time));
       signals.distinctAgents = logs.some(r => !r.agent_alias) || rows.length === LIMIT ? null : new Set(logs.map(r => r.agent_alias)).size;
       signals.distinctModels = logs.some(r => !r.model_name) || rows.length === LIMIT ? null : new Set(logs.map(r => r.model_name)).size;
-      const indexing = logs.filter(r => r.execution_type === 'summarization');
-      signals.indexingFailures = indexing.some(r => r.success === null) ? null : indexing.filter(r => r.success === false || r.success === 0).length;
-      signals.indexingSlow = indexing.some(r => r.duration_ms === null) ? null : indexing.filter(r => r.duration_ms >= 120_000).length;
     }),
+    guarded(async () => { Object.assign(signals, await readIndexingTipSignals(database, now)); }),
     guarded(async () => {
       const row = await database('system_configs').where({ key: 'agent_tank' }).first('value');
       const value = row ? json(row.value).enabled : false;

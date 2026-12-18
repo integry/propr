@@ -7,6 +7,7 @@ import {
   resolveVersion,
 } from '@propr/core';
 import type { AgentConfig, AgentType, CliVersionType } from '@propr/core';
+import { normalizeDotSubagentDefaults } from '@propr/shared';
 import { normalizeAgentsConfig, validateAgentsConfig } from './configHelpers.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 
@@ -27,7 +28,7 @@ export function resolveDefaultAgentAlias(
   const enabledAliases = new Set(enabledAgents.map(agent => agent.alias));
   for (const alias of additionalEnabledAliases) enabledAliases.add(alias);
   if (currentDefault && enabledAliases.has(currentDefault)) return currentDefault;
-  return enabledAgents[0]?.alias;
+  return enabledAgents.find(agent => agent.type !== 'dot')?.alias;
 }
 
 function requiresExplicitVersionSpec(versionType: CliVersionType): boolean {
@@ -97,6 +98,13 @@ export async function prepareAgentsUpdate(
   for (const agent of normalizedAgents) {
     const processedAgent = { ...agent };
     const agentType = agent.type as AgentType;
+    if (agent.type === 'dot') {
+      const defaults = normalizeDotSubagentDefaults(agent.dotSubagentDefaults);
+      if (defaults) processedAgent.dotSubagentDefaults = defaults;
+      else delete processedAgent.dotSubagentDefaults;
+      processedAgents.push(processedAgent);
+      continue;
+    }
     if (!agent.enabled) {
       // Disabled agents do not affect the unified bundle. Preserve a previously
       // resolved version when available and avoid making unrelated settings
@@ -135,7 +143,8 @@ export async function prepareAgentsUpdate(
     processedAgents.push(processedAgent);
   }
 
-  const versionConflicts = findAgentCliVersionConflicts(processedAgents);
+  const localAgents = processedAgents.filter(agent => agent.type !== 'dot');
+  const versionConflicts = findAgentCliVersionConflicts(localAgents);
   if (versionConflicts.length > 0) {
     const details = versionConflicts
       .map(conflict => `${conflict.agentType} (${conflict.aliases.join(', ')}: ${conflict.versions.join(' vs ')})`)
@@ -146,12 +155,13 @@ export async function prepareAgentsUpdate(
     };
   }
 
+  if (localAgents.length === 0) return { processedAgents };
   try {
     const bundleImage = preparationDeps.generateAgentBundleImageTag(
-      getAgentCliVersionMatrix(processedAgents),
+      getAgentCliVersionMatrix(localAgents),
       preparationDeps.computeContentHash(),
     );
-    for (const agent of processedAgents) agent.dockerImage = bundleImage;
+    for (const agent of localAgents) agent.dockerImage = bundleImage;
   } catch (error) {
     console.error('Failed to derive managed agent image:', error);
     return {

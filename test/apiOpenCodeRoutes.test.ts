@@ -200,7 +200,21 @@ describe('OpenCode API routes', () => {
 
         assert.equal(res.statusCode, 400);
         assert.deepEqual(res.body, {
-            error: "Invalid agent type 'llama'. Must be one of: antigravity, claude, codex, grok, opencode, pi, vibe"
+            error: "Invalid agent type 'llama'. Must be one of: antigravity, claude, codex, dot, grok, opencode, pi, vibe"
         });
+    });
+
+    test('Dot is recognized but does not have local agent CLI versions', async () => {
+        const getAvailableVersions = mock.fn(async () => {
+            throw new Error('Dot must not query local agent versions');
+        });
+        const routes = createAgentVersionRoutes({ getAvailableVersions });
+        const res = createMockResponse();
+
+        await routes.getVersions({ params: { agentType: 'dot' } } as never, res as never);
+
+        assert.equal(res.statusCode, 400);
+        assert.deepEqual(res.body, { error: 'Dot does not use a local agent CLI' });
+        assert.equal(getAvailableVersions.mock.calls.length, 0);
     });
 });

@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import type { ReactNode } from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -45,7 +46,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('ExperimentalSettingsSection', () => {
-  it('groups voice briefings and dashboard AI summaries under one opt-in heading', () => {
+  it.runIf(DASHBOARD_AI_ACTIVITY_AVAILABLE)('groups voice briefings and dashboard AI summaries under one opt-in heading', () => {
     const onChange = vi.fn();
     render(<ExperimentalSettingsSection dashboardSummaryEnabled={false} onDashboardSummaryChange={onChange} />, { wrapper: Wrapper });
 
@@ -61,7 +62,15 @@ describe('ExperimentalSettingsSection', () => {
     expect(onChange).toHaveBeenCalledWith(true);
   });
 
-  it.each(['experimental', 'dashboard summary', 'voice'])('is found by a settings search for %j', query => {
+  it.skipIf(DASHBOARD_AI_ACTIVITY_AVAILABLE)('hides the paused summary toggle even with a saved opt-in, without affecting voice', () => {
+    const onChange = vi.fn();
+    render(<ExperimentalSettingsSection dashboardSummaryEnabled onDashboardSummaryChange={onChange} />, { wrapper: Wrapper });
+    expect(screen.queryByRole('checkbox', { name: 'Dashboard AI summaries' })).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Enable voice briefings' })).toBeEnabled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each(['experimental', 'voice', ...(DASHBOARD_AI_ACTIVITY_AVAILABLE ? ['dashboard summary'] : [])])('is found by a settings search for %j', query => {
     render(
       <SettingsNavigation sections={[{
         id: 'experimental',
@@ -73,7 +82,9 @@ describe('ExperimentalSettingsSection', () => {
     );
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: query } });
     expect(screen.getByRole('checkbox', { name: 'Enable voice briefings' })).toBeVisible();
-    expect(screen.getByRole('checkbox', { name: 'Dashboard AI summaries' })).toBeChecked();
+    const summary = screen.queryByRole('checkbox', { name: 'Dashboard AI summaries' });
+    if (DASHBOARD_AI_ACTIVITY_AVAILABLE) expect(summary).toBeChecked();
+    else expect(summary).not.toBeInTheDocument();
   });
 });
 

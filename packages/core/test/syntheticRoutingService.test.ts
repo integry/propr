@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, describe, test } from 'node:test';
 import knex, { type Knex } from 'knex';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import { DOT_AUTOMATION_REFUSAL, type SyntheticAgentConfig } from '@propr/shared';
 import {
   SyntheticPoolExhaustedError,
   SyntheticRoutingService,
@@ -120,6 +120,41 @@ after(async () => {
 });
 
 describe('SyntheticRoutingService', () => {
+  test('policy rechecks live pool membership both before the first selection and on fallback', async () => {
+    const db = await database();
+    const pool = config();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const dotModel = 'dot-gpt-6.3-astra';
+    const dot = new FakeAgent({ ...direct('dot-worker', dotModel).config, type: 'dot' });
+    const router = service(db, pool, [large, small, dot]);
+    const addDot = () => pool.models[0].members.push({
+      id: '33333333-3333-4333-8333-333333333333', directAgentAlias: 'dot-worker', model: dotModel, enabled: true, priority: 0,
+    });
+
+    await router.assertDotInvocationSupported('pool', 'smart', 'automation');
+    const restricted = () => router.begin({ requestedAgentAlias: 'pool', requestedModel: 'smart', rejectDotFor: 'automation' });
+    addDot();
+    await assert.rejects(restricted().assertSubscriptionUsageAvailable(), { message: DOT_AUTOMATION_REFUSAL });
+    await assert.rejects(restricted().select(), { message: DOT_AUTOMATION_REFUSAL });
+    await assert.rejects(router.assertDotInvocationSupported('pool', 'smart', 'automation'), { message: DOT_AUTOMATION_REFUSAL });
+    assert.equal((await db('synthetic_routing_cursors')).length, 0, 'no selection or charge for a live mixed pool');
+    pool.models[0].members.pop();
+    const firstAttempt = large.executeTask.bind(large);
+    large.executeTask = async options => {
+      addDot();
+      large.taskResults.push(new Error('mock provider failure after pool edit'));
+      return firstAttempt(options);
+    };
+    await assert.rejects(restricted().executeTask({
+      prompt: 'offline fixture', taskId: 'policy-run', worktreePath: '/tmp/mock', githubToken: '',
+      issueRef: { repoOwner: 'test', repoName: 'repo', number: 1 },
+    }), { message: DOT_AUTOMATION_REFUSAL });
+    assert.equal(large.taskCalls.length, 1);
+    assert.equal(small.taskCalls.length, 0, 'do not silently send the request to another provider');
+    assert.equal(dot.taskCalls.length, 0);
+  });
+
   test('subscription preflight waits for transient telemetry without choosing a member or spending', async () => {
     const db = await database();
     const pool = config({ usageA: { sessionMaxPercent: 80 }, usageB: { weeklyMaxPercent: 80 } });

@@ -13,6 +13,7 @@ import { setOutcomeActivityPublisher, type CompletionLoader } from '../services/
  * dismissal state: dismissing a notification must not resolve a blocker.
  */
 
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { collectNarrativeFacts, createDashboardNarrative, type NarrativeModel } from './dashboardNarrative.js';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
@@ -59,6 +60,8 @@ export interface DashboardRoutesDeps {
   liveDetails?: (taskId: string) => Promise<LiveDetailsSnapshot | null>;
   now?: () => Date;
   narrativeModel?: NarrativeModel;
+  /** Test seam for preserving coverage of the enabled release path. */
+  narrativeAvailable?: boolean;
   /** The experimental dashboard AI summary is opt-in; production reads `dashboard_summary_enabled`. */
   isSummaryEnabled?: () => Promise<boolean>;
   /** Resolves the `repository` filter to a configured, visible repository. */
@@ -225,6 +228,8 @@ export function createDashboardRoutes(deps: DashboardRoutesDeps) {
   }
 
   const narrative = createDashboardNarrative(deps.narrativeModel ?? (async () => null));
+  const narrativeAvailable = deps.narrativeAvailable ?? DASHBOARD_AI_ACTIVITY_AVAILABLE;
+  const isNarrativeEnabled = async () => narrativeAvailable && (deps.isSummaryEnabled ? await deps.isSummaryEnabled() : true);
 
   // Lets the dashboard check the opt-in before asking for a narrative, so a
   // disabled summary costs no narrative request and renders no bar. An
@@ -233,7 +238,7 @@ export function createDashboardRoutes(deps: DashboardRoutesDeps) {
   async function getNarrativeStatus(_req: Request, res: Response): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      res.json({ enabled: deps.isSummaryEnabled ? await deps.isSummaryEnabled() : true });
+      res.json({ enabled: await isNarrativeEnabled() });
     } catch {
       res.status(503).json({ error: 'Dashboard summary status is unavailable' });
     }
@@ -244,7 +249,7 @@ export function createDashboardRoutes(deps: DashboardRoutesDeps) {
     if (repository === null) return;
     res.setHeader('Cache-Control', 'no-store');
     try {
-      if (deps.isSummaryEnabled && !await deps.isSummaryEnabled()) {
+      if (!await isNarrativeEnabled()) {
         res.json({ repository, enabled: false, summary: null });
         return;
       }

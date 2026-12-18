@@ -35,6 +35,7 @@ export function scheduleManagedDiagnostics(): () => void {
                 }
                 const agent = agents[nextAgent % count];
                 nextAgent = (nextAgent + 1) % count;
+                if (agent.type === 'dot') continue;
                 // Default per-provider resolution, as at capture (Codex keeps its own resolver).
                 const root = providerCredentialRoot({ provider: agent.type, agent: agent.id, configPath: agent.configPath });
                 if (!root) {

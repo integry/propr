@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ test('narrative status reports the opt-in without reading data or resolving a mo
   for (const enabled of [false, true]) {
     const routes = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
       db: unreadable, redisClient: {} as never, taskQueue: {} as never,
+      narrativeAvailable: true,
       isSummaryEnabled: async () => enabled,
       narrativeModel: async () => { assert.fail('Must not resolve model'); },
     });
@@ -26,6 +28,7 @@ test('narrative status reports the opt-in without reading data or resolving a mo
 test('an unreadable opt-in is a retryable 503, not a confirmed disablement', async () => {
   const routes = createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
     db: unreadable, redisClient: {} as never, taskQueue: {} as never,
+    narrativeAvailable: true,
     isSummaryEnabled: async () => { throw new Error('Config unavailable'); },
   });
   const result = await call(routes.getNarrativeStatus);
@@ -43,13 +46,21 @@ test('the production opt-in read keeps missing as off and unreadable as 503', as
   const { isDashboardSummaryEnabled } = await import('../routes/dashboardSummarySetting.js');
   try {
     await runMigrations();
-    const status = () => call(createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
-      db: unreadable, redisClient: {} as never, taskQueue: {} as never, isSummaryEnabled: isDashboardSummaryEnabled,
-    }).getNarrativeStatus);
+    const routes = (narrativeAvailable?: boolean) => createDashboardRoutes({ repositoryScope: unscopedRepositoryResolver,
+      db: unreadable, redisClient: {} as never, taskQueue: {} as never, narrativeAvailable,
+      isSummaryEnabled: isDashboardSummaryEnabled,
+      narrativeModel: async () => { assert.fail('Must not resolve the model'); },
+    });
+    const status = () => call(routes(true).getNarrativeStatus);
     const setValue = (value: string) => db('system_configs').insert({ key: 'dashboard_summary_enabled', value }).onConflict('key').merge();
 
     assert.deepEqual(await status(), { status: 200, body: { enabled: false } });
     await setValue('true');
+    if (!DASHBOARD_AI_ACTIVITY_AVAILABLE) {
+      const paused = routes();
+      assert.deepEqual(await call(paused.getNarrativeStatus), { status: 200, body: { enabled: false } });
+      assert.deepEqual(await call(paused.getNarrative, { refresh: 'true' }), { status: 200, body: { repository: 'all', enabled: false, summary: null } });
+    }
     assert.deepEqual(await status(), { status: 200, body: { enabled: true } });
     await setValue('{not json');
     assert.deepEqual(await status(), { status: 503, body: { error: 'Dashboard summary status is unavailable' } });

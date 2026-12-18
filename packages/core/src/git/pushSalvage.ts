@@ -70,6 +70,8 @@ export interface PushSalvageOptions<T> {
     error: unknown;
     operations: PushSalvageOperations<T>;
     bundleDirectory?: string;
+    /** Preserve unpublished work on this host without any remote write. */
+    localOnly?: boolean;
     /** Records the outcome on the task timeline; failures here never mask the push error. */
     onEvent?: (event: PushSalvageEvent) => Promise<void> | void;
 }
@@ -221,18 +223,20 @@ export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Prom
 
     log.warn({ error: errorMessage(pushError), classification: classifyPushError(pushError).classification }, 'Final push failed; starting salvage ladder');
 
-    try {
-        const result = await operations.retryPush();
-        attempts.push({ rung: 'retry', succeeded: true });
-        const diagnosis = classifyPushError(options.error);
-        log.info({ classification: diagnosis.classification }, 'Push succeeded after credential refresh');
-        await emit(toEvent('retry', diagnosis));
-        return result;
-    } catch (retryError) {
-        // A failed credential refresh says nothing about why the remote rejected the
-        // push; keep the original diagnosis and record the refresh failure as the attempt.
-        if (!(retryError instanceof CredentialRefreshError)) pushError = retryError;
-        attempts.push({ rung: 'retry', succeeded: false, error: errorMessage(retryError) });
+    if (!options.localOnly) {
+        try {
+            const result = await operations.retryPush();
+            attempts.push({ rung: 'retry', succeeded: true });
+            const diagnosis = classifyPushError(options.error);
+            log.info({ classification: diagnosis.classification }, 'Push succeeded after credential refresh');
+            await emit(toEvent('retry', diagnosis));
+            return result;
+        } catch (retryError) {
+            // A failed credential refresh says nothing about why the remote rejected the
+            // push; keep the original diagnosis and record the refresh failure as the attempt.
+            if (!(retryError instanceof CredentialRefreshError)) pushError = retryError;
+            attempts.push({ rung: 'retry', succeeded: false, error: errorMessage(retryError) });
+        }
     }
 
     // Classify the latest rejection: a refreshed credential can turn an auth error
@@ -244,6 +248,7 @@ export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Prom
         diagnosis = classifyPushError(pushError);
     }
     const finish = async (rung: PushFailureRecord['rung'], extra: Partial<PushFailureRecord> = {}): Promise<never> => {
+        if (rung !== 'none') attempts.push({ rung, succeeded: true });
         const base = { rung, branchName, repository, ...extra };
         const record: PushFailureRecord = { ...base, diagnosis, attempts, recoveryInstruction: buildRecoveryInstruction(base) };
         log.error({ rung, classification: diagnosis.classification, rescueRef: record.rescueRef, bundlePath: record.bundlePath }, 'Push salvage finished');
@@ -251,21 +256,21 @@ export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Prom
         throw new PushFailedError(record, pushError);
     };
 
-    const rescueRef = rescueRefName(taskId);
-    try {
-        await operations.pushRescueRef(rescueRef);
-        attempts.push({ rung: 'rescue_ref', succeeded: true });
-        return await finish('rescue_ref', { rescueRef });
-    } catch (error) {
-        if (error instanceof PushFailedError) throw error;
-        attempts.push({ rung: 'rescue_ref', succeeded: false, error: errorMessage(error) });
+    if (!options.localOnly) {
+        const rescueRef = rescueRefName(taskId);
+        try {
+            await operations.pushRescueRef(rescueRef);
+            return await finish('rescue_ref', { rescueRef });
+        } catch (error) {
+            if (error instanceof PushFailedError) throw error;
+            attempts.push({ rung: 'rescue_ref', succeeded: false, error: errorMessage(error) });
+        }
     }
 
     const bundlePath = rescueBundlePath(repoOwner, repoName, taskId, options.bundleDirectory);
     try {
         await fs.ensureDir(path.dirname(bundlePath));
         await operations.createBundle(bundlePath);
-        attempts.push({ rung: 'bundle', succeeded: true });
         return await finish('bundle', { bundlePath });
     } catch (error) {
         if (error instanceof PushFailedError) throw error;
@@ -274,7 +279,6 @@ export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Prom
 
     try {
         await operations.retainWorktree();
-        attempts.push({ rung: 'worktree', succeeded: true });
         return await finish('worktree', { worktreePath });
     } catch (error) {
         if (error instanceof PushFailedError) throw error;

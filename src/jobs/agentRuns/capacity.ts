@@ -8,14 +8,14 @@
  */
 import type { Job } from 'bullmq';
 import type { Logger } from 'pino';
-import type { AgentCapacityJobContext, AgentRunJobData, StoredAgentDefinition, WorkerStateManager } from '@propr/core';
+import { UnsupportedDotInvocationError, type AgentCapacityJobContext, type AgentRunJobData, type WorkerStateManager } from '@propr/core';
 import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, persistAgentCapacityDeferral } from '../agentCapacityDeferral.js';
 
 /** Checks the resolved agent's ceiling; throws AgentCapacityError when it is full. */
 export type AgentRunCapacityCheck = (job: Job<AgentRunJobData>, agent: { alias: string; model?: string }) => Promise<AgentCapacityJobContext | undefined>;
 
 export const checkAgentRunCapacity: AgentRunCapacityCheck = async (job, { alias, model }) => {
-    const context = await checkJobAgentCapacity(job, [{ agentAlias: alias, model }]);
+    const context = await checkJobAgentCapacity(job, [{ agentAlias: alias, model, rejectDotFor: 'automation' }]);
     await admitAgentCapacity(job);
     return context;
 };
@@ -23,30 +23,31 @@ export const checkAgentRunCapacity: AgentRunCapacityCheck = async (job, { alias,
 /**
  * Runs before the claim. A saturated agent persists the deferral (timeline row
  * on the run's task, waiting-list entry) and rethrows the refusal for
- * `deferCapacityJob`. Anything else (an unknown agent, an exhausted synthetic
- * pool) is left to the existing post-claim path, which fails the run visibly.
+ * `deferCapacityJob`. Policy refusal is terminal; ordinary capacity probe
+ * errors keep their existing fallback to the execution path.
  */
 export async function checkAgentRunCapacityBeforeClaim(options: {
-    job: Job<AgentRunJobData>; definition: StoredAgentDefinition; taskId: string; log: Logger;
-    resolveAgent: (definition: StoredAgentDefinition, log: Logger) => Promise<{ alias: string; model?: string }>;
+    job: Job<AgentRunJobData>; taskId: string; log: Logger;
+    resolved?: { alias: string; model?: string };
     check: AgentRunCapacityCheck;
+    createReceipt: () => Promise<unknown>;
     stateManager: unknown;
-}): Promise<AgentCapacityJobContext | undefined> {
-    const { job, definition, log } = options;
-    let resolved: { alias: string; model?: string };
+}): Promise<{ capacity?: AgentCapacityJobContext; policyRefusal?: UnsupportedDotInvocationError }> {
+    const { job, resolved, log } = options;
+    let capacity: AgentCapacityJobContext | undefined;
     try {
-        resolved = await options.resolveAgent(definition, log);
-    } catch {
-        return undefined;
-    }
-    try {
-        return await options.check(job, resolved);
+        if (resolved) capacity = await options.check(job, resolved);
     } catch (error) {
-        if (!isAgentCapacityRefusal(error)) return undefined;
-        await persistAgentCapacityDeferral({
-            job, error, taskId: options.taskId, correlatedLogger: log,
-            stateManager: options.stateManager as Pick<WorkerStateManager, 'getTaskState' | 'updateHistoryMetadata' | 'updateTaskStateIfCurrent'>,
-        });
-        throw error;
+        if (error instanceof UnsupportedDotInvocationError) return { policyRefusal: error };
+        if (isAgentCapacityRefusal(error)) {
+            await options.createReceipt();
+            await persistAgentCapacityDeferral({
+                job, error, taskId: options.taskId, correlatedLogger: log,
+                stateManager: options.stateManager as Pick<WorkerStateManager, 'getTaskState' | 'updateHistoryMetadata' | 'updateTaskStateIfCurrent'>,
+            });
+            throw error;
+        }
     }
+    await options.createReceipt();
+    return { capacity };
 }

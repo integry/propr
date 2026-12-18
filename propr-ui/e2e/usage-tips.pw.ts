@@ -10,7 +10,7 @@ async function fixture(page: Page, discovery = false, savedCandidates?: UsageTip
   const pool = ['pr-ultrafix', 'planner-studio', 'indexing-options', 'repository-todos',
     ...(discovery ? ['mcp-chat-control', 'visual-previews'] : [])];
   const candidates = heuristicUsageTipCandidates({ tasks: 12, manualCycles: 4, ultrafix: 0,
-    oneOffTasks: 8, plans: 0, indexingFailures: 2, todos: 0,
+    oneOffTasks: 8, plans: 0, indexingRepeatedFailures: true, todos: 0,
     ...(discovery ? { mcpUsage: 0, visualPreviewRepos: 0 } : {}) });
   const savedPool = savedCandidates ?? pool.map(id => candidates.find(c => c.id === id)!);
   let reads = 0;

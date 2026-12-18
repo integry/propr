@@ -81,7 +81,7 @@ export const TaskAgent: React.FC<{ task: Task }> = ({ task }) => {
   const label = getTaskModelLabel(model, agent);
   return (
     <span className="flex min-w-0 items-center gap-1.5 text-[13px] leading-5 text-slate-700" title={[agent, model ? getModelDisplayName(model) : ''].filter(Boolean).join(' · ')}>
-      <ProviderLogo provider={agent || model} className="h-3.5 w-3.5 flex-none" />
+      <ProviderLogo provider={agent || model} modelId={model} className="h-3.5 w-3.5 flex-none" />
       <span className="truncate">{label}</span>
     </span>
   );

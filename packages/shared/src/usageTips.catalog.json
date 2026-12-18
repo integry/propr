@@ -125,8 +125,8 @@
     "docPath": "docs/docs/features/repository-knowledge.md",
     "docUrl": "https://docs.propr.dev/docs/features/repository-knowledge#indexing-and-summaries",
     "signalHints": [
-      "indexingFailures",
-      "indexingSlow"
+      "indexingRepeatedFailures",
+      "indexingRepeatedSlowBatches"
     ]
   },
   {

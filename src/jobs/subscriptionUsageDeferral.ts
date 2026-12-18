@@ -39,7 +39,8 @@ export async function checkQueuedSubscriptionUsage(
     const registry = options.getRegistry ? await options.getRegistry() : (await import('@propr/core')).AgentRegistry.getInstance();
     if (!options.getRegistry && 'ensureInitialized' in registry && typeof registry.ensureInitialized === 'function') await registry.ensureInitialized();
     await Promise.all(requests.map(async request => {
-        const session = registry.beginRoutingSession({ requestedAgentAlias: request.agentAlias, requestedModel: request.model });
+        const session = registry.beginRoutingSession({ requestedAgentAlias: request.agentAlias, requestedModel: request.model,
+            ...(request.rejectDotFor ? { rejectDotFor: request.rejectDotFor } : {}), });
         try {
             await session.assertSubscriptionUsageAvailable();
         } catch (error) {

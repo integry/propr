@@ -2,6 +2,7 @@ import type { SyntheticAgentConfig } from '@propr/shared';
 import type { Agent, AgentConfig, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from './types.js';
 import {
   estimateTaskRequiredTokens,
+  type RestrictedDotInvocation,
   type SyntheticRoutingService,
   type SyntheticRoutingSession,
 } from '../services/syntheticRoutingService.js';
@@ -40,23 +41,29 @@ export class SyntheticAgent implements Agent {
     return session.analyze(prompt, options);
   }
 
-  executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
+  executeTask(options: AgentTaskOptions, rejectDotFor?: RestrictedDotInvocation): Promise<AgentExecutionResult> {
     const requestedModel = options.model || this.config.defaultModel;
     const session = this.routing.begin({
       requestedAgentAlias: this.config.alias,
       requestedModel,
       requiredTokens: estimateTaskRequiredTokens(options),
+      rejectDotFor,
       // The member the job's capacity pre-check chose (and charged), if any.
       pinnedMemberId: takeAgentCapacityPin(this.config.alias, options.model) ?? takeAgentCapacityPin(this.config.alias, requestedModel),
     });
     return session.executeTask(options);
   }
 
+  assertDotInvocationSupported(model: string | undefined, invocation: RestrictedDotInvocation): Promise<void> {
+    return this.routing.assertDotInvocationSupported(this.config.alias, model || this.config.defaultModel, invocation);
+  }
+
   /** Begin a routed call for consumers that suppress the facade's own LLM log. */
-  beginRoutingSession(requestedModel?: string): SyntheticRoutingSession {
+  beginRoutingSession(requestedModel?: string, rejectDotFor?: RestrictedDotInvocation): SyntheticRoutingSession {
     return this.routing.begin({
       requestedAgentAlias: this.config.alias,
       requestedModel: requestedModel || this.config.defaultModel,
+      rejectDotFor,
     });
   }
 

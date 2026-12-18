@@ -1,3 +1,4 @@
+import { DOT_OAUTH_REGISTRATION_KIND } from '@propr/shared';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { db } from '@propr/core';
@@ -265,14 +266,15 @@ export function createAdminMcpRoutes({ database = db, redisClient }: AdminMcpRou
       // current encryption key, and the key fingerprint is forgotten just below so
       // a rotated secret can be adopted; anything left behind would be unreadable
       // and its read path would throw instead of failing as an invalid grant.
-      await database('mcp_records')
-        .whereIn('kind', ['grant', 'access', 'refresh', 'code', 'pending', 'credential', 'client'])
-        .delete();
-
-      // Nothing usable remains that was encrypted under the previous secret.
-      // Forgetting the key fingerprint clears the "Reconnect required" state and
-      // lets an admin enable MCP again after a key rotation.
-      await resetMcpKeyCheckValue(database);
+      await database.transaction(async tx => {
+        await tx('mcp_records')
+          .whereIn('kind', ['grant', 'access', 'refresh', 'code', 'pending', 'credential', 'client', DOT_OAUTH_REGISTRATION_KIND])
+          .orWhereRaw('?? GLOB ?', ['kind', `${DOT_OAUTH_REGISTRATION_KIND}:*`])
+          .delete();
+        // Clear the key check atomically: a new exchange must see either the
+        // old complete state or a completely invalidated authorization store.
+        await resetMcpKeyCheckValue(tx);
+      });
       invalidateMcpConfigCache();
       await publishMcpUpdate(redisClient);
 

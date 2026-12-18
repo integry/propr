@@ -4,6 +4,8 @@ import { getIssueQueue } from '../queue/taskQueue.js';
 import { generateCorrelationId } from '../utils/logger.js';
 import type { MergeConflictJobData } from '../queue/taskQueue.types.js';
 import type { PullRequestEvent, PushEvent } from '@octokit/webhooks-types';
+import { hasValidTriggerLabel } from '../config/configManager.js';
+import { ManualDotMergeRouteError, resolveManualDotMergeRoute } from '../config/manualDotMergeRoute.js';
 import { isRescueRef } from '../git/rescueRefs.js';
 import { isBranchUpdatePush, PUSH_BRANCH_REF_PREFIX } from './webhookEventGates.js';
 import {
@@ -65,6 +67,19 @@ export async function handleMergeCommand(
         return { outcome: 'skipped', reason: 'not_propr_pull_request', prNumber, repository };
     }
 
+    let manualDotRoute: MergeConflictJobData['manualDotRoute'];
+    try {
+        const labels = normalizeLabelNames(pr.labels);
+        manualDotRoute = (await resolveManualDotMergeRoute(labels))?.route;
+        if (manualDotRoute && !await hasValidTriggerLabel(labels)) {
+            return { outcome: 'skipped', reason: 'not_propr_pull_request', prNumber, repository };
+        }
+    } catch (error) {
+        if (!(error instanceof ManualDotMergeRouteError)) throw error;
+        log.info({ repository, pullNumber: prNumber, trigger: 'comment', reason: 'dot_merge_route_unavailable' }, error.message);
+        return { outcome: 'skipped', reason: 'dot_merge_route_unavailable', prNumber, repository };
+    }
+
     const jobCorrelationId = generateCorrelationId();
     const jobData: MergeConflictJobData = {
         ...(userId ? { userId } : {}),
@@ -76,6 +91,7 @@ export async function handleMergeCommand(
         headSha: pr.head.sha,
         baseSha: pr.base.sha,
         triggerSource: 'comment',
+        ...(manualDotRoute && { manualDotRoute }),
         ...(commentId === undefined ? {} : { commandCommentId: commentId }),
         correlationId: jobCorrelationId,
         systemGenerated: true,

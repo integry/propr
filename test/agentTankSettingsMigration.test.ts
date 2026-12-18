@@ -37,6 +37,11 @@ await mock.module('../packages/core/src/config/configStore.js', {
     },
 });
 
+// Agent Tank settings do not need to discover registered Dot workers or start their runtime graph.
+await mock.module('../packages/core/src/agents/dot/dotOAuthRegistration.js', {
+    namedExports: { hasActiveDotOAuthRegistration: async () => false },
+});
+
 const {
     loadAgentTankSettings,
     normalizeAgentTankSettings,

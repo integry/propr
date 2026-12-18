@@ -6,7 +6,7 @@ import { createFollowupHandoffGitOps } from './followupHandoffGitOps.js';
 import type { CommentJobData, JobResult, UnprocessedComment, WorkerStateManager } from '@propr/core';
 import {
     advanceFollowupHandoff, finalizeFollowupHandoff, handoffRepositoryKey, loadCancelledClaimIds, loadFollowupHandoff, recordFollowupHandoff,
-    HANDOFF_ACTIVE, SETTLEMENT_RETRY_SCHEDULED, SETTLEMENT_RETRY_SCHEDULING, type FollowupHandoffRecord,
+    HANDOFF_ACTIVE, SETTLEMENT_RETRY_SCHEDULED, SETTLEMENT_RETRY_SCHEDULING,
 } from './followupHandoffStore.js';
 import { adoptPredecessorFollowupHandoff, settleFollowupHandoffAfterFailure } from './followupHandoffRecovery.js';
 import { delayPRCommentJobInPlace, predecessorWaitDelay, schedulePRCommentRecovery } from './prCommentCollisionRecovery.js';
@@ -14,6 +14,9 @@ import { releasePRProcessingLock, startPRProcessingLockHeartbeat } from './prPro
 import { releaseHeldHandoffOfClosedPullRequest, type PullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { ProcessingState } from './prPublicationRecovery.js';
 import type { PullRequestPublication } from './prPublication.js';
+import { FollowupHandoffOwnershipLostError, loseFollowupHandoffOwnership, sameActiveFollowupHandoffOwner, type HandoffCarrier } from './prCommentHandoffOwnership.js';
+
+export { FollowupHandoffOwnershipLostError } from './prCommentHandoffOwnership.js';
 
 /**
  * Durable follow-up publication handoff hooks for the PR comment job. The
@@ -23,17 +26,6 @@ import type { PullRequestPublication } from './prPublication.js';
  * retired only once the owed publication is proven delivered. A worker restart
  * at any point leaves a record that names its exact missing phase.
  */
-
-/** The slice of processing state these hooks read and advance. */
-export interface HandoffCarrier {
-    followupHandoff?: FollowupHandoffRecord | null;
-    /**
-     * Set when a checkpoint observed the handoff move on without this writer.
-     * A swallowed loss (the container-identity callback's) otherwise leaves
-     * `followupHandoff` null, indistinguishable from never having recorded one.
-     */
-    followupHandoffOwnershipLost?: boolean;
-}
 
 interface HandoffRef { repoOwner: string; repoName: string; pullRequestNumber: number }
 
@@ -84,14 +76,6 @@ export async function recordExecutionHandoff(params: RecordExecutionHandoffParam
     }
 }
 
-/** Thrown when the durable handoff moved on without this writer; continuing untracked would let recovery republish or restore already-addressed work. */
-export class FollowupHandoffOwnershipLostError extends Error {
-    constructor(reason: string) {
-        super(`Follow-up publication handoff ownership was lost (${reason}); stopping before further publication`);
-        this.name = 'FollowupHandoffOwnershipLostError';
-    }
-}
-
 async function advanceExecutionHandoff(state: HandoffCarrier, changes: Parameters<typeof advanceFollowupHandoff>[2]): Promise<void> {
     // A loss an earlier checkpoint observed — including the swallowed
     // container-identity callback's — stops every later one: the cleared
@@ -112,18 +96,14 @@ async function advanceExecutionHandoff(state: HandoffCarrier, changes: Parameter
     // the publication fails closed rather than continuing without durable
     // tracking.
     const fresh = await loadFollowupHandoff({}, record);
-    if (fresh && fresh.task_id === record.task_id && fresh.incarnation === record.incarnation
-        && fresh.status === HANDOFF_ACTIVE && fresh.lock_token === record.lock_token
-        && fresh.successor_task_id === record.successor_task_id) {
+    if (sameActiveFollowupHandoffOwner(record, fresh)) {
         const retried = await advanceFollowupHandoff({}, fresh, changes);
         if (retried) {
             state.followupHandoff = retried;
             return;
         }
     }
-    state.followupHandoff = null;
-    state.followupHandoffOwnershipLost = true;
-    throw new FollowupHandoffOwnershipLostError(fresh ? 'handoff_record_changed' : 'handoff_record_missing');
+    loseFollowupHandoffOwnership(state, fresh ? 'handoff_record_changed' : 'handoff_record_missing');
 }
 
 /**
@@ -133,7 +113,7 @@ async function advanceExecutionHandoff(state: HandoffCarrier, changes: Parameter
  * no failure is published or settled for this writer.
  */
 export function stopAfterHandoffOwnershipLoss(error: Error, correlatedLogger: Logger): JobResult {
-    correlatedLogger.warn({ error: error.message }, 'Follow-up handoff ownership was lost; stopping without failure publication or settlement');
+    correlatedLogger.warn({ error: error.message }, 'No verifiable follow-up handoff ownership; stopping without failure publication or settlement');
     return { status: 'skipped', reason: 'followup_handoff_ownership_lost' };
 }
 
