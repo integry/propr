@@ -300,6 +300,19 @@ async function verifyAutomaticCiPublication(context: AutomaticCiExecutionContext
     if (context.automaticCiHead) await publication.assertAutomaticCiHead();
 }
 
+async function suspendUnpinnedObsoleteValidation(
+    context: PRJobContext & AutomaticCiExecutionContext, publication: PullRequestPublication,
+    taskId: string, octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
+) {
+    // The suspension helper picks the live SHA anew; it must not cancel a newer
+    // head's checks on behalf of an exact-head CI cohort.
+    if (context.automaticCiHead) return;
+    await suspendObsoleteValidationForImplementation(
+        { ref: context, continuation: publication.continuation, taskId, correlationId: context.correlationId },
+        { octokit, log: context.correlatedLogger },
+    );
+}
+
 function getWebUiUrl(): string {
     return process.env.WEB_UI_URL || process.env.FRONTEND_URL || 'https://gitfix.dev';
 }
@@ -406,6 +419,7 @@ async function executeProcessing(params: AutomaticCiExecuteParams, executionSign
             job, redisClient, { owner: repoOwner, repo: repoName, pr: pullRequestNumber }, selectedReviewComments,
         );
 
+        await verifyAutomaticCiPublication(context, publication);
         state.startingWorkComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner: repoOwner, repo: repoName, issue_number: pullRequestNumber,
             body: [buildStartingWorkCommentBody(state.authorsText, state.unprocessedComments, taskUrl), publication.status].filter(Boolean).join('\n\n'),
@@ -439,7 +453,7 @@ async function executeProcessing(params: AutomaticCiExecuteParams, executionSign
         // Implementation is authorized and the publication destination is resolved, so
         // the validation of the head this task is about to replace is now obsolete.
         // Opt-in per repository; a failure there never stops the implementation.
-        await suspendObsoleteValidationForImplementation({ ref: context, continuation: publication.continuation, taskId, correlationId }, { octokit, log: correlatedLogger });
+        await suspendUnpinnedObsoleteValidation(context, publication, taskId, octokit);
 
         // A plugin command's instruction comes from its manifest, with the comment's argument delimited inside it.
         const requestBody = isFixMode ? (fixSelection.instructions || 'Apply only the selected review records below.') : pluginCommandRequestText(job.data.pluginCommand, combinedCommentBody);
