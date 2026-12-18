@@ -40,6 +40,18 @@ Add `"repository": "owner/repo"` for a loop restricted to one repository or for 
 4. Report only factual milestones or checks, and only when useful. `report_dot_work_progress` takes `progress: { stage, message }`; stages are `inspecting`, `editing`, `testing`, `preview`, and `reporting`. Do not send private reasoning, raw logs that could contain secrets, or uploads the worker cannot publish. Submit at most one `complete_dot_work` result for the live assignment, with `result.status` set to `succeeded` or `failed`, an honest `result.summary`, and only the applicable output fields. ProPR owns commits, pushes, PR publication, merge decisions, and deployment. The worker must not perform those actions directly.
 
 
+## Report actual PR review execution only when known
+
+For a successful assignment marked `prReview: true`, if the discovered
+`complete_dot_work` schema supports it, you can add
+`result.reviewExecution: { actualModel?, reasoningEffort? }`. Send the exact
+primary model ID and/or configured reasoning effort **actually used by the
+review run**, only if trusted runtime metadata exposes each value directly
+for that run. Never infer them from the assignment, prompts, model names,
+defaults, subagents, or the review response. If neither value is directly
+available or the tool schema lacks the field, omit it. Do not send private
+reasoning, logs, or credentials. ProPR shows the reported values publicly.
+
 ## Exact checkout fallback for execute
 
 Discover the dedicated OAuth worker tools `list_dot_checkout_files` and `read_dot_checkout_file`. If missing, refresh tool discovery or reconnect to that same worker endpoint if required by the client. Never switch to the general ProPR connection or ask for a token to work around missing tools. These tools require a live lease and a staged `execute` checkout; a `baseSha` on another task does not make files available.

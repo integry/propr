@@ -4,7 +4,10 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { DotAgentQueue, loadMonitoredReposRaw, readDotWorkerConfig } from '@propr/core';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { DOT_REVIEW_CLAIM_WINDOW_MS, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES } from '@propr/shared';
+import {
+  DOT_REVIEW_CLAIM_WINDOW_MS, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
+  DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN,
+} from '@propr/shared';
 import { z } from 'zod';
 import { MCP_MAX_REQUEST_BODY_BYTES, type McpConfig } from './config.js';
 import { recordDotOAuthLastClaim, recordDotOAuthWorkerPoll, recordDotWorkerPoll, type DotPollRedis } from './dotWorkerPolling.js';
@@ -21,6 +24,12 @@ const result = z.object({
   status: z.enum(['succeeded', 'failed']),
   summary: z.string().min(1).max(16 * 1024),
   patch: z.string().max(128 * 1024).optional(),
+  reviewExecution: z.object({
+    actualModel: z.string().max(DOT_REVIEW_MODEL_ID_MAX_LENGTH).regex(DOT_REVIEW_MODEL_ID_PATTERN).optional()
+      .describe('Exact actual primary model ID, only when directly known from this run.'),
+    reasoningEffort: z.enum(DOT_REVIEW_EFFORTS).optional()
+      .describe('Actual primary reasoning effort, only when directly known from this run.'),
+  }).strict().optional().describe('Only on a successful assignment marked prReview: true. Include one or both known fields; omit when unknown. Never report the assigned model or subagent preferences as actual. ProPR displays these values publicly.'),
   mergeResult: z.object({
     snapshotId: z.string().regex(/^[a-f0-9]{64}$/),
     files: z.array(z.object({ path: z.string().min(1).max(255), text: z.string().max(DOT_AGENT_MERGE_MAX_FILE_BYTES) }).strict()).min(1).max(DOT_AGENT_MERGE_MAX_FILES),
@@ -121,7 +130,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     accepted: await queue.progress(repo, holder, id, lease, report),
   })));
   server.registerTool('complete_dot_work', {
-    description: 'Return a result for a live assignment. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. ProPR validates and owns Git publication. Never put credentials in the result.',
+    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. ProPR validates and owns Git publication. Never put credentials in the result.',
     inputSchema: z.object({ ...leaseFields, result }).strict(),
   }, ({ repository: repo, id, lease, result: outcome }) => invoke(repo, async queue => ({
     accepted: await queue.complete(repo, holder, id, lease, outcome),

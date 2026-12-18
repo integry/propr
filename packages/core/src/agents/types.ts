@@ -3,7 +3,7 @@ import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
 import type { AgentRunComputeUsage } from './runtime/computeUsage.js';
-import type { AgentType as SharedAgentType, DotPlanOutputPayload, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
+import type { AgentType as SharedAgentType, DotPlanOutputPayload, DotReviewExecution, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
 import type { DotPlanInput } from '../services/taskPlanning/dotPlanWorkspace.js';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 
@@ -334,6 +334,8 @@ export interface AnalysisResult {
     sessionId?: string;
     /** Effective reasoning level passed to the agent runtime, when configured. */
     reasoningLevel?: ReasoningLevel;
+    /** Present on a successful Dot PR review, empty if the worker reported no actual settings. */
+    dotReviewExecution?: DotReviewExecution;
     /** Optional error message if failed */
     error?: string;
 }

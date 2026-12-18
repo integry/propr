@@ -12,6 +12,7 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  */
 
 import { getModelName, type AnalysisResult } from '@propr/core';
+import { readDotReviewExecution } from '@propr/shared';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
@@ -186,6 +187,16 @@ function describeRepositoryAccess(access: ReviewRepositoryAccessOutcome): string
         : `Not available for this reviewer (${access.reason}); reviewed from the supplied diff only`;
 }
 
+function formatReviewModelDetails(requested: string, result: AnalysisResult): string {
+    const modelDisplayName = getModelName(requested);
+    if (!result.success || !result.dotReviewExecution) return `* **Model:** ${modelDisplayName}\n`;
+    const { actualModel, reasoningEffort } = readDotReviewExecution(result.dotReviewExecution) ?? {};
+    // The dot- prefix is ProPR's catalog namespace; display the worker's exact ID.
+    const differs = actualModel && actualModel.replace(/^dot-/u, '') !== requested.replace(/^dot-/u, '');
+    const model = actualModel ? `\`${actualModel}\`${differs ? ' (differs from requested)' : ''}` : 'Not reported';
+    return `* **Requested model:** ${modelDisplayName}\n* **Worker-reported model:** ${model}\n* **Reasoning effort:** ${reasoningEffort ?? 'Not reported'}\n`;
+}
+
 export function buildReviewComment(
     assignment: ReviewAssignment,
     analysisResult: AnalysisResult,
@@ -218,7 +229,6 @@ export function buildReviewComment(
     const isPartialReview = options.prDiffTruncated === true || omittedDiffFiles.length > 0;
 
     const effectiveModel = modelUsed || model;
-    const modelDisplayName = getModelName(effectiveModel);
 
     const sanitizedResponse = normalizeSuggestionMetadata(response);
     const publicResponse = renderPublicReview(sanitizedResponse, currentCheckScoreCap(options.hasCurrentCheckFailure), {
@@ -231,7 +241,7 @@ export function buildReviewComment(
 
     // --- Review Details ---
     comment += `\n\n---\n### 🤖 Review Details\n\n`;
-    comment += `* **Model:** ${modelDisplayName}\n`;
+    comment += formatReviewModelDetails(effectiveModel, analysisResult);
     comment += `* **Time:** ${formatDuration(executionTimeMs)}\n`;
     if (tokenUsage) {
         const input = (tokenUsage.input_tokens || 0)

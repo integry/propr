@@ -106,6 +106,23 @@ Leaving out `repository` lets ProPR choose across the grant's eligible enabled m
 
 The worker uses these tools only on the confirmed instance and within the approved repository scope. Connecting is not a request to start a loop.
 
+## What a Dot review actually ran
+
+The **Review Details** footer for a new Dot PR review distinguishes the
+**Requested model** from the **Worker-reported model** and **Reasoning effort**.
+ProPR flags reported model differences; the `dot-` label namespace does not
+count as a model difference. An unavailable value shows as **Not reported**.
+Older clients remain compatible, and existing comments are not rewritten.
+
+When the completion schema supports it, a trusted worker may send the exact
+primary model ID and/or actual primary effort in `result.reviewExecution`
+on successful, live-lease completions for assignments with `prReview: true`.
+These are worker-reported values, not independently verified by ProPR. A
+worker must omit any value it cannot read from trusted runtime metadata for
+that review; task requests, defaults, and subagent preferences are not
+evidence. The accepted effort values are `low`, `medium`, `high`, `xhigh`,
+`max`, `ultra`, and `persistent`.
+
 ## Exact checkout for implementation
 
 Use an existing, separately authorized Git checkout if it can read the

@@ -110,11 +110,25 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   assert.deepEqual(readOnly.dotSubagentDefaults, dotSubagentDefaults);
   assert.equal(readOnly.kind, 'analyze');
   assert.equal(readOnly.prNumber, 15);
+  assert.equal(readOnly.prReview, true);
   assert.equal(readOnly.baseSha, head);
   const readLease = { repository, id: readOnly.id, lease: readOnly.lease };
   assert.equal((await call('complete_dot_work', { ...readLease, result: { status: 'succeeded', summary: 'Not allowed.', patch } })).accepted, false);
   assert.equal((await call('complete_dot_work', { ...readLease, result: { status: 'succeeded', summary: 'No blockers.' } })).accepted, true);
-  assert.equal((await analyzing).response, 'No blockers.');
+  const analysis = await analyzing;
+  assert.equal(analysis.response, 'No blockers.');
+  assert.deepEqual(analysis.dotReviewExecution, {}, 'an older caller and configured subagent preferences do not imply any actual settings');
+
+  const measuring = agent.analyze('Review the PR diff again.', {
+    repository, taskId: 'task-23', prNumber: 15, executionType: 'pr-review', repositoryRevision: head, timeoutMs: 3000,
+    reasoningLevel: 'low',
+  });
+  const reported = await claim(false, false, false, true);
+  const measuredLease = { repository, id: reported.id, lease: reported.lease };
+  const reviewExecution = { actualModel: 'gpt-6.2-sol', reasoningEffort: 'high' };
+  assert.equal((await call('complete_dot_work', { ...measuredLease,
+    result: { status: 'succeeded', summary: 'No blockers.', reviewExecution } })).accepted, true);
+  assert.deepEqual((await measuring).dotReviewExecution, reviewExecution);
   git('restore', '--', 'notes.txt');
   const pending = agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
     prompt: 'Check the first line.', githubToken: 'test-never-forwarded', taskId: 'task-24' });

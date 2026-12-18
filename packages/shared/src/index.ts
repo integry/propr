@@ -744,6 +744,8 @@ export {
     type DotPlanFile, type DotPlanOutputPayload,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
     type DotMergeFile, type DotMergeOutputPayload,
+    DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN, readDotReviewExecution,
+    type DotReviewExecution, type DotReviewEffort,
     DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS, DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE,
 } from './dotAgentProtocol.js';
 

@@ -125,6 +125,16 @@ function reviewAdmissionOwner(owner: AnalyzeOptions['dotReviewOwner']): DotRevie
     } };
 }
 
+function dotAnalysisResult(run: DotAgentWorkState, modelUsed: string, executionTimeMs: number, review: boolean): AnalysisResult {
+    const result = run.result!;
+    const success = result.status === 'succeeded';
+    return {
+        response: result.summary, success, modelUsed, executionTimeMs,
+        ...(review && success && { dotReviewExecution: result.reviewExecution ?? {} }),
+        ...(!success && { error: 'The Dot worker reported that it could not complete this analysis.' }),
+    };
+}
+
 export class DotAgent implements Agent {
     readonly goalCapable = false;
     readonly readOnlyRepositoryInspection = false;
@@ -300,9 +310,7 @@ export class DotAgent implements Agent {
                 baseSha,
             }, model, stop, { timeout: options.timeoutMs, scheduledReview, reviewOwner: scheduledReview ? reviewAdmissionOwner(options.dotReviewOwner) : undefined });
             await stop.check();
-            const result = run.result!;
-            return { response: result.summary, success: result.status === 'succeeded', modelUsed: model, executionTimeMs: elapsed(),
-                ...(result.status === 'failed' ? { error: 'The Dot worker reported that it could not complete this analysis.' } : {}) };
+            return dotAnalysisResult(run, model, elapsed(), scheduledReview);
         } catch (error) {
             if (error instanceof ExecutionAbortedError) throw error;
             return { success: false, response: '', modelUsed: model, executionTimeMs: elapsed(),
