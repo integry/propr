@@ -483,6 +483,16 @@ test('only repeated current batching trouble in the same repository and phase co
   const slow = await inspect();
   assert.equal(slow.indexingRepeatedSlowBatches, true);
   assert.equal(slow.indexingRepeatedFailures, false);
+  await db('llm_logs').insert([
+    indexFixture(indexTime - 150, { success: true, duration_ms: 'unknown' }),
+    indexFixture(indexTime - 120, { success: true, duration_ms: 'unavailable' }),
+  ]);
+  assert.equal((await inspect()).indexingRepeatedSlowBatches, false, 'SQLite TEXT despite INTEGER affinity is not a measured duration');
+  await db('llm_logs').insert([
+    indexFixture(indexTime - 110, { success: true, duration_ms: Number.MAX_SAFE_INTEGER + 1 }),
+    indexFixture(indexTime - 105, { success: true, duration_ms: Infinity }),
+  ]);
+  assert.equal((await inspect()).indexingRepeatedSlowBatches, false, 'out-of-range or non-finite durations are not measurements');
   await db('llm_logs').insert(indexFixture(indexTime - 100, { success: null }));
   assert.equal((await inspect()).indexingRepeatedSlowBatches, false);
 }));

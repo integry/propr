@@ -44,11 +44,12 @@ export async function readIndexingTipSignals(database: Knex, now: number): Promi
         WHERE completed_ms BETWEEN ? AND ?
       ), recent AS (
         SELECT sum(CASE WHEN success = 0 THEN 1 ELSE 0 END) = 2 AS repeated_failures,
-               sum(CASE WHEN success = 1 AND duration_ms >= ? THEN 1 ELSE 0 END) = 2 AS repeated_slow
+               sum(CASE WHEN success = 1 AND typeof(duration_ms) IN ('integer', 'real')
+                        AND duration_ms BETWEEN ? AND ? THEN 1 ELSE 0 END) = 2 AS repeated_slow
         FROM ranked WHERE rank <= 2 GROUP BY repo, phase
       )
       SELECT coalesce(max(repeated_failures), 0) AS failures, coalesce(max(repeated_slow), 0) AS slow
-      FROM recent`, [SAMPLE_LIMIT, now - INDEXING_TIP_WINDOW_MS, now, SLOW_BATCH_MS]);
+      FROM recent`, [SAMPLE_LIMIT, now - INDEXING_TIP_WINDOW_MS, now, SLOW_BATCH_MS, Number.MAX_SAFE_INTEGER]);
     return { indexingRepeatedFailures: row.failures === 1, indexingRepeatedSlowBatches: row.slow === 1 };
   } catch {
     return { indexingRepeatedFailures: null, indexingRepeatedSlowBatches: null };
