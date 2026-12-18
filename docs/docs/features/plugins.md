@@ -648,7 +648,9 @@ names that server in `acknowledgements` again.
 An upgrade that changes neither permissions nor acknowledged packages needs no
 approval; the installed version follows the new manifest on the next change.
 A plugin that an upgrade removed from the registry stays listed as installed
-but unavailable; it can only be disabled or uninstalled.
+but unavailable; it can only be disabled or uninstalled. Its managed MCP
+servers and skills no longer apply to new runs. The saved library revision
+and the plugin's settings and connections are not changed by run resolution.
 
 ## What an enabled plugin adds
 
