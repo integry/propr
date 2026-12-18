@@ -90,7 +90,8 @@ function withRedis(name: string, testFixture: (f: Fixture) => Promise<void>) {
         let f: Fixture;
         try { f = await fixture(t); }
         catch (error) {
-            if (process.env.PROPR_TEST_AUTO_CI_REDIS_PORT || (error as Error).message !== 'Connection is closed.') throw error;
+            if (process.env.PROPR_TEST_AUTO_CI_REDIS_PORT || process.env.PROPR_REQUIRE_REDIS_INTEGRATION === '1'
+                || (error as Error).message !== 'Connection is closed.') throw error;
             t.skip('Redis is not available for Lua integration testing');
             return;
         }

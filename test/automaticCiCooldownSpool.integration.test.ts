@@ -7,6 +7,7 @@ import {
     AutomaticCiCooldownSpool, type AutomaticCiSpoolLease,
 } from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
 import { MAX_AUTOMATIC_CI_COOLDOWN_MS } from '../packages/core/src/webhook/automaticCiCooldownPolicy.js';
+import { automaticCiFixtureRedisPort } from './helpers/automaticCiFixtureRedis.js';
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -322,7 +323,7 @@ withFixture('a later provider quota keeps the exact sealed batch through fresh l
 });
 
 test('BullMQ second quota uses the same durable job ID and does not count a failure attempt', { timeout: 8000 }, async t => {
-    const port = process.env.PROPR_TEST_AUTO_CI_REDIS_PORT;
+    const port = automaticCiFixtureRedisPort();
     if (!port) {
         t.skip('An explicitly isolated Redis port is required for the real BullMQ fixture');
         return;

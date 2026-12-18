@@ -11,6 +11,7 @@ import {
 import { AutomaticCiCooldownSpool } from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
 import { classifyAutomaticCiReport } from '../packages/core/src/webhook/automaticCiFollowupEvidence.js';
 import { activateAutomaticCiBatch, automaticCiBatchHandle, inspectAutomaticCiPrimary } from '../src/jobs/prAutomaticCiBatch.js';
+import { automaticCiFixtureRedisPort } from './helpers/automaticCiFixtureRedis.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'c'.repeat(40);
@@ -138,7 +139,7 @@ async function startFixture(t: TestContext, port: number) {
 
 function testLifecycle(name: string, stopPrimary: boolean, expected: number[][]) {
     test(name, { timeout: 10_000 }, async t => {
-        const port = process.env.PROPR_TEST_AUTO_CI_REDIS_PORT;
+        const port = automaticCiFixtureRedisPort();
         if (!port) {
             t.skip('An explicitly isolated Redis port is required for the real BullMQ fixture');
             return;
