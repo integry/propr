@@ -68,7 +68,7 @@ test('one primary receives a fresh transient overlay; unrelated work and queue p
         },
     });
     assert.deepEqual(order, ['seal', 'read', 'verify']);
-    assert.deepEqual(result, { status: 'ready', handle, overlay: [report], headSha: 'test-head' });
+    assert.deepEqual(result, { status: 'ready', handle, overlay: [report], cohortIds: [row.id], headSha: 'test-head' });
     assert.deepEqual(queued.data.comments, []);
 });
 
@@ -148,4 +148,17 @@ test('a provider’s generic usage limit message is covered by the same durable 
     assert.equal(isAutomaticCiDeferralError(new Error('usage limit reached')), true);
     assert.equal(isAutomaticCiDeferralError(new AutomaticCiRouteChanged()), true);
     assert.equal(isAutomaticCiDeferralError(new Error('provider connection interrupted')), false);
+});
+
+test('stale cohort IDs remain available to scrub history even when an eligible sibling runs', async () => {
+    const { handle } = make('primary');
+    const result = await activateAutomaticCiBatch({ ...defaults, handle,
+        spool: makeSpool({ readHandoff: async () => ({ status: 'sealed', comments: [row, { ...row, id: 8 }] }) }),
+        verify: async (_scope, seen) => seen.id === row.id ? { status: 'stale' }
+            : { status: 'current', headSha: 'test-head', comment: { ...report, id: 8 } },
+    });
+    assert.equal(result.status, 'ready');
+    if (result.status !== 'ready') throw new Error('Expected ready');
+    assert.deepEqual(result.cohortIds, [2, 8]);
+    assert.deepEqual(result.overlay.map(comment => comment.id), [8]);
 });

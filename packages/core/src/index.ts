@@ -971,10 +971,11 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
-export { classifyAutomaticCiReport, readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead } from './webhook/automaticCiFollowupEvidence.js';
+export { classifyAutomaticCiReport, inspectAutomaticCiReport, readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead } from './webhook/automaticCiFollowupEvidence.js';
 export type { AutomaticCiEvidenceClient, AutomaticCiHeadProof, AutomaticCiReport, AutomaticCiScope } from './webhook/automaticCiFollowupEvidence.js';
 
 export { onlyAutomaticCiRetryComments, readAutomaticCiCooldownSchedule, verifyAutomaticCiFallbackWake, verifyAutomaticCiCooldownWake } from './queue/automaticCiCooldownWake.js';
 export { getSystemBotUsernames } from './webhook/followupAssignmentGate.js';
 export { automaticCiCooldownReceiptKey, createAutomaticCiCooldownIngress, publishAutomaticCiCooldownIngress } from './webhook/automaticCiCooldownIngress.js';
 export type { CollectAutomaticCiReport } from './webhook/automaticCiCooldownIngress.js';
+export { proveProprCiAmendment } from './webhook/automaticCiAmendmentEvidence.js';

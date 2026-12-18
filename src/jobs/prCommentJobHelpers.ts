@@ -147,6 +147,7 @@ export function filterUnprocessedComments(
             return !alreadyProcessed;
         })
         .map(comment => {
+            if (comment.automaticCiExact) return comment; // Keep CI prompt input independent of GitHub rendered HTML.
             // Enrich with body_html from API response (for signed image URLs)
             const apiComment = prCommentsForValidation.find(c => c.id === comment.id);
             if (apiComment && (apiComment as { body_html?: string }).body_html) {

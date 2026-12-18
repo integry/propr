@@ -1,6 +1,6 @@
 import {
     extractLlmFromKeywords, getBotUsername, getFollowupKeywords, parseSlashCommand,
-    readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead,
+    inspectAutomaticCiReport, proveProprCiAmendment, readAutomaticCiOpenPRHead, resolveAutomaticCiHead,
     type AutomaticCiEvidenceClient, type AutomaticCiReport, type AutomaticCiSpoolComment, type AutomaticCiSpoolScope, type UnprocessedComment,
 } from '@propr/core';
 import type { VerifiedAutomaticCiOverlay } from './prAutomaticCiBatch.js';
@@ -39,11 +39,21 @@ export function createAutomaticCiVerifier(github: AutomaticCiEvidenceClient, exp
             || evidence.origin === 'propr-app' && snapshot.headSha !== evidence.headSha) return { status: 'stale' };
         const bot = getBotUsername();
         const keywords = getFollowupKeywords();
-        const live = await rereadAutomaticCiReport(evidence.scope, evidence.commentId, github, new Set(bot ? [bot, 'propr-dev[bot]'] : ['propr-dev[bot]']),
-            body => ({ hasExplicitCommand: Boolean(parseSlashCommand(body)), hasExplicitModel: Boolean(extractLlmFromKeywords(body, keywords)) }));
-        if (!live) return { status: 'unverified' };
-        if (live.evidence.revision !== evidence.revision || live.evidence.authorId !== evidence.authorId) return { status: 'stale' };
-        const head = await resolveAutomaticCiHead(live.evidence, github);
+        const live = await inspectAutomaticCiReport(evidence.scope, evidence.commentId, {
+            github, configuredAppLogins: new Set(bot ? [bot, 'propr-dev[bot]'] : ['propr-dev[bot]']),
+            explicitIntent: body => ({
+                hasExplicitCommand: Boolean(parseSlashCommand(body)),
+                hasExplicitModel: Boolean(extractLlmFromKeywords(body, keywords)),
+            }),
+            verifiedPrAccess: true,
+        });
+        if (live.status !== 'current') return { status: live.status === 'unverified' ? 'unverified' : 'stale' };
+        if (live.evidence.authorId !== evidence.authorId) return { status: 'stale' };
+        if (live.evidence.revision !== evidence.revision) {
+            const amendment = await proveProprCiAmendment(evidence, live, github);
+            if (amendment !== 'current') return { status: amendment };
+        }
+        const head = await resolveAutomaticCiHead(live.evidence, github, { expectedBranch: scope.branchName });
         if (head.status !== 'current') return head;
         if (head.headSha !== snapshot.headSha || head.headSha !== expectedHeadSha) return { status: 'stale' };
         return {

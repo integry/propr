@@ -11,7 +11,7 @@ const ISSUE_URL = new RegExp(`^https://api\\.github\\.com/repos/(${NAMES})/(${NA
 const APP_HEADING = /^CI failed: \S[^\r\n]*\r?\n\r?\nPlease investigate and fix (?:this CI failure|these CI failures)\.(?:\r?\n|$)/;
 const BUILD_HEADING = '<!-- propr-build-check-results -->\n### Checks Failed\nValidation failed during setup, tests, CLI packaging, linting, or build checks.\n';
 const SUITE_HEADING = /^<!-- propr-full-test-results -->\n### Full Test Suite Results\n\nValidation (?:failed during: |did not complete successfully \()/;
-const RECEIPT_MARKER = /^<!-- propr:ci-failure-followup key="[a-f0-9]{64}" -->$/;
+const RECEIPT_MARKER = /^<!-- propr:ci-failure-followup key="([a-f0-9]{64})" -->$/;
 const HEAD_MARKER = /^<!-- propr:ci-failure-head sha="([a-f0-9]+)" -->$/;
 const CONTROL_MARKER = /<!--\s*propr:ci-failure-(?:followup|head)\b/u;
 const BUILD_PATH = '.github/workflows/pr-build-check.yml';
@@ -31,7 +31,7 @@ export type AutomaticCiReport = {
     /** GitHub edit time for monotonic spool ordering; revision hashes the exact raw body. */
     updatedAt: number;
 } & (
-    { origin: 'propr-app'; headSha: string }
+    { origin: 'propr-app'; headSha: string; receiptKeys?: string[] }
     | { origin: 'github-actions'; runId: number; workflowPath: typeof BUILD_PATH | typeof SUITE_PATH }
 );
 
@@ -53,6 +53,7 @@ export type AutomaticCiHeadProof = { status: 'current'; headSha: string } | { st
 /** The installation-scoped client already used by the intake or worker. */
 export interface AutomaticCiEvidenceClient {
     request(route: string, parameters: Record<string, unknown>): Promise<{ data: unknown }>;
+    graphql?(query: string, parameters: Record<string, unknown>): Promise<unknown>;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -72,15 +73,18 @@ function sameRepository(owner: string, repo: string, scope: AutomaticCiScope): b
 }
 
 /** A terminal marker block, including reports edited by the producer to add a receipt after the head line. */
-function readProprHead(body: string): string | undefined {
+function readProprTrailer(body: string): { headSha: string; receiptKeys: string[] } | undefined {
     if (!APP_HEADING.test(body)) return;
     const lines = body.trimEnd().split(/\r?\n/);
     let head: string | undefined;
-    let receipts = 0;
+    const receiptKeys = new Set<string>();
     while (lines.length > 0) {
         const last = lines.at(-1)!;
-        if (RECEIPT_MARKER.test(last)) receipts += 1;
-        else {
+        const receipt = RECEIPT_MARKER.exec(last)?.[1];
+        if (receipt) {
+            if (receiptKeys.has(receipt) || receiptKeys.size >= 128) return;
+            receiptKeys.add(receipt);
+        } else {
             const sha = HEAD_MARKER.exec(last)?.[1];
             if (!isSha(sha)) break;
             if (head) return; // A second head is ambiguous even if the two values agree.
@@ -88,7 +92,9 @@ function readProprHead(body: string): string | undefined {
         }
         lines.pop();
     }
-    if (receipts && head && lines.at(-1) === '' && !CONTROL_MARKER.test(lines.join('\n'))) return head;
+    if (receiptKeys.size && head && lines.at(-1) === '' && !CONTROL_MARKER.test(lines.join('\n'))) {
+        return { headSha: head, receiptKeys: [...receiptKeys].reverse() };
+    }
 }
 
 function readActionsFooter(body: string, scope: AutomaticCiScope): Pick<Extract<AutomaticCiReport, { origin: 'github-actions' }>, 'runId' | 'workflowPath'> | undefined {
@@ -145,11 +151,67 @@ export function classifyAutomaticCiReport(
     // Only the existing instance-configured own-bot allowlist is accepted from a
     // GitHub-authenticated author. GitHub never lets a human choose a [bot] login.
     if (!configuredAppLogins.has(login) || !login.endsWith('[bot]')) return;
-    const headSha = readProprHead(body);
-    if (headSha) return { ...identity, origin: 'propr-app', headSha };
+    const trailer = readProprTrailer(body);
+    if (trailer) return { ...identity, origin: 'propr-app', ...trailer };
 }
 
-/** Re-read the exact comment under the installation. The raw body is not prompt text. Never follow a comment URL. */
+type ReadOptions = {
+    github: AutomaticCiEvidenceClient;
+    configuredAppLogins: ReadonlySet<string>;
+    explicitIntent: (rawBody: string) => ExplicitIntent;
+    /** A current exact PR was re-read with this installation client before the comment request. */
+    verifiedPrAccess?: boolean;
+};
+
+export type CurrentAutomaticCiReport = {
+    status: 'current';
+    evidence: AutomaticCiReport;
+    body: string;
+    author: string;
+    nodeId?: string;
+    authorNodeId?: string;
+};
+
+type AutomaticCiReportRead = CurrentAutomaticCiReport | { status: 'absent' | 'not-report' | 'unverified' };
+
+function readFailed(error: unknown, verifiedPrAccess?: boolean): AutomaticCiReportRead {
+    const failure = record(error);
+    const status = failure?.status ?? record(failure?.response)?.status;
+    // GitHub may also return 404 for inaccessible private objects. Only an
+    // installation that just proved access to this PR can retire this source.
+    if (verifiedPrAccess && (status === 404 || status === 410)) return { status: 'absent' };
+    return { status: 'unverified' };
+}
+
+/** Read the known comment only; preserve absence and authoritative withdrawal separately from failures. */
+export async function inspectAutomaticCiReport(
+    scope: AutomaticCiScope, commentId: number, options: ReadOptions,
+): Promise<AutomaticCiReportRead> {
+    if (!positiveId(scope.prNumber) || !positiveId(commentId)) return { status: 'unverified' };
+    const { github, configuredAppLogins, explicitIntent, verifiedPrAccess } = options;
+    let data: unknown;
+    try {
+        ({ data } = await github.request('GET /repos/{owner}/{repo}/issues/comments/{comment_id}', {
+            owner: scope.owner, repo: scope.repo, comment_id: commentId,
+        }));
+    } catch (error) {
+        return readFailed(error, verifiedPrAccess);
+    }
+    const comment = record(data);
+    if (!comment || comment.id !== commentId || typeof comment.body !== 'string') return { status: 'unverified' };
+    const user = record(comment.user);
+    if (!user || typeof user.login !== 'string') return { status: 'not-report' };
+    const evidence = classifyAutomaticCiReport(scope, { ...comment, user },
+        { ...explicitIntent(comment.body), eventType: 'issue_comment' }, configuredAppLogins);
+    if (!evidence) return { status: 'not-report' };
+    return {
+        status: 'current', evidence, body: comment.body, author: user.login,
+        nodeId: typeof comment.node_id === 'string' ? comment.node_id : undefined,
+        authorNodeId: typeof user.node_id === 'string' ? user.node_id : undefined,
+    };
+}
+
+/** Compatibility read for intake callers that do not need to distinguish unavailable evidence. */
 // eslint-disable-next-line max-params -- Keep installation, actor allowlist, and raw intent callback explicit.
 export async function rereadAutomaticCiReport(
     scope: AutomaticCiScope,
@@ -158,21 +220,8 @@ export async function rereadAutomaticCiReport(
     configuredAppLogins: ReadonlySet<string>,
     explicitIntent: (rawBody: string) => ExplicitIntent,
 ): Promise<{ evidence: AutomaticCiReport; body: string; author: string } | undefined> {
-    if (!positiveId(scope.prNumber) || !positiveId(commentId)) return;
-    try {
-        const { data } = await github.request('GET /repos/{owner}/{repo}/issues/comments/{comment_id}', {
-            owner: scope.owner, repo: scope.repo, comment_id: commentId,
-        });
-        const comment = record(data);
-        if (!comment || comment.id !== commentId || typeof comment.body !== 'string') return;
-        const user = record(comment.user);
-        if (typeof user?.login !== 'string') return;
-        const evidence = classifyAutomaticCiReport(scope, { ...comment, user },
-            { ...explicitIntent(comment.body), eventType: 'issue_comment' }, configuredAppLogins);
-        if (evidence) return { evidence, body: comment.body, author: user.login };
-    } catch {
-        // Deleted, moved, inaccessible or unavailable: not evidence for the collector.
-    }
+    const live = await inspectAutomaticCiReport(scope, commentId, { github, configuredAppLogins, explicitIntent });
+    if (live.status === 'current') return { evidence: live.evidence, body: live.body, author: live.author };
 }
 
 function openPrWithHead(value: unknown, scope: AutomaticCiScope) {
@@ -209,14 +258,24 @@ export async function readAutomaticCiOpenPRHead(scope: AutomaticCiScope, github:
     } catch { return undefined; }
 }
 
-function verifiedActionsRunSha(value: unknown, report: Extract<AutomaticCiReport, { origin: 'github-actions' }>, pr: OpenPr): string | undefined {
+function verifiedActionsRun(
+    value: unknown, report: Extract<AutomaticCiReport, { origin: 'github-actions' }>, pr: OpenPr,
+): { sha: string; state: 'failure-relevant' | 'resolved' | 'unknown' } | undefined {
     const run = record(value);
     if (run?.id !== report.runId || run.event !== 'pull_request' || run.path !== report.workflowPath
-        || (run.status !== 'in_progress' && !(run.status === 'completed' && run.conclusion === 'failure'))
         || record(run.repository)?.id !== pr.repoId || record(run.head_repository)?.id !== pr.repoId
         || pr.headRepoId !== pr.repoId || run.head_branch !== pr.headRef || !isSha(run.head_sha)
-        || !Array.isArray(run.pull_requests) || run.pull_requests.length !== 1) return;
-    if (matchesActionsAssociation(run.pull_requests[0], pr)) return run.head_sha;
+        || !Array.isArray(run.pull_requests) || run.pull_requests.length !== 1
+        || !matchesActionsAssociation(run.pull_requests[0], pr)) return;
+    return { sha: run.head_sha, state: actionsRunState(run) };
+}
+
+function actionsRunState(run: Record<string, unknown>): 'failure-relevant' | 'resolved' | 'unknown' {
+    if (run.status === 'in_progress') return 'failure-relevant';
+    if (run.status !== 'completed') return 'unknown';
+    if (run.conclusion === 'failure') return 'failure-relevant';
+    return typeof run.conclusion === 'string' && ['success', 'cancelled', 'skipped', 'neutral', 'stale'].includes(run.conclusion)
+        ? 'resolved' : 'unknown';
 }
 
 function matchesActionsAssociation(value: unknown, pr: OpenPr): boolean {
@@ -252,11 +311,12 @@ export async function resolveAutomaticCiHead(
 
         if (!positiveId(report.runId)) return unverified;
         const { data: run } = await github.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}', { ...parameters, run_id: report.runId });
-        const runSha = verifiedActionsRunSha(run, report, pr);
-        if (!runSha) return unverified;
-        if (runSha === pr.headSha) return current;
-        if (runSha !== pr.mergeSha) return unverified;
-        if (await verifySyntheticMerge(report.scope, github, runSha, pr)) return current;
+        const bound = verifiedActionsRun(run, report, pr);
+        if (!bound || bound.state === 'unknown') return unverified;
+        if (bound.state === 'resolved') return { status: 'stale' };
+        if (bound.sha === pr.headSha) return current;
+        if (bound.sha !== pr.mergeSha) return unverified;
+        if (await verifySyntheticMerge(report.scope, github, bound.sha, pr)) return current;
     } catch {
         // Missing/unsupported/transient GitHub evidence is not permission to coalesce.
     }

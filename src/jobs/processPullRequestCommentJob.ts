@@ -70,6 +70,7 @@ import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScop
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
+import { automaticCiPromptCopy, separateAutomaticCiDiscussion } from './prAutomaticCiPrompt.js';
 import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
@@ -102,7 +103,8 @@ type ModelOverrideContext = {
     llmWithoutOverride?: string | null;
 };
 
-type AutomaticCiExecutionContext = { automaticCiHead?: string; automaticCiIds?: ReadonlySet<number> };
+type AutomaticCiExecutionContext = { automaticCiHead?: string; automaticCiIds?: ReadonlySet<number>; automaticCiCohortIds?: ReadonlySet<number> };
+type AutomaticCiExecuteParams = ExecuteProcessingParams & { context: AutomaticCiExecutionContext };
 
 async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & ModelOverrideContext & AutomaticCiExecutionContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
     const { pullRequestNumber, commentId, commentBody, commentAuthor, comments, repoOwner, repoName, correlationId, ultrafixMeta: originalUltrafixMeta } = job.data;
@@ -280,14 +282,14 @@ function checkTerminalStateAfterExecution(currentState: { state: string } | null
     }
 }
 
-function bindAutomaticCiPublication(params: ExecuteProcessingParams, publication: PullRequestPublication) {
+function bindAutomaticCiPublication(params: AutomaticCiExecuteParams, publication: PullRequestPublication, signal: AbortSignal) {
     const { taskId, stateManager, lockKey, lockToken, context, state } = params;
     if (!context.automaticCiHead) return;
     publication.pinAutomaticCiHead(context.automaticCiHead, async () => {
         checkTerminalStateAfterExecution(await stateManager.getTaskState(taskId), taskId, context.correlatedLogger);
         if (state.followupHandoff) {
             await assertFollowupHandoffOwnsPublication(state, redisClient, lockKey, lockToken);
-        } else if (!await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken })) {
+        } else if (!await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal })) {
             throw new Error('PR processing lease lost before acting on automatic CI feedback');
         }
     });
@@ -332,7 +334,7 @@ async function resolveExecutionReasoning(
     return llm;
 }
 
-async function executeProcessing(params: ExecuteProcessingParams): Promise<JobResult> {
+async function executeProcessing(params: AutomaticCiExecuteParams, executionSignal: AbortSignal): Promise<JobResult> {
     const { job, context, taskId, stateManager, state, lockKey, lockToken } = params;
     let { llm } = params;
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger } = context;
@@ -373,11 +375,13 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // The run's spend cap includes the admitted policy's limits.max_cost_usd.
         const repositoryWorkflow = await applyWorkflowCostCap(job.data.repositoryWorkflowDeferrals ? await reconcileRepositoryWorkflowAdmission(state.repositoryWorkflow = await policy.admitted(job)) : policy.workflow);
         const publication = state.publication ??= new PullRequestPublication(octokit, context, prData!.data);
-        bindAutomaticCiPublication(params, publication);
-        const { combinedCommentBody, combinedBodyHtml, commentAuthors } = buildCombinedComment(state.unprocessedComments);
+        bindAutomaticCiPublication(params, publication, executionSignal);
+        const promptComments = state.unprocessedComments.map(automaticCiPromptCopy);
+        const { combinedCommentBody, combinedBodyHtml, commentAuthors } = buildCombinedComment(promptComments);
         state.authorsText = commentAuthors.map(formatGitHubActor).join(', ');
 
-        const commentsByTime = allComments
+        const safeDiscussion = separateAutomaticCiDiscussion(allComments, state.unprocessedComments, context.automaticCiCohortIds);
+        const commentsByTime = safeDiscussion
             .filter(comment => !comment.body || !isReviewComment(comment.body))
             .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
         const linkedIssueResult = await fetchLinkedIssueContext(octokit as unknown as Parameters<typeof fetchLinkedIssueContext>[0], prData!, { repoOwner, repoName, pullRequestNumber }, { correlationId, correlatedLogger });
@@ -456,7 +460,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const instructionText = workflow === 'followup' ? localizedCombinedCommentBody : job.data.commandInstructions;
         const titleContext = buildPrTaskTitleContext({
             workflow, pullRequestNumber, prTitle: prData!.data.title, instructionText,
-            recentComments: allComments, prDescription: prData!.data.body,
+            recentComments: safeDiscussion, prDescription: prData!.data.body,
             reviewFeedback: reviewCommentsSection,
             excludeCommentIds: state.unprocessedComments.map(comment => comment.id),
         });
@@ -579,7 +583,7 @@ async function runLockedCommentCommand(params: ExecuteProcessingParams & { conte
         const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
         return runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
     }
-    return runWithExecutionAbortSignal(executionSignal, () => executeProcessing(params), hashTaskAttemptToken(params.lockToken));
+    return runWithExecutionAbortSignal(executionSignal, () => executeProcessing(params, executionSignal), hashTaskAttemptToken(params.lockToken));
 }
 
 async function runReviewCommandMode(
@@ -837,6 +841,7 @@ async function processLockedPRCommentJob(
             }
             if (activation.status === 'ready') {
                 batchActive = true;
+                context.automaticCiCohortIds = new Set([...activation.cohortIds, ...ordinaryComments.map(comment => comment.id)]);
                 state.automaticCiRoute = batch.descriptor.route;
                 const combined = await collectAutomaticCiInputs({ scope: batch.scope, ordinaryComments, activation, verifier });
                 if (!combined) {

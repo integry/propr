@@ -204,13 +204,23 @@ describe('automatic CI exact head proof (offline installation fixtures)', () => 
             { ...run, id: 892 }, { ...run, event: 'workflow_dispatch' }, { ...run, path: '.github/workflows/other.yml' },
             { ...run, head_branch: 'different' }, { ...run, head_sha: old }, { ...run, head_sha: head + '\n' },
             { ...run, repository: { id: 61 } }, { ...run, head_repository: null },
-            { ...run, status: 'queued', conclusion: null }, { ...run, conclusion: 'success' }, { ...run, conclusion: 'cancelled' },
+            { ...run, status: 'queued', conclusion: null }, { ...run, conclusion: 'action_required' },
             { ...run, pull_requests: [] }, { ...run, pull_requests: [pull, pull] }, { ...run, pull_requests: [{ ...pull, id: 501 }] },
             { ...run, pull_requests: [{ ...pull, number: 24 }] },
             { ...run, pull_requests: [{ ...pull, head: { ...pull.head, sha: old } }] },
             { ...run, pull_requests: [{ ...pull, head: { ...pull.head, repo: { id: 61 } } }] },
             { ...run, pull_requests: [{ ...pull, base: { ...pull.base, repo: { id: 61 } } }] },
         ]) assert.deepEqual(await resolveAutomaticCiHead(accepted(actions), installation({ actionsRun })), unverified, JSON.stringify(actionsRun));
+    });
+
+    test('recovered or closed Actions runs retire only when the exact run still binds this PR', async () => {
+        for (const conclusion of ['success', 'cancelled', 'neutral', 'skipped', 'stale']) {
+            const actionsRun = { ...run, conclusion };
+            assert.deepEqual(await resolveAutomaticCiHead(accepted(actions), installation({ actionsRun })), { status: 'stale' });
+            assert.deepEqual(await resolveAutomaticCiHead(accepted(actions), installation({
+                actionsRun: { ...actionsRun, id: 999 },
+            })), unverified);
+        }
     });
 
     test('reads an open, scoped PR head for comparison with prior pinned evidence', async () => {

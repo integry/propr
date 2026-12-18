@@ -40,7 +40,7 @@ export type VerifiedAutomaticCiOverlay =
 type Activation =
     | { status: 'legacy' | 'skip' }
     | { status: 'wait'; when: number }
-    | { status: 'ready'; handle: BatchHandle; overlay: UnprocessedComment[]; headSha?: string };
+    | { status: 'ready'; handle: BatchHandle; overlay: UnprocessedComment[]; cohortIds: number[]; headSha?: string };
 
 type WorkerJob = Pick<Job<CommentJobData>, 'id' | 'data' | 'token' | 'moveToDelayed'>;
 type WorkerSpool = Pick<AutomaticCiCooldownSpool, 'claim' | 'seal' | 'readHandoff' | 'settleHandoff' | 'deferExecution' | 'withdraw'>;
@@ -159,7 +159,7 @@ async function readVerifiedOverlay(params: ActivationParams): Promise<Activation
         await spool.settleHandoff(scope, lease);
         return { status: 'skip' };
     }
-    return { status: 'ready', handle, overlay, headSha };
+    return { status: 'ready', handle, overlay, cohortIds: handoff.comments.map(row => row.id), headSha };
 }
 
 /** The current-PR lease, verified queue identity and durable ledger precede all prompt preparation. */
