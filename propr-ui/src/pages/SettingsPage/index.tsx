@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { UsageTipsSettingsSection } from './UsageTipsSettingsSection';
 import React from 'react';
 import { PageHeading } from '../../components/ui/PageHeading';
@@ -345,7 +346,8 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'experimental',
       category: 'experimental',
-      searchText: 'experimental features opt-in voice briefings microphone speech spoken listen briefing catch me up device account dashboard AI summary summaries activity overview summarization LLM cost enable disable desktop browser',
+      searchText: 'experimental features opt-in voice briefings microphone speech spoken listen briefing catch me up device account enable disable desktop browser' +
+        (DASHBOARD_AI_ACTIVITY_AVAILABLE ? ' dashboard AI summary summaries activity overview summarization LLM cost' : ''),
       content: <ExperimentalSettingsSection dashboardSummaryEnabled={settings.dashboard_summary_enabled === true} onDashboardSummaryChange={handleDashboardSummaryChange} />
     },
     ...aboutSections(user),

@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 /**
  * Dashboard responsive layout rules.
  *
@@ -120,11 +121,21 @@ async function fixture(page: Page, attentionItems: typeof attention = attention)
 async function openDashboard(page: Page, width: number, attentionItems = attention): Promise<void> {
   await page.setViewportSize({ width, height: 1200 });
   await fixture(page, attentionItems);
+  const narrativeRequests: string[] = [];
+  const recordNarrativeRequest = (request: { url(): string }) => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith('/api/dashboard/narrative')) narrativeRequests.push(pathname);
+  };
+  page.on('request', recordNarrativeRequest);
   await page.goto('/');
-  await expect(page.getByTestId('dashboard-summary')).toBeVisible();
+  const summary = page.getByTestId('dashboard-summary');
+  if (DASHBOARD_AI_ACTIVITY_AVAILABLE) await expect(summary).toBeVisible();
+  else await expect(summary).toHaveCount(0);
   await expect(page.getByTestId('happening-now-list')).toBeVisible();
   await expect(page.getByTestId('completed-list')).toBeVisible();
   await expect(page.getByTestId('historical-stats-section')).toBeVisible();
+  page.off('request', recordNarrativeRequest);
+  if (!DASHBOARD_AI_ACTIVITY_AVAILABLE) expect(narrativeRequests).toEqual([]);
 }
 
 async function capture(page: Page, name: string): Promise<void> {
@@ -181,7 +192,7 @@ test('overflow detection ignores clipped tokens but catches visible overflow', a
 
 /** The four panes, and the phone's scope bar above them, in priority order. */
 const PANES = ['needs-attention-panel', 'happening-now-section', 'completed-section', 'historical-stats-section'];
-const SECTIONS = ['dashboard-scope-bar', 'dashboard-summary', ...PANES];
+const SECTIONS = ['dashboard-scope-bar', ...(DASHBOARD_AI_ACTIVITY_AVAILABLE ? ['dashboard-summary'] : []), ...PANES];
 
 /** The scope bar and panes in the order the document lists them. */
 async function sectionOrder(page: Page): Promise<string[]> {
@@ -246,7 +257,7 @@ test('the wide layout keeps live work in the main column and the supporting pane
   await capture(page, 'dashboard-responsive-1440');
 });
 
-test('the wide layout spends no row on a page bar: the filter sits right of search and both columns follow the activity summary', async ({ page }) => {
+test('the wide layout spends no row on a page bar: the filter sits right of search and both columns start without an empty row', async ({ page }) => {
   await openDashboard(page, 1440);
 
   await expect(page.getByTestId('dashboard-scope-bar')).toBeHidden();
@@ -256,11 +267,12 @@ test('the wide layout spends no row on a page bar: the filter sits right of sear
     const header = rect('header[aria-label="Application toolbar"]');
     const filter = rect('[data-testid="header-scope-slot"] button');
     const search = rect('header input[aria-label="Search"]');
+    const summary = document.querySelector('[data-testid="dashboard-summary"]')?.getBoundingClientRect();
     return {
       headerMiddle: Math.round(header.top + header.height / 2),
       headerBottom: Math.round(header.bottom),
-      summaryTop: Math.round(rect('[data-testid="dashboard-summary"]').top),
-      summaryBottom: Math.round(rect('[data-testid="dashboard-summary"]').bottom),
+      summaryTop: Math.round(summary?.top ?? header.bottom),
+      summaryBottom: Math.round(summary?.bottom ?? header.bottom),
       filterMiddle: Math.round(filter.top + filter.height / 2),
       filterLeft: Math.round(filter.left),
       searchRight: Math.round(search.right),
@@ -275,7 +287,7 @@ test('the wide layout spends no row on a page bar: the filter sits right of sear
   expect(Math.abs(geometry.filterMiddle - geometry.headerMiddle)).toBeLessThanOrEqual(1);
   expect(geometry.filterLeft - geometry.searchRight).toBeGreaterThan(0);
   expect(geometry.filterLeft - geometry.searchRight).toBeLessThanOrEqual(8);
-  // The prose spans both columns beneath the global toolbar.
+  // Whatever is enabled, both columns start without reserved whitespace.
   expect(geometry.summaryTop).toBe(geometry.headerBottom);
   expect(geometry.running).toBe(geometry.summaryBottom);
   expect(geometry.attention).toBe(geometry.summaryBottom);
@@ -557,14 +569,15 @@ for (const width of NARROW_WIDTHS) {
       const rect = (selector: string) => (document.querySelector(selector) as HTMLElement).getBoundingClientRect();
       const [bar, button, label] = ['', ' button', ' button span.truncate'].map(part => rect(`[data-testid="dashboard-scope-bar"]${part}`));
       const labelNode = document.querySelector('[data-testid="dashboard-scope-bar"] button span.truncate') as HTMLElement;
+      const summary = document.querySelector('[data-testid="dashboard-summary"]')?.getBoundingClientRect();
       return {
-        bar: bar.toJSON() as DOMRect, canvas: rect('main').top, buttonWidth: button.width, summaryTop: rect('[data-testid="dashboard-summary"]').top, summaryBottom: rect('[data-testid="dashboard-summary"]').bottom, firstPane: rect('[data-testid="needs-attention-panel"]').top,
+        bar: bar.toJSON() as DOMRect, canvas: rect('main').top, buttonWidth: button.width, summaryTop: summary?.top ?? bar.bottom, summaryBottom: summary?.bottom ?? bar.bottom, firstPane: rect('[data-testid="needs-attention-panel"]').top,
         offCenter: Math.abs((label.left + label.right) / 2 - (bar.left + bar.right) / 2),
         truncated: labelNode.scrollWidth > labelNode.clientWidth,
       };
     });
     // It is the first thing on the canvas, spans the row inside the 12px
-    // rail, reads centered, and the summary starts on its bottom rule.
+    // rail, reads centered, and content starts on its bottom rule.
     expect(geometry.bar.top).toBe(geometry.canvas);
     expect(Math.round(geometry.buttonWidth)).toBe(Math.round(geometry.bar.width) - 24);
     expect(geometry.offCenter).toBeLessThanOrEqual(12);

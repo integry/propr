@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { getUsageTips, dismissUsageTip } from '../api/usageTipsApi';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, within, act, fireEvent } from '@testing-library/react';
@@ -337,6 +338,14 @@ describe('Dashboard', () => {
     expect(within(running).getByRole('link', { name: 'View all' })).toHaveAttribute('href', '/tasks?status=active&repository=acme%2Fweb');
   });
 
+  it.skipIf(DASHBOARD_AI_ACTIVITY_AVAILABLE)('mounts no activity strip and makes no narrative requests even with an enabled response', async () => {
+    await renderLoadedDashboard();
+    expect(screen.queryByTestId('dashboard-summary')).not.toBeInTheDocument();
+    expect(getDashboardNarrativeStatus).not.toHaveBeenCalled();
+    expect(getDashboardNarrative).not.toHaveBeenCalled();
+    expect(screen.getByTestId('historical-stats-section')).toBeInTheDocument();
+  });
+
   it('coalesces terminal and attention events per section and narrative without refetching or dismissing tips', async () => {
     // The clock is held still for the burst. Each frame is still delivered in
     // its own flush, so only the scheduler's coalescing can collapse them —
@@ -350,7 +359,7 @@ describe('Dashboard', () => {
     expect(screen.getByTestId('historical-stats-section')).toBeInTheDocument();
     expect(mockActive).toHaveBeenCalledTimes(1);
     expect(activityHandler).not.toBeNull();
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(1);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
 
     for (let index = 0; index < 10; index += 1) {
       const change = (['completed', 'failed', 'cancelled', 'blocked'] as const)[index % 4];
@@ -365,7 +374,7 @@ describe('Dashboard', () => {
     // And nothing trails in behind the coalesced read.
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expectSectionReads(2);
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(2);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 2 : 0);
     expect(getUsageTips).toHaveBeenCalledTimes(1);
     expect(dismissUsageTip).not.toHaveBeenCalled();
   });
@@ -377,7 +386,7 @@ describe('Dashboard', () => {
     vi.useFakeTimers();
     render(dashboardTree('/?repository=acme/app'));
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(1);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
 
     expect(mockAttention).toHaveBeenCalledWith('acme/app');
     expect(mockActive).toHaveBeenCalledWith('acme/app');
@@ -387,7 +396,7 @@ describe('Dashboard', () => {
     await push(activity('task', 'completed', { entityId: 'outside', repository: 'acme/web' }));
 
     await act(async () => { await vi.advanceTimersByTimeAsync(SUMMARY_COALESCE_MS * 4); });
-    expect(getDashboardNarrative).toHaveBeenCalledTimes(1);
+    expect(getDashboardNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
   });
 
   it('does not reorder running work under a pointer when live updates arrive', async () => {
