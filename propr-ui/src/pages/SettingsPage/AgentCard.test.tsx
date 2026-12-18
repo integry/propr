@@ -32,6 +32,23 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
+  it('does not show local image preparation for Dot even with a stale API status', () => {
+    const dot: AgentConfig = {
+      ...agent, id: 'dot-1', alias: 'my-dot-worker', type: 'dot',
+      supportedModels: ['dot-gpt-6.3-astra'], defaultModel: 'dot-gpt-6.3-astra',
+    };
+    renderCard({
+      agent: dot,
+      health: { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' },
+      cliVersionState: {
+        agentId: dot.id, alias: dot.alias, type: 'dot', status: 'preparing',
+        configuredVersion: null, effectiveVersion: null,
+      },
+    });
+    expect(screen.getByText('Dot worker setup', { exact: true })).toBeVisible();
+    expect(screen.queryByTestId('agent-cli-version-status')).not.toBeInTheDocument();
+  });
+
   it('shows GLM 5.4 first and keeps GLM 5.3 selectable under legacy models', () => {
     renderCard({ agent: {
       ...agent, type: 'vibe', alias: 'vibe', defaultModel: 'mistral-medium-3.5',
@@ -154,8 +171,13 @@ describe('AgentCard', () => {
   });
 
   it.each([
-    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 93h 37m.'],
+    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 3 days and 21 hours.'],
     ['AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1m5s.","error_id":"internal"}', 'Antigravity quota resets in 1m 5s.'],
+    ['Antigravity quota resets in 70h 19m 9s.', 'Antigravity quota resets in 2 days and 22 hours.'],
+    ['Individual quota reached. Resets in 24h0s.', 'Antigravity quota resets in 1 day.'],
+    ['Individual quota reached. Resets in 25h5m.', 'Antigravity quota resets in 1 day and 1 hour.'],
+    ['Antigravity quota resets in 23h 59m 9s.', 'Antigravity quota resets in 23h 59m 9s.'],
+    ['Try again in 70h 19m 9s.', 'Try again in 70h 19m 9s.'],
     ['Analysis failed: error: Try again after 14:00 UTC. AGY_ERROR: {"error_id":"internal"', 'Try again after 14:00 UTC.'],
     ['AGY_ERROR: {"error_id":"internal"}', 'Antigravity rate limit reached.'],
     ['AGY_ERROR: {"short_error":"HTTP 429. Try again after 14:00 UTC.","error_id":"internal"}', 'HTTP 429. Try again after 14:00 UTC.'],

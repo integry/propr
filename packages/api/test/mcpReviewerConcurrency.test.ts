@@ -6,6 +6,8 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ToolDeps } from '../mcp/tools.js';
 import type { McpPrincipal } from '../mcp/policy.js';
+import type { AgentConfig } from '@propr/core';
+import { DOT_MODEL_ID } from '@propr/shared';
 
 function barrier() {
   let release!: () => void;
@@ -61,6 +63,24 @@ test('real MCP catalog and shared persistence reject stale repository and agent 
     assert.equal(created.state, 'completed', JSON.stringify(created));
     assert.equal((await core.loadAgents()).find(agent => agent.id === 'three')!.enabled, false);
     assert.equal((await call('remove_agent_configuration', { agentId: 'three' })).state, 'completed');
+
+    const agentId = 'dot-fixture';
+    assert.equal((await call('create_agent_configuration', {
+      agentId, type: 'dot', alias: 'my-dot', supportedModels: [DOT_MODEL_ID], defaultModel: DOT_MODEL_ID,
+    })).state, 'completed');
+    const dotFromMcp = async () => ((await call('get_agent_configuration', {})).agents as AgentConfig[]).find(agent => agent.id === agentId)!;
+    const dotSubagentDefaults = { model: 'gpt-6.2-sol', reasoningEffort: 'ultra' };
+    assert.equal((await call('update_agent_configuration', { agentId, dotSubagentDefaults })).state, 'completed');
+    assert.deepEqual((await dotFromMcp()).dotSubagentDefaults, dotSubagentDefaults);
+    assert.equal((await dotFromMcp()).defaultModel, DOT_MODEL_ID);
+    assert.equal((await call('update_agent_configuration', {
+      agentId, dotSubagentDefaults: { model: 'gpt-6-luna', reasoningEffort: 'ultra' },
+    })).state, 'failed');
+    assert.deepEqual((await dotFromMcp()).dotSubagentDefaults, dotSubagentDefaults);
+    assert.equal((await call('update_agent_configuration', { agentId, dotSubagentDefaults: {} })).state, 'completed');
+    assert.ok(!('dotSubagentDefaults' in (await dotFromMcp())));
+    assert.equal((await call('remove_agent_configuration', { agentId })).state, 'completed');
+
     const syntheticId = randomUUID();
     const configuration = { id: syntheticId, alias: 'pool', enabled: false, defaultModel: 'balanced', models: [{ id: 'balanced', members: [{ id: randomUUID(), directAgentAlias: 'second-agent', model: 'test-model' }] }] };
     assert.equal((await call('create_synthetic_agent', { agentId: syntheticId, configuration })).state, 'completed');

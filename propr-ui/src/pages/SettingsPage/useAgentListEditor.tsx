@@ -16,12 +16,13 @@ interface AgentListEditorOptions {
   onCloseAddModal?: () => void;
   readOnly?: boolean;
   recheck: ReturnType<typeof useAgentHealth>['recheck'];
+  health?: ReturnType<typeof useAgentHealth>['health'];
   getReturnFocusFallback?: () => HTMLElement | null;
 }
 
 /** One owner for direct-agent dialogs, independent of the visible list layout. */
 export function useAgentListEditor({
-  agents, saving, onSaveAgents, showAddModal = false, onCloseAddModal, readOnly = false, recheck, getReturnFocusFallback,
+  agents, saving, onSaveAgents, showAddModal = false, onCloseAddModal, readOnly = false, recheck, health, getReturnFocusFallback,
 }: AgentListEditorOptions) {
   const [showModal, setShowModal] = useState(false);
   const [addDismissed, setAddDismissed] = useState(false);
@@ -93,6 +94,7 @@ export function useAgentListEditor({
     .filter(a => !editingAgent || a.id !== editingAgent.id)
     .map(a => a.alias);
 
+  const savedDot = editingAgent?.type === 'dot' ? editingAgent : undefined;
   const dialogs = (
     <>
       {(showModal || adding) && (
@@ -106,6 +108,8 @@ export function useAgentListEditor({
           onSave={handleSaveAgent}
           onStoredCredentialRemoved={recheck}
           saving={saving}
+          dotHealth={savedDot && health?.(savedDot)}
+          onDotRecheck={savedDot && !readOnly ? () => recheck(savedDot.id, true, true) : undefined}
         />
       )}
 

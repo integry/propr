@@ -6,6 +6,7 @@ export {
   type AgentType,
   type AgentDisplayInfo,
   AGENT_TYPES,
+  LOCAL_AGENT_TYPES,
   type ModelInfo,
   CLAUDE_MODELS,
   CODEX_MODELS,
@@ -17,6 +18,8 @@ export {
   currentVibeModel,
   GROK_MODELS,
   PI_MODELS,
+  DOT_MODELS,
+  DOT_MODEL_ID,
   ALL_MODELS,
   AGENT_MODELS,
   AGENT_DISPLAY,
@@ -738,3 +741,16 @@ export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
 export * from './ultrafixRoles.js';
 
 export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';
+
+export {
+    DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES,
+    type DotPlanFile, type DotPlanOutputPayload,
+    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
+    type DotMergeFile, type DotMergeOutputPayload,
+} from './dotAgentProtocol.js';
+
+export {
+    DOT_SUBAGENT_MODELS, DOT_SUBAGENT_REASONING_EFFORTS, getDotSubagentReasoningEfforts,
+    isDotSubagentModelId, normalizeDotSubagentDefaults,
+    type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
+} from './dotSubagentDefaults.js';

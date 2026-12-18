@@ -1,6 +1,7 @@
 import type { SpritePoolStatus } from '@propr/shared';
 import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
-import type { AuthenticatedInstanceUser, ReasoningLevel } from '@propr/shared';
+import type { AuthenticatedInstanceUser, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
+export type { DotSubagentDefaults } from '@propr/shared';
 
 export type CurrentUser = AuthenticatedInstanceUser;
 export type {
@@ -209,7 +210,7 @@ export interface DeleteTaskResponse {
 
 export interface AgentConfig {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi';
+  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi' | 'dot';
   alias: string;
   enabled: boolean;
   dockerImage: string;
@@ -221,6 +222,8 @@ export interface AgentConfig {
   envVars?: Record<string, string>;
   modelCustomLabels?: Record<string, string>;
   modelReasoningLevels?: Record<string, ReasoningLevel>;
+  /** Optional instructions for Dot subagents; does not change the primary model. */
+  dotSubagentDefaults?: DotSubagentDefaults;
   cliVersionType?: CliVersionType;
   cliVersion?: string;
   cliVersionResolved?: string;

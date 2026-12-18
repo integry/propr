@@ -32,10 +32,10 @@ const PYPI_AGENT_TYPES = new Set<AgentType>(['vibe']);
 const INSTALLER_AGENT_TYPES = new Set<AgentType>(['antigravity', 'grok']);
 
 /** One CLI version per CLI bundled in the unified agent image. */
-export type AgentCliVersionMatrix = Record<AgentType, string>;
+export type AgentCliVersionMatrix = Record<Exclude<AgentType, 'dot'>, string>;
 
 export function getDefaultAgentCliVersionMatrix(): AgentCliVersionMatrix {
-    return { ...AGENT_DEFAULT_VERSIONS };
+    return Object.fromEntries(AGENT_TYPES.filter(type => type !== 'dot').map(type => [type, AGENT_DEFAULT_VERSIONS[type]])) as AgentCliVersionMatrix;
 }
 
 export function getAgentCliVersionMatrix(
@@ -44,7 +44,7 @@ export function getAgentCliVersionMatrix(
     const versions = getDefaultAgentCliVersionMatrix();
     const configured = new Map<AgentType, string>();
     for (const agent of agents) {
-        if (agent.enabled === false) continue;
+        if (agent.enabled === false || agent.type === 'dot') continue;
         const version = agent.cliVersionResolved || AGENT_DEFAULT_VERSIONS[agent.type];
         const existing = configured.get(agent.type);
         if (existing && existing !== version) {
@@ -76,7 +76,7 @@ export function findAgentCliVersionConflicts(
 ): AgentCliVersionConflict[] {
     const byType = new Map<AgentType, { aliases: string[]; versions: Set<string> }>();
     for (const agent of agents) {
-        if (agent.enabled === false) continue;
+        if (agent.enabled === false || agent.type === 'dot') continue;
         const version = agent.cliVersionResolved || AGENT_DEFAULT_VERSIONS[agent.type];
         const entry = byType.get(agent.type) || { aliases: [], versions: new Set<string>() };
         entry.aliases.push(agent.alias || agent.type);
@@ -89,7 +89,7 @@ export function findAgentCliVersionConflicts(
 }
 
 export function getAgentBundleVersionHash(versions: AgentCliVersionMatrix): string {
-    const serialized = AGENT_TYPES.map(type => `${type}=${versions[type]}`).join('\n');
+    const serialized = AGENT_TYPES.filter(type => type !== 'dot').map(type => `${type}=${versions[type]}`).join('\n');
     return crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 12);
 }
 
@@ -156,6 +156,7 @@ export async function resolveVersion(
     versionType: CliVersionType,
     versionSpec?: string
 ): Promise<string> {
+    if (agentType === 'dot') throw new Error('Dot does not use a local agent CLI');
     const packageName = AGENT_CLI_PACKAGES[agentType];
 
     if (INSTALLER_AGENT_TYPES.has(agentType)) {
@@ -222,6 +223,7 @@ export async function resolveVersion(
  * @returns Available versions response
  */
 export async function getAvailableVersions(agentType: AgentType): Promise<AvailableVersionsResponse> {
+    if (agentType === 'dot') throw new Error('Dot does not use a local agent CLI');
     const packageName = AGENT_CLI_PACKAGES[agentType];
     const defaultVersion = AGENT_DEFAULT_VERSIONS[agentType];
     const tagNames = AGENT_CLI_TAGS[agentType];

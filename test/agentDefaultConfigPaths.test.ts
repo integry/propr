@@ -28,8 +28,8 @@ after(async () => {
 });
 
 const HOST = '/home/desktop-user';
-const PROVIDERS = Object.keys(DEFAULT_CONFIG_PATHS) as AgentType[];
-const HOST_DIRS: Record<AgentType, string> = {
+const PROVIDERS = (Object.keys(DEFAULT_CONFIG_PATHS) as AgentType[]).filter(type => type !== 'dot');
+const HOST_DIRS: Record<Exclude<AgentType, 'dot'>, string> = {
     claude: `${HOST}/.claude`,
     codex: `${HOST}/.codex`,
     antigravity: `${HOST}/.gemini`,

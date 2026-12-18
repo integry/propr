@@ -9,6 +9,7 @@ import {
 } from '@propr/shared';
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
+import { fitDotReviewPrompt } from './dotReviewPromptBudget.js';
 import { buildReviewPromptWithinBudget, type ReviewPromptBudgetResult, type ReviewPromptOptions } from './reviewPromptBuilder.js';
 import { changesSinceReviewPromptInputs, type ChangesSinceLastReview } from './reviewSinceLastReviewText.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
@@ -205,6 +206,10 @@ async function analyzeAsAssigned({ assignment, registry, agent }: { assignment: 
     return assignment.routingSession ? assignment.routingSession.analyze(prompt, options) : agent.analyze(prompt, options);
 }
 
+function isStoppedDotReview(agent: Agent, error: unknown): boolean {
+    return agent.config.type === 'dot' && (error as Error).name === 'ExecutionAbortedError';
+}
+
 function propagatePinnedReviewError(assignment: ReviewAssignment, error: unknown) {
     if ((error as Error).name === 'UnavailableUltrafixPin' || (assignment.pin && (error as Error).name === 'UsageLimitError')) throw error;
 }
@@ -246,12 +251,15 @@ export async function runSingleReview(
         const sinceReview = changesSinceReviewPromptInputs(ctx.changesSinceReview);
         const promptOptions = reviewPromptOptions(ctx, sinceReview.options);
         const estimator = new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats);
-        const buildPrompt = (workspacePath?: string): ReviewPromptBudgetResult => buildReviewPromptWithinBudget(
-            workspacePath ? { ...promptOptions, repositoryAccess: true } : promptOptions,
-            ceiling.ceiling,
-            workspacePath ? repositoryAccessSafetySuffix(workspacePath) : REVIEW_ANALYSIS_SAFETY_SUFFIX,
-            { preparedDiff: ctx.preparedDiff, ...sinceReview.budget, estimator },
-        );
+        const buildPrompt = (workspacePath?: string): ReviewPromptBudgetResult => {
+            const fit = (limit: number) => buildReviewPromptWithinBudget(
+                workspacePath ? { ...promptOptions, repositoryAccess: true } : promptOptions,
+                limit,
+                workspacePath ? repositoryAccessSafetySuffix(workspacePath) : REVIEW_ANALYSIS_SAFETY_SUFFIX,
+                { preparedDiff: ctx.preparedDiff, ...sinceReview.budget, estimator },
+            );
+            return agent.config.type === 'dot' ? fitDotReviewPrompt(fit, ceiling.ceiling) : fit(ceiling.ceiling);
+        };
 
         const { promptResult, outcome, workspace } = await fitReviewerPrompt(agent, ctx, buildPrompt, { pullRequestNumber, agentAlias: executionAgentAlias });
         repositoryAccess = outcome;
@@ -296,6 +304,7 @@ export async function runSingleReview(
             prNumber: pullRequestNumber,
             repository: `${repoOwner}/${repoName}`,
             executionType: 'pr-review',
+            repositoryRevision: ctx.reviewedHead,
             responseFormat: 'text',
             reasoningLevel: ctx.reasoningLevel,
             timeoutMs: REVIEW_TIMEOUT_MS,
@@ -349,6 +358,9 @@ export async function runSingleReview(
     } catch (reviewError) {
         propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;
+        if (isStoppedDotReview(agent, reviewError)) {
+            return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, error: errorMsg };
+        }
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
 
         let errorComment: { data: { id: number; html_url: string } } | undefined;

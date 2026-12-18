@@ -1,0 +1,30 @@
+/** Maximum JSON-encoded prompt carried by one Dot worker assignment. */
+export const DOT_AGENT_PROMPT_MAX_BYTES = 96 * 1024;
+
+/** Leave room for escaped MCP envelopes, the task prompt, and other metadata. */
+export const DOT_AGENT_PLAN_MAX_BYTES = 256 * 1024;
+export const DOT_AGENT_PLAN_MAX_FILES = 200;
+
+export interface DotPlanFile {
+    readonly path: string;
+    readonly text: string;
+}
+
+export interface DotPlanOutputPayload {
+    readonly inputDigest: string;
+    readonly files: readonly DotPlanFile[];
+}
+
+export const DOT_AGENT_MERGE_MAX_FILES = 12;
+export const DOT_AGENT_MERGE_MAX_FILE_BYTES = 16 * 1024;
+export const DOT_AGENT_MERGE_MAX_BYTES = 48 * 1024;
+
+export interface DotMergeFile {
+    readonly path: string;
+    readonly text: string;
+}
+
+export interface DotMergeOutputPayload {
+    readonly snapshotId: string;
+    readonly files: readonly DotMergeFile[];
+}

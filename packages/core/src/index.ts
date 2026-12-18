@@ -124,7 +124,7 @@ export type { BranchConfiguration } from './git/branchConfig.js';
 export { createHooklessGit, DISABLED_GIT_HOOKS_PATH } from './git/hooklessGit.js';
 export { AI_COMMIT_AUTHOR, InvalidCheckpointScopeError, commitChanges, isGeneratedRuntimePath } from './git/commitOperations.js';
 export type { CommitResult } from './git/commitOperations.js';
-export { configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch } from './git/repoBranching.js';
+export { configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, pushPinnedMergeHead } from './git/repoBranching.js';
 export { ensureRepoCloned, createWorktreeForIssue, getRepoUrl, fetchLatestChanges } from './git/repoManager.js';
 export type { WorktreeResult, WorktreeInfo, FetchLatestChangesOptions, FetchLatestChangesResult } from './git/repoManager.js';
 export { cleanupExistingBranch, clearMissingWorktreeRegistration, createWorktreeFromExistingBranch, releaseBranchFromSettledWorktree, releaseLostAttemptBranch, restartBranchFromRemoteHead, worktreeHoldingBranch } from './git/worktreeCreation.js';
@@ -546,6 +546,10 @@ export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetectio
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
+export { DotCheckoutStore } from './agents/dot/DotCheckoutStore.js';
+export { makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
+export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
+export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
 export { agentCliVersionWarnings, describeAgentCliVersionStates, isAwaitingWorkerImagePreparation, type AgentCliVersionState, type AgentCliVersionStatus } from './agents/agentCliVersionState.js';
 export { recordAgentRuntimeEvent, agentRuntimeEvent, type AgentRuntimeEvent } from './agents/agentRuntimeEvent.js';
@@ -684,6 +688,8 @@ export {
 } from './agents/agentToolPolicy.js';
 export { AGENT_CONTAINER_DEFAULT_NETWORK, agentContainerNetwork, isValidDockerNetworkName } from './agents/agentContainerNetwork.js';
 export { getConfigWithClient, saveConfig } from './config/configStore.js';
+export { getDotWorkerSetupSnapshot, getDotWorkerSetupStatus, hasConfiguredDotWorkerRepository, type DotWorkerSetupStatus, type EligibleDotWorker } from './config/configManagerAgents.js';
+export { isStockDotAgent, omitUnmodifiedStockDotAgent, planStockDotAgentSave, STOCK_DOT_AGENT_ID, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from './config/stockDotAgent.js';
 export { DEFAULT_CONFIG_PATHS, resolveConfigPath, getDefaultConfigPath, loadAgents, loadEffectiveAgentBaseImages, migrateAgentConfigs } from './config/configManager.js';
 
 export { resolveVibeExecutionConfigPath } from './config/agentConfigPaths.js';
@@ -956,3 +962,5 @@ export { PlannerTextSourceError } from './services/planning/planningErrors.js';
 export { pollIssueUpdates, pollPublishedIssueUpdates, type PollIssueBoundary } from './webhook/pollIssueUpdates.js';
 export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthorizedIssueUpdateComment, type IssueUpdateOrder, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, postIssueUpdateNotice, issueUpdateNoticeMarker, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
+
+export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';

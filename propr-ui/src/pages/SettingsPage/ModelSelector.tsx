@@ -39,6 +39,8 @@ export interface ModelSelectorProps {
   onReasoningLevelChange: (modelId: string, level: ReasoningLevel | '') => void;
 }
 
+const modelHeading = (type: AgentType) => type === 'dot' ? 'Primary Dot model' : 'Supported models';
+
 function defaultModelTitle(isSupported: boolean, unavailable: boolean): string {
   if (unavailable) return 'Log in to this provider to set its model as default';
   return isSupported ? 'Set as default model' : 'Enable this model to set as default';
@@ -211,7 +213,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   return <div>
     {!groups && (
       <div className="mb-1.5 flex justify-between">
-        <span className="text-sm font-medium text-gray-700">Supported models</span>
+        <span className="text-sm font-medium text-gray-700">{modelHeading(agentType)}</span>
         <div className="flex gap-2">
           <button type="button" onClick={onSelectAll} className="text-xs font-medium text-primary-600 hover:text-primary-800">Select all</button>
           <span className="text-gray-300">|</span>

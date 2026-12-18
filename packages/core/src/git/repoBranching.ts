@@ -302,3 +302,52 @@ export async function pushBranch(worktreePath: string, branchName: string, optio
         }
     }
 }
+
+export interface PinnedMergePushOptions {
+    expectedRemoteHead: string;
+    mergeHead: string;
+    repoUrl?: string;
+    authToken?: string;
+    remote?: string;
+    /** Optional caller ownership check after local validation and auth, before Git sends. */
+    beforePush?: () => Promise<void>;
+}
+
+/**
+ * Publish a previously verified merge only if the remote still has the exact
+ * parent that was reviewed. A plain push would accept a rewound ancestor.
+ * The explicit lease below is just an atomic comparison: the exact source SHA
+ * must be a strict descendant of the leased destination, so this path cannot
+ * perform a non-fast-forward update or create a missing branch.
+ */
+export async function pushPinnedMergeHead(
+    worktreePath: string,
+    branchName: string,
+    options: PinnedMergePushOptions,
+): Promise<PushBranchResult> {
+    const { expectedRemoteHead, mergeHead, repoUrl, authToken, remote = 'origin', beforePush } = options;
+    const commit = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+    if (!commit.test(expectedRemoteHead) || !commit.test(mergeHead) || mergeHead === expectedRemoteHead) {
+        throw new Error('Invalid pinned merge publication.');
+    }
+    const git = createHooklessGit(worktreePath);
+    const ref = `refs/heads/${branchName}`;
+    await git.raw(['check-ref-format', ref]);
+    const head = await git.revparse(['HEAD']);
+    // Read literal object parents; replacement refs or local history grafts
+    // must not turn a non-fast-forward into an apparently eligible update.
+    const raw = await git.raw(['--no-replace-objects', 'cat-file', 'commit', mergeHead]);
+    const headers = raw.split('\n\n', 1)[0].split('\n');
+    const parents = headers.filter(line => line.startsWith('parent ')).map(line => line.slice(7));
+    if (head.trim() !== mergeHead || parents.length !== 2 || !parents.includes(expectedRemoteHead)) {
+        throw new Error('Pinned merge publication would not fast-forward the expected branch.');
+    }
+    if (repoUrl && authToken) await setupAuthenticatedRemote(git, repoUrl, authToken);
+    else await configureGitRemoteAuthentication(git, authToken, remote);
+    // Caller authority and the remote lease protect different things; the
+    // authority read is not atomic with the remote receive-pack transaction.
+    if (beforePush) await beforePush();
+    // Compare under receive-pack, using an immutable source SHA, not a local ref.
+    await git.raw(['push', '--no-follow-tags', `--force-with-lease=${ref}:${expectedRemoteHead}`, '--', remote, `${mergeHead}:${ref}`]);
+    return { rebased: false, commitHash: mergeHead };
+}

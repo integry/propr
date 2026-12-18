@@ -69,11 +69,12 @@ async function acquireMergeJobLock(
     return { acquired: true };
 }
 
-async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
+async function resolveModelForTask(correlatedLogger: Logger): Promise<{ modelName: string; dotDefault: boolean }> {
     try {
         const registry = AgentRegistry.getInstance();
         await registry.ensureInitialized();
-        return (await resolveDefaultAgentAndModel(registry, correlatedLogger)).resolvedModel;
+        const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
+        return { modelName: resolvedModel, dotDefault: registry.getAgentByAlias(resolvedAlias)?.config.type === 'dot' };
     } catch (error) {
         if (error instanceof NoDefaultModelConfiguredError) throw error;
         correlatedLogger.debug({ error: (error as Error).message }, 'Failed to resolve default agent model for merge task state');
@@ -82,7 +83,7 @@ async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
     if (!defaultModel) {
         throw new NoDefaultModelConfiguredError();
     }
-    return defaultModel;
+    return { modelName: defaultModel, dotDefault: false };
 }
 
 
@@ -217,6 +218,7 @@ async function fetchMergeTitleContextInfo(options: {
 
 async function updateMergeTaskAfterLocalMerge(options: {
     mergeResult: MergeResult;
+    useDeterministicTitle?: boolean;
     mergeTitleInfo: MergeTaskPrInfo;
     prDescription: string | null | undefined;
     recentComments: Awaited<ReturnType<typeof fetchAllComments>>;
@@ -239,7 +241,7 @@ async function updateMergeTaskAfterLocalMerge(options: {
     const fallbackSubtitle = buildDeterministicPrTaskSubtitle('merge', { baseBranch, headBranch });
     let subtitle = fallbackSubtitle;
     let titleContextMetadata: Record<string, unknown> | undefined;
-    if (hasConflictedFiles) {
+    if (hasConflictedFiles && !options.useDeterministicTitle) {
         try {
             const conflictDiff = await getConflictDiffForTitle(worktreeInfo.worktreePath, mergeResult.conflictedFiles);
             const titleContext = buildPrTaskTitleContext({
@@ -341,7 +343,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
         onLockLost: () => correlatedLogger.warn({ lockKey }, 'Merge job PR lock was lost'),
     });
     try {
-        const modelName = await resolveModelForTask(correlatedLogger);
+        const { modelName, dotDefault } = await resolveModelForTask(correlatedLogger);
 
         try {
             await stateManager.createTaskStateIfAbsent(taskId, {
@@ -396,7 +398,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
             await ensureGitRepository(correlatedLogger);
 
             const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
-            ({ localRepoPath, worktreeInfo } = await publication.prepare(`pr-${pullRequestNumber}-merge-${timestamp}`));
+            ({ localRepoPath, worktreeInfo } = await publication.prepare(`pr-${pullRequestNumber}-merge-${timestamp}`, dotDefault ? { originalDirectOnly: true } : undefined));
             target = publication.target;
 
             // The merge commit replaces the current head, so its validation is obsolete.
@@ -410,15 +412,14 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
                 headRepository: `${target.repoOwner}/${target.repoName}`,
             }, 'Created worktree for merge conflict resolution');
 
-            const mergeTarget = target;
-            const preparedWorktree = worktreeInfo;
-            const [mergePublication, mergeOctokit, mergeCommentId] = [publication, octokit, startingCommentId];
+            const [mergeTarget, preparedWorktree, mergePublication, mergeOctokit, mergeCommentId] = [target, worktreeInfo, publication, octokit, startingCommentId];
             const result = await runWithJobAgentCapacity(agentCapacity, () => handleMergeWithAgent({
                 mergeOptions: buildBaseMergeOptions({ target: mergeTarget, repoOwner, repoName, githubToken }),
                 expectedTargetBaseSha: verifiedTargetBaseSha(head.prData.base, baseBranch, `${repoOwner}/${repoName}`),
-                onMerged: async ({ conflictedFiles, baseCommit }) => {
+                onMerged: async ({ conflictedFiles, baseCommit }, dot) => {
                     if (conflictedFiles.length === 0 && !prInfo) return;
                     await updateMergeTaskAfterLocalMerge({
+                        useDeterministicTitle: dot,
                         mergeResult: { outcome: conflictedFiles.length > 0 ? 'conflicts' : 'clean', baseCommit, conflictedFiles },
                         mergeTitleInfo: prInfo ?? { prTitle: 'Untitled pull request', linkedIssueNumber: null },
                         prDescription,

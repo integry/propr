@@ -211,13 +211,13 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
                         <div className="mb-1 flex min-w-0 items-center gap-1.5 text-[10px] font-medium text-gray-500">
                           {res.virtualAgentAlias
                             ? <Layers3 className="h-3 w-3" aria-hidden="true" />
-                            : <ProviderLogo provider={res.agentAlias} className="w-3 h-3" />}
+                            : <ProviderLogo provider={res.agentAlias} modelId={res.model} className="w-3 h-3" />}
                           <span className="flex-shrink-0">{res.virtualAgentAlias || res.agentAlias}</span>
                           <span className="truncate text-gray-400">· {formatModelName(res.virtualModel || res.model || '')}</span>
                         </div>
                         {res.physicalAgentAlias && (
                           <div className="mb-1 flex min-w-0 items-center gap-1 text-[10px] text-slate-500">
-                            <ProviderLogo provider={res.physicalAgentAlias} className="h-3 w-3" />
+                            <ProviderLogo provider={res.physicalAgentAlias} modelId={res.physicalModel} className="h-3 w-3" />
                             <span className="truncate">Executed by {res.physicalAgentAlias} · {res.physicalModel}</span>
                             {res.attemptNumber && <span>· attempt {res.attemptNumber}</span>}
                           </div>

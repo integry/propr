@@ -91,6 +91,8 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'post', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },
   { method: 'get', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },
   { method: 'delete', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },
+  // A Dot worker downloads the read-only snapshot of its current assignment with its worker bearer token.
+  { method: 'post', path: '/api/mcp/dot/checkout/:id', auth: 'dotWorker', source: 'mcp/server.ts' },
   { method: 'get', path: '/mcp/consent', auth: 'browserSession', source: 'mcp/browser.ts' },
   { method: 'post', path: '/mcp/consent', auth: 'browserSession', source: 'mcp/browser.ts' },
   { method: 'get', path: '/mcp/apps', auth: 'browserSession', source: 'mcp/browser.ts' },

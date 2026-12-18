@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import knex from 'knex';
+import { DotAgentQueue, type DotAgentWork } from '../src/agents/dot/DotAgentQueue.js';
+import { createDotPlanSnapshot } from '../src/services/taskPlanning/dotPlanWorkspace.js';
+import { down, up } from '../src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as addPlanWorkspace } from '../src/db/migrations/20261216010000_add_dot_plan_workspace.js';
+import { up as addMergeSnapshot } from '../src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as addSubagentDefaults } from '../src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+
+const NOW = 1_798_000_000_000;
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+const BASE = '9'.repeat(40);
+const REPO = 'example/widgets';
+
+async function fixture(t: TestContext) {
+    const dir = await mkdtemp(join(tmpdir(), 'dot-agent-queue-'));
+    const filename = join(dir, 'queue.sqlite');
+    const config = { client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true };
+    const coordinatorDb = knex(config);
+    const workerDb = knex(config);
+    t.after(async () => {
+        await Promise.all([coordinatorDb.destroy(), workerDb.destroy()]);
+        await rm(dir, { recursive: true, force: true });
+    });
+    await up(coordinatorDb);
+    await addPlanWorkspace(coordinatorDb);
+    await addMergeSnapshot(coordinatorDb);
+    await addSubagentDefaults(coordinatorDb);
+    let time = NOW;
+    const advance = (delta: number) => { time += delta; };
+    const coax = new DotAgentQueue(coordinatorDb, () => time);
+    const worker = new DotAgentQueue(workerDb, () => time);
+    const make = (id: string, override: Partial<DotAgentWork> = {}): DotAgentWork => ({
+        id, repository: REPO, kind: 'execute', baseSha: BASE, prompt: 'Update the widget label', model: 'dot', expiresAt: time + 30 * MINUTE, ...override,
+    });
+    return { coordinatorDb, coax, worker, advance, make };
+}
+
+test('durable cross-connection claim is atomic, scoped and oldest first', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    const older = make('older', { repository: 'Example/Widgets', taskId: 'owner/task-363', issueNumber: 42, prNumber: 15, responseFormat: 'json' });
+    await coax.enqueue(older);
+    await coax.enqueue({ ...older, repository: REPO });
+    await assert.rejects(coax.enqueue({ ...older, prNumber: 16 }), /already in use/);
+    await assert.rejects(coax.enqueue({ ...older, prompt: 'Another prompt' }), /already in use/);
+    await coax.enqueue(make('other', { repository: 'example/widgets-other' }));
+    advance(1);
+    await coax.enqueue(make('newer'));
+    const [a, b, empty] = await Promise.all([
+        worker.claim('EXAMPLE/WIDGETS', 'dot-a'),
+        coax.claim(REPO, 'dot-b'),
+        worker.claim(REPO, 'dot-c'),
+    ]);
+    assert.ok(a && b);
+    assert.deepEqual([a.id, b.id].sort(), ['newer', 'older']);
+    assert.equal(empty, null);
+    const selected = a.id === older.id ? a : b;
+    assert.equal(selected.repository, REPO);
+    assert.equal(selected.taskId, older.taskId);
+    assert.equal(selected.issueNumber, older.issueNumber);
+    assert.equal(selected.prNumber, older.prNumber);
+    assert.equal(selected.responseFormat, older.responseFormat);
+    assert.match(selected.lease, /^[0-9a-f]{64}$/);
+    const row = await coordinatorDb('dot_agent_work').where({ id: older.id }).first();
+    assert.notEqual(row.lease_hash, selected.lease);
+    assert.equal(JSON.stringify(await coax.read(older.id)).includes(selected.lease), false);
+    assert.equal((await worker.claim('example/widgets-other', 'dot-c'))?.id, 'other');
+});
+
+test('optional subagent defaults are bounded, immutable, and retained across coordinator/worker connections', async t => {
+    const { coordinatorDb, coax, worker, make } = await fixture(t);
+    const prefs = { model: 'future-worker-model.2', reasoningEffort: 'xhigh' } as const;
+    const work = make('configured', { dotSubagentDefaults: prefs });
+    await coax.enqueue(work);
+    await coax.enqueue({ ...work, dotSubagentDefaults: { reasoningEffort: 'xhigh', model: ' future-worker-model.2 ' } });
+    await assert.rejects(coax.enqueue({ ...work, dotSubagentDefaults: { ...prefs, reasoningEffort: 'low' } }), /already in use/);
+    const claim = await worker.claim(REPO, 'test-worker');
+    assert.deepEqual(claim?.dotSubagentDefaults, prefs);
+    assert.equal(claim?.model, work.model);
+    assert.deepEqual((await coax.read(work.id))?.dotSubagentDefaults, prefs);
+
+    const legacy = make('legacy');
+    await coax.enqueue(legacy);
+    await coax.enqueue({ ...legacy, dotSubagentDefaults: {} });
+    const old = await worker.claim(REPO, 'old-worker');
+    assert.ok(old && !('dotSubagentDefaults' in old));
+    await assert.rejects(coax.enqueue(make('bad', { dotSubagentDefaults: { model: 'https://not-a-model.invalid' } })), /lowercase model identifier/);
+    assert.equal(await coordinatorDb('dot_agent_work').where({ id: 'bad' }).first(), undefined);
+});
+
+test('an expired lease cannot operate; same holder reclaims with a new fence', async t => {
+    const { coax, worker, advance, make } = await fixture(t);
+    const { id } = make('resuming');
+    await coax.enqueue(make(id, { expiresAt: NOW + 8 * MINUTE }));
+    const first = await worker.claim(REPO, 'persistent-dot');
+    assert.ok(first);
+    advance(3 * MINUTE);
+    assert.equal(await worker.heartbeat(REPO, 'persistent-dot', id, first.lease), NOW + 8 * MINUTE);
+    assert.equal(await worker.heartbeat(REPO, 'same-prefix', id, first.lease), null);
+    assert.equal(await worker.heartbeat('example/other', 'persistent-dot', id, first.lease), null);
+    assert.equal(await coax.complete(REPO, 'same-prefix', id, first.lease, { status: 'succeeded', summary: 'Wrong holder' }), false);
+    assert.equal(await coax.complete('example/other', 'persistent-dot', id, first.lease, { status: 'succeeded', summary: 'Wrong repo' }), false);
+    advance(5 * MINUTE);
+    assert.equal(await worker.heartbeat(REPO, 'persistent-dot', id, first.lease), null);
+    assert.equal(await worker.claim(REPO, 'persistent-dot'), null);
+    assert.equal((await coax.read(id))?.state, 'expired');
+
+    await coax.enqueue(make('retry'));
+    const before = await worker.claim(REPO, 'persistent-dot');
+    assert.ok(before);
+    assert.equal(await worker.progress(REPO, 'persistent-dot', before.id, before.lease, { stage: 'inspecting', message: 'Attempt 1' }), true);
+    advance(5 * MINUTE);
+    const after = await worker.claim(REPO, 'persistent-dot');
+    assert.ok(after);
+    assert.equal(after.id, before.id);
+    assert.notEqual(after.lease, before.lease);
+    assert.equal((await coax.read(after.id))?.attempts, 2);
+    assert.deepEqual((await coax.read(after.id))?.progress, []);
+    assert.equal(await worker.progress(REPO, 'persistent-dot', before.id, before.lease, { stage: 'inspecting', message: 'Stale write' }), false);
+    assert.equal(await worker.complete(REPO, 'persistent-dot', before.id, before.lease, { status: 'succeeded', summary: 'Stale' }), false);
+    assert.equal(await worker.complete(REPO, 'persistent-dot', after.id, after.lease, { status: 'succeeded', summary: 'Current' }), true);
+});
+
+test('progress is bounded, completion is single-winner and cannot be replayed', async t => {
+    const { coax, worker, make } = await fixture(t);
+    await coax.enqueue(make('one'));
+    const job = await worker.claim(REPO, 'dot');
+    assert.ok(job);
+    const message = { stage: 'testing', message: 'Widget test passed' } as const;
+    for (let i = 0; i < 64; i += 1) assert.equal(await worker.progress(REPO, 'dot', job.id, job.lease, message), true);
+    assert.equal(await worker.progress(REPO, 'dot', job.id, job.lease, message), false);
+    await assert.rejects(worker.progress(REPO, 'dot', job.id, job.lease, { ...message, message: '𐍈'.repeat(513) }), /Invalid Dot work progress/);
+    const first = { status: 'succeeded', summary: 'Widget label updated', patch: 'a synthetic patch' } as const;
+    const second = { status: 'failed', summary: 'Unexpected failure' } as const;
+    const [accepted1, accepted2] = await Promise.all([
+        worker.complete(REPO, 'dot', job.id, job.lease, first),
+        coax.complete(REPO, 'dot', job.id, job.lease, second),
+    ]);
+    assert.notEqual(accepted1, accepted2);
+    assert.equal(await worker.complete(REPO, 'dot', job.id, job.lease, first), false);
+    assert.equal(await worker.heartbeat(REPO, 'dot', job.id, job.lease), null);
+    assert.equal(await coax.cancel(job.id), false);
+    const saved = await coax.read(job.id);
+    assert.equal(saved?.state, 'completed');
+    assert.equal(saved?.resultStatus, accepted1 ? 'succeeded' : 'failed');
+    assert.deepEqual(saved?.result, accepted1 ? first : second);
+    assert.deepEqual(saved?.progress[0], { ...message, at: NOW });
+    assert.equal(saved?.progress.length, 64);
+});
+
+test('read-only work and unpinned execution cannot submit patches; cancel fences immediately', async t => {
+    const { coax, worker, advance, make } = await fixture(t);
+    await assert.rejects(coax.enqueue(make('wrong-repo', { repository: 'example/../other' })), /repository/);
+    await assert.rejects(coax.enqueue(make('wrong-number', { prNumber: -1 })), /reference/);
+    await assert.rejects(coax.enqueue(make('expired', { expiresAt: NOW })), /past/);
+    await assert.rejects(coax.enqueue(make('too-big', { prompt: '\\'.repeat(48 * 1024) })), /Invalid Dot work prompt/);
+    for (const [id, override] of [
+        ['read-only', { kind: 'analyze' }],
+        ['no-base', { baseSha: undefined }],
+    ] as const) {
+        await coax.enqueue(make(id, override));
+        const job = await worker.claim(REPO, 'dot');
+        assert.ok(job && job.id === id);
+        await assert.rejects(worker.complete(REPO, 'dot', id, job.lease, { status: 'failed', summary: 'Failed', patch: 'patch' }), /Failed Dot work/);
+        assert.equal(await worker.complete(REPO, 'dot', id, job.lease, { status: 'succeeded', summary: 'Patch result', patch: 'patch' }), false);
+        assert.equal(await worker.complete(REPO, 'dot', id, job.lease, { status: 'succeeded', summary: 'Text result' }), true);
+    }
+    await coax.enqueue(make('cancel'));
+    const claimed = await worker.claim(REPO, 'dot');
+    assert.ok(claimed);
+    assert.equal(await coax.cancel('cancel'), true);
+    assert.equal(await worker.complete(REPO, 'dot', 'cancel', claimed.lease, { status: 'succeeded', summary: 'Too late' }), false);
+    advance(20 * MINUTE);
+    assert.equal(await worker.claim(REPO, 'dot'), null);
+    assert.equal((await coax.read('cancel'))?.state, 'cancelled');
+});
+
+test('new work scrubs old payloads while retaining status and provenance', async t => {
+    const { coax, worker, advance, make, coordinatorDb } = await fixture(t);
+    await coax.enqueue(make('finished', { prNumber: 12, dotSubagentDefaults: { reasoningEffort: 'high' } }));
+    const work = await worker.claim(REPO, 'dot');
+    assert.ok(work);
+    await worker.progress(REPO, 'dot', work.id, work.lease, { stage: 'reporting', message: 'Synthetic progress' });
+    await worker.complete(REPO, 'dot', work.id, work.lease, { status: 'succeeded', summary: 'Synthetic private result', patch: 'Synthetic private patch' });
+    await coax.enqueue(make('expired', { expiresAt: NOW + MINUTE }));
+    advance(DAY);
+    await coax.enqueue(make('later'));
+    const after = await coax.read('finished');
+    assert.equal(after?.prompt, '');
+    assert.equal(after?.dotSubagentDefaults, undefined);
+    assert.equal(after?.result, null);
+    assert.equal(after?.resultStatus, 'succeeded');
+    assert.equal(after?.payloadPurged, true);
+    assert.deepEqual(after?.progress, []);
+    assert.equal(after?.prNumber, 12);
+    assert.equal(after?.baseSha, BASE);
+    assert.equal((await coax.read('expired'))?.payloadPurged, false);
+    advance(MINUTE);
+    await coax.enqueue(make('later-still'));
+    assert.equal((await coax.read('expired'))?.state, 'expired');
+    assert.equal((await coax.read('expired'))?.prompt, '');
+    assert.equal((await coax.read('later'))?.payloadPurged, false);
+    await down(coordinatorDb);
+    assert.equal(await coordinatorDb.schema.hasTable('dot_agent_work'), false);
+});
+
+test('plan work is opt-in and its result is fenced to the assigned scratch digest', async t => {
+    const { coax, worker, advance, make } = await fixture(t);
+    const planWorkspace = createDotPlanSnapshot({ kind: 'generate' }, 'Update the widget label');
+    const planResult = { inputDigest: planWorkspace.inputDigest, files: [{ path: 'tasks/001.json', text: '{}' }] };
+    await coax.enqueue(make('plan', { kind: 'plan', baseSha: undefined, planWorkspace }));
+    await coax.enqueue(make('ordinary'));
+    const ordinary = await worker.claim(REPO, 'legacy');
+    assert.equal(ordinary?.id, 'ordinary');
+    assert.equal(await worker.complete(REPO, 'legacy', ordinary.id, ordinary.lease, { status: 'succeeded', summary: 'Ordinary task done.' }), true);
+    assert.equal(await worker.claim(REPO, 'legacy'), null);
+    const first = await worker.claim(REPO, 'planner', true);
+    assert.ok(first);
+    assert.deepEqual(first.planWorkspace, planWorkspace);
+    assert.equal(first.baseSha, undefined);
+    const outcome = { status: 'succeeded' as const, summary: 'Plan ready.', planResult };
+    assert.equal(await worker.complete(REPO, 'planner', first.id, first.lease, { ...outcome, planResult: undefined }), false);
+    assert.equal(await worker.complete(REPO, 'planner', first.id, first.lease, { ...outcome, planResult: { ...planResult, inputDigest: 'a'.repeat(64) } }), false);
+    advance(5 * MINUTE);
+    const replacement = await worker.claim(REPO, 'planner', true);
+    assert.equal(replacement?.id, first.id);
+    assert.equal(await worker.complete(REPO, 'planner', first.id, first.lease, outcome), false);
+    assert.equal(await worker.complete(REPO, 'planner', replacement.id, replacement.lease, outcome), true);
+    assert.deepEqual((await coax.read(first.id))?.result, outcome);
+    advance(DAY + 1);
+    await coax.enqueue(make('fresh'));
+    assert.equal((await coax.read(first.id))?.planWorkspace, undefined);
+});
+
+test('merge claims require an independent opt-in; sets and receipts are lane-specific', async t => {
+    const { coax, worker, make } = await fixture(t);
+    const snapshotId = 'c'.repeat(64);
+    const mergeSnapshot = {
+        snapshotId, previousHeadSha: BASE, baseCommit: 'a'.repeat(40),
+        files: [{ path: 'notes.txt', base: null, ours: 'ours', theirs: 'theirs', marked: 'markers' }],
+    };
+    await coax.enqueue(make('merge', { kind: 'merge', baseSha: undefined, prNumber: 52, mergeSnapshot }));
+    assert.equal(await worker.claim(REPO, 'older'), null);
+    assert.equal(await worker.claim(REPO, 'plan-only', true), null);
+    const assignment = await worker.claim(REPO, 'merge-worker', false, true);
+    assert.equal(assignment?.kind, 'merge');
+    assert.deepEqual(assignment?.mergeSnapshot, mergeSnapshot);
+    const mergeResult = { snapshotId, files: [{ path: 'notes.txt', text: 'result' }] };
+    assert.equal(await worker.complete(REPO, 'merge-worker', 'merge', assignment!.lease, { status: 'succeeded', summary: 'Missing result' }), false);
+    assert.equal(await worker.complete(REPO, 'merge-worker', 'merge', assignment!.lease, { status: 'succeeded', summary: 'Correct', mergeResult }), true);
+    assert.deepEqual((await coax.read('merge'))?.result?.mergeResult, mergeResult);
+    await coax.enqueue(make('plain'));
+    const ordinary = await worker.claim(REPO, 'merge-worker', false, true);
+    assert.ok(ordinary);
+    assert.equal(await worker.complete(REPO, 'merge-worker', 'plain', ordinary.lease, { status: 'succeeded', summary: 'Wrong type', mergeResult }), false);
+});

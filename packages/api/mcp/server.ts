@@ -19,6 +19,8 @@ import { accessPrincipal, mcpRequestId, recordMcpAccess, withMcpDispatch, withMc
 import { presentResultText } from './presentation.js';
 import { resolveMcpConfig, isMcpEnabledSync, getMcpScopeCeilingSync } from './configResolver.js';
 import { classifyError, toToolErrorResult } from './errorEnvelope.js';
+import { createDotCheckoutHandler } from './dotCheckout.js';
+import { authenticateDotWorker, serveDotWorkerRequest } from './dotWorker.js';
 import { PROPR_SKILL_URI, attachBundledSkill, bundledSkill } from './skills.js';
 
 /**
@@ -387,6 +389,17 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
         await recordAuthFailure(401, 'MISSING_BEARER', startedAt);
         res.set('WWW-Authenticate', `Bearer resource_metadata="${config.origin}/.well-known/oauth-protected-resource/api/mcp"`).status(401).json({ error: 'invalid_token' }); return;
       }
+      if (bearer.startsWith('propr_dot_')) {
+        const worker = authenticateDotWorker(bearer);
+        if (!worker) {
+          await recordAuthFailure(401, 'INVALID_DOT_WORKER', startedAt);
+          res.status(401).json({ error: 'invalid_token' });
+          return;
+        }
+        try { await serveDotWorkerRequest(worker, req, res, { db: services.db, redis: services.redisClient, endpoint: { instanceId: config.instanceId, resource: config.resource } }); }
+        catch { if (!res.headersSent) res.status(503).json({ error: 'MCP_UNAVAILABLE' }); else res.end(); }
+        return;
+      }
       let principal: McpPrincipal;
       try { principal = await policy.authenticate(bearer, req.get('x-propr-mcp-resource')); }
       catch (error) {
@@ -399,6 +412,7 @@ export function mountMcp(app: Express, services: Omit<ToolDeps, 'policy'>): void
       await serveMcpRequest({ principal, deps, catalog }, req, res);
     },
   );
+  app.post('/api/mcp/dot/checkout/:id', gate, createDotCheckoutHandler(services.db));
   app.all('/api/mcp', mcpJsonParser, endpoint);
   app.use('/api/mcp', (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) { next(error); return; }

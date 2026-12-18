@@ -4,12 +4,28 @@ import { checkAgentHealth, type AgentHealthResult } from '../../api/agentHealthA
 
 export type AgentHealthState = AgentHealthResult | { status: 'checking' };
 
+const isDisabledDot = (agent: AgentConfig) => agent.type === 'dot' && !agent.enabled;
+
 export function useAgentHealth(agents: AgentConfig[], paused: boolean) {
   const [revisions, setRevisions] = useState<Record<string, number>>({});
   const [results, setResults] = useState<Record<string, AgentHealthState>>({});
   const requests = useRef(new Map<string, Promise<AgentHealthResult>>());
   const freshChecks = useRef(new Set<string>());
-  const configs = JSON.stringify(paused ? [] : agents.filter(agent => agent.enabled));
+  const [requestedDotSetupChecks, setRequestedDotSetupChecks] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    const disabledDotIds = new Set(agents.filter(isDisabledDot).map(agent => agent.id));
+    setRequestedDotSetupChecks(current => {
+      const remaining = [...current].filter(id => disabledDotIds.has(id));
+      return remaining.length === current.size ? current : new Set(remaining);
+    });
+  }, [agents]);
+
+  // Saved disabled Dot agents have no live run health, but an explicit setup
+  // check may still return instance/repository evidence without enabling them.
+  const canCheck = (agent: AgentConfig) => agent.enabled || (
+    isDisabledDot(agent) && requestedDotSetupChecks.has(agent.id)
+  );
+  const configs = JSON.stringify(paused ? [] : agents.filter(canCheck));
   const revisionKey = JSON.stringify(revisions);
 
   useEffect(() => {
@@ -56,10 +72,13 @@ export function useAgentHealth(agents: AgentConfig[], paused: boolean) {
 
   return {
     health: (agent: AgentConfig): AgentHealthState | undefined => {
-      if (paused || !agent.enabled) return undefined;
+      if (paused || !canCheck(agent)) return undefined;
       return results[JSON.stringify([agent, revisions[agent.id] ?? 0])] ?? { status: 'checking' };
     },
-    recheck: (agentId: string, fresh = true) => {
+    recheck: (agentId: string, fresh = true, checkDisabledDot = false) => {
+      if (checkDisabledDot && agents.some(agent => agent.id === agentId && isDisabledDot(agent))) {
+        setRequestedDotSetupChecks(current => new Set([...current, agentId]));
+      }
       if (fresh) freshChecks.current.add(agentId);
       else freshChecks.current.delete(agentId);
       setRevisions(current => ({ ...current, [agentId]: (current[agentId] ?? 0) + 1 }));
