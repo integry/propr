@@ -1,4 +1,4 @@
-import { DOT_CHECKOUT_TEXT_LIMITS as limits, listDotCheckoutTextFiles, readDotCheckoutTextFile, type DotCheckoutPin } from '@propr/core';
+import { DOT_CHECKOUT_TEXT_LIMITS as limits, DotCheckoutTreePolicyError, listDotCheckoutTextFiles, readDotCheckoutTextFile, type DotCheckoutPin } from '@propr/core';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { DotCheckoutAdmission } from './dotCheckoutAdmission.js';
@@ -15,6 +15,7 @@ type ReadSnapshot<T> = (worktree: string, sha: string, signal: AbortSignal) => P
 
 const MAX_READ_MS = 10_000;
 const REPO_SNAPSHOT_UNAVAILABLE = 'Pinned checkout is unavailable for this assignment or file.';
+const REPO_SNAPSHOT_INELIGIBLE = 'Checkout export policy blocked this snapshot. No files were returned.';
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 
 export function registerDotCheckoutTools(server: McpServer, {
@@ -27,9 +28,15 @@ export function registerDotCheckoutTools(server: McpServer, {
       const budget = AbortSignal.timeout(MAX_READ_MS);
       const signal = disconnected ? AbortSignal.any([budget, disconnected]) : budget;
       const context = await admission.open({ readPin: () => readPin(input), expectedBaseSha: input.baseSha, signal });
-      const result = await read(context.worktree, context.pin.baseSha, signal);
+      const result = await read(context.worktree, context.pin.baseSha, signal).catch(error => {
+        if (error instanceof DotCheckoutTreePolicyError) return null;
+        throw error;
+      });
+      // Only a live assignment for this exact pin can distinguish a policy
+      // refusal from an unavailable checkout. Never reflect the original error.
       if (!await context.stillPinned()) return failed(REPO_SNAPSHOT_UNAVAILABLE);
       signal.throwIfAborted();
+      if (result === null) return failed(REPO_SNAPSHOT_INELIGIBLE);
       return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
     } catch {
       return failed(REPO_SNAPSHOT_UNAVAILABLE);

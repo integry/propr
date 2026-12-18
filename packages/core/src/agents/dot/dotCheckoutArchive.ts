@@ -8,6 +8,9 @@ const MAX_FILES = 12_000;
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
+/** Internal policy result. Do not reflect the exception or an entry path to an MCP client. */
+export class DotCheckoutTreePolicyError extends Error {}
+
 export interface DotArchiveLimits {
     maxTreeBytes: number;
     maxArchiveBytes: number;
@@ -74,14 +77,14 @@ function allowedPath(path: string): boolean {
 
 function parseTree(raw: Buffer, maxFiles: number): DotCheckoutTreeEntry[] {
     const fields = utf8.decode(raw).split('\0');
-    if (fields.pop() !== '' || fields.length > maxFiles) throw new Error('Dot checkout exceeds the file limit.');
+    if (fields.pop() !== '' || fields.length > maxFiles) throw new DotCheckoutTreePolicyError('Dot checkout exceeds the file limit.');
     return fields.map(field => {
         const match = /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\s+(\d+)\t(.+)$/s.exec(field);
-        if (!match) throw new Error('Dot checkout contains a non-regular file.');
+        if (!match) throw new DotCheckoutTreePolicyError('Dot checkout contains a non-regular file.');
         const [, mode, oid, encodedSize, path] = match;
         const size = Number(encodedSize);
         if (!Number.isSafeInteger(size) || size < 0 || !allowedPath(path)) {
-            throw new Error('Dot checkout contains an ineligible path or size.');
+            throw new DotCheckoutTreePolicyError('Dot checkout contains an ineligible path or size.');
         }
         return { mode: mode === '100755' ? 0o755 : 0o644, oid, size, path };
     });
@@ -95,7 +98,7 @@ function tarPath(path: string): [Buffer, Buffer] {
         const prefix = Buffer.from(path.slice(0, split));
         if (name.length <= 100 && prefix.length <= 155) return [name, prefix];
     }
-    throw new Error('Dot checkout contains a path too long for the export format.');
+    throw new DotCheckoutTreePolicyError('Dot checkout contains a path too long for the export format.');
 }
 
 function tarHeader(file: DotCheckoutTreeEntry): Buffer {

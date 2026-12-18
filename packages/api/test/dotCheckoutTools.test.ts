@@ -171,16 +171,36 @@ test('model fallback cannot bypass archive refusal for credential paths or symbo
   const { f, token, activate, clone, worktree, nextCommit } = await checkoutFixture(t);
   writeFileSync(join(clone, '.env'), 'SYNTHETIC_UNREADABLE=1\n');
   git(worktree, 'checkout', '--detach', nextCommit());
+  const unavailable = 'Pinned checkout is unavailable for this assignment or file.';
+  const ineligible = 'Checkout export policy blocked this snapshot. No files were returned.';
+  const verifyError = (result: Awaited<ReturnType<typeof tool>>, expected: string) => {
+    reject(result);
+    assert.deepEqual(result.json.result?.content, [{ type: 'text', text: expected }]);
+  };
+  const verifyPolicyRefusal = async (input: Awaited<ReturnType<typeof activate>>['fence']) => {
+    verifyError(await tool(f, token, LIST, input), ineligible);
+    verifyError(await tool(f, token, READ, { ...input, path: 'a.txt' }), ineligible);
+    verifyError(await tool(f, token, LIST, { ...input, baseSha: 'b'.repeat(40) }), unavailable);
+  };
   const withCredentials = await activate();
-  reject(await tool(f, token, LIST, withCredentials.fence));
-  reject(await tool(f, token, READ, { ...withCredentials.fence, path: 'a.txt' }));
+  await verifyPolicyRefusal(withCredentials.fence);
 
   git(clone, 'rm', '.env');
   symlinkSync('a.txt', join(clone, 'link.txt'));
   git(worktree, 'checkout', '--detach', nextCommit());
   const withSymlink = await activate();
-  reject(await tool(f, token, LIST, withSymlink.fence));
-  reject(await tool(f, token, READ, { ...withSymlink.fence, path: 'a.txt' }));
+  await verifyPolicyRefusal(withSymlink.fence);
+
+  // The harmless policy reason is also fenced against losing this lease
+  // between the tree check and the tool response.
+  const originalWorktree = DotCheckoutStore.prototype.worktree;
+  let checks = 0;
+  t.mock.method(DotCheckoutStore.prototype, 'worktree', async function (this: DotCheckoutStore, pin: DotCheckoutPin, signal: AbortSignal) {
+    const value = await originalWorktree.call(this, pin, signal);
+    if (++checks === 2) await f.database('dot_agent_work').where({ id: withSymlink.pin.id }).update({ lease_expires_at: Date.now() - 1 });
+    return value;
+  });
+  verifyError(await tool(f, token, LIST, withSymlink.fence), unavailable);
 });
 
 test('large tracked assets do not block bounded text fallback, but the archive stays size-limited', async t => {

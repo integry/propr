@@ -58,7 +58,7 @@ Discover the dedicated OAuth worker tools `list_dot_checkout_files` and `read_do
 
 - List with exactly the assignment's `repository`, `id`, `lease`, and `baseSha`. Omit `cursor` to start. Follow the numeric `nextCursor` unchanged, including across empty pages, until it is `null`.
 - Read only the needed listed `path` with the same assignment fields. Omit `offset` to start. Follow returned byte `nextOffset` until it is `null`. Confirm `baseSha` on every response matches the assignment. A listed path can become unavailable if the checkout changes or the lease expires.
-- Treat errors, missing or changed snapshots, and unsupported or binary files as blocked, not as empty text. Stop on lost authorization or lease. If the task requires unavailable files, report what could not be verified and do not submit a patch. Never copy a token or lease out of the connection, expose credentials, fetch a different revision instead, or push a change.
+- Treat errors, missing or changed snapshots, and unsupported or binary files as blocked, not as empty text. The checkout export policy checks the whole tree; a symlink, submodule or disallowed path can block even an otherwise readable file. A policy refusal identifies no entries. Stop on lost authorization or lease. If the task requires unavailable files, report what could not be verified and do not submit a patch. Never copy a token or lease out of the connection, expose credentials, fetch a different revision instead, or push a change.
 
 ## Optional PNG evidence
 

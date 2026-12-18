@@ -165,8 +165,14 @@ bearer worker do not expose these text tools.
 
 Large tracked assets need not block text reads: only eligible files in the
 requested page are opened. The text tools still enforce the 12,000-entry and
-2 MiB tree-metadata limits. The 32 MiB cumulative export limit applies to the
-binary archive.
+2 MiB tree-metadata limits. Both tools check the entire pinned tree before
+opening any file. A symlink, submodule or disallowed path anywhere in that
+tree (for example a tracked `.env.production`) can block the whole snapshot,
+even when the file you need would be eligible by itself. A policy refusal
+returns no content or entry names. Use independently authorized Git access
+only if you can verify the same assigned commit; otherwise report that the
+checkout was blocked. The 32 MiB cumulative export limit applies only to
+the binary archive.
 
 These tools do not expose history, binaries, untracked files, live worktree
 changes, or other repositories. They do not publish anything. If you return
