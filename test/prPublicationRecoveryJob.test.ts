@@ -88,7 +88,7 @@ const ciFixture = {
 };
 const stateManager = {
     getTaskState: async (taskId: string) => taskId === ciFixture.primaryId && ciFixture.data ? {
-        taskId, state: 'failed', correlationId: ciFixture.correlationId, issueRef: { repoOwner: 'upstream', repoName: 'project', number: 42 },
+        taskId, state: 'failed', correlationId: ciFixture.correlationId, issueRef: { repoOwner: 'upstream', repoName: 'project', number: ciFixture.data.pullRequestNumber },
     } : taskStates.has(taskId) ? { state: taskStates.get(taskId) } : null, updateHistoryMetadata: noOp,
     updateTaskState: async (taskId: string, state: string, metadata: any) => {
         if (state === 'completed' && failTaskCompletion) throw new Error('Task completion failed');
@@ -191,6 +191,14 @@ await mock.module('@propr/core', { namedExports: {
     cleanupWorktree: async (_repo: string, worktree: string, _branch: string, options: { success?: boolean } = {}) => {
         calls.push({ operation: 'cleanup', args: { worktree, options } });
         await rm(worktree, { recursive: true, force: true });
+    },
+    pushPinnedFollowupHead: async (worktree: string, branchName: string, options: {
+        repoUrl: string; expectedRemoteHead: string; mergeHead: string; beforePush(): Promise<void>;
+    }) => {
+        await options.beforePush();
+        assert.equal(git(options.repoUrl, 'rev-parse', branchName), options.expectedRemoteHead);
+        git(worktree, 'push', options.repoUrl, `${options.mergeHead}:refs/heads/${branchName}`);
+        return { rebased: false, commitHash: options.mergeHead };
     },
     pushBranch: async (worktree: string, branchName: string, options: { repoUrl: string; authToken: string }) => {
         assert.equal(options.authToken, token);
@@ -319,8 +327,8 @@ const modules: Record<string, Record<string, unknown>> = {
     prAutomaticCiEvidence: {
         createAutomaticCiVerifier: () => ({ verifyOverlay: async (_scope: unknown, row: { id: number }) => {
             assert.equal(row.id, ciFixture.commentId);
-            return { status: 'current', headSha: sourceSha, comment: { id: row.id, author: 'fixture-propr[bot]', type: 'issue',
-                body: 'Independently accepted CI report', automaticCiOverlay: true } };
+            return { status: 'current', headSha: ciFixture.data?.automaticCiCooldown?.expectedHeadSha, comment: { id: row.id, author: 'fixture-propr[bot]', type: 'issue',
+                body: 'Independently accepted CI report', automaticCiOverlay: true, automaticCiExact: true } };
         } }),
         collectAutomaticCiInputs: async ({ ordinaryComments, activation }: { ordinaryComments: unknown[]; activation: { overlay: unknown[]; headSha: string } }) => {
             assert.deepEqual(ordinaryComments, []);
@@ -587,9 +595,10 @@ test('a failed primary’s empty CI fallback survives unrelated publication reco
 
     const marker: Omit<AutomaticCiCooldownJob, 'role'> = {
         generation: 'fixture-generation', primaryJobId: ciFixture.primaryId, fallbackJobId: ciFixture.fallbackId,
-        expectedHeadSha: sourceSha, route: { branchName: 'contribution', llm: 'model' },
+        expectedHeadSha: git(repoPath('upstream'), 'rev-parse', prior.branch_name), route: { branchName: prior.branch_name, llm: 'model' },
     };
-    const queueData = { ...ref, branchName: marker.route.branchName, llm: marker.route.llm, correlationId: ciFixture.correlationId };
+    assert.ok(prior.continuation_pr);
+    const queueData = { ...ref, pullRequestNumber: prior.continuation_pr, branchName: marker.route.branchName, llm: marker.route.llm, correlationId: ciFixture.correlationId };
     ciFixture.data = { ...queueData, comments: [], automaticCiCooldown: { ...marker, role: 'primary' } };
     let moves = 0;
     const fallback = {

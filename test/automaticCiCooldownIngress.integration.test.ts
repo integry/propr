@@ -119,7 +119,8 @@ withRedis('accepts only after both exact delayed owners are advertised, storing 
     assert.equal(stored.revision, evidence.updatedAt);
     const receipt = automaticCiCooldownReceiptKey(evidence);
     assert.equal(await f.redis.get(receipt), f.scope.generation);
-    const [storage] = await f.redis.keys(f.prefix + '*:' + f.scope.generation);
+    const candidates = await f.redis.keys(f.prefix + '*');
+    const [storage] = candidates.filter(key => key !== f.proof.delayedKey);
     assert.ok(storage, 'durable spool exists');
     const horizon = await f.redis.pexpiretime(receipt);
     assert.equal(await f.redis.pexpiretime(storage), horizon);

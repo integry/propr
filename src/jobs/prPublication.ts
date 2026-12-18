@@ -203,8 +203,13 @@ export class PullRequestPublication {
             // Resolve an existing mapping before checking permissions: once adopted,
             // later requests must not silently switch back to the contributor's branch.
             const existing = await findPRContinuation(this.ref);
-            if (existing) {
-                if (this.automaticCiHead) throw new AutomaticCiHeadChanged();
+            if (existing && this.automaticCiHead && (existing.continuation_pr !== this.ref.pullRequestNumber
+                || existing.branch_name !== this.source.head.ref || existing.publication_bundle || existing.publication_completion)) {
+                throw new AutomaticCiHeadChanged();
+            }
+            // The continuation itself may be the explicitly verified same-repository PR.
+            // Use its exact checked-out branch without adopting or reopening the source PR.
+            if (existing && !this.automaticCiHead) {
                 if (originalDirectOnly) throw new DotMergePublicationRefusedError();
                 this.continuation = existing;
                 // A checkpoint without a PR means creation failed earlier. If the base now
