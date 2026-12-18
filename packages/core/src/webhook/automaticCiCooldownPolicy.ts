@@ -6,7 +6,21 @@ const ACTIONS_LOGIN = 'github-actions[bot]';
 // The immutable ID returned by GitHub's users/github-actions%5Bbot%5D endpoint.
 const ACTIONS_ACTOR_ID = 41898282;
 const PROPR_FAILURE_HEADING = /^CI failed: \S[^\r\n]*\r?\n\r?\nPlease investigate and fix (?:this CI failure|these CI failures)\./;
-const PROPR_FAILURE_RECEIPT = /(?:\r?\n<!-- propr:ci-failure-followup key="[a-f0-9]{64}" -->)+\r?\n<!-- propr:ci-failure-head sha="(?:[a-f0-9]{40}|[a-f0-9]{64})" -->\s*$/;
+const PROPR_FAILURE_RECEIPT = /^<!-- propr:ci-failure-followup key="[a-f0-9]{64}" -->$/;
+const PROPR_FAILURE_HEAD = /^<!-- propr:ci-failure-head sha="(?:[a-f0-9]{40}|[a-f0-9]{64})" -->$/;
+
+function hasProprFailureTrailer(body: string): boolean {
+    const lines = body.trimEnd().split(/\r?\n/);
+    let heads = 0;
+    let receipts = 0;
+    while (lines.length > 0) {
+        const last = lines.pop()!;
+        if (PROPR_FAILURE_HEAD.test(last)) heads++;
+        else if (PROPR_FAILURE_RECEIPT.test(last)) receipts++;
+        else return heads === 1 && receipts > 0 && !lines.some(line => PROPR_FAILURE_HEAD.test(line) || PROPR_FAILURE_RECEIPT.test(line));
+    }
+    return false;
+}
 const ACTIONS_BUILD_FAILURE = /^<!-- propr-build-check-results -->\r?\n### Checks Failed\r?\nValidation failed during /;
 const ACTIONS_SUITE_FAILURE = /^<!-- propr-full-test-results -->\r?\n### Full Test Suite Results\r?\n\r?\nValidation (?:failed during: |did not complete successfully \()/;
 
@@ -24,7 +38,7 @@ export function automaticCiFailureOrigin(input: {
         if (user.id === ACTIONS_ACTOR_ID && (ACTIONS_BUILD_FAILURE.test(body) || ACTIONS_SUITE_FAILURE.test(body))) return 'github-actions';
         return;
     }
-    if (configuredAppLogins.has(user.login) && PROPR_FAILURE_HEADING.test(body) && PROPR_FAILURE_RECEIPT.test(body)) return 'propr-app';
+    if (configuredAppLogins.has(user.login) && PROPR_FAILURE_HEADING.test(body) && hasProprFailureTrailer(body)) return 'propr-app';
 }
 
 export type AutomaticCiRoute = {

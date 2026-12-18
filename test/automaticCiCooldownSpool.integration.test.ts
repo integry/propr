@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Redis } from 'ioredis';
+import {
+    AutomaticCiCooldownSpool, type AutomaticCiSpoolLease,
+} from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
+import { MAX_AUTOMATIC_CI_COOLDOWN_MS } from '../packages/core/src/webhook/automaticCiCooldownPolicy.js';
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function fixture(t: TestContext, wakeIn = 250) {
+    const port = process.env.PROPR_TEST_AUTO_CI_REDIS_PORT ?? process.env.REDIS_PORT;
+    const host = process.env.PROPR_TEST_AUTO_CI_REDIS_PORT ? '127.0.0.1' : process.env.REDIS_HOST ?? '127.0.0.1';
+    const connections: Redis[] = [];
+    let cleanup = async () => {};
+    t.after(async () => {
+        try {
+            await cleanup();
+        } finally {
+            for (const db of connections) db.disconnect();
+        }
+    });
+    const connect = async () => {
+        const db = new Redis({
+            host, port: Number(port ?? 6379), connectTimeout: 250, enableReadyCheck: false,
+            lazyConnect: true, retryStrategy: () => null, maxRetriesPerRequest: 1,
+        });
+        db.on('error', () => {});
+        connections.push(db);
+        await db.connect();
+        return db;
+    };
+    const redis = await connect();
+    const id = randomUUID();
+    const prefix = `test:ci-spool:${id}:`;
+    const spool = new AutomaticCiCooldownSpool(redis, prefix);
+    const scope = {
+        repoOwner: `test-${id}`, repoName: 'Synthetic', pullRequestNumber: 14,
+        branchName: 'fixture', llm: 'default', reasoningLevel: 'medium', generation: 'generation-a',
+    };
+    // These runs represent a continuation: actual PR 14 uses source PR 10's lock.
+    const lockKey = `lock:pr:${scope.repoOwner}:${scope.repoName}:10`;
+    const primary = { jobId: 'original-17', lockKey, lockToken: 'attempt:primary' };
+    const fallback = { jobId: 'ci-spool-wake-17', lockKey, lockToken: 'attempt:fallback' };
+    const [seconds, micros] = (await redis.time()).map(Number);
+    const now = seconds * 1000 + Math.floor(micros / 1000);
+    const schedule = { wakeAt: now + wakeIn, primaryJobId: primary.jobId, deliveryJobId: fallback.jobId };
+    const wake = async (when = schedule.wakeAt) => {
+        const [seconds, micros] = (await redis.time()).map(Number);
+        await sleep(Math.max(0, when - (seconds * 1000 + Math.floor(micros / 1000))) + 10);
+    };
+    const acquire = (lease: AutomaticCiSpoolLease) => redis.set(lease.lockKey, lease.lockToken, 'EX', 5);
+    cleanup = async () => {
+        if (redis.status === 'ready') {
+            const keys = await redis.keys(`${prefix}*`);
+            await redis.del(lockKey, ...keys);
+        }
+    };
+    return { redis, spool, scope, schedule, primary, fallback, wake, acquire, prefix, connect };
+}
+
+function withFixture(name: string, run: (f: Fixture) => Promise<void>, wakeIn?: number) {
+    test(name, { timeout: 5000 }, async t => {
+        let f: Fixture;
+        try {
+            f = await fixture(t, wakeIn);
+        } catch (error) {
+            if (process.env.PROPR_TEST_AUTO_CI_REDIS_PORT
+                || (error as Error).message !== 'Connection is closed.') throw error;
+            t.skip('Redis is not available for Lua integration testing');
+            return;
+        }
+        await run(f);
+    });
+}
+
+const comment = (id: number, revision = 1, payload = `Report ${id} rev ${revision}`) => ({ id, revision, payload });
+
+withFixture('deduplicates revisions and isolates actual PR, branch, route and collector generation', async f => {
+    const { spool, scope, schedule, fallback } = f;
+    assert.deepEqual(await spool.open(scope, schedule), { status: 'created' });
+    assert.deepEqual(await spool.open({ ...scope, repoName: 'synthetic' }, schedule), { status: 'duplicate' });
+    assert.deepEqual(await spool.open(scope, { ...schedule, primaryJobId: 'changed-job' }), { status: 'conflict' });
+    assert.equal((await spool.append(scope, comment(1))).status, 'stored');
+    assert.equal((await spool.append(scope, comment(1))).status, 'duplicate');
+    assert.equal((await spool.append(scope, comment(1, 1, 'different'))).status, 'conflict');
+    assert.equal((await spool.append(scope, comment(1, 2))).status, 'stored');
+    assert.equal((await spool.append(scope, comment(1))).status, 'superseded');
+    for (const other of [
+        { pullRequestNumber: 10 }, { generation: 'generation-b' }, { branchName: 'other' },
+        { reasoningLevel: 'high' }, { llm: 'other' }, { repoName: 'different' },
+    ]) assert.equal((await spool.append({ ...scope, ...other }, comment(2))).status, 'missing');
+
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback), { status: 'not-ready' });
+    await f.wake();
+    assert.equal((await spool.append(scope, comment(4))).status, 'closed');
+    const claim = await spool.claim(scope, fallback);
+    assert.equal(claim.status, 'claimed');
+    if (claim.status !== 'claimed') throw new Error('Expected claimed');
+    assert.deepEqual(await spool.seal(scope, fallback, claim), { status: 'sealed' });
+    assert.deepEqual(await spool.readHandoff(scope, fallback), { status: 'sealed', comments: [comment(1, 2)] });
+    assert.equal((await spool.append(scope, comment(1, 2))).status, 'duplicate');
+});
+
+withFixture('primary death before seal preserves data; a changed PR lock fences it and only one destination can read', async f => {
+    const { spool, scope, primary, fallback } = f;
+    await spool.open(scope, f.schedule);
+    await spool.append(scope, comment(1));
+    await spool.append(scope, comment(2));
+    await f.wake();
+    await f.acquire(primary);
+    const stale = await spool.claim(scope, primary, 50);
+    if (stale.status !== 'claimed') throw new Error('Expected claimed');
+    assert.equal((await spool.readHandoff(scope, primary)).status, 'wrong-owner');
+    // Simulate process death before a durable acknowledgement.
+    await f.acquire(fallback);
+    const afterRestart = new AutomaticCiCooldownSpool(await f.connect(), f.prefix);
+    assert.equal((await afterRestart.seal(scope, primary, stale)).status, 'lease-lost');
+    await sleep(60);
+    const recovered = await afterRestart.claim(scope, fallback);
+    if (recovered.status !== 'claimed') throw new Error('Expected recovered claim');
+    assert.ok(recovered.fence > stale.fence);
+    assert.equal((await afterRestart.seal(scope, fallback, stale)).status, 'fenced');
+    assert.equal((await afterRestart.seal(scope, fallback, recovered)).status, 'sealed');
+    assert.deepEqual(await afterRestart.readHandoff(scope, fallback), { status: 'sealed', comments: [comment(1), comment(2)] });
+
+    // Lost reply after seal must not select a second destination or repeat the transfer.
+    const afterLostReply = new AutomaticCiCooldownSpool(await f.connect(), f.prefix);
+    await f.acquire(primary);
+    assert.deepEqual(await afterLostReply.claim(scope, primary), { status: 'sealed', deliveryJobId: fallback.jobId });
+    assert.equal((await afterLostReply.readHandoff(scope, primary)).status, 'wrong-owner');
+    await f.acquire(fallback);
+    assert.deepEqual(await afterLostReply.claim(scope, fallback), { status: 'sealed', deliveryJobId: fallback.jobId });
+    assert.deepEqual(await afterLostReply.readHandoff(scope, fallback), { status: 'sealed', comments: [comment(1), comment(2)] });
+});
+
+withFixture('cancelling the original owner releases its exact fence; per-ID withdrawal preserves siblings after transfer', async f => {
+    const { spool, scope, primary, fallback } = f;
+    await spool.open(scope, f.schedule);
+    await spool.append(scope, comment(1, 2));
+    await spool.append(scope, comment(2));
+    await spool.append(scope, comment(3));
+    // Out-of-order delete of the previous revision must not affect the current one.
+    assert.equal((await spool.withdraw(scope, 1, 1)).status, 'superseded');
+    assert.equal((await spool.withdraw(scope, 4, 1)).status, 'withdrawn');
+    assert.equal((await spool.append(scope, comment(4))).status, 'superseded');
+
+    await f.wake();
+    await f.acquire(primary);
+    const initial = await spool.claim(scope, primary);
+    if (initial.status !== 'claimed') throw new Error('Expected claimed');
+    assert.equal((await spool.release(scope, primary, initial.fence)).status, 'released');
+    assert.equal((await spool.seal(scope, primary, initial)).status, 'fenced');
+    await f.acquire(fallback);
+    const alternate = await spool.claim(scope, fallback);
+    if (alternate.status !== 'claimed') throw new Error('Expected fallback ownership');
+    assert.equal((await spool.withdraw(scope, 2, 1)).status, 'withdrawn');
+    assert.equal((await spool.seal(scope, fallback, alternate)).status, 'changed');
+    const refreshed = await spool.claim(scope, fallback);
+    if (refreshed.status !== 'claimed') throw new Error('Expected refreshed version');
+    assert.equal(refreshed.fence, alternate.fence);
+    assert.equal((await spool.seal(scope, fallback, refreshed)).status, 'sealed');
+
+    assert.equal((await spool.withdraw(scope, 3, 1)).status, 'withdrawn');
+    assert.equal((await spool.append(scope, comment(3))).status, 'superseded');
+    assert.deepEqual(await spool.readHandoff(scope, fallback), { status: 'sealed', comments: [comment(1, 2)] });
+    assert.equal((await spool.withdraw(scope, 1, 1)).status, 'superseded');
+    assert.deepEqual(await spool.readHandoff(scope, fallback), { status: 'sealed', comments: [comment(1, 2)] });
+
+    // The executing destination now durably records its own cancellation.
+    await f.acquire(primary);
+    assert.equal((await spool.settleHandoff(scope, primary)).status, 'wrong-owner');
+    await f.acquire(fallback);
+    assert.equal((await spool.settleHandoff(scope, fallback)).status, 'terminal');
+    assert.equal((await spool.settleHandoff(scope, fallback)).status, 'terminal');
+    await f.acquire(primary);
+    assert.deepEqual(await spool.claim(scope, primary), { status: 'terminal', deliveryJobId: fallback.jobId });
+    await f.acquire(fallback);
+    assert.equal((await spool.readHandoff(scope, fallback)).status, 'terminal');
+    assert.equal((await spool.append(scope, comment(1, 2))).status, 'superseded');
+});
+
+withFixture('bounded payload/count, no shortening/revival, and an extension prevents the early fallback waking', async f => {
+    const { redis, spool, scope, schedule, fallback } = f;
+    assert.equal((await spool.open(scope, { ...schedule, wakeAt: schedule.wakeAt + MAX_AUTOMATIC_CI_COOLDOWN_MS })).status, 'closed');
+    await spool.open(scope, schedule);
+    const [key] = await redis.keys(f.prefix + '*');
+    const expiry = await redis.pexpiretime(key);
+    assert.equal((await spool.append(scope, comment(1, 1, '😀'.repeat(4097)))).status, 'full');
+    for (let id = 1; id <= 32; id++) assert.equal((await spool.append(scope, comment(id))).status, 'stored');
+    assert.equal((await spool.withdraw(scope, 32, 1)).status, 'withdrawn');
+    assert.equal((await spool.append(scope, comment(33))).status, 'full');
+    assert.equal((await spool.withdraw(scope, 256, 1)).status, 'full');
+    assert.equal(await redis.pexpiretime(key), expiry);
+
+    const later = { ...schedule, wakeAt: schedule.wakeAt + 250 };
+    assert.equal((await spool.extend(scope, later)).status, 'extended');
+    assert.equal(await redis.pexpiretime(key), expiry + 250);
+    assert.equal((await spool.open(scope, schedule)).status, 'conflict');
+    assert.equal((await spool.extend(scope, schedule)).status, 'closed');
+    await f.wake();
+    await f.acquire(fallback);
+    assert.equal((await spool.claim(scope, fallback)).status, 'not-ready');
+    await f.wake(later.wakeAt);
+    const grant = await spool.claim(scope, fallback);
+    if (grant.status !== 'claimed') throw new Error('Expected claimed at extended wake');
+    assert.equal((await spool.seal(scope, fallback, grant)).status, 'sealed');
+    assert.equal((await spool.extend(scope, { ...later, wakeAt: later.wakeAt + 250 })).status, 'closed');
+
+    // Force the key through real Redis expiry without waiting an hour of slack.
+    await redis.pexpireat(key, later.wakeAt - 1);
+    assert.equal((await spool.append(scope, comment(2))).status, 'missing');
+    assert.equal((await spool.readHandoff(scope, fallback)).status, 'missing');
+    assert.equal((await spool.open(scope, later)).status, 'closed');
+}, 1_000);

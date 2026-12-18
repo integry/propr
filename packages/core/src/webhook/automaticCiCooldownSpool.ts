@@ -1,0 +1,318 @@
+import { createHash } from 'node:crypto';
+import type { Redis } from 'ioredis';
+import { AUTOMATIC_CI_WAKE_SLACK_MS, MAX_AUTOMATIC_CI_COOLDOWN_MS } from './automaticCiCooldownPolicy.js';
+
+const MAX_COMMENTS = 32; // Includes withdrawn IDs so repeated deletes cannot grow the key.
+const MAX_PAYLOAD_BYTES = 16 * 1024;
+const MAX_LEASE_MS = 60_000;
+
+export type AutomaticCiSpoolScope = {
+    repoOwner: string;
+    repoName: string;
+    pullRequestNumber: number;
+    branchName: string;
+    llm?: string | null;
+    reasoningLevel?: string;
+    /** Fresh immutable identifier assigned to one collector, never reused. */
+    generation: string;
+};
+
+export type AutomaticCiSpoolSchedule = {
+    /** Authoritative BullMQ delayed-set wake; never inferred from untrusted input. */
+    wakeAt: number;
+    primaryJobId: string;
+    /** Stable, durably queued fallback and sole execution identity for this generation. */
+    deliveryJobId: string;
+};
+
+export type AutomaticCiSpoolComment = {
+    id: number;
+    /** Monotonic upstream comment revision, not the webhook arrival time. */
+    revision: number;
+    /** Already-authorized, size-limited normal comment payload. */
+    payload: string;
+};
+
+type MutationStatus = 'created' | 'duplicate' | 'stored' | 'withdrawn' | 'superseded'
+    | 'closed' | 'missing' | 'full' | 'not-ready' | 'wrong-owner' | 'busy' | 'fenced'
+    | 'changed' | 'conflict' | 'sealed' | 'released' | 'lease-lost' | 'extended' | 'terminal';
+type Mutation = { status: MutationStatus };
+type Claim =
+    | { status: 'claimed'; fence: number; version: number }
+    | { status: 'sealed' | 'terminal'; deliveryJobId: string }
+    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' };
+type Handoff =
+    | { status: 'sealed'; comments: AutomaticCiSpoolComment[] }
+    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
+
+/**
+ * One Redis key per repo/PR/collector generation. Lua uses Redis time, keeps an
+ * absolute deadline, and never needs to scan unrelated keys or consume the
+ * ordinary PR pending-comment list. Sealing atomically records the destination
+ * and moves payloads from the collection into its durable handoff.
+ */
+const SPOOL_SCRIPT = `
+local key = KEYS[1]
+local op = ARGV[1]
+local alive = redis.call('EXISTS', key) == 1
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+
+if op == 'open' or op == 'extend' then
+    local wake = tonumber(ARGV[2])
+    if alive then
+        local current = tonumber(redis.call('HGET', key, 'wake'))
+        if redis.call('HGET', key, 'primary') ~= ARGV[3]
+            or redis.call('HGET', key, 'delivery') ~= ARGV[4] then return {'conflict'} end
+        if current == wake then return {'duplicate'} end
+        if op == 'open' then return {'conflict'} end
+        if wake <= current or wake <= now or wake > tonumber(redis.call('HGET', key, 'maxWake'))
+            or redis.call('HEXISTS', key, 'sealedBy') == 1 then return {'closed'} end
+        local expires = wake + tonumber(ARGV[6])
+        redis.call('HSET', key, 'wake', ARGV[2], 'expires', expires)
+        redis.call('HDEL', key, 'owner', 'token', 'until')
+        redis.call('HINCRBY', key, 'version', 1)
+        redis.call('PEXPIREAT', key, expires)
+        return {'extended'}
+    end
+    if op == 'extend' then return {'missing'} end
+    local maxWake = now + tonumber(ARGV[5])
+    if wake <= now or wake > maxWake then return {'closed'} end
+    local expires = wake + tonumber(ARGV[6])
+    redis.call('HSET', key, 'wake', ARGV[2], 'primary', ARGV[3], 'delivery', ARGV[4],
+        'maxWake', maxWake, 'expires', expires, 'version', 0, 'fence', 0, 'count', 0)
+    redis.call('PEXPIREAT', key, expires)
+    return {'created'}
+end
+if not alive then return {'missing'} end
+if (op == 'read' or op == 'claim' or op == 'release' or op == 'seal' or op == 'settle')
+    and redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
+
+local wake = tonumber(redis.call('HGET', key, 'wake'))
+local delivery = redis.call('HGET', key, 'delivery')
+local sealed = redis.call('HEXISTS', key, 'sealedBy') == 1
+local terminal = redis.call('HEXISTS', key, 'terminal') == 1
+
+if op == 'append' or op == 'withdraw' then
+    local field = 'r:' .. ARGV[2]
+    local rev = tonumber(ARGV[3])
+    local storedRev = redis.call('HGET', key, field)
+    local prefix = 'p:'
+    if sealed then prefix = 'h:' end
+    local payloadKey = prefix .. ARGV[2]
+    local previous = redis.call('HGET', key, payloadKey)
+    if storedRev and tonumber(storedRev) > rev then return {'superseded'} end
+    if op == 'append' then
+        if storedRev and tonumber(storedRev) == rev then
+            if not previous then return {'superseded'} end
+            if previous ~= ARGV[4] then return {'conflict'} end
+            return {'duplicate'}
+        end
+        if sealed or now >= wake then return {'closed'} end
+    elseif sealed then
+        -- Do not affect a newer revision or register a new sealed report.
+        if not storedRev or tonumber(storedRev) ~= rev or not previous then return {'superseded'} end
+    elseif storedRev and tonumber(storedRev) == rev and not previous then
+        return {'duplicate'}
+    end
+    if not storedRev then
+        if tonumber(redis.call('HGET', key, 'count')) >= tonumber(ARGV[5]) then return {'full'} end
+        redis.call('HINCRBY', key, 'count', 1)
+    end
+    redis.call('HSET', key, field, ARGV[3])
+    redis.call('HINCRBY', key, 'version', 1)
+    if op == 'withdraw' then
+        redis.call('HDEL', key, payloadKey)
+        return {'withdrawn'}
+    end
+    redis.call('HSET', key, payloadKey, ARGV[4])
+    return {'stored'}
+end
+
+if op == 'read' or op == 'settle' then
+    if ARGV[2] ~= delivery then return {'wrong-owner'} end
+    if not sealed then return {'not-ready'} end
+    if terminal then return {'terminal'} end
+    if op == 'settle' then
+        redis.call('HSET', key, 'terminal', '1')
+        for _, field in ipairs(redis.call('HKEYS', key)) do
+            if string.sub(field, 1, 2) == 'h:' then redis.call('HDEL', key, field) end
+        end
+        return {'terminal'}
+    end
+    local result = {'sealed'}
+    for _, field in ipairs(redis.call('HKEYS', key)) do
+        if string.sub(field, 1, 2) == 'h:' then
+            local id = string.sub(field, 3)
+            table.insert(result, id)
+            table.insert(result, redis.call('HGET', key, 'r:' .. id))
+            table.insert(result, redis.call('HGET', key, field))
+        end
+    end
+    return result
+end
+
+local job = ARGV[2]
+if job ~= delivery and job ~= redis.call('HGET', key, 'primary') then return {'wrong-owner'} end
+if terminal then return {'terminal', delivery} end
+if sealed then return {'sealed', delivery} end
+if now < wake then return {'not-ready'} end
+
+local token = ARGV[3]
+local version = redis.call('HGET', key, 'version')
+local leaseUntil = tonumber(redis.call('HGET', key, 'until') or '0')
+local ownerMatches = job == redis.call('HGET', key, 'owner') and token == redis.call('HGET', key, 'token')
+if op == 'claim' then
+    if leaseUntil > now then
+        if not ownerMatches then return {'busy'} end
+        return {'claimed', redis.call('HGET', key, 'fence'), version}
+    end
+    local fence = redis.call('HINCRBY', key, 'fence', 1)
+    redis.call('HSET', key, 'owner', job, 'token', token,
+        'until', math.min(now + tonumber(ARGV[4]), tonumber(redis.call('HGET', key, 'expires'))))
+    return {'claimed', tostring(fence), version}
+end
+if leaseUntil <= now or not ownerMatches
+    or ARGV[4] ~= redis.call('HGET', key, 'fence') then return {'fenced'} end
+if op == 'release' then
+    redis.call('HDEL', key, 'owner', 'token', 'until')
+    return {'released'}
+end
+if ARGV[5] ~= version then return {'changed'} end
+-- This is the durable ownership acknowledgement, not authority to execute.
+-- The stable destination is recorded before removing the old collection.
+redis.call('HSET', key, 'sealedBy', job)
+for _, field in ipairs(redis.call('HKEYS', key)) do
+    if string.sub(field, 1, 2) == 'p:' then
+        redis.call('HSET', key, 'h:' .. string.sub(field, 3), redis.call('HGET', key, field))
+        redis.call('HDEL', key, field)
+    end
+end
+redis.call('HDEL', key, 'owner', 'token', 'until')
+return {'sealed', delivery}
+`;
+
+function positiveInteger(value: number, label: string): void {
+    if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`Invalid ${label}`);
+}
+
+function identity(value: string, label: string): void {
+    if (!/^[\w.-]{1,128}$/.test(value)) throw new RangeError(`Invalid ${label}`);
+}
+
+function jobIdentity(value: string): void {
+    if (!/^[\w.:-]{1,200}$/.test(value)) throw new RangeError('Invalid job identity');
+}
+
+/** Actual PR lock issued by acquireCurrentPRProcessingLock, not a surrogate worker token. */
+export type AutomaticCiSpoolLease = { jobId: string; lockKey: string; lockToken: string };
+
+/**
+ * Storage only; admission must confirm a durable same-generation wake job
+ * before accepting any append. The primary/fallback may seal under the regular
+ * PR lock; neither runs these reports on seal. Only the exact delivery job may
+ * read them while holding the regular PR lock. Its normal durable execution
+ * journal, cancellation/revision recheck, and retry policy must gate side
+ * effects (read is repeatable and is intentionally not an execution receipt).
+ */
+export class AutomaticCiCooldownSpool {
+    constructor(private readonly redis: Pick<Redis, 'eval'>, private readonly keyPrefix = 'pr-auto-ci-cooldown:v1:') {}
+
+    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | undefined, ...args: Array<string | number>): Promise<string[]> {
+        identity(scope.repoOwner, 'repository owner');
+        identity(scope.repoName, 'repository name');
+        identity(scope.generation, 'collector generation');
+        positiveInteger(scope.pullRequestNumber, 'pull request number');
+        if (!scope.branchName || Buffer.byteLength(scope.branchName, 'utf8') > 1024) throw new RangeError('Invalid branch');
+        if ((scope.llm?.length ?? 0) > 200 || (scope.reasoningLevel?.length ?? 0) > 100) throw new RangeError('Invalid model route');
+        const owner = scope.repoOwner.toLowerCase();
+        const repo = scope.repoName.toLowerCase();
+        const hash = createHash('sha256').update(JSON.stringify([
+            owner, repo, scope.pullRequestNumber, scope.branchName, scope.llm ?? null,
+            scope.reasoningLevel ?? null, scope.generation,
+        ])).digest('hex');
+        const storageKey = this.keyPrefix + hash;
+        if (!lease) return await this.redis.eval(SPOOL_SCRIPT, 1, storageKey, operation, ...args) as string[];
+        jobIdentity(lease.jobId);
+        if (!lease.lockToken || Buffer.byteLength(lease.lockToken, 'utf8') > 512) throw new RangeError('Invalid PR lock token');
+        // A continuation may share its source's PR lock. This does not change
+        // the actual PR/branch/route used to derive the spool key above.
+        const prefix = `lock:pr:${owner}:${repo}:`;
+        if (!lease.lockKey.toLowerCase().startsWith(prefix)
+            || !/^[1-9]\d{0,14}$/.test(lease.lockKey.slice(prefix.length))) throw new RangeError('Invalid PR lock scope');
+        return await this.redis.eval(SPOOL_SCRIPT, 2, storageKey, lease.lockKey, operation, lease.jobId, lease.lockToken, ...args) as string[];
+    }
+
+    open(scope: AutomaticCiSpoolScope, schedule: AutomaticCiSpoolSchedule): Promise<Mutation> {
+        return this.setSchedule(scope, schedule, 'open');
+    }
+
+    /** Caller must verify the same durable wake owner has the later wake. */
+    extend(scope: AutomaticCiSpoolScope, schedule: AutomaticCiSpoolSchedule): Promise<Mutation> {
+        return this.setSchedule(scope, schedule, 'extend');
+    }
+
+    private async setSchedule(scope: AutomaticCiSpoolScope, schedule: AutomaticCiSpoolSchedule, operation: 'open' | 'extend'): Promise<Mutation> {
+        positiveInteger(schedule.wakeAt, 'wake time');
+        jobIdentity(schedule.primaryJobId);
+        jobIdentity(schedule.deliveryJobId);
+        if (schedule.primaryJobId === schedule.deliveryJobId) throw new RangeError('Expected distinct scheduled jobs');
+        const result = await this.call(scope, operation, undefined, schedule.wakeAt, schedule.primaryJobId, schedule.deliveryJobId,
+            MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS);
+        return { status: result[0] as MutationStatus };
+    }
+
+    async append(scope: AutomaticCiSpoolScope, comment: AutomaticCiSpoolComment): Promise<Mutation> {
+        positiveInteger(comment.id, 'comment ID');
+        positiveInteger(comment.revision, 'comment revision');
+        if (Buffer.byteLength(comment.payload, 'utf8') > MAX_PAYLOAD_BYTES) return { status: 'full' };
+        const result = await this.call(scope, 'append', undefined, comment.id, comment.revision, comment.payload, MAX_COMMENTS);
+        return { status: result[0] as MutationStatus };
+    }
+
+    async withdraw(scope: AutomaticCiSpoolScope, id: number, revision: number): Promise<Mutation> {
+        positiveInteger(id, 'comment ID');
+        positiveInteger(revision, 'comment revision');
+        const result = await this.call(scope, 'withdraw', undefined, id, revision, '', MAX_COMMENTS);
+        return { status: result[0] as MutationStatus };
+    }
+
+    async claim(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, leaseMs = MAX_LEASE_MS): Promise<Claim> {
+        positiveInteger(leaseMs, 'lease duration');
+        if (leaseMs > MAX_LEASE_MS) throw new RangeError('Claim duration exceeds limit');
+        const [status, a, b] = await this.call(scope, 'claim', lease, leaseMs);
+        if (status === 'claimed') return { status, fence: Number(a), version: Number(b) };
+        if (status === 'sealed' || status === 'terminal') return { status, deliveryJobId: a };
+        return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' };
+    }
+
+    async release(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, fence: number): Promise<Mutation> {
+        positiveInteger(fence, 'claim fence');
+        const result = await this.call(scope, 'release', lease, fence);
+        return { status: result[0] as MutationStatus };
+    }
+
+    async seal(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease, claim: { fence: number; version: number }): Promise<Mutation> {
+        positiveInteger(claim.fence, 'claim fence');
+        if (!Number.isSafeInteger(claim.version) || claim.version < 0) throw new RangeError('Invalid claim version');
+        const result = await this.call(scope, 'seal', lease, claim.fence, claim.version);
+        return { status: result[0] as MutationStatus };
+    }
+
+    /** Call only after the stable job's completion/cancellation is durably recorded. */
+    async settleHandoff(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease): Promise<Mutation> {
+        const [status] = await this.call(scope, 'settle', lease);
+        return { status: status as MutationStatus };
+    }
+
+    async readHandoff(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease): Promise<Handoff> {
+        const [status, ...rows] = await this.call(scope, 'read', lease);
+        if (status !== 'sealed') return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
+        const comments: AutomaticCiSpoolComment[] = [];
+        for (let i = 0; i < rows.length; i += 3) {
+            comments.push({ id: Number(rows[i]), revision: Number(rows[i + 1]), payload: rows[i + 2] });
+        }
+        comments.sort((a, b) => a.id - b.id);
+        return { status, comments };
+    }
+}

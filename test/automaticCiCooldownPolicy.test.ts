@@ -25,6 +25,14 @@ test('only authenticated bot reports in a known failure format are eligible', ()
     }
 });
 
+test('grouped ProPR edits may append receipts after the head but never after unrelated prose', () => {
+    const nextReceipt = `<!-- propr:ci-failure-followup key="${'3'.repeat(64)}" -->`;
+    assert.equal(automaticCiFailureOrigin({ ...input, body: `${own}\n${nextReceipt}`, user: ownApp }, appLogins), 'propr-app');
+    for (const trailer of [`A separate message\n${nextReceipt}`, `<!-- propr:ci-failure-head sha="${'2'.repeat(40)}" -->`]) {
+        assert.equal(automaticCiFailureOrigin({ ...input, body: `${own}\n${trailer}`, user: ownApp }, appLogins), undefined);
+    }
+});
+
 test('slash commands, explicit models and inline/review comments stay outside automatic batching', () => {
     for (const override of [{ hasExplicitCommand: true }, { hasExplicitModel: true }, { eventType: 'pull_request_review_comment' }]) {
         assert.equal(automaticCiFailureOrigin({ ...input, ...override, body: build, user: actions }, appLogins), undefined);
