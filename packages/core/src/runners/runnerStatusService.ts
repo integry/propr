@@ -436,9 +436,16 @@ export class RunnerStatusService {
 export function runnerJoinInstructions(token: string, expiresAt: string, instanceUrl: string, sshTarget?: string): RunnerJoinInstructions {
     const quoted = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
     const command = `propr runner join ${quoted(instanceUrl)} --token ${quoted(token)} --no-connect && propr runner install`;
-    const target = sshTarget?.trim() && /^[A-Za-z0-9._@:-]+$/.test(sshTarget.trim()) ? sshTarget.trim() : '<user@host>';
-    // Keep the token out of the runner argv. The SSH command itself still contains it.
-    const remote = `${RUNNER_JOIN_TOKEN_ENV}=${quoted(token)} propr runner join ${quoted(instanceUrl)} --no-connect && propr runner install`;
-    return { token, expiresAt, instanceUrl, command, sshCommand: `ssh ${target} ${quoted(remote)}` };
+    const target = sshTarget?.trim() && /^[A-Za-z0-9._@:][A-Za-z0-9._@:-]*$/.test(sshTarget.trim()) ? sshTarget.trim() : '<user@host>';
+    // Prefer the common per-user install over any stale system-wide CLI. SSH does not generally load ~/.profile.
+    // Probe the actual commands before enrolling so an old or unusable CLI cannot spend the one-time token.
+    const guidance = 'ProPR: a runner-capable propr CLI is missing from this host\'s non-interactive SSH PATH. Update propr-cli or add its bin directory (and node) to PATH; for nvm, load nvm or add the selected version\'s bin directory.';
+    const remote = [
+        'if [ -n "$HOME" ]; then PATH="$HOME/.local/bin:$PATH"; export PATH; fi;',
+        `if ! propr runner join --help >/dev/null 2>&1 || ! propr runner install --help >/dev/null 2>&1; then printf '%s\\n' ${quoted(guidance)} >&2; exit 1; fi;`,
+        // Keep the token out of the runner argv. The SSH command itself still contains it.
+        `${RUNNER_JOIN_TOKEN_ENV}=${quoted(token)} propr runner join ${quoted(instanceUrl)} --no-connect && propr runner install`,
+    ].join(' ');
+    return { token, expiresAt, instanceUrl, command, sshCommand: `ssh ${target} ${quoted(`/bin/sh -c ${quoted(remote)}`)}` };
 }
 

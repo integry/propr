@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
 import knex, { type Knex } from 'knex';
 import { parseAgentRunnerDefinitions, parsePluginManifest, type AgentRunnerDefinition, type PluginManifest, type RunnerUpdatePayload } from '@propr/shared';
 import { up as runnersMigration } from '../src/db/migrations/20261207000000_create_runners.js';
@@ -338,8 +342,48 @@ test('an admin-added ephemeral runner is defined with a kind the runtime registr
 test('join instructions carry the token in the command and in the SSH form', () => {
     const join = runnerJoinInstructions('prre_x.secret', '2026-12-13T13:00:00.000Z', 'https://propr.example.com', 'ops@build-1');
     assert.equal(join.command, "propr runner join 'https://propr.example.com' --token 'prre_x.secret' --no-connect && propr runner install");
-    assert.equal(join.sshCommand, `ssh ops@build-1 'PROPR_RUNNER_TOKEN='\\''prre_x.secret'\\'' propr runner join '\\''https://propr.example.com'\\'' --no-connect && propr runner install'`);
+    assert.match(join.sshCommand, /^ssh ops@build-1 '\/bin\/sh -c /);
     assert.match(runnerJoinInstructions('t', 'e', 'https://x', 'bad target; rm').sshCommand, /^ssh <user@host> /, 'an unsafe target is not interpolated');
+    assert.match(runnerJoinInstructions('t', 'e', 'https://x', '-V').sshCommand, /^ssh <user@host> /, 'an SSH option is not a host');
+});
+
+test('printed SSH join works with a non-interactive PATH and never consumes a token on preflight failure', { skip: process.platform === 'win32' }, t => {
+    const root = mkdtempSync(joinPath(tmpdir(), 'propr-runner-ssh-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const home = joinPath(root, 'account with spaces');
+    const system = joinPath(root, 'system');
+    const local = joinPath(home, '.local', 'bin');
+    mkdirSync(system);
+    mkdirSync(local, { recursive: true });
+
+    // Execute the generated command via a substitute for ssh, not a network connection.
+    writeFileSync(joinPath(system, 'ssh'), '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = ops@build-1 ] || exit 99\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    const token = "fixture'; $not_expanded";
+    const url = "https://propr.example.com/a'b?x=$not_expanded";
+    const { sshCommand } = runnerJoinInstructions(token, 'unused', url, 'ops@build-1');
+    const execute = () => spawnSync('/bin/sh', ['-c', sshCommand], { encoding: 'utf8', env: { HOME: home, PATH: system } });
+    const missing = execute();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /non-interactive SSH PATH.*nvm/);
+    assert.doesNotMatch(missing.stderr, /fixture/);
+
+    writeFileSync(joinPath(system, 'propr'), '#!/bin/sh\nprintf "unsupported runner\\n" >&2\nexit 2\n', { mode: 0o700 });
+    const obsolete = execute();
+    assert.equal(obsolete.status, 1);
+    assert.match(obsolete.stderr, /Update propr-cli/);
+    assert.doesNotMatch(obsolete.stderr, /fixture|unsupported runner/);
+
+    writeFileSync(joinPath(local, 'propr'), [
+        '#!/bin/sh',
+        'if [ "$3" = --help ]; then [ -z "${PROPR_RUNNER_TOKEN-}" ]; exit "$?"; fi',
+        'case "$2" in',
+        'join) [ "$#" = 4 ] && [ "$4" = --no-connect ] || exit 5; printf "join url=%s env=%s\\n" "$3" "$PROPR_RUNNER_TOKEN";;',
+        'install) [ "$#" = 2 ] && [ -z "${PROPR_RUNNER_TOKEN-}" ] || exit 6; printf "installed\\n";;',
+        'esac',
+    ].join('\n'), { mode: 0o700 });
+    const installed = execute();
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.equal(installed.stdout, `join url=${url} env=${token}\ninstalled\n`);
 });
 
 test('load samples are aggregated per runner and published at most once per throttle window', async () => {

@@ -186,7 +186,7 @@ Start the service using the printed commands. Set the agent's runners to
 
 ```bash
 propr runner add ssh-box --id ssh-box --ssh runner@ssh-box.internal
-# Run the printed `ssh runner@ssh-box.internal 'PROPR_RUNNER_TOKEN=… propr runner join … --no-connect && propr runner install'`
+# Run the printed SSH command as-is. It checks the remote CLI before using the token.
 ssh runner@ssh-box.internal 'systemctl --user daemon-reload && systemctl --user enable --now propr-runner.service && loginctl enable-linger $USER'
 ssh runner@ssh-box.internal 'ls -ld ~/.propr/runner && ls -l ~/.propr/runner'   # drwx------, runner-key.pem -rw-------
 propr runner list           # ssh-box: connected, ok
