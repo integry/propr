@@ -112,7 +112,7 @@ await mock.module('@propr/core', { namedExports: {
     TaskStates: { PROCESSING: 'processing', COMPLETED: 'completed', CLAUDE_EXECUTION: 'claude_execution', FAILED: 'failed', CANCELLED: 'cancelled' },
     ensureGitRepository: async () => { calls.push({ operation: 'ensureGitRepository', args: [] }); }, createLogFiles: noOp, UsageLimitError: class extends Error {},
     recordLLMMetrics: noOp, loadPrimaryProcessingLabels: async () => ['propr'], sanitizeAgentReport,
-    loadRepositoryVisualPreviewSettings: noOp,
+    loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
     refineWorkflowPreviews, repositoryWorkflowPrompt,
     prepareVisualPreviewEvidence: async () => { calls.push({ operation: 'prepareVisualPreviewEvidence', args: [] }); return { evidence: { assets: [], toolSuggestions: [] } }; },
     cleanupPreparedVisualPreviewEvidence: noOp,
@@ -325,7 +325,7 @@ const modules: Record<string, Record<string, unknown>> = {
             return key;
         },
         adoptPRProcessingLock: async () => 'adopted',
-        persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => heldLocks.delete(key),
+        isCurrentPRProcessingLock: async () => true, persistPRProcessingLockToken: async () => 'token', releasePRProcessingLock: async (_redis: unknown, key: string) => heldLocks.delete(key),
         startPRProcessingLockHeartbeat: () => noOp,
     },
     closedPullRequestHandoffs: { readPullRequestClosure: async () => null, releaseHeldHandoffOfClosedPullRequest: async () => ({ released: false }) },
