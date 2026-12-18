@@ -13,6 +13,12 @@ export class AutomaticCiRouteChanged extends Error {
     }
 }
 
+/** Match legacy quota detection so an accepted overlay never falls into a generic retry. */
+export function isAutomaticCiDeferralError(error: unknown): error is Error {
+    return error instanceof Error && (error instanceof AutomaticCiRouteChanged
+        || error.name === 'UsageLimitError' || error.message.includes('usage limit'));
+}
+
 export function assertAutomaticCiRoute(
     route: AutomaticCiCooldownJob['route'] | undefined, llm?: string | null, effort?: string,
 ): void {

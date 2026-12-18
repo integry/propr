@@ -4,7 +4,7 @@ import { DelayedError } from 'bullmq';
 import type { AutomaticCiCooldownJob, AutomaticCiCooldownSpool, CommentJobData } from '@propr/core';
 import {
     activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob,
-    inspectAutomaticCiPrimary, retainAutomaticCiQuotaDelay,
+    inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay,
 } from '../src/jobs/prAutomaticCiBatch.js';
 
 const route = { branchName: 'ci-fixture', llm: 'fixture' } as const;
@@ -142,4 +142,10 @@ test('live model or reasoning changes cannot run an accepted batch on a differen
     assert.doesNotThrow(() => assertAutomaticCiRoute(undefined, 'ordinary-new-model', 'low'));
     assert.throws(() => assertAutomaticCiRoute(pinned, 'different-model', 'high'), AutomaticCiRouteChanged);
     assert.throws(() => assertAutomaticCiRoute(pinned, pinned.llm, 'low'), AutomaticCiRouteChanged);
+});
+
+test('a provider’s generic usage limit message is covered by the same durable deferral path', () => {
+    assert.equal(isAutomaticCiDeferralError(new Error('usage limit reached')), true);
+    assert.equal(isAutomaticCiDeferralError(new AutomaticCiRouteChanged()), true);
+    assert.equal(isAutomaticCiDeferralError(new Error('provider connection interrupted')), false);
 });

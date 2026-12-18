@@ -68,7 +68,7 @@ import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScop
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
-import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
+import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -842,8 +842,7 @@ async function processLockedPRCommentJob(
             }
         };
         const delayActiveBatch = async (error: unknown): Promise<JobResult | undefined> => {
-            if (!batch || !ciSpool || !batchActive || !(error instanceof Error)
-                || !(error instanceof AutomaticCiRouteChanged || error instanceof UsageLimitError || error.name === 'UsageLimitError')) return;
+            if (!batch || !ciSpool || !batchActive || !isAutomaticCiDeferralError(error)) return;
             const current = await stateManager.getTaskState(taskId);
             if (current?.state === TaskStates.CANCELLED) {
                 await settleBatch();
