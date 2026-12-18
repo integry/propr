@@ -6,13 +6,15 @@ import { DOT_MODEL_ID } from '@propr/shared';
 const dotConfig = { id: 'fixture-dot-id', alias: 'external-dot', type: 'dot', enabled: true, supportedModels: [DOT_MODEL_ID] };
 const localConfig = { id: 'fixture-local-id', alias: 'local', type: 'codex', enabled: true, supportedModels: ['gpt-6.3-astra'] };
 let dotConfigured = true;
+let otherDotConfigured = false;
+const otherDotConfig = { ...dotConfig, id: 'other-dot-id', alias: 'other-dot' };
 let liveDotConfigured = true;
 await mock.module('../packages/core/src/agents/AgentRegistry.js', {
     namedExports: {
         AgentRegistry: { getInstance: () => ({
             ensureInitialized: async () => {},
-            getAllAgents: () => [localConfig, ...(liveDotConfigured ? [dotConfig] : [])].map(config => ({ config })),
-            getAllConfigs: async () => [localConfig, { ...dotConfig, enabled: dotConfigured }],
+            getAllAgents: () => [localConfig, ...(liveDotConfigured ? [dotConfig] : []), ...(otherDotConfigured ? [otherDotConfig] : [])].map(config => ({ config })),
+            getAllConfigs: async () => [localConfig, { ...dotConfig, enabled: dotConfigured }, ...(otherDotConfigured ? [otherDotConfig] : [])],
             getAgentByAlias: (alias: string) => liveDotConfigured && alias === dotConfig.alias ? { config: dotConfig } : undefined,
         }) },
     },
@@ -284,6 +286,7 @@ function resetMocks() {
     mockQueueAdd.mock.mockImplementation(async () => {});
     for (const fn of Object.values(mockLoggerInstance)) fn.mock.resetCalls();
     dotConfigured = true;
+    otherDotConfigured = false;
     liveDotConfigured = true;
     storedConfig.clear();
     failingConfigReads.clear();
@@ -688,6 +691,17 @@ describe('mergeConflictDetector - handleMergeCommand', () => {
             assert.equal(mockQueueAdd.mock.callCount(), 0);
         });
     }
+
+    test('a generic Dot label is ambiguous with multiple custom accounts, but an explicit account label is valid', async () => {
+        otherDotConfigured = true;
+        const command = { owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' };
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: 'llm-dot-astra' }] }] });
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: `llm-external-dot~${DOT_MODEL_ID}` }] }] });
+        assert.equal((await handleMergeCommand(command))?.outcome, 'queued');
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
 
     test('a manual Dot route requires the processing label both at admission and when revalidated', async () => {
         const label = 'llm-dot-astra';

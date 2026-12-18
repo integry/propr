@@ -1,3 +1,4 @@
+import { DOT_MODEL_ID, MODEL_INFO_MAP } from '@propr/shared';
 import type { Agent } from '../agents/types.js';
 import { hasValidTriggerLabel } from './configManager.js';
 import { resolveDotLabel } from './dotModelLabelResolution.js';
@@ -46,10 +47,18 @@ export async function resolveManualDotMergeRoute(labels: readonly string[]): Pro
     if (!agent?.config.enabled || agent.config.type !== 'dot' || !agent.config.supportedModels.includes(selection.model)) {
         throw new ManualDotMergeRouteError();
     }
-    const stillEnabled = (await registry.getAllConfigs()).some(config => config.id === agent.config.id
-        && config.alias === selection.agentAlias && config.type === 'dot' && config.enabled
+    const enabled = (await registry.getAllConfigs()).filter(config => config.type === 'dot' && config.enabled
         && config.supportedModels.includes(selection.model));
-    if (!stillEnabled) throw new ManualDotMergeRouteError();
+    const matching = enabled.filter(config => config.alias.toLowerCase() === selection.agentAlias.toLowerCase());
+    if (matching.length !== 1 || matching[0].id !== agent.config.id) throw new ManualDotMergeRouteError();
+
+    const token = tokens[0].token.toLowerCase();
+    const generic = token === 'dot' || token === DOT_MODEL_ID || `llm-${token}` === MODEL_INFO_MAP[DOT_MODEL_ID].githubLabel;
+    // A canonical label can use the named primary account, or the only available Dot.
+    // With multiple custom accounts its first match depends on registry iteration order.
+    if (generic && enabled.length > 1 && selection.agentAlias.toLowerCase() !== 'dot') {
+        throw new ManualDotMergeRouteError();
+    }
     return {
         route: { label: tokens[0].label, agentAlias: selection.agentAlias, agentId: agent.config.id, model: selection.model },
         agent,
