@@ -807,7 +807,7 @@ async function processLockedPRCommentJob(
                 });
             }
             if (recovered) {
-                if (state.unprocessedComments.some(comment => comment.automaticCiOverlay)
+                if (state.unprocessedComments.some(comment => comment.automaticCiExact || comment.automaticCiOverlay)
                     && ['complete', 'partial'].includes(recovered.status)) await settleBatch();
                 return recovered;
             }
@@ -925,7 +925,7 @@ async function processLockedPRCommentJob(
             }
         };
         const delayActiveBatch = async (error: unknown): Promise<JobResult | undefined> => {
-            if (!batch || !ciSpool || !batchActive || !isAutomaticCiDeferralError(error)) return;
+            if (!batch || !ciSpool || (!batchActive && !context.automaticCiHead) || !isAutomaticCiDeferralError(error)) return;
             const current = await stateManager.getTaskState(taskId);
             if (current?.state === TaskStates.CANCELLED) {
                 await settleBatch();
@@ -939,7 +939,13 @@ async function processLockedPRCommentJob(
             const wakeAt = error instanceof AutomaticCiRouteChanged ? now + 60_000 : Math.max(now + 60_000,
                 (reset && Number.isFinite(reset) ? reset * 1_000 : now + 60 * 60_000) + 5 * 60_000);
             if (error instanceof AutomaticCiRouteChanged) correlatedLogger.info({ taskId }, error.message);
-            await retainAutomaticCiQuotaDelay(ciSpool, batch, wakeAt);
+            if (batchActive) await retainAutomaticCiQuotaDelay(ciSpool, batch, wakeAt);
+            else if (!await verifyFreshMissingCollector(job.timestamp, wakeAt)) {
+                capacityRefused = true;
+                const reason = 'Automatic CI retry reached its verification deadline; no additional run was scheduled.';
+                await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason });
+                return { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber };
+            }
             await checkpointExecutionHandoffUsageLimitRetry(state, 'scheduling', correlatedLogger);
             const latest = await stateManager.getTaskState(taskId);
             if (latest?.state === TaskStates.CANCELLED) {
