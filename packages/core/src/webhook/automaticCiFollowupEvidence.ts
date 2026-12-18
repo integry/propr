@@ -149,7 +149,7 @@ export async function rereadAutomaticCiReport(
     github: AutomaticCiEvidenceClient,
     configuredAppLogins: ReadonlySet<string>,
     explicitIntent: (rawBody: string) => ExplicitIntent,
-): Promise<{ evidence: AutomaticCiReport; body: string } | undefined> {
+): Promise<{ evidence: AutomaticCiReport; body: string; author: string } | undefined> {
     if (!positiveId(scope.prNumber) || !positiveId(commentId)) return;
     try {
         const { data } = await github.request('GET /repos/{owner}/{repo}/issues/comments/{comment_id}', {
@@ -157,10 +157,11 @@ export async function rereadAutomaticCiReport(
         });
         const comment = record(data);
         if (!comment || comment.id !== commentId || typeof comment.body !== 'string') return;
-        const evidence = classifyAutomaticCiReport(scope, {
-            ...comment, user: record(comment.user),
-        }, { ...explicitIntent(comment.body), eventType: 'issue_comment' }, configuredAppLogins);
-        if (evidence) return { evidence, body: comment.body };
+        const user = record(comment.user);
+        if (typeof user?.login !== 'string') return;
+        const evidence = classifyAutomaticCiReport(scope, { ...comment, user },
+            { ...explicitIntent(comment.body), eventType: 'issue_comment' }, configuredAppLogins);
+        if (evidence) return { evidence, body: comment.body, author: user.login };
     } catch {
         // Deleted, moved, inaccessible or unavailable: not evidence for the collector.
     }
@@ -183,6 +184,22 @@ function openPrWithHead(value: unknown, scope: AutomaticCiScope) {
 }
 
 type OpenPr = NonNullable<ReturnType<typeof openPrWithHead>>;
+
+async function getOpenPr(scope: AutomaticCiScope, github: AutomaticCiEvidenceClient): Promise<OpenPr | undefined> {
+    if (!positiveId(scope.prNumber)) return;
+    const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        owner: scope.owner, repo: scope.repo, pull_number: scope.prNumber,
+    });
+    return openPrWithHead(data, scope);
+}
+
+/** A trusted snapshot; absent, closed, inaccessible and unknown are not proof of a new head. */
+export async function readAutomaticCiOpenPRHead(scope: AutomaticCiScope, github: AutomaticCiEvidenceClient): Promise<{ headSha: string; headRef: string } | undefined> {
+    try {
+        const pr = await getOpenPr(scope, github);
+        if (pr) return { headSha: pr.headSha, headRef: pr.headRef };
+    } catch { return undefined; }
+}
 
 function verifiedActionsRunSha(value: unknown, report: Extract<AutomaticCiReport, { origin: 'github-actions' }>, pr: OpenPr): string | undefined {
     const run = record(value);
@@ -207,13 +224,11 @@ function verifiedActionsRunSha(value: unknown, report: Extract<AutomaticCiReport
  * with the current base and PR head as ordered parents.
  */
 export async function resolveAutomaticCiHead(report: AutomaticCiReport, github: AutomaticCiEvidenceClient): Promise<AutomaticCiHeadProof> {
-    const { owner, repo, prNumber } = report.scope;
+    const { owner, repo } = report.scope;
     const unverified = { status: 'unverified' } as const;
-    if (!positiveId(prNumber)) return unverified;
     try {
         const parameters = { owner, repo };
-        const { data: prData } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...parameters, pull_number: prNumber });
-        const pr = openPrWithHead(prData, report.scope);
+        const pr = await getOpenPr(report.scope, github);
         if (!pr) return unverified;
         const current = { status: 'current', headSha: pr.headSha } as const;
         if (report.origin === 'propr-app') {

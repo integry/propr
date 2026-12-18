@@ -3,6 +3,7 @@ import { describe, mock, test } from 'node:test';
 import { appendCheckToCiFailureComment } from '../packages/core/src/webhook/ciFailureCommentGrouping.js';
 import {
     classifyAutomaticCiReport,
+    readAutomaticCiOpenPRHead,
     rereadAutomaticCiReport,
     resolveAutomaticCiHead,
     type AutomaticCiReport,
@@ -146,7 +147,7 @@ describe('automatic CI report provenance', () => {
         assert.deepEqual(github.request.mock.calls.map(call => call.arguments), [[
             'GET /repos/{owner}/{repo}/issues/comments/{comment_id}', { owner: 'Example', repo: 'Project', comment_id: 123 },
         ]]);
-        assert.deepEqual(checked, { evidence: accepted(app), body: app.body });
+        assert.deepEqual(checked, { evidence: accepted(app), body: app.body, author: app.user.login });
         for (const comment of [{ ...app, id: 124 }, { ...app, issue_url: commentBase.issue_url.replace('23', '24') }]) {
             assert.equal(await rereadAutomaticCiReport(scope, app.id, installation({ comment }), bots, () => noExplicit), undefined);
         }
@@ -210,6 +211,13 @@ describe('automatic CI exact head proof (offline installation fixtures)', () => 
             { ...run, pull_requests: [{ ...pull, head: { ...pull.head, repo: { id: 61 } } }] },
             { ...run, pull_requests: [{ ...pull, base: { ...pull.base, repo: { id: 61 } } }] },
         ]) assert.deepEqual(await resolveAutomaticCiHead(accepted(actions), installation({ actionsRun })), unverified, JSON.stringify(actionsRun));
+    });
+
+    test('reads an open, scoped PR head for comparison with prior pinned evidence', async () => {
+        assert.deepEqual(await readAutomaticCiOpenPRHead(scope, installation()), { headSha: head, headRef: pull.head.ref });
+        assert.deepEqual(await readAutomaticCiOpenPRHead(scope, installation({ pr: { ...pull, head: { ...pull.head, sha: old } } })), { headSha: old, headRef: pull.head.ref });
+        assert.equal(await readAutomaticCiOpenPRHead(scope, installation({ pr: { ...pull, state: 'closed' } })), undefined);
+        assert.equal(await readAutomaticCiOpenPRHead(scope, installation({ pr: { ...pull, base: { ...pull.base, repo: { id: 1, full_name: 'other/else' } } } })), undefined);
     });
 
     test('uncertain GitHub reads are not head proof', async () => {
