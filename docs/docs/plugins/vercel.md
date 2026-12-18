@@ -48,9 +48,17 @@ which of the two is missing and starts nothing. See
 ## Production deploys
 
 **Allow production deploys from commands** is off by default. While it is off,
-the task's instruction states "Allowed target: preview only", and
-`/deploy production` is refused with a reply naming the setting. Deploys spend
-your Vercel team's resources; keep previews as the default.
+the task instructs the agent to request a preview and decline
+`/deploy production`. This setting is an instruction, not a per-call
+permission check: Vercel's
+[`create_deployment` tool](https://vercel.com/docs/agent-resources/vercel-mcp/tools/deployments#create_deployment)
+can target production if the connected account is allowed to do so.
+
+For previews, use a dedicated project and a deploying account without
+**Full Production Deployment** or **Create Project**. Verify the account's
+effective permissions in Vercel rather than relying on the ProPR toggle.
+If you cannot remove production access, leave command write access off for
+the preview workflow. Deploys spend your Vercel team's resources.
 
 ## Account roles to grant
 

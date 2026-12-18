@@ -1,7 +1,7 @@
 ---
 sidebar_label: "Cloudflare"
 title: "Cloudflare plugin"
-description: "Deploy a pull request as a Cloudflare Pages or Workers preview from a /deploy comment, through Cloudflare's API MCP server: setup, the API token permissions to grant, why production follows the merge, rollbacks and a smoke test."
+description: "Deploy a pull request as a Cloudflare Pages or Workers preview from a /deploy comment, through Cloudflare's API MCP server: setup, the API token permissions to grant, the preview workflow and its limits, rollbacks and a smoke test."
 ---
 # Cloudflare
 
@@ -24,8 +24,8 @@ apply as to any write server.
   write access gets it, for that one run. The agent makes every API call of
   the deploy through it, the reads included.
 - **Skill** `cloudflare-deploy`: detect a Pages project or a Worker and the
-  framework, never create a project, deploy a preview (never production),
-  report the URL and how to roll back.
+  framework, request a preview of the existing project, and report the URL
+  and how to roll back.
 - **Commands** `/deploy` (shared with other deployment plugins) and
   `/deploy-cloudflare`, on pull requests.
 - **Automation template** "Deploy preview when review reaches the goal
@@ -41,8 +41,8 @@ apply as to any write server.
 | Worker with Workers Builds | A push to a non-production branch already builds a Preview: the agent finds the build of exactly the head commit (not another build of the same branch name) and reports its Preview URL. A build of the production branch is never reported as a preview. |
 | Direct Upload Pages project, or a Worker deployed with Wrangler only | Nothing is deployed: that needs Wrangler on a build machine. The reply says the project needs a Git connection or Workers Builds. |
 
-Cloudflare builds **production** from the project's production branch only,
-so the plugin deploys previews only (see [Production](#production)).
+This is the workflow the plugin asks the agent to follow. See
+[Production](#production) for what the provider actually enforces.
 
 ## Write access and who can run it
 
@@ -57,11 +57,18 @@ See [Plugin Commands](../features/pr-commands.md#plugin-commands).
 
 ## Production
 
-`/deploy` and `/deploy-cloudflare` deploy previews only; there is no setting
-that allows production. Cloudflare builds production from the project's
-production branch, so production follows the merge of the pull request.
-`/deploy production` deploys nothing and replies that the command deploys
-previews only and that production follows the merge.
+ProPR instructs both commands to request previews only and decline
+`/deploy production`. There is no setting to request production. In the
+Git-connected workflow, merging into the configured production branch can
+trigger a production build outside the command.
+
+**This is not a production access control.** The write server uses
+[Cloudflare's `execute` tool](https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/#available-tools)
+with the deploy token. ProPR does not enforce a preview target on each API
+call. Cloudflare Pages Edit is not preview-only. If production must be
+unreachable, use a dedicated preview project in a separate Cloudflare
+account with no production sites and scope the token to that account.
+Leave command write access off if you cannot isolate it.
 
 ## Permissions to grant
 
@@ -81,7 +88,8 @@ token needs Account Settings Read only (for `whoami`).
 
 ## Setup
 
-1. In Cloudflare, create the two tokens.
+1. In Cloudflare, create the two tokens. For preview testing, use the
+   isolated account described in [Production](#production).
 2. In ProPR, **Plugins → Cloudflare → Install** (no permissions asked).
 3. **Connections**: set both tokens.
 4. **Settings**: **Account ID**, **Default project per repository** (`owner/repo`
@@ -116,13 +124,11 @@ smoke-test checklist.
 
 ## No Netlify plugin
 
-Netlify publishes an official MCP server (the `@netlify/mcp` npm package,
-which would qualify as a package server, and a remote server at
-`https://mcp.netlify.com/mcp`), but neither can make a preview deploy. Its only deploy operation, `deploy-site`, builds the project and
-publishes it: the remote server describes it as making the deploy "what
-visitors see", and the npm package's variant uploads a local folder to the
-site's builds endpoint. There is no draft or preview deploy operation, and
-Netlify's documentation does not list the server's tool names (checked in
-`@netlify/mcp` 1.22.1 on 2026-11-17). A plugin that keeps preview as the
-default is not possible with it, so none ships; Netlify's own Deploy Previews
-for pull requests still work.
+ProPR does not ship a Netlify plugin. The official MCP server's
+[direct `deploy-site` tool](https://github.com/netlify/netlify-mcp/blob/4cb0266758ceef6a234a481a0b2980a55b314b39/src/tools/deploy-tools/deploy-site.ts#L17-L34)
+publishes to an existing site and has no preview target.
+[Netlify Agent Runners](https://github.com/netlify/netlify-mcp/blob/4cb0266758ceef6a234a481a0b2980a55b314b39/src/tools/agent-runner-tools/start-run.ts#L20-L35)
+can build previews of their own changes, but that is not a direct preview
+deploy of the exact pull request head that ProPR selected.
+[Netlify Deploy Previews](https://docs.netlify.com/deploy/deploy-types/deploy-previews/)
+can still build automatically from a connected Git repository.

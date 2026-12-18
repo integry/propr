@@ -4,8 +4,7 @@ Deploy a pull request to Cloudflare from a comment. `/deploy` (or
 `/deploy-cloudflare`) on a pull request queues one follow-up task in which the
 agent deploys the pull request's branch as a **Cloudflare Pages or Workers
 preview** through Cloudflare's API MCP server and replies with the URL and how
-to roll back. Previews only: production follows the merge into the
-project's production branch. The plugin is
+to roll back. The agent is instructed to request previews only. The plugin is
 declarative: a manifest, a skill and an automation template; no handlers.
 User documentation:
 [`docs/docs/plugins/cloudflare.md`](../../../docs/docs/plugins/cloudflare.md).
@@ -45,7 +44,7 @@ skill and the template) and `packages/core/test/deployPlugins.test.ts`
 - **Commands** (`prompt`, pull requests only, `needsWrite`): `/deploy` (shared
   with other deployment plugins) and `/deploy-cloudflare`. The task's
   instruction states the account id and the repository's default project;
-  the target is always a preview.
+  the agent is instructed to request a preview.
 
 How a preview is made: a **Git-connected Pages project** gets a deployment of
 the pull request's branch through Pages' "create deployment" endpoint (with
@@ -61,11 +60,16 @@ with Workers Builds** already builds a Preview of each push to a
 non-production branch; the agent reports the build of exactly the head
 commit. Projects without a Git connection (Direct Upload, or a
 Worker deployed with Wrangler only) are not deployed: that needs Wrangler on a
-build machine, which the agent does not run. Cloudflare builds production from
-the production branch only, so the agent never deploys a pull request branch
-to production; a `/deploy production` request deploys nothing, and the reply
-says that the command deploys previews only and production follows the
-merge.
+build machine, which the agent does not run. The agent is instructed to decline `/deploy production`.
+In the normal Git workflow, a merge into the production branch can start a
+production build outside the command.
+
+The command does not enforce the deployment target on each provider call.
+[Cloudflare's `execute` tool](https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/#available-tools)
+uses the deploy token, and Pages Edit is not preview-only. For a preview
+workflow that cannot affect production sites, isolate the project in a
+separate Cloudflare account with no production sites and scope the token
+to that account. Leave command write access off if you cannot isolate it.
 
 ## Settings
 
@@ -124,8 +128,8 @@ longer listed.
 
 ## Manual smoke test
 
-Run against a real Cloudflare account with a Git-connected Pages project
-before a release:
+Run against a Git-connected Pages project in a dedicated Cloudflare account
+with no production sites before a release:
 
 - [ ] Install, set both tokens, the account id and a project mapping, and
       enable. The extension library shows `cloudflare` (read, automatic apply
