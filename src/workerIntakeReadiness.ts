@@ -82,7 +82,10 @@ export async function evaluateWorkerIntakeReadiness(deps: WorkerIntakeReadinessD
     // A configured default must lead to a runnable, authenticated agent.
     if (!defaultAgent || !model(defaultAgent)) return 'default_model_missing';
     if (defaultRoutes) return 'ready';
-    if (!runnable.some(agent => agent.id === defaultAgent.id)) return 'runtime_unavailable';
+    // Every runner of the default agent down (stopped, asleep, revoked) is not the instance down: another agent can
+    // still run (`authenticated` is not empty here), so intake goes on, and the default agent's own runs report
+    // their runners' state on their issues instead of every agent's work stopping silently.
+    if (!runnable.some(agent => agent.id === defaultAgent.id)) return 'ready';
     return authenticated.some(({ agent }) => agent.id === defaultAgent.id) ? 'ready' : 'agent_credentials_missing';
 }
 

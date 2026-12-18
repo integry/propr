@@ -333,6 +333,17 @@ test('worker pickup defers when readiness drops during the intent check', async 
     assert.equal(job.moveToDelayed.mock.callCount(), 1);
 });
 
+test("the default agent's runners all down stops intake only when no other agent can run", async () => {
+    const other: AgentConfig = { ...agent, id: 'codex', alias: 'codex', type: 'codex', supportedModels: ['gpt-6'], defaultModel: 'gpt-6' };
+    const config = { agents: [agent, other], defaultAgent: agent, credentialsReady: readyCredentials };
+    // Every runner the default agent lists is offline, another agent's runner is up: intake goes on.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex' }), 'ready');
+    // Nothing can run: intake waits.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
+    // The other agent can run but cannot sign in: intake waits too.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex', credentialsReady: async () => false }), 'agent_credentials_missing');
+});
+
 test('an instance without agents reports runtime first, then missing credentials', async () => {
     const config = { agents: [], credentialsReady: readyCredentials };
     assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
