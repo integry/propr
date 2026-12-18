@@ -36,7 +36,7 @@ for (const width of [1440, 320]) {
       const disclosures = width === 320 ? page.locator('details:visible')
         : page.getByTestId('ai-agents-configuration-pane').locator('details');
       const setup = disclosures.filter({ hasText: 'Dot worker setup' });
-      await expect(setup).toContainText('2 of 3 verified. Next: start the loop in an open chat.');
+      await expect(setup).toContainText('2 of 3 verified. Next: check for work in an open chat.');
       const summary = setup.locator('summary');
       if (width === 320) await summary.tap();
       else {
@@ -60,7 +60,7 @@ for (const width of [1440, 320]) {
 
       await setup.getByRole('button', { name: 'Check again' }).click();
       await expect(setup.getByText('OAuth worker seen recently')).toBeVisible();
-      await expect(setup.getByText(/not that this chat is still connected/)).toBeVisible();
+      await expect(setup.getByText(/does not prove this chat is still connected/)).toBeVisible();
       await expect(setup.getByText('Connected', { exact: true })).toHaveCount(0);
       expect(healthRequests).toEqual(['ordinary', 'fresh']);
     });
