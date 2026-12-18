@@ -1,14 +1,13 @@
 import { assertConfigRevision } from './configRevision.js';
 import { reconcileDotSubagentDefaults } from './configDotSubagentDefaults.js';
 import { Request, Response } from 'express';
-import { db, isStockDotAgent, logger, planStockDotAgentSave, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from '@propr/core';
+import { db, logger, planStockDotAgentSave, STOCK_DOT_SUBAGENT_DEFAULTS_CONFIG_KEY } from '@propr/core';
 import * as configManager from '@propr/core';
 import { AgentRegistry } from '@propr/core';
 import type { AgentConfig } from '@propr/core';
 import type { Knex } from 'knex';
 import {
   findSyntheticReferencesToDirectAgent,
-  validateSyntheticAgentReferences,
   validateExecutableSyntheticDefault,
   redactAgentConfigsSecrets,
   restoreRedactedAgentEnvVars,
@@ -18,36 +17,11 @@ import { withConfigLock, SETTINGS_CONFIG_LOCK_KEY, buildMergedSettings, stripSpe
 import type { AgentConfigStore, AgentRegistrySync, AgentsRoutesDeps, ApplyAgentsUpdateParams, ApplyAgentsUpdateResult, PersistAgentConfigurationResult, PublishAgentUpdatesParams, RollbackAgentConfigStateParams } from './configRoutesAgentsTypes.js';
 import { DEFAULT_PREPARATION_DEPS, loadProcessedAgents, prepareAgentsUpdate, resolveDefaultAgentAlias } from './configRoutesAgentsPreparation.js';
 import { createAgentRuntimePatch } from './configRoutesAgentRuntimePatch.js';
+import { disableRemovedStockDotAgent, validateDirectAgentUpdateIntegrity } from './configRoutesAgentsIntegrity.js';
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
 export { validateDefaultAgentSetting } from './configRoutesAgentDefaults.js';
 const buildAgentPreparationError = (error: string, code?: string) => code ? { code, error } : { error };
-function validateDirectAgentUpdateIntegrity(
-  previousAgents: AgentConfig[],
-  processedAgents: AgentConfig[],
-  syntheticAgents: SyntheticAgentConfig[],
-): ApplyAgentsUpdateResult | undefined {
-  const proposedAliases = new Set(processedAgents.map(agent => agent.alias));
-  const removalConflicts = previousAgents.flatMap(agent => {
-    if (proposedAliases.has(agent.alias)) return [];
-    const references = findSyntheticReferencesToDirectAgent(syntheticAgents, agent.alias);
-    return references.length > 0 ? [{ alias: agent.alias, references }] : [];
-  });
-  if (removalConflicts.length > 0) {
-    const details = removalConflicts
-      .map(conflict => `Direct agent '${conflict.alias}' is referenced by ${conflict.references.join(', ')}`)
-      .join('; ');
-    return {
-      status: 409,
-      body: { error: `${details}. Remove those synthetic pool members before deleting the direct agent.` },
-    };
-  }
-
-  const referenceValidation = validateSyntheticAgentReferences(syntheticAgents, processedAgents);
-  return referenceValidation.errors.length > 0
-    ? { status: 400, body: { error: referenceValidation.errors.join('; ') } }
-    : undefined;
-}
 async function rollbackAgentConfigState({
   configStore,
   registry,
@@ -242,16 +216,6 @@ async function resolveAgentUpdateDefaults(
     && planStockDotAgentSave(processedAgents, previousAgents).agents.length === 0;
   const newDefault = preservesImplicitDefault ? currentDefault : resolveUpdatedDefaultAgent(processedAgents, syntheticAgents, currentDefault);
   return { currentDefault, newDefault, defaultChanged: newDefault !== currentDefault };
-}
-
-function disableRemovedStockDotAgent(previousAgents: AgentConfig[], processedAgents: AgentConfig[]): ApplyAgentsUpdateResult | undefined {
-  const stock = previousAgents.find(isStockDotAgent);
-  if (!stock || processedAgents.some(agent => agent.id === stock.id)) return;
-  if (processedAgents.some(agent => agent.alias === stock.alias)) {
-    return { status: 409, body: { error: 'Disable the stock Dot agent before reusing its alias.' } };
-  }
-  // Persist the disabled row so it isn't generated again on the next configuration read.
-  processedAgents.push({ ...stock, enabled: false });
 }
 
 export async function applyAgentsUpdate({
