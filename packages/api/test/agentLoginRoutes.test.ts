@@ -6,29 +6,13 @@ import { PassThrough } from 'node:stream';
 import { after, afterEach, describe, test } from 'node:test';
 import type { FlatRequest } from '../requestTypes.js';
 import { closeConnection, shutdownQueue } from '@propr/core';
-import {
-  AGENT_LOGIN_DESCRIPTORS,
-  getManagedAgentConfigPath,
-} from '@propr/shared';
+import { AGENT_LOGIN_DESCRIPTORS, getManagedAgentConfigPath } from '@propr/shared';
 import { createAgentLoginRoutes } from '../routes/agentLoginRoutes.js';
+import { AgentLoginInputError, AgentLoginConflictError, AgentLoginSessionManager } from '../services/agentLoginSessionManager.js';
+import { buildAgentLoginCreateArgs, resolveAgentLoginConfigPath } from '../services/agentLoginDocker.js';
 import {
-  AgentLoginInputError,
-  AgentLoginConflictError,
-  AgentLoginSessionManager,
-} from '../services/agentLoginSessionManager.js';
-import {
-  buildAgentLoginCreateArgs,
-  resolveAgentLoginConfigPath,
-} from '../services/agentLoginDocker.js';
-import {
-  agent,
-  defaultCodexConfigPath,
-  fakeChild,
-  managers,
-  managerWith,
-  responseRecorder,
-  runGrokLoginFixture,
-  runOpenCodeLoginFixture,
+  agent, defaultCodexConfigPath, fakeChild, managers, managerWith,
+  responseRecorder, runGrokLoginFixture, runOpenCodeLoginFixture,
 } from './agentLoginTestHelpers.js';
 
 afterEach(async () => {
