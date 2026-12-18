@@ -214,7 +214,21 @@ work around a missing client capability.
 
 ## Current limits
 
-This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Use a local agent for repositories with managed validation commands, hooks, setup scripts, cost caps or restricted networking; the Dot worker cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
+This first version supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, direct preview uploads or provider billing metrics. Use a configured local agent for those runs. Dot skips the legacy `.propr/setup.sh` bootstrap. Use a managed agent for repositories with required workflow validation or hooks, cost caps, or enforced restricted networking; an external Dot worker cannot enforce those requirements. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected. The run can still use ProPR’s existing checks and configured preview flow after changes have been applied.
+
+### Automation and Playground eligibility
+
+Dot does not accept ProPR Automation runs (including dry runs and the acting
+phase). Those runs depend on ProPR enforcing tool permissions in the agent's
+runtime. Choose a managed coding agent or a model pool without Dot. The
+external Dot MCP connection is not a substitute for those controls; an
+automation-compatible transport would need to enforce run-specific read/write
+permissions, approval, quotas, and cancellation before receiving its context.
+
+Playground sends repository-free prompts, so it cannot run a Dot model or a
+pool that may select Dot. Use a ProPR task with an assigned repository instead.
+Repository-scoped analysis without repository scout commands is still
+supported, including ordinary PR reviews.
 
 ## File-based planning
 

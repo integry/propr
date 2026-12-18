@@ -748,6 +748,7 @@ export {
     type DotReviewExecution, type DotReviewEffort,
     DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS, DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE,
 } from './dotAgentProtocol.js';
+export { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, syntheticModelMayRouteToDot } from './dotInvocationCapabilities.js';
 
 export {
     DOT_SUBAGENT_MODELS, DOT_SUBAGENT_REASONING_EFFORTS, getDotSubagentReasoningEfforts,

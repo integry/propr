@@ -18,7 +18,7 @@ import {
   type AgentRegistry,
   SyntheticAgent,
 } from '@propr/core';
-import { AGENT_DEFAULTS, isManagedAgentConfigPath } from '@propr/shared';
+import { AGENT_DEFAULTS, DOT_PLAYGROUND_REFUSAL, isManagedAgentConfigPath, syntheticModelMayRouteToDot } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
 import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
@@ -183,6 +183,19 @@ async function executeChatQuery(
       agentId: requestedAgentId,
       model: query.model || 'default',
       error: 'Agent not found',
+      durationMs: 0,
+    };
+  }
+
+  if (agent.config.type === 'dot' || (agent instanceof SyntheticAgent && syntheticModelMayRouteToDot(
+    agent.syntheticConfig, query.model, alias => registry.getAgentByAlias(alias)?.config,
+  ))) {
+    return {
+      agentId: requestedAgentId,
+      ...(query.syntheticConfigId ? { syntheticConfigId: query.syntheticConfigId } : {}),
+      agentAlias: agent.config.alias,
+      model: canonicalChatModel(agent, query.model),
+      error: DOT_PLAYGROUND_REFUSAL,
       durationMs: 0,
     };
   }
