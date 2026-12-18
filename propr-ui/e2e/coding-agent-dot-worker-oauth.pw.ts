@@ -102,3 +102,30 @@ for (const width of [1440, 690, 390, 320]) {
     });
   });
 }
+
+test('authorized Dot without a monitored repository shows the actual blocker and an actionable link', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  let checks = 0;
+  await mockConfiguration(page, [dot], (route, { pathname }) => {
+    if (pathname !== `/api/agents/${dot.id}/health`) return;
+    checks++;
+    return route.fulfill({ json: {
+      agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'repository_not_configured',
+      dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
+      dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
+    } satisfies AgentHealthResult });
+  });
+  await page.goto('/ai-agents');
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  const setup = page.locator('details:visible').filter({ hasText: 'Dot worker setup' });
+  const summary = setup.locator('summary');
+  await expect(summary.getByText('Needs repository', { exact: true })).toBeVisible();
+  await summary.press('Enter');
+  await expect(setup.getByText('Authorized', { exact: true })).toBeVisible();
+  await expect(setup.getByRole('link', { name: 'Repositories' })).toHaveAttribute('href', '/repositories');
+  await expect(setup.getByText('Repository required', { exact: true })).toBeVisible();
+  await expect(setup.getByText('Setup complete', { exact: true })).toHaveCount(0);
+  await expect(setup.getByText('start propr loop in foreground')).toHaveCount(0);
+  await expect(setup.locator('time')).toHaveCount(0);
+  expect(checks).toBe(1);
+});

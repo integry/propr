@@ -45,7 +45,9 @@ describe('Dot pending work', () => {
 
   it('keeps the existing last-poll evidence and only adds pending work to an editable, enabled Dot card', () => {
     const dot: AgentConfig = { id: 'dot', alias: 'dot', type: 'dot', enabled: true, configPath: '', dockerImage: '', supportedModels: [] };
-    const props = { health: { ...ready, dotWorkerSetup: {
+    const props = { health: { ...ready, dotSetupStatus: 'configured' as const, dotSetupChecks: {
+      mcpHttps: 'verified' as const, workerRegistration: 'not_configured' as const, workerPolling: 'not_verified' as const,
+    }, dotWorkerSetup: {
       endpointUrl: 'https://fixture.invalid/api/mcp/dot', oauthAuthorization: 'authorized' as const, lastOAuthPollAt: enqueuedAt,
     } }, onLogin: vi.fn(), onRecheck: vi.fn(), modelActions: [] };
     const { rerender } = render(<AgentCardHealth agent={dot} readOnly={false} {...props} />);

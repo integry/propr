@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
 import { DotSetupGuide } from './DotSetupGuide';
 
@@ -9,19 +10,27 @@ const legacyHealth: AgentHealthResult = {
   dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: 'verified' },
 };
 
+const oauthOnly: AgentHealthResult = {
+  ...legacyHealth,
+  dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
+};
+
 describe('Dot worker OAuth setup', () => {
   it('separates durable OAuth setup from legacy and recent OAuth activity', () => {
     const { container, rerender } = render(<DotSetupGuide health={{
       ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
     }} />);
     const summary = container.querySelector('summary')!;
-    expect(within(summary).getByText('Setup complete')).toBeVisible();
+    expect(within(summary).getByText('Setup unverified')).toBeVisible();
     fireEvent.click(summary);
-    const [resource, authorization, activity] = screen.getAllByRole('listitem');
+    const [resource, authorization, repository] = within(screen.getByRole('list', { name: 'Setup requirements' })).getAllByRole('listitem');
+    const activity = screen.getByRole('list', { name: 'Activity' });
     expect(within(resource).getByText(endpoint)).toBeVisible();
     expect(within(authorization).getByText('Authorized')).toBeVisible();
-    expect(within(activity).getByText('No recent activity')).toBeVisible();
-    expect(within(activity).getByText('start propr loop in foreground')).toBeVisible();
+    expect(within(repository).getByText('Repository access')).toBeVisible();
+    expect(within(repository).getByText('Unverified')).toBeVisible();
+    expect(within(activity).getByText('Unverified')).toBeVisible();
+    expect(within(activity).queryByText('start propr loop in foreground')).not.toBeInTheDocument();
     expect(container.querySelector('time')).toBeNull();
 
     rerender(<DotSetupGuide health={{
@@ -36,7 +45,7 @@ describe('Dot worker OAuth setup', () => {
 
   it('treats an older OAuth response without dedicated polling status as unknown', () => {
     render(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
+      ...oauthOnly, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
     }} />);
     expect(screen.getByText('Setup complete')).toBeVisible();
     const [, , activity] = screen.getAllByRole('listitem', { hidden: true });
@@ -92,10 +101,45 @@ describe('Dot worker OAuth setup', () => {
     expect(container.querySelectorAll('time')).toHaveLength(1);
 
     rerender(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen', lastOAuthPollAt: null },
+      ...oauthOnly, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen', lastOAuthPollAt: null },
     }} />);
     expect(container.querySelector('time')).toBeNull();
     expect(screen.getByText('start propr loop in foreground')).toBeVisible();
+  });
+
+  it.each([false, true])('shows missing OAuth repository coverage with readOnly=%s', readOnly => {
+    const { container } = render(<MemoryRouter><DotSetupGuide readOnly={readOnly} health={{
+      agentId: 'dot', status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'repository_not_configured',
+      dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
+      dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'recent', lastOAuthPollAt: new Date().toISOString() },
+    }} /></MemoryRouter>);
+    const summary = container.querySelector('summary')!;
+    expect(within(summary).getByText('Needs repository')).toBeVisible();
+    fireEvent.click(summary);
+    const setup = screen.getByRole('list', { name: 'Setup requirements' });
+    expect(within(setup).getByText('Authorized')).toBeVisible();
+    expect(within(setup).getByText('Repository access')).toBeVisible();
+    if (readOnly) {
+      expect(screen.queryByRole('link', { name: 'Repositories' })).not.toBeInTheDocument();
+      expect(screen.getByText('Ask an administrator to enable a monitored repository.')).toBeVisible();
+    } else {
+      expect(screen.getByRole('link', { name: 'Repositories' })).toHaveAttribute('href', '/repositories');
+    }
+    expect(screen.getByRole('list', { name: 'Activity' })).toHaveTextContent('Repository required');
+    expect(screen.queryByText('start propr loop in foreground')).not.toBeInTheDocument();
+    expect(screen.queryByText('Recent activity', { exact: true })).not.toBeInTheDocument();
+    expect(container.querySelector('time')).toBeNull();
+  });
+
+  it('does not infer repository access from a disabled agent’s checklist', () => {
+    render(<DotSetupGuide health={{
+      agentId: 'dot', status: 'disabled', dotSetupChecks: oauthOnly.dotSetupChecks,
+      dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
+    }} />);
+    fireEvent.click(screen.getByText('Dot worker setup'));
+    expect(screen.getByText('Setup unverified')).toBeVisible();
+    expect(screen.getByRole('list', { name: 'Setup requirements' })).toHaveTextContent(/Repository access.*Unverified/);
+    expect(screen.queryByText('start propr loop in foreground')).not.toBeInTheDocument();
   });
 
   it('copies just the endpoint and announces success or a manual fallback without losing focus', async () => {

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import { DotSetupGuide } from './DotSetupGuide';
 import { DotStatusRefresh } from './DotStatusRefresh';
 
@@ -17,6 +18,20 @@ describe('DotSetupGuide', () => {
     const activity = screen.getByRole('list', { name: 'Activity' });
     expect(within(activity).getByText('No recent activity')).toBeVisible();
     expect(screen.queryByText('Connected')).not.toBeInTheDocument();
+  });
+
+  it('does not ask a registered legacy worker without a covered repository to register again', () => {
+    render(<MemoryRouter><DotSetupGuide health={{
+      agentId: 'dot', status: 'error', dotSetupStatus: 'repository_not_configured',
+      dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
+    }} /></MemoryRouter>);
+    fireEvent.click(screen.getByText('Dot worker setup'));
+    const [, registration, repository] = within(screen.getByRole('list', { name: 'Setup requirements' })).getAllByRole('listitem');
+    expect(within(registration).getByText('Verified')).toBeVisible();
+    expect(within(repository).getByText(/covered by this worker’s registration/)).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Repositories' })).toHaveAttribute('href', '/repositories');
+    expect(screen.getByText('Repository required')).toBeVisible();
+    expect(screen.queryByText(/start the external worker loop/)).not.toBeInTheDocument();
   });
 
   it('treats a legacy configured response as registration only, not verified polling', () => {

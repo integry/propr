@@ -22,7 +22,7 @@ function DotCardHealth({ agent, health, onLogin, onRecheck, readOnly }: CardHeal
   return (
     <>
       <div className="mt-2 min-w-0 space-y-1">
-        <DotSetupGuide health={health} />
+        <DotSetupGuide health={health} readOnly={readOnly} />
         {!readOnly && <DotPendingWork health={health} />}
         <DotStatusRefresh checking={health?.status === 'checking'} onRefresh={onRecheck} readOnly={readOnly} includesPendingWork={!readOnly} />
       </div>

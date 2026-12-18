@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { Check, ChevronDown, CircleHelp, Minus } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
 import { formatDateTime, formatRelativeTime, parseDate } from '../../utils/dateFormat';
 import { DotWorkerEndpointCopy } from './DotWorkerEndpointCopy';
@@ -74,14 +75,35 @@ function oauthActivity(setup: AgentHealthResult['dotWorkerSetup'], lastCheck: Da
   };
 }
 
-function legacyDisplay(health?: AgentHealthState) {
+function missingRepository({ legacy, readOnly }: { legacy: boolean; readOnly: boolean }): SetupCheck {
+  const scope = legacy ? ' covered by this worker’s registration' : '';
+  return {
+    label: 'Repository access', state: 'not_configured', status: 'Needs repository',
+    help: readOnly ? `Ask an administrator to enable a monitored repository${scope}.`
+      : <>Enable a monitored repository{scope} in <Link to="/repositories"
+        className="rounded font-medium text-primary-700 underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600">Repositories</Link>.</>,
+  };
+}
+
+function blockedActivity(label: string): SetupCheck {
+  return { label, state: 'not_configured', status: 'Repository required' };
+}
+
+function legacyDisplay(health: AgentHealthState | undefined, { repoBlocked, readOnly, usingLegacyRegistration }: {
+  repoBlocked: boolean; readOnly: boolean; usingLegacyRegistration: boolean;
+}) {
   const { mcpHttps, workerRegistration, workerPolling } = legacySetupChecks(health);
   const steps: SetupCheck[] = [
     { label: 'HTTPS MCP endpoint', state: mcpHttps,
       help: mcpHttps !== 'verified' ? 'Enable this instance’s MCP endpoint over HTTPS.' : undefined },
-    { label: 'Worker registration', state: workerRegistration,
-      help: workerRegistration === 'not_configured' ? 'Register a worker for an enabled, monitored repository.' : undefined },
+    // A legacy registration exists even if none of its repositories are enabled.
+    { label: 'Worker registration', state: repoBlocked && usingLegacyRegistration ? 'verified' : workerRegistration,
+      help: !repoBlocked && workerRegistration === 'not_configured' ? 'Register a worker for an enabled, monitored repository.' : undefined },
   ];
+  if (repoBlocked) {
+    return { steps: [...steps, missingRepository({ legacy: usingLegacyRegistration, readOnly })],
+      activity: blockedActivity('Client polling'), lastCheck: null };
+  }
   const activity: SetupCheck = {
     label: 'Client polling', state: workerPolling, status: workerPolling === 'verified' ? 'Recent activity' : undefined,
     help: workerPolling !== 'verified' ? <>Use this instance’s <code>/api/mcp</code> endpoint and start the external worker loop.</> : 'Registration does not confirm a live connection.',
@@ -89,17 +111,35 @@ function legacyDisplay(health?: AgentHealthState) {
   return { steps, activity, lastCheck: null };
 }
 
-function displayChecks(health?: AgentHealthState) {
-  const setup = health && 'agentId' in health ? health.dotWorkerSetup : undefined;
+function displayChecks(health: AgentHealthState | undefined, readOnly: boolean) {
+  const result = health && 'agentId' in health ? health : undefined;
+  const setup = result?.dotWorkerSetup;
+  const repoBlocked = result?.dotSetupStatus === 'repository_not_configured';
   const endpoint = trustedDotWorkerEndpoint(setup?.endpointUrl);
-  if (!endpoint) return legacyDisplay(health);
-  const lastCheck = setup?.oauthAuthorization === 'authorized' ? parseDate(setup.lastOAuthPollAt) : null;
+  const authorized = setup?.oauthAuthorization === 'authorized';
+  if (!endpoint) return legacyDisplay(health, { repoBlocked, readOnly, usingLegacyRegistration: !authorized });
   const steps: SetupCheck[] = [
     { label: 'Dot worker endpoint', state: 'verified', status: 'Configured',
       help: 'Add this URL as a separate MCP connection in your client.',
       control: <DotWorkerEndpointCopy endpoint={endpoint} /> },
     authorizationCheck(setup),
   ];
+  if (repoBlocked) {
+    return { steps: [...steps, missingRepository({ legacy: !authorized, readOnly })],
+      activity: blockedActivity('Worker activity'), lastCheck: null };
+  }
+  const lastCheck = authorized ? parseDate(setup.lastOAuthPollAt) : null;
+  // The aggregate may be "configured" solely because a legacy worker is eligible.
+  // Only current OAuth evidence or an aggregate without verified legacy registration
+  // can confirm coverage for the OAuth connection.
+  const legacyRegistration = result?.dotSetupChecks?.workerRegistration;
+  const oauthCovered = result?.dotSetupStatus === 'configured'
+    && (legacyRegistration === 'not_configured' || legacyRegistration === 'unknown'
+      || setup?.oauthPolling === 'recent' || Boolean(lastCheck));
+  if (authorized && !oauthCovered) {
+    steps.push({ label: 'Repository access', state: 'unknown' });
+    return { steps, activity: { label: 'Worker activity', state: 'unknown' } satisfies SetupCheck, lastCheck: null };
+  }
   return { steps, activity: oauthActivity(setup, lastCheck), lastCheck };
 }
 
@@ -137,8 +177,8 @@ function LastWorkCheck({ value }: { value: Date }) {
   );
 }
 
-export function DotSetupGuide({ health }: { health?: AgentHealthState }) {
-  const { steps, activity, lastCheck } = displayChecks(health);
+export function DotSetupGuide({ health, readOnly = false }: { health?: AgentHealthState; readOnly?: boolean }) {
+  const { steps, activity, lastCheck } = displayChecks(health, readOnly);
   const checking = health?.status === 'checking';
   return (
     <details className="group min-w-0 rounded-md border border-slate-200 bg-slate-50/60 px-3 text-xs text-slate-700">
