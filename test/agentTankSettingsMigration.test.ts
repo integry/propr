@@ -30,12 +30,16 @@ await mock.module('../packages/core/src/config/configStore.js', {
     namedExports: {
         getConfig: readStoredConfig,
         getConfigStrict: readStoredConfig,
-        getConfigWithClient: readStoredConfig,
         saveConfig: async (key: string, value: unknown): Promise<void> => {
             storedKey = key;
             storedConfig = value;
         },
     },
+});
+
+// Agent Tank settings do not need to discover registered Dot workers or start their runtime graph.
+await mock.module('../packages/core/src/agents/dot/dotOAuthRegistration.js', {
+    namedExports: { hasActiveDotOAuthRegistration: async () => false },
 });
 
 const {
