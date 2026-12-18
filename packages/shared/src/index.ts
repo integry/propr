@@ -740,7 +740,7 @@ export * from './ultrafixRoles.js';
 export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';
 
 export {
-    DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES,
+    DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES,
     type DotPlanFile, type DotPlanOutputPayload,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
     type DotMergeFile, type DotMergeOutputPayload,

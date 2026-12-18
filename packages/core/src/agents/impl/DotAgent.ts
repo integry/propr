@@ -127,7 +127,7 @@ function dotAnalysisResult(run: DotAgentWorkState, modelUsed: string, executionT
     const result = run.result!;
     const success = result.status === 'succeeded';
     return {
-        response: result.summary, success, modelUsed, executionTimeMs,
+        response: (run.planRefinement && result.planRefinementResult) || result.summary, success, modelUsed, executionTimeMs,
         ...(review && success && { dotReviewExecution: result.reviewExecution ?? {} }),
         ...(!success && { error: 'The Dot worker reported that it could not complete this analysis.' }),
     };
@@ -309,6 +309,7 @@ export class DotAgent implements Agent {
                 prompt: options.context ? `${options.context}\n\n${prompt}` : prompt, taskId: options.taskId,
                 issueNumber: options.taskNumber && options.taskNumber > 0 ? options.taskNumber : undefined,
                 prNumber: options.prNumber, responseFormat: scheduledReview ? 'text' : options.responseFormat,
+                ...(options.executionType === 'plan-refinement' && options.taskId && { planRefinement: true }),
                 baseSha,
             }, model, stop, { timeout: options.timeoutMs, scheduledReview, reviewOwner: scheduledReview ? reviewAdmissionOwner(options.dotReviewOwner) : undefined });
             await stop.check();

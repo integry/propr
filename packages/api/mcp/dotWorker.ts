@@ -5,7 +5,7 @@ import { DotAgentQueue, loadMonitoredReposRaw, readDotWorkerConfig } from '@prop
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import {
-  DOT_REVIEW_CLAIM_WINDOW_MS, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
+  DOT_REVIEW_CLAIM_WINDOW_MS, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
   DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN,
 } from '@propr/shared';
 import { z } from 'zod';
@@ -24,6 +24,8 @@ const result = z.object({
   status: z.enum(['succeeded', 'failed']),
   summary: z.string().min(1).max(16 * 1024),
   patch: z.string().max(128 * 1024).optional(),
+  planRefinementResult: z.string().min(1).max(DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES).optional()
+    .describe('Raw refinement JSON text only for a successful analyze assignment marked planRefinement: true. Keep the summary short and do not repeat the JSON there.'),
   reviewExecution: z.object({
     actualModel: z.string().max(DOT_REVIEW_MODEL_ID_MAX_LENGTH).regex(DOT_REVIEW_MODEL_ID_PATTERN).optional()
       .describe('Exact actual primary model ID, only when directly known from this run.'),
@@ -130,7 +132,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     accepted: await queue.progress(repo, holder, id, lease, report),
   })));
   server.registerTool('complete_dot_work', {
-    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. ProPR validates and owns Git publication. Never put credentials in the result.',
+    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. For a successful planRefinement assignment, put the raw refinement JSON in planRefinementResult and leave summary short. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. ProPR validates and owns Git publication. Never put credentials in the result.',
     inputSchema: z.object({ ...leaseFields, result }).strict(),
   }, ({ repository: repo, id, lease, result: outcome }) => invoke(repo, async queue => ({
     accepted: await queue.complete(repo, holder, id, lease, outcome),

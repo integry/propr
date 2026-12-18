@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
-    DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, type DotPlanOutputPayload,
+    DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES, type DotPlanOutputPayload,
     normalizeDotSubagentDefaults, DOT_REVIEW_CLAIM_WINDOW_MS, type DotSubagentDefaults,
     readDotReviewExecution, type DotReviewExecution,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES, type DotMergeOutputPayload,
@@ -31,6 +31,8 @@ export interface DotAgentWork {
     issueNumber?: number;
     prNumber?: number;
     responseFormat?: 'text' | 'json';
+    /** Server-authored refinement whose private JSON can travel outside the summary. */
+    planRefinement?: true;
     prompt: string;
     model: string;
     dotSubagentDefaults?: DotSubagentDefaults;
@@ -61,6 +63,7 @@ export interface DotAgentResult {
     summary: string;
     patch?: string;
     planResult?: DotPlanOutputPayload;
+    planRefinementResult?: string;
     mergeResult?: DotMergeOutputPayload;
     reviewExecution?: DotReviewExecution;
 }
@@ -79,6 +82,7 @@ interface WorkRow {
     issue_number: number | null;
     pr_number: number | null;
     response_format: DotAgentWork['responseFormat'] | null;
+    plan_refinement?: number | null;
     work_digest: string;
     prompt: string;
     model: string;
@@ -142,6 +146,10 @@ function checkWork(work: DotAgentWorkSubmission): string {
         (work.baseSha !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(work.baseSha))) {
         throw new TypeError('Invalid Dot work request');
     }
+    if (work.planRefinement !== undefined && (work.planRefinement !== true || work.kind !== 'analyze' ||
+        !work.taskId || work.issueNumber || work.prNumber || work.baseSha || work.reviewResultTimeoutMs !== undefined)) {
+        throw new TypeError('Invalid Dot plan refinement assignment');
+    }
     checkWorkTiming(work);
     checkPlanWork(work);
     checkMergeWork(work);
@@ -156,6 +164,10 @@ function checkWorkTiming(work: DotAgentWorkSubmission): void {
         || (work.reviewOwner !== undefined && (!/^[a-f0-9]{64}$/.test(work.reviewOwner.key) || typeof work.reviewOwner.assertCurrent !== 'function'))) {
         throw new TypeError('Invalid scheduled Dot PR review');
     }
+}
+
+function refinementColumns(planRefinement?: true): { plan_refinement?: 1 } {
+    return planRefinement ? { plan_refinement: 1 } : {};
 }
 
 function identityTiming(work: DotAgentWorkSubmission) {
@@ -213,6 +225,16 @@ function checkReviewExecution(result: DotAgentResult): DotReviewExecution | unde
     return reviewExecution;
 }
 
+function checkPlanRefinementResult(result: DotAgentResult): string | undefined {
+    if (result.planRefinementResult === undefined) return;
+    if (result.status !== 'succeeded' || result.patch !== undefined || result.planResult !== undefined ||
+        result.mergeResult !== undefined || result.reviewExecution !== undefined) {
+        throw new TypeError('Invalid Dot plan refinement result envelope');
+    }
+    checkText(result.planRefinementResult, 'plan refinement result', DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES);
+    return result.planRefinementResult;
+}
+
 function checkResult(result: DotAgentResult): DotAgentResult {
     if (result.status !== 'succeeded' && result.status !== 'failed') throw new TypeError('Invalid Dot work outcome');
     checkText(result.summary, 'summary', 16 * 1024);
@@ -231,7 +253,9 @@ function checkResult(result: DotAgentResult): DotAgentResult {
         throw new TypeError('Invalid Dot merge result envelope');
     }
     const reviewExecution = checkReviewExecution(result);
+    const planRefinementResult = checkPlanRefinementResult(result);
     return {
+        ...(planRefinementResult !== undefined && { planRefinementResult }),
         ...(reviewExecution && { reviewExecution }),
         status: result.status, summary: result.summary, ...(result.patch !== undefined ? { patch: result.patch } : {}),
         ...(mergeResult !== undefined ? { mergeResult: { snapshotId: mergeResult.snapshotId, files: mergeResult.files.map(({ path, text }) => ({ path, text })) } } : {}),
@@ -256,6 +280,7 @@ function toWork(row: WorkRow): DotAgentWork {
         ...(row.issue_number != null ? { issueNumber: row.issue_number } : {}),
         ...(row.pr_number != null ? { prNumber: row.pr_number } : {}),
         ...(row.response_format != null ? { responseFormat: row.response_format } : {}),
+        ...(row.plan_refinement === 1 && { planRefinement: true }),
         prompt: row.prompt, model: row.model, expiresAt: row.work_expires_at,
     };
 }
@@ -282,6 +307,7 @@ export class DotAgentQueue {
             task_id: work.taskId ?? null, issue_number: work.issueNumber ?? null,
             pr_number: work.prNumber ?? null, response_format: work.responseFormat ?? null,
             prompt: work.prompt, model: work.model,
+            ...refinementColumns(work.planRefinement),
         };
         const planWorkspace = work.planWorkspace;
         // Keep v1 idempotency digests unchanged when there is no plan payload.
@@ -386,9 +412,11 @@ export class DotAgentQueue {
     async complete(repository: string, holder: string, id: string, lease: string, result: DotAgentResult): Promise<boolean> {
         const outcome = checkResult(result);
         if (outcome.reviewExecution && !await this.supportsScheduledReviews()) return false;
+        if (outcome.planRefinementResult !== undefined && !(await this.db(TABLE).columnInfo()).plan_refinement) return false;
         const now = this.now();
         const query = this.fenced(repository, holder, { id, lease }, now);
         if (outcome.reviewExecution) query.where('kind', 'analyze').whereNotNull('review_result_timeout_ms');
+        if (outcome.planRefinementResult !== undefined) query.where({ kind: 'analyze', plan_refinement: 1 });
         if (outcome.patch !== undefined) query.where('kind', 'execute').whereNotNull('base_sha');
         if (outcome.planResult) {
             query.where('kind', 'plan').whereRaw("json_extract(plan_workspace_json, '$.inputDigest') = ?", [outcome.planResult.inputDigest]);

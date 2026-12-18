@@ -5,6 +5,9 @@ export const DOT_AGENT_PROMPT_MAX_BYTES = 96 * 1024;
 export const DOT_AGENT_PLAN_MAX_BYTES = 256 * 1024;
 export const DOT_AGENT_PLAN_MAX_FILES = 200;
 
+/** Max JSON-encoded refinement result text, separate from the shorter public summary. */
+export const DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES = 96 * 1024;
+
 export interface DotPlanFile {
     readonly path: string;
     readonly text: string;
