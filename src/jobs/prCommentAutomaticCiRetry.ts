@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import type { Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 import * as core from '@propr/core';
-import type { AutomaticCiCooldownJob, AutomaticCiEvidenceClient, AutomaticCiSpoolScope, CommentJobData, UnprocessedComment } from '@propr/core';
+import type { AutomaticCiCooldownJob, AutomaticCiEvidenceClient, AutomaticCiSpoolScope, CommentJobData, UnprocessedComment, WorkerStateManager } from '@propr/core';
 import type { AutomaticCiHeadPin, AutomaticCiWakeProof } from '../../packages/core/src/queue/automaticCiCooldownWake.js';
 import type { AutomaticCiSpoolSchedule } from '../../packages/core/src/webhook/automaticCiCooldownSpool.js';
+import { compatibleAutomaticCiRoute } from '../../packages/core/src/webhook/automaticCiCooldownPolicy.js';
 
 const FALLBACK_DELAY_MS = 30_000;
 const MIN_COOLDOWN_MS = 60_000;
@@ -112,6 +113,40 @@ export function usageLimitRetryBaseJobId(data: CommentJobData, repository: { rep
     return `pr-comments-batch-${repository.repoOwner}-${repository.repoName}-${repository.pullRequestNumber}-${llm}-${branch}-ratelimit-retry`;
 }
 
+type StopState = Pick<WorkerStateManager, 'getTaskState' | 'createTaskStateIfAbsent' | 'markTaskCancelled'>;
+
+function sameRetryTask(state: Awaited<ReturnType<StopState['getTaskState']>>, id: string, data: CommentJobData): boolean {
+    return state?.taskId === id && state.correlationId === data.correlationId && state.issueRef.number === data.pullRequestNumber
+        && state.issueRef.repoOwner === data.repoOwner && state.issueRef.repoName === data.repoName;
+}
+
+/** An active BullMQ job might not be removable; record a worker-visible Stop for that same identity. */
+export async function withdrawStoppedAutomaticCiRetry(source: Job<CommentJobData>, retryId: string, stateManager: StopState): Promise<void> {
+    const { data } = source;
+    if (!source.id || source.id === retryId) throw new Error('Cannot identify the stopped automatic CI retry');
+    const retry = await core.issueQueue.getJob(retryId).catch(() => undefined);
+    const retryData = retry?.data as CommentJobData | undefined;
+    if (retry && (retry.id !== retryId || retry.name !== source.name || !retryData
+        || retryData.correlationId !== data.correlationId || !compatibleAutomaticCiRoute(retryData, data))) throw new Error('Stopped automatic CI retry did not match the queued owner');
+    if (retry) {
+        try { await retry.remove(); return; } catch { /* The active worker must observe a durable withdrawal instead. */ }
+    }
+    const stopped = await stateManager.getTaskState(source.id);
+    if (stopped?.state !== core.TaskStates.CANCELLED || !sameRetryTask(stopped, source.id, data)) {
+        throw new Error('Could not verify the stopped automatic CI source task');
+    }
+    const { repoOwner, repoName, pullRequestNumber, correlationId } = data;
+    const saved = await stateManager.createTaskStateIfAbsent(retryId, { repoOwner, repoName, number: pullRequestNumber,
+        pullRequestNumber, type: 'pr-comment' }, correlationId, retryId);
+    if (!sameRetryTask(saved, retryId, data)) throw new Error('Stopped automatic CI retry did not match its saved task');
+    const result = await stateManager.markTaskCancelled(retryId, 'system', {
+        terminalReason: stopped.terminalReason, reason: 'Retry withdrawn because the originating task was stopped', withdrawnQueuedRetry: true,
+    });
+    if (result.state !== core.TaskStates.CANCELLED || !sameRetryTask(result, retryId, data)) {
+        throw new Error('Could not durably withdraw the stopped automatic CI retry');
+    }
+}
+
 /** Preserve the existing Stop and ownership checkpoint before exposing new intake. */
 export async function settleAutomaticCiRetryActivation(options: {
     isStopped: () => Promise<boolean>;
@@ -125,10 +160,13 @@ export async function settleAutomaticCiRetryActivation(options: {
     }
     await options.confirmHandoff?.();
     if (options.register) {
-        try {
-            if (await options.isStopped()) return false;
-            await options.register();
-        } catch { /* The ordinary durable retry is unaffected by overlay availability. */ }
+        const stopped = await options.isStopped().catch(() => undefined);
+        if (stopped === undefined) return true; // An inconclusive read must not open new intake.
+        if (stopped) {
+            await options.remove();
+            return false;
+        }
+        try { await options.register(); } catch { /* Overlay availability cannot displace the ordinary durable retry. */ }
     }
     return true;
 }

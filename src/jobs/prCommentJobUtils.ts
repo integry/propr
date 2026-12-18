@@ -24,7 +24,7 @@ import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
 import { schedulePRCommentUsageLimitRetry } from './prCommentUsageLimitRecovery.js';
-import { automaticCiCooldownSchedulingEnabled, settleAutomaticCiRetryActivation, usageLimitRetryBaseJobId, verifyOriginalAutomaticCiHead, type OfferAutomaticCiRegistration } from './prCommentAutomaticCiRetry.js';
+import { automaticCiCooldownSchedulingEnabled, settleAutomaticCiRetryActivation, usageLimitRetryBaseJobId, verifyOriginalAutomaticCiHead, withdrawStoppedAutomaticCiRetry, type OfferAutomaticCiRegistration } from './prCommentAutomaticCiRetry.js';
 import { automaticRetryFailureMetadata } from './prCommentAutomaticRetry.js';
 import { normalFailureHandoffMarkers } from './followupHandoffMarker.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
@@ -277,7 +277,7 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
         offerRegistration: (activate: Parameters<OfferAutomaticCiRegistration>[0]) => { register = activate; } } : delayMs;
     const durableRetryJobId = await schedulePRCommentUsageLimitRetry(job, retryComments, requeueJobId, timing);
     if (!await settleAutomaticCiRetryActivation({ isStopped: async () => (await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED,
-        remove: async () => { await (await issueQueue.getJob(durableRetryJobId))?.remove(); },
+        remove: async () => { if (register) await withdrawStoppedAutomaticCiRetry(job, durableRetryJobId, options.stateManager); else await (await issueQueue.getJob(durableRetryJobId))?.remove(); },
         confirmHandoff: options.checkpointUsageLimitRetry && (() => options.checkpointUsageLimitRetry!('scheduled')), register,
     })) return;
     if (octokit) {

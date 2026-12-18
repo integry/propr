@@ -6,7 +6,7 @@ import * as wakeHelpers from '../packages/core/src/queue/automaticCiCooldownWake
 import { resolveAutomaticCiHead } from '../packages/core/src/webhook/automaticCiFollowupEvidence.js';
 import type { AutomaticCiSpoolSchedule, AutomaticCiSpoolScope } from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
 
-type Queued = { id: string; name: string; data: CommentJobData; getState: () => Promise<'delayed'> };
+type Queued = { id: string; name: string; data: CommentJobData; getState: () => Promise<'delayed'>; remove: () => Promise<void> };
 const jobs = new Map<string, Queued>();
 const scores = new Map<string, string>();
 const order: string[] = [];
@@ -22,7 +22,8 @@ const queue = {
     add: async (name: string, data: CommentJobData, {jobId, delay}: {jobId: string; delay: number}) => {
         order.push(data.automaticCiCooldown?.role ?? 'ordinary');
         if (jobs.has(jobId)) return { ...jobs.get(jobId)!, data }; // BullMQ may reflect attempted data.
-        const job = { id: jobId, name, data: structuredClone(data), getState: async () => 'delayed' as const };
+        const job = { id: jobId, name, data: structuredClone(data), getState: async () => 'delayed' as const,
+            remove: async () => { jobs.delete(jobId); scores.delete(jobId); } };
         jobs.set(jobId, job);
         if (!hideFallback || data.automaticCiCooldown?.role !== 'fallback') scores.set(jobId, String((Date.now() + delay) * 4096 + 7));
         return job;
@@ -34,7 +35,7 @@ const name = 'processPullRequestComment';
 const headSha = 'b'.repeat(40);
 
 await mock.module('@propr/core', { namedExports: {
-    ...wakeHelpers, resolveAutomaticCiHead, issueQueue: queue, getIssueQueue: async () => queue, AutomaticCiCooldownSpool: class {},
+    ...wakeHelpers, resolveAutomaticCiHead, TaskStates: { CANCELLED: 'cancelled' }, issueQueue: queue, getIssueQueue: async () => queue, AutomaticCiCooldownSpool: class {},
     publishAutomaticCiCooldownIngress: async (_r: unknown, _s: unknown, scope: AutomaticCiSpoolScope,
         schedule: AutomaticCiSpoolSchedule, proof: wakeHelpers.AutomaticCiWakeProof, headSha: string) => {
         if (publishFailure) throw new Error('injected Redis loss');
@@ -157,7 +158,13 @@ test('a failed ownership checkpoint or source Stop cannot publish an already pre
     assert.equal(await settleAutomaticCiRetryActivation({ isStopped: async () => stopped, remove, register,
         confirmHandoff: async () => { stopped = true; seen.push('checkpoint'); },
     }), false);
-    assert.deepEqual(seen, ['checkpoint']);
+    assert.deepEqual(seen, ['checkpoint', 'remove-original']);
+
+    stopped = false; seen.length = 0;
+    await assert.rejects(() => settleAutomaticCiRetryActivation({ isStopped: async () => stopped, register,
+        confirmHandoff: async () => { stopped = true; }, remove: async () => { throw Error('Stop proof could not persist'); },
+    }), /Stop proof could not persist/);
+    assert.deepEqual(seen, []);
 });
 
 test('absence or inconsistency of an authenticated head does not create even a provisional fallback', async () => {
@@ -214,4 +221,43 @@ test('a different or unknown effective model leaves the existing retry untouched
     assert.deepEqual(order, ['ordinary', 'ordinary']);
     assert.equal(probes, 0);
     assert.deepEqual(publications, []);
+});
+
+
+test('locked or missing staged retry needs exact durable withdrawal after a confirmed Stop', async () => {
+    process.env[featureFlag] = '1';
+    const { withdrawStoppedAutomaticCiRetry } = await import('../src/jobs/prCommentAutomaticCiRetry.js');
+    const { id } = await schedule();
+    const primary = jobs.get(id)!;
+    const { correlationId } = primary.data;
+    const source = { name, id: 'source', data: primary.data } as Job<CommentJobData>;
+    const issueRef = { number: route.pullRequestNumber, repoOwner: route.repoOwner, repoName: route.repoName };
+    const writes: string[] = [];
+    let sourceStopped = true;
+    let validCancellation = true;
+    const states = {
+        getTaskState: async (taskId: string) => ({ taskId, correlationId, issueRef, state: sourceStopped ? 'cancelled' : 'processing', terminalReason: 'cancelled_by_user' }),
+        createTaskStateIfAbsent: async (taskId: string, ref: typeof issueRef, correlation: string, jobId: string) => {
+            assert.equal(taskId, id); assert.equal(jobId, id); assert.equal(correlation, correlationId); assert.equal(ref.number, issueRef.number);
+            writes.push('create-exact');
+            return { taskId, correlationId, issueRef, state: 'pending' };
+        },
+        markTaskCancelled: async (taskId: string, _by: string, metadata: { terminalReason: string; withdrawnQueuedRetry: boolean }) => {
+            assert.equal(taskId, id); assert.equal(metadata.terminalReason, 'cancelled_by_user'); assert.equal(metadata.withdrawnQueuedRetry, true);
+            writes.push('withdraw-exact');
+            return { taskId, correlationId, issueRef, state: validCancellation ? 'cancelled' : 'processing' };
+        },
+    } as never;
+    primary.remove = async () => { throw Error('worker has promoted the job'); };
+    await withdrawStoppedAutomaticCiRetry(source, id, states);
+    assert.deepEqual(writes.splice(0), ['create-exact', 'withdraw-exact']);
+    jobs.delete(id);
+    await withdrawStoppedAutomaticCiRetry(source, id, states);
+    assert.deepEqual(writes.splice(0), ['create-exact', 'withdraw-exact']);
+    validCancellation = false;
+    await assert.rejects(() => withdrawStoppedAutomaticCiRetry(source, id, states), /Could not durably withdraw/);
+    writes.length = 0;
+    sourceStopped = false;
+    await assert.rejects(() => withdrawStoppedAutomaticCiRetry(source, id, states), /Could not verify the stopped/);
+    assert.deepEqual(writes, []);
 });
