@@ -230,20 +230,23 @@ ProPR stages the accepted screenshot as transient visual evidence after applying
 
 ## Automation and Playground eligibility
 
-Dot does not accept ProPR Automation runs, including **Dry Run** with no
-repository read or ProPR MCP tools selected. ProPR can restrict what its MCP
-connection returns, but it cannot use that connection to turn off tools or
-other connectors in the external Dot host. Dry Run prevents the ProPR acting
-phase; it does not make the worker tool-free. Use a managed coding agent or a
-routing pool without Dot.
+Dot is an external worker. It can use the tools and connectors already
+available in its connected host, which can be useful for planning or other work
+that needs context outside ProPR. ProPR scopes its own MCP access and validates
+the submitted result; it does not switch off the host's other tools.
 
-A future text-only integration would need a host that enforces no tool or
-connector access, a separate assignment path that ordinary Dot polling cannot
-claim, and current authorization before assigning or accepting a result. A
-first Dry Run should receive only the saved prompt, with no repository
-contents, attachments, prior reports, or event data. It should accept only a
-bounded text report, discard it if the run was cancelled, and never enter an
-acting or approval phase. Preview and Auto would need their own controls.
+ProPR Automation runs currently use a managed runtime, including **Dry Run**.
+Dry Run does not enter the acting phase, and the managed runtime enforces the
+run's tool permissions. Use a managed coding agent or a routing pool without
+Dot for that mode.
+
+A Dot dry run could instead work like planning: the worker gathers context and
+returns a bounded report for ProPR to show, without an acting phase or automatic
+publication. A future host-backed mode should make its use of host tools explicit
+before starting. Report-only in ProPR would not mean that other host tools are
+disabled or that they cannot have side effects. ProPR would still need to verify
+authorization, keep the result separate from acting runs, and discard results
+after cancellation. This mode is not available today.
 
 Playground sends repository-free prompts, so it cannot run a Dot model or a
 pool that may select Dot. Use a ProPR task with an assigned repository instead.
