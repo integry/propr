@@ -102,7 +102,7 @@ export type { PlanIssueDefaultSelection } from './config/planIssueDefaultSelecti
 export { getPlanIssueDefaultSelection } from './config/planIssueDefaultSelection.js';
 export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection.js';
 export { resolveConfiguredModel } from './config/configuredModel.js';
-export { revalidateManualDotMergeRoute, type ManualDotMergeRoute, type ManualDotMergeSelection } from './config/manualDotMergeRoute.js';
+export { resolveManualDotMergeRoute, revalidateManualDotMergeRoute, type ManualDotMergeRoute, type ManualDotMergeSelection } from './config/manualDotMergeRoute.js';
 export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
 export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, GROK_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
