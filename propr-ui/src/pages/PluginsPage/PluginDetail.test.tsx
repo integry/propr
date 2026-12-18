@@ -225,6 +225,26 @@ describe('Plugin detail', () => {
     expect(within(step('Install')).getByRole('button', { name: 'Install' })).toBeInTheDocument();
   });
 
+  it('requires fresh secret consent and a new confirmation after uninstalling and reinstalling in place', async () => {
+    await open(examplePlugin());
+    const install = () => within(step('Install')).getByRole('button', { name: 'Install' });
+    const checkbox = () => within(step('Install')).getByRole('checkbox', { name: /propr-fixture-mcp@1\.0\.0 receives/ });
+    fireEvent.click(checkbox());
+    vi.mocked(installPlugin).mockResolvedValue({ plugin: exampleAt('installed') });
+    await act(async () => { fireEvent.click(install()); });
+    fireEvent.click(screen.getByRole('button', { name: 'Uninstall…' }));
+    vi.mocked(uninstallPlugin).mockResolvedValue({ plugin: examplePlugin() });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Uninstall Example pack' })); });
+
+    expect(checkbox()).not.toBeChecked();
+    expect(install()).toBeDisabled();
+    fireEvent.click(checkbox());
+    await act(async () => { fireEvent.click(install()); });
+    expect(screen.queryByTestId('plugin-uninstall-confirm')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Uninstall…' })).toBeVisible();
+    expect(uninstallPlugin).toHaveBeenCalledTimes(1);
+  });
+
   it('shows the error when an action is refused and when the plugin cannot be read', async () => {
     await open(exampleAt('connected'));
     vi.mocked(setPluginEnabled).mockRejectedValue(new PluginApiError(409, 'The plugin cannot be enabled: Required setting Verbosity (verbosity) is missing'));
