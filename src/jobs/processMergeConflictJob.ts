@@ -393,7 +393,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
                 expectedTargetBaseSha: verifiedTargetBaseSha(head.prData.base, baseBranch, `${repoOwner}/${repoName}`),
                 ...(manualDot && { manualDot: {
                     selection: manualDot.selection,
-                    verifyBeforePush: async () => { await manualDot.verify(); },
+                    verifyRoute: async () => { await manualDot.verify(); },
                 } }),
                 onMerged: async ({ conflictedFiles, baseCommit }, dot) => {
                     if (conflictedFiles.length === 0 && !prInfo) return;

@@ -1,9 +1,14 @@
 import { ALL_MODELS, DOT_MODEL_ID, MODEL_INFO_MAP, buildAgentModelLlmLabel } from '@propr/shared';
-import type { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentConfig } from '../agents/types.js';
 import type { LlmLabelResolution } from './modelAliases.js';
 
 const modelInfo = MODEL_INFO_MAP[DOT_MODEL_ID];
+
+/** Resolve against either a registry or a caller's strict configuration snapshot. */
+type DotLabelRegistry = {
+    getAllAgents(): Array<{ config: AgentConfig }>;
+    getAllConfigs(): Promise<AgentConfig[]>;
+};
 
 function aliasOwner(configs: AgentConfig[], lower: string, pin: RegExpExecArray | null): AgentConfig | undefined {
     return configs.filter(({ alias }) => {
@@ -23,7 +28,7 @@ function selectedModel(config?: AgentConfig): LlmLabelResolution | null {
 }
 
 async function persistedDotOwner(
-    registry: AgentRegistry, lower: string, pin: RegExpExecArray | null, owner?: AgentConfig,
+    registry: DotLabelRegistry, lower: string, pin: RegExpExecArray | null, owner?: AgentConfig,
 ): Promise<boolean> {
     // The live registry omits disabled and unavailable accounts. Check for an
     // exact persisted alias before a shorter live alias can claim its suffix.
@@ -37,7 +42,7 @@ async function persistedDotOwner(
     return stored.some(config => config.type === 'dot' && generatedLabel(config) === githubLabel);
 }
 
-async function ambiguousGeneratedPin(registry: AgentRegistry, githubLabel: string, match: AgentConfig): Promise<boolean> {
+async function ambiguousGeneratedPin(registry: DotLabelRegistry, githubLabel: string, match: AgentConfig): Promise<boolean> {
     // A long generated pin can truncate two aliases to the same prefix.
     // Count disabled accounts as owners, not only currently selectable ones.
     return (await registry.getAllConfigs()).some(config => config.type === 'dot' && generatedLabel(config) === githubLabel
@@ -45,7 +50,7 @@ async function ambiguousGeneratedPin(registry: AgentRegistry, githubLabel: strin
 }
 
 async function resolveGeneratedPin(
-    registry: AgentRegistry, githubLabel: string, pin: RegExpExecArray | null, eligible: AgentConfig[],
+    registry: DotLabelRegistry, githubLabel: string, pin: RegExpExecArray | null, eligible: AgentConfig[],
 ): Promise<LlmLabelResolution | null | undefined> {
     const generated = eligible.filter(config => generatedLabel(config) === githubLabel);
     if (generated.length > 1) return null;
@@ -70,7 +75,7 @@ function resolveDotAccountLabel(owner: AgentConfig, lower: string, pin: RegExpEx
  * Canonical labels may select another Dot account with the requested model;
  * an alias-specific label may not fall back to another account or provider.
  */
-export async function resolveDotLabel(label: string, registry: AgentRegistry): Promise<LlmLabelResolution | null | undefined> {
+export async function resolveDotLabel(label: string, registry: DotLabelRegistry): Promise<LlmLabelResolution | null | undefined> {
     const lower = label.toLowerCase();
     const githubLabel = `llm-${lower}`;
     const pin = /^([^:/~]+)([:~])(.*)$/.exec(lower);

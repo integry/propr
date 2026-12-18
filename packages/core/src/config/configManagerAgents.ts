@@ -69,12 +69,12 @@ export function getDefaultConfigPath(agentType: AgentConfig['type']): string {
  * Loads agent configurations from the database.
  * Returns an empty array if no agents are configured.
  */
-export async function loadAgents(options?: ConfigReadOptions): Promise<AgentConfig[]> {
+export async function loadAgents(options?: ConfigReadOptions & { requireDotRegistrationRead?: boolean }): Promise<AgentConfig[]> {
     const agents = await getConfig<AgentConfig[]>('agents', [], options);
     logger.info({ agentCount: agents.length }, 'Successfully loaded agents configuration');
     if (agents.some(agent => agent.type === 'dot')) return agents;
     const workers = readDotWorkerConfig();
-    const oauthRegistered = await hasActiveDotOAuthRegistration();
+    const oauthRegistered = await hasActiveDotOAuthRegistration(undefined, { strict: options?.requireDotRegistrationRead });
     if (workers.length === 0 && !oauthRegistered) return agents;
     const repos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
     if (!Array.isArray(repos)) return agents;

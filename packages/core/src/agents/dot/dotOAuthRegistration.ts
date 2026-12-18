@@ -129,7 +129,7 @@ export async function reserveDotOAuthRegistration(
     return { kind: dotOAuthRegistrationKind(config), generation };
 }
 
-export async function hasActiveDotOAuthRegistration(database: Knex = db): Promise<boolean> {
+export async function hasActiveDotOAuthRegistration(database: Knex = db, { strict = false }: { strict?: boolean } = {}): Promise<boolean> {
     if (process.env.MCP_ENABLED === 'false') return false;
     try {
         const check = (async (tx: Knex) => (await activeDotOAuthRegistrationIds(tx)).length > 0);
@@ -138,5 +138,8 @@ export async function hasActiveDotOAuthRegistration(database: Knex = db): Promis
         if (!await database('mcp_records').whereRaw('?? GLOB ?', ['kind', `${DOT_OAUTH_REGISTRATION_KIND}:*`])
             .where('expires_at', '>', Date.now()).first('id')) return false;
         return await database.transaction(check);
-    } catch { return false; }
+    } catch (error) {
+        if (strict) throw error;
+        return false;
+    }
 }

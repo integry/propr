@@ -1,5 +1,6 @@
-import { DOT_MODEL_ID, MODEL_INFO_MAP } from '@propr/shared';
+import { ALL_MODELS, DOT_MODEL_ID, MODEL_INFO_MAP } from '@propr/shared';
 import type { Agent } from '../agents/types.js';
+import { loadAgents, type AgentConfig } from './configManagerAgents.js';
 import { hasValidTriggerLabel } from './configManager.js';
 import { resolveDotLabel } from './dotModelLabelResolution.js';
 
@@ -31,14 +32,35 @@ export async function resolveManualDotMergeRoute(labels: readonly string[]): Pro
         const match = pattern.exec(label);
         return match?.[1] ? [{ label, token: match[1] }] : [];
     });
-    if (tokens.length === 0) return undefined;
+    // Catalog IDs/labels for other providers outrank a conflicting Dot alias
+    // in the shared resolver. Do not make those normal routes depend on Dot's DB read.
+    if (tokens.every(({ token }) => {
+        const lower = token.toLowerCase();
+        return ALL_MODELS.some(model => model.id !== DOT_MODEL_ID
+            && (model.id.toLowerCase() === lower || model.githubLabel.toLowerCase() === `llm-${lower}`));
+    })) return undefined;
 
     const { AgentRegistry } = await import('../agents/AgentRegistry.js');
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 
-    const resolved = await Promise.all(tokens.map(({ token }) => resolveDotLabel(token, registry)));
-    if (resolved.every(selection => selection === undefined)) return undefined;
+    let persisted: AgentConfig[];
+    try {
+        persisted = await loadAgents({ fresh: true, requireDotRegistrationRead: true });
+    } catch {
+        throw new ManualDotMergeRouteError();
+    }
+    // Route and detect ambiguity from persisted state, never the worker's
+    // 30-second read cache or its asynchronously refreshed account objects.
+    const stored = { getAllAgents: () => persisted.map(config => ({ config })), getAllConfigs: async () => persisted };
+    const resolved = await Promise.all(tokens.map(({ token }) => resolveDotLabel(token, stored)));
+    if (resolved.every(selection => selection === undefined)) {
+        // A removed custom alias can still look like a Dot account in this
+        // process. Do not reinterpret it as a request for the local default.
+        const live = { getAllAgents: () => registry.getAllAgents(), getAllConfigs: async () => persisted };
+        if ((await Promise.all(tokens.map(({ token }) => resolveDotLabel(token, live)))).every(selection => selection === undefined)) return undefined;
+        throw new ManualDotMergeRouteError();
+    }
     // Do not guess among multiple model labels, even if one still looks usable.
     // null specifically means an explicit Dot route that must not use the default.
     const selection = resolved[0];
@@ -47,7 +69,7 @@ export async function resolveManualDotMergeRoute(labels: readonly string[]): Pro
     if (!agent?.config.enabled || agent.config.type !== 'dot' || !agent.config.supportedModels.includes(selection.model)) {
         throw new ManualDotMergeRouteError();
     }
-    const enabled = (await registry.getAllConfigs()).filter(config => config.type === 'dot' && config.enabled
+    const enabled = persisted.filter(config => config.type === 'dot' && config.enabled
         && config.supportedModels.includes(selection.model));
     const matching = enabled.filter(config => config.alias.toLowerCase() === selection.agentAlias.toLowerCase());
     if (matching.length !== 1 || matching[0].id !== agent.config.id) throw new ManualDotMergeRouteError();

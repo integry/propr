@@ -654,6 +654,18 @@ describe('processMergeConflictJob', () => {
         assert.equal(mockCapacityChecks.length, 1, 'stale delivery did not take another capacity slot');
     });
 
+    test('manual Dot rechecks the account immediately before sending the prepared snapshot', async () => {
+        const job = createManualDotJob();
+        mockMergeBaseIntoBranch.mock.mockImplementation(async () => {
+            mockDotAgentId = 'replacement-account';
+            return mockMergeResult;
+        });
+        await assert.rejects(processMergeConflictJob(job as never), /selected Dot model changed/);
+        assert.equal(mockDotAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockAgent.executeTask.mock.callCount(), 0);
+        assert.equal(mockPinnedPush.mock.callCount(), 0);
+    });
+
     test('manual Dot rechecks the selected label at the pinned pre-send guard', async () => {
         const job = createManualDotJob();
         // Simulate a relabel while publication prepares authenticated Git, after the agent returned.

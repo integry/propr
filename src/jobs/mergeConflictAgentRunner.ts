@@ -124,6 +124,7 @@ export interface AgentConflictResolverOptions {
     worktreeInfo: WorktreeInfo;
     dotSameRepository?: boolean;
     manualDotSelection?: ManualDotMergeSelection;
+    verifyManualDotRoute?: () => Promise<void>;
     pullRequestNumber: number;
     repoOwner: string;
     repoName: string;
@@ -195,6 +196,7 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
             agentAlias: resolvedAlias, agentType: agent.config.type, model: resolvedModel, pullRequestNumber, conflictedFiles,
         }, 'Executing merge conflict resolution with agent');
 
+        await options.verifyManualDotRoute?.();
         const agentResult = await agent.executeTask({
             worktreePath: resolvedPath,
             issueRef: { number: pullRequestNumber, repoOwner, repoName },
@@ -232,7 +234,7 @@ export async function handleMergeWithAgent(options: {
     /** Where the base branch is fetched from (the base repository for fork heads). */
     mergeOptions: MergeBaseIntoBranchOptions;
     /** A manual Dot command uses its verified account and PR pins, never the instance default. */
-    manualDot?: { selection: ManualDotMergeSelection; verifyBeforePush: () => Promise<void> };
+    manualDot?: { selection: ManualDotMergeSelection; verifyRoute: () => Promise<void> };
     /** Runs after the local merge and before the agent. */
     onMerged?: (context: ConflictResolverContext, dot: boolean) => Promise<void>;
     worktreeInfo: WorktreeInfo;
@@ -257,9 +259,11 @@ export async function handleMergeWithAgent(options: {
         stateManager, taskId, correlationId, correlatedLogger, redisClient } = options;
     const branchName = publication.target.branchName;
 
+    const { selection: manualDotSelection, verifyRoute: verifyManualDotRoute } = options.manualDot ?? {};
     const { resolveConflicts, prepareConflicts, dot, resolvedModel } = await createAgentConflictResolver({
         worktreeInfo, dotSameRepository: publication.isOriginalSameRepository, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
-        githubToken: githubToken.token, expectedTargetBaseSha: options.expectedTargetBaseSha, manualDotSelection: options.manualDot?.selection,
+        githubToken: githubToken.token, expectedTargetBaseSha: options.expectedTargetBaseSha, manualDotSelection,
+        verifyManualDotRoute,
         stateManager, taskId, correlationId, correlatedLogger, redisClient,
     });
 
@@ -292,7 +296,7 @@ export async function handleMergeWithAgent(options: {
         // when this merge introduces workflow commits). Preserve this exact HEAD and adopt
         // it into a ProPR-owned continuation rather than rerunning conflict resolution.
         push: ({ worktreePath, headSha }) => expectedHeadSha
-            ? publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha, options.manualDot?.verifyBeforePush)
+            ? publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha, verifyManualDotRoute)
             : publication.push(worktreePath, undefined, {
                 // Rebasing replays individual commits and can drop the merge commit.
                 rebaseOnNonFastForward: false,
