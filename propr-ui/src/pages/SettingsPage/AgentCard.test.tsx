@@ -5,6 +5,15 @@ import AgentCard from './AgentCard';
 import { getAgentTankUsage } from '../../api/revertApi';
 
 vi.mock('../../api/revertApi', () => ({ getAgentTankUsage: vi.fn() }));
+// The quota panel subscribes to live usage updates; the card is always mounted under a socket.
+vi.mock('../../contexts/useSocket', () => ({
+  useOptionalSocket: () => null,
+  useSocket: () => ({
+    isConnected: true,
+    onActivityUpdate: () => () => undefined,
+    onUsageUpdate: () => () => undefined,
+  }),
+}));
 
 const agent: AgentConfig = {
   id: 'claude-1',
