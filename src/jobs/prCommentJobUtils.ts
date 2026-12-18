@@ -212,7 +212,7 @@ export function buildStartingWorkCommentBody(authorsText: string, unprocessedCom
 export interface JobErrorOptions {
     publicationStatus?: string;
     pullRequestNumber: number; repoOwner: string; repoName: string; authorsText: string;
-    unprocessedComments: UnprocessedComment[];
+    effectiveModel?: string | null; unprocessedComments: UnprocessedComment[];
     octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | null;
     startingWorkComment: { data: { id: number } } | null;
     claudeResult: ClaudeCodeResponse | null; correlationId: string;
@@ -273,7 +273,7 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
     // error settlement so recovery remains the claim's only owner.
     await options.checkpointUsageLimitRetry?.('scheduling');
     let register: Parameters<OfferAutomaticCiRegistration>[0] | undefined;
-    const delayMs = Math.max(0, delay), timing = automaticCiCooldownSchedulingEnabled() && options.checkpointUsageLimitRetry && octokit ? { delay: delayMs, proveHead: () => verifyOriginalAutomaticCiHead(retryComments, octokit),
+    const delayMs = Math.max(0, delay), timing = automaticCiCooldownSchedulingEnabled() && options.checkpointUsageLimitRetry && octokit ? { delay: delayMs, effectiveModel: options.effectiveModel, proveHead: () => verifyOriginalAutomaticCiHead(retryComments, octokit),
         offerRegistration: (activate: Parameters<OfferAutomaticCiRegistration>[0]) => { register = activate; } } : delayMs;
     const durableRetryJobId = await schedulePRCommentUsageLimitRetry(job, retryComments, requeueJobId, timing);
     if (!await settleAutomaticCiRetryActivation({ isStopped: async () => (await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED,

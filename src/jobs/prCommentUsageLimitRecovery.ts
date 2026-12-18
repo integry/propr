@@ -41,14 +41,16 @@ function buildRetryFallbackJobId(
 
 interface RetryTiming {
     delay: number;
+    effectiveModel?: string | null;
     offerRegistration?: OfferAutomaticCiRegistration;
     proveHead?: ProveAutomaticCiHead;
 }
 
 async function schedulePrimaryRetry(job: Job<CommentJobData>, data: CommentJobData, attemptJobId: string,
-    { delay, offerRegistration, proveHead }: RetryTiming): Promise<string | undefined> {
+    { delay, effectiveModel, offerRegistration, proveHead }: RetryTiming): Promise<string | undefined> {
     const plannedWakeAt = Date.now() + delay;
-    const overlay = offerRegistration && proveHead ? await prepareAutomaticCiRetry(job, data, attemptJobId, { delay, proveHead }) : undefined;
+    const overlay = typeof effectiveModel === 'string' && effectiveModel === data.llm && offerRegistration && proveHead
+        ? await prepareAutomaticCiRetry(job, data, attemptJobId, { delay, proveHead }) : undefined;
     const initialData = overlay ? { ...data, automaticCiCooldown: overlay.marker } : data;
     const queued = await issueQueue.add(job.name, initialData, {
         jobId: attemptJobId,

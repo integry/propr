@@ -60,10 +60,11 @@ const report: UnprocessedComment = { id: 128, body: 'Synthetic authorized report
     revision: 'a'.repeat(64), updatedAt: 12_345, origin: 'propr-app', headSha,
 } };
 
-async function schedule(comments = [report], overrides: Partial<CommentJobData> = {}, proveHead = async (): Promise<string | undefined> => headSha) {
+async function schedule(comments = [report], overrides: Partial<CommentJobData> = {},
+    proveHead = async (): Promise<string | undefined> => headSha, effectiveModel: string | null = route.llm) {
     const source = { name, id: 'source', data: { ...route, correlationId: 'original', comments, ...overrides } } as Job<CommentJobData>;
     let register: (() => Promise<boolean>) | undefined;
-    const id = await schedulePRCommentUsageLimitRetry(source, comments, 'retry-fixture', { delay: 90_000, proveHead, offerRegistration: start => { register = start; } });
+    const id = await schedulePRCommentUsageLimitRetry(source, comments, 'retry-fixture', { delay: 90_000, effectiveModel, proveHead, offerRegistration: start => { register = start; } });
     return { id, register };
 }
 
@@ -196,4 +197,21 @@ test('verifies exact live head for every original source; same-run proof dedupli
     liveHead = newerHead;
     assert.equal(await verifyOriginalAutomaticCiHead([source], github), undefined);
     assert.equal(await verifyOriginalAutomaticCiHead([source], { request: async () => { throw Error('fixture unavailable'); } }), undefined);
+});
+
+
+test('a different or unknown effective model leaves the existing retry untouched and does not probe head', async () => {
+    process.env[featureFlag] = '1';
+    let probes = 0;
+    const proveHead = async (): Promise<string> => { probes++; return headSha; };
+    for (const effectiveModel of ['different-live-label', null]) {
+        const { id, register } = await schedule([report], {}, proveHead, effectiveModel);
+        assert.equal(register, undefined);
+        assert.equal(jobs.get(id)?.data.llm, route.llm);
+        assert.equal(jobs.get(id)?.data.automaticCiCooldown, undefined);
+        assert.deepEqual(jobs.get(id)?.data.comments, [report]);
+    }
+    assert.deepEqual(order, ['ordinary', 'ordinary']);
+    assert.equal(probes, 0);
+    assert.deepEqual(publications, []);
 });
