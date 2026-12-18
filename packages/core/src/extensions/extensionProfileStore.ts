@@ -467,7 +467,7 @@ export class ExtensionLibraryStore {
     const available = await this.availablePluginIds([...snapshot.servers, ...snapshot.skills]);
     const applyRegistry = <T extends ExtensionLibraryServer | ExtensionLibrarySkill>(item: T): T => (
       item.managedBy?.active && available && !available.has(item.managedBy.plugin)
-        ? { ...item, managedBy: { ...item.managedBy, active: false } }
+        ? { ...item, enabled: false, managedBy: { ...item.managedBy, active: false } }
         : item
     );
     // A view for resolution only. Keep the saved revision (and its installed

@@ -266,7 +266,11 @@ test('a removed plugin contributes nothing to later launches without changing th
 
   f.setRegistryAvailable(true);
   assert.equal((await f.plugins.get('1', ID)).manifest, null);
-  const removed = await f.library.resolveLaunch(context, false);
+  const queries: string[] = [];
+  const capture = ({ sql }: { sql: string }) => queries.push(sql);
+  f.database.on('query', capture);
+  const removed = await f.library.resolveLaunch(context, false).finally(() => f.database.off('query', capture));
+  assert.ok(queries.every(sql => !sql.includes('extension_oauth_connections')), 'removed OAuth servers do not read connection rows');
   assert.deepEqual(removed.set.servers.map(server => server.name), ['my-library-server']);
   assert.deepEqual(removed.set.skills, []);
   assert.deepEqual(removed.set.skipped.map(item => [item.kind, item.reason]), [['server', 'disabled'], ['skill', 'disabled']]);
