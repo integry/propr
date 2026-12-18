@@ -72,7 +72,7 @@ export function PluginDetail({ id }: { id: string }) {
       <PluginInstallStep key={`install:${installationKey}`} view={view} busy={detail.busy}
         onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
       <PluginConnections view={view} actions={{
-        redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
+        redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy, signIn: detail.signIn, onRefreshSignIn: () => void detail.refreshSignIn(),
         onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
       }} />
       <PluginConfigureStep view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />

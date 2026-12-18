@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw } from 'lucide-react';
 import type { PluginWebhooksView } from '../../api/pluginsApi';
 import { usePluginWebhooks } from './usePluginWebhooks';
@@ -15,21 +15,45 @@ const REASONS: Record<string, string> = {
 };
 
 function CopyUrl({ endpoint }: { endpoint: Endpoint }) {
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<'copied' | 'manual'>();
+  const field = useRef<HTMLInputElement>(null);
+  const reset = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const value = endpoint.url ?? endpoint.path;
-  const copy = () => {
-    void navigator.clipboard?.writeText(value).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => setCopied(false));
+  const currentValue = useRef(value);
+  currentValue.current = value;
+  useEffect(() => {
+    setStatus(undefined);
+    return () => clearTimeout(reset.current);
+  }, [value]);
+  const copy = async () => {
+    clearTimeout(reset.current);
+    try {
+      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(value);
+      if (currentValue.current !== value || !field.current) return;
+      setStatus('copied');
+      reset.current = setTimeout(() => setStatus(undefined), 2000);
+    } catch {
+      if (currentValue.current !== value || !field.current) return;
+      field.current.focus();
+      field.current.select();
+      setStatus('manual');
+    }
   };
+  const copied = status === 'copied';
   const fieldId = `plugin-webhook-${endpoint.name}`;
   return (
-    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-      <label htmlFor={fieldId} className="sr-only">{`URL of webhook ${endpoint.name}`}</label>
-      <input id={fieldId} readOnly value={value} spellCheck={false} onFocus={event => event.currentTarget.select()}
-        className="min-w-0 flex-1 rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 font-mono text-xs text-slate-800" />
-      <button type="button" className={buttonClass} onClick={copy} aria-label={`Copy URL of webhook ${endpoint.name}`}>
-        {copied ? <Check aria-hidden="true" className="mr-1 inline h-4 w-4" /> : <Copy aria-hidden="true" className="mr-1 inline h-4 w-4" />}
-        {copied ? 'Copied' : 'Copy'}
-      </button>
+    <div className="space-y-1">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <label htmlFor={fieldId} className="sr-only">{`URL of webhook ${endpoint.name}`}</label>
+        <input ref={field} id={fieldId} readOnly value={value} spellCheck={false} onFocus={event => event.currentTarget.select()}
+          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 font-mono text-xs text-slate-800" />
+        <button type="button" className={buttonClass} onClick={() => void copy()} aria-label={`Copy URL of webhook ${endpoint.name}`}>
+          {copied ? <Check aria-hidden="true" className="mr-1 inline h-4 w-4" /> : <Copy aria-hidden="true" className="mr-1 inline h-4 w-4" />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      {status && <p role="status" className={copied ? 'sr-only' : 'text-xs text-slate-700'}>{copied ? 'Webhook URL copied.' : 'Could not copy automatically. Select and copy the URL manually.'}</p>}
     </div>
   );
 }

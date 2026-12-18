@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { afterOAuthRefresh, closeOAuthTab, navigateOAuthTab, openOAuthTab, safeAuthorizationUrl, type PluginOAuthAttempt } from './pluginOAuthUi';
 import { getExtensionLibrary } from '../../api/extensionProfilesApi';
 import {
   approvePlugin, disconnectPluginOAuth, getPlugin, installPlugin, setPluginCommandWrite, setPluginConnection, setPluginEnabled, setPluginRepositories, setPluginSettings,
@@ -36,7 +37,11 @@ export function usePluginDetail(id: string) {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [oauthBusy, setOAuthBusy] = useState<string | null>(null);
-  const [signingIn, setSigningIn] = useState(false);
+  const [signIn, setSignIn] = useState<PluginOAuthAttempt | null>(null);
+  const installedAt = view?.installation?.installedAt;
+  const installation = useRef(installedAt);
+  installation.current = installedAt;
+  const startingOAuth = useRef(false);
   const current = useRef(id);
   current.current = id;
 
@@ -51,21 +56,39 @@ export function usePluginDetail(id: string) {
     const latest = () => current.current === id && sequence.current === at && !mutating.current;
     try {
       const { plugin } = await getPlugin(id);
-      if (latest()) { setView(plugin); setLoadError(''); }
-    } catch (error) { if (latest()) setLoadError(message(error)); }
+      if (latest()) {
+        setView(plugin); setLoadError('');
+        return plugin;
+      }
+    } catch (error) {
+      if (latest()) { setLoadError(message(error)); return null; }
+    }
+    return undefined;
   }, [id]);
   useEffect(() => { setView(null); setLoadError(''); void reload(); }, [reload]);
 
-  // Refresh after a sign-in in another tab: on focus, on return to the tab, or when the result page posts.
-  useEffect(() => {
-    if (!signingIn) return;
-    const refresh = () => { if (document.visibilityState !== 'hidden') void reload(); };
+  const refreshSignIn = useCallback(async () => {
+    const attempt = signIn;
+    if (!attempt) return;
+    const plugin = await reload();
+    if (plugin === undefined) return;
+    setSignIn(active => {
+      if (active !== attempt) return active;
+      return plugin ? afterOAuthRefresh(attempt, plugin) : { ...attempt, checked: 'unavailable' };
+    });
+  }, [reload, signIn]);
+
+  // Same-origin callback messages are generic hints. A split-origin callback cannot reach our
+  // BroadcastChannel or detached opener, so refresh on focus/return and offer an explicit check.
+  useLayoutEffect(() => {
+    if (!signIn || signIn.installedAt !== installedAt) return;
+    const refresh = () => { if (document.visibilityState !== 'hidden') void refreshSignIn(); };
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(OAUTH_CHANNEL);
     if (channel) channel.onmessage = refresh;
     return () => { window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); channel?.close(); };
-  }, [signingIn, reload]);
+  }, [installedAt, refreshSignIn, signIn]);
 
   const run = useCallback(async (work: () => Promise<{ plugin: PluginView }>, done: string, area: Area = 'general') => {
     if (mutating.current) return false;
@@ -89,32 +112,40 @@ export function usePluginDetail(id: string) {
     }
   }, [reload]);
 
-  /** Open the provider's sign-in page in a new tab, inside the click so it is not blocked, detached from this page. */
+  /** Start at most one sign-in at a time, with a manual link if there is no usable pop-up. */
   const connectOAuth = useCallback(async (name: string) => {
-    const tab = window.open('', '_blank');
-    if (tab) tab.opener = null;
-    setOAuthBusy(name); setErrors(NO_ERRORS); setNotice('');
+    if (startingOAuth.current || mutating.current || installedAt === undefined) return;
+    startingOAuth.current = true;
+    const tab = openOAuthTab();
+    const reconnect = view?.connections.find(connection => connection.name === name)?.state === 'connected';
+    setSignIn(null); setOAuthBusy(name); setErrors(NO_ERRORS); setNotice('');
     try {
       const { authorizationUrl } = await startPluginOAuth(id, name);
-      if (tab) tab.location.href = authorizationUrl; else window.open(authorizationUrl, '_blank', 'noopener,noreferrer');
-      setSigningIn(true);
-      setNotice('Finish signing in in the new tab. This page refreshes when you come back.');
+      if (installation.current !== installedAt) { closeOAuthTab(tab); return; }
+      const href = safeAuthorizationUrl(authorizationUrl);
+      const fallbackUrl = navigateOAuthTab(tab, href) ? null : href;
+      setSignIn({ name, installedAt, reconnect, fallbackUrl, checked: 'unchecked' });
     } catch (error) {
-      tab?.close();
+      closeOAuthTab(tab);
       setErrors(values => ({ ...values, general: `The sign-in could not start: ${message(error)}` }));
-    } finally { setOAuthBusy(null); }
-  }, [id]);
+    } finally { startingOAuth.current = false; setOAuthBusy(null); }
+  }, [id, installedAt, view]);
   const disconnectOAuth = useCallback(async (name: string) => {
-    if (mutating.current) return;
+    if (startingOAuth.current || mutating.current) return;
     setOAuthBusy(name);
-    try { await run(() => disconnectPluginOAuth(id, name), 'Disconnected. Its stored tokens were deleted.'); } finally { setOAuthBusy(null); }
+    try {
+      if (await run(() => disconnectPluginOAuth(id, name), 'Disconnected. Its stored tokens were deleted.')) {
+        setSignIn(active => active?.name === name ? null : active);
+      }
+    } finally { setOAuthBusy(null); }
   }, [id, run]);
 
   return {
     view, loadError, errors, notice, busy, reload,
     redirectUri: useRedirectUri(view),
     // Another plugin mutation also holds the OAuth controls, so a disconnect cannot race it.
-    oauthBusy: (name: string) => busy || oauthBusy === name,
+    oauthBusy: () => busy || oauthBusy !== null,
+    signIn: signIn?.installedAt === installedAt ? signIn : null, refreshSignIn,
     connectOAuth, disconnectOAuth,
     install: (acknowledged: string[]) => run(() => installPlugin(id, acknowledged), 'Installed. Connect it, then enable it.'),
     approve: (acknowledged: string[]) => run(() => approvePlugin(id, acknowledged), 'Approved.'),
