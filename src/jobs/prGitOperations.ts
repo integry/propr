@@ -8,6 +8,7 @@ import {
 } from '@propr/core';
 import type { WorktreeInfo } from '@propr/core';
 import type { PullRequestGitTarget } from './prGitTarget.js';
+import { AutomaticCiHeadChanged } from './prAutomaticCiHeadChanged.js';
 export { resolvePullRequestGitTarget } from './prGitTarget.js';
 export type { PullRequestGitTarget, PullRequestHead } from './prGitTarget.js';
 
@@ -19,6 +20,7 @@ interface CreatePullRequestHeadWorktreeOptions {
     /** Commit the live PR head advertises. Requiring it proves the checked-out branch
      * is the PR's own branch rather than a same-named branch in another repository. */
     requiredHeadSha?: string;
+    exactAutomaticCiHead?: string;
     /**
      * The checkout is disposable (a reviewer's read-only checkout): a failed
      * validation removes it regardless of the worktree retention strategy
@@ -66,6 +68,16 @@ export async function createPullRequestHeadWorktree(
             options.removeOnFailure ? { ...DISPOSABLE_CHECKOUT_CLEANUP } : { success: false });
         throw new Error(message);
     };
+    if (options.exactAutomaticCiHead) {
+        try {
+            if ((await createHooklessGit(worktreeInfo.worktreePath).revparse(['HEAD'])).trim() !== options.exactAutomaticCiHead) {
+                throw new AutomaticCiHeadChanged();
+            }
+        } catch (error) {
+            await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName, { ...DISPOSABLE_CHECKOUT_CLEANUP });
+            throw error;
+        }
+    }
     if (options.requiredHeadSha && !await containsCommit(worktreeInfo.worktreePath, options.requiredHeadSha)) {
         await discardAndFail(`Prepared ${target.repoOwner}/${target.repoName} branch ${target.branchName} does not contain the pull request head ${options.requiredHeadSha}`);
     }

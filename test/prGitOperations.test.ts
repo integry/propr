@@ -3,11 +3,13 @@ import { beforeEach, describe, mock, test } from 'node:test';
 
 const calls: Array<{ operation: string; arguments: unknown[] }> = [];
 
+let checkoutHead = 'expected-head';
 let mergeBaseResult: (commit: string) => string = commit => commit;
 
 await mock.module('@propr/core', {
     namedExports: {
         createHooklessGit: () => ({
+            revparse: async () => checkoutHead,
             raw: async (args: string[]) => (args[0] === 'merge-base' ? mergeBaseResult(args[1]) : ''),
         }),
         cleanupWorktree: mock.fn(async (...args: unknown[]) => {
@@ -45,6 +47,7 @@ describe('fork PR git operations', () => {
     beforeEach(() => {
         calls.length = 0;
         mergeBaseResult = commit => commit;
+        checkoutHead = 'expected-head';
     });
 
     test('accepts a prepared branch that contains the live PR head', async () => {
@@ -93,6 +96,17 @@ describe('fork PR git operations', () => {
 
         // `success: true` is never retained by keep_on_failure / keep_for_hours.
         assert.deepEqual(calls.find(call => call.operation === 'cleanupWorktree')?.arguments[3], { deleteBranch: false, success: true, retentionStrategy: 'always_delete' });
+    });
+
+    test('a CI-pinned checkout accepts only an exact head and discards a later checkout', async () => {
+        const options = { target: forkTarget, authToken: 'fixture', worktreeDirName: 'pr-42', exactAutomaticCiHead: 'expected-head' };
+        await createPullRequestHeadWorktree(options);
+        assert.equal(calls.some(({ operation }) => operation === 'cleanupWorktree'), false);
+        checkoutHead = 'descendant';
+        await assert.rejects(createPullRequestHeadWorktree(options), { name: 'Error', message: /superseded/ });
+        assert.deepEqual(calls.find(({ operation }) => operation === 'cleanupWorktree')?.arguments[3], {
+            deleteBranch: false, success: true, retentionStrategy: 'always_delete',
+        });
     });
 
     test('clones and creates the worktree from the PR head repository', async () => {

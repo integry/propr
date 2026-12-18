@@ -59,6 +59,8 @@ import { checkpointExecutionHandoffUsageLimitRetry, FollowupHandoffOwnershipLost
 import { stopOriginalPRReviewCycle } from './prContinuationReview.js';
 import { loadOriginalContributionDiscussion } from './prContributionDiscussion.js';
 import { PullRequestPublication } from './prPublication.js';
+import { AutomaticCiHeadChanged } from './prAutomaticCiHeadChanged.js';
+import { assertFollowupHandoffOwnsPublication } from './prCommentHandoffOwnership.js';
 import { recoverPendingPublication, type ProcessingState, type ExecuteProcessingParams } from './prPublicationRecovery.js';
 import { findPRContinuation, type Contribution } from './prContinuation.js';
 import { suspendObsoleteValidationForImplementation } from './followupCiSuspension.js';
@@ -278,6 +280,23 @@ function checkTerminalStateAfterExecution(currentState: { state: string } | null
     }
 }
 
+function bindAutomaticCiPublication(params: ExecuteProcessingParams, publication: PullRequestPublication) {
+    const { taskId, stateManager, lockKey, lockToken, context, state } = params;
+    if (!context.automaticCiHead) return;
+    publication.pinAutomaticCiHead(context.automaticCiHead, async () => {
+        checkTerminalStateAfterExecution(await stateManager.getTaskState(taskId), taskId, context.correlatedLogger);
+        if (state.followupHandoff) {
+            await assertFollowupHandoffOwnsPublication(state, redisClient, lockKey, lockToken);
+        } else if (!await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken })) {
+            throw new Error('PR processing lease lost before acting on automatic CI feedback');
+        }
+    });
+}
+
+async function verifyAutomaticCiPublication(context: AutomaticCiExecutionContext, publication: PullRequestPublication) {
+    if (context.automaticCiHead) await publication.assertAutomaticCiHead();
+}
+
 function getWebUiUrl(): string {
     return process.env.WEB_UI_URL || process.env.FRONTEND_URL || 'https://gitfix.dev';
 }
@@ -354,6 +373,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // The run's spend cap includes the admitted policy's limits.max_cost_usd.
         const repositoryWorkflow = await applyWorkflowCostCap(job.data.repositoryWorkflowDeferrals ? await reconcileRepositoryWorkflowAdmission(state.repositoryWorkflow = await policy.admitted(job)) : policy.workflow);
         const publication = state.publication ??= new PullRequestPublication(octokit, context, prData!.data);
+        bindAutomaticCiPublication(params, publication);
         const { combinedCommentBody, combinedBodyHtml, commentAuthors } = buildCombinedComment(state.unprocessedComments);
         state.authorsText = commentAuthors.map(formatGitHubActor).join(', ');
 
@@ -441,6 +461,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             excludeCommentIds: state.unprocessedComments.map(comment => comment.id),
         });
         const fallbackSubtitle = buildDeterministicPrTaskSubtitle(workflow);
+        await verifyAutomaticCiPublication(context, publication);
         const summaryTitle = await generateSummaryTitle({
             combinedCommentBody: localizedCombinedCommentBody,
             titleContext: titleContext.context,
@@ -468,6 +489,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
         const commandExtensionBase = await pluginCommandRunExtensionBase(job.data.pluginCommand, undefined, taskId);
+        await verifyAutomaticCiPublication(context, publication);
         const { claudeResult, agentType } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
             llm, worktreePath, branchName, prompt, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer,
             pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
@@ -502,6 +524,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             }
         });
 
+        await verifyAutomaticCiPublication(context, publication);
         const postResult = await handlePostExecution(
             { state, job, taskId, stateManager, context: { ...context, publication }, unprocessedReviewComments: selectedReviewComments, llm, redisClient, prProcessingLockKey: lockKey, prProcessingLockToken: lockToken, visualPreviewSettings, linkedIssue: linkedIssueResult.linkedIssue,
                 reportsBlockers: workflowReportsBlockers(repositoryWorkflow), review: repositoryWorkflow?.config.review },
@@ -911,6 +934,10 @@ async function processLockedPRCommentJob(
             if (cancelledState?.state === TaskStates.CANCELLED) {
                 if (batchActive) await settleBatch();
                 return { status: 'cancelled', reason: cancelledState.terminalReason };
+            }
+            if (error instanceof AutomaticCiHeadChanged) {
+                await settleBatch();
+                return { status: 'skipped', reason: 'automatic_ci_head_changed', pullRequestNumber };
             }
             if ((error as Error).message?.includes('aborted by user')) return { status: 'cancelled', reason: 'cancelled_by_user' };
             if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);

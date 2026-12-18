@@ -6,6 +6,7 @@ import {
 
 import { previousHandoffDelivery, recoveredBaseIntegrationVerified, recoveryRefsMatch } from './followupHandoffDeliveryProof.js';
 import { isNonFastForwardPushError } from './followupHandoffGitOps.js';
+import { PinnedRecoveryHeld, publishRecoveredFollowup } from './followupHandoffPinnedPush.js';
 import { handoffCommentMarker } from './followupHandoffMarker.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
 import {
@@ -532,14 +533,16 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     // cancellation or lease loss that landed during them must stop the push.
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return { done: lateHold };
-    const { owner, repo } = splitHandoffRepository(record.target_repository);
     let pushed: Awaited<ReturnType<typeof git.push>>;
     try {
-        pushed = await git.push(record.worktree_path, { repoOwner: owner, repoName: repo, branchName: record.branch_name });
+        pushed = await publishRecoveredFollowup({ params, record, commitHash: record.commit_hash }, {
+            checkCancelled: () => cancellationHold(params, record), hold: reason => holdForOperator(params, record, reason),
+        });
     } catch (error) {
         // An externally advanced head rejects the stale push; fail closed for
         // an operator instead of rebasing over the other actor's work.
-        if (isNonFastForwardPushError(error)) {
+        if (error instanceof PinnedRecoveryHeld) return { done: error.outcome };
+        if (isNonFastForwardPushError(error) || (error as Error).message?.includes('[rejected] (stale info)')) {
             return { done: await holdForOperator(params, record, 'head_advanced_externally') };
         }
         throw error;

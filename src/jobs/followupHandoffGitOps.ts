@@ -21,6 +21,12 @@ export function isNonFastForwardPushError(error: unknown): boolean {
         || message.includes('Updates were rejected because the remote contains work that you do not');
 }
 
+interface PinnedHandoffPush {
+    expectedHead: string;
+    commitHash: string;
+    beforePush: () => Promise<void>;
+}
+
 export interface FollowupHandoffGitOps {
     /** 'missing' only when the path provably does not exist; any other access failure rejects. */
     worktreeAttachment(worktreePath: string, branchName: string): Promise<WorktreeAttachment>;
@@ -38,7 +44,7 @@ export interface FollowupHandoffGitOps {
     remoteBranchHead(worktreePath: string, branchName: string): Promise<string | null>;
     /** Whether the given commit is the worktree HEAD or one of its ancestors. */
     isAncestorOfHead(worktreePath: string, sha: string): Promise<boolean>;
-    push(worktreePath: string, target: { repoOwner: string; repoName: string; branchName: string }): Promise<{ commitHash?: string } | void>;
+    push(worktreePath: string, target: { repoOwner: string; repoName: string; branchName: string }, pinned?: PinnedHandoffPush): Promise<{ commitHash?: string } | void>;
     /**
      * Frees the branch from a settled retained worktree; keeps the worktree
      * itself. Generated runtime output commits never stage does not count as
@@ -220,7 +226,14 @@ export function createFollowupHandoffGitOps(getToken: () => Promise<string>): Fo
                 return false;
             }
         },
-        async push(worktreePath, target) {
+        async push(worktreePath, target, pinned) {
+            if (pinned) {
+                const { getRepoUrl, pushPinnedFollowupHead } = await import('@propr/core');
+                return pushPinnedFollowupHead(worktreePath, target.branchName, {
+                    expectedRemoteHead: pinned.expectedHead, mergeHead: pinned.commitHash,
+                    repoUrl: getRepoUrl(target), authToken: await getToken(), beforePush: pinned.beforePush,
+                });
+            }
             return pushPullRequestHeadBranch({
                 worktreePath,
                 target: { ...target, isFork: false },
