@@ -31,7 +31,7 @@ import { taskPageUrl } from './taskPageUrl.js';
 import { describeFailureCause } from './failureCause.js';
 import type { PostProcessingStep } from './postProcessingStep.js';
 import { formatErrorBlock, getErrorMessage, handlePostProcessingFailure } from './issueJobPostProcessingFailure.js';
-import { makeIssuePublicationCheckpoint, persistIssuePublication, protectCheckpointedResult, publicationCheckpointAfterCooldown } from './issuePublicationCheckpoint.js';
+import { makeIssuePublicationCheckpoint, persistIssuePublication, protectCheckpointedResult, publicationCheckpointAfterDeferral } from './issuePublicationCheckpoint.js';
 
 type RepoValidation = RepoValidationResult;
 type PRValidation = PRValidationResult;
@@ -296,7 +296,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         const preparePublication = makeIssuePublicationCheckpoint(options, commitResult, saved => { pendingPublication = saved; });
         const confirmPublication = async (prNumber: number) => {
             if (!pendingPublication || !options.retainIssuePublication) return;
-            pendingPublication = { ...pendingPublication, pullRequestNumber: prNumber };
+            pendingPublication = { ...pendingPublication, pullRequestNumber: prNumber, unboundCreateRecovery: undefined };
             await persistIssuePublication(options.retainIssuePublication, { ...pendingPublication, retryAt: 0 });
         };
         const openedPullRequest = await openPullRequest(options, commitResult, preparedVisualPreview.evidence, { preparePublication, confirmPublication });
@@ -313,7 +313,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         await autoAssignCompletedPullRequest(options, openedPullRequest);
 
     } catch (postProcessingError) {
-        const deferred = await publicationCheckpointAfterCooldown(step, pendingPublication, postProcessingError);
+        const deferred = await publicationCheckpointAfterDeferral(step, pendingPublication, postProcessingError);
         if (deferred) return { commitResult, postProcessingResult: null, issuePublication: deferred };
         // A user cancellation is not a failed step; the task is already cancelled.
         const failedStep = getErrorMessage(postProcessingError) === EXECUTION_ABORTED_MESSAGE ? undefined : step;

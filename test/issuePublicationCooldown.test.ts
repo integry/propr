@@ -73,6 +73,10 @@ function fixture() {
     let creates = 0;
     let agentCalls = 0;
     let lostResponse = false;
+    let failCreate: Error | undefined;
+    let stopOnReservation = false;
+    let stopOnLastBranchRead = false;
+    let branchReads = 0;
     const retryAt = Date.now() + 90_000;
     const requested: string[] = [];
     const handoffReasons: Array<string | undefined> = [];
@@ -89,9 +93,12 @@ function fixture() {
                 assert.equal(args.pull_number, 41);
                 if (boundReadError) throw boundReadError;
                 return { data: found };
-            case 'GET /repos/{owner}/{repo}/git/ref/{ref}': return { data: { object: { sha: branchSha } } };
+            case 'GET /repos/{owner}/{repo}/git/ref/{ref}':
+                if (++branchReads === 2 && stopOnLastBranchRead) stop = true;
+                return { data: { object: { sha: branchSha } } };
             case 'POST /repos/{owner}/{repo}/pulls':
                 if (limitCreate) throw new GitHubRateLimitError(retryAt);
+                if (failCreate) throw failCreate;
                 creates++;
                 assert.equal(args.body, saved.request.body);
                 assert.equal(args.head, saved.branch);
@@ -112,6 +119,7 @@ function fixture() {
     const job = {
         id: 'existing', data: { repoOwner: 'owner', repoName: 'repo', number: 17 },
         updateData: async (data: object) => {
+            if (stopOnReservation && (data as { issuePublication?: IssuePublicationCheckpoint }).issuePublication?.unboundCreateRecovery === 'lookup_only') stop = true;
             if (refuseReceipt) { refuseReceipt = false; throw new Error('injected PR receipt persistence refusal'); }
             job.data = data as typeof job.data; snapshots.push(data);
         },
@@ -146,6 +154,9 @@ function fixture() {
         limitCreate: (value: boolean) => { limitCreate = value; }, limitLabel: (value: boolean) => { limitLabel = value; },
         changeBranch: (sha: string) => { branchSha = sha; }, setPull: (pull: typeof validPull) => { found = pull; },
         closeIssue: () => { closeSource = true; }, stopTask: () => { stop = true; }, dropReply: () => { lostResponse = true; },
+        stopOnReservation: () => { stopOnReservation = true; },
+        stopOnLastBranchRead: () => { stopOnLastBranchRead = true; },
+        failRetryCreate: (failure: Error) => { useLocalRetry = true; failCreate = failure; },
         failBoundRead: (error?: Error) => { useLocalRetry = true; boundReadError = error; },
         failReadAfterSettle: () => { failFinalRead = true; },
         missProgress: () => { refuseProgress = true; },
@@ -450,4 +461,106 @@ test('progress failure after terminal publication does not discard an exact PR r
     f.missProgress();
     assert.equal((await f.run()).reason, 'complete_with_pr:41');
     assert.deepEqual(f.counts(), { creates: 1, agentCalls: 0 });
+});
+
+
+const firstCreateUncertain: IssuePublicationCheckpoint = { ...saved, unboundCreateRecovery: 'retry_once' };
+const createRoute = 'POST /repos/{owner}/{repo}/pulls';
+const lookupRoute = 'GET /repos/{owner}/{repo}/pulls';
+
+function lastSaved(): IssuePublicationCheckpoint {
+    return (snapshots.at(-1) as { issuePublication: IssuePublicationCheckpoint }).issuePublication;
+}
+
+test('the first transient create gets one rechecked publication attempt with the original request', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    assert.equal((await f.run(firstCreateUncertain)).status, 'complete_with_pr');
+    const [reserved, bound] = snapshots.map(item => (item as { issuePublication: IssuePublicationCheckpoint }).issuePublication);
+    assert.deepEqual(reserved, { ...firstCreateUncertain, unboundCreateRecovery: 'lookup_only' });
+    assert.equal(bound.pullRequestNumber, 41);
+    assert.equal(bound.unboundCreateRecovery, undefined);
+    assert.ok(f.requested.indexOf(lookupRoute) < f.requested.indexOf(createRoute));
+    assert.deepEqual(f.counts(), { creates: 1, agentCalls: 0 });
+});
+
+test('if the first 502 actually created the marked PR, deferred publication binds it without a second create', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.setPull(validPull);
+    assert.equal((await f.run(firstCreateUncertain)).status, 'complete_with_pr');
+    assert.equal(lastSaved().pullRequestNumber, 41);
+    assert.ok(!f.requested.includes(createRoute));
+    assert.deepEqual(f.counts(), { creates: 0, agentCalls: 0 });
+});
+
+for (const lateReceipt of [false, true]) {
+    test(`a lost retry response permits a final exact lookup, not another create (late receipt: ${lateReceipt})`, async () => {
+        snapshots.length = 0;
+        const f = fixture();
+        f.failRetryCreate(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }));
+        const deferred = await f.run(firstCreateUncertain);
+        assert.equal(deferred.status, 'requeued');
+        assert.equal(deferred.reason, 'publication_create_pending');
+        assert.deepEqual([...f.labels], ['AI', 'AI-processing']);
+        const held = lastSaved();
+        assert.equal(held.unboundCreateRecovery, 'lookup_only');
+        assert.deepEqual(held.request, saved.request);
+        assert.deepEqual(f.handoffReasons, ['publication_create_pending']);
+        if (lateReceipt) f.setPull(validPull);
+        assert.equal((await f.run(held)).status, lateReceipt ? 'complete_with_pr' : 'publication_failed');
+        assert.equal(f.requested.filter(route => route === createRoute).length, 1);
+        assert.deepEqual(f.counts(), { creates: 0, agentCalls: 0 });
+    });
+}
+
+test('Stop after the durable retry reservation wins before the second create', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.stopOnReservation();
+    assert.equal((await f.run(firstCreateUncertain)).status, 'cancelled');
+    assert.equal(lastSaved().unboundCreateRecovery, 'lookup_only');
+    assert.ok(!f.requested.includes(createRoute));
+    assert.deepEqual([...f.labels], ['AI', 'AI-processing']);
+});
+
+
+test('a definitive rate limit on the reserved retry preserves replay after the window without losing the receipt', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.limitCreate(true);
+    assert.deepEqual(await f.run(firstCreateUncertain), { status: 'requeued', reason: 'publication_create_pending' });
+    const stillRetryable = lastSaved();
+    assert.equal(stillRetryable.unboundCreateRecovery, 'retry_once');
+    assert.equal(stillRetryable.retryAt, f.retryAt);
+    assert.deepEqual(stillRetryable.request, saved.request);
+    f.limitCreate(false);
+    assert.equal((await f.run(stillRetryable)).status, 'complete_with_pr');
+    assert.deepEqual(f.counts(), { creates: 1, agentCalls: 0 });
+});
+
+
+test('Stop during the final GitHub branch lookup wins before the reserved create', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.stopOnLastBranchRead();
+    assert.equal((await f.run(firstCreateUncertain)).status, 'cancelled');
+    assert.equal(lastSaved().unboundCreateRecovery, 'lookup_only');
+    assert.equal(f.requested.filter(route => route === 'GET /repos/{owner}/{repo}/git/ref/{ref}').length, 2);
+    assert.ok(!f.requested.includes(createRoute));
+    assert.deepEqual([...f.labels], ['AI', 'AI-processing']);
+});
+
+
+test('restart before a first response still reserves one replay and cannot issue further creates', async () => {
+    snapshots.length = 0;
+    const f = fixture();
+    f.failRetryCreate(Object.assign(new Error('retry response lost'), { status: 502 }));
+    // This is the serialized snapshot retained before the initial outgoing POST.
+    const orphaned = JSON.parse(JSON.stringify({ ...saved, retryAt: 0, unboundCreateRecovery: 'initial_unbound' }));
+    assert.equal((await f.run(orphaned)).reason, 'publication_create_pending');
+    const pending = lastSaved();
+    assert.equal(pending.unboundCreateRecovery, 'lookup_only');
+    assert.equal((await f.run(pending)).status, 'publication_failed');
+    assert.equal(f.requested.filter(route => route === createRoute).length, 1);
 });

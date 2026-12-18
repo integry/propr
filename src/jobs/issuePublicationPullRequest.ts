@@ -1,4 +1,5 @@
 import { GitHubRateLimitError, type IssuePublicationCheckpoint, type JobResult } from '@propr/core';
+import { isDefinitiveCreateRejection, isTransientCreateTransport, IssuePublicationCreateUncertain } from './issuePublicationCreateError.js';
 
 type GitHub = { request: <T = unknown>(route: string, args: Record<string, unknown>) => Promise<T> };
 type Pull = {
@@ -53,12 +54,34 @@ export async function lookupPendingPullRequest(
     return null;
 }
 
+/** An interrupted POST may already have landed. Reconcile only; do not resend here. */
+export async function reconcileUnboundCreateFailure(
+    octokit: GitHub, saved: IssuePublicationCheckpoint, target: { owner: string; repo: string },
+    { error, recoverTransient }: { error: unknown; recoverTransient: boolean },
+): Promise<Pull> {
+    const uncertain = recoverTransient && isTransientCreateTransport(error);
+    try {
+        const found = await lookupPendingPullRequest(octokit, saved, target);
+        if (found) return found;
+    } catch (readError) {
+        if (readError instanceof GitHubRateLimitError || isTransientCreateTransport(readError)) {
+            if (uncertain) throw new IssuePublicationCreateUncertain(readError instanceof GitHubRateLimitError ? readError.retryAt : undefined);
+            // A transient read cannot turn a definitive HTTP validation/auth rejection into a retryable create.
+            if (recoverTransient && isDefinitiveCreateRejection(error)) throw error;
+        }
+        throw readError;
+    }
+    if (uncertain) throw new IssuePublicationCreateUncertain();
+    throw error;
+}
+
 /** Reconcile first: a create response may have been lost. The private checkpoint
  * must match a ProPR publication marker and the exact same repo, base, head and
  * commit. Never adopt or retarget another writer's PR. */
 export async function replayPendingPullRequest(
     octokit: GitHub, saved: IssuePublicationCheckpoint, options: {
         owner: string; repo: string; beforeWrite: () => Promise<void>; prepareBase: () => Promise<void>;
+        retryCreate?: { reserve: () => Promise<void>; assertActive: () => Promise<void>; onCooldown: () => void };
     },
 ): Promise<Pull> {
     const { owner, repo, beforeWrite, prepareBase } = options;
@@ -76,6 +99,9 @@ export async function replayPendingPullRequest(
     }
     const existing = await lookupPendingPullRequest(octokit, saved, target);
     if (existing) return existing;
+    if (saved.unboundCreateRecovery === 'lookup_only') {
+        throw new Error('GitHub did not confirm the pull request after the bounded publication retry');
+    }
     const ensureExactBranch = async () => {
         const branch = await octokit.request<{ data: { object: { sha: string } } }>('GET /repos/{owner}/{repo}/git/ref/{ref}', {
             ...target, ref: `heads/${saved.branch}`,
@@ -88,18 +114,29 @@ export async function replayPendingPullRequest(
     await beforeWrite();
     await prepareBase();
     await beforeWrite();
-    await ensureExactBranch();
+    const mustReserve = saved.unboundCreateRecovery === 'initial_unbound' || saved.unboundCreateRecovery === 'retry_once';
+    const retry = mustReserve ? options.retryCreate : undefined;
+    if (mustReserve && !retry) throw new Error('Missing publication retry reservation');
+    await retry?.reserve();
+    let createAttempted = false;
     try {
+        if (retry) await beforeWrite();
+        await ensureExactBranch();
+        // The last GitHub read can outlive a user Stop. Read local task state again before mutating.
+        await retry?.assertActive();
+        createAttempted = true;
         const { data } = await octokit.request<{ data: Pull }>('POST /repos/{owner}/{repo}/pulls', {
             ...target, title: saved.request.title, body: saved.request.body,
             head: saved.branch, base: saved.baseBranch, draft: false,
         });
         return selectPublicationPullRequest(saved, data);
     } catch (error) {
-        if (error instanceof GitHubRateLimitError || error instanceof IssuePublicationWithdrawal) throw error;
-        // An ambiguous POST can have landed; never issue a second blind create.
-        const found = await lookupPendingPullRequest(octokit, saved, target);
-        if (found) return found;
-        throw error;
+        if (error instanceof GitHubRateLimitError) {
+            // A typed cooldown is a definitive refusal, unlike a rate-limited read after an ambiguous create.
+            retry?.onCooldown();
+            throw error;
+        }
+        if (!createAttempted || error instanceof IssuePublicationWithdrawal) throw error;
+        return reconcileUnboundCreateFailure(octokit, saved, target, { error, recoverTransient: !!retry });
     }
 }

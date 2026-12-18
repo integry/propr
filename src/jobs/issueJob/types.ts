@@ -14,7 +14,7 @@ export interface IssueExecutionLifecycle {
   startWork(): Promise<void>;
   finishRuntime(): Promise<void>;
   candidateProviderRetry(error: unknown, terminationReason?: string): void;
-  waitForRateLimit(payload: IssueJobData, retryAt: number, reason?: 'publication_verification_pending'): Promise<void>;
+  waitForRateLimit(payload: IssueJobData, retryAt: number, reason?: 'publication_verification_pending' | 'publication_create_pending'): Promise<void>;
 }
 
 export interface JobContext {

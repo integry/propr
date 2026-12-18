@@ -62,6 +62,8 @@ export interface IssuePublicationCheckpoint {
     pullRequestNumber?: number;
     /** Consecutive bound-receipt verification failures, persisted across workers. */
     boundVerificationFailures?: number;
+    /** New unbound checkpoints are fenced before the first POST; a retry then permits lookup only. */
+    unboundCreateRecovery?: 'initial_unbound' | 'retry_once' | 'lookup_only';
 }
 
 export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {

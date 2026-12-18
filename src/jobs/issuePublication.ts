@@ -14,6 +14,7 @@ import { autoAssignCompletedPullRequest } from './issueJobAutoAssignment.js';
 import { issuePullRequestLabels, pullRequestLabelNames } from './pullRequestProcessingLabels.js';
 import { releasedTriggerLabels } from './issueJobCompletionLabels.js';
 
+import { IssuePublicationCreateUncertain } from './issuePublicationCreateError.js';
 import { IssuePublicationRetryRequired, persistIssuePublication } from './issuePublicationCheckpoint.js';
 import { BoundPublicationScopeMismatch, IssuePublicationWithdrawal, replayPendingPullRequest } from './issuePublicationPullRequest.js';
 
@@ -27,8 +28,10 @@ const isAbsent = (error: unknown) => (error as { status?: number } | null)?.stat
 
 export async function deferIssuePublication(
     job: Job<IssueJobData>, ctx: JobContext, saved: IssuePublicationCheckpoint,
-    reason?: 'publication_verification_pending',
+    verificationReason?: 'publication_verification_pending',
 ): Promise<JobResult> {
+    const waitingForReceipt = saved.unboundCreateRecovery === 'retry_once' || saved.unboundCreateRecovery === 'lookup_only';
+    const reason = verificationReason ?? (waitingForReceipt ? 'publication_create_pending' : undefined);
     const retryAt = Math.max(saved.retryAt, Date.now() + 1_000);
     const payload = { ...job.data, issuePublication: { ...saved, retryAt } };
     if (ctx.lifecycle) {
@@ -43,7 +46,8 @@ export async function deferIssuePublication(
         const task = await ctx.stateManager.getTaskState(ctx.taskId);
         if (task && activePublicationState(task.state)) {
             await ctx.stateManager.updateTaskStateIfCurrent(ctx.taskId, task, TaskStates.POST_PROCESSING, {
-                reason: reason ? 'Waiting to verify the published pull request before updating GitHub' : 'Waiting to finish publishing the pull request',
+                reason: verificationReason ? 'Waiting to verify the published pull request before updating GitHub'
+                    : reason ? 'Waiting to check whether GitHub created the pull request' : 'Waiting to finish publishing the pull request',
                 historyMetadata: { githubPublicationRetryAt: retryAt, commitHash: saved.commit.commitHash },
             });
         }
@@ -81,7 +85,9 @@ function validateCheckpoint(ctx: JobContext, saved: IssuePublicationCheckpoint):
     const validCommit = /^[a-f0-9]{40,64}$/.test(saved.commit?.commitHash) && saved.branch && saved.baseBranch;
     const validRequest = typeof saved.prLabel === 'string' && /^<!-- propr-issue-publication:[0-9a-f-]+ -->$/.test(saved.request?.marker)
         && saved.request?.body?.endsWith(saved.request.marker);
-    if (!matchesOriginatingRequest(ctx, saved) || !validCommit || !validRequest || !Number.isSafeInteger(saved.retryAt) || saved.retryAt < 0) {
+    const mode = saved.unboundCreateRecovery;
+    if (!matchesOriginatingRequest(ctx, saved) || !validCommit || !validRequest || !Number.isSafeInteger(saved.retryAt) || saved.retryAt < 0
+        || (mode !== undefined && (saved.pullRequestNumber || !['initial_unbound', 'retry_once', 'lookup_only'].includes(mode)))) {
         throw new Error('Refusing to resume an invalid implementation publication checkpoint');
     }
 }
@@ -196,6 +202,14 @@ function publicationGuards(
 
 type PublicationGuards = ReturnType<typeof publicationGuards>;
 
+async function assertActiveRetryTask(ctx: JobContext): Promise<void> {
+    const current = await ctx.stateManager.getTaskState(ctx.taskId);
+    if (current?.state === TaskStates.CANCELLED && !isBookkeepingCancellation(current)) {
+        throw new IssuePublicationWithdrawal({ status: 'cancelled', reason: current.terminalReason });
+    }
+    if (!current || !activePublicationState(current.state)) throw new Error('Pending publication has no active originating task');
+}
+
 async function publishAndSettleLabels(
     input: { job: Job<IssueJobData>; ctx: JobContext; octokit: PublicationClient; guards: PublicationGuards }, progress: PublicationState,
 ): Promise<void> {
@@ -205,13 +219,23 @@ async function publishAndSettleLabels(
     await guards.beforeWrite();
     const pr = await replayPendingPullRequest(octokit as unknown as GitHub, saved, {
         owner, repo, beforeWrite: guards.beforeWrite,
+        retryCreate: {
+            reserve: async () => {
+                // A crash or lost response after this receipt only permits read-back.
+                const reserved: IssuePublicationCheckpoint = { ...saved, unboundCreateRecovery: 'lookup_only' };
+                await persistIssuePublication(next => job.updateData({ ...job.data, issuePublication: next }), reserved);
+                progress.saved = reserved;
+            },
+            assertActive: () => assertActiveRetryTask(ctx),
+            onCooldown: () => { progress.saved = saved; },
+        },
         prepareBase: () => ensureEpicBaseBranchExists(octokit as unknown as GitHub, {
             owner, repo, baseBranch: saved.baseBranch, defaultBranch: saved.defaultBranch, correlatedLogger: ctx.correlatedLogger,
         }),
     });
     progress.published = { success: true, pr: { number: pr.number, url: pr.html_url, title: stripStatusSlot(pr.title) }, updatedLabels: [] };
     if (!saved.pullRequestNumber || saved.boundVerificationFailures) {
-        progress.saved = { ...saved, pullRequestNumber: pr.number, boundVerificationFailures: undefined };
+        progress.saved = { ...saved, pullRequestNumber: pr.number, boundVerificationFailures: undefined, unboundCreateRecovery: undefined };
         // Persist first, so a later cooldown never creates another PR.
         await persistIssuePublication(next => job.updateData({ ...job.data, issuePublication: next }), progress.saved);
     }
@@ -280,6 +304,9 @@ async function settlePublicationFailure(
     const { saved, published } = progress;
     if (error instanceof GitHubRateLimitError || error instanceof IssuePublicationRetryRequired) return deferIssuePublication(job, ctx, { ...saved, retryAt: error.retryAt });
     if (error instanceof IssuePublicationWithdrawal) return settlePublicationWithdrawal(execution, progress, error);
+    if (error instanceof IssuePublicationCreateUncertain && saved.unboundCreateRecovery === 'lookup_only') {
+        return deferIssuePublication(job, ctx, { ...saved, retryAt: error.retryAt });
+    }
     const details = (error as Error).message;
     if (!published && saved.pullRequestNumber) return settleUnverifiedBoundPublication(execution, progress, saved.pullRequestNumber, error);
     ctx.correlatedLogger.warn({ taskId: ctx.taskId, error: details }, 'Deferred issue publication failed');

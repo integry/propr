@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { redactSecrets, resolveAgentTerminationReason, sanitizeAgentReport, type CommitResult, type IssuePublicationCheckpoint } from '@propr/core';
 import { PR_BODY_MAX_LENGTH } from '@propr/shared';
+import { IssuePublicationCreateUncertain } from './issuePublicationCreateError.js';
 import type { PostProcessingStep } from './postProcessingStep.js';
 import type { PostProcessingResult } from './issueJobHelpers.js';
 import type { PostProcessOptions } from './issueJobPostProcessing.js';
@@ -35,6 +36,8 @@ export function makeIssuePublicationCheckpoint(
                 terminationReason: resolveAgentTerminationReason(claudeResult),
             },
             request: { title: request.title, body, marker },
+            // A crash before any response or catch can still recover only through one reserved replay.
+            unboundCreateRecovery: 'initial_unbound' as const,
         };
         const retained = { ...checkpoint, retryAt: 0 };
         save(checkpoint);
@@ -62,10 +65,13 @@ export function protectCheckpointedResult(result: PostProcessingResult, checkpoi
     return checkpointed ? { ...result, noUncheckedPrRecovery: true } : result;
 }
 
-export async function publicationCheckpointAfterCooldown(
+export async function publicationCheckpointAfterDeferral(
     step: PostProcessingStep | undefined, pending: Pending | undefined, error: unknown,
 ): Promise<IssuePublicationCheckpoint | undefined> {
     if (step !== 'pull_request' || !pending) return undefined;
+    if (error instanceof IssuePublicationCreateUncertain && !pending.pullRequestNumber) {
+        return { ...pending, retryAt: error.retryAt, unboundCreateRecovery: 'retry_once' };
+    }
     const { GitHubRateLimitError } = await import('@propr/core');
     if (error instanceof IssuePublicationRetryRequired || (GitHubRateLimitError && error instanceof GitHubRateLimitError)) {
         return { ...pending, retryAt: error.retryAt };

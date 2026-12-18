@@ -319,10 +319,8 @@ export async function createPullRequest(
         // A known temporary refusal is a publication checkpoint, not a second API call or a failed run.
         if (GitHubRateLimitError && prError instanceof GitHubRateLimitError) throw prError;
         if (publication) {
-            const { lookupPendingPullRequest } = await import('./issuePublicationPullRequest.js');
-            const pull = await lookupPendingPullRequest(octokit, publication, target);
-            if (!pull) throw prError;
-            prResponse = { data: pull };
+            const { reconcileUnboundCreateFailure } = await import('./issuePublicationPullRequest.js');
+            prResponse = { data: await reconcileUnboundCreateFailure(octokit, publication, target, { error: prError, recoverTransient: true }) };
         } else return await findAfterUncheckedCreateFailure({ octokit, issueRef, worktreeInfo, prError: prError as Error, correlatedLogger, PR_LABEL, modelName });
     }
 
