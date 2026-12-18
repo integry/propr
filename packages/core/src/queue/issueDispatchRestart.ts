@@ -9,6 +9,7 @@ type RecoveryRow = {
     id: string; issue: string; generation: number; dispatch_id: string; claim_token: string; kind: 'parent' | 'execution';
     effects_owner: string | null; task_key: string | null; run_key: string | null; last_finished_claim: string | null; runtime_started_at: number | null;
     runtime_stopped_at: number | null; restart_attestation: string | null; reason: string | null;
+    payload: string; runtime_payload: string | null; handoff_from: string | null;
 };
 
 const fingerprint = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -16,7 +17,7 @@ const outstandingJobs = (db: Knex) => db('issue_dispatch_jobs as job')
     .join('issue_dispatch as slot', 'job.dispatch_id', 'slot.dispatch_id')
     .where('job.state', 'running').whereNotNull('job.effects_started_at')
     .select<RecoveryRow[]>('job.id', 'slot.issue', 'slot.generation', 'job.dispatch_id', 'job.claim_token', 'job.kind',
-        'job.effects_owner', 'job.task_key', 'job.run_key', 'job.last_finished_claim', 'job.runtime_started_at', 'job.runtime_stopped_at', 'job.restart_attestation', 'job.reason');
+        'job.effects_owner', 'job.task_key', 'job.run_key', 'job.last_finished_claim', 'job.runtime_started_at', 'job.runtime_stopped_at', 'job.restart_attestation', 'job.reason', 'job.payload', 'job.runtime_payload', 'job.handoff_from');
 
 /** The exact current claim and the proof inspected by recovery; any new claim
  * or runtime checkpoint arriving afterwards invalidates our fenced write. */
@@ -203,6 +204,45 @@ async function recoverParent(db: Knex, row: RecoveryRow, resolution: Resolution 
     }) ? 'requeued' : 'stale';
 }
 
+/** Unlike an interrupted agent, a stopped worker's published-branch
+ * checkpoint can be compared against GitHub without doing any agent work.
+ * Re-arm only if it still binds the exact task in this generation. */
+async function recoverPendingPublication(db: Knex, row: RecoveryRow): Promise<Recovered | null> {
+    let payload: import('./taskQueue.types.js').IssueJobData;
+    try {
+        payload = JSON.parse(row.runtime_payload ?? row.payload);
+    } catch { return null; }
+    const saved = payload?.issuePublication;
+    if (!saved?.taskId || saved.repository !== `${payload.repoOwner}/${payload.repoName}`
+        || saved.issueNumber !== payload.number || !/^[a-f0-9]{40,64}$/.test(saved.commit?.commitHash)
+        || (row.task_key && row.task_key !== saved.taskId)) return null;
+    return db.transaction(async trx => {
+        const claim = () => exact(trx, row).where({ payload: row.payload, runtime_payload: row.runtime_payload });
+        if (!await claim().update({ claim_token: row.claim_token })) return 'stale';
+        const task = await trx('tasks').where({ task_id: saved.taskId }).first('job_id', 'initial_job_data', 'repository');
+        if (!task || task.repository?.toLowerCase() !== saved.repository.toLowerCase()) return 'held';
+        if (!matchesTask(row, task.job_id, task.initial_job_data)) {
+            // A successor may have entered its guard but not yet bound the
+            // existing task's job ID. Only its exact fenced predecessor counts.
+            if (!row.handoff_from || task.job_id !== row.handoff_from || !matchesTask({ ...row, id: row.handoff_from }, task.job_id, task.initial_job_data)) return 'held';
+            const prior = await trx('issue_dispatch_jobs').where({
+                id: row.handoff_from, dispatch_id: row.dispatch_id, task_key: saved.taskId,
+            }).first('id');
+            if (!prior) return 'held';
+        }
+        const history = await trx('task_history').where({ task_id: saved.taskId }).orderBy('history_id', 'desc').first('state', 'metadata');
+        if (!history) return 'held';
+        if (isTerminal(history.state)) {
+            const outcome = recoveredTaskResult(history.state, history.metadata, task.repository);
+            return await claim().update({ ...outcome, claim_token: null }) ? 'settled' : 'stale';
+        }
+        return await claim().update({
+            state: 'pending', claim_token: null, effects_started_at: null, effects_owner: null,
+            reason: null, restart_attestation: null,
+        }) ? 'requeued' : 'stale';
+    });
+}
+
 /** Parent effects are replayable only after fencing the prior worker: label
  * projections express the same state and ambiguous follow-up POSTs consult
  * the persisted commentStarted checkpoint and read back instead of resending.
@@ -228,5 +268,5 @@ export async function recoverInterruptedIssueDispatch(
     const noLaunch = Boolean(parseDispatchProcessIdentity(row.effects_owner)) && row.runtime_started_at === null;
     if (row.kind === 'execution' && !noLaunch && row.runtime_stopped_at === null && !resolution) return 'held';
     if (row.kind === 'parent') return recoverParent(db, row, resolution);
-    return recoverChild(db, row, dependencies.prepareTask);
+    return await recoverPendingPublication(db, row) ?? recoverChild(db, row, dependencies.prepareTask);
 }

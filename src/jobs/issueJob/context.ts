@@ -17,6 +17,8 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
   const correlatedLogger = logger.withCorrelation(correlationId);
   const stateManager = getStateManager();
 
+  if (issueRef.issuePublication) return initializePublicationContext(job, correlationId, correlatedLogger, stateManager);
+
   const primaryProcessingLabels = await getPrimaryProcessingLabels();
   const triggeringLabel = issueRef.triggeringLabel || primaryProcessingLabels[0] || 'AI';
 
@@ -92,5 +94,23 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
     AI_WAITING_TAG: `${triggeringLabel}-waiting`,
     AI_PRIMARY_TAG: triggeringLabel,
     PR_LABEL: await getPrLabel()
+  };
+}
+
+/** Publication uses the already pinned run even when the agent is no longer configured. */
+function initializePublicationContext(
+  job: Job<IssueJobData>, correlationId: string, correlatedLogger: JobContext['correlatedLogger'], stateManager: JobContext['stateManager'],
+): JobContext {
+  const { id: jobId, name: jobName, data: issueRef } = job;
+  if (!issueRef.issuePublication || !issueRef.correlationId || !issueRef.agentAlias || !issueRef.modelName) throw new Error('Pending publication has no pinned agent selection');
+  const { agentAlias, modelName, issuePublication: { triggeringLabel } } = issueRef;
+  return {
+    jobId, jobName, issueRef, correlationId, correlatedLogger, stateManager, agentAlias, modelName,
+    taskId: buildIssueTaskId({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, issueNumber: issueRef.number, agentAlias, modelName, correlationId }),
+    AI_PROCESSING_TAG: `${triggeringLabel}-processing`,
+    AI_DONE_TAG: `${triggeringLabel}-done`,
+    AI_WAITING_TAG: `${triggeringLabel}-waiting`,
+    AI_PRIMARY_TAG: triggeringLabel,
+    PR_LABEL: issueRef.issuePublication.prLabel,
   };
 }

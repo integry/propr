@@ -423,7 +423,7 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
 }
 
 type PollDrain = { polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } };
-type DrainObligation = PollDrain & { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
+type DrainObligation = PollDrain & { target: IssueUpdateTarget; pr?: number; branch?: string; publicationTaskId?: string; since: number; applied: string[]; owedAt: number };
 const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
 const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(target)}|branch:${branch}`;
 
@@ -434,14 +434,40 @@ const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(
  * must not proceed to open a PR when this fails.
  */
 export async function retainIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: PollDrain & { branch: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
-    const obligation: DrainObligation = { polling: drain.polling, target, branch: drain.branch, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
+    drain: PollDrain & { branch: string; publicationTaskId?: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
+    const obligation: DrainObligation = { polling: drain.polling, target, branch: drain.branch, publicationTaskId: drain.publicationTaskId, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     await retainIndexedDrain(redis, key(target), pendingDrainField(target, drain.branch), JSON.stringify(obligation));
 }
 
+const PROMOTE_EXACT_DRAIN = `if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('hset', KEYS[1], ARGV[1], ARGV[3]); return 1`;
+
+async function ownBranchDrain(redis: UpdateStore, target: IssueUpdateTarget, branch: string, taskId: string) {
+    const field = pendingDrainField(target, branch);
+    const [raw] = await redis.hmget(ISSUE_UPDATE_DRAINS_KEY, field);
+    if (!raw) return null;
+    const drain = JSON.parse(raw) as DrainObligation;
+    return drain.publicationTaskId === taskId && drain.branch === branch ? { field, raw, drain } : null;
+}
+
+/** Only an independently verified publication receipt can unlock this task's
+ * drain. Keep the existing indexed field so late issue updates stay covered. */
+export async function promoteIssueUpdatePublication(redis: UpdateStore, target: IssueUpdateTarget,
+    branch: string, taskId: string, pullRequestNumber: number): Promise<void> {
+    const owned = await ownBranchDrain(redis, target, branch, taskId);
+    if (!owned || owned.drain.pr !== undefined) return;
+    const exact = { ...owned.drain, pr: pullRequestNumber };
+    await redis.eval(PROMOTE_EXACT_DRAIN, 1, ISSUE_UPDATE_DRAINS_KEY, owned.field, owned.raw, JSON.stringify(exact));
+}
+
 /** Releases a drain retained for a branch on which no PR was opened. */
-export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget, branch: string): Promise<void> {
-    await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, branch));
+export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget, branch: string, taskId?: string, prNumber?: number): Promise<void> {
+    if (!taskId) {
+        await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, branch));
+        return;
+    }
+    const owned = await ownBranchDrain(redis, target, branch, taskId);
+    if (owned && (owned.drain.pr === undefined || owned.drain.pr === prNumber)) await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, owned.field, owned.raw);
 }
 
 /**
@@ -453,7 +479,7 @@ export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueU
  * @returns the updates now owed a redirection to the PR.
  */
 export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: PollDrain & { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
+    drain: PollDrain & { pr: number; since: number; applied: Iterable<string>; branch?: string; publicationTaskId?: string; owedAt?: number }): Promise<IssueUpdate[]> {
     const field = drainField(target, drain.pr);
     const obligation: DrainObligation = { polling: drain.polling, target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     const version = JSON.stringify(obligation);
@@ -466,7 +492,7 @@ export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target:
     // Release only the versions this drain settled; a drain retained again
     // meanwhile (a retry with another applied set) stays owed.
     await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, version);
-    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
+    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch, drain.publicationTaskId, drain.pr);
     return unhandled;
 }
 
@@ -538,6 +564,7 @@ async function settleDrain(redis: UpdateStore, field: string, raw: string,
         await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, raw);
         return;
     }
+    if (drain.publicationTaskId && !drain.pr) return; // A branch alone is not a PR receipt for this task.
     const pr = drain.pr ?? await options.findPullRequest(drain.target, drain.branch!);
     if (pr) await replayDrain(redis, field, raw, { ...drain, pr });
 }

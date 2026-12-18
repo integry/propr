@@ -16,7 +16,7 @@ import { redactSecrets } from '@propr/core';
 import { agentFailureLine, isUnfinishedRun, UNFINISHED_RUN_HEADLINE } from '@propr/shared';
 import { validatePRCreation } from '@propr/core';
 import type { RepoValidationResult, PRValidationResult } from '@propr/core';
-import type { IssueJobData } from '@propr/core';
+import type { IssueJobData, IssuePublicationCheckpoint } from '@propr/core';
 import { createPullRequest, ensureEpicBaseBranchExists, type PostProcessingResult } from './issueJobHelpers.js';
 import { addPullRequestProcessingLabels, issuePullRequestLabels } from './pullRequestProcessingLabels.js';
 import { handleCreatedPlanIssuePR, handleNoCodeChanges } from './issueJobPostProcessingHelpers.js';
@@ -31,6 +31,7 @@ import { taskPageUrl } from './taskPageUrl.js';
 import { describeFailureCause } from './failureCause.js';
 import type { PostProcessingStep } from './postProcessingStep.js';
 import { formatErrorBlock, getErrorMessage, handlePostProcessingFailure } from './issueJobPostProcessingFailure.js';
+import { makeIssuePublicationCheckpoint, persistIssuePublication, protectCheckpointedResult, publicationCheckpointAfterCooldown } from './issuePublicationCheckpoint.js';
 
 type RepoValidation = RepoValidationResult;
 type PRValidation = PRValidationResult;
@@ -137,6 +138,8 @@ export interface PostProcessOptions {
     issueUpdateCount?: number;
     /** Records a successfully published work branch for replacement attempts. */
     onBranchPushed?: () => Promise<void>;
+    /** Fences the pushed branch and rendered request before the first PR mutation. */
+    retainIssuePublication?: (saved: IssuePublicationCheckpoint) => Promise<void>;
     /** The task's starting commit, for the review digest. */
     diffBase?: string;
     /** `review` from the run's workflow snapshot. */
@@ -146,6 +149,7 @@ export interface PostProcessOptions {
 export interface PostProcessResult {
     commitResult: CommitResult | null;
     postProcessingResult: PostProcessingResult | null;
+    issuePublication?: IssuePublicationCheckpoint;
 }
 
 async function handleMissingCommit(options: PostProcessOptions): Promise<PostProcessingResult> {
@@ -173,6 +177,7 @@ async function openPullRequest(
     options: PostProcessOptions,
     commitResult: CommitResult,
     evidence: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>>['evidence'],
+    publication: Pick<Parameters<typeof createPullRequest>[3], 'preparePublication' | 'confirmPublication'>,
 ): Promise<PostProcessingResult & { pr: NonNullable<PostProcessingResult['pr']> }> {
     const { octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, PR_LABEL, correlatedLogger, taskId, stateManager } = options;
     // Check for cancellation before creating PR
@@ -184,9 +189,8 @@ async function openPullRequest(
         }
     }
 
-    // Self-heal a deleted epic base branch (e.g. after its Epic PR was
-    // closed) so the child PR isn't rejected with base "invalid" on rerun.
-    if (issueRef.baseBranch) {
+    const prepareBase = async () => {
+        if (!issueRef.baseBranch) return;
         await ensureEpicBaseBranchExists(octokit, {
             owner: issueRef.repoOwner,
             repo: issueRef.repoName,
@@ -194,7 +198,9 @@ async function openPullRequest(
             defaultBranch: repoValidation.repoData?.defaultBranch,
             correlatedLogger
         });
-    }
+    };
+    const { preparePublication, confirmPublication } = publication;
+    if (!preparePublication) await prepareBase();
 
     const result = await createPullRequest(
         octokit, issueRef, worktreeInfo,
@@ -213,6 +219,12 @@ async function openPullRequest(
             review: options.review,
             issueBody: currentIssueData.data.body,
             issueUpdateCount: options.issueUpdateCount,
+            confirmPublication,
+            ...(preparePublication && { preparePublication: async request => {
+                const checkpoint = await preparePublication(request);
+                await prepareBase();
+                return checkpoint;
+            } }),
         }
     );
     // Committed and pushed work without a pull request must never reach the success path.
@@ -231,6 +243,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
     let postProcessingResult: PostProcessingResult | null = null;
     let preparedVisualPreview: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>> | undefined;
     let step: PostProcessingStep | undefined;
+    let pendingPublication: Omit<IssuePublicationCheckpoint, 'retryAt'> | undefined;
 
     try {
         postProcessingResult = await settleUnpublishedOutcome(options);
@@ -280,12 +293,17 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         correlatedLogger.debug('Waiting for branch propagation...');
         await setTimeout(3000);
 
-        const openedPullRequest = await openPullRequest(options, commitResult, preparedVisualPreview.evidence);
-        postProcessingResult = openedPullRequest;
-        step = undefined;
-
+        const preparePublication = makeIssuePublicationCheckpoint(options, commitResult, saved => { pendingPublication = saved; });
+        const confirmPublication = async (prNumber: number) => {
+            if (!pendingPublication || !options.retainIssuePublication) return;
+            pendingPublication = { ...pendingPublication, pullRequestNumber: prNumber };
+            await persistIssuePublication(options.retainIssuePublication, { ...pendingPublication, retryAt: 0 });
+        };
+        const openedPullRequest = await openPullRequest(options, commitResult, preparedVisualPreview.evidence, { preparePublication, confirmPublication });
+        postProcessingResult = protectCheckpointedResult(openedPullRequest, !!pendingPublication);
         // Publish the redirect before the done marker closes trigger-based intake.
         await handoffIssueUpdates(options, openedPullRequest.pr);
+        step = undefined;
         // Update plan issue status to 'under_review' now the PR exists
         await handleCreatedPlanIssuePR({ issueRef, currentIssueData, prNumber: openedPullRequest.pr.number, correlatedLogger, taskId });
 
@@ -295,9 +313,12 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         await autoAssignCompletedPullRequest(options, openedPullRequest);
 
     } catch (postProcessingError) {
+        const deferred = await publicationCheckpointAfterCooldown(step, pendingPublication, postProcessingError);
+        if (deferred) return { commitResult, postProcessingResult: null, issuePublication: deferred };
         // A user cancellation is not a failed step; the task is already cancelled.
         const failedStep = getErrorMessage(postProcessingError) === EXECUTION_ABORTED_MESSAGE ? undefined : step;
         postProcessingResult = await handlePostProcessingFailure(options, postProcessingError, { step: failedStep, commitResult });
+        postProcessingResult = protectCheckpointedResult(postProcessingResult, !!pendingPublication);
     } finally {
         try {
             await cleanupPreparedVisualPreviewEvidence(preparedVisualPreview);
@@ -450,7 +471,7 @@ export async function performFinalValidation(options: FinalValidationOptions): P
     let resolvedPostProcessingResult = postProcessingResult;
 
     // A blocked run deliberately published nothing, so there is no pull request to find or recreate.
-    if (claudeResult?.success && worktreeInfo?.branchName && !postProcessingResult?.blocked) {
+    if (claudeResult?.success && worktreeInfo?.branchName && !postProcessingResult?.blocked && !postProcessingResult?.noUncheckedPrRecovery) {
         try {
             resolvedPostProcessingResult = await handlePRValidation({ ...options, claudeResult });
         } catch (validationError) {

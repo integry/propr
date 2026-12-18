@@ -21,7 +21,7 @@ export {
     calculateUsageLimitDelay, handleSimpleUsageLimitError, handleUsageLimitError, handleGenericError,
     type UsageLimitError, type GenericErrorOptions
 } from './errorHandlers.js';
-import type { ClaudeCodeResponse, IssueJobData, JobResult, WorkerStateManager, WorktreeInfo, CommitResult, RepoValidationResult, CompletionCommentParts, PushFailureRecord, ReviewConfig } from '@propr/core';
+import type { ClaudeCodeResponse, IssueJobData, IssuePublicationCheckpoint, WorkerStateManager, WorktreeInfo, CommitResult, RepoValidationResult, CompletionCommentParts, PushFailureRecord, ReviewConfig } from '@propr/core';
 import { PR_BODY_MAX_LENGTH, extractAcceptanceCriteria, rewriteWorkspaceLinks, stripStatusSlot, type PrBodyPiece } from '@propr/shared';
 import { loadPullRequestTemplate, recordPullRequestTemplateError } from './pullRequestTemplate.js';
 import { readReviewDigestChanges, recordReviewDigest } from './reviewDigestLazy.js';
@@ -55,6 +55,8 @@ export interface PostProcessingResult {
     blocked?: { explanation: string; uncommittedFiles: string[] };
     /** The publication step that failed after the agent finished; no pull request was opened. */
     failedStep?: PostProcessingStep;
+    /** A checkpointed attempt was reconciled already; never adopt or retarget by branch alone. */
+    noUncheckedPrRecovery?: boolean;
 }
 
 type Octokit = {
@@ -83,6 +85,9 @@ interface CreatePROptions {
     /** The issue body; its acceptance criteria become the digest checklist. */
     issueBody?: string | null;
     issueUpdateCount?: number;
+    /** Capture the exact rendered request before GitHub or the epic-base preparation can defer it. */
+    preparePublication?: (request: { title: string; body: string; baseBranch: string }) => Promise<IssuePublicationCheckpoint>;
+    confirmPublication?: (number: number) => Promise<void>;
 }
 
 export function buildIssueReference(
@@ -240,15 +245,12 @@ function withIssueUpdateSummary(body: string, count = 0): string {
     return `${body}\n\n## Issue updates\n\nApplied ${count} maintainer update${count === 1 ? '' : 's'} received after this task was queued.`;
 }
 
-export async function createPullRequest(
-    octokit: Octokit,
-    issueRef: IssueJobData,
-    worktreeInfo: WorktreeInfo,
-    options: CreatePROptions
-): Promise<PostProcessingResult> {
-    const { commitResult, claudeResult, modelName, repoValidation, PR_LABEL, correlatedLogger, issueTitle, visualPreview } = options;
-    const jobId = `${issueRef.repoOwner}-${issueRef.repoName}-${issueRef.number}`;
+const issueJobName = (issue: IssueJobData) => `${issue.repoOwner}-${issue.repoName}-${issue.number}`;
 
+async function renderIssuePullRequest(
+    octokit: Octokit, issueRef: IssueJobData, worktreeInfo: WorktreeInfo, options: CreatePROptions,
+) {
+    const { issueTitle, modelName, commitResult, claudeResult, repoValidation, correlatedLogger, visualPreview } = options;
     const modelShortName = getModelShortName(modelName);
     const baseBranch = issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main';
 
@@ -278,36 +280,55 @@ export async function createPullRequest(
             digest: completion.digest,
         }),
         loadTemplate: () => loadPullRequestTemplate({ octokit, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, baseBranch, correlationId: issueRef.correlationId }),
-        maxBodyLength: templateBodyLengthBudget(visualPreviewSection) - pullRequestStatusBlockReserve(statusBlock),
+        maxBodyLength: templateBodyLengthBudget(visualPreviewSection) - pullRequestStatusBlockReserve(statusBlock) - (options.preparePublication ? 80 : 0),
         onError: message => recordPullRequestTemplateError({ stateManager: options.stateManager, taskId: options.taskId, message, correlatedLogger }),
-        context: { jobId, issueNumber: issueRef.number },
+        context: { jobId: issueJobName(issueRef), issueNumber: issueRef.number },
     });
     const basePrBody = withIssueUpdateSummary(renderedBody, options.issueUpdateCount);
     const prBody = withPullRequestStatusBlock(appendVisualPreviewSection(basePrBody, visualPreviewSection), statusBlock);
     const createdTitle = await initialPullRequestTitle(`${issueRef.repoOwner}/${issueRef.repoName}`, prTitle);
 
+    return { baseBranch, basePrBody, createdTitle, prBody };
+}
+
+export async function createPullRequest(
+    octokit: Octokit,
+    issueRef: IssueJobData,
+    worktreeInfo: WorktreeInfo,
+    options: CreatePROptions
+): Promise<PostProcessingResult> {
+    const { modelName, PR_LABEL, correlatedLogger } = options;
+    const jobId = issueJobName(issueRef);
+    const { baseBranch, basePrBody, createdTitle, prBody } = await renderIssuePullRequest(octokit, issueRef, worktreeInfo, options);
+    const publication = await options.preparePublication?.({ title: createdTitle, body: prBody, baseBranch });
+    const target = { owner: issueRef.repoOwner, repo: issueRef.repoName };
     let prResponse: CreatedPullRequestResponse;
     try {
         prResponse = await octokit.request<CreatedPullRequestResponse>('POST /repos/{owner}/{repo}/pulls', {
-            owner: issueRef.repoOwner,
-            repo: issueRef.repoName,
+            ...target,
             title: createdTitle,
             head: worktreeInfo.branchName,
             base: baseBranch,
-            body: prBody,
+            body: publication?.request.body ?? prBody,
             draft: false
         });
     } catch (prError) {
-        correlatedLogger.warn({
-            jobId,
-            issueNumber: issueRef.number,
-            branchName: worktreeInfo.branchName,
-            error: (prError as Error).message
-        }, 'Direct PR creation failed, checking if PR already exists...');
-
-        return await findExistingPR({ octokit, issueRef, worktreeInfo, prError: prError as Error, correlatedLogger, PR_LABEL, modelName });
+        const { GitHubRateLimitError } = await import('@propr/core');
+        // A known temporary refusal is a publication checkpoint, not a second API call or a failed run.
+        if (GitHubRateLimitError && prError instanceof GitHubRateLimitError) throw prError;
+        if (publication) {
+            const { lookupPendingPullRequest } = await import('./issuePublicationPullRequest.js');
+            const pull = await lookupPendingPullRequest(octokit, publication, target);
+            if (!pull) throw prError;
+            prResponse = { data: pull };
+        } else return await findAfterUncheckedCreateFailure({ octokit, issueRef, worktreeInfo, prError: prError as Error, correlatedLogger, PR_LABEL, modelName });
     }
 
+    if (publication) {
+        const { selectPublicationPullRequest } = await import('./issuePublicationPullRequest.js');
+        selectPublicationPullRequest(publication, prResponse.data as Parameters<typeof selectPublicationPullRequest>[1]);
+        await options.confirmPublication?.(prResponse.data.number);
+    }
     correlatedLogger.info({
         jobId,
         issueNumber: issueRef.number,
@@ -315,41 +336,9 @@ export async function createPullRequest(
         prUrl: prResponse.data.html_url
     }, 'PR created successfully');
 
-    // The one label call for a new PR: the processing label and the model label
-    // (for follow-up comments to use the same model). Labelling sits outside the
-    // creation try so nothing after it can fall back to findExistingPR and label again.
-    await addPullRequestProcessingLabels(octokit, { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, prNumber: prResponse.data.number },
-        pullRequestLabelsFor(issueRef, PR_LABEL, modelName), { correlatedLogger, presentLabels: pullRequestLabelNames(prResponse.data.labels) });
-
-    if (visualPreview && commitResult && visualPreview.evidence.assets.length > 0) {
-        try {
-            await publishPullRequestVisualPreviews({
-                owner: issueRef.repoOwner,
-                repo: issueRef.repoName,
-                pullRequestNumber: prResponse.data.number,
-                body: basePrBody,
-                evidence: visualPreview.evidence,
-                worktreePath: visualPreview.worktreePath,
-                octokit
-            });
-            correlatedLogger.info({ prNumber: prResponse.data.number, previewCount: visualPreview.evidence.assets.length }, 'Uploaded visual previews to pull request');
-        } catch (previewError) {
-            correlatedLogger.warn({ prNumber: prResponse.data.number, error: (previewError as Error).message }, 'Could not upload visual previews; publishing a text-only explanation');
-            try {
-                await writePullRequestBody(octokit, {
-                    owner: issueRef.repoOwner,
-                    repo: issueRef.repoName,
-                    pullNumber: prResponse.data.number,
-                    body: appendVisualPreviewSection(basePrBody, renderVisualPreviewUploadFailureSection(
-                        visualPreview.evidence,
-                        { authenticationFailure: isVisualPreviewUploadAuthenticationError(previewError) }
-                    ))
-                });
-            } catch (fallbackError) {
-                correlatedLogger.warn({ prNumber: prResponse.data.number, error: (fallbackError as Error).message }, 'Could not publish the text-only visual preview upload explanation');
-            }
-        }
-    }
+    // Preview uploads rewrite the body; leave the publication receipt in those rewrites, too.
+    const previewBase = publication ? `${basePrBody}\n\n${publication.request.marker}` : basePrBody;
+    await finishCreatedIssuePullRequest({ octokit, issueRef, options, pullRequest: prResponse.data, basePrBody: previewBase });
 
     return {
         success: true,
@@ -360,6 +349,61 @@ export async function createPullRequest(
         },
         updatedLabels: []
     };
+}
+
+async function findAfterUncheckedCreateFailure(input: FindExistingPROptions): Promise<PostProcessingResult> {
+    const { issueRef, worktreeInfo, prError, correlatedLogger } = input;
+    correlatedLogger.warn({
+        jobId: issueJobName(issueRef),
+        issueNumber: issueRef.number,
+        branchName: worktreeInfo.branchName,
+        error: prError.message,
+    }, 'Direct PR creation failed, checking if PR already exists...');
+
+    return await findExistingPR(input);
+}
+
+async function finishCreatedIssuePullRequest(input: {
+    octokit: Octokit; issueRef: IssueJobData; options: CreatePROptions;
+    pullRequest: CreatedPullRequestResponse['data']; basePrBody: string;
+}): Promise<void> {
+    const { octokit, issueRef, options: { commitResult, modelName, PR_LABEL, correlatedLogger, visualPreview }, pullRequest, basePrBody } = input;
+    // The one label call for a new PR: the processing label and the model label
+    // (for follow-up comments to use the same model). Labelling sits outside the
+    // creation try so nothing after it can fall back to findExistingPR and label again.
+    await addPullRequestProcessingLabels(octokit, { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, prNumber: pullRequest.number },
+        pullRequestLabelsFor(issueRef, PR_LABEL, modelName), { correlatedLogger, presentLabels: pullRequestLabelNames(pullRequest.labels) });
+
+    if (visualPreview && commitResult && visualPreview.evidence.assets.length > 0) {
+        try {
+            await publishPullRequestVisualPreviews({
+                owner: issueRef.repoOwner,
+                repo: issueRef.repoName,
+                pullRequestNumber: pullRequest.number,
+                body: basePrBody,
+                evidence: visualPreview.evidence,
+                worktreePath: visualPreview.worktreePath,
+                octokit
+            });
+            correlatedLogger.info({ prNumber: pullRequest.number, previewCount: visualPreview.evidence.assets.length }, 'Uploaded visual previews to pull request');
+        } catch (previewError) {
+            correlatedLogger.warn({ prNumber: pullRequest.number, error: (previewError as Error).message }, 'Could not upload visual previews; publishing a text-only explanation');
+            try {
+                await writePullRequestBody(octokit, {
+                    owner: issueRef.repoOwner,
+                    repo: issueRef.repoName,
+                    pullNumber: pullRequest.number,
+                    body: appendVisualPreviewSection(basePrBody, renderVisualPreviewUploadFailureSection(
+                        visualPreview.evidence,
+                        { authenticationFailure: isVisualPreviewUploadAuthenticationError(previewError) }
+                    ))
+                });
+            } catch (fallbackError) {
+                correlatedLogger.warn({ prNumber: pullRequest.number, error: (fallbackError as Error).message }, 'Could not publish the text-only visual preview upload explanation');
+            }
+        }
+    }
+
 }
 
 interface FindExistingPROptions {
@@ -406,62 +450,4 @@ async function findExistingPR(options: FindExistingPROptions): Promise<PostProce
     } catch { throw prError; }
 }
 
-interface FinalResultResults {
-    worktreeInfo: WorktreeInfo | undefined;
-    claudeResult: ClaudeCodeResponse | null;
-    postProcessingResult: PostProcessingResult | null;
-    commitResult: CommitResult | null;
-}
-
-function determineResultStatus(claudeResult: ClaudeCodeResponse | null, postProcessingResult: PostProcessingResult | null, commitResult: CommitResult | null): string {
-    if (!claudeResult?.success) return 'claude_processing_failed';
-    if (postProcessingResult?.pr) return 'complete_with_pr';
-    if (postProcessingResult?.blocked) return 'blocked';
-    // Committed work, or a failed publication step, without a pull request is not "no changes".
-    if (commitResult || postProcessingResult?.failedStep) return 'publication_failed';
-    return 'claude_success_no_changes';
-}
-
-function buildClaudeResultSection(claudeResult: ClaudeCodeResponse | null): { success: boolean } {
-    return {
-        success: claudeResult?.success ?? false,
-        executionTime: claudeResult?.executionTime ?? 0,
-        modifiedFiles: claudeResult?.modifiedFiles ?? [],
-        conversationLog: claudeResult?.conversationLog ?? [],
-        error: claudeResult?.error ?? null,
-        sessionId: claudeResult?.sessionId ?? null,
-        conversationId: claudeResult?.conversationId ?? null,
-        model: claudeResult?.model ?? null,
-        tokenUsage: claudeResult?.tokenUsage ?? null
-    } as { success: boolean };
-}
-
-function buildPostProcessingSection(postProcessingResult: PostProcessingResult | null): { success: boolean; pr: PostProcessingResult['pr']; updatedLabels: string[] } {
-    return {
-        success: postProcessingResult?.success ?? false,
-        pr: postProcessingResult?.pr ?? null,
-        updatedLabels: postProcessingResult?.updatedLabels ?? []
-    };
-}
-
-export function buildFinalResult(issueRef: IssueJobData, localRepoPath: string, results: FinalResultResults): JobResult {
-    const { worktreeInfo, claudeResult, postProcessingResult, commitResult } = results;
-    const legacyStatus = determineResultStatus(claudeResult, postProcessingResult, commitResult);
-    const pr = postProcessingResult?.pr;
-    const durable = issueRef.durableDispatchId !== undefined;
-    const status = durable && pr && legacyStatus === 'claude_processing_failed' ? 'partial_with_pr' : legacyStatus;
-    // The PR number and no-change opt-in survive loss of a best-effort projection
-    // write. Keep legacy JobResults byte-for-byte unchanged.
-    const reason = status === 'claude_success_no_changes' && postProcessingResult?.noChangeAutoMerge !== undefined
-        ? (postProcessingResult.noChangeAutoMerge ? 'no_change_auto_merge' : 'no_change_completed')
-        : pr && ['complete_with_pr', 'partial_with_pr'].includes(status) ? `${status}:${pr.number}` : undefined;
-    return {
-        status,
-        ...(durable && reason ? { reason } : {}),
-        issueNumber: issueRef.number,
-        repository: `${issueRef.repoOwner}/${issueRef.repoName}`,
-        gitSetup: { localRepoPath, worktreeCreated: !!worktreeInfo, branchName: worktreeInfo?.branchName },
-        claudeResult: buildClaudeResultSection(claudeResult),
-        postProcessing: buildPostProcessingSection(postProcessingResult)
-    };
-}
+export { buildFinalResult } from './issueJob/finalResult.js';
