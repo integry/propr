@@ -17,6 +17,7 @@ const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../hetzner-cl
 
 const API = 'https://api.hetzner.cloud/v1';
 const SETTINGS = { location: 'fsn1', serverType: 'cx32', image: 'ubuntu-24.04', agentImage: `registry.example.com/propr/agent@sha256:${'0'.repeat(64)}`, cliVersion: '0.9.4' };
+const CATALOG = `${API}/server_types?name=cx32`;
 const PROVISIONING_ID = 'prv-00000000-0000-4000-8000-000000000001';
 
 /** A test context with the manifest's own permissions, hosts and connection, and the call's secret inputs. */
@@ -39,11 +40,14 @@ test('the manifest declares a host provider over the Hetzner API host only, with
 
 test('provision creates a labelled Ubuntu server whose boot script installs Docker, pulls the agent image and joins, without the token', async () => {
   const { ctx, requests, logs, state, respond } = kit();
+  respond(CATALOG, { json: fixture('server-types') });
   respond(`${API}/servers`, { status: 201, json: fixture('server-created') });
   const result = await handlers.provision(provisionInput(), ctx);
   assert.deepEqual(parsePluginRunnerProvisionResult(result), { machineId: '42', state: 'starting' });
-  assert.equal(requests.length, 1);
-  const [request] = requests;
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].url, CATALOG);
+  assert.equal(requests[0].init.method ?? 'GET', 'GET');
+  const [, request] = requests;
   assert.equal(request.url, `${API}/servers`);
   assert.equal(request.init.method, 'POST');
   assert.equal(request.connection, 'api-token');
@@ -101,12 +105,21 @@ test('provision refuses without a bootstrap handoff or in ephemeral mode, before
 
 test('a retried provision whose server exists finds it by its labels instead of creating another', async () => {
   const { ctx, requests, respond } = kit();
-  respond(`${API}/servers`, { status: 409, json: fixture('uniqueness-error') });
   respond(`${API}/servers?label_selector=`, { json: fixture('servers-list') });
   const result = await handlers.provision(provisionInput({ attempt: 2 }), ctx);
   assert.deepEqual(result, { machineId: '42', state: 'starting' });
-  assert.equal(requests.filter(r => r.init.method === 'POST').length, 1);
-  assert.equal(decodeURIComponent(requests[1].url.split('label_selector=')[1].split('&')[0]), `propr-plugin=hetzner-cloud,propr-provisioning-id=${PROVISIONING_ID}`);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].init.method ?? 'GET', 'GET');
+  assert.equal(decodeURIComponent(requests[0].url.split('label_selector=')[1].split('&')[0]), `propr-plugin=hetzner-cloud,propr-instance=${TEST_INSTANCE_ID},propr-provisioning-id=${PROVISIONING_ID}`);
+});
+
+test('a provider uniqueness refusal still reconciles an already created server', async () => {
+  const { ctx, respond, requests } = kit();
+  respond(CATALOG, { json: fixture('server-types') });
+  respond(`${API}/servers`, { status: 409, json: fixture('uniqueness-error') });
+  respond(`${API}/servers?label_selector=`, { json: fixture('servers-list') });
+  assert.deepEqual(await handlers.provision(provisionInput(), ctx), { machineId: '42', state: 'starting' });
+  assert.equal(requests.filter(request => request.init.method === 'POST').length, 1);
 });
 
 test('Maximum servers stops provision before a server is created', async () => {
@@ -177,6 +190,7 @@ test('price is the server type alone in a location the API lists no IPv4 price f
 
 test('a refused token is a permanent failure that says what to fix', async () => {
   const { ctx, respond } = kit();
+  respond(CATALOG, { json: fixture('server-types') });
   respond(`${API}/servers`, { status: 401, json: { error: { code: 'unauthorized', message: 'unable to authenticate' } } });
   await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent && /HTTP 401/.test(e.message));
   // A Read-only token: Hetzner answers 403 `forbidden`; the message keeps the code and says what to set.
@@ -190,9 +204,80 @@ test('a refused token is a permanent failure that says what to fix', async () =>
 test('the setting options list locations and server types from the API', async () => {
   const { ctx, respond } = kit();
   respond(`${API}/locations`, { json: { locations: [{ id: 1, name: 'fsn1', city: 'Falkenstein', country: 'DE' }] } });
-  respond(`${API}/server_types?per_page=50`, { json: fixture('server-types') });
+  const current = (fixture('server-types') as { server_types: Record<string, PluginJsonValue>[] }).server_types[0];
+  const mixed = { ...current, locations: [
+    { name: 'fsn1', deprecation: { announced: '2026-01-01T00:00:00Z', unavailable_after: '2026-05-01T00:00:00Z' } },
+    { name: 'hel1', deprecation: null },
+  ] };
+  respond(`${API}/server_types?per_page=50&page=1`, { json: { server_types: [
+    mixed,
+    { ...mixed, name: 'cax21', architecture: 'arm' },
+    { ...mixed, name: 'cx-old', locations: [mixed.locations[0]] },
+  ], meta: { pagination: { next_page: 2 } } } });
+  respond(`${API}/server_types?per_page=50&page=2`, { json: { server_types: [{ ...current, name: 'cx42' }] } });
   assert.deepEqual(await handlers.locationOptions({ kind: 'setting_options', setting: 'location' }, ctx), { options: [{ value: 'fsn1', label: 'fsn1 (Falkenstein, DE)' }] });
-  assert.deepEqual(await handlers.serverTypeOptions({ kind: 'setting_options', setting: 'serverType' }, ctx), { options: [{ value: 'cx32', label: 'cx32: 4 vCPU, 8 GB' }] });
+  assert.deepEqual(await handlers.serverTypeOptions({ kind: 'setting_options', setting: 'serverType' }, ctx), { options: [
+    { value: 'cx32', label: 'cx32: 4 vCPU, 8 GB · hel1' },
+    { value: 'cx42', label: 'cx42: 4 vCPU, 8 GB · fsn1, hel1' },
+  ] });
+});
+
+const catalogType = (fixture('server-types') as { server_types: Record<string, PluginJsonValue>[] }).server_types[0];
+const activeLocation = { name: 'fsn1', available: true, deprecation: null };
+
+test('an announced future retirement does not prevent an existing supported runner from creating a replacement', async () => {
+  const { ctx, respond, requests } = kit();
+  respond(CATALOG, { json: { server_types: [{ ...catalogType, locations: [{
+    ...activeLocation, deprecation: { announced: '2026-01-01T00:00:00Z', unavailable_after: '2099-01-01T00:00:00Z' },
+  }] }] } });
+  respond(`${API}/servers`, { status: 201, json: fixture('server-created') });
+  assert.deepEqual(await handlers.provision(provisionInput(), ctx), { machineId: '42', state: 'starting' });
+  assert.equal(requests[0].url, CATALOG);
+  assert.equal(requests[1].init.method, 'POST');
+});
+
+test('preflight refuses unsupported architecture, location, retirement and unknown types without creating a server', async () => {
+  for (const [serverTypes, message] of [
+    [[{ ...catalogType, architecture: 'arm' }], /require linux\/amd64/],
+    [[{ ...catalogType, locations: [{ ...activeLocation, name: 'hel1' }] }], /does not offer cx32 in fsn1/],
+    [[{ ...catalogType, locations: [{
+      ...activeLocation, deprecation: { announced: '2000-01-01T00:00:00Z', unavailable_after: '2001-01-01T00:00:00Z' },
+    }] }], /retired cx32 in fsn1/],
+    [[], /no longer exists/],
+  ] as const) {
+    const { ctx, respond, requests } = kit();
+    respond(CATALOG, { json: { server_types: JSON.parse(JSON.stringify(serverTypes)) as PluginJsonValue } });
+    await assert.rejects(handlers.provision(provisionInput(), ctx),
+      (error: unknown) => error instanceof PluginDeliveryError && error.permanent && message.test(error.message));
+    assert.deepEqual(requests.map(request => request.init.method ?? 'GET'), ['GET']);
+  }
+});
+
+test('unreadable catalogs and temporary capacity do not make a write or permanently block the runner', async () => {
+  for (const body of [
+    {},
+    { server_types: [{ ...catalogType, locations: null }] },
+    { server_types: [{ ...catalogType, architecture: null }] },
+    { server_types: [{ ...catalogType, locations: [{ ...activeLocation, deprecation: {} }] }] },
+    { server_types: [{ ...catalogType, locations: [{ ...activeLocation, available: false }] }] },
+  ] as PluginJsonValue[]) {
+    const { ctx, respond, requests } = kit();
+    respond(CATALOG, { json: body });
+    await assert.rejects(handlers.provision(provisionInput(), ctx),
+      (error: unknown) => error instanceof PluginDeliveryError && !error.permanent);
+    assert.deepEqual(requests.map(request => request.init.method ?? 'GET'), ['GET']);
+  }
+});
+
+test('a provider availability change after successful preflight is retryable, but other 412 refusals are not', async () => {
+  for (const [code, permanent] of [['resource_unavailable', false], ['other_refusal', true]] as const) {
+    const { ctx, respond, requests } = kit();
+    respond(CATALOG, { json: fixture('server-types') });
+    respond(`${API}/servers`, { status: 412, json: { error: { code } } });
+    await assert.rejects(handlers.provision(provisionInput(), ctx),
+      (error: unknown) => error instanceof PluginDeliveryError && error.permanent === permanent);
+    assert.deepEqual(requests.map(request => request.init.method ?? 'GET'), ['GET', 'POST']);
+  }
 });
 
 const checkInput = { kind: 'connection_check', connection: 'api-token', runners: [] } as const;

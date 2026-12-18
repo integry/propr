@@ -1,5 +1,5 @@
 import {
-  PluginDeliveryError,
+  PLUGIN_SETTING_OPTIONS_LIMITS, PluginDeliveryError,
   type PluginConnectionCheckResult, type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
   type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings,
   type PluginRunnerStatusInput, type PluginRunnerStatusResult, type PluginSettingOption,
@@ -42,7 +42,20 @@ const service: ProviderService = {
 
 interface HetznerServer { id: number; name: string; status: string; labels: Record<string, string> }
 interface PriceEntry { location: string; price_hourly: { net: string; gross: string } }
-interface HetznerServerType { name: string; description: string; cores: number; memory: number; deprecated?: boolean | null; prices: PriceEntry[] }
+interface HetznerServerTypeLocation {
+  name: string;
+  available?: boolean;
+  deprecation: { unavailable_after: string } | null;
+}
+interface HetznerServerType {
+  name: string;
+  cores: number;
+  memory: number;
+  architecture?: string;
+  locations?: HetznerServerTypeLocation[];
+  prices: PriceEntry[];
+}
+interface ServerTypePage { server_types?: HetznerServerType[]; meta?: { pagination?: { next_page?: number | null } } }
 
 /** Hetzner label values: at most 63 characters, alphanumeric at both ends, `-_.` inside. */
 const LABEL_VALUE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)$/;
@@ -112,6 +125,34 @@ export function serverSettings(settings: PluginRunnerSettings): ServerSettings {
   return { location, serverType, image, agentImage: settingText(settings, 'agentImage'), cliPackage: `propr-cli@${cliVersion}` };
 }
 
+/** Validate the selected tuple before a billable create; cleanup never consults this evolving catalog. */
+async function validateNewServerType(settings: ServerSettings, ctx: PluginContext): Promise<void> {
+  const { location, serverType } = settings;
+  const { body } = await providerRequest<ServerTypePage>(ctx, service, `${API}/server_types?name=${encodeURIComponent(serverType)}`);
+  if (!Array.isArray(body?.server_types)) throw new PluginDeliveryError('Hetzner did not return a readable Server type catalog; no server was created');
+  const type = body.server_types.find(entry => entry?.name === serverType);
+  if (!type) throw new PluginDeliveryError(`The Hetzner Server type ${serverType} no longer exists; choose a current x86 type`, { permanent: true });
+  if (typeof type.architecture !== 'string' || !type.architecture) throw new PluginDeliveryError('Hetzner did not report the Server type architecture; no server was created');
+  if (type.architecture !== 'x86') {
+    throw new PluginDeliveryError(`The Hetzner Server type ${serverType} is not x86; ProPR runner images require linux/amd64`, { permanent: true });
+  }
+  if (!Array.isArray(type.locations)) throw new PluginDeliveryError('Hetzner did not return a readable location catalog for the Server type; no server was created');
+  const offer = type.locations.find(entry => entry?.name === location);
+  if (!offer) {
+    throw new PluginDeliveryError(`Hetzner does not offer ${serverType} in ${location}; change the runner's Location or Server type`, { permanent: true });
+  }
+  if (offer.deprecation !== null) {
+    const cutoff = typeof offer.deprecation?.unavailable_after === 'string' ? Date.parse(offer.deprecation.unavailable_after) : NaN;
+    if (!Number.isFinite(cutoff)) throw new PluginDeliveryError('Hetzner did not return a readable retirement date for the selected Server type and Location; no server was created');
+    if (cutoff <= Date.now()) {
+      throw new PluginDeliveryError(`Hetzner retired ${serverType} in ${location}; choose a current Server type`, { permanent: true });
+    }
+  }
+  if (offer.available === false) {
+    throw new PluginDeliveryError(`Hetzner has no current capacity for ${serverType} in ${location}; no server was created`, { retryAfterMs: 5 * 60_000 });
+  }
+}
+
 /** Create the server (or find the one an earlier attempt created). Returns at once; the server boots and joins on its own. */
 export async function provisionServer(input: PluginRunnerProvisionInput, ctx: PluginContext): Promise<PluginRunnerProvisionResult> {
   if (input.mode !== 'host') throw new PluginDeliveryError('The Hetzner Cloud provider runs host runners only', { permanent: true });
@@ -125,6 +166,7 @@ export async function provisionServer(input: PluginRunnerProvisionInput, ctx: Pl
     'propr-runner': labelValue(input.tags['propr-runner'], 'runner id'),
     'propr-plugin': PLUGIN_LABEL,
   };
+  const provisioningSelector = { 'propr-plugin': PLUGIN_LABEL, 'propr-instance': labels['propr-instance'], 'propr-provisioning-id': labels['propr-provisioning-id'] };
   const maxServers = typeof ctx.settings.maxServers === 'number' ? ctx.settings.maxServers : 0;
   if (maxServers > 0) {
     const servers = await serversLabelled(ctx, { 'propr-plugin': PLUGIN_LABEL, 'propr-instance': labels['propr-instance'] });
@@ -133,6 +175,9 @@ export async function provisionServer(input: PluginRunnerProvisionInput, ctx: Pl
     if (servers.length >= maxServers) {
       throw new PluginDeliveryError(`This instance already has ${servers.length} Hetzner servers, the plugin's maximum (Maximum servers); the server is not created`, { retryAfterMs: 5 * 60_000 });
     }
+  } else if (input.attempt > 1) {
+    const [existing] = await serversLabelled(ctx, provisioningSelector);
+    if (existing) return { machineId: String(existing.id), state: 'starting' };
   }
   let userData: string;
   try {
@@ -140,6 +185,7 @@ export async function provisionServer(input: PluginRunnerProvisionInput, ctx: Pl
   } catch (error) {
     throw new PluginDeliveryError(`The boot script could not be rendered: ${(error as Error).message}. Check the runner's Agent image and the instance URL.`, { permanent: true });
   }
+  await validateNewServerType(settings, ctx);
   try {
     const { body } = await providerRequest<{ server?: unknown }>(ctx, service, `${API}/servers`, {
       method: 'POST',
@@ -152,9 +198,14 @@ export async function provisionServer(input: PluginRunnerProvisionInput, ctx: Pl
     if (!server) throw new PluginDeliveryError('Hetzner Cloud created no server');
     return { machineId: String(server.id), state: 'starting' };
   } catch (error) {
+    // The catalog's availability can change between the preflight and the create.
+    if (error instanceof ProviderApiError && error.status === 412 && error.code === 'resource_unavailable') {
+      throw new PluginDeliveryError(`Hetzner could not create ${settings.serverType} in ${settings.location}: provider capacity changed or a required resource is unavailable`,
+        { retryAfterMs: error.retryAfterMs });
+    }
     // A server with this name exists: an earlier attempt created it, and its answer was lost.
     if (error instanceof ProviderApiError && error.status === 409 && error.reason === 'uniqueness_error') {
-      const [existing] = await serversLabelled(ctx, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': labels['propr-provisioning-id'] });
+      const [existing] = await serversLabelled(ctx, provisioningSelector);
       if (existing) return { machineId: String(existing.id), state: 'starting' };
       throw new PluginDeliveryError(`A server named ${serverName(input.provisioningId)} exists in the project but was not created by this plugin; it is left alone`, { permanent: true });
     }
@@ -226,9 +277,26 @@ export async function locationChoices(ctx: PluginContext): Promise<PluginSetting
 }
 
 export async function serverTypeChoices(ctx: PluginContext): Promise<PluginSettingOption[]> {
-  const { body } = await providerRequest<{ server_types?: HetznerServerType[] }>(ctx, service, `${API}/server_types?per_page=50`);
-  return (body?.server_types ?? []).filter(t => typeof t.name === 'string' && SLUG.test(t.name) && !t.deprecated)
-    .map(t => ({ value: t.name, label: `${t.name}: ${t.cores} vCPU, ${t.memory} GB` }));
+  const options = new Map<string, PluginSettingOption>();
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const { body } = await providerRequest<ServerTypePage>(ctx, service, `${API}/server_types?per_page=${PAGE_SIZE}&page=${page}`);
+    if (!Array.isArray(body?.server_types)) throw new PluginDeliveryError('Hetzner did not return a readable Server type catalog');
+    for (const type of body.server_types) {
+      if (typeof type?.name !== 'string' || !SLUG.test(type.name) || type.architecture !== 'x86' || !Array.isArray(type.locations)) continue;
+      const locations = [...new Set(type.locations.filter(offer => offer?.deprecation === null && typeof offer.name === 'string' && SLUG.test(offer.name)).map(offer => offer.name))].sort();
+      if (!locations.length || !Number.isFinite(type.cores) || !Number.isFinite(type.memory)) continue;
+      // The settings-options SDK does not pass a selected Location. Annotate each
+      // choice, then reject unsupported combinations again immediately before create.
+      const suffix = locations.join(', ');
+      options.set(type.name, {
+        value: type.name,
+        label: `${type.name}: ${type.cores} vCPU, ${type.memory} GB · ${suffix.length > 100 ? `${suffix.slice(0, 99)}…` : suffix}`,
+      });
+      if (options.size >= PLUGIN_SETTING_OPTIONS_LIMITS.options) return [...options.values()];
+    }
+    if (!body.meta?.pagination?.next_page) break;
+  }
+  return [...options.values()];
 }
 
 /**
