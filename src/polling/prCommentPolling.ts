@@ -1,11 +1,13 @@
 import {
     checkCommentIgnore, checkCommentTrigger, COMMENT_BATCH_DELAY_MS, extractLlmFromLabels, filterCommentByAuthor,
     generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
-    hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
+    hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, resolveModelAlias,
     pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
+    type CollectAutomaticCiReport,
     type AgentIntakeBlocker, type CommentJobData, type PrOriginLookup, type UnprocessedComment,
 } from '@propr/core';
 import type { Redis } from 'ioredis';
+import { preparePolledOrdinaryComment, type PRComment } from './prCommentIntake.js';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
 import { createPollingGate } from './prCommentGate.js';
@@ -25,16 +27,6 @@ interface PullRequest extends CommentPollPR {
     base?: { repo?: { id?: number; html_url?: string } };
 }
 
-interface PRComment {
-    id: number;
-    body: string | null;
-    user: { id: number; login: string };
-    created_at: string;
-    pull_request_review_id?: number;
-    path?: string;
-    line?: number;
-    diff_hunk?: string;
-}
 
 interface PollingConfig {
     redisClient: Redis;
@@ -44,6 +36,8 @@ interface PollingConfig {
     MODEL_LABEL_PATTERN: string;
     readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
     inCooldown?: () => boolean;
+    /** Internal opt-in, only supplied by verified GitHub polling. */
+    collectAutomaticCiReport?: CollectAutomaticCiReport;
     routingPolicy?: readonly unknown[];
     readPrOrigins?: () => Promise<PrOriginLookup | undefined>;
 }
@@ -257,17 +251,6 @@ async function recordPausedIntake(config: PollingConfig, repository: string, num
     return true;
 }
 
-/** Retain the original resource proof before follow-up keywords are stripped. */
-function commentAdmissionProof(comment: PRComment, context: CommentContext, number: number): Pick<UnprocessedComment, 'agentAdmissionParentProof' | 'agentAdmissionParent'> {
-    return {
-        agentAdmissionParentProof: comment.body ?? undefined,
-        agentAdmissionParent: parentScopeFromIssueBody(comment.body, {
-            repoOwner: context.owner, repoName: context.repo, number, commentId: comment.id,
-            commentType: comment.pull_request_review_id ? 'review' : 'issue',
-        }),
-    };
-}
-
 async function collectUnprocessedComments(
     commentsByTime: PRComment[],
     pr: PullRequest,
@@ -283,7 +266,8 @@ async function collectUnprocessedComments(
     let everyRecipientKnown = true;
 
     const hasProcessingLabel = await hasValidTriggerLabel(pr.labels || []);
-    let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
+    const labelLlm = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
+    let selectedLlm: string | null = labelLlm;
     let retry = false;
     const onDeferred = () => { retry = true; };
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
@@ -333,17 +317,12 @@ async function collectUnprocessedComments(
 
         const llm = extractModelFromComment(comment.body ?? '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
         if (llm) selectedLlm = llm;
-
-        const enhancedCommentBody = buildEnhancedCommentBody(comment, PR_FOLLOWUP_TRIGGER_KEYWORDS);
-
-        unprocessedComments.push({
-            id: comment.id,
-            body: enhancedCommentBody,
-            ...commentAdmissionProof(comment, commentContext, pr.number),
-            author: commentAuthor,
-            type: commentType,
-            hasCodeContext: !!(comment.pull_request_review_id && comment.diff_hunk)
+        const queuedComment = await preparePolledOrdinaryComment({
+            collect: config.collectAutomaticCiReport, pr, comment, owner, repo, labelLlm, commentType,
+            explicitModels: [llm, triggerResult.extractedLlm], triggerKeywords: PR_FOLLOWUP_TRIGGER_KEYWORDS,
         });
+        if (!queuedComment) continue;
+        unprocessedComments.push(queuedComment);
         if (Number.isSafeInteger(comment.user.id)) recipientIds.add(String(comment.user.id));
         else everyRecipientKnown = false;
     }
@@ -363,34 +342,6 @@ function extractModelFromComment(body: string, triggerKeywords: string[]): strin
         if (llmMatch) return resolveModelAlias(llmMatch[1]);
     }
     return null;
-}
-
-function buildEnhancedCommentBody(comment: PRComment, triggerKeywords: string[]): string {
-    let enhancedCommentBody = comment.body ?? '';
-    if (triggerKeywords.length > 0) {
-        for (const keyword of triggerKeywords) {
-            const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            enhancedCommentBody = enhancedCommentBody.replace(new RegExp(`${escapedKeyword}(:\\w+)?`, 'g'), '');
-        }
-    }
-    enhancedCommentBody = enhancedCommentBody.trim();
-
-    if (comment.pull_request_review_id) {
-        const codeContext: string[] = [];
-        if (comment.path) codeContext.push(`File: ${comment.path}`);
-        if (comment.line) codeContext.push(`Line: ${comment.line}`);
-        if (comment.diff_hunk) {
-            codeContext.push('Code context:');
-            codeContext.push('```diff');
-            codeContext.push(comment.diff_hunk);
-            codeContext.push('```');
-        }
-
-        if (codeContext.length > 0) {
-            enhancedCommentBody = `${comment.body}\n\n--- Review Comment Context ---\n${codeContext.join('\n')}`;
-        }
-    }
-    return enhancedCommentBody;
 }
 
 async function enqueuePRCommentJob(

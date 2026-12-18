@@ -105,6 +105,19 @@ function readActionsFooter(body: string, scope: AutomaticCiScope): Pick<Extract<
     return { runId, workflowPath };
 }
 
+function boundComment(scope: AutomaticCiScope, comment: AutomaticCiComment) {
+    const { user, body, id, issue_url: issueUrl, updated_at: updated } = comment;
+    if (!positiveId(scope.prNumber) || !positiveId(id) || !positiveId(user?.id)
+        || user.type !== 'Bot' || typeof user.login !== 'string'
+        || typeof body !== 'string' || body.length > 65_536) return;
+    const updatedAt = typeof updated === 'string' ? Date.parse(updated) : NaN;
+    if (!positiveId(updatedAt)) return;
+    const issue = typeof issueUrl === 'string' ? ISSUE_URL.exec(issueUrl) : null;
+    if (!issue || issue[0] !== issueUrl || !sameRepository(issue[1], issue[2], scope) || issue[3] !== String(scope.prNumber)) return;
+
+    return { body, id, updated, updatedAt, authorId: user.id, login: user.login };
+}
+
 /**
  * Call only after the normal intake gates, on the raw author/body from a verified
  * issue_comment delivery or authenticated GitHub response. Neither a body marker
@@ -116,20 +129,14 @@ export function classifyAutomaticCiReport(
     intent: ExplicitIntent & { eventType: string },
     configuredAppLogins: ReadonlySet<string>,
 ): AutomaticCiReport | undefined {
-    const { user, body, id, issue_url: issueUrl, updated_at: updated } = comment;
-    if (intent.eventType !== 'issue_comment' || intent.hasExplicitCommand || intent.hasExplicitModel
-        || !positiveId(scope.prNumber) || !positiveId(id) || !positiveId(user?.id)
-        || user.type !== 'Bot' || typeof user.login !== 'string'
-        || typeof body !== 'string' || body.length > 65_536) return;
-    const updatedAt = typeof updated === 'string' ? Date.parse(updated) : NaN;
-    if (!positiveId(updatedAt)) return;
-    const issue = typeof issueUrl === 'string' ? ISSUE_URL.exec(issueUrl) : null;
-    if (!issue || issue[0] !== issueUrl || !sameRepository(issue[1], issue[2], scope) || issue[3] !== String(scope.prNumber)) return;
-
+    if (intent.eventType !== 'issue_comment' || intent.hasExplicitCommand || intent.hasExplicitModel) return;
+    const bound = boundComment(scope, comment);
+    if (!bound) return;
+    const { body, id, updated, updatedAt, authorId, login } = bound;
     const revision = createHash('sha256').update(JSON.stringify([updated, body])).digest('hex');
-    const identity = { scope: { ...scope }, commentId: id, authorId: user.id, revision, updatedAt };
-    if (user.login === ACTIONS_LOGIN) {
-        if (user.id !== ACTIONS_ACTOR_ID) return;
+    const identity = { scope: { ...scope }, commentId: id, authorId, revision, updatedAt };
+    if (login === ACTIONS_LOGIN) {
+        if (authorId !== ACTIONS_ACTOR_ID) return;
         const actions = readActionsFooter(body, scope);
         if (actions) return { ...identity, origin: 'github-actions', ...actions };
         return;
@@ -137,12 +144,13 @@ export function classifyAutomaticCiReport(
 
     // Only the existing instance-configured own-bot allowlist is accepted from a
     // GitHub-authenticated author. GitHub never lets a human choose a [bot] login.
-    if (!configuredAppLogins.has(user.login) || !user.login.endsWith('[bot]')) return;
+    if (!configuredAppLogins.has(login) || !login.endsWith('[bot]')) return;
     const headSha = readProprHead(body);
     if (headSha) return { ...identity, origin: 'propr-app', headSha };
 }
 
 /** Re-read the exact comment under the installation. The raw body is not prompt text. Never follow a comment URL. */
+// eslint-disable-next-line max-params -- Keep installation, actor allowlist, and raw intent callback explicit.
 export async function rereadAutomaticCiReport(
     scope: AutomaticCiScope,
     commentId: number,
@@ -208,12 +216,16 @@ function verifiedActionsRunSha(value: unknown, report: Extract<AutomaticCiReport
         || record(run.repository)?.id !== pr.repoId || record(run.head_repository)?.id !== pr.repoId
         || pr.headRepoId !== pr.repoId || run.head_branch !== pr.headRef || !isSha(run.head_sha)
         || !Array.isArray(run.pull_requests) || run.pull_requests.length !== 1) return;
-    const associated = record(run.pull_requests[0]);
+    if (matchesActionsAssociation(run.pull_requests[0], pr)) return run.head_sha;
+}
+
+function matchesActionsAssociation(value: unknown, pr: OpenPr): boolean {
+    const associated = record(value);
     const head = record(associated?.head);
     const base = record(associated?.base);
-    if (associated?.id === pr.id && associated.number === pr.number
+    return associated?.id === pr.id && associated.number === pr.number
         && head?.sha === pr.headSha && head.ref === pr.headRef && record(head.repo)?.id === pr.repoId
-        && base?.ref === pr.baseRef && record(base.repo)?.id === pr.repoId) return run.head_sha;
+        && base?.ref === pr.baseRef && record(base.repo)?.id === pr.repoId;
 }
 
 /**
@@ -223,13 +235,15 @@ function verifiedActionsRunSha(value: unknown, report: Extract<AutomaticCiReport
  * For a synthetic merge SHA, GitHub must also return its exact live merge object
  * with the current base and PR head as ordered parents.
  */
-export async function resolveAutomaticCiHead(report: AutomaticCiReport, github: AutomaticCiEvidenceClient): Promise<AutomaticCiHeadProof> {
+export async function resolveAutomaticCiHead(
+    report: AutomaticCiReport, github: AutomaticCiEvidenceClient, options?: { expectedBranch?: string },
+): Promise<AutomaticCiHeadProof> {
     const { owner, repo } = report.scope;
     const unverified = { status: 'unverified' } as const;
     try {
         const parameters = { owner, repo };
         const pr = await getOpenPr(report.scope, github);
-        if (!pr) return unverified;
+        if (!pr || (options?.expectedBranch && pr.headRef !== options.expectedBranch)) return unverified;
         const current = { status: 'current', headSha: pr.headSha } as const;
         if (report.origin === 'propr-app') {
             if (!isSha(report.headSha)) return unverified;
@@ -242,12 +256,16 @@ export async function resolveAutomaticCiHead(report: AutomaticCiReport, github: 
         if (!runSha) return unverified;
         if (runSha === pr.headSha) return current;
         if (runSha !== pr.mergeSha) return unverified;
-        const { data: mergeData } = await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { ...parameters, commit_sha: runSha });
-        const merge = record(mergeData);
-        if (merge?.sha === runSha && Array.isArray(merge.parents) && merge.parents.length === 2
-            && record(merge.parents[0])?.sha === pr.baseSha && record(merge.parents[1])?.sha === pr.headSha) return current;
+        if (await verifySyntheticMerge(report.scope, github, runSha, pr)) return current;
     } catch {
         // Missing/unsupported/transient GitHub evidence is not permission to coalesce.
     }
     return unverified;
+}
+
+async function verifySyntheticMerge(scope: AutomaticCiScope, github: AutomaticCiEvidenceClient, runSha: string, pr: OpenPr): Promise<boolean> {
+    const { data } = await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner: scope.owner, repo: scope.repo, commit_sha: runSha });
+    const merge = record(data);
+    return merge?.sha === runSha && Array.isArray(merge.parents) && merge.parents.length === 2
+        && record(merge.parents[0])?.sha === pr.baseSha && record(merge.parents[1])?.sha === pr.headSha;
 }

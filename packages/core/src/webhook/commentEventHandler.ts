@@ -21,7 +21,7 @@ import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
 import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
-import { ultrafixInstructionSource, ultrafixInstructionCount, ultrafixInstructionText, prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
+import { ultrafixInstructionSource, ultrafixInstructionCount, ultrafixInstructionText, prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, parseReasoningLevelFromLabels, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
 import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
@@ -34,6 +34,8 @@ import { enqueueCommentPluginCommand } from '../plugins/pluginCommandDeliveries.
 import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendingCommentDrain.js';
 import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
 import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
+import { classifyAutomaticCiReport, type AutomaticCiReport } from './automaticCiFollowupEvidence.js';
+import type { CollectAutomaticCiReport } from './automaticCiCooldownIngress.js';
 
 export interface UltrafixDeps {
     loadIndependent?: () => Promise<boolean>;
@@ -99,6 +101,8 @@ export interface CommentEventConfig {
     MODEL_LABEL_PATTERN?: string;
     processCommentEvent?: typeof processCommentEvent;
     readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
+    /** Internal opt-in, only supplied by verified GitHub intake. */
+    collectAutomaticCiReport?: CollectAutomaticCiReport;
     /** Receipt identity supplied by an authenticated API submission. */
     jobId?: string;
     /** Called immediately before a durable queue or batch write. */
@@ -115,13 +119,13 @@ interface PRJobData extends CommentJobData {
 }
 
 interface CommentContext { eventType: CommentEventType; prNumber: number; owner: string; repo: string }
-interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string }
-interface EnqueueCommentOptions { startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
+interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string; automaticCiReport?: AutomaticCiReport }
+interface EnqueueCommentOptions { startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun; automaticCiReport?: AutomaticCiReport }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
 type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
 type CommandJobFields = Pick<CommentJobData, 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions'>;
-type PRComment = { id: number; created_at: string; updated_at: string; body: string; user: { id?: number; login: string; type?: string }; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
+type PRComment = { id: number; created_at: string; updated_at: string; body: string; issue_url?: string; user: { id?: number; login: string; type?: string }; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
 type ManualCommandTakeover = { workEpoch: number; hadAutomaticWork: boolean; commentRevisionIdentity: string };
 
 /**
@@ -1263,7 +1267,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     if (command) return command;
 
     // Fetch PR labels early to check for processing label
-    const { prLabels } = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
+    const { branchName, prLabels } = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
     const hasProcessingLabel = await prHasProcessingLabel(prLabels);
 
     // Check trigger: PR must have a processing label OR comment must contain trigger keyword
@@ -1293,15 +1297,50 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return { status: 'ignored', reason: 'duplicate_delivery' };
     }
 
+    const automatic = await considerAutomaticCiFollowup({
+        config, rawComment, context: { owner, repo, prNumber, eventType },
+        branchName, prLabels, configuredBotUsernames, parsedCommand, triggerResult, correlatedLogger,
+    });
+    if (automatic.collected) return acceptedCommentDisposition(comment.id, false);
+    const automaticCiReport = automatic.evidence;
+
     const existingJob = await checkExistingJob(prNumber, owner, repo);
     if (existingJob) {
-        await storeCommentForBatch(comment, commentAuthor, { eventType, prNumber, owner, repo }, { ...config, correlationId } as StoreCommentConfig);
+        await storeCommentForBatch(comment, commentAuthor, { eventType, prNumber, owner, repo }, { ...config, correlationId, automaticCiReport });
         correlatedLogger.info({ pullRequestNumber: prNumber, repository: repoFullName, commentId: comment.id }, 'A job for this PR is already active or waiting, stored comment for batch processing');
         return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
     }
 
-    await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
+    await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId, automaticCiReport });
     return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
+}
+
+async function considerAutomaticCiFollowup(params: {
+    config: CommentEventConfig;
+    rawComment: PRComment;
+    context: CommentContext;
+    branchName: string;
+    prLabels: Label[];
+    configuredBotUsernames: Set<string>;
+    parsedCommand: ReturnType<typeof parseSlashCommand>;
+    triggerResult: ReturnType<typeof checkCommentTrigger>;
+    correlatedLogger: ReturnType<typeof logger.withCorrelation>;
+}): Promise<{ evidence?: AutomaticCiReport; collected?: true }> {
+    const { config, rawComment, context: { owner, repo, prNumber, eventType }, branchName, prLabels, configuredBotUsernames,
+        parsedCommand, triggerResult, correlatedLogger } = params;
+    const collect = config.collectAutomaticCiReport;
+    if (!collect || eventType !== 'issue_comment'
+        || parentScopeFromIssueBody(rawComment.body, { repoOwner: owner, repoName: repo, number: prNumber, commentId: rawComment.id, commentType: 'issue' })) return {};
+    const evidence = classifyAutomaticCiReport({ owner, repo, prNumber }, rawComment, {
+        eventType, hasExplicitCommand: Boolean(parsedCommand), hasExplicitModel: Boolean(triggerResult.extractedLlm),
+    }, configuredBotUsernames);
+    if (!evidence) return {};
+    if (!await collect({ evidence, route: {
+        repoOwner: owner, repoName: repo, pullRequestNumber: prNumber, branchName,
+        llm: resolveLlm(null, prLabels, { modelLabelPattern: config.MODEL_LABEL_PATTERN ?? '^llm-(.+)$', prNumber, correlatedLogger }),
+        reasoningLevel: parseReasoningLevelFromLabels(prLabels),
+    } })) return { evidence };
+    return { evidence, collected: true };
 }
 
 async function checkExistingJob(prNumber: number, owner: string, repo: string): Promise<boolean> {
@@ -1354,7 +1393,7 @@ async function storeCommentForBatch(comment: BatchComment, commentAuthor: string
         id: comment.id,
         createdAt: comment.created_at,
         body: pendingCommentBody,
-        agentAdmissionParentProof: comment.body,
+        ...(config.automaticCiReport ? { automaticCiReport: config.automaticCiReport } : { agentAdmissionParentProof: comment.body }),
         agentAdmissionParent: parentScopeFromIssueBody(comment.body, { repoOwner: owner, repoName: repo, number: prNumber, commentId: comment.id, commentType: reviewComment ? 'review' : 'issue' }),
         author: commentAuthor,
         type: reviewComment ? 'review' : 'issue',
@@ -1477,12 +1516,19 @@ function queuedCommentTrackingKey(context: CommentContext, options: EnqueueComme
     return `pr-comment-processed:${context.owner}:${context.repo}:${context.prNumber}:${comment.id}`;
 }
 
+function attachAutomaticCiReport(comment: UnprocessedComment, evidence?: AutomaticCiReport): void {
+    if (!evidence) return;
+    comment.automaticCiReport = evidence;
+    delete comment.agentAdmissionParentProof;
+}
+
 async function enqueueNewCommentJob(comment: { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
     const { eventType, prNumber, owner, repo } = eventContext;
     const { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, correlationId, MODEL_LABEL_PATTERN = '^llm-(.+)$', commandMeta, prefetchedPRData, ultrafixMeta, commentRevisionIdentity, pluginCommand } = options;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
     const { unprocessedComment, llmFromKeywords } = prepareComment(comment, commentAuthor, eventType, PR_FOLLOWUP_TRIGGER_KEYWORDS);
+    attachAutomaticCiReport(unprocessedComment, options.automaticCiReport);
     const { branchName, prLabels } = prefetchedPRData || await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
     const llm = resolveLlm(llmFromKeywords, prLabels, { modelLabelPattern: MODEL_LABEL_PATTERN, prNumber, correlatedLogger, commandMeta });
     // The /use or /switch model rides on the comment too, so a batch, handoff

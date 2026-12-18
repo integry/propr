@@ -975,3 +975,6 @@ export { classifyAutomaticCiReport, readAutomaticCiOpenPRHead, rereadAutomaticCi
 export type { AutomaticCiEvidenceClient, AutomaticCiHeadProof, AutomaticCiReport, AutomaticCiScope } from './webhook/automaticCiFollowupEvidence.js';
 
 export { onlyAutomaticCiRetryComments, readAutomaticCiCooldownSchedule, verifyAutomaticCiFallbackWake, verifyAutomaticCiCooldownWake } from './queue/automaticCiCooldownWake.js';
+export { getSystemBotUsernames } from './webhook/followupAssignmentGate.js';
+export { automaticCiCooldownReceiptKey, createAutomaticCiCooldownIngress, publishAutomaticCiCooldownIngress } from './webhook/automaticCiCooldownIngress.js';
+export type { CollectAutomaticCiReport } from './webhook/automaticCiCooldownIngress.js';
