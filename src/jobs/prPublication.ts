@@ -1,11 +1,11 @@
 import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations, getAuthenticatedOctokit, getRepoUrl, logger, salvageFailedPush } from '@propr/core';
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
-import { AutomaticCiHeadChanged } from './prAutomaticCiHeadChanged.js';
+import { AutomaticCiHeadChanged, matchesAutomaticCiHead } from './prAutomaticCiHeadChanged.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
 import { DotMergeOwnershipUnverifiedError, DotMergePublicationRefusedError, DotMergePublicationStoppedError } from './dotMergePublicationError.js';
 import { FollowupHandoffOwnershipLostError } from './prCommentHandoffOwnership.js';
-import { isGeneratedContinuationBranch, pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitTarget.js';
+import { isGeneratedContinuationBranch, resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
     announceContinuation, continuationStatus, continuationTarget, ensurePRContinuation, findPRContinuation,
     isEmptyPullRequestError, reserveContinuation, savePublicationCheckpoint,
@@ -82,10 +82,9 @@ export class PullRequestPublication {
         const { data: pr } = await this.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
         });
-        const head = pullRequestHeadRepository(pr.head.repo);
-        if (pr.state !== 'open' || pr.head.sha !== this.automaticCiHead || pr.head.ref !== this.source.head.ref
-            || pr.base.ref !== this.source.base.ref || head?.repoOwner.toLowerCase() !== repoOwner.toLowerCase()
-            || head.repoName.toLowerCase() !== repoName.toLowerCase()) throw new AutomaticCiHeadChanged();
+        if (!matchesAutomaticCiHead(pr, {
+            repoOwner, repoName, headSha: this.automaticCiHead, headRef: this.source.head.ref, baseRef: this.source.base.ref,
+        })) throw new AutomaticCiHeadChanged();
         await this.automaticCiOwnsRun?.();
     }
 

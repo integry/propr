@@ -1,5 +1,6 @@
 import { parseClaimedComments, type FollowupHandoffRecord } from './followupHandoffStore.js';
-import { recoveryRefsMatch } from './followupHandoffDeliveryProof.js';
+import { matchesAutomaticCiHead } from './prAutomaticCiHeadChanged.js';
+import type { PullRequestHead } from './prGitTarget.js';
 import { splitHandoffRepository, type ResumeFollowupHandoffParams, type ResumeOutcome } from './followupHandoffResumeTypes.js';
 
 export class PinnedRecoveryHeld extends Error {
@@ -20,16 +21,18 @@ export async function publishRecoveredFollowup(
     if (!record.head_sha || remoteHead !== record.head_sha) {
         throw new PinnedRecoveryHeld(await guard.hold('head_advanced_externally'));
     }
+    const pin = { ...target, headSha: record.head_sha, headRef: record.head_ref, baseRef: record.base_ref };
     return params.git.push(record.worktree_path, target, {
-        expectedHead: record.head_sha, commitHash,
+        expectedHead: pin.headSha, commitHash,
         beforePush: async () => {
-            if (!await recoveryRefsMatch(params, record)) {
-                const hold = await guard.checkCancelled();
-                if (hold) throw new PinnedRecoveryHeld(hold);
-                throw new PinnedRecoveryHeld(await guard.hold('pr_binding_mismatch'));
-            }
+            const { data } = await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+                owner, repo, pull_number: record.pull_request,
+            });
+            const pr = data as { state?: string; head?: PullRequestHead; base?: { ref?: string } };
+            const obsolete = record.target_repository !== record.repository || !matchesAutomaticCiHead(pr, pin);
             const hold = await guard.checkCancelled();
             if (hold) throw new PinnedRecoveryHeld(hold);
+            if (obsolete) throw new PinnedRecoveryHeld(await guard.hold('pr_binding_mismatch'));
         },
     });
 }

@@ -286,6 +286,7 @@ function bindAutomaticCiPublication(params: AutomaticCiExecuteParams, publicatio
     const { taskId, stateManager, lockKey, lockToken, context, state } = params;
     if (!context.automaticCiHead) return;
     publication.pinAutomaticCiHead(context.automaticCiHead, async () => {
+        signal.throwIfAborted();
         checkTerminalStateAfterExecution(await stateManager.getTaskState(taskId), taskId, context.correlatedLogger);
         if (state.followupHandoff) {
             await assertFollowupHandoffOwnsPublication(state, redisClient, lockKey, lockToken);
