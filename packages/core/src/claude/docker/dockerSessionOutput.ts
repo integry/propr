@@ -1,5 +1,6 @@
 interface JsonLineMessage {
     type?: string;
+    subtype?: string;
     event?: string;
     message?: { id?: string; model?: string };
     session_id?: string;
@@ -11,6 +12,7 @@ interface JsonLineMessage {
 export interface SessionLineInspectionContext {
     messageTimestamps: Map<string, string>;
     state: { sessionIdDetected: boolean };
+    onClaudeInit?: () => void;
     onSessionId?: (sessionId: string, conversationId?: string) => void | Promise<void>;
     /** Replaces the `session_id` field lookup for providers that report their session differently. */
     sessionIdFromLine?: (line: string) => string | undefined;
@@ -39,6 +41,7 @@ export function inspectSessionMessageLine(
     if (!line.trim()) return;
     try {
         const message: JsonLineMessage = JSON.parse(line);
+        if (message.type === 'system' && message.subtype === 'init' && typeof message.session_id === 'string' && message.session_id) context.onClaudeInit?.();
         if (message.type === 'assistant' || message.type === 'user') {
             const messageId = message.message?.id
                 || `${message.type}-${JSON.stringify(message).substring(0, 100)}`;
