@@ -10,24 +10,26 @@
  * interest in the activity envelope.
  */
 
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import Dashboard from './Dashboard';
+import { SUMMARY_COALESCE_MS } from './Dashboard/useDashboardSummary';
 import { SocketContext, type SocketContextValue } from '../contexts/SocketContext';
 import {
   getDashboardActive,
   getDashboardAttention,
   getDashboardNarrative,
+  getDashboardNarrativeStatus,
   getDashboardOutcomes,
   getDashboardStats,
 } from '../api/dashboardApi';
-// The envelope these frames imitate is the one `activityEvents` declares:
-// `entityId` and a resolved `terminal`, which is what the server publishes.
-import type { ActivityChange, ActivityDomain, ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
+import type { ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
 import {
   activeItem,
   activeResponse,
+  activity,
   attentionItem,
   attentionResponse,
   outcomeItem,
@@ -94,22 +96,6 @@ const mockActive = vi.mocked(getDashboardActive);
 const mockOutcomes = vi.mocked(getDashboardOutcomes);
 const mockStats = vi.mocked(getDashboardStats);
 const mockNarrative = vi.mocked(getDashboardNarrative);
-
-/** One pushed activity frame, in the envelope the server publishes. */
-const activity = (
-  domain: ActivityDomain,
-  change: ActivityChange,
-  overrides: Partial<ActivityUpdatePayload> = {},
-): ActivityUpdatePayload => ({
-  eventType: 'activity:update',
-  domain,
-  change,
-  entityId: 'task-1',
-  repository: 'acme/app',
-  terminal: change === 'completed' || change === 'failed' || change === 'cancelled',
-  occurredAt: new Date().toISOString(),
-  ...overrides,
-});
 
 /** Delivers one frame in its own flush, so only coalescing can collapse a burst. */
 async function push(payload: ActivityUpdatePayload): Promise<void> {
@@ -244,17 +230,31 @@ describe('Dashboard push-driven refreshes', () => {
     expect(await screen.findByRole('link', { name: /Review pull request/ })).toBeInTheDocument();
   });
 
-  it('regenerates the activity summary when a task stops for a human', async () => {
-    // The transition the "what needs my attention" narrative exists to surface.
-    // The server publishes it as `blocked`; this is the consumer half of that
-    // contract, held on its own so a terminal frame cannot carry it.
-    renderDashboard();
-    await waitForSections();
-    await waitFor(() => expect(mockNarrative).toHaveBeenCalledTimes(1));
+  it('refreshes attention on a blocked task, and regenerates the narrative only when available', async () => {
+    vi.useFakeTimers();
+    try {
+      renderDashboard();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      expect(screen.getByTestId('needs-attention-empty')).toBeInTheDocument();
+      expect(mockAttention).toHaveBeenCalledTimes(1);
+      expect(mockNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
 
-    await push(activity('task', 'blocked', { entityId: 'waiting-on-you' }));
+      mockAttention.mockResolvedValue(attentionResponse([
+        attentionItem({ kind: 'task_action_required', state: 'action_required' }),
+      ]));
+      await push(activity('task', 'blocked', { entityId: 'waiting-on-you' }));
+      // Cross the narrative debounce as well as the normal dashboard refresh.
+      await act(async () => { await vi.advanceTimersByTimeAsync(SUMMARY_COALESCE_MS * 2); });
 
-    await waitFor(() => expect(mockNarrative).toHaveBeenCalledTimes(2));
+      expect(screen.getByText('Checkout retries never fire')).toBeInTheDocument();
+      expect(mockAttention).toHaveBeenCalledTimes(2);
+      expect(mockStats).toHaveBeenCalledTimes(1);
+      expect(mockOutcomes).toHaveBeenCalledTimes(1);
+      expect(getDashboardNarrativeStatus).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 1 : 0);
+      expect(mockNarrative).toHaveBeenCalledTimes(DASHBOARD_AI_ACTIVITY_AVAILABLE ? 2 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('issues no request for activity in another repository', async () => {
