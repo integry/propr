@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { PluginHealthView, PluginView } from '../../api/pluginsApi';
 import { ArrowLeft } from 'lucide-react';
 import { PageHeading } from '../../components/ui/PageHeading';
+import type { PluginHealthView, PluginView } from '../../api/pluginsApi';
 import { PluginConfigureStep } from './PluginConfigureStep';
 import { PluginConnections } from './PluginConnections';
 import { PluginActivity, PluginHealthBadge } from './PluginActivity';
@@ -19,6 +19,7 @@ import { usePluginRunners, type PluginRunners } from './usePluginRunners';
 import { buttonClass, CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
+import { isOfficialPlugin, pluginPresentation } from './pluginPresentation';
 
 const back = (
   <Link to={PLUGINS_PATH} className="inline-flex min-h-11 items-center gap-1 text-sm font-medium text-teal-700 hover:text-teal-800 sm:min-h-0">
@@ -33,13 +34,13 @@ const focusStep = (number: number) => document.getElementById(pluginStepToggleId
  * keeps that choice. When a step collapses and takes focus with it, move focus to the next step or keep it on
  * the completed step's heading if setup is finished.
  */
-function useStepDisplays(view: PluginView | null, runners: PluginRunners) {
+function useStepDisplays(view: PluginView | null, runners: PluginRunners, signingIn: boolean) {
   const [chosen, setChosen] = useState<Partial<Record<PluginStepKey, boolean>>>({});
   const steps = view ? pluginStepStatuses(view, runners) : [];
   const current = currentStep(steps);
   const hasCheckResult = view?.connections.some(connection => connection.state === 'connected' && connection.check);
   const expanded = (step: PluginStepStatus) => chosen[step.key] ?? (
-    step.key === current?.key || (step.key === 'connect' && !!hasCheckResult)
+    step.key === current?.key || (step.key === 'connect' && (signingIn || !!hasCheckResult))
   );
   const display = (step: PluginStepStatus): PluginStepDisplay => ({
     ...step, expanded: expanded(step), current: step.key === current?.key,
@@ -97,6 +98,7 @@ function NextStep({ current, use }: { current: PluginStepStatus | null; use: Plu
 function PluginDetailHeader({ view, health, canSetUp }: { view: PluginView; health?: PluginHealthView; canSetUp: boolean }) {
   const { manifest } = view;
   const homepage = safeHttpsUrl(manifest?.homepage);
+  const presentation = manifest ? pluginPresentation(manifest) : null;
   return (
     <header className="flex gap-3">
       <PluginIcon category={manifest?.category} />
@@ -106,12 +108,13 @@ function PluginDetailHeader({ view, health, canSetUp }: { view: PluginView; heal
           <PluginStateBadge view={view} />
           {view.installation && <PluginHealthBadge health={health} />}
         </PageHeading>
-        {manifest && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{manifest.description}</p>}
+        {presentation && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{presentation.summary}</p>}
         <p className="flex flex-wrap gap-x-3 text-xs text-slate-500">
           {manifest && <span>{CATEGORY_LABELS[manifest.category]}</span>}
           {manifest && <span>Version {manifest.version}</span>}
-          {homepage && <ExternalLink href={homepage}>Homepage</ExternalLink>}
+          {homepage && <ExternalLink href={homepage}>{manifest && isOfficialPlugin(manifest.id) ? 'Setup guide' : 'Homepage'}</ExternalLink>}
         </p>
+        {presentation?.note && <p className="text-sm text-slate-700 [overflow-wrap:anywhere]">{presentation.note}</p>}
         {!canSetUp && <p className="text-sm text-amber-800">
           This plugin is no longer in this ProPR version.
           {view.installation?.enabled ? ' It can only be disabled or uninstalled.' : view.installation && ' It can only be uninstalled.'}
@@ -132,7 +135,7 @@ export function PluginDetail({ id }: { id: string }) {
   const activity = usePluginActivity(id, Boolean(view?.installation));
   const runners = usePluginRunners(view);
   const canSetUp = Boolean(view?.available && view.manifest);
-  const { steps, current, byKey, open } = useStepDisplays(canSetUp ? view : null, runners);
+  const { steps, current, byKey, open } = useStepDisplays(canSetUp ? view : null, runners, Boolean(detail.signIn));
   if (!view) {
     return (
       <div className="space-y-4">
@@ -141,6 +144,7 @@ export function PluginDetail({ id }: { id: string }) {
       </div>
     );
   }
+  const installationKey = view.installation ? `installed:${view.installation.installedAt}` : 'not-installed';
   return (
     <div className="space-y-4">
       {back}
@@ -152,9 +156,10 @@ export function PluginDetail({ id }: { id: string }) {
       {detail.errors.general && <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-800 [overflow-wrap:anywhere]">{detail.errors.general}</p>}
       {detail.notice && <p role="status" className="text-sm text-teal-800">{detail.notice}</p>}
       {canSetUp ? <>
-        <PluginInstallStep step={byKey.install} view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
+        <PluginInstallStep key={`install:${installationKey}`} step={byKey.install} view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
         <PluginConnections step={byKey.connect} view={view} actions={{
           redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
+          signIn: detail.signIn, onRefreshSignIn: () => void detail.refreshSignIn(),
           onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
           secretError: name => (detail.secretError?.name === name ? detail.secretError.message : undefined),
         }} />
@@ -171,7 +176,7 @@ export function PluginDetail({ id }: { id: string }) {
         </section>
       )}
       {view.installation && <PluginActivity activity={activity} canRunDeliveries={canSetUp} retryEnabled={view.installation.enabled} />}
-      <PluginUninstall view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />
+      <PluginUninstall key={`uninstall:${installationKey}`} view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />
     </div>
   );
 }

@@ -44,10 +44,36 @@ describe('Plugin detail', () => {
     expect(screen.getAllByRole('region').filter(region => region.dataset.testid === 'plugin-step').map(region => region.getAttribute('aria-labelledby') && within(region).getAllByRole('button')[0].textContent))
       .toEqual(['1. InstallNextHide', '2. ConnectTo doShow', '3. ConfigureTo doShow', '4. EnableTo doShow', '5. Use itTo doShow']);
     const install = step('Install');
+    const summary = within(install).getByText('What it adds', { selector: 'summary' });
+    expect(summary.parentElement).not.toHaveAttribute('open');
+    fireEvent.click(summary);
+    expect(summary.parentElement).toHaveAttribute('open');
     expect(within(install).getByRole('list', { name: 'What it adds' })).toHaveTextContent('Runs 1 local server inside the task container');
     expect(within(install).getByRole('list', { name: 'Permissions' })).toHaveTextContent('tasks.read: Read tasks and their status');
     expect(screen.getByRole('link', { name: 'Homepage' })).toHaveAttribute('href', 'https://github.com/integry/propr/tree/main/packages/plugins/example-pack');
     expect(badge()).toHaveTextContent('Not installed');
+  });
+
+  it('puts installation after permissions and before optional manifest detail, with deployment conditions visible', async () => {
+    const base = examplePlugin();
+    await open({ ...base, manifest: {
+      ...base.manifest!, id: 'vercel', homepage: 'https://github.com/integry/propr/tree/main/packages/plugins/vercel',
+      description: 'Full manifest details; production only when allowed.',
+      contributes: { ...base.manifest!.contributes, mcpServers: [] },
+    } });
+    expect(screen.getByText('Request a pull request preview on Vercel with a comment.')).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Setup guide' })).toHaveAttribute('href', 'https://github.com/integry/propr/tree/main/packages/plugins/vercel');
+    expect(screen.getByText(/Production requests require an administrator to enable them/)).toBeVisible();
+    const install = step('Install');
+    const action = within(install).getByRole('button', { name: 'Install' });
+    const details = within(install).getByText('What it adds', { selector: 'summary' });
+    const permissions = within(install).getByRole('list', { name: 'Permissions' });
+    expect(permissions.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(action.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(details.parentElement).not.toHaveAttribute('open');
+    fireEvent.click(details);
+    expect(within(install).getByText(/Full manifest details/)).toBeVisible();
+    expect(within(install).getByText('Installation does not enable the plugin.')).toBeVisible();
   });
 
   it('blocks Install until the secret-variable acknowledgement naming the package, version and variables is ticked', async () => {
@@ -125,6 +151,8 @@ describe('Plugin detail', () => {
     await act(async () => { window.dispatchEvent(new Event('focus')); });
     const connected = within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     expect(within(connected).getByTestId('extension-oauth-connection')).toHaveAttribute('data-state', 'connected');
+    expect(within(connected).getByText('Granted scopes: not available in this view')).toBeInTheDocument();
+    expect(within(connected).queryByText(/none reported/i)).not.toBeInTheDocument();
 
     vi.mocked(disconnectPluginOAuth).mockResolvedValue({ plugin: exampleAt('installed') });
     fireEvent.click(within(connected).getByRole('button', { name: 'Disconnect' }));
@@ -205,6 +233,53 @@ describe('Plugin detail', () => {
     expect(uninstallPlugin).toHaveBeenLastCalledWith('example-pack');
     expect(badge()).toHaveTextContent('Not installed');
     expect(within(step('Install')).getByRole('button', { name: 'Install' })).toBeInTheDocument();
+  });
+
+  it('requires fresh secret consent and a new confirmation after uninstalling and reinstalling in place', async () => {
+    await open(examplePlugin());
+    const install = () => within(step('Install')).getByRole('button', { name: 'Install' });
+    const checkbox = () => within(step('Install')).getByRole('checkbox', { name: /propr-fixture-mcp@1\.0\.0 receives/ });
+    fireEvent.click(checkbox());
+    vi.mocked(installPlugin).mockResolvedValue({ plugin: exampleAt('installed') });
+    await act(async () => { fireEvent.click(install()); });
+    fireEvent.click(screen.getByRole('button', { name: 'Uninstall…' }));
+    vi.mocked(uninstallPlugin).mockResolvedValue({ plugin: examplePlugin() });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Uninstall Example pack' })); });
+
+    expect(checkbox()).not.toBeChecked();
+    expect(install()).toBeDisabled();
+    fireEvent.click(checkbox());
+    await act(async () => { fireEvent.click(install()); });
+    expect(screen.queryByTestId('plugin-uninstall-confirm')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Uninstall…' })).toBeVisible();
+    expect(uninstallPlugin).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps uninstall confirmation only for the installation it was opened for', async () => {
+    const installed = exampleAt('connected');
+    vi.spyOn(window, 'open').mockReturnValue({ opener: {}, location: { href: '' }, close: vi.fn() } as unknown as Window);
+    await open(installed);
+    vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
+    const connect = within(step('Connect')).getAllByRole('button')[0];
+    if (connect.getAttribute('aria-expanded') === 'false') fireEvent.click(connect);
+    const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Reconnect' })); });
+    fireEvent.click(screen.getByRole('button', { name: 'Uninstall…' }));
+
+    const refreshAt = async (installedAt: number) => {
+      vi.mocked(getPlugin).mockResolvedValueOnce(detail({
+        ...installed, installation: { ...installed.installation!, installedAt, updatedAt: installedAt + 1 },
+      }));
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+    };
+    await refreshAt(installed.installation!.installedAt);
+    expect(screen.getByTestId('plugin-uninstall-confirm')).toBeVisible();
+
+    await refreshAt(installed.installation!.installedAt + 2);
+    expect(getPlugin).toHaveBeenCalledTimes(3);
+    expect(screen.queryByTestId('plugin-uninstall-confirm')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Uninstall…' })).toBeVisible();
+    expect(uninstallPlugin).not.toHaveBeenCalled();
   });
 
   it('shows the error when an action is refused and when the plugin cannot be read', async () => {

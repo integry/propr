@@ -19,8 +19,8 @@ write server.
   plugin's repositories.
 - **Write server** `vercel-write`: the same server, signed in as **Vercel
   account for deploying**, with `create_deployment`, `cancel_deployment` and
-  `get_deployment`. Never applied automatically; only a `/deploy` run allowed
-  to use write access gets it, for that one run. No tool that creates a
+  `get_deployment`. Not applied automatically by default. The `/deploy` command
+  attaches it only when write access is authorized for that run. No tool that creates a
   project or changes settings, domains, protection or environment variables is
   offered.
 - **Skill** `vercel-deploy`: detect the framework and the linked project, never
@@ -48,9 +48,17 @@ which of the two is missing and starts nothing. See
 ## Production deploys
 
 **Allow production deploys from commands** is off by default. While it is off,
-the task's instruction states "Allowed target: preview only", and
-`/deploy production` is refused with a reply naming the setting. Deploys spend
-your Vercel team's resources; keep previews as the default.
+the task instructs the agent to request a preview and decline
+`/deploy production`. This setting is an instruction, not a per-call
+permission check: Vercel's
+[`create_deployment` tool](https://vercel.com/docs/agent-resources/vercel-mcp/tools/deployments#create_deployment)
+can target production if the connected account is allowed to do so.
+
+For previews, use a dedicated project and a deploying account without
+**Full Production Deployment** or **Create Project**. Verify the account's
+effective permissions in Vercel rather than relying on the ProPR toggle.
+If you cannot remove production access, leave command write access off for
+the preview workflow. Deploys spend your Vercel team's resources.
 
 ## Account roles to grant
 

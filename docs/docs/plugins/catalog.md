@@ -23,7 +23,7 @@ works and [Writing a plugin](./authoring.md) to add one.
 | [Jira Cloud](./jira.md) (`jira`) | Issue tracking | Hands Jira Cloud tickets to ProPR and keeps them in sync. |
 | [Sentry](./sentry.md) (`sentry`) | Observability | Turns Sentry errors into GitHub issues for ProPR. |
 | [Notion](./notion.md) (`notion`) | Context | Lets the agent read the Notion pages an issue or pull request links to, such as specifications, through Notion's hosted MCP server. |
-| [Cloudflare](./cloudflare.md) (`cloudflare`) | Deployment | Deploy a pull request to Cloudflare from a comment: /deploy (or /deploy-cloudflare) has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL. |
+| [Cloudflare](./cloudflare.md) (`cloudflare`) | Deployment | Request a pull request preview on Cloudflare. /deploy or /deploy-cloudflare asks the agent to create a Pages or Workers preview and reply with the URL. |
 | [Vercel](./vercel.md) (`vercel`) | Deployment | Deploy a pull request to Vercel from a comment: /deploy (or /deploy-vercel) has the agent create a Vercel preview deployment of the branch through Vercel's MCP server and reply with the URL. |
 | [Hetzner Cloud](./hetzner-cloud.md) (`hetzner-cloud`) | Deployment | Runs ProPR runners on Hetzner Cloud servers: a host runner type whose servers ProPR starts from a stock Ubuntu image when runs wait and deletes when they are idle. |
 | [Fly Machines](./fly-machines.md) (`fly-machines`) | Deployment | Runs each ProPR run in a one-off Fly Machine: an ephemeral runner type whose Machines start the agent image with a one-run join token, run one run and are destroyed when it ends. |
@@ -47,7 +47,7 @@ works and [Writing a plugin](./authoring.md) to add one.
 
 ### Deployment
 
-- [Cloudflare](./cloudflare.md): Deploy a pull request to Cloudflare from a comment: /deploy (or /deploy-cloudflare) has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL.
+- [Cloudflare](./cloudflare.md): Request a pull request preview on Cloudflare. /deploy or /deploy-cloudflare asks the agent to create a Pages or Workers preview and reply with the URL.
 - [Vercel](./vercel.md): Deploy a pull request to Vercel from a comment: /deploy (or /deploy-vercel) has the agent create a Vercel preview deployment of the branch through Vercel's MCP server and reply with the URL.
 - [Hetzner Cloud](./hetzner-cloud.md): Runs ProPR runners on Hetzner Cloud servers: a host runner type whose servers ProPR starts from a stock Ubuntu image when runs wait and deletes when they are idle.
 - [Fly Machines](./fly-machines.md): Runs each ProPR run in a one-off Fly Machine: an ephemeral runner type whose Machines start the agent image with a one-run join token, run one run and are destroyed when it ends.

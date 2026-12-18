@@ -15,6 +15,7 @@ import type {
   DashboardSummaryResponse,
   OutcomeItem,
 } from '../api/dashboardApi';
+import type { ActivityChange, ActivityDomain, ActivityUpdatePayload } from '@propr/shared/dist/activityEvents.js';
 
 export const summaryResponse = (over: Partial<DashboardSummaryResponse> = {}): DashboardSummaryResponse => ({
   repository: 'all',
@@ -104,4 +105,16 @@ export const statsResponse = (over: Partial<DashboardStatsResponse> = {}): Dashb
   dailyTasks: [{ date: '2026-09-22', count: 2 }],
   previous: { tasks: 13, completed: 10, successRate: 75, recordedSpend: 2 },
   ...over,
+});
+
+/**
+ * One pushed activity frame. The envelope is the one `activityEvents`
+ * declares — `entityId` and a resolved `terminal` — which is what the server
+ * publishes.
+ */
+export const activity = (domain: ActivityDomain, change: ActivityChange, overrides: Partial<ActivityUpdatePayload> = {}): ActivityUpdatePayload => ({
+  eventType: 'activity:update', domain, change, entityId: 'task-1', repository: 'acme/app',
+  terminal: change === 'completed' || change === 'failed' || change === 'cancelled',
+  occurredAt: new Date().toISOString(),
+  ...overrides,
 });

@@ -80,6 +80,15 @@ function commandLine(command: PluginCommandView): string {
     : line;
 }
 
+/** A specific command is already named in the shared command's line. Keep it separate whenever its visible behavior differs. */
+function commandsToDescribe(commands: PluginCommandView[]): PluginCommandView[] {
+  const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every(item => b.includes(item));
+  return commands.filter(command => command.shared || !commands.some(shared => shared.shared
+    && shared.specific.includes(command.name)
+    && shared.description === command.description && shared.kind === command.kind && shared.needsWrite === command.needsWrite
+    && sameSet(shared.where, command.where) && sameSet(shared.skills, command.skills) && sameSet(shared.servers, command.servers)));
+}
+
 /** A setting's label as the manifest names it, or its key. */
 function settingLabel(manifest: PluginManifestView, key: string): string {
   const setting = (manifest.settings.properties as Record<string, { label?: unknown } | undefined>)[key];
@@ -101,7 +110,7 @@ export function describePluginContributions(manifest: PluginManifestView): strin
   if (local) lines.push(`Runs ${count(local, 'local server', 'local servers')} inside the task container`);
   if (skills.length) lines.push(`Adds ${count(skills.length, 'skill', 'skills')} the agent reads when relevant: ${skills.join(', ')}`);
   if (automationTemplates.length) lines.push(`Adds ${count(automationTemplates.length, 'automation template', 'automation templates')}: ${automationTemplates.join(', ')}`);
-  for (const command of commands) lines.push(commandLine(command));
+  for (const command of commandsToDescribe(commands)) lines.push(commandLine(command));
   if (subscriptions.length) lines.push(`Receives ProPR events: ${subscriptions.join(', ')}`);
   if (webhooks.length) lines.push(`Receives ${count(webhooks.length, 'webhook', 'webhooks')} from a service`);
   for (const provider of runnerProviders) {

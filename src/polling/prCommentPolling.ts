@@ -11,6 +11,7 @@ import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCo
 import { createPollingGate } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
+import { commentPollPolicy, pollRepositoryCommentChanges, type CommentPollPR } from './repositoryCommentPolling.js';
 
 type Octokit = {
     request?: Parameters<typeof fetchConditionalCommentPages>[0]['request'];
@@ -18,11 +19,9 @@ type Octokit = {
     paginate: <T>(endpoint: string, options: Record<string, unknown>) => Promise<T[]>;
 };
 
-interface PullRequest {
-    number: number;
+interface PullRequest extends CommentPollPR {
     title: string;
     labels: { name: string }[];
-    head: { ref: string; sha?: string };
     base?: { repo?: { id?: number; html_url?: string } };
 }
 
@@ -44,8 +43,12 @@ interface PollingConfig {
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN: string;
     readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
+    inCooldown?: () => boolean;
+    routingPolicy?: readonly unknown[];
     readPrOrigins?: () => Promise<PrOriginLookup | undefined>;
 }
+
+type CycleConfig = PollingConfig & { commandsSince: number; ignoreKeywords: string[] };
 
 interface RepoContext {
     owner: string;
@@ -61,6 +64,7 @@ interface CommentContext extends Omit<RepoContext, 'repoFullName'> {
 
 interface CollectResult {
     unprocessedComments: UnprocessedComment[];
+    retry?: boolean;
     selectedLlm: string | null;
     userId?: string;
 }
@@ -89,40 +93,41 @@ export async function pollForPullRequestComments(
     try {
         // Start tracking before the first GitHub read, even if it fails or finds no PRs.
         const commandsSince = await pollingCommandsSince(config.redisClient, repoFullName);
-        const prs = await octokit.paginate<PullRequest>('GET /repos/{owner}/{repo}/pulls', {
+        const listed = await octokit.paginate<PullRequest>('GET /repos/{owner}/{repo}/pulls', {
             owner,
             repo,
             state: 'open',
             per_page: 100
         });
+        const prs = [...new Map(listed.map(pr => [pr.number, pr])).values()];
 
         correlatedLogger.debug({
             repository: repoFullName,
             openPRCount: prs.length
         }, `Found ${prs.length} open pull requests`);
 
-        if (prs.length === 0) {
-            correlatedLogger.debug({
-                repository: repoFullName
-            }, 'No open pull requests found, skipping PR comment check');
-            return;
-        }
-
         // One lookup per cycle, and only if a PR has history to reconcile.
         let receiptAuthor: Promise<string> | undefined;
         let origins: Promise<PrOriginLookup | undefined> | undefined;
-        const cycleConfig = {
-            ...config, commandsSince,
+        const ignoreKeywords = prs.length ? await loadFollowupIgnoreKeywords() : [];
+        const cycleConfig: CycleConfig = {
+            ...config, commandsSince, ignoreKeywords,
             resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor(),
             readPrOrigins: () => origins ??= config.readPrOrigins?.() ?? Promise.resolve(undefined),
         };
         const repoContext = { owner, repo, repoFullName, correlationId };
-        for (const pr of prs) {
-            await processPullRequestComments(octokit, pr, repoContext, cycleConfig);
-        }
+        const inCooldown = config.inCooldown ?? (() => false);
+        await pollRepositoryCommentChanges({
+            request: octokit.request?.bind(octokit), redis: config.redisClient, owner, repo, prs,
+            policy: commentPollPolicy([config.routingPolicy, config.PR_FOLLOWUP_TRIGGER_KEYWORDS, config.MODEL_LABEL_PATTERN, ignoreKeywords]),
+            logger: correlatedLogger, inCooldown,
+            process: pr => processPullRequestComments(octokit, pr, repoContext, cycleConfig),
+        });
+        if (inCooldown()) return;
         // A missing issue snapshot must not interrupt PR comment processing.
         if (octokit.graphql) {
             for (const pr of prs) {
+                if (inCooldown()) return;
                 try {
                     await pollPublishedIssueUpdates({ owner, repo }, pr.number, {
                         github: { graphql: octokit.graphql }, redis: config.redisClient, correlationId,
@@ -134,8 +139,9 @@ export async function pollForPullRequestComments(
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.
-        if (await config.readIntakeBlocker?.()) return;
+        if (inCooldown() || await config.readIntakeBlocker?.()) return;
         for (const pr of prs) {
+            if (inCooldown()) return;
             await reconcileUltrafixForPR(pr, repoContext, config.redisClient);
         }
     } catch (error) {
@@ -184,8 +190,8 @@ async function processPullRequestComments(
     octokit: Octokit,
     pr: PullRequest,
     repoContext: RepoContext,
-    config: PollingConfig & { commandsSince: number },
-): Promise<void> {
+    config: CycleConfig,
+): Promise<boolean> {
     const { owner, repo, repoFullName, correlationId } = repoContext;
 
     const correlatedLogger = logger.withCorrelation(correlationId);
@@ -212,9 +218,9 @@ async function processPullRequestComments(
     ]);
 
     const allComments = [...issueComments, ...reviewComments];
-    if (!allComments.length) return;
+    if (!allComments.length) return false;
     const botUsername = await verifyReceiptAuthor(config.resolveReceiptAuthor, correlatedLogger, repoFullName, pr.number);
-    if (!botUsername) return;
+    if (!botUsername) return true;
     const commentsByTime = allComments.sort((a, b) =>
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
     );
@@ -225,17 +231,17 @@ async function processPullRequestComments(
         correlatedLogger.debug({ repository: repoFullName, pullRequestNumber: pr.number, commentId }, 'Ignoring polled PR comment for a verified foreign origin');
         return true;
     };
-    const { unprocessedComments, selectedLlm, userId } = await collectUnprocessedComments(
+    const { unprocessedComments, selectedLlm, userId, retry } = await collectUnprocessedComments(
         commentsByTime, pr, { owner, repo, correlationId, botUsername, isForeignOrigin }, config
     );
 
-    if (unprocessedComments.length > 0) {
-        if (await recordPausedIntake(config, repoFullName, pr.number)) return;
-        await enqueuePRCommentJob(
-            { unprocessedComments, selectedLlm, userId, pr },
-            { ...repoContext, redisClient: config.redisClient }
-        );
-    }
+    if (!unprocessedComments.length) return Boolean(retry);
+    if (await recordPausedIntake(config, repoFullName, pr.number)) return true;
+    const queued = await enqueuePRCommentJob(
+        { unprocessedComments, selectedLlm, userId, pr },
+        { ...repoContext, redisClient: config.redisClient }
+    );
+    return Boolean(retry) || !queued;
 }
 
 function extractModelFromPRLabels(pr: PullRequest, modelLabelPattern: string, correlationId: string): string | null {
@@ -266,7 +272,7 @@ async function collectUnprocessedComments(
     commentsByTime: PRComment[],
     pr: PullRequest,
     commentContext: CommentContext,
-    config: PollingConfig & { commandsSince: number },
+    config: CycleConfig,
 ): Promise<CollectResult> {
     const { owner, repo, botUsername, correlationId } = commentContext;
     const { redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN } = config;
@@ -278,11 +284,13 @@ async function collectUnprocessedComments(
 
     const hasProcessingLabel = await hasValidTriggerLabel(pr.labels || []);
     let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
-    const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient);
+    let retry = false;
+    const onDeferred = () => { retry = true; };
+    const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
 
-    const ignoreKeywords = await loadFollowupIgnoreKeywords();
+    const { ignoreKeywords } = config;
     for (const comment of commentsByTime) {
-        if (await interceptPolledCommand(comment, { pr, commentsByTime, commentContext, config })) continue;
+        if (await interceptPolledCommand(comment, { pr, commentsByTime, commentContext, config, onDeferred })) continue;
         const commentAuthor = comment.user.login;
         const filterResult = filterCommentByAuthor(commentAuthor, correlationId);
         if (filterResult.shouldFilter) continue;
@@ -317,7 +325,10 @@ async function collectUnprocessedComments(
             continue;
         }
 
-        if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) break;
+        if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) {
+            retry = true;
+            break;
+        }
         if (!await mayFollowUp(comment)) continue;
 
         const llm = extractModelFromComment(comment.body ?? '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
@@ -338,7 +349,7 @@ async function collectUnprocessedComments(
     }
 
     const userId = soleRecipient(everyRecipientKnown, recipientIds);
-    return { unprocessedComments, selectedLlm, userId };
+    return { unprocessedComments, selectedLlm, userId, retry };
 }
 
 function soleRecipient(everyRecipientKnown: boolean, recipientIds: Set<string>): string | undefined {
@@ -385,7 +396,7 @@ function buildEnhancedCommentBody(comment: PRComment, triggerKeywords: string[])
 async function enqueuePRCommentJob(
     jobDetails: EnqueueJobDetails,
     options: EnqueueOptions
-): Promise<void> {
+): Promise<boolean> {
     const { unprocessedComments, selectedLlm, userId, pr } = jobDetails;
     const { owner, repo, repoFullName, correlationId, redisClient } = options;
     const correlatedLogger = logger.withCorrelation(correlationId);
@@ -408,7 +419,7 @@ async function enqueuePRCommentJob(
             pullRequestNumber: pr.number,
             repository: repoFullName
         }, 'A job for this PR is already active, waiting, or delayed, skipping new job creation.');
-        return;
+        return false;
     }
 
     const jobData: CommentJobData = {
@@ -437,7 +448,8 @@ async function enqueuePRCommentJob(
             const trackingKey = `pr-comment-processed:${owner}:${repo}:${pr.number}:${comment.id}`;
             pipeline.setex(trackingKey, 86400, Date.now().toString());
         }
-        await pipeline.exec();
+        const receipts = await pipeline.exec();
+        if (receipts?.some(([error]) => error)) return false;
 
         correlatedLogger.info({
             jobId,
@@ -447,6 +459,7 @@ async function enqueuePRCommentJob(
             commentTypes: unprocessedComments.map(c => c.type),
             delayMs: COMMENT_BATCH_DELAY_MS
         }, `Successfully added batch PR comments job (${unprocessedComments.length} comments)`);
+        return true;
     } catch (error) {
         const err = error as Error;
         if (err.message?.includes('Job already exists')) {
@@ -457,5 +470,6 @@ async function enqueuePRCommentJob(
         } else {
             handleError(error, `Failed to add PR comments batch to queue`, { correlationId });
         }
+        return false;
     }
 }

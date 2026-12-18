@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { SettingsCheckboxField, SettingsSection } from './SettingsLayout';
 import { VoiceBriefingsToggle } from './VoiceSettingsSection';
 
@@ -16,14 +17,16 @@ export default function ExperimentalSettingsSection({ dashboardSummaryEnabled, o
       description="Early features that are off by default and may change between releases."
     >
       <VoiceBriefingsToggle />
-      <SettingsCheckboxField
-        id="dashboard_summary_enabled"
-        name="dashboard_summary_enabled"
-        label="Dashboard AI summaries"
-        helperText="Shows a one-line activity summary on the dashboard for everyone. Each update costs one LLM call."
-        checked={dashboardSummaryEnabled}
-        onChange={event => onDashboardSummaryChange(event.target.checked)}
-      />
+      {DASHBOARD_AI_ACTIVITY_AVAILABLE && (
+        <SettingsCheckboxField
+          id="dashboard_summary_enabled"
+          name="dashboard_summary_enabled"
+          label="Dashboard AI summaries"
+          helperText="Shows a one-line activity summary on the dashboard for everyone. Each update costs one LLM call."
+          checked={dashboardSummaryEnabled}
+          onChange={event => onDashboardSummaryChange(event.target.checked)}
+        />
+      )}
     </SettingsSection>
   );
 }

@@ -261,9 +261,9 @@ describe('Dashboard studio design rules', () => {
     expect(within(scopeBar).getByRole('button', { name: /All Repos/ })).toHaveClass('w-full', 'justify-center');
 
     // The split pane follows directly, with no margin above it.
-    const summary = screen.getByTestId('dashboard-summary');
-    expect(scopeBar.nextElementSibling).toBe(summary);
-    const panes = summary.nextElementSibling as HTMLElement | null;
+    const summary = screen.queryByTestId('dashboard-summary');
+    if (summary) expect(scopeBar.nextElementSibling).toBe(summary);
+    const panes = (summary ?? scopeBar).nextElementSibling as HTMLElement | null;
     expect(panes).toContainElement(screen.getByTestId('happening-now-section'));
     expect(panes?.className).not.toMatch(/(?:^|\s)(?:[a-z]+:)?(?:m[ty]?|pt|py)-/);
     headerSlot.remove();

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from "@propr/shared";
 import {
+  createSettingCommand,
   formatValue,
   getAllDisplaySettings,
   getExtraConfigSetting,
@@ -40,6 +42,21 @@ const SETTINGS: SystemSettings = {
   ultrafix_escalation_patience: 3,
   ultrafix_escalation_max_reasoning_levels: 2,
 };
+
+test("Dashboard summary setting help describes only the saved preference while paused", () => {
+  for (const name of ["get", "update"]) {
+    const command = createSettingCommand().commands.find(subcommand => subcommand.name() === name);
+    assert.ok(command);
+    let output = "";
+    command.configureOutput({ writeOut: text => { output += text; } }).outputHelp();
+    const line = output.split("\n").find(row => row.includes("dashboard_summary_enabled"));
+    assert.ok(line);
+    const description = line.trim().slice("dashboard_summary_enabled".length).trim();
+    assert.equal(description, DASHBOARD_AI_ACTIVITY_AVAILABLE
+      ? "Experimental: enable AI-generated dashboard activity summaries (off by default)"
+      : "Paused in this release. Saves the preference only; no summaries or LLM calls.");
+  }
+});
 
 test("getExtraConfigSetting reads only the requested extra config endpoint", async () => {
   const endpoints: string[] = [];
