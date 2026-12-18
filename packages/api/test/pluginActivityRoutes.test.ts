@@ -133,6 +133,25 @@ test('plugin activity API: deliveries and health are listed, a failed delivery i
   const final = await call('GET', `/${ID}/activity`);
   assert.deepEqual((final.body.deliveries as { status: string; attempt: number }[]).map(d => [d.status, d.attempt]), [['succeeded', 1], ['succeeded', 2], ['failed', 1], ['failed', 1]]);
 
+  // A disabled plugin cannot queue a Retry that its dispatcher will never run.
+  const retryUrl = `/${ID}/activity/${deliveries[1].id}/retry`;
+  await store.setEnabled('1', ID, false);
+  const retryBefore = await database('plugin_deliveries').where({ id: deliveries[1].id }).first();
+  const refused = await call('POST', retryUrl, {});
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /Enable the plugin before retrying/);
+  assert.deepEqual(await database('plugin_deliveries').where({ id: deliveries[1].id }).first(), retryBefore);
+  assert.equal((await store.get('1', ID)).audit.filter(event => event.action === 'retry_delivery').length, 1, 'a refusal does not write a success audit');
+
+  await store.setEnabled('1', ID, true);
+  const duplicateRequests = await Promise.all([call('POST', retryUrl, {}), call('POST', retryUrl, {})]);
+  assert.deepEqual(duplicateRequests.map(result => result.status).sort(), [200, 409], 'only one concurrent retry is queued');
+  const reenabled = new PluginDispatcher({ database, catalog, notify: async () => {}, handlers: id => loadPluginHandlers(id, { root: REGISTRY, includeDevelopment: true }) });
+  await reenabled.pass();
+  await reenabled.stop();
+  const replayed = await database('plugin_deliveries').where({ id: deliveries[1].id }).first('status', 'attempt');
+  assert.deepEqual(replayed, { status: 'succeeded', attempt: 2 });
+
   // Retry and resume are audited; no response or record carries the event payload.
   const audit = (await store.get('1', ID)).audit.map(a => a.action);
   assert.ok(audit.includes('retry_delivery') && audit.includes('resume_deliveries'));

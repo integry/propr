@@ -170,7 +170,7 @@ export function PluginDetail({ id }: { id: string }) {
           <button type="button" className={buttonClass} disabled={detail.busy} onClick={() => void detail.setEnabled(false)}>Disable plugin</button>
         </section>
       )}
-      {view.installation && <PluginActivity activity={activity} canRunDeliveries={canSetUp} />}
+      {view.installation && <PluginActivity activity={activity} canRunDeliveries={canSetUp} retryEnabled={view.installation.enabled} />}
       <PluginUninstall view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />
     </div>
   );

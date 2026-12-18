@@ -41,6 +41,13 @@ describe('Plugin activity', () => {
   beforeEach(() => { vi.clearAllMocks(); });
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it('explains why failed event deliveries cannot be retried while the plugin is disabled', async () => {
+    await open({ health: healthy, deliveries: [failed] }, exampleAt('installed'));
+    expect(region()).toHaveTextContent('Enable the plugin before retrying deliveries.');
+    expect(within(region()).queryByRole('button', { name: /Retry/ })).toBeNull();
+    expect(retryPluginDelivery).not.toHaveBeenCalled();
+  });
+
   it('shows a handler command delivery with its command, repository and issue or pull request, without Retry', async () => {
     const command = delivery({ id: 5, deliveryId: 'cmd-issue-9001', kind: 'command', eventSeq: 42, eventType: 'command.deploy', handler: 'deploy', status: 'failed', attempt: 5, error: 'deploy API answered 500', logs: [] });
     await open({ health: healthy, deliveries: [command] });

@@ -50,11 +50,11 @@ const deliveryReference = (delivery: PluginDeliveryView) => {
   return delivery.kind === 'event' ? `Event #${delivery.eventSeq}` : null;
 };
 
-function DeliveryItem({ delivery, busy, onRetry }: { delivery: PluginDeliveryView; busy: boolean; onRetry?: () => void }) {
+function DeliveryItem({ delivery, busy, onRetry, retryEnabled }: { delivery: PluginDeliveryView; busy: boolean; onRetry?: () => void; retryEnabled: boolean }) {
   const status = STATUS[delivery.status];
   const gap = delivery.kind === 'gap';
   // Only an event can be retried from here: a webhook request is never stored, and a command is run again by posting it again.
-  const retryable = delivery.kind === 'event' && onRetry;
+  const retryable = retryEnabled && delivery.kind === 'event' && onRetry;
   const reference = deliveryReference(delivery);
   return (
     <li data-testid="plugin-delivery" data-status={delivery.status} className="space-y-1 border-t border-slate-100 py-3 first:border-t-0">
@@ -90,7 +90,7 @@ function DeliveryItem({ delivery, busy, onRetry }: { delivery: PluginDeliveryVie
 /**
  * Activity: delivery records and health, newest first, with Retry and Resume only when the plugin is available.
  */
-export function PluginActivity({ activity: state, canRunDeliveries }: { activity: Activity; canRunDeliveries: boolean }) {
+export function PluginActivity({ activity: state, canRunDeliveries, retryEnabled }: { activity: Activity; canRunDeliveries: boolean; retryEnabled: boolean }) {
   const { activity, error, notice, busy } = state;
   return (
     <section aria-labelledby="plugin-activity" data-testid="plugin-activity" className="space-y-3 rounded-lg border border-slate-200 bg-white p-4 sm:p-5">
@@ -108,10 +108,13 @@ export function PluginActivity({ activity: state, canRunDeliveries }: { activity
       {activity && !activity.deliveries.length && (
         <p className="text-sm text-slate-500">No activity yet. Each event delivered to the plugin and its result is listed here.</p>
       )}
+      {canRunDeliveries && !retryEnabled && activity?.deliveries.some(delivery => delivery.kind === 'event' && delivery.status === 'failed') && (
+        <p className="text-sm text-slate-600">Enable the plugin before retrying deliveries.</p>
+      )}
       {activity && activity.deliveries.length > 0 && (
         <ul aria-label="Deliveries" className="text-sm text-slate-700">
           {activity.deliveries.map(delivery => (
-            <DeliveryItem key={delivery.id} delivery={delivery} busy={busy !== null} onRetry={canRunDeliveries ? () => void state.retry(delivery.id) : undefined} />
+            <DeliveryItem key={delivery.id} delivery={delivery} busy={busy !== null} retryEnabled={retryEnabled} onRetry={canRunDeliveries ? () => void state.retry(delivery.id) : undefined} />
           ))}
         </ul>
       )}
