@@ -973,3 +973,5 @@ export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
 export { classifyAutomaticCiReport, readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead } from './webhook/automaticCiFollowupEvidence.js';
 export type { AutomaticCiEvidenceClient, AutomaticCiHeadProof, AutomaticCiReport, AutomaticCiScope } from './webhook/automaticCiFollowupEvidence.js';
+
+export { onlyAutomaticCiRetryComments, readAutomaticCiCooldownSchedule, verifyAutomaticCiFallbackWake, verifyAutomaticCiCooldownWake } from './queue/automaticCiCooldownWake.js';

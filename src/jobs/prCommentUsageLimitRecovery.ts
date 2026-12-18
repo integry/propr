@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Job } from 'bullmq';
 import { issueQueue, type CommentJobData, type UnprocessedComment } from '@propr/core';
+import { prepareAutomaticCiRetry, type OfferAutomaticCiRegistration, type ProveAutomaticCiHead } from './prCommentAutomaticCiRetry.js';
 
 function retryContainsComments(
     retryJob: Job<CommentJobData>,
@@ -38,12 +39,46 @@ function buildRetryFallbackJobId(
     return `${baseJobId}-${fingerprint}`;
 }
 
+interface RetryTiming {
+    delay: number;
+    offerRegistration?: OfferAutomaticCiRegistration;
+    proveHead?: ProveAutomaticCiHead;
+}
+
+async function schedulePrimaryRetry(job: Job<CommentJobData>, data: CommentJobData, attemptJobId: string,
+    { delay, offerRegistration, proveHead }: RetryTiming): Promise<string | undefined> {
+    const plannedWakeAt = Date.now() + delay;
+    const overlay = offerRegistration && proveHead ? await prepareAutomaticCiRetry(job, data, attemptJobId, { delay, proveHead }) : undefined;
+    const initialData = overlay ? { ...data, automaticCiCooldown: overlay.marker } : data;
+    const queued = await issueQueue.add(job.name, initialData, {
+        jobId: attemptJobId,
+        delay: overlay ? Math.max(0, plannedWakeAt - Date.now()) : delay,
+    });
+    const id = String(queued.id ?? attemptJobId);
+    const persisted = await issueQueue.getJob(id) as Job<CommentJobData> | undefined;
+    if (!await isDurableRetryOwner(persisted, job, data.comments ?? [])) return;
+    if (overlay && id === attemptJobId) offerRegistration?.(overlay.register);
+    return id;
+}
+
+function cleanRetryData(job: Job<CommentJobData>, comments: UnprocessedComment[]): CommentJobData {
+    const retryJobData = { ...job.data };
+    delete retryJobData.prProcessingLockToken;
+    delete retryJobData.prLockWaitAttempts;
+    delete retryJobData.predecessorWaitAttempts;
+    // Any other queue ID starts a fresh ordinary retry, not a second owner of this collector.
+    delete retryJobData.automaticCiCooldown;
+    // The retry runs under a new task ID; it continues this attempt's spend cap budget.
+    const costBudgetTaskIds = [...new Set([...(job.data.costBudgetTaskIds ?? []), ...(job.id !== undefined ? [String(job.id)] : [])])];
+    return { ...retryJobData, comments, ...(costBudgetTaskIds.length ? { costBudgetTaskIds } : {}) };
+}
+
 /** Give a usage-limit claim a queued owner even when BullMQ returns a duplicate ID. */
 export async function schedulePRCommentUsageLimitRetry(
     job: Job<CommentJobData>,
     comments: UnprocessedComment[],
     baseJobId: string,
-    delay: number,
+    delayOrTiming: number | RetryTiming,
 ): Promise<string> {
     // Queue IDs also identify terminal worker state. Deduplicate within the
     // source attempt without inheriting cancellation from an earlier request or
@@ -52,22 +87,11 @@ export async function schedulePRCommentUsageLimitRetry(
         .update(JSON.stringify({ correlationId: job.data.correlationId, sourceJobId: job.id }))
         .digest('hex').slice(0, 16);
     const attemptJobId = `${baseJobId}-${attempt}`;
-    const retryJobData = { ...job.data };
-    delete retryJobData.prProcessingLockToken;
-    delete retryJobData.prLockWaitAttempts;
-    delete retryJobData.predecessorWaitAttempts;
-    // The retry runs under a new task ID; it continues this attempt's spend cap budget.
-    const costBudgetTaskIds = [...new Set([...(job.data.costBudgetTaskIds ?? []), ...(job.id !== undefined ? [String(job.id)] : [])])];
-    const retryData: CommentJobData = { ...retryJobData, comments, ...(costBudgetTaskIds.length ? { costBudgetTaskIds } : {}) };
-    const initialRetry = await issueQueue.add(job.name, retryData, {
-        jobId: attemptJobId,
-        delay,
-    }) as Job<CommentJobData>;
-    const initialRetryJobId = String(initialRetry.id ?? attemptJobId);
-    const persistedInitialRetry = await issueQueue.getJob(initialRetryJobId) as Job<CommentJobData> | undefined;
-    if (await isDurableRetryOwner(persistedInitialRetry, job, comments)) {
-        return initialRetryJobId;
-    }
+    const timing = typeof delayOrTiming === 'number' ? { delay: delayOrTiming } : delayOrTiming;
+    const { delay } = timing;
+    const retryData = cleanRetryData(job, comments);
+    const primary = await schedulePrimaryRetry(job, retryData, attemptJobId, timing);
+    if (primary) return primary;
 
     // A duplicate add may not persist the attempted payload. Give this claim a
     // distinct, stable owner rather than silently dropping data.

@@ -24,6 +24,7 @@ import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
 import { schedulePRCommentUsageLimitRetry } from './prCommentUsageLimitRecovery.js';
+import { automaticCiCooldownSchedulingEnabled, settleAutomaticCiRetryActivation, usageLimitRetryBaseJobId, verifyOriginalAutomaticCiHead, type OfferAutomaticCiRegistration } from './prCommentAutomaticCiRetry.js';
 import { automaticRetryFailureMetadata } from './prCommentAutomaticRetry.js';
 import { normalFailureHandoffMarkers } from './followupHandoffMarker.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
@@ -263,9 +264,7 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
     const readableResetTime = formatResetTime(error.resetTimestamp);
 
     // Use deterministic jobId to prevent duplicate jobs if requeue is triggered multiple times
-    const llmSlug = (job.data.llm || 'default').replace(/[^a-zA-Z0-9-]/g, '-');
-    const branchSlug = (job.data.branchName || 'main').replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 30);
-    const requeueJobId = `pr-comments-batch-${repoOwner}-${repoName}-${pullRequestNumber}-${llmSlug}-${branchSlug}-ratelimit-retry`;
+    const requeueJobId = usageLimitRetryBaseJobId(job.data, options);
 
     if ((await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED) return;
     const retryComments = options.retryComments ?? job.data.comments ?? [];
@@ -273,14 +272,14 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
     // retry is then never added, and the failure propagates past the handoff's
     // error settlement so recovery remains the claim's only owner.
     await options.checkpointUsageLimitRetry?.('scheduling');
-    const durableRetryJobId = await schedulePRCommentUsageLimitRetry(job, retryComments, requeueJobId, Math.max(0, delay));
-
-    if ((await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED) {
-        await (await issueQueue.getJob(durableRetryJobId))?.remove();
-        return;
-    }
-    // The retry job now owns the claimed comments; recovery must not requeue them.
-    await options.checkpointUsageLimitRetry?.('scheduled');
+    let register: Parameters<OfferAutomaticCiRegistration>[0] | undefined;
+    const delayMs = Math.max(0, delay), timing = automaticCiCooldownSchedulingEnabled() && options.checkpointUsageLimitRetry && octokit ? { delay: delayMs, proveHead: () => verifyOriginalAutomaticCiHead(retryComments, octokit),
+        offerRegistration: (activate: Parameters<OfferAutomaticCiRegistration>[0]) => { register = activate; } } : delayMs;
+    const durableRetryJobId = await schedulePRCommentUsageLimitRetry(job, retryComments, requeueJobId, timing);
+    if (!await settleAutomaticCiRetryActivation({ isStopped: async () => (await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED,
+        remove: async () => { await (await issueQueue.getJob(durableRetryJobId))?.remove(); },
+        confirmHandoff: options.checkpointUsageLimitRetry && (() => options.checkpointUsageLimitRetry!('scheduled')), register,
+    })) return;
     if (octokit) {
         try {
             await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
