@@ -8,7 +8,7 @@ import {
 import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/sidebarIconStroke';
 
 /**
- * The sidebar's navigation model and rendering: its two zones, the badges and
+ * The sidebar's navigation model and rendering: its zones, the badges and
  * readiness indicators on a row, and the collapsible groups that hold related
  * destinations together.
  */
@@ -71,7 +71,6 @@ function getResourceNavigation(
   // instance — the same permission /api/admin/mcp/logs itself requires.
   if (canReadMcpLog) logs.push({ name: 'MCP Log', href: '/mcp-logs', icon: Plug });
   navigation.push(
-    { name: 'Connect an agent', href: '/connect-agent', icon: Plug },
     { name: 'Analytics', href: '/analytics', icon: ChartColumn },
     { name: 'Logs', icon: Logs, items: logs },
     { name: 'Settings', href: '/settings', icon: Settings },
@@ -322,8 +321,7 @@ function useScrollableBelow() {
 }
 
 /**
- * The sidebar's two navigation zones: the core workflow, then the technical
- * resources. They are separated by whitespace — never a divider line.
+ * Core workflow, technical resources, and a final unlabeled group for external connections.
  */
 export function SidebarNavigation({ state, permissions, navRef, dense = false }: {
   state: NavigationState;
@@ -358,6 +356,9 @@ export function SidebarNavigation({ state, permissions, navRef, dense = false }:
           the web rows so the last link clears Usage at 720px. */}
       <div className={`mt-6 flex flex-col gap-0.5 ${state.desktop ? '' : 'lg:[@media(max-height:48rem)]:mt-4'}`}>
         {resources.map(entry => <NavigationEntry key={entry.name} entry={entry} state={state} dense={dense} />)}
+      </div>
+      <div className="mt-2 border-t border-slate-100 pt-2">
+        <NavigationItem item={{ name: 'Connect via MCP', href: '/connect-agent', icon: Plug }} state={state} dense={dense} />
       </div>
       {scrollableBelow && !state.desktop && (
         <div aria-hidden="true" data-testid="sidebar-nav-fade"

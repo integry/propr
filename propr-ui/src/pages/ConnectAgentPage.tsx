@@ -1,6 +1,6 @@
 import { useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Bot, CircleHelp, Copy, ExternalLink, Plug, Terminal } from 'lucide-react';
+import { CircleHelp, Copy, ExternalLink, Plug, Terminal } from 'lucide-react';
 import { API_BASE_URL } from '../api/apiClient';
 import type { McpSetup } from '../api/mcpSetupApi';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
@@ -13,7 +13,7 @@ import { mcpClients } from './mcpClientSetup';
 const prompts = [
   'Create a task to fix issue #12 with Codex',
   'What’s running right now?',
-  'Review PR #34 and merge it if it scores 8+',
+  'Review PR #34 and summarize any findings',
   'Plan this feature as issues',
 ];
 
@@ -75,7 +75,7 @@ function ConnectedApps({ setup }: { setup?: McpSetup }) {
           <ul className="ledger-panel mt-2 divide-y divide-hairline">
             {setup.apps.map(app => (
               <li key={app.id} className="flex items-start gap-2.5 px-3 py-2.5 text-sm">
-                <Bot className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+                <Plug className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
                 <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
                   <p className="min-w-0 flex-[1_1_7rem] [overflow-wrap:anywhere] font-medium text-ink">{app.name}</p>
                   <p className="text-xs tabular-nums text-slate-600">
@@ -93,7 +93,7 @@ function ConnectedApps({ setup }: { setup?: McpSetup }) {
 }
 
 export default function ConnectAgentPage() {
-  useDocumentTitle('Connect a coding agent');
+  useDocumentTitle('Connect via MCP');
   const user = useCurrentUser();
   const result = useMcpSetup(user?.id);
   const setup = result?.data;
@@ -120,8 +120,9 @@ export default function ConnectAgentPage() {
         <header className="flex items-start gap-3">
           <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-700"><Plug className="h-5 w-5" aria-hidden="true" /></span>
           <div>
-            <PageHeading>Connect a coding agent</PageHeading>
-            <p className="mt-1 text-sm leading-6 text-slate-600">Create tasks and plans, watch progress, and review or merge pull requests from your coding agent.</p>
+            <PageHeading>Connect via MCP</PageHeading>
+            <p className="mt-1 text-sm leading-6 text-slate-600">Connect ChatGPT, Codex, or another MCP client to ProPR. Clients can check progress and request actions within the permissions you grant.</p>
+            <p className="text-sm leading-6 text-slate-600">Agents that run ProPR jobs are configured separately{userHasPermission(user, 'instance.manage_agents') && <> under <Link className={linkClass} to="/ai-agents">Coding agents</Link></>}.</p>
           </div>
         </header>
 
@@ -131,7 +132,7 @@ export default function ConnectAgentPage() {
             : <p role="status" className="text-sm text-slate-600">Loading MCP status…</p>}
 
         <section aria-label="Client setup" className="ledger-panel overflow-hidden">
-          <div ref={tabList} role="tablist" aria-label="Coding clients" onKeyDown={onTabKeyDown} className="flex flex-wrap gap-x-4 border-b border-slate-200 bg-slate-50 px-4 sm:px-5">
+          <div ref={tabList} role="tablist" aria-label="MCP clients" onKeyDown={onTabKeyDown} className="flex flex-wrap gap-x-4 border-b border-slate-200 bg-slate-50 px-4 sm:px-5">
             {mcpClients.map((item, index) => (
               <button key={item.id} id={`client-${item.id}`} type="button" role="tab" aria-selected={index === activeIndex} aria-controls="client-setup" tabIndex={index === activeIndex ? 0 : -1} onClick={() => setActiveIndex(index)} className={`border-b-2 py-3 text-sm font-medium ${index === activeIndex ? 'border-primary-600 text-primary-700' : 'border-transparent text-slate-600 hover:text-slate-950'}`}>
                 {item.name}
@@ -144,7 +145,7 @@ export default function ConnectAgentPage() {
             {setup && url && client.snippets.map(item => <CopyText key={`${client.id}:${item.label}:${url}`} label={item.label} value={item.content(url)} />)}
             {setup && !url && <p className="text-slate-600">The connection URL appears when ProPR Connect is available.</p>}
             <p className="text-slate-700">{client.signIn}</p>
-            <p className="text-xs text-slate-500">Syntax checked against <a className={linkClass} href={client.docs} target="_blank" rel="noreferrer">{client.version}</a></p>
+            {client.docs && client.version && <p className="text-xs text-slate-500">Syntax checked against <a className={linkClass} href={client.docs} target="_blank" rel="noreferrer">{client.version}</a></p>}
           </div>
         </section>
 
