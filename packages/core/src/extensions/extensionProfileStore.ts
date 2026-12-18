@@ -17,6 +17,7 @@ import { parseAcknowledgements, pinPackageServers, secretAcknowledgements, type 
 import { assertManagedItemsUnchanged, isManagedCredential, withManagedMarkers } from './extensionManagedItems.js';
 import { currentSkillIds, migrateAutomationSkill, nextSkillReplacements } from './skillReplacement.js';
 import { ExtensionError as BaseExtensionError } from './extensionErrors.js';
+import { readOfficialPluginCatalog, type PluginCatalogSnapshotSource } from '../plugins/pluginCatalog.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
 /** `reason`, when set, is short and secret-free (why an upstream could not be reached) and is returned with the error. */
@@ -97,7 +98,11 @@ function prepareSkillImport(files: SkillFile[], source: ImportableSkillSource): 
 }
 
 export class ExtensionLibraryStore {
-  constructor(readonly database: Knex, readonly environment: NodeJS.ProcessEnv = process.env) {}
+  constructor(
+    readonly database: Knex,
+    readonly environment: NodeJS.ProcessEnv = process.env,
+    private readonly pluginCatalogSnapshot: PluginCatalogSnapshotSource = readOfficialPluginCatalog,
+  ) {}
   get catalog(): OperatorCatalog { return new OperatorCatalog(this.environment); }
   async authorize(actor: string, database = this.database): Promise<void> {
     // Durable, uncached instance authority. No Connect/repository/bootstrap/session fallback.
@@ -459,7 +464,21 @@ export class ExtensionLibraryStore {
   private async resolveCurrent(context: ExtensionResolutionContext) {
     const { snapshot } = await this.head();
     const additional = context.additional && { ...context.additional, skills: currentSkillIds(context.additional.skills ?? [], snapshot) };
-    return { snapshot, set: resolveExtensionSet(await withOAuthStates(this.database, await this.withCurrentCatalogSecrets(snapshot)), { ...context, additional }) };
+    const available = await this.availablePluginIds([...snapshot.servers, ...snapshot.skills]);
+    const applyRegistry = <T extends ExtensionLibraryServer | ExtensionLibrarySkill>(item: T): T => (
+      item.managedBy?.active && available && !available.has(item.managedBy.plugin)
+        ? { ...item, managedBy: { ...item.managedBy, active: false } }
+        : item
+    );
+    // A view for resolution only. Keep the saved revision (and its installed
+    // versions, grants, credentials and explicit references) exactly as it is.
+    const view = available ? { ...snapshot, servers: snapshot.servers.map(applyRegistry), skills: snapshot.skills.map(applyRegistry) } : snapshot;
+    return { snapshot, set: resolveExtensionSet(await withOAuthStates(this.database, await this.withCurrentCatalogSecrets(view)), { ...context, additional }) };
+  }
+  private async availablePluginIds(items: readonly (ExtensionLibraryServer | ExtensionLibrarySkill)[]): Promise<Set<string> | undefined> {
+    if (!items.some(item => item.managedBy?.active)) return undefined;
+    const manifests = await this.pluginCatalogSnapshot();
+    return manifests && new Set(manifests.map(manifest => manifest.id));
   }
   /** Explicitly added skill ids, following bundles a sync replaced to the current library's. */
   async currentSkills(skills: string[]): Promise<string[]> {
@@ -493,10 +512,17 @@ export class ExtensionLibraryStore {
    */
   async assertPreparedLaunch(prepared: PreparedExtensionLaunch, context: ExtensionLaunchContext, database: Knex = this.database): Promise<number> {
     const head = await this.head(database);
+    const preparedItems = [...prepared.set.servers, ...prepared.set.skills.map(withoutBundle)];
+    // Registry changes need not change the stored revision. Recheck even when
+    // the revision did not move, before the launch grant can become active.
+    const available = await this.availablePluginIds(preparedItems);
+    if (available && preparedItems.some(item => item.managedBy && !available.has(item.managedBy.plugin))) {
+      throw new ExtensionError(409, 'A plugin is no longer available for launch');
+    }
     if (head.snapshot.revision === prepared.snapshot.revision) return head.snapshot.revision;
     const changed = () => new ExtensionError(409, 'Extension library changed before launch');
     const ctx = resolutionContext(context); const view = await this.withCurrentCatalogSecrets(head.snapshot);
-    for (const item of [...prepared.set.servers, ...prepared.set.skills.map(withoutBundle)]) {
+    for (const item of preparedItems) {
       const current = 'kind' in item ? head.snapshot.servers.find(s => s.name === item.name) : head.snapshot.skills.find(s => s.bundleId === item.bundleId);
       if (!current || !sameJson(current, item) || extensionItemSkipReason(view, current, ctx)) throw changed();
     }
