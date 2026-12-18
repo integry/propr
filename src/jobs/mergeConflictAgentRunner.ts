@@ -9,7 +9,7 @@ import {
     performConflictResolution,
     recordLLMMetrics,
 } from '@propr/core';
-import type { ClaudeCodeResponse, ConflictResolverContext, DotMergeSnapshot, JobResult, MergeBaseIntoBranchOptions, WorkerStateManager, WorktreeInfo } from '@propr/core';
+import type { ClaudeCodeResponse, ConflictResolverContext, DotMergeSnapshot, JobResult, ManualDotMergeSelection, MergeBaseIntoBranchOptions, WorkerStateManager, WorktreeInfo } from '@propr/core';
 import { createContainerIdCallbackForPR, createSessionIdCallbackForPR } from './prCommentJobHelpers.js';
 import type { PullRequestPublication } from './prPublication.js';
 import { DotMergePublicationRefusedError } from './dotMergePublicationError.js';
@@ -123,6 +123,7 @@ async function verifyNoConflictMarkers(worktreeInfo: WorktreeInfo, pullRequestNu
 export interface AgentConflictResolverOptions {
     worktreeInfo: WorktreeInfo;
     dotSameRepository?: boolean;
+    manualDotSelection?: ManualDotMergeSelection;
     pullRequestNumber: number;
     repoOwner: string;
     repoName: string;
@@ -169,7 +170,10 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
 }> {
     const { worktreeInfo, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch, githubToken,
         stateManager, taskId, correlationId, correlatedLogger, redisClient } = options;
-    const { agent, resolvedAlias, resolvedModel } = await selectDefaultMergeAgent(correlatedLogger);
+    const { manualDotSelection } = options;
+    const { agent, resolvedAlias, resolvedModel } = manualDotSelection
+        ? { agent: manualDotSelection.agent, resolvedAlias: manualDotSelection.route.agentAlias, resolvedModel: manualDotSelection.route.model }
+        : await selectDefaultMergeAgent(correlatedLogger);
 
     const dot = agent.config.type === 'dot';
     if (dot && !options.dotSameRepository) throw new DotMergePublicationRefusedError();
@@ -227,6 +231,8 @@ export async function createAgentConflictResolver(options: AgentConflictResolver
 export async function handleMergeWithAgent(options: {
     /** Where the base branch is fetched from (the base repository for fork heads). */
     mergeOptions: MergeBaseIntoBranchOptions;
+    /** A manual Dot command uses its verified account and PR pins, never the instance default. */
+    manualDot?: { selection: ManualDotMergeSelection; verifyBeforePush: () => Promise<void> };
     /** Runs after the local merge and before the agent. */
     onMerged?: (context: ConflictResolverContext, dot: boolean) => Promise<void>;
     worktreeInfo: WorktreeInfo;
@@ -253,11 +259,14 @@ export async function handleMergeWithAgent(options: {
 
     const { resolveConflicts, prepareConflicts, dot, resolvedModel } = await createAgentConflictResolver({
         worktreeInfo, dotSameRepository: publication.isOriginalSameRepository, pullRequestNumber, repoOwner, repoName, baseBranch, headBranch: branchName,
-        githubToken: githubToken.token, expectedTargetBaseSha: options.expectedTargetBaseSha,
+        githubToken: githubToken.token, expectedTargetBaseSha: options.expectedTargetBaseSha, manualDotSelection: options.manualDot?.selection,
         stateManager, taskId, correlationId, correlatedLogger, redisClient,
     });
 
     const expectedHeadSha = dot ? publication.originalHeadSha : undefined;
+    if (options.manualDot && (!expectedHeadSha || !options.expectedTargetBaseSha)) {
+        throw new Error('Dot /merge requires pinned pull request head and base commits.');
+    }
     const outcome = await performConflictResolution<ClaudeCodeResponse>({
         worktreePath: worktreeInfo.worktreePath,
         expectedHeadSha,
@@ -267,6 +276,9 @@ export async function handleMergeWithAgent(options: {
         // /merge semantics: an agent verifies clean merges too.
         resolveCleanMerges: true,
         onMerged: async context => {
+            if (options.manualDot && context.baseCommit !== options.expectedTargetBaseSha) {
+                throw new Error('The pull request base moved before Dot could resolve the merge; request /merge again.');
+            }
             if (dot) prepareConflicts(context);
             await onMerged?.(context, dot);
         },
@@ -279,13 +291,17 @@ export async function handleMergeWithAgent(options: {
         // A final fork rejection can be stricter than the dry-run preflight (for example,
         // when this merge introduces workflow commits). Preserve this exact HEAD and adopt
         // it into a ProPR-owned continuation rather than rerunning conflict resolution.
-        push: ({ worktreePath, headSha }) => expectedHeadSha
-            ? publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha)
-            : publication.push(worktreePath, undefined, {
+        push: async ({ worktreePath, headSha }) => {
+            if (expectedHeadSha) {
+                await options.manualDot?.verifyBeforePush();
+                return publication.pushPinnedDotMerge(worktreePath, expectedHeadSha, headSha);
+            }
+            return publication.push(worktreePath, undefined, {
                 // Rebasing replays individual commits and can drop the merge commit.
                 rebaseOnNonFastForward: false,
                 salvage: { taskId, onEvent: recordPushSalvageEvent(stateManager, taskId, correlatedLogger) },
-            }),
+            });
+        },
     });
 
     if (outcome.status === 'unresolved') {

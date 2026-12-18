@@ -38,6 +38,7 @@ export type ConflictSkipReason =
     | 'draft_pull_request'
     | 'fork_pull_request'
     | 'not_propr_pull_request'
+    | 'dot_merge_route_unavailable'
     | 'mergeability_unknown'
     | 'not_conflicted'
     | 'already_queued'

@@ -433,7 +433,9 @@ async function handleMergeSlashCommand(opts: MergeCommandOptions): Promise<Comme
         });
         return result?.outcome === 'queued' && result.jobId
             ? { state: 'queued', jobId: result.jobId }
-            : { state: 'refused', message: 'The pull request is not eligible for /merge.' };
+            : { state: 'refused', message: result?.reason === 'dot_merge_route_unavailable'
+                ? 'Select a single enabled Dot model on the pull request before retrying /merge.'
+                : 'The pull request is not eligible for /merge.' };
     } catch (mergeError) {
         correlatedLogger.error({ pullRequestNumber: prNumber, error: (mergeError as Error).message }, 'Failed to handle /merge command');
         throw mergeError;

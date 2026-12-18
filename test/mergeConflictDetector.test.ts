@@ -1,6 +1,22 @@
 import { test, mock, describe, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import type { PullRequestEvent, PushEvent } from '@octokit/webhooks-types';
+import { DOT_MODEL_ID } from '@propr/shared';
+
+const dotConfig = { id: 'fixture-dot-id', alias: 'external-dot', type: 'dot', enabled: true, supportedModels: [DOT_MODEL_ID] };
+const localConfig = { id: 'fixture-local-id', alias: 'local', type: 'codex', enabled: true, supportedModels: ['gpt-6.3-astra'] };
+let dotConfigured = true;
+let liveDotConfigured = true;
+await mock.module('../packages/core/src/agents/AgentRegistry.js', {
+    namedExports: {
+        AgentRegistry: { getInstance: () => ({
+            ensureInitialized: async () => {},
+            getAllAgents: () => [localConfig, ...(liveDotConfigured ? [dotConfig] : [])].map(config => ({ config })),
+            getAllConfigs: async () => [localConfig, { ...dotConfig, enabled: dotConfigured }],
+            getAgentByAlias: (alias: string) => liveDotConfigured && alias === dotConfig.alias ? { config: dotConfig } : undefined,
+        }) },
+    },
+});
 
 // Mock Octokit used by all helper functions
 const mockOctokit = {
@@ -100,6 +116,7 @@ await mock.module('../packages/core/src/config/configStore.js', {
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         loadValidTriggerLabels: mock.fn(async () => ['AI', 'propr']),
+        hasValidTriggerLabel: async (labels: string[]) => labels.includes('AI') || labels.includes('propr'),
     }
 });
 
@@ -128,6 +145,7 @@ await mock.module('../packages/core/src/queue/taskQueue.js', {
 });
 
 // Import the module under test
+const { revalidateManualDotMergeRoute } = await import('../packages/core/src/config/manualDotMergeRoute.js');
 const { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } = await import('../packages/core/src/webhook/mergeConflictDetector.js');
 const { sweepConflictedPullRequests, getMergeConflictSweepIntervalMs, classifyMergeability, CONFLICT_PUSH_DEBOUNCE_MS, RESERVE_CONFLICT_ATTEMPT_SCRIPT, RELEASE_CONFLICT_ATTEMPT_SCRIPT } = await import('../packages/core/src/webhook/mergeConflictAutoResolve.js');
 
@@ -265,6 +283,8 @@ function resetMocks() {
     mockQueueAdd.mock.resetCalls();
     mockQueueAdd.mock.mockImplementation(async () => {});
     for (const fn of Object.values(mockLoggerInstance)) fn.mock.resetCalls();
+    dotConfigured = true;
+    liveDotConfigured = true;
     storedConfig.clear();
     failingConfigReads.clear();
     taskRows.length = 0;
@@ -645,6 +665,47 @@ describe('mergeConflictDetector - handleMergeCommand', () => {
         const second = await handleMergeCommand({ ...command, correlationId: 'other-transport' });
         assert.ok(first?.jobId);
         assert.equal(second?.jobId, first.jobId);
+    });
+
+    test('a manual Dot-labeled PR pins the exact Dot account rather than the instance default', async () => {
+        const label = `llm-external-dot~${DOT_MODEL_ID}`;
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: label }] }] });
+        const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+        assert.equal(result?.outcome, 'queued');
+        assert.deepEqual((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute: unknown }).manualDotRoute, {
+            label, agentAlias: 'external-dot', agentId: 'fixture-dot-id', model: DOT_MODEL_ID,
+        });
+    });
+
+    for (const unavailable of [false, true]) {
+        test(`a manual Dot route ${unavailable ? 'disabled' : 'competing with another model'} does not enqueue a default merge`, async () => {
+            dotConfigured = !unavailable; // The live registry may still have the now-disabled account cached.
+            const labels = [{ name: 'AI' }, { name: `llm-external-dot~${DOT_MODEL_ID}` }];
+            if (!unavailable) labels.push({ name: 'llm-codex-astra' });
+            routeGitHub({ 42: [{ labels }] });
+            const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+            assert.equal(result?.reason, 'dot_merge_route_unavailable');
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+        });
+    }
+
+    test('a manual Dot route requires the processing label both at admission and when revalidated', async () => {
+        const label = 'llm-dot-astra';
+        routeGitHub({ 42: [{ labels: [{ name: label }] }] });
+        const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+        assert.equal(result?.reason, 'not_propr_pull_request');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const route = { label, agentAlias: dotConfig.alias, agentId: dotConfig.id, model: DOT_MODEL_ID };
+        assert.deepEqual((await revalidateManualDotMergeRoute(['AI', label], route)).route, route);
+        await assert.rejects(revalidateManualDotMergeRoute([label], route), /one available Dot model/);
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], { ...route, agentId: 'removed' }), /one available Dot model/);
+    });
+
+    test('automatic detection keeps its existing default policy even on a Dot-labeled PR', async () => {
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: 'llm-dot-astra' }] }] });
+        const result = await handlePullRequestConflictDetection(createMockPREvent(), createMockRedis(), 'cid', deps);
+        assert.equal(result?.outcome, 'queued');
+        assert.equal((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute?: unknown }).manualDotRoute, undefined);
     });
 
     test('a human PR is refused with not_propr_pull_request', async () => {

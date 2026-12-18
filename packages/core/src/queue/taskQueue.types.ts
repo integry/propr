@@ -1,3 +1,4 @@
+import type { ManualDotMergeRoute } from '../config/manualDotMergeRoute.js';
 // Task queue type definitions
 import type { Job } from 'bullmq';
 import type { IssueDispatchEnvelope } from './issueDispatchDelivery.js';
@@ -330,6 +331,8 @@ export interface MergeConflictJobData extends AgentCapacityDeferralData {
     triggerSource: 'pull_request' | 'push' | 'auto_merge' | 'comment' | 'sweep';
     /** The `/merge` comment that requested this run, so its task can be traced back to it. */
     commandCommentId?: number;
+    /** Exact Dot account selected by a manual /merge on the labeled pull request. */
+    manualDotRoute?: ManualDotMergeRoute;
     correlationId: string;
     systemGenerated: true;    // Distinguishes from user-authored follow-up comments
 }
