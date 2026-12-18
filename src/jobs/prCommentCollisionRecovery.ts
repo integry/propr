@@ -299,7 +299,7 @@ const MAX_REMOTE_LIVENESS_DEFERRALS = 3;
 
 /** Resolves terminal ownership and container liveness before an agent starts. */
 export async function evaluatePRCommentPreExecutionRecovery(
-    params: PreExecutionRecoveryParams & { getRuntime?: ResolveCollisionRuntime },
+    params: PreExecutionRecoveryParams & { getRuntime?: ResolveCollisionRuntime; keepQueueIdentity?: boolean },
 ): Promise<PreExecutionRecoveryDecision> {
     const { job, taskId, correlatedLogger } = params;
     const cancellationDecision = await evaluatePRCommentCancellation(params);

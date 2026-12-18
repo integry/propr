@@ -121,7 +121,6 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
     const stagedBatch = automaticCiBatchEnabled() && Boolean(automaticCiBatchHandle(job, '', ''));
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : commentId !== undefined
         ? [{ id: commentId, body: commentBody!, author: commentAuthor!, type: 'issue' as const }] : [];
-
     const queuedLlm = job.data.llm;
     // A batch never takes a comment another command job owns, and a resumed command stays that command.
     // Claims an earlier attempt kept join the batch, and comments for another /use model are deferred,
@@ -749,7 +748,8 @@ async function processLockedPRCommentJob(
             const recovered = await runWithExecutionAbortSignal(executionSignal,
                 () => recoverPendingPublication({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, redisClient), hashTaskAttemptToken(lockToken));
             if (recovered) {
-                if (batch && ciSpool && ['complete', 'partial'].includes(recovered.status)) await ciSpool.settleHandoff(batch.scope, batch.lease);
+                if (batch && ciSpool && state.unprocessedComments.some(comment => comment.automaticCiOverlay)
+                    && ['complete', 'partial'].includes(recovered.status)) await ciSpool.settleHandoff(batch.scope, batch.lease);
                 return recovered;
             }
             ordinaryComments = context.commentsToProcess;
@@ -769,10 +769,10 @@ async function processLockedPRCommentJob(
             }
             const superseded = await settleStartup();
             if (superseded) return superseded;
-            if (batch && ciSpool) {
+            if (batch?.descriptor.expectedHeadSha && ciSpool) {
                 const { issueQueue } = await import('@propr/core');
                 const { createAutomaticCiVerifier } = await import('./prAutomaticCiEvidence.js');
-                const verifier = createAutomaticCiVerifier(octokit, batch.descriptor.expectedHeadSha!);
+                const verifier = createAutomaticCiVerifier(octokit, batch.descriptor.expectedHeadSha);
                 const activation = await activateAutomaticCiBatch({
                     handle: batch, spool: ciSpool,
                     readPrimary: handle => inspectAutomaticCiPrimary(handle,
