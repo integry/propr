@@ -74,11 +74,15 @@ file, not the console, and nothing prints the code or the token.
 | Runner setting | Meaning |
 | --- | --- |
 | `provider.location` | Location (`fsn1`, `nbg1`, `hel1`, `ash`, `hil`, `sin`). |
-| `provider.serverType` | Server type, such as `cx42`. |
+| `provider.serverType` | An x86 server type, such as `cx42`. Select a type that lists your location; Arm types cannot run the ProPR agent image. |
 | `provider.image` | Stock image; default `ubuntu-24.04`. |
 | `provider.agentImage` | Agent image to pull at boot (by digest). |
 | `provider.cliVersion` | `propr-cli` version to install; default `latest`. |
 | `maxMachines`, `idleSeconds` | The runner's maximum servers and idle time (core scaling settings). |
+
+Before ordering a server, ProPR checks the exact server type and location.
+Already configured types remain usable until Hetzner's published retirement
+date for that location, provided capacity is available.
 
 ## Labels and cleanup
 

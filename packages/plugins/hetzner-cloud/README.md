@@ -91,10 +91,17 @@ Runner settings (`provider.<key>`):
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `location` | (required) | Hetzner location, such as `fsn1`, `nbg1`, `hel1`, `ash`, `hil`, `sin`. |
-| `serverType` | (required) | Hetzner server type, such as `cx42`; priced by the API. |
+| `serverType` | (required) | An x86 Hetzner server type, such as `cx42`. Choose a type that lists the runner's location; the agent image requires `linux/amd64`, so Arm types are not supported. |
 | `image` | `ubuntu-24.04` | The stock image the server starts from. |
 | `agentImage` | empty | The agent image pulled at boot; empty leaves the pull to `propr runner join`. |
 | `cliVersion` | `latest` | The `propr-cli` version installed to join; pin it to the instance's version. |
+
+The server type choices list non-deprecated locations next to each x86 type.
+Before creating a server, ProPR checks the exact type and location again.
+Already configured types can be used until Hetzner's published retirement
+date for that location. An unavailable combination is refused before create;
+capacity can still change after the check, in which case Hetzner can refuse
+the request and ProPR treats capacity refusals as retryable.
 
 ## Price
 
