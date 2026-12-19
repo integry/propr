@@ -5,7 +5,7 @@ import { exampleAt, examplePlugin, member, renderPluginsPage } from './pluginFix
 
 vi.mock('../../api/pluginsApi', async importOriginal => ({ ...(await importOriginal<object>()), listPlugins: vi.fn() }));
 
-const named = (id: string, name: string, category: 'messaging' | 'deployment', over = {}) => {
+const named = (id: string, name: string, category: NonNullable<ReturnType<typeof examplePlugin>['manifest']>['category'], over = {}) => {
   const base = examplePlugin();
   return { ...base, ...over, id, manifest: { ...base.manifest!, id, name, category } };
 };
@@ -38,8 +38,8 @@ describe('Plugins catalog', () => {
   });
 
   it('places decorative category icons by the label and permits only bundled provider marks', async () => {
-    const branded = ['discord', 'jira', 'linear'];
-    const fallback = ['slack', 'teams', 'notion', 'cloudflare', 'sentry', 'vercel', 'webhooks', 'constructor'];
+    const branded = ['cloudflare', 'discord', 'jira', 'linear', 'sentry', 'slack', 'teams', 'vercel'];
+    const fallback = ['webhooks', 'constructor'];
     const plugins = [...branded, ...fallback].map(id => named(id, id, 'messaging'));
     vi.mocked(listPlugins).mockResolvedValue({ plugins });
     renderPluginsPage();
@@ -60,6 +60,28 @@ describe('Plugins catalog', () => {
         expect(mark.querySelector('img')).toBeNull();
       }
     }
+  });
+
+  it('shows the complete Notion badge instead of a generic square and credits the providers still visible after filtering', async () => {
+    vi.mocked(listPlugins).mockResolvedValue({ plugins: [
+      named('notion', 'Notion', 'context'), named('slack', 'Slack', 'messaging'), named('teams', 'Microsoft Teams', 'messaging'),
+      named('cloudflare', 'Cloudflare', 'deployment'), named('vercel', 'Vercel', 'deployment'), named('webhooks', 'Outbound webhooks', 'other'),
+    ] });
+    renderPluginsPage();
+    const notion = await screen.findByRole('link', { name: 'Notion: open' });
+    expect(within(notion).getByRole('img', { name: 'Made for Notion' })).toBeVisible();
+    expect(within(notion).queryByTestId('plugin-mark')).not.toBeInTheDocument();
+    expect(within(notion).getByTestId('plugin-category')).toHaveTextContent('Context');
+    const notices = [/^Notion and the Notion logo/, /^Slack is a trademark and service mark/, /^Microsoft and Microsoft Teams/, /^Cloudflare and the Cloudflare logo/, /^Vercel, the Vercel design,/];
+    for (const notice of notices) expect(screen.getAllByText(notice)).toHaveLength(1);
+    expect(screen.getByRole('link', { name: 'Cloudflare: open' }).querySelector('sup')).toHaveTextContent('®');
+    fireEvent.change(screen.getByLabelText('Category'), { target: { value: 'context' } });
+    expect(screen.getByRole('img', { name: 'Made for Notion' })).toBeVisible();
+    expect(screen.getByText(notices[0])).toBeVisible();
+    for (const notice of notices.slice(1)) expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Search by name'), { target: { value: 'no results' } });
+    expect(screen.queryByRole('img', { name: 'Made for Notion' })).not.toBeInTheDocument();
+    expect(screen.queryByText(notices[0])).not.toBeInTheDocument();
   });
 
   it('filters by category and searches by name', async () => {
