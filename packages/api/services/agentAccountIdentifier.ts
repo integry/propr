@@ -110,6 +110,20 @@ async function claudeIdentifier(json: (path: string) => Fields, fetchProfile: ty
   return address ?? id;
 }
 
+function defaultModelIdentifier(
+  agent: AgentConfig, json: (path: string, store: 'config' | 'data') => Fields,
+): string | undefined {
+  // Only name the default model's provider, never the first account in a multi-login store.
+  const model = agent.defaultModel || agent.supportedModels[0];
+  const provider = agent.type === 'pi' ? getPiLoginProviders([], model)[0]
+    : /^(?:[^:/]+:)?opencode-([^/]+)\/.+/.exec(model ?? '')?.[1];
+  if (!provider) return;
+  const auth = json('auth.json', agent.type === 'pi' ? 'config' : 'data');
+  const login = fields(auth[provider]);
+  if (login.type !== 'oauth' || !login.access) return;
+  return email(login.email) ?? tokenEmail(login.access) ?? uuid(login.accountId);
+}
+
 export async function accountIdentifier(
   agent: AgentConfig, read: CredentialFileReader, fetchProfile: typeof fetch = fetch, whoami?: GrokWhoami,
 ): Promise<string | undefined> {
@@ -135,17 +149,8 @@ export async function accountIdentifier(
     case 'grok':
       return grokAccount(() => json('auth.json'), whoami);
     case 'opencode':
-    case 'pi': {
-      // Only name the default model's provider, never the first account in a multi-login store.
-      const model = agent.defaultModel || agent.supportedModels[0];
-      const provider = agent.type === 'pi' ? getPiLoginProviders([], model)[0]
-        : /^(?:[^:/]+:)?opencode-([^/]+)\/.+/.exec(model ?? '')?.[1];
-      if (!provider) return;
-      const auth = json('auth.json', agent.type === 'pi' ? 'config' : 'data');
-      const login = fields(auth[provider]);
-      if (login.type !== 'oauth' || !login.access) return;
-      return email(login.email) ?? tokenEmail(login.access) ?? uuid(login.accountId);
-    }
+    case 'pi':
+      return defaultModelIdentifier(agent, json);
     case 'vibe': {
       const login = json('credentials.json');
       if (!login.access_token) return;
