@@ -151,13 +151,16 @@ test('a vanished runner blocks another login only through the lease and disconne
   let leaseMs = 0;
   let releases = 0;
   let attempts = 0;
+  // A login on a shared runner travels over its isolated login channel, never the worker channel.
+  const loginChannel = async () => {
+    if (++attempts > 1) throw new Error('Machine gone');
+    setImmediate(() => link.runner.send({ type: 'hello', protocolVersion: RUNNER_PROTOCOL_VERSION, runnerId: 'pm-1', runs: [], reaped: [] }));
+    return link.instance;
+  };
   const runtime = new RemoteRunnerRuntime({
     runnerId: 'pm-1', graceMs, environment: {}, authorizeRunnerStart: async () => {},
-    channel: async () => {
-      if (++attempts > 1) throw new Error('Machine gone');
-      setImmediate(() => link.runner.send({ type: 'hello', protocolVersion: RUNNER_PROTOCOL_VERSION, runnerId: 'pm-1', runs: [], reaped: [] }));
-      return link.instance;
-    },
+    channel: async () => { throw new Error('A login must not open the worker channel'); },
+    loginChannel,
   });
   link.runner.onMessage(message => {
     if (message.type !== 'request') return;
