@@ -30,21 +30,12 @@ export const databaseExportWorker = String.raw`
 const publicExtensionProfile = ${publicExtensionProfile.toString()};
 const isExportSecretName = ${isExportSecretName.toString()};
 const isExportSecretValue = ${isExportSecretValue.toString()};
-const { workerData: { sqliteModule }, parentPort } = require('node:worker_threads');
+const { workerData: d, parentPort } = require('node:worker_threads');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const SQLite = require(sqliteModule);
-// better-sqlite3 loads its native addon on first open. Load it now, then report: the parent must not
-// terminate this worker while the addon is initialising.
-new SQLite(':memory:').close();
+const SQLite = require(d.sqliteModule);
 (async () => {
-  // Do not open the customer's database or write a snapshot until the parent
-  // authorises this ready worker. A cancelled bootstrap receives only stop.
-  const permission = new Promise(resolve => parentPort.once('message', resolve));
-  parentPort.postMessage({ loaded: true });
-  const d = (await permission)?.start;
-  if (!d) return;
   let source, copy;
   try {
     const checkPaths = () => {
