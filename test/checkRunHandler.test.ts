@@ -201,6 +201,13 @@ await mock.module('../packages/core/src/services/autoMergeGate.js', {
     }
 });
 
+// Failed-CI head and label validation happens only after the repository opts in.
+let automaticCiEnabled = false;
+const actualConfigLoader = await import('../packages/core/src/daemon/configLoader.js');
+await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
+    ...actualConfigLoader, isAutoCiFollowupEnabledForRepository: async () => automaticCiEnabled,
+} });
+
 // Import the modules under test
 const {
     mergePR,
@@ -243,6 +250,7 @@ after(async () => {
 
 // Helper to reset all mocks
 function resetMocks(): void {
+    automaticCiEnabled = false;
     mockOctokit.request.mock.resetCalls();
     mockRedisGet.mock.resetCalls();
     mockRedisGet.mock.mockImplementation(async () => null);
@@ -1516,9 +1524,10 @@ describe('handleCheckRunEvent', () => {
 
     test('skips a failed check run when the PR has moved to a newer head', async () => {
         resetMocks();
+        automaticCiEnabled = true;
         mockOctokit.request.mock.mockImplementation(async (endpoint: string) => {
             if (endpoint.includes('/pulls/')) {
-                return { data: { head: { sha: 'newer-sha' } } };
+                return { data: { state: 'open', labels: [{ name: 'propr' }], head: { sha: 'newer-sha' } } };
             }
             throw new Error(`Unexpected GitHub request: ${endpoint}`);
         });
@@ -1536,12 +1545,13 @@ describe('handleCheckRunEvent', () => {
 
     test('skips a failed legacy status when the associated PR has moved to a newer head', async () => {
         resetMocks();
+        automaticCiEnabled = true;
         mockOctokit.request.mock.mockImplementation(async (endpoint: string) => {
             if (endpoint.includes('/commits/{commit_sha}/pulls')) {
                 return { data: [{ number: 42, state: 'open' }] };
             }
             if (endpoint.includes('/pulls/{pull_number}')) {
-                return { data: { head: { sha: 'newer-sha' } } };
+                return { data: { state: 'open', labels: [{ name: 'propr' }], head: { sha: 'newer-sha' } } };
             }
             throw new Error(`Unexpected GitHub request: ${endpoint}`);
         });
@@ -1595,6 +1605,7 @@ describe('handleCheckRunEvent', () => {
 
     test('resolves a fork pull request by head SHA when GitHub lists no PR for the commit', async () => {
         resetMocks();
+        automaticCiEnabled = true;
         mockOctokit.request.mock.mockImplementation(async (endpoint: string, params?: Record<string, unknown>) => {
             // GitHub never associates a fork's head commit with a PR of the base repository.
             if (endpoint.includes('/commits/{commit_sha}/pulls')) return { data: [] };
@@ -1607,7 +1618,7 @@ describe('handleCheckRunEvent', () => {
             }
             if (endpoint.includes('/pulls/{pull_number}')) {
                 assert.strictEqual(params?.pull_number, 55);
-                return { data: { head: { sha: 'newer-sha' } } };
+                return { data: { state: 'open', labels: [{ name: 'propr' }], head: { sha: 'newer-sha' } } };
             }
             throw new Error(`Unexpected GitHub request: ${endpoint}`);
         });

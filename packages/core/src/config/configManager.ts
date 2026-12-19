@@ -318,8 +318,8 @@ export function handleSettingsSaveSideEffects(): void {
     invalidateSettingsCache();
 }
 
-export async function loadPrLabel(): Promise<string> {
-    const label = await getConfig<string>('pr_label', 'propr');
+export async function loadPrLabel(options?: ConfigReadOptions): Promise<string> {
+    const label = await getConfig<string>('pr_label', 'propr', options);
     logger.debug({ pr_label: label }, 'Successfully loaded PR label');
     return label;
 }

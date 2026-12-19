@@ -66,6 +66,17 @@ describe('Plugin detail', () => {
     expect(within(install).getByText('Installation does not enable the plugin.')).toBeVisible();
   });
 
+  it('shows the exact Notion integration badge and attribution on a directly loaded detail', async () => {
+    const base = examplePlugin();
+    vi.mocked(getPlugin).mockResolvedValue(detail({ ...base, id: 'notion', manifest: { ...base.manifest!, id: 'notion', name: 'Notion', category: 'context' } }));
+    renderPluginsPage('/plugins/notion');
+    await screen.findByRole('heading', { level: 1, name: /Notion/ });
+    expect(screen.getByRole('img', { name: 'Made for Notion' })).toBeVisible();
+    expect(screen.queryByTestId('plugin-mark')).not.toBeInTheDocument();
+    expect(screen.getByText('Notion and the Notion logo are trademarks of Notion Labs, Inc., and are used here with permission.')).toBeVisible();
+    expect(screen.queryByText(/^Vercel, the Vercel design,/)).not.toBeInTheDocument();
+  });
+
   it('blocks Install until the secret-variable acknowledgement naming the package, version and variables is ticked', async () => {
     await open(examplePlugin());
     const install = step('Install');

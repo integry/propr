@@ -1,4 +1,5 @@
 import type { TokenUsage } from '../../types.js';
+import { grokFailureFromRecord, grokFailureMessage, type GrokFailure } from './grokErrors.js';
 
 export function grokArgs(model: string): string[] {
     const cliModel = model.slice(model.lastIndexOf(':') + 1);
@@ -46,10 +47,17 @@ export function grokStreamEvent(value: unknown) {
     return undefined;
 }
 
-function grokRecordError(record: Record<string, unknown>, event: ReturnType<typeof grokStreamEvent>, previousError: string | undefined) {
-    if (record.type === 'error') return String(record.message || 'Grok reported an error');
-    if (record.type === 'text' && !event) return previousError ?? 'Malformed Grok text chunk';
-    return previousError;
+interface GrokStreamError {
+    failure?: GrokFailure;
+    error?: string;
+}
+
+function readStreamError(record: Record<string, unknown>, event: ReturnType<typeof grokStreamEvent>, state: GrokStreamError): void {
+    if (record.type === 'error') {
+        state.failure ??= grokFailureFromRecord(record);
+        state.error = state.failure ? grokFailureMessage(state.failure) : 'Grok reported an error';
+    }
+    if (record.type === 'text' && !event) state.error ??= 'Malformed Grok text chunk';
 }
 
 export function parseGrokOutput(output: string) {
@@ -58,28 +66,28 @@ export function parseGrokOutput(output: string) {
     let sessionId: string | undefined;
     let providerCostUsd: number | undefined;
     let tokenUsage: TokenUsage | undefined;
-    let error: string | undefined;
+    const streamError: GrokStreamError = {};
     for (const line of output.split('\n')) {
         if (!line.trim()) continue;
         try {
             const record: unknown = JSON.parse(line);
             if (!object(record) || typeof record.type !== 'string' || ended) {
-                error ??= 'Unexpected Grok streaming record';
+                streamError.error ??= 'Unexpected Grok streaming record';
                 continue;
             }
             const event = grokStreamEvent(record);
-            error = grokRecordError(record, event, error);
+            readStreamError(record, event, streamError);
             if (event?.type === 'chunk' && !event.thinking) chunks.push(event.text);
             if (event?.type === 'end') {
                 ended = true;
                 sessionId = event.sessionId;
                 tokenUsage = event.usage;
                 providerCostUsd = event.cost;
-                if (event.reason !== 'end_turn') error ??= `Grok stopped before completing the turn (${event.reason})`;
+                if (event.reason !== 'end_turn') streamError.error ??= 'Grok stopped before completing the turn';
             }
         } catch {
-            error ??= 'Malformed Grok streaming output';
+            streamError.error ??= 'Malformed Grok streaming output';
         }
     }
-    return { summary: chunks.join(''), tokenUsage, providerCostUsd, sessionId, error: error ?? (ended ? undefined : 'Incomplete Grok streaming output') };
+    return { summary: chunks.join(''), tokenUsage, providerCostUsd, sessionId, failure: streamError.failure, error: streamError.error ?? (ended ? undefined : 'Incomplete Grok streaming output') };
 }

@@ -277,6 +277,20 @@ test("flyctl failures surface stderr", () => {
   assert.throws(() => backend.createApp("a", "personal"), /apps create failed: Error: Not authorized/);
 });
 
+test("flyctl secret upload never puts tokens on argv or echoes reflected failures", () => {
+  const secret = "synthetic-token-never-print";
+  const backend = new FlyctlBackend((args, options) => {
+    assert.deepEqual(args, ["secrets", "import", "--app", "a", "--stage"]);
+    assert.equal(options?.input, "PROPR_SPRITES_TOKEN=" + secret);
+    return { status: 1, stdout: secret, stderr: secret };
+  });
+  assert.throws(() => backend.setSecrets("a", { PROPR_SPRITES_TOKEN: secret }), (error: Error) => {
+    assert.match(error.message, /secrets import failed/);
+    assert.equal(error.message.includes(secret), false);
+    return true;
+  });
+});
+
 test("secrets import rejects multi-line values", () => {
   assert.throws(() => renderSecretsImport({ KEY: "a\nb" }), /single line/);
 });
