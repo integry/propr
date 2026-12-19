@@ -22663,6 +22663,9 @@ components:
           type:
             - string
             - "null"
+        dotImplementationStatus:
+          description: Current stage of this task’s active Dot implementation, from a fixed set of display labels; never raw worker output.
+          type: string
         taskKind:
           description: Automation task kind, for automation report and action tasks.
           type: string

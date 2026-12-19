@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -383,4 +384,47 @@ test('retry fences an old lease and cannot restart or extend the original execut
     await worker.enqueue(correlatedReview('too-late', '3'));
     assert.equal((await coax.read('too-late'))?.state, 'expired');
     assert.equal(await worker.claim(REPO, 'scheduled', { reviewsOnly: true }), null);
+});
+
+
+test('negotiated execute policy survives separate connections, lease loss and reclaim without an old-server patch path', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    const id = 'pinned-implementation';
+    const holder = 'dot-a';
+    await coax.enqueue(make(id));
+    const first = await worker.claim(REPO, holder, { includeImplementationValidation: true });
+    assert.ok(first);
+    const result = { status: 'succeeded' as const, summary: 'Pass', patch: 'patch-€\n' };
+    const reported = {
+        version: 1 as const, assignmentId: id, attempt: 1, baseSha: BASE,
+        patchSha256: createHash('sha256').update(result.patch).digest('hex'), checks: 'passed' as const, selfReview: 'clear' as const,
+    };
+    assert.deepEqual(first.implementationValidation, { version: 1, attempt: 1 });
+    const row = () => coordinatorDb('dot_agent_work').where({ id });
+    const oldDigest = createHash('sha256').update(first.lease).digest('hex');
+    // Exactly the previous binary's database predicate. No old-version heartbeat,
+    // progress, checkout, or completion can match a negotiated live claim.
+    assert.equal(await row().where({ state: 'leased', lease_holder: holder, lease_hash: oldDigest }).first(), undefined);
+    assert.deepEqual(await coax.checkoutPin(REPO, holder, id, first.lease), { id, repository: REPO, baseSha: BASE, expiresAt: first.expiresAt });
+    assert.equal(await coax.complete(REPO, holder, id, first.lease, result), false);
+    assert.equal(await coax.complete(REPO, 'other-holder', id, first.lease, { ...result, implementationValidation: reported }), false);
+    assert.equal(await coax.claim(REPO, holder), null, 'legacy polling cannot double-claim a live negotiated lease');
+    advance(6 * MINUTE);
+    assert.equal(await coax.complete(REPO, holder, id, first.lease, { ...result, implementationValidation: reported }), false);
+    const second = await coax.claim(REPO, holder, { includeImplementationValidation: true });
+    assert.ok(second);
+    assert.deepEqual(second.implementationValidation, { version: 1, attempt: 2 });
+    assert.equal(await worker.complete(REPO, holder, id, second.lease, { ...result, implementationValidation: reported }), false);
+    assert.equal(await worker.complete(REPO, holder, id, second.lease, result), false);
+    assert.equal(await worker.heartbeat(REPO, holder, id, first.lease), null);
+    assert.equal(await worker.progress(REPO, holder, id, first.lease, { stage: 'testing', message: 'Too late' }), false);
+    assert.equal(await worker.checkoutPin(REPO, holder, id, first.lease), null);
+    assert.equal(await worker.complete(REPO, holder, id, first.lease, { ...result, implementationValidation: { ...reported, attempt: 2 } }), false);
+    advance(6 * MINUTE);
+    const legacy = await worker.claim(REPO, holder);
+    assert.ok(legacy);
+    assert.equal(legacy.implementationValidation, undefined, 'an expired lease negotiates independently on reclaim');
+    assert.equal(await coax.complete(REPO, holder, id, legacy.lease, { ...result, implementationValidation: { ...reported, attempt: 3 } }), false);
+    assert.equal(await coax.complete(REPO, holder, id, second.lease, result), false);
+    assert.equal(await coax.complete(REPO, holder, id, legacy.lease, result), true);
 });

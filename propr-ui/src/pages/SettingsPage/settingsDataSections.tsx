@@ -90,7 +90,7 @@ export function aboutSections(user: CurrentUser | null): SettingsNavigationSecti
   return [{
     id: 'about-updates',
     category: 'about',
-    searchText: 'about version update upgrade release latest release notes fly machine image rollback deploy token PROPR_UPDATE_CHECK air gapped',
+    searchText: 'about version update upgrade release latest release notes PROPR_UPDATE_CHECK air gapped',
     content: <AboutUpdatesSection canUpdate={canManageAgentRuntime(user)} />
   }];
 }

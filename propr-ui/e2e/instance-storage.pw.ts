@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { openSettingsSearchResult } from './settings-search.fixture';
 
 async function mockStorage(page: Page) {
   const instanceId = 'local-instance'; const generation = 'generation';
@@ -47,7 +48,7 @@ test('native self-hosted storage inventory, export and explicit cleanup confirma
   const executed = await mockStorage(page);
   await page.setViewportSize({ width: 1280, height: 1000 });
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('database export');
+  await openSettingsSearchResult(page, 'database export', 'Maintenance › Instance data');
   const section = page.getByRole('region', { name: 'Instance data', exact: true });
   await expect(section.getByText('sample/docs', { exact: true })).toBeVisible();
   await section.getByRole('button', { name: 'Create database export' }).click();
@@ -63,7 +64,7 @@ test('native self-hosted storage inventory, export and explicit cleanup confirma
     await page.reload();
     // Phones open the linked category; search lives on the category list.
     await page.getByRole('button', { name: 'Back to Settings' }).click();
-    await page.getByPlaceholder('Search settings...').fill('database export');
+    await openSettingsSearchResult(page, 'database export', 'Maintenance › Instance data');
     await section.getByRole('button', { name: 'Preview cache cleanup' }).click();
     const confirmation = section.getByRole('region', { name: 'Confirm repository cache cleanup' });
     await confirmation.scrollIntoViewIfNeeded();
@@ -93,7 +94,7 @@ for (const { width, zoom, label } of [
     await page.goto('/settings?tab=maintenance');
     if (zoom !== 1) await page.evaluate(value => { document.documentElement.style.zoom = String(value); }, zoom);
     if (width < 768) await page.getByRole('button', { name: 'Back to Settings' }).click();
-    await page.getByPlaceholder('Search settings...').fill('database export');
+    await openSettingsSearchResult(page, 'database export', 'Maintenance › Instance data');
     const section = page.getByRole('region', { name: 'Instance data', exact: true });
     await section.getByRole('button', { name: 'Preview cache cleanup' }).click();
     const confirmation = section.getByRole('region', { name: 'Confirm repository cache cleanup' });
@@ -156,7 +157,7 @@ test.describe('touch access at high zoom equivalent width', () => {
     const executed = await mockStorage(page);
     await page.goto('/settings?tab=maintenance');
     await page.getByRole('button', { name: 'Back to Settings' }).tap();
-    await page.getByPlaceholder('Search settings...').fill('database export');
+    await openSettingsSearchResult(page, 'database export', 'Maintenance › Instance data');
     const section = page.getByRole('region', { name: 'Instance data', exact: true });
     // The inventory reflows into stacked rows, so nothing needs a sideways swipe.
     const inventory = section.getByRole('region', { name: 'Repository storage inventory' });

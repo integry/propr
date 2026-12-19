@@ -187,6 +187,11 @@ const observeTimeline = (node: HTMLDivElement | null) => {
 const placeResultOverview = (overview: React.ReactNode, short: boolean) =>
   short ? [null, overview] : [overview, null];
 
+const DotImplementationStatus = ({ task }: { task: ReturnType<typeof useTaskData>['taskInfo'] }) => {
+  const stage = task?.dotImplementationStatus;
+  return stage ? <p role="status" className="shrink-0 border-b border-slate-100 px-4 py-1.5 text-xs text-slate-600">Dot: {stage}</p> : null;
+};
+
 const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded = false, onDeleted, runs, revealHistory, onSelectRun, paneControls }) => {
   const params = useParams();
   const taskId = taskIdProp ?? params.taskId;
@@ -364,6 +369,8 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
         actionBarProps={actionBarProps}
         todos={taskData.liveDetails.todos}
       />
+
+      <DotImplementationStatus task={taskData.taskInfo} />
 
       <FollowupHandoffBanner handoff={followup.handoff} onSelectRun={onSelectRun} onDismiss={followup.dismiss} />
 

@@ -3215,6 +3215,8 @@ export interface TaskInfo {
   subtitle?: string | null;
   modelName?: string | null;
   agentAlias?: string | null;
+  /** Current stage of this task’s active Dot implementation, from a fixed set of display labels; never raw worker output. */
+  dotImplementationStatus?: string;
   /** Automation task kind, for automation report and action tasks. */
   taskKind?: string;
   commandMode?: string;

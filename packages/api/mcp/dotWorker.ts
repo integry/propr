@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { MCP_MAX_REQUEST_BODY_BYTES, type McpConfig } from './config.js';
 import { recordDotOAuthLastClaim, recordDotOAuthWorkerPoll, recordDotWorkerPoll, type DotPollRedis } from './dotWorkerPolling.js';
 import { authenticateDotOAuthWorker, dotWorkerRepositoryPattern, monitoredDotWorkerRepositories, type DotOAuthProvider } from './dotOAuth.js';
+import { dotReviewStrategy, DOT_REVIEW_STRATEGY_HELP } from './dotReviewStrategy.js';
 import { DotCheckoutAdmission } from './dotCheckoutAdmission.js';
 import { registerDotCheckoutTools } from './dotCheckoutTools.js';
 
@@ -24,6 +25,12 @@ const result = z.object({
   status: z.enum(['succeeded', 'failed']),
   summary: z.string().min(1).max(16 * 1024),
   patch: z.string().max(128 * 1024).optional(),
+  implementationValidation: z.object({
+    version: z.literal(1), assignmentId: z.string().regex(/^[a-z0-9_.:-]{1,255}$/iu),
+    attempt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    baseSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u), patchSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    checks: z.literal('passed'), selfReview: z.literal('clear'),
+  }).strict().optional().describe('Worker-reported checks and final self-review only. Required with a patch for implementationValidation claims. Hash the exact UTF-8 patch string, not its JSON encoding.'),
   planRefinementResult: z.string().min(1).max(DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES).optional()
     .describe('Raw refinement JSON text only for a successful analyze assignment marked planRefinement: true. Keep the summary short and do not repeat the JSON there.'),
   previewImage: z.object({
@@ -59,12 +66,20 @@ export function authenticateDotWorker(bearer: string, raw?: string): Worker | un
   return readDotWorkerConfig(raw).find(worker => timingSafeEqual(digest, Buffer.from(worker.tokenSha256, 'hex')));
 }
 
-function assignmentForWorker(assignment: Awaited<ReturnType<Queue['claim']>>, includeSubagentDefaults?: boolean) {
-  if (!assignment?.dotSubagentDefaults || includeSubagentDefaults) return assignment;
-  const legacy = { ...assignment };
-  delete legacy.dotSubagentDefaults;
-  return legacy;
+function assignmentForWorker(assignment: Awaited<ReturnType<Queue['claim']>>, includeSubagentDefaults?: boolean, includeReviewStrategy?: boolean) {
+  if (!assignment) return null;
+  const { dotSubagentDefaults, ...original } = assignment;
+  return {
+    ...original,
+    ...(includeSubagentDefaults && dotSubagentDefaults && { dotSubagentDefaults }),
+    ...(includeReviewStrategy && assignment.prReview === true && assignment.kind === 'analyze'
+      && assignment.baseSha && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(assignment.baseSha)
+      && { reviewStrategy: dotReviewStrategy(dotSubagentDefaults) }),
+  };
 }
+
+// Client guidance; the worker reports its checks, ProPR only verifies their binding.
+const EXECUTE_VALIDATION = 'For execute, verify the exact baseSha, run the required checks and self-review the whole final diff against the task before returning a patch. Fix findings, rerun affected checks and review the revised diff until clear within the live lease. Report useful milestones via report_dot_work_progress (editing, testing, reporting), separately renew with heartbeat_dot_work. Never stream raw logs or private reasoning. If required validation is unavailable or still fails, return failed without a patch while the lease is live. ProPR alone publishes. On a compatible foreground claim set includeImplementationValidation:true. If the assignment includes implementationValidation, return its version and attempt, assignmentId (assignment.id), baseSha, patchSha256 (lowercase SHA-256 of exact UTF-8 patch bytes), checks:passed and selfReview:clear in result.implementationValidation. Do not copy a receipt across edits or claims.';
 
 function failure(message: string) {
   return { isError: true as const, content: [{ type: 'text' as const, text: message }] };
@@ -112,7 +127,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
   }, () => invoke(undefined, async queue => ({
     ...await workerCapabilities(queue),
-    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. For execute only, if an assignment marks previewImageAllowed and completion advertises previewImage, a successful text patch may include one optional non-sensitive screenshot as previewImage.pngBase64. Never put media in the patch or summary. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication.',
+    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. For execute only, if an assignment marks previewImageAllowed and completion advertises previewImage, a successful text patch may include one optional non-sensitive screenshot as previewImage.pngBase64. Never put media in the patch or summary. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication. ' + DOT_REVIEW_STRATEGY_HELP + ' ' + EXECUTE_VALIDATION,
   })));
   server.registerTool('claim_dot_work', {
     description: oauth
@@ -121,16 +136,19 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     inputSchema: z.object({
       repository: oauth ? repository.optional() : repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional(),
       reviewsOnly: z.boolean().optional().describe('Select only assignments created by the exact-head PR reviewer, before leasing work.'),
+      includeImplementationValidation: z.boolean().optional().describe('Negotiate a claim-bound validation record for pinned execute patches only. Does not select additional work.'),
+      includeReviewStrategy: z.boolean().optional().describe(DOT_REVIEW_STRATEGY_HELP),
       includeSubagentDefaults: z.boolean().optional().describe('Set only if this client handles advisory subagent model and reasoning preferences. The root assignment model is unchanged.'),
     }).strict(),
-  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults, reviewsOnly }) => invoke(repo, async (queue, eligible) => {
+  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults, includeReviewStrategy, includeImplementationValidation, reviewsOnly }) => invoke(repo, async (queue, eligible) => {
     const plan = includePlanning ?? (oauth || undefined);
     const merge = includeMergeConflicts ?? (oauth || undefined);
-    const lanes = reviewsOnly ? { reviewsOnly } : plan;
+    const lanes = reviewsOnly ? { reviewsOnly } : includeImplementationValidation
+      ? { includePlanning: plan, includeMergeConflicts: merge, includeImplementationValidation } : plan;
     const assignment = repo
       ? await queue.claim(repo, holder, lanes, merge)
       : await queue.claimFrom!(eligible, holder, lanes, merge);
-    return { assignment: assignmentForWorker(assignment, includeSubagentDefaults) };
+    return { assignment: assignmentForWorker(assignment, includeSubagentDefaults, includeReviewStrategy) };
   }, { kind: 'claim', accepted: () => true })); // an eligible empty claim is real poll evidence
   server.registerTool('heartbeat_dot_work', {
     description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
@@ -145,7 +163,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     accepted: await queue.progress(repo, holder, id, lease, report),
   })));
   server.registerTool('complete_dot_work', {
-    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. For a successful planRefinement assignment, put the raw refinement JSON in planRefinementResult and leave summary short. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. For an implementation marked previewImageAllowed, one optional previewImage PNG may accompany the successful patch. Never put preview bytes in the patch. ProPR validates and owns Git publication. Never put credentials in the result.',
+    description: 'Return a result for a live assignment. A successful PR review can report directly known primary runtime settings in reviewExecution when the assignment has prReview: true. For a successful planRefinement assignment, put the raw refinement JSON in planRefinementResult and leave summary short. A successful plan needs planResult with its exact inputDigest and allowed output files, not a patch. A successful merge needs mergeResult with its exact snapshotId and full text for precisely its conflicted files. For an implementation marked previewImageAllowed, one optional previewImage PNG may accompany the successful patch. Never put preview bytes in the patch. ProPR validates and owns Git publication. Never put credentials in the result. ' + EXECUTE_VALIDATION,
     inputSchema: z.object({ ...leaseFields, result }).strict(),
   }, ({ repository: repo, id, lease, result: outcome }) => invoke(repo, async queue => ({
     accepted: await queue.complete(repo, holder, id, lease, outcome),
