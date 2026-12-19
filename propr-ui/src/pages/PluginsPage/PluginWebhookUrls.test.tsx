@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlugin, getPluginActivity, getPluginWebhooks, PluginApiError, regeneratePluginWebhookKey, type PluginView, type PluginWebhooksView } from '../../api/pluginsApi';
 import { exampleAt, renderPluginsPage } from './pluginFixtures.testUtils';
@@ -68,9 +68,14 @@ describe('Plugin webhook URLs', () => {
     expect(region()).toHaveTextContent('(wrong signature)');
     expect(within(screen.getByRole('heading', { name: /Connect/ }).closest('section')!).getByRole('region', { name: 'Webhook URLs' })).toBeInTheDocument();
 
+    // "Copied" resets after 2s of wall time, so settle the clipboard write and assert in the same
+    // turn: no polling gap in which a starved CI worker can let that reset fire first.
+    let settle!: () => void;
+    writeText.mockReturnValueOnce(new Promise<void>(resolve => { settle = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: 'Copy URL of webhook slack' }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`https://propr.example.com/api/plugins/${OLD_KEY}/hooks/slack`));
-    expect(await within(region()).findByText('Copied')).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(`https://propr.example.com/api/plugins/${OLD_KEY}/hooks/slack`);
+    await act(async () => { settle(); });
+    expect(within(region()).getByText('Copied')).toBeInTheDocument();
   });
 
   it.each(['denied', 'unavailable'])('selects the URL for manual copy when the clipboard is %s', async mode => {
