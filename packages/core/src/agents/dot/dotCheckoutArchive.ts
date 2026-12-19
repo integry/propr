@@ -78,16 +78,18 @@ function allowedPath(path: string): boolean {
 function parseTree(raw: Buffer, maxFiles: number): DotCheckoutTreeEntry[] {
     const fields = utf8.decode(raw).split('\0');
     if (fields.pop() !== '' || fields.length > maxFiles) throw new DotCheckoutTreePolicyError('Dot checkout exceeds the file limit.');
-    return fields.map(field => {
-        const match = /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\s+(\d+)\t(.+)$/s.exec(field);
-        if (!match) throw new DotCheckoutTreePolicyError('Dot checkout contains a non-regular file.');
-        const [, mode, oid, encodedSize, path] = match;
-        const size = Number(encodedSize);
-        if (!Number.isSafeInteger(size) || size < 0 || !allowedPath(path)) {
-            throw new DotCheckoutTreePolicyError('Dot checkout contains an ineligible path or size.');
-        }
-        return { mode: mode === '100755' ? 0o755 : 0o644, oid, size, path };
-    });
+    return fields.map(parseRegularTreeEntry);
+}
+
+function parseRegularTreeEntry(field: string): DotCheckoutTreeEntry {
+    const match = /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\s+(\d+)\t(.+)$/s.exec(field);
+    if (!match) throw new DotCheckoutTreePolicyError('Dot checkout contains a non-regular file.');
+    const [, mode, oid, encodedSize, path] = match;
+    const size = Number(encodedSize);
+    if (!Number.isSafeInteger(size) || size < 0 || !allowedPath(path)) {
+        throw new DotCheckoutTreePolicyError('Dot checkout contains an ineligible path or size.');
+    }
+    return { mode: mode === '100755' ? 0o755 : 0o644, oid, size, path };
 }
 
 function tarPath(path: string): [Buffer, Buffer] {
@@ -129,6 +131,53 @@ export async function readDotCheckoutTree(worktree: string, sha: string, signal:
     // Preserve the same bounded, portable path representation for every consumer.
     for (const entry of entries) tarPath(entry.path);
     return entries;
+}
+
+async function assertNamedCheckoutCommit(worktree: string, sha: string, signal: AbortSignal): Promise<void> {
+    const format = await readGit(worktree, ['rev-parse', '--is-inside-work-tree', '--show-object-format=storage', '--show-prefix'],
+        { maxBytes: 512, signal });
+    // The worktree root must be the one selected by the caller, not an
+    // ancestor discovered by Git. Match the repository's native hash width.
+    const expected = sha.length === 40 ? 'true\nsha1\n\n' : 'true\nsha256\n\n';
+    if (format.toString('ascii') !== expected) throw new Error('Named checkout requires a full commit ID at the repository root.');
+    const identity = await readGit(worktree, ['cat-file', '--batch-check=%(objectname) %(objecttype)'],
+        { maxBytes: 128, signal, input: `${sha}\n` });
+    // Git can resolve even a hex-looking ref by name. Do not accept the
+    // result unless it is the requested canonical commit ID, not a tree or
+    // a peeled object. All readGit calls also disable replacement refs.
+    if (identity.toString('ascii') !== `${sha} commit\n`) throw new Error('Named checkout requires an exact commit.');
+}
+
+export const DOT_NAMED_CHECKOUT_MAX_PATHS = 8;
+
+/** Internal exact-name lookup, not an export or a client-callable path selector. */
+export async function readDotNamedCheckoutEntries(worktree: string, sha: string, signal: AbortSignal,
+    paths: readonly string[]): Promise<DotCheckoutTreeEntry[]> {
+    signal.throwIfAborted();
+    if (!SHA.test(sha) || paths.length > DOT_NAMED_CHECKOUT_MAX_PATHS ||
+        paths.some(path => typeof path !== 'string' || Buffer.byteLength(path) > 256)) {
+        throw new Error('Invalid named checkout selection.');
+    }
+    await assertNamedCheckoutCommit(worktree, sha, signal);
+    const selected = new Set(paths.filter(allowedPath));
+    if (selected.size === 0) return [];
+    // Literal pathspecs are exact names, not patterns. No recursive listing for
+    // directories, history, hooks, integrations or shell/agent commands.
+    const raw = await readGit(worktree, ['--literal-pathspecs', 'ls-tree', '-l', '-z', '--full-tree', sha, '--', ...selected],
+        { maxBytes: 4096, signal });
+    const fields = utf8.decode(raw).split('\0');
+    if (fields.pop() !== '' || fields.length > selected.size) throw new Error('Invalid named checkout response.');
+    const entries = new Map<string, DotCheckoutTreeEntry>();
+    for (const field of fields) {
+        try {
+            const entry = parseRegularTreeEntry(field);
+            if (selected.has(entry.path)) entries.set(entry.path, entry);
+        } catch (error) {
+            if (!(error instanceof DotCheckoutTreePolicyError)) throw error;
+        }
+    }
+    // Preserve the server's nomination order, not Git's tree order.
+    return [...selected].flatMap(path => entries.get(path) ?? []);
 }
 
 /** Read only object IDs and byte sizes returned from the validated immutable tree. */

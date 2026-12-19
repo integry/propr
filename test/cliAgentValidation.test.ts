@@ -157,8 +157,16 @@ test("Claude validation cannot change ownership on the host credential bind", as
 test("Claude host validation applies the same denial without changing the host environment", async t => {
   const dir = mkdtempSync(join(tmpdir(), "propr-cli-claude-connectors-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const saved = { ...process.env };
-  t.after(() => { process.env = saved; });
+  // Restore keys in place: replacing process.env detaches it from the real
+  // environment, so later tests' PATH fixtures would not reach subprocesses.
+  const changedKeys = ["PATH", "PROPR_FIXTURE_LOG", "ENABLE_CLAUDEAI_MCP_SERVERS"] as const;
+  const saved = Object.fromEntries(changedKeys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of changedKeys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
   const log = join(dir, "invocations");
   writeFileSync(join(dir, "claude"), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo fixture; exit; fi

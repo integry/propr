@@ -287,7 +287,7 @@ function defaultAgent(agents: AgentConfig[], configuredAlias: string | null) {
  * - the agent alias is enabled and supports the model (same rule as
  *   `implement_plan`); without an alias the worker uses the default agent,
  *   which must resolve when propr_mcp is needed;
- * - every phase needs enforceable tool permissions; a Dot worker cannot provide them;
+ * - even a text-only report needs runtime-enforced tool isolation that external Dot workers do not provide;
  * - propr_mcp, requested by the capability or by the acting step of preview
  *   and auto runs, is only used with agent types that support it.
  */

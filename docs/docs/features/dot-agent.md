@@ -234,6 +234,16 @@ work around a missing client capability.
 
 Dot supports clean-worktree implementation and follow-ups, plus text analysis such as ordinary PR reviews. It does not expose a native goal session, repository scout tools, video attachments or provider billing metrics. Use a configured local agent for those runs. Dot skips the legacy `.propr/setup.sh` runtime bootstrap; it still refuses explicit managed validation commands, workflow hooks, cost caps or restricted networking because it cannot attest to those policies. Patches are limited to eligible regular files; protected workflow paths, symlinks, binary changes and changed worktrees are rejected.
 
+### Repository-scout boundary
+
+Dot cannot run repository scouting yet. The internal read path is limited to
+small excerpts from server-nominated tracked text files at one exact
+repository commit. It does not expose a file list, search, archive, shell, or
+live worktree. Before any excerpts can reach a Dot worker, ProPR must verify
+repository access, the exact commit, and a live, authorized assignment. Reads
+must stop on cancellation or loss of authorization. Ordinary Dot reviews
+remain unchanged.
+
 ## Add a visual preview to an implementation
 
 An issue implementation or PR follow-up that has **Images** enabled by its effective repository preview policy can allow one PNG screenshot. Only a successful text patch may carry it, and only when the assignment explicitly shows `previewImageAllowed: true` and the current `complete_dot_work` schema advertises `previewImage`. Encode the captured PNG in standard Base64 and return it separately as `result.previewImage: { pngBase64 }`. The image must be a static non-interlaced 8-bit RGB or RGBA PNG, at most 384 KiB, with no dimension above 1920 pixels or more than 1920 × 1080 total pixels. ProPR validates the image bytes and removes PNG metadata before storing the result. Do not send credentials, personal data, URLs, filenames, or media in the Git patch or summary. Omit the image if the capture or client transport is not available.
@@ -242,12 +252,23 @@ ProPR stages the accepted screenshot as transient visual evidence after applying
 
 ## Automation and Playground eligibility
 
-Dot does not accept ProPR Automation runs (including dry runs and the acting
-phase). Those runs depend on ProPR enforcing tool permissions in the agent's
-runtime. Choose a managed coding agent or a model pool without Dot. The
-external Dot MCP connection is not a substitute for those controls; an
-automation-compatible transport would need to enforce run-specific read/write
-permissions, approval, quotas, and cancellation before receiving its context.
+Dot is an external worker. It can use the tools and connectors already
+available in its connected host, which can be useful for planning or other work
+that needs context outside ProPR. ProPR scopes its own MCP access and validates
+the submitted result; it does not switch off the host's other tools.
+
+ProPR Automation runs currently use a managed runtime, including **Dry Run**.
+Dry Run does not enter the acting phase, and the managed runtime enforces the
+run's tool permissions. Use a managed coding agent or a routing pool without
+Dot for that mode.
+
+A Dot dry run could instead work like planning: the worker gathers context and
+returns a bounded report for ProPR to show, without an acting phase or automatic
+publication. A future host-backed mode should make its use of host tools explicit
+before starting. Report-only in ProPR would not mean that other host tools are
+disabled or that they cannot have side effects. ProPR would still need to verify
+authorization, keep the result separate from acting runs, and discard results
+after cancellation. This mode is not available today.
 
 Playground sends repository-free prompts, so it cannot run a Dot model or a
 pool that may select Dot. Use a ProPR task with an assigned repository instead.

@@ -195,7 +195,7 @@ or worker count changed.
 ### Focused suites the full suite already covers
 
 `Run Full Test Suite` discovers every `*.test.*`/`*.spec.*` file under `test/`
-and under each non-native workspace, and runs `propr-ui` as four vitest
+and under each non-native workspace, and runs `propr-ui` as eight vitest
 `--shard` parts. `Build & Lint Check` used to re-run five focused subsets of
 exactly that set.
 
@@ -358,7 +358,7 @@ a Docker CLI double.
 Sorted discovered test units are assigned deterministically to four shards.
 Files run serially within each shard with fresh data directories and an
 isolated Redis flush between files. Native workspace suites such as `propr-ui`
-are split into four workspace parts. Docs preparation runs once in its own job.
+are split into eight workspace parts. Docs preparation runs once in its own job.
 
 Every unit is bounded by the same per-unit timeout (`PROPR_TEST_TIMEOUT_MS`,
 180s by default). `propr-ui` once crossed it as a single unit and failed the
