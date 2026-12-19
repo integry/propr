@@ -6,15 +6,16 @@ import {
     type DotReviewExecution, type DotPreviewImage,
     DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, type DotMergeOutputPayload,
 } from '@propr/shared';
-import { DOT_LEASE_MS, dotClaimTiming, startAckMode, confirmingDotProgress, dotWorkLeaseState } from './dotLeaseTiming.js';
+import { DOT_LEASE_MS, dotClaimTiming, startAckMode, confirmingDotProgress, dotWorkLeaseState, checkWorkTiming, identityTiming, admissionTiming, dotLeaseFences, dotClaimLeaseHash } from './dotLeaseTiming.js';
 import { sanitizeDotPreviewPng } from './dotPreviewImage.js';
+import { checkedImplementationValidation, implementationFence, type DotImplementationValidation } from './dotImplementationValidation.js';
 import { checkDotResult, checkDotText, validPlanEnvelope } from './dotWorkResult.js';
 import { admitDotReview, type DotReviewAdmissionOwner } from './dotReviewAdmission.js';
 import type { DotMergeSnapshot } from './dotMergeSnapshot.js';
 import type { DotPlanSnapshot } from '../../services/taskPlanning/dotPlanWorkspace.js';
 
 const TABLE = 'dot_agent_work';
-export const DOT_MAX_RESULT_TIMEOUT_MS = 60 * 60_000;
+export { DOT_MAX_RESULT_TIMEOUT_MS } from './dotLeaseTiming.js';
 const MAX_PROGRESS = 64;
 const PAYLOAD_RETENTION_MS = 24 * 60 * 60_000;
 const PURGE_LIMIT = 100;
@@ -46,11 +47,13 @@ export type DotAgentWorkSubmission =
     | (DotAgentWork & { reviewResultTimeoutMs?: undefined; reviewOwner?: undefined })
     | (Omit<DotAgentWork, 'expiresAt'> & { reviewResultTimeoutMs: number; reviewOwner?: DotReviewAdmissionOwner; expiresAt?: undefined });
 
-type DotClaimLanes = { includePlanning?: boolean; includeMergeConflicts?: boolean; reviewsOnly?: boolean; ackImplementationStart?: boolean };
+type DotClaimLanes = { includePlanning?: boolean; includeMergeConflicts?: boolean; reviewsOnly?: boolean; ackImplementationStart?: boolean; includeImplementationValidation?: boolean };
 
 export interface DotAgentClaim extends DotAgentWork {
     /** Server-classified exact-head PR review, not inferred from a PR reference. */
     prReview?: true;
+    /** Negotiated on this pinned execute lease only. */
+    implementationValidation?: { version: 1; attempt: number };
     lease: string;
     leaseExpiresAt: number;
     startRequired?: true;
@@ -65,6 +68,7 @@ export interface DotAgentResult {
     status: 'succeeded' | 'failed';
     summary: string;
     patch?: string;
+    implementationValidation?: DotImplementationValidation;
     previewImage?: DotPreviewImage;
     planResult?: DotPlanOutputPayload;
     planRefinementResult?: string;
@@ -167,29 +171,8 @@ function checkPreviewWork(work: DotAgentWorkSubmission): void {
     }
 }
 
-function checkWorkTiming(work: DotAgentWorkSubmission): void {
-    if (work.reviewResultTimeoutMs === undefined) {
-        if (work.reviewOwner !== undefined || !Number.isSafeInteger(work.expiresAt) || work.expiresAt < 1) throw new TypeError('Invalid Dot work request');
-    } else if (work.expiresAt !== undefined || work.kind !== 'analyze' || !work.prNumber || !work.baseSha || work.responseFormat !== 'text'
-        || !Number.isSafeInteger(work.reviewResultTimeoutMs) || work.reviewResultTimeoutMs < 1_000 || work.reviewResultTimeoutMs > DOT_MAX_RESULT_TIMEOUT_MS
-        || (work.reviewOwner !== undefined && (!/^[a-f0-9]{64}$/.test(work.reviewOwner.key) || typeof work.reviewOwner.assertCurrent !== 'function'))) {
-        throw new TypeError('Invalid scheduled Dot PR review');
-    }
-}
-
 function refinementColumns(planRefinement?: true): { plan_refinement?: 1 } {
     return planRefinement ? { plan_refinement: 1 } : {};
-}
-
-function identityTiming(work: DotAgentWorkSubmission) {
-    if (work.reviewResultTimeoutMs === undefined) return { work_expires_at: work.expiresAt };
-    return { review_result_timeout_ms: work.reviewResultTimeoutMs, ...(work.reviewOwner && { review_request_key: work.reviewOwner.key }) };
-}
-
-function admissionTiming(work: DotAgentWorkSubmission, now: number) {
-    return work.reviewResultTimeoutMs === undefined ? { work_expires_at: work.expiresAt } : {
-        review_result_timeout_ms: work.reviewResultTimeoutMs, state: 'awaiting' as const, work_expires_at: now + DOT_REVIEW_CLAIM_WINDOW_MS,
-    };
 }
 
 function checkPlanWork(work: Omit<DotAgentWork, 'expiresAt'>): void {
@@ -311,8 +294,10 @@ export class DotAgentQueue {
         const reviewSupported = await this.supportsScheduledReviews();
         if (filter.reviewsOnly && !reviewSupported) throw new Error('Scheduled Dot review claims are not available');
         const startSupported = await this.supportsImplementationStartAck();
+        const mode = startAckMode(filter.ackImplementationStart, filter.reviewsOnly, startSupported);
         const now = this.now();
         const lease = randomBytes(32).toString('hex');
+        const fences = dotLeaseFences(leaseDigest(lease));
         const candidate = this.db<WorkRow>(TABLE).select('id');
         if (scope.length === 1) candidate.where({ repository: scope[0] });
         // One bound JSON parameter avoids SQLite variable-count limits on large instances.
@@ -328,13 +313,15 @@ export class DotAgentQueue {
         // Keep the search and update in one SQLite statement. Reclaiming
         // changes the token even if the same authenticated Dot is polling.
         const [row] = await this.db<WorkRow>(TABLE).where('id', candidate).update({
-            state: 'leased', lease_holder: holder, lease_hash: leaseDigest(lease),
-            ...dotClaimTiming(this.db, { now, reviews: reviewSupported, startAckSupported: startSupported, mode: startAckMode(filter.ackImplementationStart, filter.reviewsOnly, startSupported) }),
+            state: 'leased', lease_holder: holder,
+            lease_hash: dotClaimLeaseHash(this.db, { fences, mode, validated: filter.includeImplementationValidation }),
+            ...dotClaimTiming(this.db, { now, reviews: reviewSupported, startAckSupported: startSupported, mode }),
             attempts: this.db.raw('attempts + 1'), progress_json: '[]',
         }).returning('*');
         return row ? {
             ...toWork(row), lease, leaseExpiresAt: row.lease_expires_at!,
-            ...(row.implementation_start_pending === 1 && { startRequired: true }),
+            ...([fences.pending, fences.pendingValidated].includes(row.lease_hash!) && { startRequired: true }),
+            ...([fences.validated, fences.pendingValidated].includes(row.lease_hash!) && { implementationValidation: { version: 1, attempt: row.attempts } as const }),
             ...(reviewSupported && row.kind === 'analyze' && row.review_result_timeout_ms !== null && { prReview: true }),
         } : null;
     }
@@ -342,14 +329,14 @@ export class DotAgentQueue {
     /** Exact checkout authorization, excluding analyses and every other worker lane. */
     async checkoutPin(repository: string, holder: string, id: string, lease: string):
         Promise<{ id: string; repository: string; baseSha: string; expiresAt: number } | null> {
-        const { query } = await this.startedFence(repository, holder, { id, lease });
+        const { query } = this.startedFence(repository, holder, { id, lease });
         const row = await query.where('kind', 'execute')
             .first('id', 'repository', 'base_sha', 'work_expires_at');
         return row?.base_sha ? { id: row.id, repository: row.repository, baseSha: row.base_sha, expiresAt: row.work_expires_at } : null;
     }
 
     async heartbeat(repository: string, holder: string, id: string, lease: string): Promise<number | null> {
-        const { now, query } = await this.startedFence(repository, holder, { id, lease });
+        const { now, query } = this.startedFence(repository, holder, { id, lease });
         const [row] = await query.update({
             lease_expires_at: this.db.raw('min(work_expires_at, max(lease_expires_at, ?))', [now + DOT_LEASE_MS]),
         }).returning('lease_expires_at');
@@ -362,35 +349,44 @@ export class DotAgentQueue {
         if (!DOT_AGENT_PROGRESS_STAGES.includes(message.stage)) throw new TypeError('Invalid Dot work progress stage');
         const startSupported = await this.supportsImplementationStartAck();
         const now = this.now();
-        const entry = JSON.stringify({ stage: message.stage, message: message.message, at: now });
-        const query = this.fenced(repository, holder, { id, lease }, now);
+        const entry = { stage: message.stage, message: message.message, at: now };
         const confirmStart = startSupported && message.stage === 'inspecting';
-        if (startSupported && !confirmStart) query.whereNull('implementation_start_pending');
-        const updated = await query.whereRaw('json_array_length(progress_json) < ?', [MAX_PROGRESS]).update({
-            progress_json: this.db.raw("json_insert(progress_json, '$[#]', json(?))", [entry]),
-            ...(confirmStart && confirmingDotProgress(this.db, now)),
-        });
-        return updated === 1;
+        const query = this.fenced(repository, holder, { id, lease, confirmStart }, now);
+        if (confirmStart) {
+            const update = confirmingDotProgress(this.db, { fences: dotLeaseFences(leaseDigest(lease)), entry, maxProgress: MAX_PROGRESS });
+            return (await query.where(update.acceptance).update(update.fields)) === 1;
+        }
+        return (await query.whereRaw('json_array_length(progress_json) < ?', [MAX_PROGRESS]).update({
+            progress_json: this.db.raw("json_insert(progress_json, '$[#]', json(?))", [JSON.stringify(entry)]),
+        })) === 1;
     }
 
     // eslint-disable-next-line max-params -- Same explicit fence arguments as heartbeat, followed by the outcome.
     async complete(repository: string, holder: string, id: string, lease: string, result: DotAgentResult): Promise<boolean> {
         const outcome = checkDotResult(result);
+        const receipt = checkedImplementationValidation(result.implementationValidation, outcome.patch);
+        if (receipt) outcome.implementationValidation = receipt;
         if (outcome.reviewExecution && !await this.supportsScheduledReviews()) return false;
         if (outcome.planRefinementResult !== undefined && !(await this.db(TABLE).columnInfo()).plan_refinement) return false;
         if (result.previewImage !== undefined) {
             if (outcome.patch === undefined) throw new TypeError('A Dot preview must accompany a successful implementation patch');
             if (!await this.supportsPreviewImages()) return false;
             // Refuse expired, wrong-holder, or unsupported work before decoding compressed bytes.
-            const { query } = await this.startedFence(repository, holder, { id, lease });
+            const { query } = this.startedFence(repository, holder, { id, lease });
             const permit = await query.where({ kind: 'execute', preview_image_allowed: true }).whereNotNull('base_sha').first('id');
             if (!permit) return false;
             outcome.previewImage = sanitizeDotPreviewPng(result.previewImage);
         }
-        const { now, query } = await this.startedFence(repository, holder, { id, lease });
+        const { now, query } = this.startedFence(repository, holder, { id, lease });
         if (outcome.reviewExecution) query.where('kind', 'analyze').whereNotNull('review_result_timeout_ms');
         if (outcome.planRefinementResult !== undefined) query.where({ kind: 'analyze', plan_refinement: 1 });
-        if (outcome.patch !== undefined) query.where('kind', 'execute').whereNotNull('base_sha');
+        if (outcome.patch !== undefined) {
+            // With a patch, each wire format matches only its original lease mode. An old API
+            // also only knows the bare hex fence and cannot settle a negotiated lease.
+            const digest = leaseDigest(lease);
+            query.where('kind', 'execute').whereNotNull('base_sha').where('lease_hash', receipt ? implementationFence(digest) : digest);
+            if (receipt) query.where({ id: receipt.assignmentId, attempts: receipt.attempt, base_sha: receipt.baseSha });
+        }
         // Recheck eligibility and lease expiry in the write, including time spent decoding.
         if (outcome.previewImage !== undefined) query.where('preview_image_allowed', true);
         if (outcome.planResult) {
@@ -440,20 +436,19 @@ export class DotAgentQueue {
         });
     }
 
-    private async startedFence(repository: string, holder: string, assignment: { id: string; lease: string }) {
-        const supported = await this.supportsImplementationStartAck();
+    private startedFence(repository: string, holder: string, assignment: { id: string; lease: string }) {
         const now = this.now();
-        const query = this.fenced(repository, holder, assignment, now);
-        if (supported) query.whereNull('implementation_start_pending');
-        return { query, now };
+        return { query: this.fenced(repository, holder, assignment, now), now };
     }
 
-    private fenced(repository: string, holder: string, { id, lease }: { id: string; lease: string }, now: number) {
+    private fenced(repository: string, holder: string, { id, lease, confirmStart }: { id: string; lease: string; confirmStart?: boolean }, now: number) {
         checkId(id);
         checkHolder(holder);
+        const fences = dotLeaseFences(leaseDigest(lease));
+        const active = [fences.digest, fences.validated];
         return this.db<WorkRow>(TABLE).where({
-            id, repository: repositoryKey(repository), state: 'leased',
-            lease_holder: holder, lease_hash: leaseDigest(lease),
-        }).where('lease_expires_at', '>', now).where('work_expires_at', '>', now);
+            id, repository: repositoryKey(repository), state: 'leased', lease_holder: holder,
+        }).whereIn('lease_hash', confirmStart ? [...active, fences.pending, fences.pendingValidated] : active)
+            .where('lease_expires_at', '>', now).where('work_expires_at', '>', now);
     }
 }

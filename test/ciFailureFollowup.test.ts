@@ -1,3 +1,4 @@
+import { setupCiPrOwnership, readLabeledCiPr } from './fixtures/ciPrOwnership.js';
 import { readFileSync } from 'node:fs';
 import { after, describe, test, mock } from 'node:test';
 import assert from 'node:assert';
@@ -50,13 +51,15 @@ function createRedis() {
     };
 }
 
+setupCiPrOwnership();
+
 describe('automatic failed-CI follow-up', () => {
     test('does not access GitHub or Redis when the repository option is disabled', async () => {
         const getOctokit = mock.fn(async () => { throw new Error('must not be called'); });
         const redis = createRedis();
 
         const result = await postCiFailureFollowup(createRequest(), 'disabled-test', {
-            isEnabled: mock.fn(async () => false),
+            readCurrentPr: readLabeledCiPr, isEnabled: mock.fn(async () => false),
             getOctokit,
             redisClient: redis as never,
         });
@@ -85,7 +88,7 @@ describe('automatic failed-CI follow-up', () => {
         };
         const redis = createRedis();
         const dependencies = {
-            isEnabled: mock.fn(async () => true),
+            readCurrentPr: readLabeledCiPr, isEnabled: mock.fn(async () => true),
             getOctokit: mock.fn(async () => octokit),
             redisClient: redis as never,
         };
@@ -117,7 +120,7 @@ describe('automatic failed-CI follow-up', () => {
             request: mock.fn(async () => ({ data: {} })),
         };
         const dependencies = {
-            isEnabled: async () => true,
+            readCurrentPr: readLabeledCiPr, isEnabled: async () => true,
             getOctokit: async () => octokit,
             redisClient: redis as never,
         };
@@ -311,7 +314,7 @@ describe('cancellation-induced aggregate failure', () => {
     ) {
         const redis = createRedis();
         const result = await postCiFailureFollowup(aggregateRequest(reportedState), 'cancellation-test', {
-            isEnabled: mock.fn(async () => true),
+            readCurrentPr: readLabeledCiPr, isEnabled: mock.fn(async () => true),
             getOctokit: mock.fn(async () => octokit),
             redisClient: redis as never,
             loadProprCancelledRuns: mock.fn(async () => cancelledRuns),

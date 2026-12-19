@@ -1,3 +1,5 @@
+import { hasAutoCiPrLabel } from './autoCiPrLabel.js';
+import { withGitHubCaller } from '../auth/githubRateLimit.js';
 import { createHash } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
@@ -20,6 +22,7 @@ import { isInfrastructureOnlyFailure } from './ciFailureInfrastructureCheck.js';
 import { loadFailedJobDependencies } from './ciFailureJobDependencies.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
 
+export { hasAutoCiPrLabel } from './autoCiPrLabel.js';
 export { buildAnnotationExcerpt } from './ciFailureCommentText.js';
 export {
     buildCheckRunEvidence,
@@ -67,6 +70,8 @@ interface CiFailureOctokit {
 type DedupeRedis = Pick<Redis, 'get' | 'set' | 'del'>;
 
 export interface CiFailureFollowupDependencies {
+    /** An immediately preceding live pull-request read, when recovery already verified the head. */
+    readCurrentPr?: (sha: string) => Promise<unknown>;
     isEnabled?: (owner: string, repo: string) => Promise<boolean>;
     getOctokit?: () => Promise<CiFailureOctokit>;
     redisClient?: DedupeRedis;
@@ -82,7 +87,7 @@ export interface CiFailureFollowupResult {
      * or network problem the code cannot fix; no code follow-up is started,
      * and the pull request's status block says to re-run the failed jobs.
      */
-    reason: 'posted' | 'updated' | 'disabled' | 'duplicate' | 'cancellation_induced' | 'infrastructure';
+    reason: 'posted' | 'updated' | 'disabled' | 'ineligible_pr' | 'duplicate' | 'cancellation_induced' | 'infrastructure';
     body?: string;
 }
 
@@ -105,6 +110,34 @@ export function isCiFailureFollowupComment(body: string | null | undefined): boo
     if (!body) return false;
     CI_FAILURE_FOLLOWUP_MARKER_RE.lastIndex = 0;
     return CI_FAILURE_FOLLOWUP_MARKER_RE.test(body);
+}
+
+// These two reports are written by ProPR's GitHub Actions workflows, not its app.
+// Check their immutable author and anchored failure header; status notes and human copies are not CI requests.
+function isActionsCiFailureReport(user: { login: string; id?: number; type?: string }, body?: string | null): boolean {
+    return user.login === 'github-actions[bot]' && user.id === 41898282 && user.type === 'Bot' && !!body && (
+        /^<!-- propr-build-check-results -->\r?\n### Checks Failed\r?\nValidation failed during /.test(body)
+        || /^<!-- propr-full-test-results -->\r?\n### Full Test Suite Results\r?\n\r?\nValidation (?:failed during: |did not complete successfully \()/.test(body)
+    );
+}
+
+/**
+ * Only the app's corrective report is automatic. Explicit API follow-ups may
+ * also be posted as the app and quote its markers. Match the report heading,
+ * corrective instruction and its actual trailer, not an embedded receipt.
+ * Older reports have only a receipt; grouped edits can append receipts after the head.
+ */
+export function isAutomaticCiRequest(user: { login: string; id?: number; type?: string }, body: string | null | undefined, appLogin: boolean): boolean {
+    if (!body) return false;
+    if (isActionsCiFailureReport(user, body)) return true;
+    if (!appLogin || !body.startsWith('CI failed: ') || !/\r?\n\r?\nPlease investigate and fix (?:this CI failure|these CI failures)\.\r?\n/.test(body)) return false;
+    const lines = body.trimEnd().split(/\r?\n/);
+    let receipt = false;
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (/^<!-- propr:ci-failure-followup key="[a-f0-9]{64}" -->$/.test(lines[i])) receipt = true;
+        else if (!/^<!-- propr:ci-failure-head sha="[^"]*" -->$/.test(lines[i])) break;
+    }
+    return receipt;
 }
 
 export function stripCiFailureFollowupMarker(body: string): string {
@@ -179,6 +212,15 @@ export async function postCiFailureFollowups(
     const getOctokit = dependencies.getOctokit
         ?? (async () => await getAuthenticatedOctokit() as unknown as CiFailureOctokit);
     const octokit = await getOctokit();
+    // One live read verifies both head and ownership, before any Redis claim, comment or edit.
+    const sha = evidence[0]?.sha;
+    if (!sha) return { posted: false, reason: 'duplicate' };
+    const pr = dependencies.readCurrentPr ? await dependencies.readCurrentPr(sha)
+        : (await withGitHubCaller('pr_head', () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: prNumber }))).data;
+    if (!isRecord(pr) || pr.state !== 'open' || !isRecord(pr.head) || pr.head.sha !== sha || !await hasAutoCiPrLabel(pr.labels)) {
+        log.debug({ owner, repo, prNumber, sha }, 'No current open pull request with the configured PR label; skipping automatic CI follow-up');
+        return { posted: false, reason: 'ineligible_pr' };
+    }
     const redis = dependencies.redisClient ?? getUltrafixStateRedis();
     const ctx: FollowupContext = { octokit, redis, dependencies, correlationId, log };
 

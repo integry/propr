@@ -146,6 +146,8 @@ export interface HistoryItem {
 }
 
 export interface TaskInfo {
+  /** Fixed, server-projected stage of the current Dot implementation, never raw worker text. */
+  dotImplementationStatus?: string;
   githubGrants?: { entries: import('@propr/shared').RecordedGitHubTokenScope[]; hasMore: boolean };
   title?: string;
   subtitle?: string;

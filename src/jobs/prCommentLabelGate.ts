@@ -25,3 +25,23 @@ export async function pullRequestJobAllowed(
     if (await hasValidTriggerLabel(labels)) return true;
     return request.comments.some(comment => checkCommentTrigger(comment.body, request.correlationId).isTriggered);
 }
+
+/** Remove withdrawn automatic requests individually. Old queue entries lack the
+ * provenance flag (and webhook intake stripped the marker): use the original
+ * bot-authored issue comment, already fetched by this worker, for those entries. */
+export async function eligibleCiComments(comments: UnprocessedComment[], labels: { name: string }[],
+    liveIssueComments: { id: number; body: string | null; user: { login: string; id?: number; type?: string } }[], botLogin: string): Promise<{ eligible: UnprocessedComment[]; withdrawnIds?: ReadonlySet<number> }> {
+    const isBot = (login: string) => login === botLogin || login === 'propr-dev[bot]';
+    const candidates = comments.filter(c => c.ciRequestOrigin === 'automatic' || (!c.ciRequestOrigin && c.type === 'issue' && (isBot(c.author) || c.author === 'github-actions[bot]')));
+    if (!candidates.length) return { eligible: comments };
+    const { hasAutoCiPrLabel, isAutomaticCiRequest } = await import('@propr/core');
+    const marked = new Set(liveIssueComments.filter(c => isAutomaticCiRequest(c.user, c.body, isBot(c.user.login))).map(c => c.id));
+    const auto = new Set(candidates.filter(c => c.ciRequestOrigin === 'automatic' || marked.has(c.id)));
+    if (!auto.size || await hasAutoCiPrLabel(labels)) return { eligible: comments };
+    return { eligible: comments.filter(c => !auto.has(c)), withdrawnIds: new Set([...auto].map(c => c.id)) };
+}
+
+/** A withdrawn report is neither a fresh request nor a historical instruction in its batch. */
+export function omitWithdrawnCiReports<T extends { id: number; pull_request_review_id?: number }>(history: T[], withdrawnIds?: ReadonlySet<number>): T[] {
+    return withdrawnIds?.size ? history.filter(c => c.pull_request_review_id || !withdrawnIds.has(c.id)) : history;
+}

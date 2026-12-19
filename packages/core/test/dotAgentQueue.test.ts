@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -398,6 +399,8 @@ test('unstarted implementation reservations reappear in FIFO order with a new le
     assert.ok(claim?.startRequired);
     assert.equal(claim.id, first.id);
     assert.equal(claim.leaseExpiresAt, NOW + 1 + MINUTE);
+    const held = await coordinatorDb('dot_agent_work').where({ id: first.id }).first('lease_hash');
+    assert.match(held.lease_hash, /^start-v1:[a-zA-Z0-9_-]{43}$/);
     const inspecting = { stage: 'inspecting', message: 'Started inspecting the assigned change.' } as const;
     assert.equal(await worker.heartbeat(REPO, 'worker-a', first.id, claim.lease), null);
     assert.equal(await worker.checkoutPin(REPO, 'worker-a', first.id, claim.lease), null);
@@ -418,6 +421,8 @@ test('unstarted implementation reservations reappear in FIFO order with a new le
     assert.equal(reclaimed.expiresAt, first.expiresAt);
     assert.equal(await worker.progress(REPO, 'worker-a', first.id, claim.lease, inspecting), false);
     assert.equal(await worker.progress(REPO, owner, first.id, reclaimed.lease, inspecting), true);
+    const active = await coordinatorDb('dot_agent_work').where({ id: first.id }).first('lease_hash');
+    assert.equal(active.lease_hash, createHash('sha256').update(reclaimed.lease).digest('hex'));
     assert.equal(await worker.heartbeat(REPO, owner, first.id, reclaimed.lease), NOW + 1 + 6 * MINUTE);
     assert.equal((await worker.checkoutPin(REPO, owner, first.id, reclaimed.lease))?.baseSha, BASE);
     advance(2 * MINUTE);
@@ -465,4 +470,87 @@ test('implementation start is negotiated without changing legacy, review, Stop, 
     assert.ok(readOnly?.prReview);
     assert.equal(readOnly.startRequired, undefined);
     assert.ok(await worker.heartbeat(REPO, 'reviewer', readOnly.id, readOnly.lease));
+});
+
+test('negotiated execute policy survives separate connections, lease loss and reclaim without an old-server patch path', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    const id = 'pinned-implementation';
+    const holder = 'dot-a';
+    await coax.enqueue(make(id));
+    const first = await worker.claim(REPO, holder, { includeImplementationValidation: true });
+    assert.ok(first);
+    const result = { status: 'succeeded' as const, summary: 'Pass', patch: 'patch-€\n' };
+    const reported = {
+        version: 1 as const, assignmentId: id, attempt: 1, baseSha: BASE,
+        patchSha256: createHash('sha256').update(result.patch).digest('hex'), checks: 'passed' as const, selfReview: 'clear' as const,
+    };
+    assert.deepEqual(first.implementationValidation, { version: 1, attempt: 1 });
+    const row = () => coordinatorDb('dot_agent_work').where({ id });
+    const oldDigest = createHash('sha256').update(first.lease).digest('hex');
+    // Exactly the previous binary's database predicate. No old-version heartbeat,
+    // progress, checkout, or completion can match a negotiated live claim.
+    assert.equal(await row().where({ state: 'leased', lease_holder: holder, lease_hash: oldDigest }).first(), undefined);
+    assert.deepEqual(await coax.checkoutPin(REPO, holder, id, first.lease), { id, repository: REPO, baseSha: BASE, expiresAt: first.expiresAt });
+    assert.equal(await coax.complete(REPO, holder, id, first.lease, result), false);
+    assert.equal(await coax.complete(REPO, 'other-holder', id, first.lease, { ...result, implementationValidation: reported }), false);
+    assert.equal(await coax.claim(REPO, holder), null, 'legacy polling cannot double-claim a live negotiated lease');
+    advance(6 * MINUTE);
+    assert.equal(await coax.complete(REPO, holder, id, first.lease, { ...result, implementationValidation: reported }), false);
+    const second = await coax.claim(REPO, holder, { includeImplementationValidation: true });
+    assert.ok(second);
+    assert.deepEqual(second.implementationValidation, { version: 1, attempt: 2 });
+    assert.equal(await worker.complete(REPO, holder, id, second.lease, { ...result, implementationValidation: reported }), false);
+    assert.equal(await worker.complete(REPO, holder, id, second.lease, result), false);
+    assert.equal(await worker.heartbeat(REPO, holder, id, first.lease), null);
+    assert.equal(await worker.progress(REPO, holder, id, first.lease, { stage: 'testing', message: 'Too late' }), false);
+    assert.equal(await worker.checkoutPin(REPO, holder, id, first.lease), null);
+    assert.equal(await worker.complete(REPO, holder, id, first.lease, { ...result, implementationValidation: { ...reported, attempt: 2 } }), false);
+    advance(6 * MINUTE);
+    const legacy = await worker.claim(REPO, holder);
+    assert.ok(legacy);
+    assert.equal(legacy.implementationValidation, undefined, 'an expired lease negotiates independently on reclaim');
+    assert.equal(await coax.complete(REPO, holder, id, legacy.lease, { ...result, implementationValidation: { ...reported, attempt: 3 } }), false);
+    assert.equal(await coax.complete(REPO, holder, id, second.lease, result), false);
+    assert.equal(await coax.complete(REPO, holder, id, legacy.lease, result), true);
+});
+
+test('active legacy and validated leases ignore stale start metadata', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    await addStartAck(coordinatorDb);
+    for (const includeImplementationValidation of [false, true]) {
+        const id = includeImplementationValidation ? 'validated-active' : 'legacy-active';
+        await coax.enqueue(make(id));
+        const claim = await worker.claim(REPO, 'dot-worker', { includeImplementationValidation });
+        assert.ok(claim);
+        assert.equal(claim.startRequired, undefined);
+        // Model the additive column containing stale metadata on an ordinary active lease.
+        const row = () => coordinatorDb('dot_agent_work').where({ id });
+        await row().update({ implementation_start_pending: 1 });
+        assert.ok(await coax.heartbeat(REPO, 'dot-worker', id, claim.lease));
+        assert.ok(await coax.checkoutPin(REPO, 'dot-worker', id, claim.lease));
+        assert.equal(await coax.progress(REPO, 'dot-worker', id, claim.lease, { stage: 'testing', message: 'Checked synthetic work.' }), true);
+        advance(5 * MINUTE);
+        assert.equal((await coax.read(id))?.state, 'leased', 'ordinary expired leases retain their original status semantics');
+        await coax.cancel(id);
+    }
+});
+
+test('an exact start acknowledgment retry is a no-op even at the progress limit', async t => {
+    const { coordinatorDb, coax, worker, advance, make } = await fixture(t);
+    await addStartAck(coordinatorDb);
+    const id = 'start-replay-at-cap';
+    const holder = 'dot-worker';
+    await coax.enqueue(make(id));
+    const claim = await worker.claim(REPO, holder, { ackImplementationStart: true });
+    assert.ok(claim?.startRequired);
+    const report = (stage: 'inspecting' | 'editing', message: string) => worker.progress(REPO, holder, id, claim.lease, { stage, message });
+    assert.equal(await report('inspecting', 'Starting this task.'), true);
+    assert.equal(await report('inspecting', 'Inspecting additional related code.'), true, 'a different inspecting event is normal progress');
+    for (let i = 0; i < 62; i++) assert.equal(await report('editing', 'Editing synthetic work.'), true);
+    assert.equal(await report('editing', 'A different update would exceed the limit.'), false);
+    advance(MINUTE);
+    const row = () => coordinatorDb('dot_agent_work').where({ id }).first('lease_hash', 'lease_expires_at', 'progress_json');
+    const before = await row();
+    assert.equal(await report('inspecting', 'Starting this task.'), true);
+    assert.deepEqual(await row(), before);
 });
