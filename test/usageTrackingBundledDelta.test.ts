@@ -1,3 +1,4 @@
+import { persistedUsageAgents } from './helpers/accountUsageSnapshots.js';
 /**
  * Per-call usage deltas in bundled Agent Tank mode.
  *
@@ -46,12 +47,13 @@ for (const account of accounts) {
     }
 }
 after(async () => { await db.destroy(); await rm(fixtureRoot, { recursive: true, force: true }); });
+const loadUsageAgents = await persistedUsageAgents(db, () => accounts);
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });
 await mock.module('../packages/core/src/services/agentTankUsageHistory.js', { namedExports: { recordAgentTankUsageHistory: async () => 0 } });
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
-        loadAgents: async () => accounts,
+        loadAgents: loadUsageAgents,
         loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: '' }),
     },
 });

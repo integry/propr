@@ -99,6 +99,36 @@ describe('AgentTankSidebar account switches and manual refresh', () => {
     expect(await screen.findByText('9%')).toBeInTheDocument();
   });
 
+  it('keeps only the active account’s pending refresh and notice', async () => {
+    await renderSidebar();
+    let finishFirst!: (result: { success: boolean }) => void;
+    let finishSecond!: (result: { success: boolean }) => void;
+    mockRefreshAgentTank
+      .mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishSecond = resolve; }));
+    const refresh = () => screen.getByRole('button', { name: 'Refresh usage' });
+    fireEvent.click(refresh());
+    expect(refresh()).toBeDisabled();
+
+    const next = usageResponse();
+    next.agents!.claude.usage!.weeklyAll = { percent: 9 };
+    mockGetAgentTankUsage.mockResolvedValue(next);
+    await pushUsageUpdate(true);
+    await screen.findByText('9%');
+    expect(refresh()).toBeEnabled();
+    expect(screen.queryByText('Refreshing usage…')).not.toBeInTheDocument();
+
+    fireEvent.click(refresh());
+    const reads = mockGetAgentTankUsage.mock.calls.length;
+    await act(async () => finishFirst({ success: false }));
+    expect(refresh()).toBeDisabled();
+    expect(mockGetAgentTankUsage).toHaveBeenCalledTimes(reads);
+    expect(screen.getByText('Refreshing usage…')).toBeInTheDocument();
+    expect(screen.queryByText('No new usage reading yet.')).not.toBeInTheDocument();
+    await act(async () => finishSecond({ success: true }));
+    expect(refresh()).toBeEnabled();
+  });
+
   it('shows that the refresh button started a probe and did not get a new reading', async () => {
     await renderSidebar();
     let done!: (value: { success: boolean; error?: string }) => void;

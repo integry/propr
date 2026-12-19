@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getAgentUsageAccountRevision } from '../api/agentUsageEvents';
 import { refreshAgentTank, type AgentTankUsageResponse } from '../api/revertApi';
 
 const NO_NEW_READING = 'No new usage reading yet.';
@@ -17,35 +18,46 @@ export function useManualUsageRefresh(
   usage: AgentTankUsageResponse | null | undefined,
   refreshNow: () => Promise<void>,
 ): ManualUsageRefresh {
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshNotice, setRefreshNotice] = useState('');
-  useEffect(() => setRefreshNotice(''), [accountRevision]);
+  // The POST cannot be recalled. Tag its visible state with the same revision
+  // as the usage read, so switching accounts also releases the button.
+  const [request, setRequest] = useState({ revision: accountRevision, pending: false, notice: '' });
+  const refreshing = request.revision === accountRevision && request.pending;
+  const refreshNotice = request.revision === accountRevision ? request.notice : '';
 
-  const lastMeasured = useRef('');
+  const lastMeasured = useRef({ revision: accountRevision, at: '' });
   const newestMeasurement = Object.values(usage?.measuredAt ?? {}).sort().at(-1) ?? '';
   useEffect(() => {
-    if (newestMeasurement && newestMeasurement > lastMeasured.current) {
-      lastMeasured.current = newestMeasurement;
-      setRefreshNotice(previous => previous === NO_NEW_READING ? '' : previous);
+    if (lastMeasured.current.revision !== accountRevision) {
+      lastMeasured.current = { revision: accountRevision, at: '' };
     }
-  }, [newestMeasurement]);
+    if (newestMeasurement && newestMeasurement > lastMeasured.current.at) {
+      lastMeasured.current.at = newestMeasurement;
+      setRequest(previous => previous.revision === accountRevision && previous.notice === NO_NEW_READING
+        ? { ...previous, notice: '' } : previous);
+    }
+  }, [accountRevision, newestMeasurement]);
 
   const handleManualRefresh = useCallback(async () => {
-    setRefreshing(true);
-    setRefreshNotice('Refreshing usage…');
+    const current = () => getAgentUsageAccountRevision() === accountRevision;
+    if (!current()) return;
+    setRequest({ revision: accountRevision, pending: true, notice: 'Refreshing usage…' });
+    let notice = '';
     try {
-      // The button asks the backend to re-probe the providers; the immediate
-      // read keeps it responsive instead of waiting for the published event.
       const result = await refreshAgentTank();
-      setRefreshNotice(result?.success === false ? NO_NEW_READING : '');
+      if (result?.success === false) notice = NO_NEW_READING;
     } catch (err) {
+      if (!current()) return;
       console.error('Failed to refresh Agent Tank usage:', err);
-      setRefreshNotice('Could not refresh usage.');
-    } finally {
-      await refreshNow();
-      setRefreshing(false);
+      notice = 'Could not refresh usage.';
     }
-  }, [refreshNow]);
+    if (!current()) return;
+    setRequest({ revision: accountRevision, pending: true, notice });
+    try {
+      await refreshNow();
+    } finally {
+      if (current()) setRequest(previous => ({ ...previous, pending: false }));
+    }
+  }, [accountRevision, refreshNow]);
 
   return { refreshing, refreshNotice, handleManualRefresh };
 }

@@ -1,3 +1,4 @@
+import { changedUsageResults } from './accountUsageReadGuard.js';
 /**
  * Usage history for the Agent Tank charts, from whichever source has it.
  *
@@ -156,7 +157,11 @@ export async function readAgentTankUsageHistory(requestedQuery: UsageHistoryQuer
     const settle = async (result: AgentTankHistoryResponse): Promise<AgentTankHistoryResponse> => {
         const current = await loadAgentTankSettings({ fresh: true });
         if (current.mode === 'disabled') return { enabled: false, agents: [] };
-        const revision = await accountUsageViewRevision(await configuredUsageHistoryScopes(current));
+        const latestScopes = await configuredUsageHistoryScopes(current);
+        const revision = await accountUsageViewRevision(latestScopes);
+        // The ledger and opaque revision may have awaited after acquiring their scope.
+        // Never send former-account series (or tag them as the new account's history).
+        if ((await changedUsageResults([latestScopes])).size) return { enabled: true, agents: [] };
         if (settings.mode !== current.mode || settings.url !== current.url || revision !== scopeRevision) {
             return { enabled: true, agents: [], ...(revision ? { scopeRevision: revision } : {}) };
         }

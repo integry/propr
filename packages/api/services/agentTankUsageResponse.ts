@@ -108,7 +108,14 @@ async function accountUsageView(
     if (status.accountState === 'stale' || (status.accountState === 'error' && status.windows?.length)) stale.push(alias);
   }
   const scopeRevision = await configManager.accountUsageViewRevision?.(configManager.usageSnapshotAccountScopes(rows));
-  return { enabled: true, mode, agents, measuredAt, ...(scopeRevision ? { scopeRevision } : {}), ...(stale.length ? { stale } : {}) };
+  const changed = await configManager.changedUsageResults(Object.values(rows));
+  for (const alias of changed) {
+    agents[alias] = configManager.withheldUsageRow(rows[alias]);
+    delete measuredAt[alias];
+  }
+  const visibleStale = stale.filter(alias => !changed.has(alias));
+  return { enabled: true, mode, agents, measuredAt, ...(scopeRevision && !changed.size ? { scopeRevision } : {}),
+    ...(visibleStale.length ? { stale: visibleStale } : {}) };
 }
 
 /**

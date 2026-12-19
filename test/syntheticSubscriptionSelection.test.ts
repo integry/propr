@@ -7,7 +7,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
-import { up } from './helpers/accountUsageSnapshots.js';
+import { persistedUsageAgents, up } from './helpers/accountUsageSnapshots.js';
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);
@@ -44,7 +44,7 @@ afterEach(() => {
 await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
   loadConfiguredDefaultAgentAlias: async () => null,
 } });
-const loadTestAgents = async () => accounts;
+const loadTestAgents = await persistedUsageAgents(db, () => accounts);
 const loadTestSyntheticAgents = async () => [];
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
   loadAgents: loadTestAgents, loadSyntheticAgents: loadTestSyntheticAgents, getConfig: async () => undefined,

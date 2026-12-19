@@ -1,5 +1,6 @@
 import { after, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,6 +18,13 @@ const settings = { mode: 'bundled' as const, enabled: true, url: '' };
 let installed = explicit('fixture-A');
 let companions: AgentConfig[] = [];
 let countLoad: (() => void) | undefined;
+await mock.module('../packages/core/src/services/accountUsageConfigSnapshot.js', { namedExports: {
+    readUsageConfigSnapshot: async (keys: string[]) => {
+        countLoad?.();
+        return { agents: new Map([installed, ...companions].map(agent => [agent.id, agent])),
+            revisions: new Map(keys.map(key => [key, revisions.get(key) ?? 'original'])) };
+    },
+} });
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
     loadAgents: async () => { countLoad?.(); return [installed, ...companions]; }, loadAgentTankSettings: async () => settings,
 } });
@@ -172,5 +180,46 @@ for (const kind of ['pasted-file', 'explicit-revision', 'explicit-config'] as co
         assert.equal(rows.bravo.accountState, 'fresh');
         assert.equal(rows.bravo.windows?.[0].used_percent, 25);
         assert.deepEqual(derivations.sort(), [aToken, aToken, bToken, bToken], 'one derivation per alias per scan');
+    });
+}
+
+for (const reader of ['cached display', 'ordinary display', 'single alias'] as const) {
+    test(`a completed file change during the final roster read invalidates only that alias: ${reader}`, async t => {
+        const first = await mkdtemp(path.join(tmpdir(), 'propr-final-scan-a-'));
+        const second = await mkdtemp(path.join(tmpdir(), 'propr-final-scan-b-'));
+        const previous = installed;
+        const settingsFile = path.join(first, 'settings.json');
+        const fixture = (name: string) => JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: name } });
+        await writeFile(settingsFile, fixture('test-alpha-before'));
+        installed = { ...base, id: 'alpha', alias: 'alpha', configPath: first };
+        companions = [{ ...explicit('test-bravo'), id: 'bravo', alias: 'bravo', configPath: second }];
+        t.after(async () => {
+            countLoad = undefined; installed = previous; companions = [];
+            await Promise.all([first, second].map(dir => rm(dir, { recursive: true, force: true })));
+        });
+        const { readAccountUsageForAlias, readAccountUsageForDisplay } = await import('../packages/core/src/services/accountUsageSources.js');
+        const { AccountUsageLedger } = await import('../packages/core/src/services/accountUsageLedger.js');
+        const ledger = new AccountUsageLedger(db);
+        for (const [alias, amount] of [['alpha', 67], ['bravo', 25]] as const) {
+            const row = await readAccountUsageForAlias(alias, { refresh: false });
+            assert.ok(row);
+            await ledger.refresh(row.account, async () => ({ measuredAt: Date.now(), windows: [{
+                type: 'weekly', label: 'Weekly', model: null, used_percent: amount, resets_in_seconds: null,
+            }] }), { force: true });
+        }
+        let loads = 0;
+        countLoad = () => { if (++loads === 4) writeFileSync(settingsFile, fixture('test-alpha-after')); };
+        if (reader === 'single alias') {
+            const row = await readAccountUsageForAlias('alpha', { refresh: false });
+            assert.equal(row?.state, 'unknown');
+            assert.equal(row.sample, undefined);
+        } else {
+            const rows = await readAccountUsageForDisplay(settings, false, reader === 'cached display');
+            assert.equal(rows?.alpha.accountState, 'unknown');
+            assert.deepEqual(rows.alpha.windows, []);
+            assert.equal(rows.bravo.accountState, 'fresh');
+            assert.equal(rows.bravo.windows?.[0].used_percent, 25);
+        }
+        assert.equal(loads, 4, 'the switch occurred during the final roster read');
     });
 }

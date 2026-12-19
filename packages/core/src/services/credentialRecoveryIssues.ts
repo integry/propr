@@ -1,3 +1,4 @@
+import { inheritUsageReadGuard } from './accountUsageReadGuard.js';
 /**
  * Provider logins that need an operator: a run refreshed (and so rotated) a
  * provider's OAuth tokens, but the refreshed copy could not be written back to
@@ -129,7 +130,7 @@ export async function withCredentialRecoveryIssues(agents: Record<string, AgentS
                 const root = localUsageCredentialRoot(status);
                 const scope = (status as AgentStatusResponse & {accountScope?: string}).accountScope;
                 if (scope && root === path.resolve(issue.canonicalRoot) && status.accountProvider === issue.provider) {
-                    marked[alias] = bindAccountUsageIdentity({ ...status, error: credentialRecoveryMessage(issue) }, scope, root);
+                    marked[alias] = inheritUsageReadGuard(status, bindAccountUsageIdentity({ ...status, error: credentialRecoveryMessage(issue) }, scope, root));
                 }
             }
             continue;

@@ -747,7 +747,7 @@ test('the host refresh program honours a lock held by the backend', async (t) =>
  */
 async function importCompiledModule(tsconfig: string): Promise<typeof import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js')> {
     const root = path.resolve(import.meta.dirname, '..');
-    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection', 'agentTankClaudeMountedToken']
+    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection', 'agentTankClaudeMountedToken', 'accountUsageClaudeRenewal']
         .map(name => ({ name, path: path.join(root, `packages/core/src/services/${name}.ts`) }));
     const config = ts.getParsedCommandLineOfConfigFile(path.join(root, tsconfig), {}, {
         ...ts.sys,

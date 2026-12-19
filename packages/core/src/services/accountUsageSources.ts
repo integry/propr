@@ -1,6 +1,9 @@
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
+import { guardUsageResult, changedUsageResults, type UsageReadGuard } from './accountUsageReadGuard.js';
+import { readUsageConfigSnapshot } from './accountUsageConfigSnapshot.js';
+import { captureClaudeUsageRenewal, bindUsageRenewal, type ClaudeUsageFile } from './accountUsageClaudeRenewal.js';
 import { configuredClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
-import { usageCredentialIdentity, usageCredentialRoot, usageCredentialStillCurrent } from './accountUsageCredentialIdentity.js';
+import { usageCredentialIdentity, usageCredentialMatchesSnapshot, usageCredentialRoot, usageCredentialStillCurrent, usageRevisionKey } from './accountUsageCredentialIdentity.js';
 import { bundledProbeTimeoutMs } from './agentTankBundledConfig.js';
 import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
 import type { AgentConfig } from '../agents/types.js';
@@ -14,7 +17,7 @@ import { isCanonicalAgentTankProvider, parseAgentTankStatus, supportsAgentTankUs
 type Settings = Awaited<ReturnType<typeof loadAgentTankSettings>>;
 import type { BundledUsageProof } from './agentTankBundledProof.js';
 
-interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; credentialProbe?: string; credentialProof?: BundledUsageProof; unverified?: boolean; legacyAgy: boolean }
+interface Source { guard?: UsageReadGuard; claudeFile?: ClaudeUsageFile; account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; credentialProbe?: string; credentialProof?: BundledUsageProof; unverified?: boolean; legacyAgy: boolean }
 interface ReadOptions {
   refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean;
   retryPartial?: (sample: UsageSample) => boolean;
@@ -26,6 +29,15 @@ const ledger = async () => new AccountUsageLedger((await import('../db/connectio
 function matchesUsageConfig(current: AgentConfig | undefined, previous: AgentConfig, explicit?: string): boolean {
   return !!current?.enabled && current.alias === previous.alias && current.type === previous.type && current.runtime === previous.runtime
     && current.configPath === previous.configPath && (current.type !== 'claude' || configuredClaudeProbeToken(current) === explicit);
+}
+
+function sourceGuard(agent: AgentConfig, explicit: string | undefined, pin: Awaited<ReturnType<typeof usageCredentialIdentity>> | undefined,
+  latest: Awaited<ReturnType<typeof readUsageConfigSnapshot>> | undefined): UsageReadGuard | undefined {
+  const key = pin && usageRevisionKey(pin);
+  if (!pin || !key || !latest) return;
+  const guard: UsageReadGuard = { key, matches: snapshot => matchesUsageConfig(snapshot.agents.get(agent.id), agent, explicit)
+    && usageCredentialMatchesSnapshot(pin, snapshot.revisions) };
+  return guard.matches(latest) ? guard : undefined;
 }
 
 async function resolveSources(settings: Settings, alias?: string): Promise<Source[]> {
@@ -45,13 +57,14 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
   // At this barrier even an alias whose own derivation finished first must
   // still match its original source. None of these checks reruns the KDF.
   const verified = await Promise.all(bindings.map(async ({ credential }) => !!credential && await usageCredentialStillCurrent(credential)));
-  // Read configuration last. An explicit token can be edited without changing
-  // the credential store revision. Do not yield again before matching inputs.
-  const latest = verified.some(Boolean)
-    ? new Map((await loadAgents({ fresh: true }).catch(() => [])).map(row => [row.id, row])) : undefined;
-  return bindings.map(({ agent, credentialRoot, credential, explicit }, index) => {
+  // Read agent settings and all durable login revisions in one database snapshot.
+  // After that last await, recheck every local file mark without yielding to a sibling.
+  const keys = bindings.flatMap(({ credential }, i) => credential && verified[i] ? usageRevisionKey(credential) ?? [] : []);
+  const latest = keys.length ? await readUsageConfigSnapshot(keys).catch(() => undefined) : undefined;
+  return bindings.map(({ agent, credentialRoot, credential: candidate, explicit }, index) => {
     const provider = toAgentTankAgent(agent.type);
-    if (!verified[index] || !matchesUsageConfig(latest?.get(agent.id), agent, explicit)) credential = undefined;
+    const guard = verified[index] ? sourceGuard(agent, explicit, candidate, latest) : undefined;
+    const credential = guard && candidate;
     const unverified = settings.mode === 'bundled' && !credential;
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
@@ -60,7 +73,7 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
       settings.mode, settings.mode === 'external' ? settings.url : '',
       ...(credential ? [credential.scope] : unverified ? ['unverified-credential'] : []),
       ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);
-    return { account, agent, settings, credentialRoot, credentialProbe: credential?.probe, credentialProof: credential?.proof, unverified, legacyAgy };
+    return { guard, account, agent, settings, claudeFile: credential?.claudeFile, credentialRoot, credentialProbe: credential?.probe, credentialProof: credential?.proof, unverified, legacyAgy };
   });
 }
 
@@ -71,7 +84,11 @@ export async function configuredUsageHistoryScopes(settings: Settings): Promise<
     const withheld = unverified || (await store?.read(account))?.identityUnverified;
     return [account.alias, usageViewScope(account, withheld)] as const;
   }));
-  return new Map(scoped);
+  const view = new Map(scoped);
+  for (const source of sources) guardUsageResult(view, source.account.alias, source.guard);
+  const changed = await changedUsageResults([view]);
+  for (const { account } of sources) if (changed.has(account.alias)) view.set(account.alias, usageViewScope(account, true));
+  return view;
 }
 
 async function externalMeasurement(source: Source) {
@@ -121,12 +138,23 @@ async function settleProbeRotation(source: Source, options: ReadOptions, lastSuc
   return 'identity_unverified';
 }
 
+async function scopedProbe(source: Source, options: ReadOptions, lastSuccessAt?: number): Promise<AgentStatusResponse | null | undefined> {
+  const { agent, settings } = source;
+  const probe = async () => settings.mode === 'bundled'
+    ? (await import('./agentTankBundledRunner.js')).probeBundledUsageAccount(agent, options.operator, lastSuccessAt, source.credentialProof ?? null)
+    : externalMeasurement(source);
+  if (!source.claudeFile) return probe();
+  const { result, capture } = await captureClaudeUsageRenewal(source.claudeFile, probe);
+  if (!capture.advanced) return result;
+  const current = (await currentProbeSource(source))?.claudeFile;
+  const bound = await bindUsageRenewal(capture, current).catch(() => false);
+  return { name: agent.alias, usage: {}, ...(bound ? { credentialProbeAdvanced: true } : { identityUnverified: true }) };
+}
+
 async function measure(source: Source, options: ReadOptions, lastSuccessAt?: number, mayRetry = true): Promise<UsageMeasurement> {
-  const { agent, account, settings } = source;
+  const { account, settings } = source;
   if (!matchesProbe(source, await currentProbeSource(source))) return 'discarded';
-  const status = settings.mode === 'bundled'
-    ? await (await import('./agentTankBundledRunner.js')).probeBundledUsageAccount(agent, options.operator, lastSuccessAt, source.credentialProof ?? null)
-    : await externalMeasurement(source);
+  const status = await scopedProbe(source, options, lastSuccessAt);
   if (status?.credentialProbeAdvanced) return settleProbeRotation(source, options, lastSuccessAt, mayRetry);
   if (!matchesProbe(source, await currentProbeSource(source))) return 'discarded';
   if (status?.identityUnverified) return 'identity_unverified';
@@ -220,7 +248,10 @@ export async function readAccountUsageForDisplay(settings: Settings, refresh: bo
   const current = await resolveSources(await loadAgentTankSettings({ fresh: true }));
   return Object.fromEntries(current.map(source => {
     const reading = results.get(source.account.alias);
-    if (reading?.account.scope === source.account.scope) return [source.account.alias, accountUsageStatus(reading, source.credentialRoot)];
+    if (reading?.account.scope === source.account.scope) {
+      const row = accountUsageStatus(reading, source.credentialRoot);
+      return [source.account.alias, guardUsageResult(row, source.account.alias, source.guard)];
+    }
     // The operator changed accounts during a long read. Show no measurement
     // for the new scope and enqueue its normal non-blocking refresh.
     if (!cacheOnly) void readSource(source, { waitMs: 0 });

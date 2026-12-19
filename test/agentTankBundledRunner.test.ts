@@ -96,7 +96,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 const credentialRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-tank-test-'));
 process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
 const { db } = await import('../packages/core/src/db/connection.js');
-const { up } = await import('./helpers/accountUsageSnapshots.js');
+const { persistedUsageAgents, up } = await import('./helpers/accountUsageSnapshots.js');
 await up(db);
 await (await import('../packages/core/src/db/migrations/20251217000000_add_system_configs.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
@@ -112,12 +112,13 @@ fs.mkdirSync(secondaryClaudeHome);
 let configuredAgents: AgentConfig[] = [];
 let registryInitialized = false;
 
+const loadUsageAgents = await persistedUsageAgents(db, () => configuredAgents);
 const realConfigPaths = await import('../packages/core/src/config/agentConfigPaths.js');
 
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: '' }),
-        loadAgents: async (): Promise<AgentConfig[]> => configuredAgents,
+        loadAgents: loadUsageAgents,
         // The real, pure resolvers: the usage/health launch must bind the same
         // host store as login and task execution.
         resolveConfigPath: realConfigPaths.resolveConfigPath,
@@ -1370,25 +1371,58 @@ test('a real same-login access-token refresh re-proves once and completes the or
     assert.equal(dockerRuns.length, 1, 'only the newly pinned file can reach the quota probe');
 });
 
-test('a refresh which changes the Claude login fingerprint never commits a reading through the old claim', async t => {
-    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
-    const { tokenRequests } = expireClaudeCredentials(t, () => new Response(JSON.stringify({
-        access_token: 'fixture-new-access', refresh_token: 'fixture-new-refresh', expires_in: 3600,
-    }), { status: 200 }));
-    const current = agent({ alias: 'oauth-file', configPath: claudeHome });
+test('provider rotation of both Claude tokens completes Refresh without splitting the chart', async t => {
+    const { readAccountUsageForAlias, readAccountUsageForDisplay } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { readAgentTankUsageHistory } = await import('../packages/core/src/services/agentTankHistoryService.js');
+    const alias = 'rotating-claude', current = agent({ alias, configPath: claudeHome });
     configuredAgents = [current];
-    const previous = await readAccountUsageForAlias(current.alias, { refresh: false });
+    fs.writeFileSync(path.join(claudeHome, '.credentials.json'), JSON.stringify({
+        claudeAiOauth: { accessToken: 'fixture-A', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const history = async () => (await readAgentTankUsageHistory({
+        since: Date.now() - 3_600_000, until: Date.now() + 1000, agents: [alias],
+    })).agents[0]?.series[0]?.points.map(point => point.percent);
+    const waitHistory = async (expected: number[]) => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+            if (JSON.stringify(await history()) === JSON.stringify(expected)) return;
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.deepEqual(await history(), expected);
+    };
+    dockerResult = quotaOutput(39);
+    const previous = await readAccountUsageForAlias(alias, { force: true, operator: true });
+    assert.equal(previous?.sample?.windows[0].used_percent, 39);
+    await waitHistory([39]);
+    const { tokenRequests } = expireClaudeCredentials(t, () => Response.json({
+        access_token: 'fixture-B', refresh_token: 'refresh-2', expires_in: 3600,
+    }));
     dockerResult = quotaOutput(18);
-    const retargeted = await readAccountUsageForAlias(current.alias, { force: true, operator: true });
-    assert.notEqual(retargeted?.account.scope, previous?.account.scope);
-    assert.equal(retargeted?.sample, undefined);
-    const old = await db('account_usage_snapshots').where({ scope: previous!.account.scope }).first();
-    assert.equal(old?.measured_at, null);
-    assert.equal(dockerRuns.length, 0);
+    const visible = await readAccountUsageForDisplay({ mode: 'bundled', enabled: true, url: '' }, true);
+    assert.equal(visible?.[alias].operatorRefreshVerified, true);
+    assert.equal(visible?.[alias].windows?.[0].used_percent, 18);
+    await waitHistory([39, 18]);
     assert.equal(tokenRequests(), 1);
-    const fresh = await readAccountUsageForAlias(current.alias, { force: true, operator: true });
-    assert.equal(fresh?.sample?.windows[0].used_percent, 18);
-    assert.equal(dockerRuns.length, 1);
+    assert.equal(dockerRuns.length, 2, 'one measurement per click, not per refresh token');
+    assert.equal((await readAccountUsageForAlias(alias, { refresh: false }))?.account.scope, previous?.account.scope);
+
+    const persisted = await db('system_configs').whereLike('key', '%:claude-renewal').first('key', 'value');
+    assert.ok(persisted);
+    await db('system_configs').where({ key: persisted.key }).update({
+        value: JSON.stringify({ ...JSON.parse(persisted.value), canonical: 'not-a-fingerprint' }),
+    });
+    const isolated = await readAccountUsageForAlias(alias, { refresh: false });
+    assert.notEqual(isolated?.account.scope, previous?.account.scope);
+    assert.equal(isolated?.sample, undefined);
+    await db('system_configs').where({ key: persisted.key }).update({ value: persisted.value });
+
+    // Replacing a login outside the trusted refresh must not carry the old chart.
+    fs.writeFileSync(path.join(claudeHome, '.credentials.json'), JSON.stringify({
+        claudeAiOauth: { accessToken: 'fixture-C', refreshToken: 'unrelated', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const changed = await readAccountUsageForAlias(alias, { refresh: false });
+    assert.notEqual(changed?.account.scope, previous?.account.scope);
+    assert.equal(changed?.sample, undefined);
+    assert.equal(await history(), undefined);
 });
 
 test('scoped Claude status preserves a safe failure reason, last measurement and provider deadline', async () => {

@@ -19,6 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, scryptSync } from 'node:crypto';
+import { noteQuotaRenewal, quotaRefreshPin, validUsageRenewalReceipt, type UsageRenewalReceipt } from './accountUsageClaudeRenewal.js';
 import logger from '../utils/logger.js';
 import { buildMountedClaudeRefreshProgram, type FailureRecord, type RefreshRequest } from './agentTankClaudeMountedToken.js';
 import { claudeTokenFingerprint, noteClaudeRefreshRejection, resetClaudeRefreshRejections } from './agentTankClaudeRefreshRejection.js';
@@ -99,6 +100,7 @@ interface RefreshOutcome {
     detail?: string;
     /** Fingerprint of the login the token endpoint refused, or accepted (see {@link claudeTokenFingerprint}). */
     login?: string;
+    receipt?: UsageRenewalReceipt;
 }
 
 const failureCooldowns = new Map<string, FailureRecord>();
@@ -360,13 +362,14 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
                 return { status: 'failed', mtimeMs, detail: `rotation left in temporary file: ${reason}` };
             }
         };
-        const persist = (latest: Snapshot, updated: Record<string, unknown>): RefreshOutcome => {
+        const persist = (latest: Snapshot, updated: Record<string, unknown>, providerResponse = false): RefreshOutcome => {
             // Every step after the response is covered: whatever fails, the
             // rotation is kept rather than cleaned up with the temporary file.
             let written = false;
             let writtenAt: number;
+            const serialized = contents(latest, updated);
             try {
-                fs.writeFileSync(tmpPath, contents(latest, updated));
+                fs.writeFileSync(tmpPath, serialized);
                 written = true;
                 fs.chmodSync(tmpPath, 0o600);
                 // A root writer must leave the file readable by its owner. Losing the
@@ -382,9 +385,15 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
             try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
             const rotatedToken = typeof updated.refreshToken === 'string' ? updated.refreshToken.trim() : '';
             tidy(rotatedToken);
+            // Only a direct provider response persisted from the originally pinned
+            // bytes proves lineage. Never infer it from a saved rotation file.
+            const receipt = providerResponse && current.digest && current.digest === latest.digest
+                && current.digest === request.expectedDigest && rotatedToken && deps.fingerprint && deps.digest
+                ? { before: current.digest, after: deps.digest(Buffer.from(serialized)), login: deps.fingerprint(rotatedToken) }
+                : undefined;
             // Report the login the token endpoint accepted: the one this refresh read and spent.
             return !isExpired(updated.expiresAt) && updated.expiresAt
-                ? { status: 'refreshed', mtimeMs: writtenAt, ...(deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {}) }
+                ? { status: 'refreshed', mtimeMs: writtenAt, ...(receipt && { receipt }), ...(deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {}) }
                 : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
         };
         /**
@@ -419,7 +428,7 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
                     ? fresh(latest)
                     : { status: 'failed', mtimeMs: latest.stat.mtimeMs, detail: 'credentials changed during refresh' };
             }
-            return persist(latest, rotate(latest.oauth, data));
+            return persist(latest, rotate(latest.oauth, data), true);
         };
 
         try {
@@ -467,6 +476,7 @@ function settleOutcome(key: string, outcome: RefreshOutcome, now: () => number, 
         failureCooldowns.delete(key);
     }
     if (outcome.status === 'refreshed') {
+        noteQuotaRenewal(key, outcome.receipt);
         logger.debug('Refreshed expired Claude OAuth credentials before bundled Agent Tank probe');
     }
     return outcome.status;
@@ -486,7 +496,7 @@ export async function ensureFreshClaudeCredentials(
     const credentialsPath = path.join(hostConfigPath, '.credentials.json');
     const outcome = await refreshCredentialsFile(
         { ...refreshRequest(credentialsPath, failureCooldowns.get(credentialsPath), options.endpoint, options.lockWaitMs),
-            expectedDigest: options.expectedDigest },
+            expectedDigest: options.expectedDigest ?? quotaRefreshPin(hostConfigPath) },
         {
             fs, path, randomBytes, scryptSync: options.scryptImpl ?? scryptSync,
             fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
@@ -538,6 +548,7 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
             outcome = {
                 status,
                 mtimeMs: typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : null,
+                ...(validUsageRenewalReceipt(parsed.receipt) ? { receipt: parsed.receipt } : {}),
                 ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
                 ...(typeof parsed.login === 'string' && /^[0-9a-f]{32}$/.test(parsed.login) ? { login: parsed.login } : {}),
             };

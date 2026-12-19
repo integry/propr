@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import knex from 'knex';
-import { up } from './helpers/accountUsageSnapshots.js';
+import { persistedUsageAgents, up } from './helpers/accountUsageSnapshots.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
 const root = await mkdtemp(path.join(tmpdir(), 'propr-usage-switch-'));
@@ -24,8 +24,9 @@ const claude = (login: string, access = login) => writeFile(path.join(agents[0].
 const codex = (login: string) => writeFile(path.join(agents[1].configPath, 'auth.json'), JSON.stringify({ fixture: login }));
 await claude('fixture-A'); await codex('fixture-codex-A');
 
+const loadUsageAgents = await persistedUsageAgents(db, () => agents);
 const events: unknown[] = [];
-await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadAgentTankSettings: async () => ({ ...settings }), loadAgents: async () => agents } });
+await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadAgentTankSettings: async () => ({ ...settings }), loadAgents: loadUsageAgents } });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async (event?: unknown) => { events.push(event); return true; } }) } });
 const waiters = new Map<string, () => Promise<number>>();
@@ -116,6 +117,46 @@ test('a bundled manual refresh advances the same visible Claude and Codex accoun
   assert.equal(probeCount, started + 2);
   assert.equal((await readAccountUsageForDisplay(settings, false))?.claude.windows?.[0].used_percent, 21);
   waiters.clear();
+});
+
+test('Codex display normalization only removes JSON whitespace between tokens', async () => {
+  const { compactCodexUsageInput } = await import('../packages/core/src/services/codexUsageFormatting.js');
+  const compact = String.raw`{"value":"kept \" spaces \\ ","n":1.00,"n":1,"unicode":"\u0020"}`;
+  const pretty = compact.replace(',"n"', ',\r\n\t"n"') + ' ';
+  assert.equal(compactCodexUsageInput(Buffer.from(pretty))?.toString(), compact);
+  assert.equal(compactCodexUsageInput(Buffer.from(compact)), undefined);
+  for (const malformed of ['{"value":t rue}', '{"value":1 2}', 'null ', '["not a login"]']) {
+    assert.equal(compactCodexUsageInput(Buffer.from(malformed)), undefined);
+  }
+  assert.equal(compactCodexUsageInput(Buffer.from([123, 32, 34, 255, 34, 58, 49, 125])), undefined);
+});
+
+test('Codex formatting preserves the gauge and chart but each probe stays bound to its exact input', async () => {
+  const agent: AgentConfig = { ...agents[1], id: 'formatted', alias: 'formatted', configPath: path.join(root, 'formatted') };
+  await mkdir(agent.configPath);
+  agents.push(agent);
+  const credentials = { tokens: { account_id: 'same-id', access_token: 'fixture with spaces', refresh_token: 'fixture' } };
+  const file = path.join(agent.configPath, 'auth.json');
+  const { usageCredentialIdentity } = await import('../packages/core/src/services/accountUsageCredentialIdentity.js');
+  const { readAgentTankUsageHistory } = await import('../packages/core/src/services/agentTankHistoryService.js');
+  const historical = () => readAgentTankUsageHistory({ since: Date.now() - 3_600_000, until: Date.now() + 1000, agents: [agent.alias] });
+  try {
+    await writeFile(file, JSON.stringify(credentials));
+    const original = await usageCredentialIdentity(agent, agent.configPath);
+    assert.equal((await readAccountUsageForAlias(agent.alias, { force: true }))?.sample?.windows[0].used_percent, 42);
+    await eventually(async () => (await historical()).agents.length === 1);
+    await writeFile(file, JSON.stringify(credentials, null, 2) + '\n');
+    const reformatted = await usageCredentialIdentity(agent, agent.configPath);
+    assert.equal(reformatted.scope, original.scope);
+    assert.notEqual(reformatted.probe, original.probe);
+    if (original.proof) assert.notEqual(reformatted.proof?.digest, original.proof.digest);
+    assert.equal((await readAccountUsageForDisplay(settings, false, true))?.[agent.alias].windows?.[0].used_percent, 42);
+    assert.equal((await historical()).agents.length, 1);
+    credentials.tokens.access_token = 'fixturewithspaces';
+    await writeFile(file, JSON.stringify(credentials, null, 2));
+    assert.deepEqual((await readAccountUsageForDisplay(settings, false, true))?.[agent.alias].windows, []);
+    assert.equal((await historical()).agents.length, 0);
+  } finally { agents.pop(); }
 });
 
 test('if the login revision cannot be saved, invalidate the UI and never return the prior account', async () => {

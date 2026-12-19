@@ -263,7 +263,9 @@ export async function getAllStatuses(
         // A provider whose refreshed login a lost worker could not write back fails to authenticate
         // until someone recovers it: say so on the provider rather than leave an unexplained failure.
         const { withCredentialRecoveryIssues } = await import('./credentialRecoveryIssues.js');
-        return withCredentialRecoveryIssues(agents);
+        const decorated = await withCredentialRecoveryIssues(agents);
+        const { revalidateUsageRows } = await import('./accountUsageReadGuard.js');
+        return revalidateUsageRows(decorated);
     }
     return agents;
 }
