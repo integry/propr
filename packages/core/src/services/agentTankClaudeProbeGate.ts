@@ -12,6 +12,7 @@ import { usageAccount } from './accountUsageLedger.js';
 import { classifyUsageFailure } from './accountUsageFailure.js';
 import logger from '../utils/logger.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
+import { retryOnSqliteContention } from '../db/sqliteRetry.js';
 import type { BundledUsageProof } from './agentTankBundledProof.js';
 import { configuredClaudeProbeToken, pastedClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
 import {
@@ -74,6 +75,9 @@ export function resetClaudeRateLimitCooldown(): void {
     cooldowns.clear();
 }
 
+const MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS = 2_000;
+const MOUNTED_CLAUDE_INSTALL_TIMEOUT_MS = 10_000;
+
 /**
  * Refresh expired Claude credentials where the rotated token can be persisted:
  * in this process when it can read and replace the file, otherwise in a
@@ -104,7 +108,6 @@ async function refreshClaudeCredentials(
             const result = await run(proof);
             return result === undefined ? 'failed' : settleClaudeHostRefresh(source.hostPath, result, !proof);
         }
-        const deadline = performance.now() + refreshTimeoutMs;
         const prepared = await run({ ...proof, phase: 'prepare' });
         if (prepared === undefined) return 'failed';
         const staged = parseMountedClaudeRefreshOutcome(prepared, ['staged', 'recoverable']);
@@ -112,7 +115,7 @@ async function refreshClaudeCredentials(
             return settleClaudeHostRefresh(source.hostPath, prepared, false);
         const { receipt } = staged;
         if (!receipt || receipt.before !== proof.digest) return 'identity_unverified';
-        return await installMountedClaudeRotation(source, image, { proof, receipt, deadline, staged: staged.status === 'staged' });
+        return await installMountedClaudeRotation(source, image, { proof, receipt, staged: staged.status === 'staged' });
     } catch (error) {
         logger.warn({ error: (error as Error).message }, 'Claude credential refresh container threw');
         return settleClaudeHostRefresh(source.hostPath, '');
@@ -121,19 +124,39 @@ async function refreshClaudeCredentials(
 
 type MountRefreshInput = BundledUsageProof & { phase?: 'prepare' | 'install'; receipt?: UsageRenewalReceipt };
 
+async function prepareMountedQuotaContinuity(file: string, receipt: UsageRenewalReceipt, staged: boolean): Promise<boolean> {
+    const expiresAt = performance.now() + MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS;
+    const mayBind = () => performance.now() < expiresAt;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS);
+    });
+    try {
+        return await Promise.race([timeout, retryOnSqliteContention(
+            () => staged ? stageQuotaRenewal(file, receipt, mayBind) : resumeQuotaRenewal(file, receipt),
+            { operation: 'bind mounted Claude quota renewal', sharesBudget: true },
+            { maxAttempts: 1, maxTotalMs: MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS },
+        ).catch(() => false)]);
+    } finally { clearTimeout(timer); }
+}
+
 async function installMountedClaudeRotation(source: BundledCredentialSource, image: string, input: {
-    proof: BundledUsageProof; receipt: UsageRenewalReceipt; deadline: number; staged: boolean;
+    proof: BundledUsageProof; receipt: UsageRenewalReceipt; staged: boolean;
 }): Promise<ClaudeOAuthRefreshStatus> {
     const file = path.join(source.hostPath, '.credentials.json');
-    const { proof, receipt, deadline, staged } = input;
-    const inherited = await (staged ? stageQuotaRenewal(file, receipt) : resumeQuotaRenewal(file, receipt)).catch(() => false);
-    // Keep the protected recovery data for another attempt if first-time proof
-    // could not be committed. A recovered checkpoint can restore only auth when
-    // its original verified receipt never made it to shared storage.
-    if (staged && !inherited) return 'identity_unverified';
-    const timeout = Math.floor(deadline - performance.now());
-    if (timeout <= 0) return 'failed';
-    const installed = await mountedClaudeRefresh(source, image, { timeout, input: { ...proof, receipt, phase: 'install' } });
+    const { proof, receipt, staged } = input;
+    // The provider already exchanged the old token. SQLite continuity is best
+    // effort, not permission to restore authentication under the file lock.
+    const inherited = await prepareMountedQuotaContinuity(file, receipt, staged);
+    // Keep a separate bounded budget for the network-free install. With no
+    // helper outcome, repeat the same receipt once. The existing pinned digest
+    // check prevents rewriting newly installed or switched credentials; a
+    // typed outcome (including identity rejection) is not retried.
+    const install = () => mountedClaudeRefresh(source, image, {
+        timeout: MOUNTED_CLAUDE_INSTALL_TIMEOUT_MS, input: { ...proof, receipt, phase: 'install' },
+    }).catch(() => undefined);
+    const first = await install();
+    const installed = first?.trim() ? first : await install();
     if (installed === undefined) return 'failed';
     const reported = parseMountedClaudeRefreshOutcome(installed, ['refreshed']);
     const exact = reported.receipt?.before === receipt.before && reported.receipt.after === receipt.after && reported.receipt.login === receipt.login;

@@ -74,13 +74,13 @@ function renewalSource(file: string, receipt: UsageRenewalReceipt): ClaudeUsageF
         && receipt.before === source.digest && validUsageRenewalReceipt(receipt)) return source;
 }
 
-export async function stageQuotaRenewal(file: string, receipt: UsageRenewalReceipt): Promise<boolean> {
+export async function stageQuotaRenewal(file: string, receipt: UsageRenewalReceipt, mayBind?: () => boolean): Promise<boolean> {
     const source = renewalSource(file, receipt);
-    if (!source) return false;
+    if (!source || mayBind?.() === false) return false;
     // Access-only renewal needs no transition when a stable binding already names the active login.
     if (source.login === receipt.login && !source.prior?.transition) return true;
     return writeBinding(source, { revision: source.revision, login: receipt.login, canonical: source.canonical,
-        transition: { from: source.login, before: receipt.before, after: receipt.after } });
+        transition: { from: source.login, before: receipt.before, after: receipt.after } }, mayBind);
 }
 
 /** A checkpoint alone allows authentication recovery, not history inheritance.
@@ -108,23 +108,26 @@ export async function bindUsageRenewal(capture: Capture, current?: ClaudeUsageFi
     return writeBinding(stagedHere ? current : source, { revision: source.revision, login: current.login, canonical: source.canonical });
 }
 
-async function writeBinding(source: ClaudeUsageFile, binding: Binding): Promise<boolean> {
+async function writeBinding(source: ClaudeUsageFile, binding: Binding, mayBind?: () => boolean): Promise<boolean> {
     const { getConfigWithClient } = await import('../config/configStore.js');
     const { db } = await import('../db/connection.js');
     const key = bindingKey(source.key);
     const value = JSON.stringify(binding);
+    if (mayBind?.() === false) return false;
     return db.transaction(async trx => {
-        if (await getConfigWithClient(source.key, '', trx, true) !== source.revision) return false;
+        if (mayBind?.() === false || await getConfigWithClient(source.key, '', trx, true) !== source.revision) return false;
         const table = () => trx('system_configs');
         const previous = await table().where({ key }).first('value');
+        // A pool or statement wait can outlive an auth-only fallback. Do not
+        // link its history when that former caller can no longer trust a bind.
+        if (mayBind?.() === false) return false;
         if (previous?.value === value) return true; // Another reader verified the same rotation.
-        if (!previous) {
-            if (source.prior) return false;
-            const rows = await table().insert({ key, value, created_at: trx.fn.now(), updated_at: trx.fn.now() })
-                .onConflict('key').ignore().returning('key');
-            return rows.length === 1;
-        }
-        if (previous.value !== JSON.stringify(source.prior)) return false;
-        return await table().where({ key, value: previous.value }).update({ value, updated_at: trx.fn.now() }) === 1;
+        const written = !previous
+            ? !source.prior && (await table().insert({ key, value, created_at: trx.fn.now(), updated_at: trx.fn.now() })
+                .onConflict('key').ignore().returning('key')).length === 1
+            : previous.value === JSON.stringify(source.prior)
+                && await table().where({ key, value: previous.value }).update({ value, updated_at: trx.fn.now() }) === 1;
+        if (written && mayBind?.() === false) throw new Error('Mounted quota renewal binding expired before commit');
+        return written;
     });
 }

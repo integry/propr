@@ -54,10 +54,10 @@ type Helper = { phase: Phase; status: string };
 let probes = 0;
 const helpers: Helper[] = [];
 const helperFailures: unknown[] = [];
-let afterHelper = async (_helper: Helper) => {};
-let beforeHelper = async (_phase: Phase): Promise<boolean> => true;
+let afterHelper = async (_helper: Helper): Promise<number | void> => {};
+let beforeHelper = async (_phase: Phase, _timeout?: number): Promise<boolean | number> => true;
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { namedExports: {
-    executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string }) => {
+    executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string; timeout?: number }) => {
         if (reader) {
             await appendFile(unexpectedCommands, 'reader command\n');
             assert.fail('a concurrent reader cannot start its own Docker command');
@@ -81,7 +81,8 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { name
             if (phase === 'install') {
                 assert.equal(args[args.indexOf('--network') + 1], 'none', 'install helper must not be able to contact the provider');
             }
-            if (!await beforeHelper(phase)) return { ...result, exitCode: 1 };
+            const admitted = await beforeHelper(phase, options?.timeout);
+            if (admitted !== true) return { ...result, exitCode: admitted === false ? 1 : admitted };
             const stub = `globalThis.fetch = async () => {
                 require('node:fs').appendFileSync(${JSON.stringify(tokenCalls)}, 'exchange\\n');
                 return Response.json({ access_token: "fixture-mounted-renewed-access",
@@ -94,8 +95,8 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { name
             assert.doesNotMatch(stdout, /fixture-mounted-(old|renewed)/);
             const helper: Helper = { phase, status: JSON.parse(stdout).status };
             helpers.push(helper);
-            await afterHelper(helper);
-            return { ...result, stdout };
+            const overriddenExit = await afterHelper(helper);
+            return { ...result, exitCode: overriddenExit ?? 0, stdout };
         } catch (error) {
             helperFailures.push(error);
             throw error;
@@ -106,7 +107,10 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { name
 globalThis.fetch = async () => assert.fail('quota test attempted an unmocked provider request');
 
 const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
-const { noteUsageCredentialChange } = await import('../packages/core/src/services/accountUsageCredentialIdentity.js');
+const { noteUsageCredentialChange, usageCredentialIdentity } = await import('../packages/core/src/services/accountUsageCredentialIdentity.js');
+const { captureClaudeUsageRenewal } = await import('../packages/core/src/services/accountUsageClaudeRenewal.js');
+const { admitBundledProbeSources } = await import('../packages/core/src/services/agentTankClaudeProbeGate.js');
+const { collectBundledAgents } = await import('../packages/core/src/services/agentTankBundledSources.js');
 const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
 const { AccountUsageLedger, ACCOUNT_USAGE_FRESH_MS } = await import('../packages/core/src/services/accountUsageLedger.js');
 (await import('../packages/core/src/services/credentialRecoveryIssues.js')).setCredentialRecoveryIssueStore(null);
@@ -237,9 +241,15 @@ if (reader) {
     test('the next eligible Refresh recovers an interrupted install without another exchange', { timeout: 15_000 }, async () => {
         const previous = await resetFixture();
         const initial = inAnotherProcess();
-        beforeHelper = async phase => phase !== 'install';
+        let failedLaunches = 0;
+        beforeHelper = async phase => {
+            if (phase !== 'install') return true;
+            failedLaunches++;
+            return 125;
+        };
         assert.equal((await refresh()).success, false);
         failOnFixtureException();
+        assert.equal(failedLaunches, 2, 'a repeatedly unavailable installer gets one retry, not a loop');
         assert.equal(await readCredential(), 'fixture-mounted-old-refresh');
         assert.equal(probes, 0);
         assert.equal(await readFile(tokenCalls, 'utf8'), 'exchange\n');
@@ -261,6 +271,110 @@ if (reader) {
         assert.deepEqual(inAnotherProcess(), { scope: initial.scope, percent: 13, alias: 13 });
     });
 
+    async function runPinnedRefresh(refreshTimeoutMs = 30_000) {
+        const { claudeFile, proof } = await usageCredentialIdentity(agent, root);
+        assert.ok(claudeFile && proof?.kind === 'file');
+        return captureClaudeUsageRenewal(claudeFile, async () => admitBundledProbeSources(
+            await collectBundledAgents([agent]), 'fixture/image', { refreshTimeoutMs, proof, operator: true, ledgerManaged: true },
+        ));
+    }
+    const assertRotationInstalledOnce = async () => {
+        failOnFixtureException();
+        assert.ok(await readCredential() === 'fixture-mounted-renewed-refresh', 'installed replacement did not reach the canonical file');
+        assert.equal(await readFile(tokenCalls, 'utf8'), 'exchange\n');
+        assert.equal(probes, 0, 'auth recovery must not measure usage against the old proof');
+        assert.equal((await readdir(root)).some(name => /^\.credentials\.json\..*\.rotation$/.test(name)), false);
+    };
+
+    test('a rejected SQLite continuity write does not strand renewed mounted authentication', { timeout: 15_000 }, async () => {
+        const original = await resetFixture();
+        await db.raw(`CREATE TRIGGER reject_mounted_renewal BEFORE INSERT ON system_configs
+            WHEN NEW.key LIKE '%:claude-renewal' BEGIN SELECT RAISE(ABORT, 'fixture continuity unavailable'); END`);
+        try {
+            const { result, capture } = await runPinnedRefresh();
+            await assertRotationInstalledOnce();
+            assert.deepEqual(result.probeable, []);
+            assert.equal(capture.advanced, true);
+            assert.equal(capture.receipt, undefined, 'an auth-only recovery does not inherit quota history');
+            const current = await readAccountUsageForAlias(agent.alias, { refresh: false });
+            assert.notEqual(current?.account.scope, original.account.scope);
+            assert.equal(current?.sample, undefined);
+            assert.equal(await db('system_configs').whereLike('key', '%:claude-renewal').first(), undefined);
+        } finally {
+            await db.raw('DROP TRIGGER reject_mounted_renewal');
+        }
+    });
+
+    test('waiting on a pooled SQLite connection cannot block auth or write late quota history', { timeout: 12_000 }, async () => {
+        const original = await resetFixture();
+        let held: unknown;
+        afterHelper = async ({ phase, status }) => {
+            if (phase === 'prepare' && status === 'staged') held = await db.client.acquireConnection();
+        };
+        try {
+            const { capture } = await runPinnedRefresh();
+            await assertRotationInstalledOnce();
+            assert.ok(held, 'SQLite pool connection remains unavailable through installation');
+            assert.equal(capture.advanced, true);
+            assert.equal(capture.receipt, undefined);
+        } finally {
+            if (held) await db.client.releaseConnection(held);
+        }
+        // This read joins the released connection after the queued write had
+        // the opportunity to acquire it. The abandoned bind must stay absent.
+        assert.equal(await db('system_configs').whereLike('key', '%:claude-renewal').first(), undefined);
+        const current = await readAccountUsageForAlias(agent.alias, { refresh: false });
+        assert.notEqual(current?.account.scope, original.account.scope);
+        assert.equal(current?.sample, undefined);
+    });
+
+    test('mounted installation has a recovery budget after preparation uses its deadline', { timeout: 15_000 }, async () => {
+        await resetFixture();
+        const seen: Array<{ phase: Phase; timeout?: number }> = [];
+        beforeHelper = async (phase, timeout) => { seen.push({ phase, timeout }); return true; };
+        const { capture } = await runPinnedRefresh(1);
+        await assertRotationInstalledOnce();
+        assert.ok(capture.receipt);
+        assert.equal(seen[0]?.timeout, 1, 'fixture intentionally overruns the prepare budget');
+        assert.ok((seen.find(row => row.phase === 'install')?.timeout ?? 0) > 1, 'install must have its own budget');
+    });
+
+    test('one failed install launch retries the same mounted replacement without a second exchange', { timeout: 15_000 }, async () => {
+        await resetFixture();
+        let installAttempts = 0;
+        beforeHelper = async phase => phase === 'install' && ++installAttempts === 1 ? 125 : true;
+        const { capture } = await runPinnedRefresh();
+        await assertRotationInstalledOnce();
+        assert.equal(installAttempts, 2);
+        assert.ok(capture.receipt, 'the successful retry is still the exact staged transition');
+    });
+
+    test('a started installer that exits 137 without an outcome gets one network-free retry', { timeout: 15_000 }, async () => {
+        await resetFixture();
+        let installAttempts = 0;
+        beforeHelper = async phase => phase === 'install' && ++installAttempts === 1 ? 137 : true;
+        const { capture } = await runPinnedRefresh();
+        await assertRotationInstalledOnce();
+        assert.equal(installAttempts, 2);
+        assert.ok(capture.receipt);
+    });
+
+    test('a lost outcome after installation cannot rewrite the installed login or authorize old quota', { timeout: 15_000 }, async () => {
+        await resetFixture();
+        let installAttempts = 0;
+        beforeHelper = async phase => { if (phase === 'install') installAttempts++; return true; };
+        afterHelper = async helper => {
+            if (helper.phase === 'install' && helper.status === 'refreshed') return 1;
+        };
+        const { result, capture } = await runPinnedRefresh();
+        await assertRotationInstalledOnce();
+        assert.equal(installAttempts, 2);
+        assert.deepEqual(helpers.filter(helper => helper.phase === 'install').map(helper => helper.status),
+            ['refreshed', 'identity_unverified']);
+        assert.equal(result.claudeAuth?.kind, 'unverified');
+        assert.equal(capture.receipt, undefined);
+    });
+
     test('mounted install never overwrites a different login that arrives after prepare', { timeout: 15_000 }, async () => {
         await resetFixture();
         const original = inAnotherProcess();
@@ -278,7 +392,8 @@ if (reader) {
         failOnFixtureException();
         assert.equal(await readFile(file, 'utf8'), switched);
         assert.equal(await readFile(tokenCalls, 'utf8'), 'exchange\n');
-        assert.ok(helpers.some(({ phase, status }) => phase === 'install' && status === 'identity_unverified'));
+        assert.deepEqual(helpers.filter(helper => helper.phase === 'install').map(helper => helper.status), ['identity_unverified'],
+            'a typed identity rejection is definitive, not a transport retry');
         const visible = await readView();
         assert.notEqual(visible.scopeRevision, original.scope);
         assert.notEqual(percentage(visible), original.percent);
