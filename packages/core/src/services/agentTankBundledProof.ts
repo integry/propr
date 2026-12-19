@@ -21,11 +21,16 @@ type ProbeSnapshotRuntime = {
     scryptSync: typeof import('node:crypto').scryptSync;
 };
 
+/** Shared by the async API path and the standalone probe bootstrap. */
+export function usageTokenDigestInput(token: string): [string, string, number] {
+    return [token, 'propr-usage-probe-token', 32];
+}
+
 /** Fingerprint of a Claude OAuth token for probe identity and proof. Uses a
  * memory-hard KDF rather than a fast digest because the input is a bearer
  * secret. Self-contained, as it is also serialized into the probe bootstrap. */
 export function usageTokenDigest(scrypt: typeof import('node:crypto').scryptSync, token: string): string {
-    return scrypt(token, 'propr-usage-probe-token', 32).toString('hex');
+    return scrypt(...usageTokenDigestInput(token)).toString('hex');
 }
 
 function readBoundUsageFile(root: string, relative: string, { fs, path }: ProbeSnapshotRuntime): Buffer | undefined {
@@ -124,7 +129,7 @@ export function isUsageProofMismatch(proof: BundledUsageProof | undefined, exitC
 export function verifiedCredentialBootstrap(): string {
     return [
         'const __name = fn => fn;',
-        ...[usageTokenDigest, readBoundUsageFile, boundClaudeSettingsToken, verifyAndStageLogin, stageDisplayContext].map(fn => fn.toString()),
+        ...[usageTokenDigestInput, usageTokenDigest, readBoundUsageFile, boundClaudeSettingsToken, verifyAndStageLogin, stageDisplayContext].map(fn => fn.toString()),
         'try {',
         `  (${stageVerifiedUsageInputs.toString()})(process.argv[1], ${JSON.stringify(AGENT_TANK_AGY_ONBOARDING.path)}, ${JSON.stringify(AGENT_TANK_CLAUDE_PROFILE_KEYS)},`,
         "    { fs: require('node:fs'), path: require('node:path'), createHash: require('node:crypto').createHash, scryptSync: require('node:crypto').scryptSync });",

@@ -1,4 +1,5 @@
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
+import { configuredClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
 import { usageCredentialIdentity, usageCredentialRoot } from './accountUsageCredentialIdentity.js';
 import { bundledProbeTimeoutMs } from './agentTankBundledConfig.js';
 import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
@@ -22,6 +23,12 @@ const HTTP_BUDGET = 25_000;
 const probeBudget = (settings: Settings) => settings.mode === 'bundled' ? bundledProbeTimeoutMs() : HTTP_BUDGET;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
 
+const isTokenProof = (proof?: BundledUsageProof) => proof?.kind === 'configured' || proof?.kind === 'pasted';
+function matchesTokenConfig(current: AgentConfig | undefined, previous: AgentConfig, explicit?: string): boolean {
+  return !!current?.enabled && current.alias === previous.alias && current.type === previous.type && current.runtime === previous.runtime
+    && current.configPath === previous.configPath && configuredClaudeProbeToken(current) === explicit;
+}
+
 async function resolveSources(settings: Settings, alias?: string): Promise<Source[]> {
   if (settings.mode === 'disabled') return [];
   const agents = await loadAgents({ fresh: true });
@@ -29,11 +36,20 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
   const agyClaimed = agents.some(agent => agent.alias === 'agy');
   // Only probe providers with a subscription endpoint. External daemons can
   // still report their own display-only rows through the aggregate /status.
-  return Promise.all(agents.filter(agent => agent.enabled && (!alias || agent.alias === alias) && supportsAgentTankUsage(toAgentTankAgent(agent.type))).map(async agent => {
-    const provider = toAgentTankAgent(agent.type);
-    // Replacing an alias or changing its credential store/transport must invalidate its old observations.
+  const selected = agents.filter(agent => agent.enabled && (!alias || agent.alias === alias) && supportsAgentTankUsage(toAgentTankAgent(agent.type)));
+  const bindings = await Promise.all(selected.map(async agent => {
     const credentialRoot = settings.mode === 'bundled' ? usageCredentialRoot(agent) : undefined;
+    const explicit = agent.type === 'claude' ? configuredClaudeProbeToken(agent) : undefined;
     const credential = settings.mode === 'bundled' ? await usageCredentialIdentity(agent, credentialRoot).catch(() => undefined) : undefined;
+    return { agent, credentialRoot, credential, explicit };
+  }));
+  // One fresh configuration snapshot after all async derivations, not a full
+  // config reload per alias. A concurrent edit must not release a former login.
+  const latest = bindings.some(b => isTokenProof(b.credential?.proof))
+    ? new Map((await loadAgents({ fresh: true }).catch(() => [])).map(row => [row.id, row])) : undefined;
+  return bindings.map(({ agent, credentialRoot, credential, explicit }) => {
+    const provider = toAgentTankAgent(agent.type);
+    if (latest && isTokenProof(credential?.proof) && !matchesTokenConfig(latest.get(agent.id), agent, explicit)) credential = undefined;
     const unverified = settings.mode === 'bundled' && !credential;
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
@@ -43,7 +59,7 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
       ...(credential ? [credential.scope] : unverified ? ['unverified-credential'] : []),
       ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);
     return { account, agent, settings, credentialRoot, credentialProbe: credential?.probe, credentialProof: credential?.proof, unverified, legacyAgy };
-  }));
+  });
 }
 
 export async function configuredUsageHistoryScopes(settings: Settings): Promise<Map<string, string>> {

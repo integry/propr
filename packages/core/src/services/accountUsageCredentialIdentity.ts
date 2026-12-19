@@ -1,4 +1,4 @@
-import { createHash, randomUUID, scryptSync } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentConfig } from '../agents/types.js';
@@ -7,7 +7,8 @@ import { readCredentialStoreFile } from '../agents/credentials/credentialStoreWr
 import { resolveAgentTankCredentialPath } from '../config/agentConfigPaths.js';
 import { getConfigStrict, saveConfig } from '../config/configStore.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
-import { usageTokenDigest, type BundledUsageProof } from './agentTankBundledProof.js';
+import { accountUsageTokenDigest } from './accountUsageTokenDigest.js';
+import type { BundledUsageProof } from './agentTankBundledProof.js';
 import { AGENT_TANK_LOGIN_FILES } from './agentTankBundledConfig.js';
 import { CLAUDE_PROBE_SETTINGS, configuredClaudeProbeToken, pastedClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
@@ -77,7 +78,7 @@ export async function usageCredentialIdentity(agent: AgentConfig, root: string |
     if (configured) return tokenIdentity(key, 'configured', configured);
 
     const settings = dockerClaude && root ? await verifiedClaudeSettings(root) : undefined;
-    if (settings?.token) return tokenIdentity(key, 'pasted', settings.token, settings.file);
+    if (settings?.token) return tokenIdentity(key, 'pasted', settings.token, settings);
 
     const credential = AGENT_TANK_LOGIN_FILES[toAgentTankAgent(agent.type)];
     const file = credential && root && await fileRevision(path.join(root, credential));
@@ -93,17 +94,26 @@ export async function usageCredentialIdentity(agent: AgentConfig, root: string |
         ...(docker ? { proof: { kind: 'file', digest, file: credential } } : {}) };
 }
 
-async function verifiedClaudeSettings(root: string): Promise<{ file?: string; token?: string }> {
+async function verifiedClaudeSettings(root: string): Promise<{ root: string; file?: string; token?: string }> {
     const settingsPath = path.join(root, CLAUDE_PROBE_SETTINGS);
     if (!await credentialProbePathHasIdentity(settingsPath)) throw new Error('Usage credentials are not visible to ProPR');
     const file = await fileRevision(settingsPath);
-    return { file, token: file ? pastedClaudeProbeToken(root) : undefined };
+    return { root, file, token: file ? pastedClaudeProbeToken(root) : undefined };
 }
 
-async function tokenIdentity(key: string, origin: 'configured' | 'pasted', token: string, file?: string) {
+async function tokenIdentity(key: string, origin: 'configured' | 'pasted', token: string,
+    pasted?: { root: string; file?: string }) {
+    const file = pasted?.file;
     const revision = await getConfigStrict(key, '');
     if (unverifiedRevisions.has(key)) throw new Error('Current usage login is not verified');
-    const login = usageTokenDigest(scryptSync, token);
+    const login = await accountUsageTokenDigest(token);
+    // Inputs may change while this request waits behind other aliases or while
+    // the native job is running. Never publish an identity for that old login.
+    const current = pasted ? await verifiedClaudeSettings(pasted.root) : undefined;
+    if ((current && (current.file !== file || current.token !== token))
+        || revision !== await getConfigStrict(key, '') || unverifiedRevisions.has(key)) {
+        throw new Error('Current usage login is not verified');
+    }
     return { scope: JSON.stringify([revision, origin, login]), probe: JSON.stringify([revision, origin, login, file]),
         proof: { kind: origin, digest: login, file: CLAUDE_PROBE_SETTINGS } };
 }
