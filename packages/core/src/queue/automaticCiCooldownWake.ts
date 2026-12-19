@@ -35,7 +35,7 @@ function currentReportScope(report: AutomaticCiReport, route: Route): boolean {
 
 function authenticatedAutomaticComment(comment: UnprocessedComment, route: Route): boolean {
     const report = comment.automaticCiReport;
-    if (!report || comment.type !== 'issue' || comment.agentAdmissionParent
+    if (!report || comment.ciRequestOrigin === 'explicit_api' || comment.type !== 'issue' || comment.agentAdmissionParent
         || report.commentId !== comment.id || !Number.isSafeInteger(report.authorId) || report.authorId <= 0
         || !/^[a-f0-9]{64}$/.test(report.revision) || !Number.isSafeInteger(report.updatedAt) || report.updatedAt <= 0
         || (report.origin !== 'propr-app' && report.origin !== 'github-actions')) return false;

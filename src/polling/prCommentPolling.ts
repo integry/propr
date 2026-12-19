@@ -1,5 +1,5 @@
 import {
-    checkCommentIgnore, checkCommentTrigger, COMMENT_BATCH_DELAY_MS, extractLlmFromLabels, filterCommentByAuthor,
+    COMMENT_BATCH_DELAY_MS, extractLlmFromLabels,
     generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
     hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, resolveModelAlias,
     pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
@@ -10,7 +10,7 @@ import type { Redis } from 'ioredis';
 import { preparePolledOrdinaryComment, type PRComment } from './prCommentIntake.js';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
-import { createPollingGate } from './prCommentGate.js';
+import { createPollingGate, createPollingCiFilter, polledProseTrigger } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
 import { commentPollPolicy, pollRepositoryCommentChanges, type CommentPollPR } from './repositoryCommentPolling.js';
@@ -273,18 +273,14 @@ async function collectUnprocessedComments(
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
 
     const { ignoreKeywords } = config;
+    const checkCi = createPollingCiFilter(pr.labels, botUsername);
     for (const comment of commentsByTime) {
+        const ci = await checkCi(comment);
+        if (ci === 'withdrawn') continue;
         if (await interceptPolledCommand(comment, { pr, commentsByTime, commentContext, config, onDeferred })) continue;
         const commentAuthor = comment.user.login;
-        const filterResult = filterCommentByAuthor(commentAuthor, correlationId);
-        if (filterResult.shouldFilter) continue;
-
-        // Same ignore list the webhook handler applies, so a status comment is never queued from history.
-        if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) continue;
-
-        // Check trigger: PR must have a processing label OR comment must contain trigger keyword
-        const triggerResult = checkCommentTrigger(comment.body ?? '', correlationId, PR_FOLLOWUP_TRIGGER_KEYWORDS);
-        if (!(hasProcessingLabel || triggerResult.isTriggered)) continue;
+        const triggerResult = polledProseTrigger(comment, hasProcessingLabel, { correlationId, ignoreKeywords, triggerKeywords: PR_FOLLOWUP_TRIGGER_KEYWORDS });
+        if (!triggerResult) continue;
         if (await commentContext.isForeignOrigin(comment.id)) continue;
 
         const commentType = comment.pull_request_review_id ? 'review' : 'issue';
@@ -318,7 +314,7 @@ async function collectUnprocessedComments(
         const llm = extractModelFromComment(comment.body ?? '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
         if (llm) selectedLlm = llm;
         const queuedComment = await preparePolledOrdinaryComment({
-            collect: config.collectAutomaticCiReport, pr, comment, owner, repo, labelLlm, commentType,
+            ci, collect: config.collectAutomaticCiReport, pr, comment, owner, repo, labelLlm, commentType,
             explicitModels: [llm, triggerResult.extractedLlm], triggerKeywords: PR_FOLLOWUP_TRIGGER_KEYWORDS,
         });
         if (!queuedComment) continue;

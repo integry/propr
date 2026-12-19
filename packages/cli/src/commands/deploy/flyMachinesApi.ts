@@ -176,7 +176,22 @@ export class FlyMachinesApi {
 
   async setSecrets(app: string, values: Record<string, string>): Promise<void> {
     if (Object.keys(values).length === 0) return;
-    await this.request("POST", this.appPath(app, "/secrets"), { values });
+    const path = this.appPath(app, "/secrets");
+    let response: Response;
+    try {
+      // Do not redirect a credential-bearing body or surface a reflected secret in an error.
+      response = await this.fetchImpl(this.baseUrl + path, {
+        method: "POST",
+        headers: { Authorization: this.authorization, "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ values }),
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch {
+      throw new Error("Could not send app secrets to the Fly Machines API.");
+    }
+    await response.body?.cancel().catch(() => undefined);
+    if (!response.ok) throw new FlyApiError("POST", path, response.status, "");
   }
 
   async listMachines(app: string): Promise<FlyMachine[]> {

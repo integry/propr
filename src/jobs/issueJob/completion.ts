@@ -24,7 +24,7 @@ import { describePostProcessingStepFailure } from '../postProcessingStep.js';
 export function getTaskCompletionStatus(claudeResult: ClaudeCodeResponse | null, postProcessingResult: PostProcessingResult | null): string {
   // The agent reported a blocker (`on_blocker: report`): a terminal, non-retryable outcome with nothing published.
   if (postProcessingResult?.blocked && claudeResult?.success) return 'blocked';
-  if (postProcessingResult?.pr && claudeResult && resolveAgentTerminationReason(claudeResult)) {
+  if (postProcessingResult?.pr && (postProcessingResult.publicationHold || (claudeResult && resolveAgentTerminationReason(claudeResult)))) {
     return 'partial_with_pr';
   }
   if (!claudeResult?.success) {
@@ -99,6 +99,15 @@ export async function markTaskTerminalState(params: TerminalStateParams): Promis
   await markAgentTerminalState(params);
 }
 
+function terminalPublicationNotice(params: TerminalStateParams, status: string) {
+  const publicationHold = params.postProcessingResult?.publicationHold;
+  return {
+    notificationRecap: publicationHold ?? buildTerminalNotificationRecap(params, status),
+    notificationSummary: fullNotificationSummary(publicationHold ?? terminalSummary(params)),
+    ...(publicationHold ? { publicationHold } : {}),
+  };
+}
+
 async function markAgentTerminalState(params: TerminalStateParams): Promise<void> {
   const { stateManager, taskId, claudeResult, postProcessingResult, commitResult } = params;
   const status = getTaskCompletionStatus(claudeResult, postProcessingResult);
@@ -114,8 +123,7 @@ async function markAgentTerminalState(params: TerminalStateParams): Promise<void
     prNumber: postProcessingResult?.pr?.number ?? undefined,
     prUrl: postProcessingResult?.pr?.url ?? undefined,
     commitResult: commitResultData,
-    notificationRecap: buildTerminalNotificationRecap(params, status),
-    notificationSummary: fullNotificationSummary(terminalSummary(params))
+    ...terminalPublicationNotice(params, status),
   };
 
   if (status === 'claude_processing_failed') {

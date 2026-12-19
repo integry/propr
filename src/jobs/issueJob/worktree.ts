@@ -2,7 +2,8 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
+import { IssuePublicationRetryRequired } from '../issuePublicationCheckpoint.js';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, promoteIssueUpdatePublication, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
 import { resolveGithubEventIntakeMode } from '@propr/shared';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
@@ -24,13 +25,13 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
   return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
 }
 
-async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } },
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; publicationTaskId?: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
-  const { pr, branch, since, applied } = opened;
+  const { pr, branch, since, applied, publicationTaskId } = opened;
   if (!pr) {
     // No PR was opened, so nothing is owed. A failed release is harmless: the
     // sweep finds no PR on the branch and drops the drain when it lapses.
-    await releaseIssueUpdateDrain(redisClient, issueRef, branch).catch((error: Error) =>
+    await releaseIssueUpdateDrain(redisClient, issueRef, branch, { taskId: publicationTaskId }).catch((error: Error) =>
       correlatedLogger.warn({ error: error.message }, 'Could not release the retained issue update drain'));
     return;
   }
@@ -39,7 +40,7 @@ async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: numb
     // The drain was retained for this branch before the PR was opened and is
     // released only once every pending update is owed a redirection, so a
     // failure here is retried by the redirect sweep rather than abandoning the updates.
-    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied, polling: opened.polling });
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied, publicationTaskId, polling: opened.polling });
   } catch (error) {
     correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
     return;
@@ -114,10 +115,15 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Retain the final drain before a PR can be opened, so updates arriving after
   // the last checkpoint stay owed to that PR even if recording the drain later
   // fails. If this cannot be retained, no PR is opened that could lose them.
-  await retainIssueUpdateDrain(redisClient, issueRef, drain);
+  await retainIssueUpdateDrain(redisClient, issueRef, { ...drain, publicationTaskId: taskId });
   // A failed create can still be recovered by final validation. Both phases
   // must use the same checkpoint and hand it off before publishing the done label.
   const finishIssueUpdates = async (pr: number | undefined) => {
+    if (pr) {
+      try {
+        await promoteIssueUpdatePublication(redisClient, issueRef, drain.branch, { taskId, pr });
+      } catch (error) { throw new IssuePublicationRetryRequired(error); }
+    }
     // One last checkpoint for arrivals during commit, push or PR creation.
     if (pr && reconcile) {
       await pollIssueUpdates(issueRef, { ...drain.polling, since: drain.since }, {
@@ -125,10 +131,11 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
         report: reason => correlatedLogger.warn({ pr, reason }, 'Issue polling incomplete at publication'),
       }).catch(() => correlatedLogger.warn({ pr }, 'Could not poll at publication; retrying on the PR polling pass'));
     }
-    await routeRemainingIssueUpdates(issueRef, { ...drain, pr }, correlatedLogger);
+    await routeRemainingIssueUpdates(issueRef, { ...drain, pr, publicationTaskId: taskId }, correlatedLogger);
   };
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    issueUpdateCount, finishIssueUpdates, onBranchPushed: rememberPublishedBranch, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+    issueUpdateCount, finishIssueUpdates, onBranchPushed: rememberPublishedBranch,
+    retainIssuePublication: saved => job.updateData({ ...job.data, issuePublication: saved }), reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
 
@@ -141,7 +148,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
 
   await job.updateProgress(95);
 
-  return { worktreeInfo, claudeResult, postProcessingResult, commitResult, finishIssueUpdates };
+  return { worktreeInfo, claudeResult, postProcessingResult, commitResult, finishIssueUpdates, issuePublication: postProcessResult.issuePublication };
 }
 
 async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments' | 'issueUpdatePrompt'>, context: JobContext, timestamp: number) {

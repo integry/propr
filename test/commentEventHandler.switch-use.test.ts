@@ -130,6 +130,7 @@ await mock.module('../packages/core/src/config/configManager.js', {
         loadFollowupIgnoreKeywords: mock.fn(async () => []),
         loadMonitoredRepos: mock.fn(async () => []),
         loadAiPrimaryTag: mock.fn(async () => 'AI'),
+        loadPrLabel: mock.fn(async () => 'propr'),
         loadPrimaryProcessingLabels: mock.fn(async () => ['AI']),
         hasValidTriggerLabel: mock.fn(async (labels: Array<{ name: string } | string>) => (labels ?? []).some(l => (typeof l === 'string' ? l : l.name) === 'AI')),
         loadSettings: mock.fn(async () => ({})),
@@ -394,7 +395,7 @@ describe('commentEventHandler — guarded automatic CI intake', () => {
         mockFilterCommentByAuthor.mock.mockImplementation(() => ({ shouldFilter: true }));
         mockCheckCommentTrigger.mock.mockImplementation(() => ({ isTriggered: false }));
         mockOctokit.request.mock.mockImplementation(async () => ({
-            data: { head: { ref: 'feature-branch' }, labels: [{ name: 'llm-sonnet' }, { name: 'level-high' }] },
+            data: { head: { ref: 'feature-branch' }, labels: [{ name: 'propr' }, { name: 'llm-sonnet' }, { name: 'level-high' }] },
         }));
     });
 

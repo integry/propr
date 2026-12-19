@@ -1,11 +1,12 @@
 import {
-    classifyAutomaticCiReport, getSystemBotUsernames, parentScopeFromIssueBody, parseSlashCommand,
+    parentScopeFromIssueBody,
     type AutomaticCiReport, type CollectAutomaticCiReport, type UnprocessedComment,
 } from '@propr/core';
 import { parseReasoningLevelFromLabels } from '@propr/shared';
 
 type PrRoute = { number: number; head: { ref: string }; labels: Array<{ name: string }> };
 type AcceptedComment = {
+    ci?: { stripCiFailureFollowupMarker: (body: string) => string };
     collect?: CollectAutomaticCiReport;
     pr: PrRoute;
     comment: PRComment;
@@ -34,11 +35,13 @@ export interface PRComment {
 export async function preparePolledOrdinaryComment(input: AcceptedComment): Promise<UnprocessedComment | undefined> {
     const { pr, comment, owner, repo, commentType, explicitModels, triggerKeywords } = input;
     const admission = commentAdmissionProof(comment, { owner, repo }, pr.number);
-    const automatic = await considerPolledAutomaticCiFollowup(input, admission.agentAdmissionParent, explicitModels.some(Boolean));
+    const automatic = input.ci ? await considerPolledAutomaticCiFollowup(input, admission.agentAdmissionParent, explicitModels.some(Boolean)) : {};
     if (automatic.collected) return;
+    const enhanced = buildEnhancedCommentBody(comment, triggerKeywords);
     return {
         id: comment.id,
-        body: buildEnhancedCommentBody(comment, triggerKeywords),
+        body: input.ci ? input.ci.stripCiFailureFollowupMarker(enhanced) : enhanced,
+        ...(input.ci ? { ciRequestOrigin: 'automatic' as const } : {}),
         ...(automatic.evidence ? { automaticCiReport: automatic.evidence } : admission),
         author: comment.user.login,
         type: commentType,
@@ -60,6 +63,7 @@ function commentAdmissionProof(comment: PRComment, context: { owner: string; rep
 async function considerPolledAutomaticCiFollowup(params: AcceptedComment, parent: string | undefined, explicitModel: boolean): Promise<{ evidence?: AutomaticCiReport; collected?: true }> {
     const { collect, pr, comment, owner, repo, labelLlm, commentType } = params;
     if (!collect || parent || commentType !== 'issue') return {};
+    const { classifyAutomaticCiReport, getSystemBotUsernames, parseSlashCommand } = await import('@propr/core');
     const evidence = classifyAutomaticCiReport({ owner, repo, prNumber: pr.number }, comment, {
         eventType: 'issue_comment', hasExplicitCommand: Boolean(parseSlashCommand(comment.body ?? '')), hasExplicitModel: explicitModel,
     }, getSystemBotUsernames());

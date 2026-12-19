@@ -60,7 +60,7 @@ export function createAutomaticCiVerifier(github: AutomaticCiEvidenceClient, exp
             status: 'current', headSha: head.headSha,
             comment: {
                 id: evidence.commentId, author: live.author,
-                type: 'issue', body: live.body, automaticCiReport: live.evidence, automaticCiExact: true,
+                type: 'issue', ciRequestOrigin: 'automatic', body: live.body, automaticCiReport: live.evidence, automaticCiExact: true,
                 ...(isOverlay ? { automaticCiOverlay: true as const } : {}),
             },
         };

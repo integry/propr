@@ -39,3 +39,23 @@ export async function startIssueProcessing(
   }
   return stopped;
 }
+
+
+// A provider-quota retry still runs the agent; publication-only retries bypass this path.
+export async function restoreIssueRateLimitLabels(
+  context: JobContext, currentLabels: string[], octokit: Awaited<ReturnType<typeof getAuthenticatedClient>>, retry?: boolean,
+): Promise<string[]> {
+  if (!retry) return currentLabels;
+  const { jobId, issueRef, correlatedLogger, AI_WAITING_TAG, AI_PROCESSING_TAG } = context;
+  correlatedLogger.info({ jobId, issueNumber: issueRef.number }, 'Resuming from rate limit retry - swapping labels');
+  const target = { octokit, owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number, logger: correlatedLogger };
+  try {
+    const { safeAddLabel, safeRemoveLabel } = await import('@propr/core');
+    await safeRemoveLabel(target, AI_WAITING_TAG);
+    await safeAddLabel(target, AI_PROCESSING_TAG);
+    return [...currentLabels.filter(label => label !== AI_WAITING_TAG), AI_PROCESSING_TAG];
+  } catch (labelError) {
+    correlatedLogger.warn({ error: (labelError as Error).message }, 'Failed to swap labels on rate limit retry');
+    return currentLabels;
+  }
+}

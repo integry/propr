@@ -90,6 +90,7 @@ test('accepts a strictly newer canonical same-head grouped amendment only with e
     const latest = fixture({ comment: newer });
     const refreshed = await createAutomaticCiVerifier(latest.client, head).verifyOverlay(scope, row);
     if (refreshed.status !== 'current') throw new Error(`Expected verified grouped revision, got ${refreshed.status}`);
+    assert.equal(refreshed.comment.ciRequestOrigin, 'automatic');
     assert.equal(refreshed.comment.body, amendedBody);
     assert.equal(refreshed.comment.automaticCiReport?.updatedAt, Date.parse(amendedAt));
     assert.notEqual(refreshed.comment.automaticCiReport?.revision, evidence.revision);

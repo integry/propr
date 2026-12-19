@@ -44,7 +44,7 @@ export { formatSubscriptionUsage } from './utils/github/formatSubscriptionUsage.
 export type { SubscriptionUsageRecord, SubscriptionUsageMetrics } from './utils/github/formatSubscriptionUsage.js';
 
 export { getGitHubInstallationToken, getAuthenticatedOctokit, validateGithubIntakePrerequisites } from './auth/githubAuth.js';
-export { getGitHubPollingRetryAt, withGitHubCaller, readGitHubRateBudgets, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW, type GitHubRateBudget } from './auth/githubRateLimit.js';
+export { GitHubRateLimitError, getGitHubPollingRetryAt, withGitHubCaller, readGitHubRateBudgets, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW, type GitHubRateBudget } from './auth/githubRateLimit.js';
 export type { PaginatedOctokitInstance } from './auth/githubAuth.js';
 export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, signAgentRunGrantRequest } from './auth/systemTaskAuth.js';
 
@@ -164,6 +164,7 @@ export { currentDispatchProcessIdentity } from './queue/issueDispatchProcessProo
 export { recoverInterruptedIssueDispatch, INTERRUPTED_ISSUE_TASK, type RecoveredIssueTaskEvidence } from './queue/issueDispatchRestart.js';
 export { installIssueDispatchPublication, kickIssueDispatchPublication } from './queue/issueDispatchPublication.js';
 export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
+export type { IssuePublicationCheckpoint } from './queue/taskQueue.types.js';
 export { githubDispatchIdentity, reserveIssueIngress } from './services/issueDispatchIngress.js';
 export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
 export { reconcileIssueDispatchEffects } from './services/issueDispatchRecovery.js';
@@ -967,7 +968,7 @@ export { checkPlannerTextSources } from './services/planning/plannerTextSources.
 export { PlannerTextSourceError } from './services/planning/planningErrors.js';
 
 export { pollIssueUpdates, pollPublishedIssueUpdates, type PollIssueBoundary } from './webhook/pollIssueUpdates.js';
-export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthorizedIssueUpdateComment, type IssueUpdateOrder, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, postIssueUpdateNotice, issueUpdateNoticeMarker, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';
+export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthorizedIssueUpdateComment, type IssueUpdateOrder, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, postIssueUpdateNotice, issueUpdateNoticeMarker, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, promoteIssueUpdatePublication, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';

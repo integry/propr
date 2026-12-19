@@ -1,3 +1,4 @@
+import { setupCiPrOwnership, readLabeledCiPr } from './fixtures/ciPrOwnership.js';
 import { after, describe, test, mock } from 'node:test';
 import assert from 'node:assert';
 import { closeConnection } from '../packages/core/src/db/connection.js';
@@ -106,12 +107,14 @@ function createRedis() {
 
 function dependencies(octokit: ReturnType<typeof fakeGitHub>['octokit'], redisClient = createRedis()) {
     return {
-        isEnabled: async () => true,
+        readCurrentPr: readLabeledCiPr, isEnabled: async () => true,
         getOctokit: async () => octokit,
         redisClient: redisClient as never,
         loadProprCancelledRuns: async () => [],
     };
 }
+
+setupCiPrOwnership();
 
 describe('one CI-failure comment per head commit', () => {
     test('a second failing check of the same head edits the first comment instead of posting', async () => {

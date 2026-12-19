@@ -76,10 +76,11 @@ test('disabled and mixed/unbound reports preserve the ordinary retry and expose 
     jobs.clear(); scores.clear(); order.length = 0;
     process.env[featureFlag] = '1';
     assert.equal((await schedule([report, { id: 129, type: 'issue', body: 'Other follow-up', author: 'member' }])).register, undefined);
+    assert.equal((await schedule([{ ...report, ciRequestOrigin: 'explicit_api' }])).register, undefined);
     assert.equal((await schedule([report], { commandMode: 'fix' })).register, undefined);
     assert.equal((await schedule([report], { branchName: 'different' , pullRequestNumber: 24 })).register, undefined);
     assert.equal((await schedule([report], { claimedPendingComments: [{ id: 130, type: 'issue', body: 'Separate held work', author: 'member' }] })).register, undefined);
-    assert.deepEqual(order, ['ordinary', 'ordinary', 'ordinary', 'ordinary']);
+    assert.deepEqual(order, ['ordinary', 'ordinary', 'ordinary', 'ordinary', 'ordinary']);
     assert.equal(publications.length, 0);
 });
 

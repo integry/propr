@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { FLY_SETUP_DOCS } from '@propr/shared';
 import { getInstanceSprites, removeInstanceSprites, updateSpriteVersion, updateSpriteCapacity, type InstanceSprites, type SpriteCapacity } from '../../api/instanceSpritesApi';
 import { AgentConfirmDialog } from '../../components/Agents/AgentConfirmDialog';
 import { useCurrentUser } from '../../contexts/AuthContext';
@@ -31,7 +32,15 @@ export default function InstanceSpritesSection() {
 
 function SpritesDetails({ sprites }: { sprites: InstanceSprites }) {
   if (!sprites.configured) {
-    return <p className="text-slate-600">No Sprites token is set on this instance (<code>SPRITES_TOKEN</code>), so there are no Sprites to list. If an earlier token created Sprites, delete those named <code>propr-&lt;marker&gt;-*</code> in the Sprites dashboard.</p>;
+    return (
+      <div className="space-y-2 text-slate-600">
+        <p>No Sprites token is set on this instance, so there are no Sprites to list.</p>
+        <p>On Fly, set <code>SPRITES_TOKEN</code> as an app secret, then rerun <code>propr deploy fly</code> with the original options. Fly can list a new secret before the app container receives it. An image-only update or a restart is not enough.</p>
+        <p>On other hosts, set <code>SPRITES_TOKEN</code> in the ProPR app and worker environment, then restart those processes. You can also use <code>PROPR_SPRITES_TOKEN</code>.</p>
+        <p><a className="font-medium text-teal-700 underline" href={FLY_SETUP_DOCS + '#add-secrets-after-deployment'}>Fly runtime token setup</a></p>
+        <p>If an earlier token created Sprites, delete those named <code>propr-&lt;marker&gt;-*</code> in the Sprites dashboard.</p>
+      </div>
+    );
   }
   return (
     <>

@@ -19,7 +19,7 @@ import {
 } from './prCommentJobHelpers.js';
 import { localizeContentImages } from './issueJobHelpers.js';
 import { hasUnverifiedPRCommentAttempt, assertVerifiedPRCommentAttempt } from './prCommentLaunchEvidence.js';
-import { pullRequestJobAllowed } from './prCommentLabelGate.js';
+import { eligibleCiComments, omitWithdrawnCiReports, pullRequestJobAllowed } from './prCommentLabelGate.js';
 import { isUnresolvedPRCommentModel, rethrowPRCommentModelAdmissionError } from './prCommentModelAdmissionError.js';
 import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
@@ -87,6 +87,7 @@ interface ValidationResult {
     reason?: string;
     prData?: PRData;
     validatedComments?: UnprocessedComment[];
+    withdrawnCiIds?: ReadonlySet<number>;
     unprocessedComments?: UnprocessedComment[];
     llm?: string | null;
     prCommentsForValidation?: PRComment[];
@@ -236,14 +237,16 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     const allCommentsForValidation = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     // Separate issue comments for unprocessed detection (issue comments are first in the array from fetchAllComments)
     const prCommentsForValidation = allCommentsForValidation.filter(c => !('diff_hunk' in c));
-    const validatedComments = await validateAndFilterComments(candidates, allCommentsForValidation, pullRequestNumber, correlatedLogger);
-    if (validatedComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
+    const existingComments = await validateAndFilterComments(candidates, allCommentsForValidation, pullRequestNumber, correlatedLogger);
+    if (existingComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
+    const { eligible: validatedComments, withdrawnIds: withdrawnCiIds } = await eligibleCiComments(existingComments, prData.data.labels, prCommentsForValidation, botUsername);
+    if (!validatedComments.length) return { skip: true, reason: 'missing_required_label' };
     // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
     if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
     const llm = resolveRunModel(context, prData.data.labels, unprocessedComments);
-    return { skip: false, prData, validatedComments, unprocessedComments, llm, prCommentsForValidation };
+    return { skip: false, prData, validatedComments, withdrawnCiIds, unprocessedComments, llm, prCommentsForValidation };
 }
 
 /**
@@ -364,7 +367,7 @@ async function executeProcessing(params: AutomaticCiExecuteParams, executionSign
     const policy = await resolveAttemptRepositoryWorkflow(job.data, baseBranch, () => prepareRepositoryWorkflow({ octokit, repoOwner, repoName, baseBranch, correlationId }));
     const taskUrl = `${getWebUiUrl()}/tasks/${encodeURIComponent(taskId)}`;
     // A fix request with nothing selected ends before admission, so it never holds repository capacity.
-    const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
+    const allComments = omitWithdrawnCiReports(await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber), validation.withdrawnCiIds);
     const { isFixMode, fixSelection, resolution, selectedReviewComments, reviewCommentsSection } = await prepareFixReviewFeedback({
         job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient, proprLogin: getBotUsername(),
     });
