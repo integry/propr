@@ -41,7 +41,7 @@ const defaults = {
 
 test('marked work must still match the exact job, route, and ordinary automatic command lane', () => {
     const { queued } = make('primary');
-    for (const patch of [{ llm: 'changed-route' }, { branchName: 'wrong-branch' }, { commandMode: 'fix' },
+    for (const patch of [{ llm: 'changed-route' }, { reasoningLevel: 'high' }, { branchName: 'wrong-branch' }, { commandMode: 'fix' },
         { llmOverride: 'manual' }, { requestedModels: ['manual'] }, { commandCommentId: 2 }, { agentAdmissionParent: 'parent' }] as const) {
         const candidate = { ...queued, data: { ...queued.data, ...patch,
             ...('requestedModels' in patch ? { requestedModels: ['manual'] } : {}) } } as typeof queued;

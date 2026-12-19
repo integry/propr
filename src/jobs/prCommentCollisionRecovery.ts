@@ -14,6 +14,7 @@ import {
     type UnprocessedComment,
     type WorkerStateManager,
 } from '@propr/core';
+import { automaticCiBatchHandle } from './prAutomaticCiBatch.js';
 import { restorePendingComments } from './prPendingComments.js';
 import { keepOwnCommandComment } from './prCommentCommandOwnership.js';
 
@@ -150,6 +151,12 @@ export async function schedulePRCommentRecovery(
     params: ScheduleRecoveryParams,
 ): Promise<string | undefined> {
     const { job, taskId, redisClient, pickedUpComments, delay, reason, correlatedLogger } = params;
+    if (automaticCiBatchHandle(job, '', '')) {
+        // A replacement loses the exact collector identity and could run an
+        // original CI input twice. A real worker delays in place; otherwise
+        // fail the attempt before restoring comments or adding another job.
+        throw new Error('Automatic CI recovery requires the original active queue delivery');
+    }
     // The replacement carries its own command comment; only the rest returns to the shared list.
     const own = keepOwnCommandComment(job.data, pickedUpComments);
     await restorePendingComments(own.restore, {

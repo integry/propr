@@ -135,6 +135,8 @@ describe('automatic CI report provenance', () => {
             url.replace('github.com', 'github.com:443'), url.replace('github.com', 'GITHUB.com'),
         ]) assert.equal(evidence({ ...actions, body: buildBody.replace(url, replacement) }), undefined, replacement);
         assert.equal(evidence({ ...actions, body: buildBody + '\nmore' }), undefined);
+        assert.equal(evidence({ ...actions, body: buildBody.replace('setup, tests, CLI packaging, linting, or build checks.', 'something else.') }), undefined);
+        assert.equal(evidence({ ...actions, body: buildBody.split('**[View Workflow]')[0] }), undefined);
         assert.equal(evidence({ ...actions, body: suiteBody.replace(url + '#artifacts', runUrl('892') + '#artifacts') }), undefined);
         assert.equal(evidence({ ...actions, body: buildBody.replace('### Checks Failed', '### Checks Passed') }), undefined);
     });

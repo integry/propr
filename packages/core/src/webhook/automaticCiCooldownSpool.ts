@@ -111,6 +111,48 @@ local executor = redis.call('HGET', key, 'sealedBy')
 local sealed = executor ~= false
 local terminal = redis.call('HEXISTS', key, 'terminal') == 1
 
+-- Only the actual BullMQ attempt may finish a primary outside the PR lease
+-- (including preflight and lock contention). Never alter an already elected
+-- winner. Move only accepted siblings; existing exact receipts stay intact.
+local function closeCollection(winner, retire, excluded)
+    redis.call('HSET', key, 'sealedBy', winner)
+    if retire then redis.call('HSET', key, 'terminal', '1') end
+    for _, field in ipairs(redis.call('HKEYS', key)) do
+        if string.sub(field, 1, 2) == 'p:' then
+            local id = string.sub(field, 3)
+            if not retire and not excluded[id] then
+                redis.call('HSET', key, 'h:' .. id, redis.call('HGET', key, field))
+            end
+            redis.call('HDEL', key, field)
+        end
+    end
+    redis.call('HDEL', key, 'owner', 'token', 'until')
+end
+
+local function settleExecutor()
+    redis.call('HSET', key, 'terminal', '1')
+    for _, field in ipairs(redis.call('HKEYS', key)) do
+        if string.sub(field, 1, 2) == 'h:' then redis.call('HDEL', key, field) end
+    end
+end
+
+if op == 'finish-delivery' then
+    local isPrimary = ARGV[2] == primary and ARGV[4] == fallback
+    local isFallback = ARGV[2] == fallback and ARGV[4] == primary
+    if not isPrimary and not isFallback then return {'wrong-owner'} end
+    if redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
+    if sealed then
+        if executor == ARGV[2] and ARGV[5] == 'withdraw' and not terminal then settleExecutor() end
+        return {'duplicate'}
+    end
+    if not isPrimary then return {'duplicate'} end
+    local excluded = {}
+    for i = 6, #ARGV do excluded[ARGV[i]] = true end
+    local retire = ARGV[5] ~= 'handoff'
+    closeCollection(retire and primary or fallback, retire, excluded)
+    return {retire and 'terminal' or 'sealed'}
+end
+
 if op == 'append' or op == 'withdraw' then
     if op == 'append' and KEYS[2] then
         if redis.call('GET', KEYS[2]) ~= ARGV[6]
@@ -173,10 +215,7 @@ if op == 'read' or op == 'settle' or op == 'defer' then
     if ARGV[2] ~= executor then return {'wrong-owner'} end
     if terminal then return {'terminal'} end
     if op == 'settle' then
-        redis.call('HSET', key, 'terminal', '1')
-        for _, field in ipairs(redis.call('HKEYS', key)) do
-            if string.sub(field, 1, 2) == 'h:' then redis.call('HDEL', key, field) end
-        end
+        settleExecutor()
         return {'terminal'}
     end
     if op == 'defer' then
@@ -213,11 +252,7 @@ end
 if op == 'claim' and job == fallback and ARGV[5] == 'primary-stopped' then
     -- The trusted worker verified the exact original task's durable Stop.
     -- Preserve the generation receipt, but neither owner may run its reports.
-    redis.call('HSET', key, 'sealedBy', primary, 'terminal', '1')
-    for _, field in ipairs(redis.call('HKEYS', key)) do
-        if string.sub(field, 1, 2) == 'p:' then redis.call('HDEL', key, field) end
-    end
-    redis.call('HDEL', key, 'owner', 'token', 'until')
+    closeCollection(primary, true, {})
     return {'terminal', primary}
 end
 if now < wake then return {'not-ready'} end
@@ -248,14 +283,7 @@ end
 if ARGV[5] ~= version then return {'changed'} end
 -- This is durable transfer, not a side-effect receipt. The exact winner
 -- is recorded before removing the old collection and never changes.
-redis.call('HSET', key, 'sealedBy', job)
-for _, field in ipairs(redis.call('HKEYS', key)) do
-    if string.sub(field, 1, 2) == 'p:' then
-        redis.call('HSET', key, 'h:' .. string.sub(field, 3), redis.call('HGET', key, field))
-        redis.call('HDEL', key, field)
-    end
-end
-redis.call('HDEL', key, 'owner', 'token', 'until')
+closeCollection(job, false, {})
 return {'sealed', job}
 `;
 
@@ -286,7 +314,7 @@ export type AutomaticCiSpoolLease = { jobId: string; lockKey: string; lockToken:
 export class AutomaticCiCooldownSpool {
     constructor(private readonly redis: Pick<Redis, 'eval'>, private readonly keyPrefix = 'pr-auto-ci-cooldown:v1:') {}
 
-    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | undefined, ...args: Array<string | number>): Promise<string[]> {
+    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | { queueQualifiedName: string; jobId: string; lockToken: string } | undefined, ...args: Array<string | number>): Promise<string[]> {
         identity(scope.repoOwner, 'repository owner');
         identity(scope.repoName, 'repository name');
         identity(scope.generation, 'collector generation');
@@ -306,6 +334,11 @@ export class AutomaticCiCooldownSpool {
 
         jobIdentity(lease.jobId);
         if (!lease.lockToken || Buffer.byteLength(lease.lockToken, 'utf8') > 512) throw new RangeError('Invalid PR lock token');
+        if ('queueQualifiedName' in lease) {
+            if (operation !== 'finish-delivery' || !lease.queueQualifiedName) throw new RangeError('Invalid queue delivery');
+            return await this.redis.eval(SPOOL_SCRIPT, 2, storageKey, `${lease.queueQualifiedName}:${lease.jobId}:lock`,
+                operation, lease.jobId, lease.lockToken, ...args) as string[];
+        }
         // A continuation may share its source's PR lock. This does not change
         // the actual PR/branch/route used to derive the spool key above.
         const prefix = `lock:pr:${owner}:${repo}:`;
@@ -380,6 +413,15 @@ export class AutomaticCiCooldownSpool {
         if (!Number.isSafeInteger(claim.version) || claim.version < 0) throw new RangeError('Invalid claim version');
         const result = await this.call(scope, 'seal', lease, claim.fence, claim.version);
         return { status: result[0] as MutationStatus };
+    }
+
+    /** Non-executing disposition before queue acknowledgement, even if neither job ever gets the PR lease. */
+    async finishQueueDelivery(scope: AutomaticCiSpoolScope, delivery: { queueQualifiedName: string; jobId: string; lockToken: string },
+        { peerJobId, disposition, excluded }: { peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff'; excluded: number[] }): Promise<void> {
+        jobIdentity(peerJobId);
+        for (const id of excluded) positiveInteger(id, 'excluded comment');
+        const [status] = await this.call(scope, 'finish-delivery', delivery, peerJobId, disposition, ...excluded);
+        if (!['missing', 'duplicate', 'terminal', 'sealed'].includes(status)) throw new Error(`Could not finish automatic CI primary: ${status}`);
     }
 
     /** Durably retains the sealed overlay before delaying this same active queue job. */

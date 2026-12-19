@@ -1,3 +1,4 @@
+import { supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
 import { createHash } from 'node:crypto';
 import type { Job } from 'bullmq';
 import type { Redis } from 'ioredis';
@@ -5,11 +6,10 @@ import * as core from '@propr/core';
 import type { AutomaticCiCooldownJob, AutomaticCiEvidenceClient, AutomaticCiSpoolScope, CommentJobData, UnprocessedComment, WorkerStateManager } from '@propr/core';
 import type { AutomaticCiHeadPin, AutomaticCiWakeProof } from '../../packages/core/src/queue/automaticCiCooldownWake.js';
 import type { AutomaticCiSpoolSchedule } from '../../packages/core/src/webhook/automaticCiCooldownSpool.js';
-import { compatibleAutomaticCiRoute } from '../../packages/core/src/webhook/automaticCiCooldownPolicy.js';
+import { compatibleAutomaticCiRoute, MAX_AUTOMATIC_CI_COOLDOWN_MS } from '../../packages/core/src/webhook/automaticCiCooldownPolicy.js';
 
 const FALLBACK_DELAY_MS = 30_000;
 const MIN_COOLDOWN_MS = 60_000;
-const MAX_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
 const MAX_ORIGINAL_CI_PROOFS = 8;
 const HEAD_READ_TIMEOUT_MS = 5_000;
 
@@ -46,10 +46,6 @@ function emptyFallback(data: CommentJobData, marker: AutomaticCiCooldownJob): Co
         comments: [], automaticCiCooldown: marker };
 }
 
-function isOverlayRedis(client: object): client is Pick<Redis, 'eval' | 'get'> {
-    return 'eval' in client && typeof client.eval === 'function' && 'get' in client && typeof client.get === 'function';
-}
-
 function registration(scope: AutomaticCiSpoolScope, marker: PinnedMarker, publish: PublishOverlay): Registration {
     // Capture only trusted coordinates. Re-read the authoritative delayed-set scores after the
     // normal retry checkpoint and Stop check, not when BullMQ first returns from add().
@@ -59,7 +55,7 @@ function registration(scope: AutomaticCiSpoolScope, marker: PinnedMarker, publis
             const observed = await core.readAutomaticCiCooldownSchedule(queue, scope, marker);
             if (!observed) return false;
             const redis = await queue.client;
-            if (!isOverlayRedis(redis)) return false;
+            if (!supportsCooldownSpool(redis)) return false;
             return await publish(redis, new core.AutomaticCiCooldownSpool(redis), scope, observed.schedule, observed.proof, marker.expectedHeadSha);
         } catch { return false; }
     };
@@ -69,7 +65,7 @@ function registration(scope: AutomaticCiSpoolScope, marker: PinnedMarker, publis
 export async function prepareAutomaticCiRetry(job: Job<CommentJobData>, data: CommentJobData, primaryJobId: string,
     { delay, proveHead }: { delay: number; proveHead: ProveAutomaticCiHead }): Promise<{ marker: PinnedMarker; register: Registration } | undefined> {
     if (!automaticCiCooldownSchedulingEnabled() || !Number.isSafeInteger(delay)
-        || delay < MIN_COOLDOWN_MS || delay + FALLBACK_DELAY_MS >= MAX_COOLDOWN_MS) return;
+        || delay < MIN_COOLDOWN_MS || delay + FALLBACK_DELAY_MS >= MAX_AUTOMATIC_CI_COOLDOWN_MS) return;
     try {
         const scope = overlayScope(job, data, primaryJobId);
         const publish = overlayPublisher();

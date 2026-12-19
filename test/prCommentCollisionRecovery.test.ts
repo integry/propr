@@ -371,6 +371,22 @@ describe('PR comment lock contention', () => {
         async expire() { return 1; },
     });
 
+    test('a staged primary retains its exact job and never creates an ordinary replacement without a token', async () => {
+        queueAdd.mock.resetCalls();
+        const job = waitingJob({ branchName: 'ci', comments: [], automaticCiCooldown: {
+            role: 'primary', generation: 'gen', primaryJobId: 'waiting-task', fallbackJobId: 'fallback',
+            expectedHeadSha: 'a'.repeat(40), route: { branchName: 'ci' },
+        } });
+        const params = { job: job as never, taskId: job.id, stateManager: { getTaskState: async () => null } as never,
+            redisClient: restoringRedis([]) as never, pickedUpComments: [], correlatedLogger: { info: mock.fn() } as never };
+        await assert.rejects(handlePRCommentLockContention(params), DelayedError);
+        assert.equal(job.moveToDelayed.mock.callCount(), 1);
+        assert.equal((job.data as Partial<CommentJobData>).automaticCiCooldown?.primaryJobId, job.id);
+        await assert.rejects(handlePRCommentLockContention({ ...params, job: { ...job, token: undefined } as never }),
+            /requires the original active queue delivery/);
+        assert.equal(queueAdd.mock.callCount(), 0);
+    });
+
     test('backs off from 10 seconds to a 2 minute ceiling', () => {
         assert.deepStrictEqual([0, 1, 2, 3, 4, 5, 20].map(prLockWaitDelay), [10_000, 20_000, 40_000, 80_000, 120_000, 120_000, 120_000]);
     });

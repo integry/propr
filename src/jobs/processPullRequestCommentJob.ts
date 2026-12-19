@@ -812,7 +812,7 @@ async function processLockedPRCommentJob(
             if (recovered) {
                 if (state.unprocessedComments.some(comment => comment.automaticCiExact || comment.automaticCiOverlay)
                     && ['complete', 'partial'].includes(recovered.status)) await settleBatch();
-                return recovered;
+                return batch ? { ...recovered, automaticCiRecoveredPublication: true } : recovered;
             }
             ordinaryComments = context.commentsToProcess;
             assertVerifiedPRCommentAttempt(unverifiedPriorAttempt, commentsToProcess);

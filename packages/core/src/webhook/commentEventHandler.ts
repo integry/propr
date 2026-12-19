@@ -36,6 +36,7 @@ import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendi
 import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
 import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 import { classifyAutomaticCiReport, type AutomaticCiReport } from './automaticCiFollowupEvidence.js';
+import { isAutomaticCiPrimaryDelivery } from '../queue/automaticCiCooldownWake.js';
 import type { CollectAutomaticCiReport } from './automaticCiCooldownIngress.js';
 
 export interface UltrafixDeps {
@@ -235,6 +236,13 @@ async function withdrawCommentWork(
         correlatedLogger.info({ jobId: job.id, pullRequestNumber: prNumber, commentId, reason }, 'Withdrawing queued PR comment work');
         const taskId = job.id ?? `${owner}-${repo}-${prNumber}`;
         await redisClient.set(`worker:abort:${taskId}`, JSON.stringify({ timestamp: new Date().toISOString(), reason, commentId }), 'EX', 3600);
+        if (isAutomaticCiPrimaryDelivery(job)) {
+            // Keep the delayed wake. Preflight sees this abort; after it
+            // expires, execution still re-verifies every original revision.
+            // A live writer must finish its withdrawal before an edit is admitted.
+            if (await job.getState() === 'active') throw new Error('Automatic CI primary is processing a source withdrawal');
+            return;
+        }
         // If a worker locked the job, leave the abort signal and fail the
         // delivery so the removal can be retried.
         await job.remove();

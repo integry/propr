@@ -59,6 +59,16 @@ function matchingJob(job: WakeJob | undefined, id: string, { scope, ids, role, e
     return role === 'primary' ? onlyAutomaticCiRetryComments(data, data.comments) : ordinaryCommentRequest(data) && data.comments.length === 0;
 }
 
+/** Source withdrawal must not remove the only primary delivery before it
+ * settles its generation. Arbitrary ordinary/manual jobs do not get this exception. */
+export function isAutomaticCiPrimaryDelivery(job: { id?: string; name: string; data: CommentJobData }): boolean {
+    const marker = job.data.automaticCiCooldown;
+    if (marker?.role !== 'primary' || !marker.route?.branchName || marker.primaryJobId === marker.fallbackJobId || !marker.expectedHeadSha
+        || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(marker.expectedHeadSha)) return false;
+    return matchingJob(job, marker.primaryJobId, { scope: { ...job.data, branchName: marker.route.branchName, generation: marker.generation },
+        ids: marker, role: 'primary', expectedHeadSha: marker.expectedHeadSha });
+}
+
 async function delayedJob(queue: AutomaticCiWakeQueue, check: WakeCheck, now: number) {
     const { ids, role, expectedHeadSha } = check;
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedHeadSha)) return;

@@ -1,9 +1,5 @@
 import type { CollectAutomaticCiReport, AutomaticCiEvidenceClient } from '@propr/core';
-import type { Redis } from 'ioredis';
-
-function supportsCooldownSpool(client: object): client is Pick<Redis, 'eval' | 'get'> {
-    return 'eval' in client && typeof client.eval === 'function' && 'get' in client && typeof client.get === 'function';
-}
+import { supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
 
 /** Use the same Redis connection and delayed set as the BullMQ writer and spool. */
 export function createDaemonAutomaticCiIngress(): CollectAutomaticCiReport | undefined {

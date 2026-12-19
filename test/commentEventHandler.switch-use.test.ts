@@ -1613,6 +1613,28 @@ describe('commentEventHandler — comment revision cancellation', () => {
         assert.equal(reprocess.mock.callCount(), 0);
     });
 
+    test('deleting an automatic source preserves its exact delayed primary, but still signals active workers', async () => {
+        const remove = mock.fn(async () => {});
+        const data = { pullRequestNumber: 42, repoOwner: 'testowner', repoName: 'testrepo', branchName: 'ci', llm: 'fixture',
+            automaticCiCooldown: { primaryJobId: 'original', fallbackJobId: 'later', role: 'primary', generation: 'gen',
+                expectedHeadSha: 'a'.repeat(40), route: { branchName: 'ci', llm: 'fixture' } },
+            comments: [{ id: 123, type: 'issue', author: 'app[bot]', body: 'fixture', automaticCiReport: { commentId: 123,
+                authorId: 12, revision: 'b'.repeat(64), updatedAt: 123, origin: 'propr-app',
+                scope: { owner: 'testowner', repo: 'testrepo', prNumber: 42 } } }] };
+        const job = { id: 'original', name: 'processPullRequestComment', data, remove, getState: async () => 'delayed' };
+        const event = createPRCommentEvent('old report');
+        event.comment.id = 123;
+        const config = createTestConfig();
+        mockDelayedJobs = [job];
+        await handleCommentDeleted(event, 'issue_comment', 'corr', config);
+        assert.equal(remove.mock.callCount(), 0);
+        assert.equal(JSON.parse((await config.redisClient.get('worker:abort:original'))!).commentId, 123);
+        mockDelayedJobs = [];
+        mockActiveJobs = [{ ...job, getState: async () => 'active' }];
+        await assert.rejects(handleCommentDeleted(event, 'issue_comment', 'corr', config), /processing a source withdrawal/);
+        assert.equal(remove.mock.callCount(), 0);
+    });
+
     test('deleting an active revision-based manual job uses its exact worker abort key', async () => {
         const remove = mock.fn(async () => {});
         mockActiveJobs = [{

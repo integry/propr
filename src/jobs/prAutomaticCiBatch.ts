@@ -1,7 +1,8 @@
+import { supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
 import { DelayedError, type Job } from 'bullmq';
 import type {
     AutomaticCiCooldownJob, AutomaticCiCooldownSpool, AutomaticCiSpoolComment, AutomaticCiSpoolLease,
-    AutomaticCiSpoolScope, CommentJobData, UnprocessedComment,
+    AutomaticCiSpoolScope, CommentJobData, JobResult, UnprocessedComment,
 } from '@propr/core';
 
 const CHECK_AGAIN_MS = 60_000;
@@ -30,6 +31,7 @@ type BatchHandle = {
     scope: AutomaticCiSpoolScope;
     lease: AutomaticCiSpoolLease;
     descriptor: AutomaticCiCooldownJob;
+    correlationId?: string;
 };
 
 export type VerifiedAutomaticCiOverlay =
@@ -59,7 +61,7 @@ function fallbackHasOwnWork(data: CommentJobData): boolean {
 function validDescriptor(data: CommentJobData, descriptor: AutomaticCiCooldownJob): boolean {
     return Boolean(descriptor.route?.branchName && descriptor.primaryJobId !== descriptor.fallbackJobId
         && descriptor.expectedHeadSha && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(descriptor.expectedHeadSha)
-        && descriptor.route.branchName === data.branchName && (descriptor.route.llm ?? null) === (data.llm ?? null));
+        && descriptor.route.reasoningLevel === data.reasoningLevel && descriptor.route.branchName === data.branchName && (descriptor.route.llm ?? null) === (data.llm ?? null));
 }
 
 export function automaticCiBatchHandle(
@@ -71,7 +73,35 @@ export function automaticCiBatchHandle(
     if (job.id !== (descriptor.role === 'primary' ? descriptor.primaryJobId : descriptor.fallbackJobId)) return;
     if (descriptor.role === 'fallback' && fallbackHasOwnWork(job.data)) return;
     const scope = { repoOwner, repoName, pullRequestNumber, ...descriptor.route, generation: descriptor.generation };
-    return { scope, lease: { jobId: job.id, lockKey, lockToken }, descriptor };
+    return { scope, lease: { jobId: job.id, lockKey, lockToken }, descriptor, correlationId: job.data.correlationId };
+}
+
+/** Called before successful queue acknowledgement, never on a thrown in-place delay.
+ * A finished queue row alone is not authority: only an actual source withdrawal or
+ * an already recovered publication may hand its *other* reports to the registered wake. */
+export async function finishAutomaticCiQueueAttempt(
+    job: Pick<Job<CommentJobData>, 'id' | 'data' | 'queueQualifiedName' | 'token'>, result: JobResult,
+    spool?: Pick<AutomaticCiCooldownSpool, 'finishQueueDelivery'>,
+): Promise<void> {
+    const handle = automaticCiBatchHandle(job, '', '');
+    if (!handle) return;
+    const fallback = handle.descriptor.role === 'fallback';
+    if (fallback && result.status !== 'cancelled') return;
+    if (!job.token) throw new Error('Finishing an automatic CI primary requires its active delivery lease');
+    const sourceOnly = (result.status === 'cancelled' && (result.reason === 'comment_deleted' || result.reason === 'comment_edited'))
+        || (result.status === 'skipped' && result.reason === 'cancelled_predecessor_claims')
+        || (result.automaticCiRecoveredPublication === true && (result.status === 'complete' || result.status === 'partial'));
+    if (!spool) {
+        const { AutomaticCiCooldownSpool, getIssueQueue } = await import('@propr/core');
+        const redis = await (await getIssueQueue()).client;
+        if (!supportsCooldownSpool(redis)) throw new Error('Automatic CI primary disposition requires the queue Redis connection');
+        spool = new AutomaticCiCooldownSpool(redis);
+    }
+    const disposition = sourceOnly && !fallback ? 'handoff' : result.status === 'cancelled' ? 'withdraw' : 'retire';
+    await spool.finishQueueDelivery(handle.scope, {
+        jobId: handle.lease.jobId, lockToken: job.token, queueQualifiedName: job.queueQualifiedName,
+    }, { peerJobId: fallback ? handle.descriptor.primaryJobId : handle.descriptor.fallbackJobId, disposition,
+        excluded: sourceOnly ? (job.data.comments ?? []).map(comment => comment.id) : [] });
 }
 
 type PrimaryQueueRecord = Pick<Job<CommentJobData>, 'id' | 'data' | 'getState' | 'attemptsMade' | 'opts'>;
@@ -108,7 +138,8 @@ export async function inspectAutomaticCiPrimary(
     if (!task || task.taskId !== descriptor.primaryJobId || !sameResource(scope, task.issueRef, task.issueRef.number)) return;
     const primary = await getJob(descriptor.primaryJobId);
     if (task.state === 'cancelled' && task.terminalReason === 'cancelled_by_user'
-        && (!primary || primary.data.correlationId === task.correlationId)) return 'primary-stopped';
+        && (handle.correlationId ?? null) === (task.correlationId ?? null)
+        && (!primary || samePrimaryDescriptor(handle, primary, task))) return 'primary-stopped';
     if (!primary || !samePrimaryDescriptor(handle, primary, task)) return;
     if (task.state === 'failed' && await primary.getState() === 'failed'
         && primary.attemptsMade >= (primary.opts.attempts ?? 1)) return 'primary-unavailable';
@@ -131,9 +162,19 @@ async function obtainAutomaticCiClaim(params: ActivationParams) {
     const { handle, spool, readPrimary, checkActive } = params;
     const { scope, lease, descriptor } = handle;
     const claim = await spool.claim(scope, lease);
-    if (descriptor.role !== 'fallback' || claim.status !== 'primary-pending') return claim;
+    if (descriptor.role !== 'fallback') return claim;
+    const ownsSealed = claim.status === 'sealed' && claim.executionJobId === lease.jobId;
+    if (claim.status !== 'primary-pending' && !ownsSealed) return claim;
     const primaryState = await readPrimary(handle);
     if (!await checkActive()) return { status: 'inactive' } as const;
+    if (ownsSealed) {
+        if (primaryState === 'primary-stopped') {
+            const settled = await spool.settleHandoff(scope, lease);
+            if (settled.status !== 'terminal') throw new Error('Could not settle stopped automatic CI fallback');
+            return { status: 'terminal', executionJobId: lease.jobId } as const;
+        }
+        return claim;
+    }
     return primaryState ? spool.claim(scope, lease, { primaryState }) : claim;
 }
 

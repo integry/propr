@@ -10,7 +10,7 @@ import {
 } from '../packages/core/src/webhook/automaticCiCooldownIngress.js';
 import { AutomaticCiCooldownSpool } from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
 import { classifyAutomaticCiReport } from '../packages/core/src/webhook/automaticCiFollowupEvidence.js';
-import { activateAutomaticCiBatch, automaticCiBatchHandle, inspectAutomaticCiPrimary } from '../src/jobs/prAutomaticCiBatch.js';
+import { activateAutomaticCiBatch, automaticCiBatchHandle, finishAutomaticCiQueueAttempt, inspectAutomaticCiPrimary } from '../src/jobs/prAutomaticCiBatch.js';
 import { automaticCiFixtureRedisPort } from './helpers/automaticCiFixtureRedis.js';
 
 const HEAD = 'a'.repeat(40);
@@ -99,17 +99,36 @@ async function startFixture(t: TestContext, port: number) {
     assert.equal((await fallback.getState()), 'delayed');
     assert.deepEqual((await queue.getJob(primary.id!))?.data.comments?.map(comment => comment.id), [100]);
 
-    async function run(stopPrimary: boolean) {
+    async function run(stopPrimary: boolean, early?: 'global' | 'source' | 'source-then-stop' | 'closed-before-fallback') {
         const executions: number[][] = [];
         if (stopPrimary) await primary.remove();
+        if (early) {
+            // An accepted overlay entry for the original ID must not re-enter
+            // as a sibling after that original was withdrawn or recovered.
+            assert.equal(await collect({ route: scope, evidence: first.report }), true);
+            usedKeys.add(automaticCiCooldownReceiptKey(first.report));
+        }
         worker = new Worker<CommentJobData>(name, async job => {
             const token = `lease-${job.id}`;
             await redis.set(key, token, 'PX', 10_000);
             const handle = automaticCiBatchHandle(job, key, token);
             assert.ok(handle);
+            if (job.id === ids.primaryJobId && early) {
+                const outcome = { status: 'cancelled', reason: early === 'global' ? 'cancelled_pr_closed' : 'comment_deleted' };
+                await assert.rejects(finishAutomaticCiQueueAttempt({ id: job.id, data: job.data, queueQualifiedName: job.queueQualifiedName,
+                    token: 'not-the-active-lock' }, outcome, spool), /lease/);
+                await finishAutomaticCiQueueAttempt(job, outcome, spool);
+                await finishAutomaticCiQueueAttempt(job, outcome, spool); // lost acknowledgement
+                return 'retired';
+            }
+            if (job.id === ids.fallbackJobId && early === 'closed-before-fallback') {
+                await finishAutomaticCiQueueAttempt(job, { status: 'cancelled', reason: 'cancelled_pr_closed' }, spool);
+                assert.equal((await spool.readHandoff(scope, handle.lease)).status, 'terminal');
+                return 'skip';
+            }
             const result = await activateAutomaticCiBatch({
                 handle, spool,
-                readPrimary: handle => inspectAutomaticCiPrimary(handle, id => queue.getJob(id), async id => stopPrimary
+                readPrimary: handle => inspectAutomaticCiPrimary(handle, id => queue.getJob(id), async id => stopPrimary || early === 'source-then-stop'
                     ? { taskId: id, terminalReason: 'cancelled_by_user', state: 'cancelled', correlationId: ref.correlationId,
                         issueRef: { repoOwner: ref.repoOwner, repoName: ref.repoName, number: ref.pullRequestNumber } }
                     : null),
@@ -128,8 +147,8 @@ async function startFixture(t: TestContext, port: number) {
             } else assert.equal(result.status, 'skip');
             return result.status;
         }, { connection });
-        if (!stopPrimary) assert.equal(await primary.waitUntilFinished(events, 5_000), 'ready');
-        assert.equal(await fallback.waitUntilFinished(events, 5_000), 'skip');
+        if (!stopPrimary) assert.equal(await primary.waitUntilFinished(events, 5_000), early ? 'retired' : 'ready');
+        assert.equal(await fallback.waitUntilFinished(events, 5_000), early === 'source' ? 'ready' : 'skip');
         // Replay after terminal disposition must not cause another normal task.
         assert.equal(await collect({ route: scope, evidence: later[0].report }), true);
         return executions;
@@ -137,7 +156,7 @@ async function startFixture(t: TestContext, port: number) {
     return { run };
 }
 
-function testLifecycle(name: string, stopPrimary: boolean, expected: number[][]) {
+function testLifecycle(name: string, stopPrimary: boolean, expected: number[][], early?: 'global' | 'source' | 'source-then-stop' | 'closed-before-fallback') {
     test(name, { timeout: 10_000 }, async t => {
         const port = automaticCiFixtureRedisPort();
         if (!port) {
@@ -145,9 +164,14 @@ function testLifecycle(name: string, stopPrimary: boolean, expected: number[][])
             return;
         }
         const fixture = await startFixture(t, Number(port));
-        assert.deepEqual(await fixture.run(stopPrimary), expected);
+        assert.deepEqual(await fixture.run(stopPrimary, early), expected);
     });
 }
 
 testLifecycle('verified arrivals join one original retry without altering its job payload or running fallback', false, [[100, 101, 102]]);
 testLifecycle('operator Stop on the delayed primary retires accepted CI arrivals without invoking fallback', true, []);
+
+testLifecycle('a pre-seal PR withdrawal retires every accepted report within one wake', false, [], 'global');
+testLifecycle('a withdrawn original leaves only the independent accepted reports to the exact fallback', false, [[101, 102]], 'source');
+testLifecycle('a durable Stop after pre-seal source withdrawal wins over fallback', false, [], 'source-then-stop');
+testLifecycle('withdrawal at fallback preflight settles its own transferred reports without a run', false, [], 'closed-before-fallback');
