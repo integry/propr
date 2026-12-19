@@ -12,7 +12,7 @@ after(() => rm(root, { force: true, recursive: true }));
 const base: AgentConfig = { id: 'alice', alias: 'claude', type: 'claude', enabled: true, configPath: root, supportedModels: [] };
 const explicit = (value: string): AgentConfig => ({ ...base, envVars: { CLAUDE_CODE_OAUTH_TOKEN: value } });
 const revisions = new Map<string, string>();
-let readRevision: ((key: string) => void) | undefined;
+let readRevision: ((key: string) => void | Promise<void>) | undefined;
 const settings = { mode: 'bundled' as const, enabled: true, url: '' };
 let installed = explicit('fixture-A');
 let companions: AgentConfig[] = [];
@@ -21,7 +21,7 @@ await mock.module('../packages/core/src/config/configManager.js', { namedExports
     loadAgents: async () => { countLoad?.(); return [installed, ...companions]; }, loadAgentTankSettings: async () => settings,
 } });
 await mock.module('../packages/core/src/config/configStore.js', { namedExports: {
-    getConfigStrict: async (key: string) => { readRevision?.(key); return revisions.get(key) ?? 'original'; },
+    getConfigStrict: async (key: string) => { await readRevision?.(key); return revisions.get(key) ?? 'original'; },
     saveConfig: async (key: string, value: string) => { revisions.set(key, value); return true; },
 } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: {
@@ -95,8 +95,8 @@ test('a configured token switch during the final sidebar identity check cannot r
 });
 
 
-for (const kind of ['pasted-file', 'explicit-revision'] as const) {
-    test(`a switch via ${kind} after one alias validates but before a sibling derives cannot return old quota`, { timeout: 5000 }, async t => {
+for (const kind of ['pasted-file', 'explicit-revision', 'explicit-config'] as const) {
+    test(`changing ${kind} during final verification cannot return old quota`, { timeout: 5000 }, async t => {
         const home = await mkdtemp(path.join(tmpdir(), 'propr-token-barrier-a-'));
         const siblingHome = await mkdtemp(path.join(tmpdir(), 'propr-token-barrier-b-'));
         const prior = installed;
@@ -104,16 +104,16 @@ for (const kind of ['pasted-file', 'explicit-revision'] as const) {
         const bToken = `fixture-bravo-${kind}`;
         const paste = (value: string) => writeFile(path.join(home, 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: value } }));
         installed = { ...base, id: 'alpha', alias: 'alpha', configPath: home,
-            ...(kind === 'explicit-revision' && { envVars: { CLAUDE_CODE_OAUTH_TOKEN: aToken } }) };
+            ...(kind !== 'pasted-file' && { envVars: { CLAUDE_CODE_OAUTH_TOKEN: aToken } }) };
         companions = [{ ...explicit(bToken), id: 'bravo', alias: 'bravo', configPath: siblingHome }];
         const deferred = () => {
             let release!: () => void;
             const promise = new Promise<void>(resolve => { release = resolve; });
             return { promise, release };
         };
-        const aValidated = deferred(), bStarted = deferred(), bMayFinish = deferred();
+        const aValidated = deferred(), bStarted = deferred(), mayFinish = deferred();
         t.after(async () => {
-            bMayFinish.release(); gate = undefined; readRevision = undefined; countLoad = undefined;
+            mayFinish.release(); gate = undefined; readRevision = undefined; countLoad = undefined;
             installed = prior; companions = [];
             await Promise.all([home, siblingHome].map(dir => rm(dir, { force: true, recursive: true })));
         });
@@ -141,17 +141,30 @@ for (const kind of ['pasted-file', 'explicit-revision'] as const) {
             derivations.push(token);
             // Every scan first loads aliases then confirms the configuration.
             if (loads === 3 && token === aToken) aDerived = true;
-            if (loads === 3 && token === bToken) { bStarted.release(); await bMayFinish.promise; }
+            if (kind !== 'explicit-config' && loads === 3 && token === bToken) { bStarted.release(); await mayFinish.promise; }
             return `fixture-digest:${token}`;
         };
-        readRevision = key => {
-            if (loads === 3 && aDerived && key === aKey) aValidated.release();
+        let afterDigest = 0;
+        readRevision = async key => {
+            if (!aDerived || key !== aKey) return;
+            afterDigest++;
+            if (kind === 'explicit-config' && afterDigest === 2) {
+                // The second read is the shared verification barrier, not the
+                // per-token check. Replacing agent config does not bump this revision.
+                aValidated.release();
+                await mayFinish.promise;
+            } else if (kind !== 'explicit-config' && afterDigest === 1) aValidated.release();
         };
         const pending = readAccountUsageForDisplay(settings, false, true);
-        await Promise.all([aValidated.promise, bStarted.promise]);
-        if (kind === 'pasted-file') await paste(`${aToken}-switched`);
-        else await noteUsageCredentialChange(installed);
-        bMayFinish.release();
+        if (kind === 'explicit-config') {
+            await aValidated.promise;
+            installed = { ...installed, envVars: { CLAUDE_CODE_OAUTH_TOKEN: `${aToken}-switched` } };
+        } else {
+            await Promise.all([aValidated.promise, bStarted.promise]);
+            if (kind === 'pasted-file') await paste(`${aToken}-switched`);
+            else await noteUsageCredentialChange(installed);
+        }
+        mayFinish.release();
         const rows = await pending;
         assert.equal(rows?.alpha.accountState, 'unknown');
         assert.equal(rows.alpha.lastUpdated, undefined);

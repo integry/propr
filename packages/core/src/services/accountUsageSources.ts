@@ -42,17 +42,16 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
     const credential = settings.mode === 'bundled' ? await usageCredentialIdentity(agent, credentialRoot).catch(() => undefined) : undefined;
     return { agent, credentialRoot, credential, explicit };
   }));
-  // One fresh configuration snapshot after all async derivations, not a full
-  // config reload per alias. A concurrent edit must not release a former login.
-  const latest = bindings.some(b => b.credential)
-    ? new Map((await loadAgents({ fresh: true }).catch(() => [])).map(row => [row.id, row])) : undefined;
   // At this barrier even an alias whose own derivation finished first must
   // still match its original source. None of these checks reruns the KDF.
-  const verified = latest ? await Promise.all(bindings.map(async ({ agent, credential, explicit }) =>
-    !!credential && matchesUsageConfig(latest.get(agent.id), agent, explicit) && await usageCredentialStillCurrent(credential))) : undefined;
-  return bindings.map(({ agent, credentialRoot, credential }, index) => {
+  const verified = await Promise.all(bindings.map(async ({ credential }) => !!credential && await usageCredentialStillCurrent(credential)));
+  // Read configuration last. An explicit token can be edited without changing
+  // the credential store revision. Do not yield again before matching inputs.
+  const latest = verified.some(Boolean)
+    ? new Map((await loadAgents({ fresh: true }).catch(() => [])).map(row => [row.id, row])) : undefined;
+  return bindings.map(({ agent, credentialRoot, credential, explicit }, index) => {
     const provider = toAgentTankAgent(agent.type);
-    if (verified && !verified[index]) credential = undefined;
+    if (!verified[index] || !matchesUsageConfig(latest?.get(agent.id), agent, explicit)) credential = undefined;
     const unverified = settings.mode === 'bundled' && !credential;
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
