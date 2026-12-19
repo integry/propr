@@ -37,7 +37,7 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
 }) => {
   const headingId = useId();
   return (
-    <section aria-labelledby={headingId} className={className}>
+    <section data-search-group="" data-search-title={title} data-search-detail={typeof description === 'string' ? description : undefined} aria-labelledby={headingId} className={className}>
       <div className={`mb-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 ${SETTINGS_SECTION_DIVIDER}`}>
         <h4 id={headingId} className={`flex min-w-0 items-center gap-2 [overflow-wrap:anywhere] ${SETTINGS_SECTION_TITLE}`}>
           {icon}
@@ -68,7 +68,7 @@ export const SettingsField: React.FC<SettingsFieldProps> = ({
   children,
   className
 }) => (
-  <div className={`${SETTINGS_FIELD} ${className || ''}`}>
+  <div data-search-title={label} data-search-detail={typeof helperText === 'string' ? helperText : undefined} className={`${SETTINGS_FIELD} ${className || ''}`}>
     <label className={SETTINGS_LABEL} htmlFor={htmlFor}>{label}</label>
     <div className="mt-1.5">{children}</div>
     {helperText && <p className={SETTINGS_HELPER}>{helperText}</p>}
@@ -101,7 +101,7 @@ export const SettingsCheckboxField: React.FC<SettingsCheckboxFieldProps> = ({
   children,
   className
 }) => (
-  <div className={`mb-6 flex max-w-2xl items-start gap-3 ${className || ''}`}>
+  <div data-search-title={label} data-search-detail={typeof helperText === 'string' ? helperText : undefined} className={`mb-6 flex max-w-2xl items-start gap-3 ${className || ''}`}>
     <input
       type="checkbox"
       id={id}
