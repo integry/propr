@@ -5,6 +5,9 @@
  * Anthropic's usage endpoint answers HTTP 429.
  */
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { quotaRefreshPin, resumeQuotaRenewal, stageQuotaRenewal, type UsageRenewalReceipt } from './accountUsageClaudeRenewal.js';
+import { parseMountedClaudeRefreshOutcome } from './agentTankClaudeMountedToken.js';
 import { usageAccount } from './accountUsageLedger.js';
 import { classifyUsageFailure } from './accountUsageFailure.js';
 import logger from '../utils/logger.js';
@@ -94,35 +97,68 @@ async function refreshClaudeCredentials(
         if (local !== 'unwritable' && local !== 'inaccessible') return local;
     }
 
+    const pinned = proof?.kind === 'file' && quotaRefreshPin(source.hostPath) === proof.digest;
+    const run = (input?: MountRefreshInput) => mountedClaudeRefresh(source, image, { input, timeout: refreshTimeoutMs });
     try {
-        const refreshProgram = buildClaudeRefreshScript(source.hostPath, source.entry.configPath, undefined, !!proof);
-        const result = await executeDockerCommand('docker', [
-            'run', '--rm', ...(proof ? ['--interactive'] : []), '--user', '0:0', '--entrypoint', 'node',
-            '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
-            '-e', 'PROPR_AGENT_TYPE=agent-tank',
-            '--mount', [
-                'type=bind',
-                mountField('source', source.hostPath),
-                mountField('target', source.entry.configPath),
-            ].join(','),
-            image,
-            '-e', refreshProgram,
-        ], {
-            timeout: refreshTimeoutMs, costCapExempt: true,
-            ...(proof ? { stdinData: JSON.stringify(proof) } : {}),
-            networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
-        });
-        // 125: the daemon never started the container, so no token was spent.
-        if (result.exitCode === 125) {
-            logger.warn({ stderr: (result.stderr || '').slice(0, 500) },
-                'Claude credential refresh container could not start');
-            return 'failed';
+        if (!pinned || !proof) {
+            const result = await run(proof);
+            return result === undefined ? 'failed' : settleClaudeHostRefresh(source.hostPath, result, !proof);
         }
-        return settleClaudeHostRefresh(source.hostPath, result.exitCode === 0 ? result.stdout || '' : '');
+        const deadline = performance.now() + refreshTimeoutMs;
+        const prepared = await run({ ...proof, phase: 'prepare' });
+        if (prepared === undefined) return 'failed';
+        const staged = parseMountedClaudeRefreshOutcome(prepared, ['staged', 'recoverable']);
+        if (staged.status !== 'staged' && staged.status !== 'recoverable')
+            return settleClaudeHostRefresh(source.hostPath, prepared, false);
+        const { receipt } = staged;
+        if (!receipt || receipt.before !== proof.digest) return 'identity_unverified';
+        return await installMountedClaudeRotation(source, image, { proof, receipt, deadline, staged: staged.status === 'staged' });
     } catch (error) {
         logger.warn({ error: (error as Error).message }, 'Claude credential refresh container threw');
         return settleClaudeHostRefresh(source.hostPath, '');
     }
+}
+
+type MountRefreshInput = BundledUsageProof & { phase?: 'prepare' | 'install'; receipt?: UsageRenewalReceipt };
+
+async function installMountedClaudeRotation(source: BundledCredentialSource, image: string, input: {
+    proof: BundledUsageProof; receipt: UsageRenewalReceipt; deadline: number; staged: boolean;
+}): Promise<ClaudeOAuthRefreshStatus> {
+    const file = path.join(source.hostPath, '.credentials.json');
+    const { proof, receipt, deadline, staged } = input;
+    const inherited = await (staged ? stageQuotaRenewal(file, receipt) : resumeQuotaRenewal(file, receipt)).catch(() => false);
+    // Keep the protected recovery data for another attempt if first-time proof
+    // could not be committed. A recovered checkpoint can restore only auth when
+    // its original verified receipt never made it to shared storage.
+    if (staged && !inherited) return 'identity_unverified';
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0) return 'failed';
+    const installed = await mountedClaudeRefresh(source, image, { timeout, input: { ...proof, receipt, phase: 'install' } });
+    if (installed === undefined) return 'failed';
+    const reported = parseMountedClaudeRefreshOutcome(installed, ['refreshed']);
+    const exact = reported.receipt?.before === receipt.before && reported.receipt.after === receipt.after && reported.receipt.login === receipt.login;
+    return settleClaudeHostRefresh(source.hostPath, installed, inherited && exact);
+}
+
+async function mountedClaudeRefresh(source: BundledCredentialSource, image: string,
+    { input, timeout }: { input?: MountRefreshInput; timeout: number }): Promise<string | undefined> {
+    const installOnly = input?.phase === 'install';
+    const refreshProgram = buildClaudeRefreshScript(source.hostPath, source.entry.configPath, undefined, !!input);
+    const result = await executeDockerCommand('docker', [
+        'run', '--rm', ...(input ? ['--interactive'] : []), ...(installOnly ? ['--network', 'none'] : []),
+        '--user', '0:0', '--entrypoint', 'node', '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
+        '-e', 'PROPR_AGENT_TYPE=agent-tank', '--mount', [
+            'type=bind', mountField('source', source.hostPath), mountField('target', source.entry.configPath),
+        ].join(','), image, '-e', refreshProgram,
+    ], {
+        timeout, costCapExempt: true, ...(input ? { stdinData: JSON.stringify(input) } : {}),
+        ...(installOnly ? {} : { networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint' }),
+    });
+    if (result.exitCode === 125) {
+        logger.warn('Claude credential refresh container could not start');
+        return undefined;
+    }
+    return result.exitCode === 0 ? result.stdout || '' : '';
 }
 
 /**

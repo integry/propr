@@ -68,14 +68,32 @@ export function noteQuotaRenewal(file: string, receipt?: UsageRenewalReceipt): v
 /** Record the exact two sides before the atomic rename in the managed runtime.
  * Other processes can continue to use the same lease while it is in flight.
  * If the replacement fails, only the previously verified bytes still match. */
-export async function stageQuotaRenewal(file: string, receipt: UsageRenewalReceipt): Promise<void> {
+function renewalSource(file: string, receipt: UsageRenewalReceipt): ClaudeUsageFile | undefined {
     const source = active.getStore()?.source;
-    if (!source || path.resolve(file) !== path.join(source.root, '.credentials.json')
-        || receipt.before !== source.digest || !validUsageRenewalReceipt(receipt)) return;
+    if (source && path.resolve(file) === path.join(source.root, '.credentials.json')
+        && receipt.before === source.digest && validUsageRenewalReceipt(receipt)) return source;
+}
+
+export async function stageQuotaRenewal(file: string, receipt: UsageRenewalReceipt): Promise<boolean> {
+    const source = renewalSource(file, receipt);
+    if (!source) return false;
     // Access-only renewal needs no transition when a stable binding already names the active login.
-    if (source.login === receipt.login && !source.prior?.transition) return;
-    await writeBinding(source, { revision: source.revision, login: receipt.login, canonical: source.canonical,
+    if (source.login === receipt.login && !source.prior?.transition) return true;
+    return writeBinding(source, { revision: source.revision, login: receipt.login, canonical: source.canonical,
         transition: { from: source.login, before: receipt.before, after: receipt.after } });
+}
+
+/** A checkpoint alone allows authentication recovery, not history inheritance.
+ * Explicitly resume a prior trusted transition only for the same pinned login. */
+export async function resumeQuotaRenewal(file: string, receipt: UsageRenewalReceipt): Promise<boolean> {
+    const source = renewalSource(file, receipt);
+    if (!source) return false;
+    if (source.login === receipt.login && !source.prior?.transition) return true;
+    const staged = await claudeUsageFile(source);
+    const previous = staged.prior;
+    return previous?.revision === source.revision && previous.login === receipt.login
+        && staged.canonical === source.canonical && previous.transition?.from === source.login
+        && previous.transition?.before === receipt.before && previous.transition.after === receipt.after;
 }
 
 /** Never link on account ID, mtime, a refresh status alone, or a staged recovery file. */

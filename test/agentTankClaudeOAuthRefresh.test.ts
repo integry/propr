@@ -459,10 +459,11 @@ test('a rotation kept for unreadable credentials is not installed over a login',
 });
 
 /** Run the container program in a plain Node process against a local token endpoint. */
-async function runHostScript(dir: string, endpoint: string, script = buildClaudeRefreshScript(dir, dir, endpoint)): Promise<string> {
+async function runHostScript(dir: string, endpoint: string, script = buildClaudeRefreshScript(dir, dir, endpoint), input?: object): Promise<string> {
     const child = spawn(process.execPath, ['-e', script], {
-        env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'],
+        env: { PATH: process.env.PATH }, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'inherit'],
     });
+    if (input) child.stdin?.end(JSON.stringify(input));
     let stdout = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
     await new Promise(resolve => child.on('close', resolve));
@@ -783,5 +784,34 @@ for (const tsconfig of ['tsconfig.json', 'packages/core/tsconfig.json']) {
         assert.equal(requests(), 1);
         assert.equal(readOauth(file).refreshToken, 'refresh-2');
         assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    });
+}
+
+for (const tsconfig of ['tsconfig.json', 'packages/core/tsconfig.json']) {
+    test(`mounted prepare/install program built with ${tsconfig} independently verifies the recovery copy`, async t => {
+        const built = await importCompiledModule(tsconfig);
+        const dir = makeTempDir();
+        const file = writeExpired(dir);
+        const original = fs.readFileSync(file);
+        const digest = createHash('sha256').update(original).digest('hex');
+        const { endpoint, requests } = await tokenServer(t, tokenReply);
+        const script = built.buildClaudeRefreshScript(dir, dir, endpoint, true);
+        const proof = { kind: 'file', digest };
+        const before = JSON.parse(await runHostScript(dir, endpoint, script, { ...proof, phase: 'prepare' }));
+        assert.equal(before.status, 'staged');
+        assert.equal(before.receipt.before, digest);
+        assert.equal(requests(), 1);
+        assert.deepEqual(fs.readFileSync(file), original);
+        const recovered = JSON.parse(await runHostScript(dir, endpoint, script, { ...proof, phase: 'prepare' }));
+        assert.equal(recovered.status, 'recoverable');
+        assert.deepEqual(recovered.receipt, before.receipt);
+        const install = { ...proof, phase: 'install', receipt: before.receipt };
+        const mismatch = { ...install, receipt: { ...before.receipt, after: '0'.repeat(64) } };
+        assert.equal(JSON.parse(await runHostScript(dir, endpoint, script, mismatch)).status, 'identity_unverified');
+        assert.deepEqual(fs.readFileSync(file), original);
+        assert.equal(JSON.parse(await runHostScript(dir, endpoint, script, install)).status, 'refreshed');
+        assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+        assert.equal(readOauth(file).refreshToken, 'refresh-2');
+        assert.equal(requests(), 1, 'neither recovery nor rejected install hits the provider');
     });
 }
