@@ -38,8 +38,8 @@ describe('Plugins catalog', () => {
   });
 
   it('places decorative category icons by the label and permits only bundled provider marks', async () => {
-    const branded = ['discord', 'jira', 'linear'];
-    const fallback = ['slack', 'teams', 'notion', 'cloudflare', 'sentry', 'vercel', 'webhooks', 'constructor'];
+    const branded = ['discord', 'jira', 'linear', 'sentry', 'vercel'];
+    const fallback = ['slack', 'teams', 'notion', 'cloudflare', 'webhooks', 'constructor'];
     const plugins = [...branded, ...fallback].map(id => named(id, id, 'messaging'));
     vi.mocked(listPlugins).mockResolvedValue({ plugins });
     renderPluginsPage();
@@ -60,6 +60,14 @@ describe('Plugins catalog', () => {
         expect(mark.querySelector('img')).toBeNull();
       }
     }
+  });
+
+  it('only shows Vercel attribution while the Vercel mark is displayed', async () => {
+    vi.mocked(listPlugins).mockResolvedValue({ plugins: [named('vercel', 'Vercel', 'deployment'), named('webhooks', 'Outbound webhooks', 'messaging')] });
+    renderPluginsPage();
+    await screen.findByText(/^Vercel, the Vercel design,/);
+    fireEvent.change(screen.getByLabelText('Search by name'), { target: { value: 'webhooks' } });
+    expect(screen.queryByText(/^Vercel, the Vercel design,/)).not.toBeInTheDocument();
   });
 
   it('filters by category and searches by name', async () => {

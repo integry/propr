@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PLUGIN_CATEGORIES } from '@propr/shared';
 import type { PluginView } from '../../api/pluginsApi';
-import { PluginCategory, PluginMark, PluginStateBadge } from './PluginBits';
+import { PluginCategory, PluginMark, PluginStateBadge, VercelAttribution } from './PluginBits';
 import { pluginPresentation } from './pluginPresentation';
 import { CATEGORY_LABELS, inputClass, pluginPath } from './pluginUi';
 
@@ -57,6 +57,7 @@ export function PluginCatalog({ plugins }: { plugins: PluginView[] }) {
       <ul aria-label="Plugins" className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,23rem),1fr))] gap-4">
         {shown.map(view => <PluginCard key={view.id} view={view} />)}
       </ul>
+      {shown.some(view => view.id === 'vercel') && <VercelAttribution />}
     </div>
   );
 }

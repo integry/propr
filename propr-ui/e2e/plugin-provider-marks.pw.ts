@@ -5,8 +5,8 @@ const providers = [
   ['discord', 'Discord', 'messaging', true],
   ['jira', 'Jira Cloud', 'issue-tracking', true],
   ['linear', 'Linear', 'issue-tracking', true],
-  ['sentry', 'Sentry', 'observability', false],
-  ['vercel', 'Vercel', 'deployment', false],
+  ['sentry', 'Sentry', 'observability', true],
+  ['vercel', 'Vercel', 'deployment', true],
   ['slack', 'Slack', 'messaging', false],
   ['teams', 'Microsoft Teams', 'messaging', false],
   ['notion', 'Notion', 'context', false],
@@ -20,7 +20,7 @@ for (const width of [320, 390, 690, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await installFixture(page, { installed: false, enabled: false, token: false, oauth: false, repositories: null, refuseUninstall: false });
     await page.route(`**${BASE}`, route => route.fulfill({ json: { plugins } }));
-    for (const id of ['jira', 'sentry']) {
+    for (const id of ['vercel', 'sentry']) {
       const fixture = plugins.find(plugin => plugin.id === id);
       await page.route(`**${BASE}/${id}`, route => route.fulfill({ json: { plugin: { ...fixture, audit: [] } } }));
     }
@@ -54,15 +54,19 @@ for (const width of [320, 390, 690, 1440]) {
       expect(markBox!.x + markBox!.width).toBeLessThan(categoryBox!.x);
     }
     await capture(page, `plugin-provider-marks-${width}`);
-    await page.getByRole('link', { name: 'Jira Cloud: open' }).click();
-    await expect(page.getByRole('heading', { level: 1, name: /Jira Cloud/ })).toBeVisible();
-    await expect(page.getByTestId('plugin-mark')).toHaveAttribute('data-brand', 'jira');
-    await expect(page.getByTestId('plugin-category')).toHaveText('Issue tracking');
+    await expect(page.getByText(/^Vercel, the Vercel design,/)).toBeVisible();
+    await page.getByRole('link', { name: 'Vercel: open' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: /Vercel/ })).toBeVisible();
+    await expect(page.getByTestId('plugin-mark')).toHaveAttribute('data-brand', 'vercel');
+    await expect(page.getByText(/^Vercel, the Vercel design,/)).toBeVisible();
+    await expect(page.getByTestId('plugin-category')).toHaveText('Deployment');
     await page.getByRole('link', { name: 'All plugins' }).click();
     await page.getByRole('link', { name: 'Sentry: open' }).click();
     await expect(page.getByRole('heading', { level: 1, name: /Sentry/ })).toBeVisible();
-    await expect(page.getByTestId('plugin-mark').locator('img')).toHaveCount(0);
+    await expect(page.getByTestId('plugin-mark')).toHaveAttribute('data-brand', 'sentry');
+    await expect.poll(() => page.getByTestId('plugin-mark').locator('img').evaluate(img => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
     await expect(page.getByTestId('plugin-category')).toHaveText('Observability');
+    await expect(page.getByText(/^Vercel, the Vercel design,/)).toHaveCount(0);
     expect(remoteImages).toEqual([]);
   });
 }

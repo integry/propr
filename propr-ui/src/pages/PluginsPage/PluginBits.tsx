@@ -5,9 +5,11 @@ import { BADGES, CATEGORY_LABELS, pluginBadge } from './pluginUi';
 import discordMark from './marks/discord.png';
 import jiraMark from './marks/jira.png';
 import linearMark from './marks/linear.png';
+import sentryMark from './marks/sentry.png';
+import vercelMark from './marks/vercel.png';
 
 const PROVIDER_MARKS = new Map([
-  ['discord', discordMark], ['jira', jiraMark], ['linear', linearMark],
+  ['discord', discordMark], ['jira', jiraMark], ['linear', linearMark], ['sentry', sentryMark], ['vercel', vercelMark],
 ]);
 
 const CATEGORY_ICONS = {
@@ -25,6 +27,15 @@ export function PluginMark({ id }: { id: string }) {
       {logo ? <img src={logo} alt="" width={24} height={24} className="h-6 w-6 object-contain" />
         : <Fallback className="h-5 w-5" />}
     </span>
+  );
+}
+
+/** Display Vercel's required attribution once on each page that shows its mark. */
+export function VercelAttribution() {
+  return (
+    <p className="text-xs leading-relaxed text-slate-600">
+      Vercel, the Vercel design, Next.js and related marks, designs and logos are trademarks or registered trademarks of Vercel, Inc. or its affiliates in the US and other countries.
+    </p>
   );
 }
 

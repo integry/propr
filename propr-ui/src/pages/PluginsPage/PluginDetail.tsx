@@ -10,7 +10,7 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginCategory, PluginMark, PluginStateBadge } from './PluginBits';
+import { ExternalLink, PluginCategory, PluginMark, PluginStateBadge, VercelAttribution } from './PluginBits';
 import { PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
@@ -81,6 +81,7 @@ export function PluginDetail({ id }: { id: string }) {
       <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
       {view.installation && <PluginActivity activity={activity} retryEnabled={view.installation.enabled} />}
       {view.installation && <PluginUninstall key={`uninstall:${installationKey}`} view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />}
+      {view.id === 'vercel' && <VercelAttribution />}
     </div>
   );
 }
