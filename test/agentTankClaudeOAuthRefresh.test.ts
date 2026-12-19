@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { scryptSync } from 'node:crypto';
+import { createHash, scryptSync } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import {
@@ -459,10 +459,11 @@ test('a rotation kept for unreadable credentials is not installed over a login',
 });
 
 /** Run the container program in a plain Node process against a local token endpoint. */
-async function runHostScript(dir: string, endpoint: string, script = buildClaudeRefreshScript(dir, dir, endpoint)): Promise<string> {
+async function runHostScript(dir: string, endpoint: string, script = buildClaudeRefreshScript(dir, dir, endpoint), input?: object): Promise<string> {
     const child = spawn(process.execPath, ['-e', script], {
-        env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'],
+        env: { PATH: process.env.PATH }, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'inherit'],
     });
+    if (input) child.stdin?.end(JSON.stringify(input));
     let stdout = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
     await new Promise(resolve => child.on('close', resolve));
@@ -678,6 +679,25 @@ test('a refresh held by another process is waited for, not repeated', async () =
     assert.equal(readOauth(file).refreshToken, 'refresh-2');
 });
 
+test('a scoped refresh rechecks its exact file under the lock before spending a replaced login', async () => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const lock = path.join(dir, '.credentials.json.lock');
+    fs.writeFileSync(lock, 'other-process');
+    const expectedDigest = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => { calls++; return new Response('{}'); };
+    const pending = ensureFreshClaudeCredentials(dir, { expectedDigest, fetchImpl, lockWaitMs: 2000 });
+
+    // The first synchronous snapshot matched A, but releasing the competing
+    // lock supplies a different expired B. It must not be sent upstream.
+    writeExpired(dir, Date.now() - 3_600_000, 'fixture-different-refresh');
+    fs.rmSync(lock);
+    assert.equal(await pending, 'identity_unverified');
+    assert.equal(calls, 0);
+    assert.equal(readOauth(file).refreshToken, 'fixture-different-refresh');
+});
+
 test('a lock abandoned by a dead process is taken over', async () => {
     const dir = makeTempDir();
     const file = writeExpired(dir);
@@ -728,7 +748,7 @@ test('the host refresh program honours a lock held by the backend', async (t) =>
  */
 async function importCompiledModule(tsconfig: string): Promise<typeof import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js')> {
     const root = path.resolve(import.meta.dirname, '..');
-    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection', 'agentTankClaudeMountedToken']
+    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection', 'agentTankClaudeMountedToken', 'accountUsageClaudeRenewal']
         .map(name => ({ name, path: path.join(root, `packages/core/src/services/${name}.ts`) }));
     const config = ts.getParsedCommandLineOfConfigFile(path.join(root, tsconfig), {}, {
         ...ts.sys,
@@ -764,5 +784,34 @@ for (const tsconfig of ['tsconfig.json', 'packages/core/tsconfig.json']) {
         assert.equal(requests(), 1);
         assert.equal(readOauth(file).refreshToken, 'refresh-2');
         assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+    });
+}
+
+for (const tsconfig of ['tsconfig.json', 'packages/core/tsconfig.json']) {
+    test(`mounted prepare/install program built with ${tsconfig} independently verifies the recovery copy`, async t => {
+        const built = await importCompiledModule(tsconfig);
+        const dir = makeTempDir();
+        const file = writeExpired(dir);
+        const original = fs.readFileSync(file);
+        const digest = createHash('sha256').update(original).digest('hex');
+        const { endpoint, requests } = await tokenServer(t, tokenReply);
+        const script = built.buildClaudeRefreshScript(dir, dir, endpoint, true);
+        const proof = { kind: 'file', digest };
+        const before = JSON.parse(await runHostScript(dir, endpoint, script, { ...proof, phase: 'prepare' }));
+        assert.equal(before.status, 'staged');
+        assert.equal(before.receipt.before, digest);
+        assert.equal(requests(), 1);
+        assert.deepEqual(fs.readFileSync(file), original);
+        const recovered = JSON.parse(await runHostScript(dir, endpoint, script, { ...proof, phase: 'prepare' }));
+        assert.equal(recovered.status, 'recoverable');
+        assert.deepEqual(recovered.receipt, before.receipt);
+        const install = { ...proof, phase: 'install', receipt: before.receipt };
+        const mismatch = { ...install, receipt: { ...before.receipt, after: '0'.repeat(64) } };
+        assert.equal(JSON.parse(await runHostScript(dir, endpoint, script, mismatch)).status, 'identity_unverified');
+        assert.deepEqual(fs.readFileSync(file), original);
+        assert.equal(JSON.parse(await runHostScript(dir, endpoint, script, install)).status, 'refreshed');
+        assert.deepEqual(fs.readdirSync(dir), ['.credentials.json']);
+        assert.equal(readOauth(file).refreshToken, 'refresh-2');
+        assert.equal(requests(), 1, 'neither recovery nor rejected install hits the provider');
     });
 }

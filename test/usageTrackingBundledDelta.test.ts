@@ -1,3 +1,4 @@
+import { persistedUsageAgents } from './helpers/accountUsageSnapshots.js';
 /**
  * Per-call usage deltas in bundled Agent Tank mode.
  *
@@ -7,6 +8,9 @@
  */
 
 import knex from 'knex';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { after, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -27,14 +31,29 @@ import type { AgentStatusResponse } from '../packages/core/src/services/agentTan
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await (await import('./helpers/accountUsageSnapshots.js')).up(db);
-after(() => db.destroy());
+await (await import('../packages/core/src/db/migrations/20251217000000_add_system_configs.js')).up(db);
+const fixtureRoot = await mkdtemp(path.join(tmpdir(), 'propr-usage-delta-'));
+const accounts = ['claude', 'codex', 'antigravity'].flatMap(type =>
+    [type, type + '-primary', type + '-secondary'].map(alias => ({ id: alias, alias, type, enabled: true, configPath: path.join(fixtureRoot, alias) })));
+for (const account of accounts) {
+    await mkdir(account.configPath);
+    if (account.type === 'claude') await writeFile(path.join(account.configPath, '.credentials.json'),
+        JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-' + account.alias } }));
+    else if (account.type === 'codex') await writeFile(path.join(account.configPath, 'auth.json'), '{"fixture":"codex"}');
+    else {
+        const dir = path.join(account.configPath, 'antigravity-cli');
+        await mkdir(dir);
+        await writeFile(path.join(dir, 'antigravity-oauth-token'), 'fixture-usage-token');
+    }
+}
+after(async () => { await db.destroy(); await rm(fixtureRoot, { recursive: true, force: true }); });
+const loadUsageAgents = await persistedUsageAgents(db, () => accounts);
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });
 await mock.module('../packages/core/src/services/agentTankUsageHistory.js', { namedExports: { recordAgentTankUsageHistory: async () => 0 } });
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
-        loadAgents: async () => ['claude', 'codex', 'antigravity'].flatMap(type =>
-            [type, type + '-primary', type + '-secondary'].map(alias => ({ id: alias, alias, type, enabled: true, configPath: '/fixture/' + alias }))),
+        loadAgents: loadUsageAgents,
         loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: '' }),
     },
 });

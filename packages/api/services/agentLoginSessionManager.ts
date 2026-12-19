@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { isManagedAgentConfigPath, type AgentLoginDescriptor, type AgentLoginOptions, type AgentType } from '@propr/shared';
 import { redactSecrets, type AgentConfig, type RemoteLoginProcess } from '@propr/core';
-import { clearPastedAuthenticationAfterLogin, pastedAuthenticationOverridesLogin } from './agentCredentialStore.js';
+import { announceUsageChange, clearPastedAuthenticationAfterLogin, notifyUsageCredentialsChanged } from './agentCredentialStore.js';
 import {
   AgentLoginInputError,
   buildAgentLoginCreateArgs,
@@ -89,6 +89,7 @@ export interface AgentLoginSessionManagerDeps {
   resolveRemoteLogin?: RemoteLoginResolver;
   /** Whether a local Docker daemon exists (login containers to sweep). */
   dockerAvailable?: () => boolean;
+  notifyUsageChange?: (agent: AgentConfig) => Promise<void>;
   /** Copies the login files from the remote runtime into the agent's store; returns how many were stored. */
   collectRemoteLogin?: (agent: AgentConfig, process: RemoteLoginProcess, signal: AbortSignal) => Promise<number>;
 }
@@ -131,6 +132,7 @@ export class AgentLoginSessionManager {
   private readonly sessionRetentionMs: number;
   private readonly scope: string;
   private readonly resolveRemoteLogin: RemoteLoginResolver;
+  private readonly notifyUsageChange: (agent: AgentConfig) => Promise<void>;
   private readonly collectRemoteLogin: NonNullable<AgentLoginSessionManagerDeps['collectRemoteLogin']>;
   private readonly closeRemote: () => Promise<void>;
   private readonly dockerAvailable: () => boolean;
@@ -151,6 +153,7 @@ export class AgentLoginSessionManager {
     this.resolveRemoteLogin = remote.resolve;
     this.closeRemote = remote.close;
     this.collectRemoteLogin = deps.collectRemoteLogin ?? collectRemoteLoginForAgent;
+    this.notifyUsageChange = deps.notifyUsageChange ?? notifyUsageCredentialsChanged;
   }
 
   /**
@@ -300,16 +303,11 @@ export class AgentLoginSessionManager {
     });
     child.on('close', code => {
       if (isTerminal(session.status)) return;
-      if (code === 0 && pastedAuthenticationOverridesLogin(agent.type)) {
+      if (code === 0) {
         void this.completeLocalLogin(session, agent);
         return;
       }
-      this.finish(
-        session,
-        code === 0 ? 'succeeded' : 'failed',
-        code ?? undefined,
-        code === 0 ? undefined : `Agent login exited with code ${code ?? 'unknown'}`,
-      );
+      this.finish(session, 'failed', code ?? undefined, `Agent login exited with code ${code ?? 'unknown'}`);
       void this.cleanupContainer(session);
     });
   }
@@ -325,6 +323,7 @@ export class AgentLoginSessionManager {
     session.localAbort = abort;
     try {
       await clearPastedAuthenticationAfterLogin(agent, abort.signal);
+      if (!isTerminal(session.status)) announceUsageChange(agent, this.notifyUsageChange);
       if (!isTerminal(session.status)) this.finish(session, 'succeeded', 0);
     } catch (error) {
       if (!isTerminal(session.status)) {
@@ -426,7 +425,11 @@ export class AgentLoginSessionManager {
         this.touch(session);
       },
       finish: (status, exitCode, error) => this.finish(session, status, exitCode, error),
-      collect: (remote, signal) => this.collectRemoteLogin(agent, remote, signal),
+      collect: async (remote, signal) => {
+        const written = await this.collectRemoteLogin(agent, remote, signal);
+        if (written > 0) announceUsageChange(agent, this.notifyUsageChange);
+        return written;
+      },
       cleanup: () => this.cleanupContainer(session),
     });
   }

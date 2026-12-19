@@ -559,11 +559,12 @@ class EventPublisher {
    * A bare trigger, not a snapshot: each client re-reads the usage endpoint,
    * which keeps owning the projection and its permission check.
    */
-  async publishUsageUpdate(params: { provider?: string; source?: 'agent-tank'; occurredAt?: string } = {}): Promise<boolean> {
+  async publishUsageUpdate(params: { provider?: string; source?: 'agent-tank'; accountChanged?: true; occurredAt?: string } = {}): Promise<boolean> {
     const payload: UsageUpdatePayload & { source: 'agent-tank' } = {
       eventType: USAGE_UPDATE,
       source: params.source ?? 'agent-tank',
       ...(params.provider === undefined ? {} : { provider: params.provider }),
+      ...(params.accountChanged ? { accountChanged: true } : {}),
       occurredAt: params.occurredAt ?? new Date().toISOString()
     };
     return this.bestEffort.publish(REDIS_CHANNELS.USAGE, payload);

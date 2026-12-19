@@ -24,7 +24,7 @@ function usageFingerprint(snapshot: UsageSnapshot): string {
     // Keep membership in the fingerprint, but share the per-agent projection
     // with the other usage observers so countdowns cannot become invalidations.
     agents: Object.entries(snapshot.agents ?? {}).sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, status]) => [name, agentTankUsageFingerprint({ ...status, name: status.name || name })]),
+      .map(([name, status]) => [name, agentTankUsageFingerprint(status)]),
   });
 }
 

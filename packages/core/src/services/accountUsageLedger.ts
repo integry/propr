@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AGENT_TANK_HISTORY_RETENTION_DAYS } from '@propr/shared';
 import type { Knex } from 'knex';
 import type { UsageFailure, UsageFailureKind } from './accountUsageFailure.js';
 import type { AgentTankUsageWindow } from './agentTankTypes.js';
@@ -13,13 +14,17 @@ function retentionMs(): number {
   return Number.isFinite(ms) && ms > 0 ? ms : 24 * 60 * 60_000;
 }
 const TABLE = 'account_usage_snapshots';
+const HISTORY_RETENTION_MS = AGENT_TANK_HISTORY_RETENTION_DAYS * 24 * 60 * 60_000;
 export type UsageAccount = { alias: string; provider: string; scope: string };
 export type UsageSample = { measuredAt: number; windows: AgentTankUsageWindow[] };
 export type AccountUsage = {
   account: UsageAccount; state: 'fresh' | 'stale' | 'unknown' | 'error'; sample?: UsageSample;
   failure?: UsageFailureKind; retryAt?: number;
+  operatorRefreshVerified?: true;
+  identityUnverified?: true;
 };
-type Measure = () => Promise<UsageSample | UsageFailure | undefined>;
+export type UsageMeasurement = UsageSample | UsageFailure | 'discarded' | 'identity_unverified' | undefined;
+type Measure = () => Promise<UsageMeasurement>;
 interface RefreshPolicy { operator?: boolean; force?: boolean; retryPartial?: boolean; freshMs?: number }
 interface Row {
   failure_kind: UsageFailureKind | null;
@@ -38,6 +43,7 @@ export class AccountUsageLedger {
 
   async read(account: UsageAccount, freshMs = ACCOUNT_USAGE_FRESH_MS): Promise<AccountUsage> {
     const row = await this.row(account);
+    if (row?.failure_kind === 'identity_unverified') return { account, state: 'unknown', identityUnverified: true };
     const now = this.now();
     const captured = Number(row?.measured_at);
     let sample: UsageSample | undefined;
@@ -138,7 +144,7 @@ export class AccountUsageLedger {
     const timing = { started: requested, deadline, afterCall: options.afterCall, onSettled: options.onSettled };
     if (won) await this.startProbe(account, owner, measure, timing);
     else await this.waitForOwner(account, deadline);
-    if (!options.afterCall) return this.read(account, freshMs);
+    if (!options.afterCall) return this.readRefreshResult(account, freshMs, options.operator && won ? owner : undefined);
 
     // A joined probe may have already read the CLI before the model returned. Its commit time is
     // not proof of a post-call observation. Join only provably later starts, or obtain our own claim.
@@ -155,6 +161,27 @@ export class AccountUsageLedger {
     return completed?.success_owner === owner && completed.outcome === 'success' ? this.read(account, freshMs) : unavailable;
   }
 
+  private async readRefreshResult(account: UsageAccount, freshMs: number, operatorOwner?: string): Promise<AccountUsage> {
+    const reading = await this.read(account, freshMs);
+    if (!operatorOwner || reading.state !== 'fresh') return reading;
+    const committed = await this.row(account);
+    // A joined/ongoing probe or a retained older reading is not a receipt
+    // for this operator request, even if a number is available to display.
+    return committed?.outcome === 'success' && committed.success_owner === operatorOwner
+      && committed.measured_at === reading.sample?.measuredAt
+      ? { ...reading, operatorRefreshVerified: true } : reading;
+  }
+
+  private async prune(now: number): Promise<void> {
+    const snapshotRetention = retentionMs();
+    await this.db(TABLE).where('touched_at', '<', now - snapshotRetention)
+      .andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now)
+      // A still-visible historical sample outlives the normal snapshot. Its
+      // account mask must not disappear merely because a different alias ran.
+      .andWhere(row => row.whereNull('failure_kind').orWhereNot('failure_kind', 'identity_unverified')
+        .orWhere('touched_at', '<', now - Math.max(snapshotRetention, HISTORY_RETENTION_MS))).del();
+  }
+
   private async collect(account: UsageAccount, owner: string, startedAt: number, measure: Measure) {
     const owned = () => this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).andWhere('lease_until', '>', this.now());
     const renewUntil = this.now() + 15 * 60_000;
@@ -165,15 +192,25 @@ export class AccountUsageLedger {
     timer.unref();
     try {
       const result = await measure().catch(() => undefined);
-      const sample = result && 'windows' in result ? result : undefined;
       const now = this.now();
       const release = { lease_owner: null, lease_until: 0, touched_at: now };
+      if (result === 'identity_unverified') {
+        const changed = await owned().update({ ...release, outcome: 'error', failure_kind: 'identity_unverified',
+          windows_json: null, measured_at: null, success_owner: null, success_started_at: null, retry_after: now + FAILURE_BACKOFF_MS });
+        return changed > 0;
+      }
+      if (result === 'discarded') {
+        await owned().update(release);
+        return false;
+      }
+      const sample = result && 'windows' in result ? result : undefined;
       let changed: number;
       if (!sample || !Number.isFinite(sample.measuredAt) || sample.measuredAt > now || now - sample.measuredAt > retentionMs() || !sample.windows.length) {
         const failure = result && 'failure' in result ? result : undefined;
-        // A failed manual retry cannot shorten a still-active Retry-After.
+        // Only a valid committed sample clears an identity mismatch. Failed
+        // retries also cannot shorten a still-active Retry-After.
         changed = await owned().update({ ...release, outcome: 'error',
-          failure_kind: this.db.raw("CASE WHEN failure_kind = 'rate_limit' AND retry_after > ? THEN failure_kind ELSE ? END",
+          failure_kind: this.db.raw("CASE WHEN failure_kind = 'identity_unverified' OR (failure_kind = 'rate_limit' AND retry_after > ?) THEN failure_kind ELSE ? END",
             [now, failure?.failure ?? null]),
           retry_after: this.db.raw('max(retry_after, ?)', [now + (failure?.retryAfterMs ?? FAILURE_BACKOFF_MS)]),
         });
@@ -183,7 +220,7 @@ export class AccountUsageLedger {
             retry_after: now - sample.measuredAt > ACCOUNT_USAGE_FRESH_MS ? now + FAILURE_BACKOFF_MS : 0 });
         if (!changed) changed = await owned().update({ ...release, retry_after: this.db.raw('max(retry_after, ?)', [now + FAILURE_BACKOFF_MS]) });
       }
-      await this.db(TABLE).where('touched_at', '<', now - retentionMs()).andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now).del();
+      await this.prune(now);
       return changed > 0;
     } finally { clearInterval(timer); }
   }

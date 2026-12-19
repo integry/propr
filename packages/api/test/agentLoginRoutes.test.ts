@@ -6,29 +6,13 @@ import { PassThrough } from 'node:stream';
 import { after, afterEach, describe, test } from 'node:test';
 import type { FlatRequest } from '../requestTypes.js';
 import { closeConnection, shutdownQueue } from '@propr/core';
-import {
-  AGENT_LOGIN_DESCRIPTORS,
-  getManagedAgentConfigPath,
-} from '@propr/shared';
+import { AGENT_LOGIN_DESCRIPTORS, getManagedAgentConfigPath } from '@propr/shared';
 import { createAgentLoginRoutes } from '../routes/agentLoginRoutes.js';
+import { AgentLoginInputError, AgentLoginConflictError, AgentLoginSessionManager } from '../services/agentLoginSessionManager.js';
+import { buildAgentLoginCreateArgs, resolveAgentLoginConfigPath } from '../services/agentLoginDocker.js';
 import {
-  AgentLoginInputError,
-  AgentLoginConflictError,
-  AgentLoginSessionManager,
-} from '../services/agentLoginSessionManager.js';
-import {
-  buildAgentLoginCreateArgs,
-  resolveAgentLoginConfigPath,
-} from '../services/agentLoginDocker.js';
-import {
-  agent,
-  defaultCodexConfigPath,
-  fakeChild,
-  managers,
-  managerWith,
-  responseRecorder,
-  runGrokLoginFixture,
-  runOpenCodeLoginFixture,
+  agent, defaultCodexConfigPath, fakeChild, managers, managerWith,
+  responseRecorder, runGrokLoginFixture, runOpenCodeLoginFixture,
 } from './agentLoginTestHelpers.js';
 
 afterEach(async () => {
@@ -224,7 +208,12 @@ describe('agent login session manager', () => {
       stdin += chunk.toString();
     });
     const dockerCalls: string[][] = [];
-    const manager = managerWith(child, dockerCalls);
+    let releaseUsage!: () => void;
+    let invalidated = false;
+    const manager = managerWith(child, dockerCalls, async () => {
+      invalidated = true;
+      await new Promise<void>(resolve => { releaseUsage = resolve; });
+    });
 
     const started = await manager.start(agent(), 'owner');
     assert.equal(started.status, 'running');
@@ -246,6 +235,11 @@ describe('agent login session manager', () => {
     assert.equal(stdin, 'ABCD-1234\n');
 
     child.emit('close', 0);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(invalidated, true);
+    assert.equal(manager.get(started.id, 'owner').status, 'succeeded', 'saved login succeeds while quota invalidation is pending');
+    releaseUsage();
+    await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(manager.get(started.id, 'owner').status, 'succeeded');
   });
 

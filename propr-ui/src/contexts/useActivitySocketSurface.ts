@@ -1,3 +1,4 @@
+import { notifyAgentUsageAccountChanged } from '../api/agentUsageEvents';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { Socket } from '@propr/client';
 import {
@@ -111,7 +112,11 @@ export function useActivitySocketSurface(): ActivitySocketSurface {
     const activityUpdated = fanOut(activity);
     const goalUpdated = fanOut(goal);
     const notificationUpdated = fanOut(notification);
-    const usageUpdated = fanOut(usage);
+    const usageUpdated = (payload: UsageUpdatePayload) => {
+      if (!isCurrentScope()) return;
+      if (payload?.accountChanged) notifyAgentUsageAccountChanged();
+      fanOut(usage)(payload);
+    };
 
     socket.on('activity:ready', activityReady);
     socket.on(ACTIVITY_UPDATE, activityUpdated);

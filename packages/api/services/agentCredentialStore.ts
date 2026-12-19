@@ -1,3 +1,4 @@
+import * as usageCore from '@propr/core';
 import { mkdirSync } from 'node:fs';
 import {
   AGENT_MODELS,
@@ -129,6 +130,23 @@ function definitionFor(agent: AgentConfig, kind: unknown) {
   return definition;
 }
 
+/** Credentials are already saved; do not report the login itself as failed
+ * if this best-effort UI notification could not be published. */
+export async function notifyUsageCredentialsChanged(agent: AgentConfig): Promise<void> {
+  try {
+    await usageCore.noteUsageCredentialChange?.(agent);
+  } catch {
+    // A readable credential file also invalidates usage on the next read.
+    console.warn('Could not notify Agent Tank of a credential change');
+  }
+}
+
+/** The credentials already committed. A pending queue notification must
+ * neither time out the login session nor prevent the next sign-in. */
+export function announceUsageChange(agent: AgentConfig, notify = notifyUsageCredentialsChanged): void {
+  try { void notify(agent).catch(() => undefined); } catch { /* best effort */ }
+}
+
 async function rewrite(
   agent: AgentConfig,
   kind: unknown,
@@ -148,6 +166,7 @@ async function rewrite(
     if (error instanceof PastedCredentialError) throw new AgentCredentialInputError(error.message);
     throw error;
   }
+  announceUsageChange(agent);
   return readAgentCredentialStatus(agent);
 }
 
