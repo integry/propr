@@ -67,9 +67,24 @@ function credentialDigest(content: Buffer | undefined): string | undefined {
     return content && createHash('sha256').update(content).digest('hex');
 }
 
+interface UsageCredentialIdentity { scope: string; probe: string; proof?: BundledUsageProof }
+const sourceWitnesses = new WeakMap<UsageCredentialIdentity, () => Promise<boolean>>();
+function rememberSource(identity: UsageCredentialIdentity, key: string, revision: string, sameSource: () => Promise<boolean>): UsageCredentialIdentity {
+    sourceWitnesses.set(identity, async () => await sameSource()
+        && revision === await getConfigStrict(key, '') && !unverifiedRevisions.has(key));
+    return identity;
+}
+
+/** A scan can await unrelated aliases after binding this proof. Recheck the
+ * original source without another digest or putting validation data on the proof. */
+export async function usageCredentialStillCurrent(identity: UsageCredentialIdentity): Promise<boolean> {
+    try { return await sourceWitnesses.get(identity)?.() ?? false; }
+    catch { return false; }
+}
+
 /** Bind to the actual subscription credential the usage probe copies. Task
  * API keys and provider config files are not authentication for this probe. */
-export async function usageCredentialIdentity(agent: AgentConfig, root: string | undefined): Promise<{ scope: string; probe: string; proof?: BundledUsageProof }> {
+export async function usageCredentialIdentity(agent: AgentConfig, root: string | undefined): Promise<UsageCredentialIdentity> {
     const key = revisionKey(agent, root);
     if (unverifiedRevisions.has(key)) throw new Error('Current usage login is not verified');
     const docker = bundledDockerAvailable();
@@ -90,8 +105,14 @@ export async function usageCredentialIdentity(agent: AgentConfig, root: string |
     const digest = credentialDigest(content);
     const login = agent.type === 'claude' ? claudeLoginFingerprint(content) : digest;
     if (!login || !digest || unverifiedRevisions.has(key)) throw new Error('Current usage login is not verified');
-    return { scope: JSON.stringify([revision, 'file', login]), probe: JSON.stringify([revision, 'file', digest, file, settings?.file]),
+    const identity: UsageCredentialIdentity = { scope: JSON.stringify([revision, 'file', login]), probe: JSON.stringify([revision, 'file', digest, file, settings?.file]),
         ...(docker ? { proof: { kind: 'file', digest, file: credential } } : {}) };
+    return rememberSource(identity, key, revision, async () => {
+        if (file !== await fileRevision(path.join(root, credential))) return false;
+        if (!dockerClaude) return true;
+        const current = await verifiedClaudeSettings(root);
+        return !current.token && current.file === settings?.file;
+    });
 }
 
 async function verifiedClaudeSettings(root: string): Promise<{ root: string; file?: string; token?: string }> {
@@ -107,13 +128,13 @@ async function tokenIdentity(key: string, origin: 'configured' | 'pasted', token
     const revision = await getConfigStrict(key, '');
     if (unverifiedRevisions.has(key)) throw new Error('Current usage login is not verified');
     const login = await accountUsageTokenDigest(token);
-    // Inputs may change while this request waits behind other aliases or while
-    // the native job is running. Never publish an identity for that old login.
-    const current = pasted ? await verifiedClaudeSettings(pasted.root) : undefined;
-    if ((current && (current.file !== file || current.token !== token))
-        || revision !== await getConfigStrict(key, '') || unverifiedRevisions.has(key)) {
-        throw new Error('Current usage login is not verified');
-    }
-    return { scope: JSON.stringify([revision, origin, login]), probe: JSON.stringify([revision, origin, login, file]),
-        proof: { kind: origin, digest: login, file: CLAUDE_PROBE_SETTINGS } };
+    const identity = rememberSource({ scope: JSON.stringify([revision, origin, login]), probe: JSON.stringify([revision, origin, login, file]),
+        proof: { kind: origin, digest: login, file: CLAUDE_PROBE_SETTINGS } }, key, revision, async () => {
+        if (!pasted) return true;
+        const current = await verifiedClaudeSettings(pasted.root);
+        return current.file === file && current.token === token;
+    });
+    // Reject a change during the native job for single-account callers as well.
+    if (!await usageCredentialStillCurrent(identity)) throw new Error('Current usage login is not verified');
+    return identity;
 }

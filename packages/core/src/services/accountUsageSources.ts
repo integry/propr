@@ -1,6 +1,6 @@
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
 import { configuredClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
-import { usageCredentialIdentity, usageCredentialRoot } from './accountUsageCredentialIdentity.js';
+import { usageCredentialIdentity, usageCredentialRoot, usageCredentialStillCurrent } from './accountUsageCredentialIdentity.js';
 import { bundledProbeTimeoutMs } from './agentTankBundledConfig.js';
 import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
 import type { AgentConfig } from '../agents/types.js';
@@ -23,10 +23,9 @@ const HTTP_BUDGET = 25_000;
 const probeBudget = (settings: Settings) => settings.mode === 'bundled' ? bundledProbeTimeoutMs() : HTTP_BUDGET;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
 
-const isTokenProof = (proof?: BundledUsageProof) => proof?.kind === 'configured' || proof?.kind === 'pasted';
-function matchesTokenConfig(current: AgentConfig | undefined, previous: AgentConfig, explicit?: string): boolean {
+function matchesUsageConfig(current: AgentConfig | undefined, previous: AgentConfig, explicit?: string): boolean {
   return !!current?.enabled && current.alias === previous.alias && current.type === previous.type && current.runtime === previous.runtime
-    && current.configPath === previous.configPath && configuredClaudeProbeToken(current) === explicit;
+    && current.configPath === previous.configPath && (current.type !== 'claude' || configuredClaudeProbeToken(current) === explicit);
 }
 
 async function resolveSources(settings: Settings, alias?: string): Promise<Source[]> {
@@ -45,11 +44,15 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
   }));
   // One fresh configuration snapshot after all async derivations, not a full
   // config reload per alias. A concurrent edit must not release a former login.
-  const latest = bindings.some(b => isTokenProof(b.credential?.proof))
+  const latest = bindings.some(b => b.credential)
     ? new Map((await loadAgents({ fresh: true }).catch(() => [])).map(row => [row.id, row])) : undefined;
-  return bindings.map(({ agent, credentialRoot, credential, explicit }) => {
+  // At this barrier even an alias whose own derivation finished first must
+  // still match its original source. None of these checks reruns the KDF.
+  const verified = latest ? await Promise.all(bindings.map(async ({ agent, credential, explicit }) =>
+    !!credential && matchesUsageConfig(latest.get(agent.id), agent, explicit) && await usageCredentialStillCurrent(credential))) : undefined;
+  return bindings.map(({ agent, credentialRoot, credential }, index) => {
     const provider = toAgentTankAgent(agent.type);
-    if (latest && isTokenProof(credential?.proof) && !matchesTokenConfig(latest.get(agent.id), agent, explicit)) credential = undefined;
+    if (verified && !verified[index]) credential = undefined;
     const unverified = settings.mode === 'bundled' && !credential;
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;

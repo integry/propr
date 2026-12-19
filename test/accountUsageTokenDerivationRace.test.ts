@@ -11,14 +11,18 @@ const root = await mkdtemp(path.join(tmpdir(), 'propr-token-derivation-'));
 after(() => rm(root, { force: true, recursive: true }));
 const base: AgentConfig = { id: 'alice', alias: 'claude', type: 'claude', enabled: true, configPath: root, supportedModels: [] };
 const explicit = (value: string): AgentConfig => ({ ...base, envVars: { CLAUDE_CODE_OAUTH_TOKEN: value } });
-let revision = 'original';
+const revisions = new Map<string, string>();
+let readRevision: ((key: string) => void) | undefined;
 const settings = { mode: 'bundled' as const, enabled: true, url: '' };
 let installed = explicit('fixture-A');
+let companions: AgentConfig[] = [];
+let countLoad: (() => void) | undefined;
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
-    loadAgents: async () => [installed], loadAgentTankSettings: async () => settings,
+    loadAgents: async () => { countLoad?.(); return [installed, ...companions]; }, loadAgentTankSettings: async () => settings,
 } });
 await mock.module('../packages/core/src/config/configStore.js', { namedExports: {
-    getConfigStrict: async () => revision, saveConfig: async (_key: string, value: string) => { revision = value; return true; },
+    getConfigStrict: async (key: string) => { readRevision?.(key); return revisions.get(key) ?? 'original'; },
+    saveConfig: async (key: string, value: string) => { revisions.set(key, value); return true; },
 } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: {
     getEventPublisher: () => ({ publishUsageUpdate: async () => true }),
@@ -89,3 +93,71 @@ test('a configured token switch during the final sidebar identity check cannot r
     assert.deepEqual(row.windows, []);
     assert.equal(row.lastUpdated, undefined);
 });
+
+
+for (const kind of ['pasted-file', 'explicit-revision'] as const) {
+    test(`a switch via ${kind} after one alias validates but before a sibling derives cannot return old quota`, { timeout: 5000 }, async t => {
+        const home = await mkdtemp(path.join(tmpdir(), 'propr-token-barrier-a-'));
+        const siblingHome = await mkdtemp(path.join(tmpdir(), 'propr-token-barrier-b-'));
+        const prior = installed;
+        const aToken = `fixture-alpha-${kind}`;
+        const bToken = `fixture-bravo-${kind}`;
+        const paste = (value: string) => writeFile(path.join(home, 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: value } }));
+        installed = { ...base, id: 'alpha', alias: 'alpha', configPath: home,
+            ...(kind === 'explicit-revision' && { envVars: { CLAUDE_CODE_OAUTH_TOKEN: aToken } }) };
+        companions = [{ ...explicit(bToken), id: 'bravo', alias: 'bravo', configPath: siblingHome }];
+        const deferred = () => {
+            let release!: () => void;
+            const promise = new Promise<void>(resolve => { release = resolve; });
+            return { promise, release };
+        };
+        const aValidated = deferred(), bStarted = deferred(), bMayFinish = deferred();
+        t.after(async () => {
+            bMayFinish.release(); gate = undefined; readRevision = undefined; countLoad = undefined;
+            installed = prior; companions = [];
+            await Promise.all([home, siblingHome].map(dir => rm(dir, { force: true, recursive: true })));
+        });
+        if (kind === 'pasted-file') await paste(aToken);
+        const { readAccountUsageForAlias, readAccountUsageForDisplay } = await import('../packages/core/src/services/accountUsageSources.js');
+        const { AccountUsageLedger } = await import('../packages/core/src/services/accountUsageLedger.js');
+        const store = new AccountUsageLedger(db);
+        const seed = async (alias: string, used: number) => {
+            const row = await readAccountUsageForAlias(alias, { refresh: false });
+            assert.ok(row);
+            const result = await store.refresh(row.account, async () => ({ measuredAt: Date.now(), windows: [{ type: 'weekly',
+                label: 'Weekly', used_percent: used, model: null, resets_in_seconds: null }] }), { force: true });
+            assert.equal(result.sample?.windows[0].used_percent, used);
+        };
+        let aKey: string | undefined;
+        readRevision = key => { aKey = key; };
+        await seed('alpha', 67);
+        readRevision = undefined;
+        await seed('bravo', 25);
+        let loads = 0;
+        const derivations: string[] = [];
+        let aDerived = false;
+        countLoad = () => { loads++; };
+        gate = async token => {
+            derivations.push(token);
+            // Every scan first loads aliases then confirms the configuration.
+            if (loads === 3 && token === aToken) aDerived = true;
+            if (loads === 3 && token === bToken) { bStarted.release(); await bMayFinish.promise; }
+            return `fixture-digest:${token}`;
+        };
+        readRevision = key => {
+            if (loads === 3 && aDerived && key === aKey) aValidated.release();
+        };
+        const pending = readAccountUsageForDisplay(settings, false, true);
+        await Promise.all([aValidated.promise, bStarted.promise]);
+        if (kind === 'pasted-file') await paste(`${aToken}-switched`);
+        else await noteUsageCredentialChange(installed);
+        bMayFinish.release();
+        const rows = await pending;
+        assert.equal(rows?.alpha.accountState, 'unknown');
+        assert.equal(rows.alpha.lastUpdated, undefined);
+        assert.deepEqual(rows.alpha.windows, []);
+        assert.equal(rows.bravo.accountState, 'fresh');
+        assert.equal(rows.bravo.windows?.[0].used_percent, 25);
+        assert.deepEqual(derivations.sort(), [aToken, aToken, bToken, bToken], 'one derivation per alias per scan');
+    });
+}
