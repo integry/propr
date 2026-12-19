@@ -1,12 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 
-interface Binding { revision: string; login: string; canonical: string }
+interface Binding {
+    revision: string; login: string; canonical: string;
+    transition?: { from: string; before: string; after: string };
+}
+const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const loginFingerprint = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 function validBinding(value: unknown): value is Binding {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const candidate = value as Partial<Binding>;
-    return typeof candidate.revision === 'string' && loginFingerprint(candidate.login) && loginFingerprint(candidate.canonical);
+    const transition = candidate.transition;
+    return typeof candidate.revision === 'string' && loginFingerprint(candidate.login) && loginFingerprint(candidate.canonical)
+        && (transition === undefined || (!!transition && loginFingerprint(transition.from) && digest(transition.before) && digest(transition.after)));
 }
 
 export interface ClaudeUsageFile extends Binding {
@@ -15,7 +21,6 @@ export interface ClaudeUsageFile extends Binding {
 export interface UsageRenewalReceipt { before: string; after: string; login: string }
 
 export function validUsageRenewalReceipt(receipt: UsageRenewalReceipt | undefined): boolean {
-    const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
     return !!receipt && digest(receipt.before) && digest(receipt.after)
         && loginFingerprint(receipt.login);
 }
@@ -25,11 +30,15 @@ const bindingKey = (key: string) => key + ':claude-renewal';
 /** One durable row per store, never a chain of credentials. Its absence is
  * exactly the pre-renewal scope. Only our own verified write can create it. */
 export async function claudeUsageFile(input: Omit<ClaudeUsageFile, 'canonical' | 'prior'>): Promise<ClaudeUsageFile> {
-    const { key, revision, login } = input;
+    const { key, revision, login, digest } = input;
     const { getConfigStrict } = await import('../config/configStore.js');
     const saved = await getConfigStrict<unknown>(bindingKey(key), null);
     const prior = validBinding(saved) ? saved : null;
-    const canonical = prior?.revision === revision && prior.login === login ? prior.canonical : login;
+    const transition = prior?.transition;
+    const matchesLogin = transition
+        ? (prior?.login === login && transition.after === digest) || (transition.from === login && transition.before === digest)
+        : prior?.login === login;
+    const canonical = prior?.revision === revision && matchesLogin ? prior.canonical : login;
     return { ...input, canonical, prior };
 }
 
@@ -56,18 +65,36 @@ export function noteQuotaRenewal(file: string, receipt?: UsageRenewalReceipt): v
     if (receipt?.before === capture.source.digest) capture.receipt = receipt;
 }
 
-/** Never link on account ID, mtime, a refresh status alone, or a staged recovery file.
- * Require both sides of the actual provider-backed replacement to match the
- * selected inputs and commit only against the revision and binding observed. */
+/** Record the exact two sides before the atomic rename in the managed runtime.
+ * Other processes can continue to use the same lease while it is in flight.
+ * If the replacement fails, only the previously verified bytes still match. */
+export async function stageQuotaRenewal(file: string, receipt: UsageRenewalReceipt): Promise<void> {
+    const source = active.getStore()?.source;
+    if (!source || path.resolve(file) !== path.join(source.root, '.credentials.json')
+        || receipt.before !== source.digest || !validUsageRenewalReceipt(receipt)) return;
+    // Access-only renewal needs no transition when a stable binding already names the active login.
+    if (source.login === receipt.login && !source.prior?.transition) return;
+    await writeBinding(source, { revision: source.revision, login: receipt.login, canonical: source.canonical,
+        transition: { from: source.login, before: receipt.before, after: receipt.after } });
+}
+
+/** Never link on account ID, mtime, a refresh status alone, or a staged recovery file. */
 export async function bindUsageRenewal(capture: Capture, current?: ClaudeUsageFile): Promise<boolean> {
     const { source, receipt } = capture;
     if (!receipt || !current || current.key !== source.key || current.revision !== source.revision
         || current.digest !== receipt.after || current.login !== receipt.login) return false;
-    if (source.login === current.login) return true;
+    const transition = current.prior?.transition;
+    const stagedHere = transition?.before === source.digest && transition.from === source.login
+        && transition.after === current.digest && current.canonical === source.canonical;
+    if (source.login === current.login && !stagedHere) return true;
+    return writeBinding(stagedHere ? current : source, { revision: source.revision, login: current.login, canonical: source.canonical });
+}
+
+async function writeBinding(source: ClaudeUsageFile, binding: Binding): Promise<boolean> {
     const { getConfigWithClient } = await import('../config/configStore.js');
     const { db } = await import('../db/connection.js');
     const key = bindingKey(source.key);
-    const value = JSON.stringify({ revision: source.revision, login: current.login, canonical: source.canonical });
+    const value = JSON.stringify(binding);
     return db.transaction(async trx => {
         if (await getConfigWithClient(source.key, '', trx, true) !== source.revision) return false;
         const table = () => trx('system_configs');
