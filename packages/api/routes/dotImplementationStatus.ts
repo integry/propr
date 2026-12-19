@@ -8,12 +8,27 @@ const labels = new Map([
 const active = new Set(['processing', 'claude_execution', 'claude_execution_started', 'pending']);
 const boundaries = new Set(['completed', 'failed', 'cancelled', 'pending']);
 
+function historyState(row?: Record<string, unknown>): string {
+  return typeof row?.state === 'string' ? row.state.toLowerCase() : '';
+}
+
+function isRunBoundary(row: Record<string, unknown>): boolean {
+  const state = historyState(row);
+  if (boundaries.has(state)) return true;
+  // The coordinator records previousState on real state transitions, even
+  // when the new processing row repeats the old state after a stalled retry.
+  // agent.runtime and other informational rows may also repeat 'processing'.
+  const metadata = row.metadata as { previousState?: unknown } | null | undefined;
+  return state === 'processing' && typeof metadata?.previousState === 'string';
+}
+
 /** Live-only projection onto the existing scoped task read. Never copy free text, leases, or snapshots. */
 export async function readDotImplementationStatus(database: Knex, taskId: string, repository: string,
-  history: readonly { state?: string; timestamp?: string | number }[]): Promise<string | undefined> {
-  if (!active.has(history.at(-1)?.state?.toLowerCase() ?? '')) return;
-  const boundary = [...history].reverse().find(item => boundaries.has(item.state?.toLowerCase() ?? ''));
-  const since = boundary ? new Date(boundary.timestamp ?? '').getTime() : 0;
+  history: readonly Record<string, unknown>[]): Promise<string | undefined> {
+  if (!active.has(historyState(history.at(-1)))) return;
+  const boundary = [...history].reverse().find(isRunBoundary);
+  const timestamp = boundary?.timestamp;
+  const since = boundary ? new Date(typeof timestamp === 'string' || typeof timestamp === 'number' ? timestamp : '').getTime() : 0;
   if (!Number.isFinite(since)) return;
   try {
     const now = Date.now();

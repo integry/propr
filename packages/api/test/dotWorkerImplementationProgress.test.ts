@@ -76,6 +76,36 @@ test('Task Details reads only the current implementation stage before the Dot le
   await f.queue.cancel(id);
   assert.equal(await status(), undefined);
   assert.deepEqual(toolValue(await publish(next.lease)), { accepted: false });
+  // Real coordinator transitions carry previousState, even a same-id, same-state
+  // retry. Supplemental runtime events may repeat processing without that marker.
+  const processing = (ago: number, metadata: object, reason: string) => database('task_history').insert({
+    task_id: taskId, state: 'processing', timestamp: new Date(Date.now() - ago).toISOString(),
+    reason, metadata: JSON.stringify(metadata),
+  });
+  const queuedWork = { taskId, repository: repo, kind: 'execute', prompt: 'fixture', model: 'gpt-6.3-astra',
+    baseSha: 'b'.repeat(40), expiresAt: Date.now() + 60_000 } as const;
+  const oldId = 'retry-orphaned-implementation';
+  await f.queue.enqueue({ ...queuedWork, id: oldId });
+  await database('dot_agent_work').where({ id: oldId }).update({ enqueued_at: Date.now() - 6_000 });
+  const claim = async () => toolValue(await tool(f, token, 'claim_dot_work', { repository: repo })).assignment;
+  const old = await claim();
+  const report = (work: { id: string; lease: string }, stage: string) => tool(f, token, 'report_dot_work_progress', {
+    repository: repo, id: work.id, lease: work.lease, progress: { stage, message: 'PRIVATE-FIXTURE undisclosed milestone' },
+  });
+  await processing(4_000, { event: 'agent.runtime' }, 'Agent dot ran a CLI');
+  assert.deepEqual(toolValue(await report(old, 'testing')), { accepted: true });
+  assert.equal(await status(), 'Checking the implementation', 'same-run informational events cannot clear progress');
+  await processing(2_000, { previousState: 'processing', attempts: 1 }, 'Starting issue processing');
+  assert.equal((await f.queue.read(oldId))?.state, 'leased');
+  assert.equal(await status(), undefined, 'new coordinator run must not borrow a still-live old lease milestone');
+  const currentId = 'retry-current-implementation';
+  await f.queue.enqueue({ ...queuedWork, id: currentId });
+  assert.equal(await status(), 'Waiting for Dot to pick up work', 'old lease must not make the new assignment ambiguous');
+  const current = await claim();
+  assert.equal(current.id, currentId);
+  assert.deepEqual(toolValue(await report(current, 'editing')), { accepted: true });
+  assert.deepEqual(toolValue(await report(old, 'reporting')), { accepted: true });
+  assert.equal(await status(), 'Editing the implementation', 'late progress from the predecessor cannot overwrite the current run');
   await database.schema.dropTable('dot_agent_work');
   assert.equal(await status(), undefined, 'a pre-Dot schema still serves task history');
 });

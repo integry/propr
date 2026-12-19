@@ -112,7 +112,7 @@ async function getHistoryFromDb(db: Knex, taskId: string, previewReader: typeof 
 } | null> {
   try {
     const task = await db('tasks').where({ task_id: taskId }).first();
-    const historyRecords = await db('task_history').where({ task_id: taskId }).orderBy('timestamp', 'asc');
+    const historyRecords = await db('task_history').where({ task_id: taskId }).orderBy('timestamp', 'asc').orderBy('history_id', 'asc');
     if (!task || historyRecords.length === 0) return null;
 
     const taskInfo = buildTaskInfoFromDb(taskId, task, parseJobData(task.initial_job_data));
@@ -137,7 +137,7 @@ async function getHistoryFromDb(db: Knex, taskId: string, previewReader: typeof 
     );
 
     Object.assign(taskInfo, taskModelIdentity(task, historyRecords, llmExecutions, agentRuns.get(taskId)));
-    const dotStatus = await readDotImplementationStatus(db, taskId, task.repository, historyRecords);
+    const dotStatus = await readDotImplementationStatus(db, taskId, task.repository, history);
     if (dotStatus) taskInfo.dotImplementationStatus = dotStatus;
     applyMetadataFlags(taskInfo, history);
 
