@@ -1,4 +1,5 @@
 import { isReviewProcessorReceipt } from '@propr/shared';
+import { readDotImplementationStatus } from './dotImplementationStatus.js';
 import { addTaskGitHubGrants } from './taskGitHubGrants.js';
 import { fetchUsageMetrics } from './taskHistoryUsage.js';
 import { loadAgentRunsByTask, taskModelIdentity } from './taskModelIdentity.js';
@@ -136,6 +137,8 @@ async function getHistoryFromDb(db: Knex, taskId: string, previewReader: typeof 
     );
 
     Object.assign(taskInfo, taskModelIdentity(task, historyRecords, llmExecutions, agentRuns.get(taskId)));
+    const dotStatus = await readDotImplementationStatus(db, taskId, task.repository, historyRecords);
+    if (dotStatus) taskInfo.dotImplementationStatus = dotStatus;
     applyMetadataFlags(taskInfo, history);
 
     return { history, taskInfo, ...usage, ...(previewMedia.length ? { previewMedia } : {}) };

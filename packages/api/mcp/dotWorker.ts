@@ -67,7 +67,7 @@ function assignmentForWorker(assignment: Awaited<ReturnType<Queue['claim']>>, in
     ...original,
     ...(includeSubagentDefaults && dotSubagentDefaults && { dotSubagentDefaults }),
     ...(includeReviewStrategy && assignment.prReview === true && assignment.kind === 'analyze'
-      && assignment.baseSha && /^[a-f0-9]{40}$/u.test(assignment.baseSha)
+      && assignment.baseSha && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(assignment.baseSha)
       && { reviewStrategy: dotReviewStrategy(dotSubagentDefaults) }),
   };
 }

@@ -97,7 +97,7 @@ The suggested child model is Astra 6.2. Configured child model and effort take p
 
 ### Implementation self-review and live progress
 
-Dot reviews the full final patch against the assigned commit and the task's acceptance criteria before it hands the patch to ProPR. If a check or review finds a problem, Dot corrects it, reruns the affected checks and reviews the revised patch. If a required check cannot run or a blocker remains, Dot reports failure without a patch. Progress is visible through the existing `report_dot_work_progress` milestones, separate from lease renewal. These milestones describe what the client reports; they are not independent proof of a passing test or permission to publish. ProPR retains publication control.
+Dot reviews the full final patch against the assigned commit and the task's acceptance criteria before it hands the patch to ProPR. If a check or review finds a problem, Dot corrects it, reruns the affected checks and reviews the revised patch. If a required check cannot run or a blocker remains, Dot reports failure without a patch. While an implementation is running, its Task Details page refreshes a single Dot status (for example **Editing the implementation** or **Checking the implementation**) from `report_dot_work_progress`. The live status is scoped to the current assignment; it never includes the worker’s free text. Progress is separate from lease renewal. These milestones describe what the client reports; they are not independent proof of a passing test or permission to publish. ProPR retains publication control.
 
 ## Worker loop
 
