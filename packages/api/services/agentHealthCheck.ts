@@ -30,6 +30,7 @@ export function agentHealthModel(config: AgentConfig): string | undefined {
 
 export interface AgentHealthResult {
   agentId: string;
+  accountIdentifier?: string;
   status: 'ready' | 'error' | 'disabled' | 'preparing';
   model?: string;
   error?: string;
@@ -110,6 +111,7 @@ function credentialCheckResult(agentId: string, model: string, credentials: Agen
 
 export function createAgentHealthCheck(dependencies: {
   loadAgents: () => Promise<AgentConfig[]>;
+  readAccountIdentifier?: (config: AgentConfig, localImage?: string) => Promise<string | undefined>;
   readDotWorkerSetupStatus?: () => Promise<DotWorkerSetupStatus>;
   readDotSetup?: (includePending: boolean) => Promise<DotSetupChecklist>;
   createAgent: (config: AgentConfig) => Pick<Agent, 'analyze' | 'checkCredentials' | 'credentialProblem'>;
@@ -226,9 +228,14 @@ export function createAgentHealthCheck(dependencies: {
     return checkLocalOrRemote(agentId, config, fresh);
   }
 
+  async function withAccount(config: AgentConfig, result: AgentHealthResult, localImage?: string): Promise<AgentHealthResult> {
+    const accountIdentifier = await dependencies.readAccountIdentifier?.(config, localImage);
+    return accountIdentifier ? { ...result, accountIdentifier } : result;
+  }
+
   async function checkLocalOrRemote(agentId: string, config: AgentConfig, fresh: boolean): Promise<AgentHealthResult | undefined> {
     const remote = await remoteCheck(config, fresh);
-    if (remote) return currentRemoteResult(config, fresh, remote);
+    if (remote) return currentRemoteResult(config, fresh, await withAccount(config, remote));
     const key = JSON.stringify(config);
     let preparationResult: AgentHealthResult | undefined;
     if (dependencies.imageExists && dependencies.prepareImage) {
@@ -281,6 +288,7 @@ export function createAgentHealthCheck(dependencies: {
       await existing;
       return check(agentId);
     }
+    let localImage: string | undefined;
     const probe = async (): Promise<AgentHealthResult> => {
       const model = agentHealthModel(config);
       if (!model) return { agentId, status: 'error', errorCode: 'unknown', error: 'No models configured. Edit this agent to add a model.' };
@@ -289,6 +297,7 @@ export function createAgentHealthCheck(dependencies: {
         if (!resolved.image || (dependencies.resolveExecutionImage && dependencies.imageExists && !await dependencies.imageExists(resolved.image))) {
           return preparationResult ?? { agentId, model, status: 'error', errorCode: 'unknown', error: redactSecrets(resolved.error || 'Agent image is unavailable.').slice(0, 2000) };
         }
+        localImage = resolved.image;
         const agent = dependencies.createAgent({ ...config, dockerImage: resolved.image });
         // A login the container cannot read fails every run: name the fix
         // from a local file check instead of spending a provider call.
@@ -314,7 +323,7 @@ export function createAgentHealthCheck(dependencies: {
         return { agentId, model, status: 'error', errorCode: healthErrorCode(error), error: redactSecrets(error instanceof Error ? error.message : 'Agent check failed.').slice(0, 2000) };
       }
     };
-    const promise = probe().finally(() => {
+    const promise = probe().then(result => withAccount(config, result, localImage)).finally(() => {
       if (inFlight.get(key) === promise) inFlight.delete(key);
     });
     inFlight.set(key, promise);

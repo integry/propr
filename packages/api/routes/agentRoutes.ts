@@ -25,7 +25,7 @@ import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
 import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
 import type { DotPollRedis } from '../mcp/dotWorkerPolling.js';
-import { remoteCredentialProblem } from '../services/agentCredentialStore.js';
+import { readStoredAccountIdentifier, remoteCredentialProblem } from '../services/agentCredentialStore.js';
 import { createOpenCodeModelDiscovery } from '../services/openCodeModelDiscovery.js';
 import { registerPiModelDiscoveryRoutes } from './piModelDiscoveryRoutes.js';
 
@@ -271,6 +271,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
     resolveExecutionImage: resolveHealthCheckImage,
     remoteReadiness: async config => checkRemoteRuntimeReadiness(config, await effectiveAgentRuntimeName(config)),
     remoteCredentialProblem,
+    readAccountIdentifier: readStoredAccountIdentifier,
   });
 
   router.post('/:agentId/health', requireManageAgents, async (req: Request, res: Response): Promise<void> => {
@@ -280,7 +281,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      if (result.dotPendingWork) res.setHeader('Cache-Control', 'no-store');
+      if (result.dotPendingWork || result.accountIdentifier) res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch {
       res.status(500).json({ error: 'Could not check agent health' });

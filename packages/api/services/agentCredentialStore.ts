@@ -1,3 +1,4 @@
+import { accountIdentifier, grokWhoami } from './agentAccountIdentifier.js';
 import * as usageCore from '@propr/core';
 import { mkdirSync } from 'node:fs';
 import {
@@ -89,6 +90,19 @@ function reader(stores: AgentCredentialStores, onError?: () => void) {
       return undefined;
     }
   };
+}
+
+/** Optional display metadata must never prevent an agent health check. */
+export async function readStoredAccountIdentifier(agent: AgentConfig, localImage?: string): Promise<string | undefined> {
+  if (agent.type === 'dot' || environmentCredentialPresent(agent)) return;
+  try {
+    const stores = agent.type === 'vibe' ? { config: resolveVibeExecutionConfigPath(agent) } : resolveAgentCredentialStores(agent);
+    const whoami = agent.type === 'grok' && localImage
+      ? (session: string) => grokWhoami(localImage, session) : undefined;
+    return await accountIdentifier(agent, reader(stores), fetch, whoami);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The current file for a read-modify-write: missing reads as undefined, any read failure is refused. */

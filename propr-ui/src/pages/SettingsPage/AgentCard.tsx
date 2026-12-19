@@ -377,6 +377,12 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
         </div>
       </div>
 
+      {agent.enabled && health?.status !== 'checking' && health?.accountIdentifier && (
+        <div className="mt-1 break-all text-xs text-slate-600">
+          {agent.type === 'pi' || agent.type === 'opencode' ? 'Default model account' : 'Account'}{' '}
+          <bdi className="font-medium text-slate-800">{health.accountIdentifier}</bdi>
+        </div>
+      )}
       <AgentCardHealth agent={agent} health={health} onLogin={onLogin} onRecheck={recheckHealth}
         readOnly={readOnly} modelActions={modelActions} />
       {agent.type !== 'dot' && <AgentRuntimeLabel runtime={executionRuntime} />}
