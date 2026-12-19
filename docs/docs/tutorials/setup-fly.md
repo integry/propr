@@ -292,7 +292,15 @@ Direct webhooks wake the Machine, and ProPR requests redelivery from the GitHub 
 
 ### Add secrets after deployment
 
-For credentials such as the Sprites token, the Fly Machines deploy token or the GitHub OAuth client secrets, add the entries to your private environment file and rerun the deploy command above. If you set a new secret directly on the control-plane app, for example with `fly secrets set SPRITES_TOKEN="$SPRITES_TOKEN" --app "$APP"`, rerun `propr deploy fly` with the same app and deployment options. Use the environment file from the original deploy and update any entries there that would overwrite the secrets you just set.
+For credentials such as the Sprites token, the Fly Machines deploy token or the GitHub OAuth client secrets, add the entries to your private environment file and rerun the deploy command above. You can also pass a runtime token to that full deploy without putting its value on the command line:
+
+```bash
+propr deploy fly --app "$APP" --env-file "$ENV_FILE" --sprites-token-file "$SPRITES_TOKEN_FILE"
+```
+
+Keep the original deployment options. For Fly Machines instead, use `--agent-fly-token-file` with the **agent app's** deploy token. These options read one line from a private file; use `-` for a pipe or stdin redirection. On Unix, the file must belong to the user running the command and have no group or other permissions (`chmod 600`); a symlink is allowed only if its opened target meets those checks. On Windows, use a file restricted to your account, since the CLI does not inspect Windows access-control lists. The file-supplied value takes precedence over the existing runtime token mapping. This does not change how the CLI signs in to Fly to deploy its control plane.
+
+If you set a secret directly on the control-plane app, rerun `propr deploy fly` with the same app and deployment options. Use the environment file from the original deploy and update any entries there that would overwrite the secrets you just set. A restart or `--update` alone does not add a new secret mapping.
 
 The redeploy reads the names from `fly secrets list` and adds the corresponding environment variable mappings to the ProPR app container. A standard shared ProPR App deployment can reuse its enrolled token and deploy-managed relay URL without `propr login`. Pass `--relay` to enroll a replacement token. If you set `PROPR_GH_RELAY_URL` in your environment file, keep it there for device sign-in. For a custom relay, also keep `PROPR_GH_DEVICE_CLIENT_ID` in the file.
 

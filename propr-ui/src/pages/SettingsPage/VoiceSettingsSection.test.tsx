@@ -71,6 +71,7 @@ describe('VoiceSettingsSection', () => {
     );
 
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: 'voice' } });
+    fireEvent.click(screen.getByRole('button', { name: /Voice briefings/ }));
     expect(screen.getByRole('checkbox', { name: 'Enable voice briefings' })).toBeInTheDocument();
   });
 });

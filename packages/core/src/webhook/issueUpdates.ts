@@ -11,6 +11,8 @@ import { checkCommentIgnore, filterCommentByAuthor } from '../utils/commentFilte
 import { activeIssueForUpdates } from './issueUpdateActivity.js';
 import { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_RETENTION_SECONDS as WEEK, pendingIssueHandoff, retainIndexedDrain } from './issueUpdateHandoff.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
+import { releaseIfUnchanged, releaseIssueUpdateDrain, type DrainObligation, type PollDrain } from './issueUpdateBranchDrain.js';
+export { retainIssueUpdateDrain, promoteIssueUpdatePublication, releaseIssueUpdateDrain } from './issueUpdateBranchDrain.js';
 
 export type IssueUpdateTarget = { repoOwner: string; repoName: string; number: number };
 export type IssueUpdate = {
@@ -38,11 +40,6 @@ const CLEAR_PR = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.cal
 // an older PR never replaces the pointer a later task already published.
 const RECORD_PR_IF_NEWER = `local current = tonumber(redis.call('get', KEYS[1]))
 if current and current > tonumber(ARGV[1]) then return 0 end; redis.call('set', KEYS[1], ARGV[1]); return 1`;
-// Releases a retained obligation only if it is still the version being
-// settled: a concurrent writer may have replaced it with one still owed.
-const HDEL_IF_UNCHANGED = `if redis.call('hget', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('hdel', KEYS[1], ARGV[1]) end; return 0`;
-const releaseIfUnchanged = (redis: UpdateStore, hash: string, field: string, version: string) =>
-    redis.eval(HDEL_IF_UNCHANGED, 1, hash, field, version);
 // Retains a redirection for a drain replayed from the sweep's snapshot: only
 // while that drain version is still retained (not settled, nor retained again
 // since), and never over a redirection already retained, which may be newer.
@@ -422,27 +419,7 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
     return null;
 }
 
-type PollDrain = { polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } };
-type DrainObligation = PollDrain & { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
 const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
-const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(target)}|branch:${branch}`;
-
-/**
- * Retains the final drain before post-processing can open a PR for `branch`,
- * so updates arriving after the last agent checkpoint stay owed to whatever PR
- * is opened even if the worker cannot record the drain afterwards. The worker
- * must not proceed to open a PR when this fails.
- */
-export async function retainIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: PollDrain & { branch: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
-    const obligation: DrainObligation = { polling: drain.polling, target, branch: drain.branch, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
-    await retainIndexedDrain(redis, key(target), pendingDrainField(target, drain.branch), JSON.stringify(obligation));
-}
-
-/** Releases a drain retained for a branch on which no PR was opened. */
-export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget, branch: string): Promise<void> {
-    await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, branch));
-}
 
 /**
  * Publishes an opened PR's pointer and hands every update the worker did not
@@ -453,7 +430,7 @@ export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueU
  * @returns the updates now owed a redirection to the PR.
  */
 export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: PollDrain & { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
+    drain: PollDrain & { pr: number; since: number; applied: Iterable<string>; branch?: string; publicationTaskId?: string; owedAt?: number }): Promise<IssueUpdate[]> {
     const field = drainField(target, drain.pr);
     const obligation: DrainObligation = { polling: drain.polling, target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     const version = JSON.stringify(obligation);
@@ -466,7 +443,7 @@ export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target:
     // Release only the versions this drain settled; a drain retained again
     // meanwhile (a retry with another applied set) stays owed.
     await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, version);
-    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
+    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch, { taskId: drain.publicationTaskId, pr: drain.pr });
     return unhandled;
 }
 
@@ -538,6 +515,7 @@ async function settleDrain(redis: UpdateStore, field: string, raw: string,
         await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, raw);
         return;
     }
+    if (drain.publicationTaskId && !drain.pr) return; // A branch alone is not a PR receipt for this task.
     const pr = drain.pr ?? await options.findPullRequest(drain.target, drain.branch!);
     if (pr) await replayDrain(redis, field, raw, { ...drain, pr });
 }

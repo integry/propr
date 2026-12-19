@@ -1,3 +1,4 @@
+import { setupCiPrOwnership, readLabeledCiPr } from './fixtures/ciPrOwnership.js';
 import { after, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { closeConnection } from '../packages/core/src/db/connection.js';
@@ -14,6 +15,8 @@ const EXIT = { annotation_level: 'failure', path: '.github', message: 'Process c
 function evidence(overrides: Partial<CiInfrastructureEvidence>): CiInfrastructureEvidence {
     return { kind: 'check_run', state: 'failure', texts: [], annotations: [EXIT], failedSteps: null, ...overrides };
 }
+
+setupCiPrOwnership();
 
 describe('infrastructure-only CI failure classifier', () => {
     test('the stalled apt mirror of #3703 (Chromium install timed out) is infrastructure', () => {
@@ -225,7 +228,7 @@ describe('infrastructure-only failure handling', () => {
         try {
             // A follow-up — and the suspension its implementation records — only ever starts from a posted CI-failure comment.
             const result = await postCiFailureFollowup(request(), 'infra', {
-                isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never, loadProprCancelledRuns: async () => [],
+                readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never, loadProprCancelledRuns: async () => [],
             });
 
             assert.deepEqual(result, { posted: false, reason: 'infrastructure' });
@@ -243,7 +246,7 @@ describe('infrastructure-only failure handling', () => {
 
         // Another job failing the same way is handled the same way: still no comment, no re-run.
         const again = await postCiFailureFollowup({ ...request(), evidence: { ...request().evidence, source: 'check-run:Other' } }, 'infra-2', {
-            isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never, loadProprCancelledRuns: async () => [],
+            readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never, loadProprCancelledRuns: async () => [],
         });
         assert.deepEqual(again, { posted: false, reason: 'infrastructure' });
         assert.deepEqual(octokit.comments, []);
@@ -256,7 +259,7 @@ describe('infrastructure-only failure handling', () => {
         setPullRequestStatusSyncRunner(() => { throw new Error('status sync down'); });
         try {
             const result = await postCiFailureFollowup(request(), 'infra-status-down', {
-                isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never, loadProprCancelledRuns: async () => [],
+                readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never, loadProprCancelledRuns: async () => [],
             });
             assert.deepEqual(result, { posted: false, reason: 'infrastructure' });
             assert.deepEqual(octokit.comments, []);
@@ -271,7 +274,7 @@ describe('infrastructure-only failure handling', () => {
         const octokit = createOctokit({ annotations: [
             { annotation_level: 'failure', path: 'test/catalog.test.ts', start_line: 4, message: 'Error: connect ECONNREFUSED 127.0.0.1:8787' },
         ] });
-        const result = await postCiFailureFollowup(request(), 'code', { isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
+        const result = await postCiFailureFollowup(request(), 'code', { readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
         assert.equal(result.reason, 'posted');
         assert.equal(octokit.comments.length, 1);
         assert.equal(octokit.routes.some(isRerunRoute), false);
@@ -290,7 +293,7 @@ describe('infrastructure-only failure handling', () => {
                 { name: 'Upload test logs', status: 'in_progress', conclusion: null },
             ],
         });
-        const result = await postCiFailureFollowup(request(), 'test-then-runner-lost', { isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
+        const result = await postCiFailureFollowup(request(), 'test-then-runner-lost', { readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
         assert.equal(result.reason, 'posted');
         assert.equal(octokit.comments.length, 1);
         assert.equal(octokit.routes.some(isRerunRoute), false);
@@ -311,7 +314,7 @@ describe('infrastructure-only failure handling', () => {
                 { name: 'Run npm test', status: 'completed', conclusion: 'skipped' },
             ],
         });
-        const result = await postCiFailureFollowup(request(), 'lockfile-then-network', { isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
+        const result = await postCiFailureFollowup(request(), 'lockfile-then-network', { readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
         assert.equal(result.reason, 'posted');
         assert.equal(octokit.comments.length, 1);
         assert.equal(octokit.routes.some(isRerunRoute), false);
@@ -320,7 +323,7 @@ describe('infrastructure-only failure handling', () => {
     test('an unreadable job keeps runner-problem output a code failure', async () => {
         const redis = createRedis();
         const octokit = createOctokit({ jobError: Object.assign(new Error('Not Found'), { status: 404 }) });
-        const result = await postCiFailureFollowup(request(), 'job-unreadable', { isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
+        const result = await postCiFailureFollowup(request(), 'job-unreadable', { readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
         assert.equal(result.reason, 'posted');
         assert.equal(octokit.comments.length, 1);
     });
@@ -391,7 +394,7 @@ describe('unreadable annotations never make a failure infrastructure', () => {
         const redis = createRedis();
         const octokit = createOctokit({ annotationsError: Object.assign(new Error('Service Unavailable'), { status: 503 }) });
         const failing = { ...request(), evidence: { ...request().evidence, fallbackExcerpt: shutdown } };
-        const result = await postCiFailureFollowup(failing, 'unreadable', { isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
+        const result = await postCiFailureFollowup(failing, 'unreadable', { readCurrentPr: readLabeledCiPr, isEnabled: async () => true, getOctokit: async () => octokit, redisClient: redis as never });
 
         assert.equal(result.reason, 'posted');
         assert.equal(octokit.comments.length, 1);

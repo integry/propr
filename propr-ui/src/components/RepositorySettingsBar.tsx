@@ -33,7 +33,7 @@ const AutoCiFollowupControl: React.FC<{
     >
       <span className="min-w-0">
         <span className="block">Auto CI follow-up</span>
-        <span className="mt-1 block text-slate-500">When a GitHub Actions run fails, ProPR automatically sends a corrective task.</span>
+        <span className="mt-1 block text-slate-500">Automatically fix failed checks on pull requests with the configured PR label.</span>
       </span>
       <input
         type="checkbox"

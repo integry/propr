@@ -27,7 +27,8 @@ import { resolveModelAlias } from '../config/modelAliases.js';
 import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
-import { isCiFailureFollowupComment, stripCiFailureFollowupMarker } from './ciFailureFollowup.js';
+import { hasAutoCiPrLabel } from './autoCiPrLabel.js';
+import { isAutomaticCiRequest, isCiFailureFollowupComment, stripCiFailureFollowupMarker } from './ciFailureFollowup.js';
 import { commentAuthorMayFollowUp, commentSeatConsumed, getSystemBotUsernames, isSystemBotLogin, refuseGatedComment, rememberRefusedComment, wasRefused } from './followupAssignmentGate.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type MatchedPluginCommand, type PluginCommandRun } from '../plugins/pluginCommands.js';
 import { enqueueCommentPluginCommand } from '../plugins/pluginCommandDeliveries.js';
@@ -119,9 +120,9 @@ interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS:
 interface EnqueueCommentOptions { startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
-type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
+type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'ciRequestOrigin' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
 type CommandJobFields = Pick<CommentJobData, 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions'>;
-type PRComment = { id: number; created_at: string; updated_at: string; body: string; user: { id?: number; login: string; type?: string }; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
+type PRComment = { ciRequestOrigin?: 'automatic' | 'explicit_api'; id: number; created_at: string; updated_at: string; body: string; user: { id?: number; login: string; type?: string }; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
 type ManualCommandTakeover = { workEpoch: number; hadAutomaticWork: boolean; commentRevisionIdentity: string };
 
 /**
@@ -802,19 +803,19 @@ function acceptedCommentDisposition(commentId: number, seatConsumed: boolean): D
     };
 }
 
-function prepareCiFollowupComment(
-    comment: PRComment,
-    commentAuthor: string,
-    configuredBotUsernames: Set<string>,
-): { comment: PRComment; isSystemCiFollowupComment: boolean } {
-    const isSystemCiFollowupComment = configuredBotUsernames.has(commentAuthor)
-        && isCiFailureFollowupComment(comment.body);
-    return {
-        isSystemCiFollowupComment,
-        comment: isSystemCiFollowupComment
-            ? { ...comment, body: stripCiFailureFollowupMarker(comment.body) }
-            : comment,
-    };
+function prepareCiFollowupComment(comment: PRComment, eventType: CommentEventType, configuredBotUsernames: Set<string>) {
+    const app = configuredBotUsernames.has(comment.user.login);
+    const isSystemCiFollowupComment = app && isCiFailureFollowupComment(comment.body);
+    const automatic = eventType === 'issue_comment' && isAutomaticCiRequest(comment.user, comment.body, app);
+    return { isSystemCiFollowupComment, comment: {
+        ...comment,
+        ciRequestOrigin: automatic ? 'automatic' as const : undefined,
+        body: isSystemCiFollowupComment ? stripCiFailureFollowupMarker(comment.body) : comment.body,
+    } };
+}
+
+async function automaticCiWithdrawn(comment: PRComment, labels: Label[]): Promise<boolean> {
+    return comment.ciRequestOrigin === 'automatic' && !await hasAutoCiPrLabel(labels);
 }
 
 function shouldFilterSystemComment(shouldFilter: boolean, isSystemUltrafixComment: boolean, isSystemCiFollowupComment: boolean): boolean {
@@ -1091,7 +1092,8 @@ export async function dispatchPostedFollowup(
     correlationId: string,
     config: CommentEventConfig,
 ): Promise<CommentDispatchOutcome> {
-    const { owner, repo, prNumber, comment, userId, branchName } = input;
+    const { owner, repo, prNumber, userId, branchName } = input;
+    const comment = { ...input.comment, ciRequestOrigin: 'explicit_api' as const };
     const parsedCommand = parseSlashCommand(comment.body);
     const claimKey = parsedCommand ? commandClaimKey(input, 'issue_comment', comment) : `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
     const claimed = await claimCommentForProcessing(config.redisClient, claimKey);
@@ -1211,9 +1213,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     // The marker authenticates the otherwise-filtered ProPR bot comment at the
     // intake boundary. It is control metadata and must never reach the agent.
     const { comment, isSystemCiFollowupComment } = prepareCiFollowupComment(
-        rawComment,
-        commentAuthor,
-        configuredBotUsernames,
+        rawComment, eventType, configuredBotUsernames,
     );
 
     const authorType = comment.user.type ?? null;
@@ -1262,8 +1262,10 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     }, skipIfPaused);
     if (command) return command;
 
-    // Fetch PR labels early to check for processing label
-    const { prLabels } = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
+    // Reuse the live branch and labels for intake and the queue payload.
+    const prData = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
+    const { prLabels } = prData;
+    if (await automaticCiWithdrawn(comment, prLabels)) return { status: 'ignored', reason: 'missing_ci_pr_label' };
     const hasProcessingLabel = await prHasProcessingLabel(prLabels);
 
     // Check trigger: PR must have a processing label OR comment must contain trigger keyword
@@ -1282,10 +1284,6 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const refusal = await checkFollowupAssignmentGate(gateCheck);
     if (refusal) return refusal;
 
-    if (hasProcessingLabel) {
-        correlatedLogger.debug({ pullRequestNumber: prNumber, commentId: comment.id, prLabels: prLabels.map(l => l.name) }, 'PR has processing label, processing comment');
-    }
-
     const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
     const alreadyQueued = await redisClient.get(commentTrackingKey);
     if (alreadyQueued) {
@@ -1300,7 +1298,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
     }
 
-    await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
+    await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, prefetchedPRData: prData, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
     return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
 }
 
@@ -1351,6 +1349,7 @@ async function storeCommentForBatch(comment: BatchComment, commentAuthor: string
     }
 
     const pendingComment: UnprocessedComment = {
+        ...(comment.ciRequestOrigin ? { ciRequestOrigin: comment.ciRequestOrigin } : {}),
         id: comment.id,
         createdAt: comment.created_at,
         body: pendingCommentBody,
@@ -1395,7 +1394,7 @@ async function getLivePRBranchAndLabels(repoContext: RepoContext): Promise<PRBra
     return { branchName: pr.head.ref, prLabels: pr.labels || [] };
 }
 
-function prepareComment(comment: { id: number; created_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventType: CommentEventType, keywords: string[]): { enhancedBody: string; unprocessedComment: UnprocessedComment; llmFromKeywords: string | null } {
+function prepareComment(comment: { ciRequestOrigin?: 'automatic' | 'explicit_api'; id: number; created_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventType: CommentEventType, keywords: string[]): { enhancedBody: string; unprocessedComment: UnprocessedComment; llmFromKeywords: string | null } {
     const llmFromKeywords = keywords.length > 0 ? extractLlmFromKeywords(comment.body, keywords) : null;
     let enhancedBody = keywords.length > 0 ? stripKeywordsFromBody(comment.body, keywords) : comment.body;
 
@@ -1405,7 +1404,7 @@ function prepareComment(comment: { id: number; created_at: string; body: string;
     }
 
     const commentType = isReviewComment(comment, eventType) ? 'review' as const : 'issue' as const;
-    const unprocessedComment: UnprocessedComment = { agentAdmissionParentProof: comment.body, id: comment.id, createdAt: comment.created_at, body: enhancedBody, author: commentAuthor, type: commentType, hasCodeContext: commentType === 'review' && !!comment.diff_hunk };
+    const unprocessedComment: UnprocessedComment = { ...(comment.ciRequestOrigin ? { ciRequestOrigin: comment.ciRequestOrigin } : {}), agentAdmissionParentProof: comment.body, id: comment.id, createdAt: comment.created_at, body: enhancedBody, author: commentAuthor, type: commentType, hasCodeContext: commentType === 'review' && !!comment.diff_hunk };
     return { enhancedBody, unprocessedComment, llmFromKeywords };
 }
 

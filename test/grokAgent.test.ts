@@ -8,6 +8,10 @@ import { applyPastedCredential, describePastedCredentials } from '../packages/co
 import { providerCredentialManifest } from '../packages/core/src/agents/credentials/providerManifests.js';
 import { AGENT_LOGIN_DESCRIPTORS, buildAgentLoginCommand } from '@propr/shared';
 
+// Native Grok 2.0.21 output also exercised by the provider transport fixture.
+const STARTUP_VERIFICATION_ERROR = '{"type":"error","message":"Not signed in. To authenticate without a browser, set XAI_API_KEY"}';
+const VERIFICATION_GUIDANCE = 'Grok could not verify credentials. Check the connected account or API key, and make sure ProPR can reach xAI.';
+
 test('both Compose workers can write refreshed Grok credentials back', () => {
     const { services } = parse(readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8'));
     for (const name of ['worker', 'indexing-worker']) {
@@ -32,6 +36,33 @@ test('Grok assembles text chunks and requires a successful end event', () => {
     assert.equal(parseGrokOutput(stream).error, undefined);
     for (const input of ['', 'null', 'bad\n' + stream, '{"type":"end","stopReason":"cancelled"}',
         '{"type":"error","message":"failed"}\n' + stream]) assert.ok(parseGrokOutput(input).error);
+});
+
+test('Grok parses only native error envelopes and never forwards provider-supplied diagnostic text', () => {
+    const privateText = 'https://example.invalid/session?code=fake-secret';
+    const frame = (type: string, fields: object) => JSON.stringify({ type, ...fields });
+    const parsedError = (fields: object) => parseGrokOutput(frame('error', fields));
+    for (const [fields, failure, expected] of [
+        [{ code: 'UNAUTHENTICATED', message: privateText }, 'auth', 'Grok authentication failed. Check this agent’s sign-in or API key, then retry.'],
+        [{ error: { status: 429, message: privateText } }, 'quota', 'Grok usage limit reached. Check the account usage before retrying.'],
+        [{ code: 'model_not_found', message: privateText }, 'model', 'Grok rejected the selected model. Choose a model available to this account and CLI.'],
+        [{ code: 'configuration_error', message: privateText }, 'config', 'Grok CLI rejected a launch option or configuration. Check the agent configuration and CLI version.'],
+    ] as const) {
+        const parsed = parsedError(fields);
+        assert.equal(parsed.failure, failure);
+        assert.equal(parsed.error, expected);
+    }
+    assert.equal(parseGrokOutput(STARTUP_VERIFICATION_ERROR).failure, 'verification');
+    assert.equal(parseGrokOutput(STARTUP_VERIFICATION_ERROR).error, VERIFICATION_GUIDANCE);
+    for (const message of [privateText, 'Currently signed in', 'Already signed in', 'Not signed in', 'Sign in at ' + privateText,
+        JSON.parse(STARTUP_VERIFICATION_ERROR).message + ': ' + privateText,
+        'Authentication failed: token=fake-secret', 'Authentication failed\nhttps://example.invalid/']) {
+        const parsed = parsedError({ message });
+        assert.equal(parsed.failure, undefined);
+        assert.equal(parsed.error, 'Grok reported an error');
+    }
+    assert.equal(parseGrokOutput(frame('text', { data: 'Authentication failed', code: '401' })).failure, undefined);
+    assert.equal(parseGrokOutput(frame('end', { stopReason: privateText })).error, 'Grok stopped before completing the turn');
 });
 
 test('Grok pasted subscriptions require an xAI account key and user ID', () => {
@@ -87,6 +118,7 @@ test('Grok analysis forwards the deadline and treats nonzero exits and timeouts 
     let subscription = false;
     let stdout = '{"type":"text","data":"OK"}\n{"type":"end","stopReason":"end_turn"}';
     let exitCode = 0;
+    let stderr = '';
     let timedOut = false;
     t.mock.method(DockerRuntime.prototype, 'start', (spec: Parameters<DockerStart>[0], options: Parameters<DockerStart>[1] = {}) => {
         assert.equal(spec.stdin, true);
@@ -104,7 +136,7 @@ test('Grok analysis forwards the deadline and treats nonzero exits and timeouts 
         assert.equal(spec.env.some(entry => entry.name === 'XAI_API_KEY'), !subscription);
         assert.equal(options.extraEnvVars?.XAI_API_KEY, subscription ? undefined : 'test-key');
         return { spec, stdout: new PassThrough(), stderr: new PassThrough(),
-            wait: async () => ({ stdout, stderr: '', exitCode, timedOut, messageTimestamps: new Map() }),
+            wait: async () => ({ stdout, stderr, exitCode, timedOut, messageTimestamps: new Map() }),
             stop: async () => {}, inspect: async () => ({ name: spec.name, liveness: 'stopped' }), isAlive: async () => false };
     });
     const agent = new GrokAgent({ id: 'work', alias: 'work', type: 'grok', enabled: true, runtime: 'docker',
@@ -120,8 +152,44 @@ test('Grok analysis forwards the deadline and treats nonzero exits and timeouts 
     assert.equal(malformed.success, false);
     assert.match(malformed.error ?? '', /Malformed Grok text chunk/);
     exitCode = 7;
-    assert.match((await analyze()).error ?? '', /status 7/);
+    assert.equal((await analyze()).error, 'Grok exited with status 7');
+
+    stdout = STARTUP_VERIFICATION_ERROR;
+    exitCode = 1;
+    const unverified = await analyze();
+    assert.equal(unverified.error, VERIFICATION_GUIDANCE);
+    const { createAgentHealthCheck } = await import('../packages/api/services/agentHealthCheck.js');
+    const check = createAgentHealthCheck({ loadAgents: async () => [agent.config], createAgent: () => ({ analyze }) });
+    const health = await check(agent.config.id);
+    assert.equal(health?.error, VERIFICATION_GUIDANCE);
+    assert.equal(health?.errorCode, 'unknown'); // Do not turn a connectivity failure into a forced login.
+
+    const privateText = 'https://example.invalid/session?code=fake-secret';
+    stdout = JSON.stringify({ type: 'error', code: '401', message: privateText });
+    stderr = 'Usage limit reached'; // Authoritative native error takes precedence.
+    assert.equal((await analyze()).error, 'Grok authentication failed. Check this agent’s sign-in or API key, then retry.');
+
+    stdout = JSON.stringify({ type: 'text', data: 'Not signed in' }); // Generated text isn't a diagnostic.
+    for (const [diagnostic, expected] of [
+        ['Error: 401 Unauthorized.', 'Grok authentication failed. Check this agent’s sign-in or API key, then retry.'],
+        ['429 Too Many Requests', 'Grok usage limit reached. Check the account usage before retrying.'],
+        ['Error: unknown model "grok-4.7"', 'Grok rejected the selected model. Choose a model available to this account and CLI.'],
+        ["error: unexpected argument '--permission-mode' found", 'Grok CLI rejected a launch option or configuration. Check the agent configuration and CLI version.'],
+    ]) {
+        stderr = 'CLI startup\n' + diagnostic;
+        assert.equal((await analyze()).error, expected);
+    }
+
+    stdout = JSON.stringify({ type: 'error', message: privateText });
+    for (const diagnostic of ['Currently signed in', 'Not signed in.', 'Authentication failed: ' + privateText, 'Unknown transport failure: fake-secret',
+        'x'.repeat(8192) + 'Authentication failed']) {
+        stderr = diagnostic;
+        assert.equal((await analyze()).error, 'Grok exited with status 1');
+    }
     exitCode = 0;
+    assert.equal((await analyze()).error, 'Grok reported an error');
+    stderr = 'Not signed in';
     timedOut = true;
-    assert.match((await analyze()).error ?? '', /timeout/);
+    exitCode = 7;
+    assert.equal((await analyze()).error, 'Grok execution stopped (timeout)');
 });

@@ -20,6 +20,7 @@ import { buildAnalysisSafetySuffix, executeWithUsageTracking } from './utils/ind
 import { buildAnalysisWorkRef, buildTaskWorkRef, createLlmLogFromAnalysis, formatUsageMetrics, persistLlmLog, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import { grokArgs, parseGrokOutput } from './utils/grokOutput.js';
+import { grokFailureFromStderr, grokFailureMessage } from './utils/grokErrors.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
 import { resolveAgentTerminationReason } from '../termination.js';
 
@@ -79,10 +80,14 @@ export class GrokAgent implements Agent {
             streamToRedis: !!task, streamStderrToRedis: !!task, preserveOutputOnTimeout: true,
             timeout: analysis?.timeoutMs ?? DEFAULT_AGENT_EXECUTION_TIMEOUT_MS,
         }), { alias: this.config.alias, skipUsageTracking: analysis?.skipUsageTracking });
-        const parsed = parseGrokOutput(result.stdout);
+        const { failure: streamFailure, error: streamError, ...parsed } = parseGrokOutput(result.stdout);
         const terminationReason = resolveAgentTerminationReason(result);
-        const error = terminationReason ? `Grok execution stopped (${terminationReason})`
-            : result.exitCode !== 0 ? `Grok exited with status ${result.exitCode}` : parsed.error;
+        let error = streamError;
+        if (terminationReason) error = `Grok execution stopped (${terminationReason})`;
+        else if (result.exitCode !== 0) {
+            const failure = streamFailure ?? grokFailureFromStderr(result.stderr);
+            error = failure ? grokFailureMessage(failure) : `Grok exited with status ${result.exitCode}`;
+        }
         if (parsed.sessionId) await task?.onSessionId?.(parsed.sessionId);
         const response: AgentExecutionResult = {
             ...parsed, success: !error, error, terminationReason, modelUsed,

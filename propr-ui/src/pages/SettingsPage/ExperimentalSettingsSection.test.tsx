@@ -81,6 +81,7 @@ describe('ExperimentalSettingsSection', () => {
       { wrapper: Wrapper },
     );
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: query } });
+    fireEvent.click(screen.getByRole('button', { name: query === 'dashboard summary' ? /Dashboard AI summaries|Opt-in features/ : /Experimental ›/ }));
     expect(screen.getByRole('checkbox', { name: 'Enable voice briefings' })).toBeVisible();
     const summary = screen.queryByRole('checkbox', { name: 'Dashboard AI summaries' });
     if (DASHBOARD_AI_ACTIVITY_AVAILABLE) expect(summary).toBeChecked();

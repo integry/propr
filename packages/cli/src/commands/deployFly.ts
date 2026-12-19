@@ -26,6 +26,7 @@ import { loadLauncherManifest, resolveStackRoot } from "../orchestrator/index.js
 import { buildTunnelSetupEnv } from "./tunnelCommand.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./deploy/flyctlBackend.js";
 import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
+import { resolveFlyRuntimeTokenFiles } from "./deploy/flyRuntimeTokenFiles.js";
 import { runFlyUpdateCommand } from "./deploy/flyUpdateCommand.js";
 import { hasFlyRelay, planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
@@ -81,7 +82,9 @@ export interface DeployFlyOptions {
   image?: string;
   agentRuntime?: string;
   spritesToken?: string;
+  spritesTokenFile?: string;
   agentFlyToken?: string;
+  agentFlyTokenFile?: string;
   envFile?: string | false;
   root?: string;
   githubAppKey?: string;
@@ -228,7 +231,7 @@ export function collectFlySecrets(
   }
 
   const spritesToken = options.spritesToken ?? process.env.SPRITES_TOKEN;
-  if (spritesToken) secrets.SPRITES_TOKEN = spritesToken;
+  if (spritesToken && options.spritesTokenFile === undefined) secrets.SPRITES_TOKEN = spritesToken;
   if (options.machineStopToken) {
     if (!plan.idleShutdownAfter) throw new Error("--machine-stop-token cannot be used with --no-idle-shutdown");
     secrets[FLY_MACHINE_STOP_TOKEN_SECRET] = options.machineStopToken.trim();
@@ -379,6 +382,8 @@ async function readFlyDryRunSecretNames(options: DeployFlyOptions, outDir: strin
 }
 
 export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
+  // Refuse ambiguous or unsafe inputs before a backend sees any deployment request.
+  const runtimeTokens = await resolveFlyRuntimeTokenFiles(options);
   const configManager = await createConfigManager();
   const rootDir = resolveStackRoot(configManager, options.root);
   const manifest = loadLauncherManifest();
@@ -395,6 +400,7 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
     // Uploaded instead of a generated one; the stack .env still wins.
     SYSTEM_TASK_SECRET: process.env.SYSTEM_TASK_SECRET ?? "",
     ...envFile.values,
+    ...runtimeTokens,
   }, githubToken, undefined, existingSecretNames);
   const { plan, notes, relayPlan, browserAuth } = prepared;
   console.log(`${FLY_BETA_MESSAGE}
@@ -511,7 +517,9 @@ export function createDeployCommand(): Command {
     .option("--image <ref>", "App image (default: the launcher manifest's propr/app tag)")
     .option("--agent-runtime <runtime>", "Agent runtime: sprites (default, beta), fly-machines (beta), or docker with --legacy-docker")
     .option("--sprites-token <token>", "Sprites token for agent runs (or SPRITES_TOKEN)")
+    .option("--sprites-token-file <path>", "Read the Sprites token from a private file, or - for stdin")
     .option("--agent-fly-token <token>", "Fly token the fly-machines agent runtime uses")
+    .option("--agent-fly-token-file <path>", "Read the Fly Machines agent token from a private file, or - for stdin")
     .option("--root <dir>", "Stack root whose .env supplies secrets")
     .option("--env-file <path>", "Upload secrets from this .env (default: <stack root>/.env when present)")
     .option("--no-env-file", "Do not upload a stack .env")
@@ -570,6 +578,9 @@ a rollback to the image it ran before:
     .action(async (options: DeployFlyOptions) => {
       try {
         if (options.update) {
+          if (options.spritesTokenFile !== undefined || options.agentFlyTokenFile !== undefined) {
+            throw new Error("Runtime token files require a full deploy; they do not apply with --update.");
+          }
           await runFlyUpdateCommand(options);
           return;
         }

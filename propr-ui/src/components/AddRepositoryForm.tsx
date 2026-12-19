@@ -94,7 +94,7 @@ export const AddRepositoryForm: React.FC<AddRepositoryFormProps> = ({
         />
         <span>
           Automatic CI follow-up
-          <span className="block text-xs text-gray-500">Trigger a follow-up when CI fails. Off by default.</span>
+          <span className="block text-xs text-gray-500">Automatically fix failed checks on pull requests with the configured PR label.</span>
         </span>
       </label>
       <p className="text-xs text-gray-500 mt-2">

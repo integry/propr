@@ -32,6 +32,7 @@ export const TaskInfo = component('TaskInfo', z.object({
   subtitle: nullableText,
   modelName: nullableText,
   agentAlias: nullableText,
+  dotImplementationStatus: z.string().optional().describe('Current stage of this task’s active Dot implementation, from a fixed set of display labels; never raw worker output.'),
   taskKind: z.string().optional().describe('Automation task kind, for automation report and action tasks.'),
   commandMode: z.string().optional(),
   ultrafixCycle: z.literal(true).optional(),

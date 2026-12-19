@@ -192,6 +192,24 @@ describe('issue job terminal state after publication', () => {
     assert.equal(result.notificationRecap, 'Analyzed the request; no code changes were needed.');
   });
 
+  test('retains the published PR and an actionable warning when its labels could not safely be settled', async () => {
+    const stateManager = createStateManager();
+    const publicationHold = 'PR #3652 was published. Check the PR and issue labels in GitHub.';
+    await markTaskTerminalState({
+      stateManager: stateManager as unknown as StateManager,
+      taskId: 'published-hold-task',
+      claudeResult: successfulAgent,
+      postProcessingResult: { success: true, pr: { number: 3652, url: 'https://github.com/owner/repo/pull/3652', title: 'Fix' }, updatedLabels: [], publicationHold },
+      commitResult,
+    });
+    assert.equal(stateManager.markTaskFailed.mock.callCount(), 0);
+    const [, result] = stateManager.markTaskCompleted.mock.calls[0].arguments;
+    assert.equal(result.status, 'partial_with_pr');
+    assert.equal(result.prCreated, true);
+    assert.equal(result.prNumber, 3652);
+    assert.equal(result.notificationRecap, publicationHold);
+  });
+
   test('committed work with its pull request completes normally', async () => {
     const stateManager = createStateManager();
 
