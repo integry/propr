@@ -18,6 +18,16 @@ export function matchesSettingsSearch(section: SettingsNavigationSection, query:
   return matches(normalize(`${section.id} ${section.searchText}`), normalize(query).split(' '));
 }
 
+function matchTarget(target: HTMLElement, section: SettingsNavigationSection, phrase: string, terms: string[]): SettingsMatch | null {
+  const title = target.dataset.searchTitle!;
+  const detail = target.dataset.searchDetail || '';
+  const group = target.parentElement?.closest<HTMLElement>('[data-search-group]')?.dataset.searchTitle;
+  const name = normalize(title);
+  const score = name === phrase ? 100 : matches(name, terms) ? 80 :
+    matches(normalize(`${group ?? ''} ${title} ${detail}`), terms) ? 50 : 0;
+  return score ? { title, detail, group, target, section, score } : null;
+}
+
 /** Read only annotated titles and explanatory copy, never field values, option lists or credentials. */
 export function findSettingsMatches(panels: HTMLElement, sections: SettingsNavigationSection[], query: string): SettingsMatch[] {
   const phrase = normalize(query);
@@ -38,13 +48,8 @@ export function findSettingsMatches(panels: HTMLElement, sections: SettingsNavig
     if (annotated.length && !items.length) continue;
     const direct: SettingsMatch[] = [];
     for (const target of items) {
-      const title = target.dataset.searchTitle!;
-      const detail = target.dataset.searchDetail || '';
-      const group = target.parentElement?.closest<HTMLElement>('[data-search-group]')?.dataset.searchTitle;
-      const name = normalize(title);
-      const score = name === phrase ? 100 : matches(name, terms) ? 80 :
-        matches(normalize(`${group ?? ''} ${title} ${detail}`), terms) ? 50 : 0;
-      if (score) direct.push({ title, detail, group, target, section, score });
+      const match = matchTarget(target, section, phrase, terms);
+      if (match) direct.push(match);
     }
     // When the whole group matches, don't repeat each of its children solely because they share that heading.
     const groups = direct.filter(match => match.target.hasAttribute('data-search-group'));
