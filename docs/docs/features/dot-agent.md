@@ -242,12 +242,23 @@ ProPR stages the accepted screenshot as transient visual evidence after applying
 
 ## Automation and Playground eligibility
 
-Dot does not accept ProPR Automation runs (including dry runs and the acting
-phase). Those runs depend on ProPR enforcing tool permissions in the agent's
-runtime. Choose a managed coding agent or a model pool without Dot. The
-external Dot MCP connection is not a substitute for those controls; an
-automation-compatible transport would need to enforce run-specific read/write
-permissions, approval, quotas, and cancellation before receiving its context.
+Dot is an external worker. It can use the tools and connectors already
+available in its connected host, which can be useful for planning or other work
+that needs context outside ProPR. ProPR scopes its own MCP access and validates
+the submitted result; it does not switch off the host's other tools.
+
+ProPR Automation runs currently use a managed runtime, including **Dry Run**.
+Dry Run does not enter the acting phase, and the managed runtime enforces the
+run's tool permissions. Use a managed coding agent or a routing pool without
+Dot for that mode.
+
+A Dot dry run could instead work like planning: the worker gathers context and
+returns a bounded report for ProPR to show, without an acting phase or automatic
+publication. A future host-backed mode should make its use of host tools explicit
+before starting. Report-only in ProPR would not mean that other host tools are
+disabled or that they cannot have side effects. ProPR would still need to verify
+authorization, keep the result separate from acting runs, and discard results
+after cancellation. This mode is not available today.
 
 Playground sends repository-free prompts, so it cannot run a Dot model or a
 pool that may select Dot. Use a ProPR task with an assigned repository instead.
