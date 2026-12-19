@@ -38,6 +38,7 @@ export const PLUGIN_PERMISSIONS = [
   'labels.write',
   'repositories.read',
   'notifications.send',
+  'runners.provision',
 ] as const;
 export type PluginPermission = typeof PLUGIN_PERMISSIONS[number];
 export const PLUGIN_PERMISSION_DESCRIPTIONS: Record<PluginPermission, string> = {
@@ -52,6 +53,7 @@ export const PLUGIN_PERMISSION_DESCRIPTIONS: Record<PluginPermission, string> = 
   'labels.write': 'Add and remove labels on issues and pull requests',
   'repositories.read': 'List repositories ProPR manages',
   'notifications.send': 'Send ProPR notifications',
+  'runners.provision': 'Start billable machines, containers or sandboxes on its service; each one runs the ProPR runner and will receive repository and agent credentials for the runs placed on it',
 };
 
 export const PLUGIN_CONNECTION_TYPES = ['oauth', 'token', 'signing_secret'] as const;
@@ -60,7 +62,7 @@ export const PLUGIN_SETTING_TYPES = ['string', 'number', 'boolean', 'array', 'ob
 
 export const PLUGIN_LIMITS = {
   permissions: PLUGIN_PERMISSIONS.length, connections: 16, settings: 64, outboundHosts: 32,
-  mcpServers: 16, skills: 16, automationTemplates: 16, commands: 32, subscriptions: 64, webhooks: 16,
+  mcpServers: 16, skills: 16, automationTemplates: 16, commands: 32, subscriptions: 64, webhooks: 16, runnerProviders: 8,
   enumValues: 64, listItems: 256, text: 500,
 } as const;
 
@@ -183,6 +185,36 @@ export function pluginHttpsUrlSettingProblem(setting: { hosts?: readonly string[
   return `must be on ${setting.hosts.length === 1 ? setting.hosts[0] : `one of ${setting.hosts.join(', ')}`}, not ${host}`;
 }
 
+/**
+ * Why `value` cannot be stored for a `token` connection, or null; the message
+ * never repeats the value (a secret). One line of printable characters; a
+ * space only in a `raw` token (the whole header value, its own scheme
+ * included); one of `prefixes`, when declared; `<user>:<secret>` for `basic`;
+ * the secret URL rules with `secretUrl`. The UI checks as the token is typed,
+ * the server when it is set.
+ */
+export function pluginTokenProblem(connection: { label: string; authorization?: PluginTokenAuthorization; prefixes?: readonly string[]; secretUrl?: PluginSecretUrl }, value: string): string | null {
+  const label = connection.label;
+  if (!value) return `Enter the ${label}`;
+  if (value.length > 4096) return `The ${label} is longer than 4,096 characters`;
+  if (/[\r\n\t]/.test(value)) return `The ${label} must be on one line: remove the line breaks`;
+  if (/[^\x20-\x7e]/.test(value)) return `The ${label} contains a character that is not printable ASCII`;
+  if (value !== value.trim()) return `Remove the spaces before and after the ${label}`;
+  if (connection.secretUrl) {
+    const problem = pluginSecretUrlProblem(connection.secretUrl, value);
+    return problem && `${label}: ${problem}`;
+  }
+  if (value.includes(' ') && connection.authorization !== 'raw') return `The ${label} must not contain spaces`;
+  if (/ {2}/.test(value)) return `The ${label} contains two spaces in a row`;
+  if (connection.prefixes && !connection.prefixes.some(prefix => value.startsWith(prefix))) {
+    return `The ${label} must start with ${connection.prefixes.map(prefix => `"${prefix}"`).join(' or ')}: paste it whole, as printed`;
+  }
+  if (connection.authorization === 'basic' && !/^[^:]+:[^:].*$/.test(value)) {
+    return `${label}: enter the user name (the account email), a colon and the API token, such as name@example.com:<token>`;
+  }
+  return null;
+}
+
 /** How a `token` connection's credential is written in the `Authorization` header of `ctx.http` requests. */
 export const PLUGIN_TOKEN_AUTHORIZATIONS = ['bearer', 'raw', 'basic'] as const;
 export type PluginTokenAuthorization = typeof PLUGIN_TOKEN_AUTHORIZATIONS[number];
@@ -210,6 +242,20 @@ export const pluginConnectionSchema = z.discriminatedUnion('type', [
      * MCP servers using the connection always receive it as Bearer.
      */
     authorization: z.enum(PLUGIN_TOKEN_AUTHORIZATIONS).optional(),
+    /**
+     * The token must start with one of these (a service's fixed token
+     * prefix, `lin_api_`, or its own scheme, `FlyV1 ` with `raw`): checked as
+     * the token is entered and when it is set, so a mistyped or truncated
+     * token is refused at once instead of at the first request.
+     */
+    prefixes: z.array(z.string().min(1).max(40).regex(/^[\x21-\x7e]+(?: [\x21-\x7e]*)?$/, 'A prefix is printable characters, at most one space')).min(1).max(8).optional(),
+    /**
+     * An exported handler of the plugin that verifies a new token against the
+     * service when an administrator saves it (`PluginConnectionCheckInput`):
+     * a token the service rejects is refused with the handler's reason; one
+     * it cannot check (the service is unreachable) is saved with a warning.
+     */
+    check: z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/, 'Use the name of an exported handler function').optional(),
   }),
   z.strictObject({ type: z.literal('signing_secret'), ...connectionBase }),
 ]);
@@ -452,6 +498,72 @@ export function pluginWebhookVerificationHeaders(verification: PluginWebhookVeri
   return verification.scheme === 'slack-v0' ? ['x-slack-signature', 'x-slack-request-timestamp'] : [verification.header];
 }
 
+/**
+ * A runner provider: a plugin that starts and stops machines, containers or
+ * sandboxes on its service, each of which runs the ProPR runner and joins the
+ * instance. ProPR core does the scaling; the provider's handlers only call the
+ * service. The plugin never sees run data, repository tokens or agent
+ * credentials: those travel over the runner connection.
+ *
+ * - `host`: a machine with Docker that runs the long-lived runner and holds several runs.
+ * - `ephemeral`: a container or sandbox from the agent image that runs one run.
+ */
+export const PLUGIN_RUNNER_PROVIDER_MODES = ['host', 'ephemeral'] as const;
+export type PluginRunnerProviderMode = typeof PLUGIN_RUNNER_PROVIDER_MODES[number];
+/**
+ * Runner capabilities a provider's service changes: `restricted-network` (the
+ * service enforces the run's network allowlist), `runtime-packages` (runtime
+ * packages installed into the run) and `catalog-mcp` (catalog MCP servers run
+ * from the agent image's own executables).
+ */
+export const PLUGIN_RUNNER_CAPABILITIES = ['restricted-network', 'runtime-packages', 'catalog-mcp'] as const;
+export type PluginRunnerCapability = typeof PLUGIN_RUNNER_CAPABILITIES[number];
+/** The handlers of a runner provider, by role; the values name exported functions of `handlers.ts`. */
+export const PLUGIN_RUNNER_PROVIDER_HANDLERS = ['provision', 'status', 'destroy', 'list', 'price'] as const;
+export type PluginRunnerProviderHandlerRole = typeof PLUGIN_RUNNER_PROVIDER_HANDLERS[number];
+/** Setting types a runner provider's settings may use: a runner's settings are flat scalars. */
+const PROVIDER_SETTING_TYPES: readonly PluginSetting['type'][] = ['string', 'number', 'boolean'];
+/** At most this many settings make up a priced machine size. */
+export const PLUGIN_MACHINE_SIZE_SETTINGS = 4;
+
+export const pluginRunnerProviderSchema = z.strictObject({
+  id: keySchema,
+  name: textSchema(80),
+  description: textSchema().optional(),
+  mode: z.enum(PLUGIN_RUNNER_PROVIDER_MODES),
+  /** What an administrator fills in when creating a runner of this type (region, machine size, image); `optionsFrom` lists choices from the service. */
+  settings: pluginSettingsSchema.default({ type: 'object', properties: {}, required: [] }),
+  handlers: z.strictObject({
+    provision: pluginHandlerNameSchema,
+    status: pluginHandlerNameSchema,
+    destroy: pluginHandlerNameSchema,
+    /** Everything it has provisioned for this instance, for orphan cleanup. */
+    list: pluginHandlerNameSchema,
+    /** The rate of a machine size and region; feeds the run cost. */
+    price: pluginHandlerNameSchema.optional(),
+  }),
+  /** Capabilities the service adds to or removes from the runner. */
+  capabilities: z.strictObject({
+    add: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)).max(PLUGIN_RUNNER_CAPABILITIES.length).default([]),
+    remove: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)).max(PLUGIN_RUNNER_CAPABILITIES.length).default([]),
+  }).default({ add: [], remove: [] }),
+  /**
+   * The provider settings naming the machine size and region a `price` call is asked about. `size` is one
+   * string setting (a server type), or several string or number settings whose values are joined with `:`
+   * in this order (`["cpuKind", "cpus", "memoryMb"]` asks about `shared:2:4096`).
+   */
+  machine: z.strictObject({
+    size: z.union([settingKeySchema, z.array(settingKeySchema).min(1).max(PLUGIN_MACHINE_SIZE_SETTINGS)]),
+    region: settingKeySchema.optional(),
+  }).optional(),
+});
+export type PluginRunnerProvider = z.infer<typeof pluginRunnerProviderSchema>;
+
+/** The setting keys a runner provider's `machine.size` names, in order. */
+export function pluginMachineSizeKeys(size: string | readonly string[]): string[] {
+  return typeof size === 'string' ? [size] : [...size];
+}
+
 export const pluginContributesSchema = z.strictObject({
   mcpServers: z.array(pluginMcpServerSchema).max(PLUGIN_LIMITS.mcpServers).default([]),
   skills: z.array(pluginSkillSchema).max(PLUGIN_LIMITS.skills).default([]),
@@ -459,6 +571,7 @@ export const pluginContributesSchema = z.strictObject({
   commands: z.array(pluginCommandSchema).max(PLUGIN_LIMITS.commands).default([]),
   subscriptions: z.array(pluginSubscriptionSchema).max(PLUGIN_LIMITS.subscriptions).default([]),
   webhooks: z.array(pluginWebhookSchema).max(PLUGIN_LIMITS.webhooks).default([]),
+  runnerProviders: z.array(pluginRunnerProviderSchema).max(PLUGIN_LIMITS.runnerProviders).default([]),
 });
 export type PluginContributes = z.infer<typeof pluginContributesSchema>;
 
@@ -683,13 +796,52 @@ function settingProblems(key: string, setting: PluginSetting): SettingProblem[] 
   return [];
 }
 
-function checkSettings(settings: PluginSettings, issue: Issue) {
-  if (Object.keys(settings.properties).length > PLUGIN_LIMITS.settings) issue(`A plugin can define at most ${PLUGIN_LIMITS.settings} settings`, ['settings', 'properties']);
-  for (const key of settings.required) if (!Object.hasOwn(settings.properties, key)) issue(`Required setting ${key} is not defined`, ['settings', 'required']);
-  for (const key of duplicates(settings.required)) issue(`Setting ${key} is required more than once`, ['settings', 'required']);
+function checkSettings(settings: PluginSettings, issue: Issue, at: (string | number)[] = ['settings']) {
+  if (Object.keys(settings.properties).length > PLUGIN_LIMITS.settings) issue(`A plugin can define at most ${PLUGIN_LIMITS.settings} settings`, [...at, 'properties']);
+  for (const key of settings.required) if (!Object.hasOwn(settings.properties, key)) issue(`Required setting ${key} is not defined`, [...at, 'required']);
+  for (const key of duplicates(settings.required)) issue(`Setting ${key} is required more than once`, [...at, 'required']);
   for (const [key, setting] of Object.entries(settings.properties)) {
-    for (const { message, field } of settingProblems(key, setting)) issue(message, ['settings', 'properties', key, ...(field ? [field] : [])]);
+    for (const { message, field } of settingProblems(key, setting)) issue(message, [...at, 'properties', key, ...(field ? [field] : [])]);
   }
+}
+
+/**
+ * Each runner provider: the `runners.provision` permission, distinct handlers,
+ * scalar settings (a runner's settings are flat), machine settings that are
+ * string settings, a `price` handler only with a machine size to price, the
+ * service's hosts in `outboundHosts` and capabilities either added or removed.
+ */
+function checkRunnerProviders(manifest: z.infer<typeof pluginManifestObjectSchema>, issue: Issue) {
+  const providers = manifest.contributes.runnerProviders;
+  const permitted = manifest.permissions.includes('runners.provision');
+  if (providers.length && !permitted) issue('Runner providers need the runners.provision permission', ['contributes', 'runnerProviders']);
+  if (!providers.length && permitted) issue('The runners.provision permission is for plugins that contribute runner providers', ['permissions']);
+  if (providers.length && !manifest.outboundHosts.length && !manifest.outboundHostsFromSettings.length) issue('Runner providers call their service: list its hosts in outboundHosts', ['outboundHosts']);
+  providers.forEach((provider, index) => {
+    const at = ['contributes', 'runnerProviders', index];
+    const handlers = Object.values(provider.handlers).filter((name): name is string => typeof name === 'string');
+    for (const name of duplicates(handlers)) issue(`Runner provider ${provider.id} uses handler ${name} for more than one role`, [...at, 'handlers']);
+    checkSettings(provider.settings, issue, [...at, 'settings']);
+    for (const [key, setting] of Object.entries(provider.settings.properties)) {
+      if (!PROVIDER_SETTING_TYPES.includes(setting.type)) issue(`Setting ${key} of runner provider ${provider.id} is a ${setting.type}; runner settings are strings, numbers or booleans`, [...at, 'settings', 'properties', key, 'type']);
+    }
+    const priced = provider.machine ? [
+      ...pluginMachineSizeKeys(provider.machine.size).map(key => ({ role: 'size', key, numbers: Array.isArray(provider.machine?.size) })),
+      ...(provider.machine.region ? [{ role: 'region', key: provider.machine.region, numbers: false }] : []),
+    ] : [];
+    for (const { role, key, numbers } of priced) {
+      const setting = key && Object.hasOwn(provider.settings.properties, key) ? provider.settings.properties[key] : undefined;
+      if (!setting) issue(`Runner provider ${provider.id} prices by setting ${key}, which it does not define`, [...at, 'machine', role]);
+      else if (setting.type !== 'string' && !(numbers && setting.type === 'number')) {
+        issue(`Runner provider ${provider.id} prices by setting ${key}, which is not a string${numbers ? ' or number' : ''} setting`, [...at, 'machine', role]);
+      }
+    }
+    if (provider.machine && Array.isArray(provider.machine.size)) {
+      for (const key of duplicates(provider.machine.size)) issue(`Runner provider ${provider.id} names setting ${key} more than once in machine.size`, [...at, 'machine', 'size']);
+    }
+    if (provider.handlers.price && !provider.machine) issue(`Runner provider ${provider.id} has a price handler; name the machine size setting in machine.size`, [...at, 'machine']);
+    for (const capability of duplicates([...provider.capabilities.add, ...provider.capabilities.remove])) issue(`Runner provider ${provider.id} lists capability ${capability} more than once`, [...at, 'capabilities']);
+  });
 }
 
 /** Each setting `outboundHostsFromSettings` names is a defined `https-url` string setting, named once. */
@@ -741,7 +893,7 @@ const pluginManifestObjectSchema = z.strictObject({
    * targets such as outbound webhook URLs.
    */
   outboundHostsFromSettings: z.array(settingKeySchema).max(PLUGIN_LIMITS.settings).default([]),
-  contributes: pluginContributesSchema.default({ mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: [], webhooks: [] }),
+  contributes: pluginContributesSchema.default({ mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: [], webhooks: [], runnerProviders: [] }),
 });
 
 /** The manifest of one plugin, with every cross-reference checked. */
@@ -760,10 +912,12 @@ export const pluginManifestSchema = pluginManifestObjectSchema.superRefine((mani
   unique(contributes.commands.map(c => c.name), 'command name', ['contributes', 'commands']);
   unique(contributes.subscriptions.map(s => `${s.on} → ${s.handler}`), 'subscription', ['contributes', 'subscriptions']);
   unique(contributes.webhooks.map(w => w.name), 'webhook name', ['contributes', 'webhooks']);
+  unique(contributes.runnerProviders.map(p => p.id), 'runner provider id', ['contributes', 'runnerProviders']);
   checkConnectionReferences(manifest, issue);
   checkSettings(manifest.settings, issue);
   checkOutboundHostsFromSettings(manifest, issue);
   checkCommands(manifest, issue);
+  checkRunnerProviders(manifest, issue);
   if (contributes.subscriptions.length && !manifest.permissions.includes('events.read')) issue('Event subscriptions need the events.read permission', ['contributes', 'subscriptions']);
 });
 export type PluginManifest = z.infer<typeof pluginManifestSchema>;
@@ -805,7 +959,15 @@ export interface PublicPluginManifest {
     commands: PublicPluginCommand[];
     subscriptions: string[];
     webhooks: { name: string; description: string; scheme: PluginWebhookScheme }[];
+    runnerProviders: PublicPluginRunnerProvider[];
   };
+}
+/** What the plugin page and API show about a runner provider: never its handler names. */
+export interface PublicPluginRunnerProvider {
+  id: string; name: string; description?: string; mode: PluginRunnerProviderMode; settings: PluginSettings;
+  capabilities: { add: PluginRunnerCapability[]; remove: PluginRunnerCapability[] };
+  /** The provider prices its machines through its service's API. */
+  priced: boolean;
 }
 
 /** The public projection of a manifest: safe to show any signed-in user, independent of the plugin folder layout. */
@@ -830,6 +992,10 @@ export function publicPluginManifest(manifest: PluginManifest): PublicPluginMani
       })),
       subscriptions: contributes.subscriptions.map(s => s.on),
       webhooks: contributes.webhooks.map(w => ({ name: w.name, description: w.description, scheme: w.verification.scheme })),
+      runnerProviders: contributes.runnerProviders.map(p => ({
+        id: p.id, name: p.name, ...(p.description ? { description: p.description } : {}), mode: p.mode, settings: p.settings,
+        capabilities: { add: [...p.capabilities.add], remove: [...p.capabilities.remove] }, priced: p.handlers.price !== undefined,
+      })),
     },
   };
 }

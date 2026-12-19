@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { BASE, DEFAULTS, NOW, capture, installFixture, step, view, type State } from './plugins.fixture';
+import { BASE, DEFAULTS, NOW, capture, installFixture, openStep, view, type State } from './plugins.fixture';
 
 /**
  * Webhook URLs in the plugin's Connect step against the plugin API fixture:
@@ -55,7 +55,7 @@ test('shows each webhook URL with Copy, the rejected count and Regenerate in the
   await installFixture(page, state);
   await withWebhooks(page, state);
   await page.goto('/plugins/example-pack');
-  const connect = step(page, 'Connect');
+  const connect = await openStep(page, 'Connect');
   const webhooks = connect.getByRole('region', { name: 'Webhook URLs' });
   await expect(webhooks.getByTestId('plugin-webhook')).toHaveCount(2);
   const events = webhooks.getByRole('textbox', { name: 'URL of webhook events' });
@@ -79,6 +79,7 @@ test('shows each webhook URL with Copy, the rejected count and Regenerate in the
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
+  await openStep(page, 'Connect');
   await expect(events).toHaveValue(`https://propr.example.com/api/plugins/${KEYS[1]}/hooks/events`);
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(0);

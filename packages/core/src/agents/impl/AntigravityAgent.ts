@@ -1,11 +1,11 @@
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { antigravityCredentialRoot } from '../../diagnostics/credentialRedaction.js';
 import { antigravityToolPolicyArgs, assertToolPolicySupported, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import logger from '../../utils/logger.js';
 import { type ModelReasoningLevel } from '@propr/shared';
 import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions, type TokenUsage } from '../types.js';
-import { runAgent } from '../runtime/registry.js';
+import { resolveNativeGoalLaunch, runAgent } from '../runtime/registry.js';
 import { goalSessionCarryCommand, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
 import { ANTIGRAVITY_GOAL_STORE_CARRY, AntigravityGoalStoreError } from './utils/antigravityGoalStore.js';
 import { remoteAntigravityGoalLaunch } from './antigravityRemoteGoal.js';
@@ -101,7 +101,7 @@ export class AntigravityAgent implements Agent {
 
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'antigravity',
-                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, authenticationRoot: this.getHostConfigPath(), credentials: this.config.envVars },
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, authenticationRoot: this.getHostConfigPath(), credentials: this.config.envVars },
                     timeout: this.timeoutMs, cwd: worktreePath, onSessionId, onContainerId, worktreePath, stdinData: prompt,
                     taskId, streamToRedis: true, preserveOutputOnTimeout: true, model: effectiveModel,
                     ...(options.toolPolicy && { extraEnvVars: antigravityToolPolicyArgs(options.toolPolicy).env })
@@ -127,6 +127,8 @@ export class AntigravityAgent implements Agent {
         const { worktreePath, issueRef, environment, taskId } = options;
         const startTime = Date.now();
         try {
+            const { runner } = resolveNativeGoalLaunch(this.config);
+            const goalConfig = { ...this.config, runtime: runner.id };
             await setWorktreeOwnership(worktreePath, issueRef.number, {
                 protectGitMetadata: environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct',
             });
@@ -142,8 +144,8 @@ export class AntigravityAgent implements Agent {
                 });
             };
             const response = await executeAntigravityNativeGoal(options, {
-                agentAlias: this.config.alias, runtime: this.config.runtime, diagnostics,
-                remote: remoteAntigravityGoalLaunch(this.config, options, goalRunSpec, { agentAlias: this.config.alias, diagnostics, timeout: this.timeoutMs, model }),
+                agentAlias: this.config.alias, runtime: goalConfig.runtime, diagnostics,
+                remote: remoteAntigravityGoalLaunch(goalConfig, options, goalRunSpec, { agentAlias: this.config.alias, diagnostics, timeout: this.timeoutMs, model }),
                 buildDockerArgs: async segment => renderDockerRunArgs(await goalRunSpec(segment)),
                 model: model ? normalizeAntigravityModelId(model) : 'unknown',
                 requestedCliModel: model ? antigravityRequestedCliModel(model, reasoningLevel) : undefined,

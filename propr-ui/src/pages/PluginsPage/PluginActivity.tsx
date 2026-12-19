@@ -27,19 +27,19 @@ export function PluginHealthBadge({ health }: { health: PluginHealthView | undef
   );
 }
 
-/** Degraded: repeated failures, with the last error. Paused: deliveries stopped until Resume. */
-function HealthNotice({ health, busy, onResume }: { health: PluginHealthView; busy: boolean; onResume: () => void }) {
+/** Delivery health and the last error. An unavailable plugin can show this history but cannot act on it. */
+function HealthNotice({ health, busy, onResume }: { health: PluginHealthView; busy: boolean; onResume?: () => void }) {
   if (health.state === 'healthy') return null;
   const paused = health.state === 'paused';
   return (
     <div data-testid="plugin-health-notice" data-state={health.state} className={`space-y-2 rounded-md p-3 text-sm ${paused ? 'bg-red-50 text-red-900' : 'bg-amber-50 text-amber-900'}`}>
       <p className="font-medium">
         {paused
-          ? `Deliveries are paused after ${health.consecutiveFailures} failures in a row. New events wait until you resume.`
-          : `Degraded: ${health.consecutiveFailures} deliveries failed in a row. Deliveries pause after ${health.pauseAfterFailures}.`}
+          ? `Deliveries ${onResume ? 'are' : 'were'} paused after ${health.consecutiveFailures} failures in a row.${onResume ? ' New events wait until you resume.' : ''}`
+          : `Degraded: ${health.consecutiveFailures} deliveries failed in a row.${onResume ? ` Deliveries pause after ${health.pauseAfterFailures}.` : ''}`}
       </p>
       {health.lastError && <p className="[overflow-wrap:anywhere]">Last error{health.lastErrorAt ? ` (${formatWhen(health.lastErrorAt)})` : ''}: {health.lastError}</p>}
-      {paused && <button type="button" className={primaryButtonClass} disabled={busy} onClick={onResume}>Resume deliveries</button>}
+      {paused && onResume && <button type="button" className={primaryButtonClass} disabled={busy} onClick={onResume}>Resume deliveries</button>}
     </div>
   );
 }
@@ -50,11 +50,11 @@ const deliveryReference = (delivery: PluginDeliveryView) => {
   return delivery.kind === 'event' ? `Event #${delivery.eventSeq}` : null;
 };
 
-function DeliveryItem({ delivery, busy, onRetry, retryEnabled }: { delivery: PluginDeliveryView; busy: boolean; onRetry: () => void; retryEnabled: boolean }) {
+function DeliveryItem({ delivery, busy, onRetry, retryEnabled }: { delivery: PluginDeliveryView; busy: boolean; onRetry?: () => void; retryEnabled: boolean }) {
   const status = STATUS[delivery.status];
   const gap = delivery.kind === 'gap';
   // Only an event can be retried from here: a webhook request is never stored, and a command is run again by posting it again.
-  const retryable = retryEnabled && delivery.kind === 'event';
+  const retryable = retryEnabled && delivery.kind === 'event' && onRetry;
   const reference = deliveryReference(delivery);
   return (
     <li data-testid="plugin-delivery" data-status={delivery.status} className="space-y-1 border-t border-slate-100 py-3 first:border-t-0">
@@ -72,7 +72,7 @@ function DeliveryItem({ delivery, busy, onRetry, retryEnabled }: { delivery: Plu
         {reference && <span>{reference}</span>}
         {!gap && <span>Attempt {delivery.attempt}</span>}
         {delivery.durationMs !== null && <span>{duration(delivery.durationMs)}{delivery.timedOut ? ' (timed out)' : ''}</span>}
-        {delivery.nextAttemptAt !== null && delivery.status === 'retrying' && <span>Next attempt {formatWhen(delivery.nextAttemptAt)}</span>}
+        {delivery.nextAttemptAt !== null && delivery.status === 'retrying' && <span>{onRetry ? 'Next attempt' : 'Recorded retry time'} {formatWhen(delivery.nextAttemptAt)}</span>}
       </p>
       {delivery.error && <p className={`text-xs [overflow-wrap:anywhere] ${gap ? 'text-slate-600' : 'text-red-800'}`}>{delivery.error}</p>}
       {delivery.logs.length > 0 && (
@@ -88,10 +88,9 @@ function DeliveryItem({ delivery, busy, onRetry, retryEnabled }: { delivery: Plu
 }
 
 /**
- * Activity: each event, webhook request and handler command delivered to the plugin's handlers and its result, newest first, with Retry
- * for a failed event delivery, and the plugin's delivery health with Resume once deliveries are paused.
+ * Activity: delivery records and health, newest first, with Retry and Resume only when the plugin is available.
  */
-export function PluginActivity({ activity: state, retryEnabled }: { activity: Activity; retryEnabled: boolean }) {
+export function PluginActivity({ activity: state, canRunDeliveries, retryEnabled }: { activity: Activity; canRunDeliveries: boolean; retryEnabled: boolean }) {
   const { activity, error, notice, busy } = state;
   return (
     <section aria-labelledby="plugin-activity" data-testid="plugin-activity" className="space-y-3 rounded-lg border border-slate-200 bg-white p-4 sm:p-5">
@@ -102,19 +101,20 @@ export function PluginActivity({ activity: state, retryEnabled }: { activity: Ac
         </button>
       </div>
       {error && <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-800 [overflow-wrap:anywhere]">{error}</p>}
-      {notice && <p role="status" className="text-sm text-teal-800">{notice}</p>}
-      {activity && <HealthNotice health={activity.health} busy={busy !== null} onResume={() => void state.resume()} />}
+      {!canRunDeliveries && <p className="text-sm text-slate-700">Delivery history is read-only while this plugin is unavailable.</p>}
+      {canRunDeliveries && notice && <p role="status" className="text-sm text-teal-800">{notice}</p>}
+      {activity && <HealthNotice health={activity.health} busy={busy !== null} onResume={canRunDeliveries ? () => void state.resume() : undefined} />}
       {!activity && !error && <p className="text-sm text-slate-500">Loading activity…</p>}
       {activity && !activity.deliveries.length && (
         <p className="text-sm text-slate-500">No activity yet. Each event delivered to the plugin and its result is listed here.</p>
       )}
-      {!retryEnabled && activity?.deliveries.some(delivery => delivery.kind === 'event' && delivery.status === 'failed') && (
+      {canRunDeliveries && !retryEnabled && activity?.deliveries.some(delivery => delivery.kind === 'event' && delivery.status === 'failed') && (
         <p className="text-sm text-slate-600">Enable the plugin before retrying deliveries.</p>
       )}
       {activity && activity.deliveries.length > 0 && (
         <ul aria-label="Deliveries" className="text-sm text-slate-700">
           {activity.deliveries.map(delivery => (
-            <DeliveryItem key={delivery.id} delivery={delivery} busy={busy !== null} retryEnabled={retryEnabled} onRetry={() => void state.retry(delivery.id)} />
+            <DeliveryItem key={delivery.id} delivery={delivery} busy={busy !== null} retryEnabled={retryEnabled} onRetry={canRunDeliveries ? () => void state.retry(delivery.id) : undefined} />
           ))}
         </ul>
       )}

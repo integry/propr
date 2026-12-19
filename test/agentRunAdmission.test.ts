@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { ADMISSION_DAEMON_PREFIX } from '../packages/core/src/agents/agentRunAdmissionConfigState.js';
+import { admissionConfigurationIdentity } from '../packages/core/src/agents/agentRunAdmissionConfigState.js';
 import { after, before, test, mock } from 'node:test';
 import childProcess from 'node:child_process';
 import { promisify } from 'node:util';
@@ -11,7 +11,7 @@ import path from 'node:path';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Redis } from 'ioredis';
-import { agentAdmissionKeys, agentAdmissionMetrics, prepareAdmittedAgent, resolveAgentRunAdmission, type AdmissionDocker } from '../packages/core/src/agents/agentRunAdmission.js';
+import { agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey, prepareAdmittedAgent, resolveAgentRunAdmission, type AdmissionDocker } from '../packages/core/src/agents/agentRunAdmission.js';
 
 const binary = process.env.PROPR_TEST_REDIS_SERVER || 'redis-server';
 const available = spawnSync(binary, ['--version']).status === 0;
@@ -132,7 +132,8 @@ test('expired holder is removed before reuse; failed removal retains capacity; s
     const config = { instance: 'crash', limit: 1 };
     const [key] = agentAdmissionKeys(config.instance);
     alive.add('crashed');
-    await redis.set(agentAdmissionKeys(config.instance)[1], JSON.stringify({ limit: 1, daemon: `${ADMISSION_DAEMON_PREFIX}test` }));
+    await redis.set(agentAdmissionKeys(config.instance)[1], admissionConfigurationIdentity({ limit: 1 }));
+    await redis.hset(agentAdmissionRunnersKey(config.instance), 'docker', 'test');
     await redis.hset(key, 'dead-owner', JSON.stringify({ state: 'running', deadline: 0, id: 'crashed' }));
     const failing = { ...runtime, remove: async () => { throw new Error('Docker unavailable'); } };
     await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: failing, config }), /Docker unavailable/);
@@ -599,6 +600,420 @@ for (const createElapsed of [0, 5000]) test(`saturated workflow transfers remain
     }
 });
 
+// ---------------------------------------------------------------------------
+// One ledger for every runner: a simulated second runner beside Docker.
+
+/** A non-Docker runner (Sprites, Fly Machines): its own identity and removal hook; executions are handles it tracks. */
+function remoteRunner(identity = 'remote-account') {
+    const alive = new Set<string>();
+    const removed: string[] = [];
+    let blocked: Error | undefined;
+    const hooks = {
+        identity: async () => identity,
+        assertEmpty: async () => { if (alive.size) throw new Error('surviving remote work'); },
+        remove: async (handle: string) => { if (blocked) throw blocked; alive.delete(handle); removed.push(handle); },
+    };
+    return { hooks, alive, removed, block(error?: Error) { blocked = error; } };
+}
+
+async function admitRemote(runner: { id: string; limit?: number }, hooks: ReturnType<typeof remoteRunner>['hooks'], options: Record<string, unknown>) {
+    const { admitAgentExecution } = await import('../packages/core/src/agents/agentRunAdmission.js');
+    return admitAgentExecution({ client: redis, runner, hooks, ownRemoval: 'caller', ...options } as Parameters<typeof admitAgentExecution>[0]);
+}
+
+function waitingFor(start: (signal: AbortSignal, onWaiting: (reason: string) => void) => Promise<unknown>) {
+    const controller = new AbortController();
+    const reasons: string[] = [];
+    let first!: (reason: string) => void;
+    const reason = new Promise<string>(resolve => { first = resolve; });
+    const admission = start(controller.signal, value => { reasons.push(value); first(value); });
+    void admission.catch(() => undefined);
+    return { reason, reasons, admission, cancel: () => controller.abort(new Error('waiter cancelled')) };
+}
+
+test('the global limit bounds Docker and a second runner together; every holder records its runner', integration, async () => {
+    const { runtime } = lifecycle();
+    const remote = remoteRunner();
+    const config = { instance: 'runners-global', limit: 2 };
+    const docker = await prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config });
+    const sprite = await admitRemote({ id: 'sprites' }, remote.hooks, { config });
+    await sprite!.attach('sprite-a:/opt/propr/inbox/run-1.json'); remote.alive.add(sprite!.handle!);
+    const records = Object.values(await redis.hgetall(agentAdmissionKeys(config.instance)[0])).map(value => JSON.parse(value));
+    assert.deepEqual(records.map(record => [record.runner, record.id]).sort(), [['docker', docker!.id], ['sprites', 'sprite-a:/opt/propr/inbox/run-1.json']]);
+    const metrics = await agentAdmissionMetrics(redis, config.instance);
+    assert.deepEqual(metrics.runners, { docker: { holders: 1, waiting: 0 }, sprites: { holders: 1, waiting: 0 } });
+
+    // A third run on either runner waits for the one global limit.
+    const onDocker = waitingFor((signal, onWaiting) => prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config, signal, onWaiting, pollMs: 10 }));
+    const onSprites = waitingFor((signal, onWaiting) => admitRemote({ id: 'sprites' }, remote.hooks, { config, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await onDocker.reason, 'global_limit');
+    assert.equal(await onSprites.reason, 'global_limit');
+    await until(async () => (await agentAdmissionMetrics(redis, config.instance)).waiting === 2);
+    assert.deepEqual((await agentAdmissionMetrics(redis, config.instance)).runners, { docker: { holders: 1, waiting: 1 }, sprites: { holders: 1, waiting: 1 } });
+    onSprites.cancel(); await assert.rejects(onSprites.admission);
+
+    // Releasing the Sprites run frees the global slot for the Docker waiter.
+    remote.alive.clear();
+    await sprite!.finish();
+    assert.deepEqual(remote.removed, [], 'a caller-confirmed execution is not removed again by the ledger');
+    const admitted = await onDocker.admission as Awaited<ReturnType<typeof prepareAdmittedAgent>>;
+    await admitted!.finish(); await docker!.finish();
+    assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), 0);
+});
+
+test('a per-runner limit is enforced in the same acquire and reports runner_limit; other runners still admit', integration, async () => {
+    const { runtime } = lifecycle();
+    const remote = remoteRunner();
+    const config = { instance: 'runners-limit', limit: 3 };
+    const fly = { id: 'fly-machines', limit: 1 };
+    const first = await admitRemote(fly, remote.hooks, { config });
+    await first!.attach('propr-00000000-0000-0000-0000-000000000001');
+    const second = waitingFor((signal, onWaiting) => admitRemote(fly, remote.hooks, { config, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await second.reason, 'runner_limit');
+    const { readAgentRunAdmissionSnapshot } = await import('../packages/core/src/agents/agentRunAdmissionSnapshot.js');
+    const report = await readAgentRunAdmissionSnapshot({ client: redis, config, env: {}, runnerLimits: { 'fly-machines': 1 } });
+    const flyReport = report.runners.find(entry => entry.runner === 'fly-machines')!;
+    assert.equal(flyReport.limit, 1);
+    assert.equal(flyReport.inUse, 1);
+    assert.equal(flyReport.holders.running, 1);
+    assert.equal(flyReport.waiting.runnerLimit, 1);
+    assert.equal(report.global!.waiting.runnerLimit, 1);
+    // The global limit has room: a Docker run is admitted while Fly waits on its own limit.
+    const docker = await prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config });
+    assert.deepEqual(await (await import('../packages/core/src/agents/agentRunAdmission.js')).agentAdmissionRunnerHolders(redis, config.instance), { 'fly-machines': 1, docker: 1 });
+    await first!.finish();
+    const admitted = await second.admission as AgentExecutionHoldLike;
+    assert.deepEqual(second.reasons, ['runner_limit']);
+    await admitted.finish(); await docker!.finish();
+});
+type AgentExecutionHoldLike = { finish(): Promise<void>; attach(handle: string): Promise<void>; handle?: string };
+
+test('recovery removes an expired holder through its own runner\'s hook before the capacity is reused', integration, async () => {
+    const { runtime, removed: dockerRemoved } = lifecycle();
+    const remote = remoteRunner();
+    const config = { instance: 'runners-recovery', limit: 1 };
+    const crashed = await admitRemote({ id: 'sprites' }, remote.hooks, { config, leaseMs: 60_000 });
+    await crashed!.attach('sprite-b:/opt/propr/inbox/run-2.json'); remote.alive.add('sprite-b:/opt/propr/inbox/run-2.json');
+    crashed!.abandon(); // The owner process is gone: its holder is never released by it.
+    const [key] = agentAdmissionKeys(config.instance);
+    const [[token, value]] = Object.entries(await redis.hgetall(key));
+    await redis.hset(key, token, JSON.stringify({ ...JSON.parse(value), deadline: 0 }));
+
+    // A process that cannot reach the Sprites runner leaves the holder charged: the waiter waits on recovery.
+    const unreachable = waitingFor((signal, onWaiting) => prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config, signal, onWaiting, pollMs: 10, runners: () => undefined }));
+    assert.equal(await unreachable.reason, 'recovering');
+    unreachable.cancel(); await assert.rejects(unreachable.admission);
+    assert.equal(remote.alive.size, 1);
+
+    // A failing removal on that runner retains the capacity, and never calls Docker for it.
+    remote.block(new Error('Sprites API unavailable'));
+    await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config, runners: id => id === 'sprites' ? remote.hooks : undefined }), /Sprites API unavailable/);
+    assert.equal(await redis.hlen(key), 1);
+    // Another account's hooks are not trusted to confirm absence on this runner.
+    await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config, runners: () => remoteRunner('other-account').hooks }), /runner identity mismatch for runner sprites/);
+    remote.block();
+    const replacement = await prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config, runners: id => id === 'sprites' ? remote.hooks : undefined });
+    assert.deepEqual(remote.removed, ['sprite-b:/opt/propr/inbox/run-2.json'], 'removed through the Sprites hook');
+    assert.equal(remote.alive.size, 0);
+    assert.ok(!dockerRemoved.includes('sprite-b:/opt/propr/inbox/run-2.json'), 'never through Docker');
+    await replacement!.finish();
+});
+
+test('an already recovering revoked remote holder stays charged but healthy capacity still admits', integration, async () => {
+    const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
+    const remote = remoteRunner('remote:dead-machine');
+    const alternate = remoteRunner('remote:healthy-machine');
+    const config = { instance: 'revoked-orphan-capacity', limit: 3, aliasLimits: { reviewer: 1 } };
+    const first = (await admitRemote({ id: 'dead-main' }, remote.hooks, { config, agentAlias: 'reviewer', leaseMs: 60_000 }))!;
+    await first.attach('synthetic-orphan');
+    remote.alive.add('synthetic-orphan');
+    first.abandon();
+    remote.block(new Error('offline synthetic fixture'));
+    const [key, configKey, , parents] = agentAdmissionKeys(config.instance);
+    const [[token, raw]] = Object.entries(await redis.hgetall(key));
+    await redis.hset(key, token, JSON.stringify({ ...JSON.parse(raw), deadline: 0 }));
+    const runners = (id: string) => id.startsWith('dead-') ? remote.hooks : undefined;
+    await assert.rejects(admitRemote({ id: 'healthy' }, alternate.hooks, { config, agentAlias: 'other', runners }), /offline synthetic fixture/);
+    await fenceAgentRunnerHolders('dead-machine', { enrolled: true, client: redis, config });
+    assert.equal(JSON.parse((await redis.hget(key, token))!).revokedIdentity, 'remote:dead-machine');
+
+    const deniedAlias = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy' }, alternate.hooks,
+        { config, agentAlias: 'reviewer', signal, onWaiting, pollMs: 10, runners }));
+    assert.equal(await deniedAlias.reason, 'alias_limit', 'the original alias stays charged on a different physical runner');
+    deniedAlias.cancel(); await assert.rejects(deniedAlias.admission, /cancelled/);
+    const deniedPhysical = waitingFor((signal, onWaiting) => admitRemote({ id: 'dead-secondary' }, remote.hooks,
+        { config, agentAlias: 'other', signal, onWaiting, pollMs: 10, runners }));
+    assert.equal(await deniedPhysical.reason, 'recovering', 'a second definition cannot put work on the same machine');
+    deniedPhysical.cancel(); await assert.rejects(deniedPhysical.admission, /cancelled/);
+
+    const healthy = (await admitRemote({ id: 'dead-secondary' }, remote.hooks, { config, agentAlias: 'other', runners,
+        candidates: [
+            { runner: { id: 'dead-secondary' }, hooks: remote.hooks },
+            { runner: { id: 'healthy' }, hooks: alternate.hooks },
+        ],
+    }))!;
+    assert.equal(healthy.runner, 'healthy', 'placement skips the unregistered alias of the revoked runner');
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+    assert.ok(remote.alive.has('synthetic-orphan'), 'no expiry, revocation, or attempt on another runner removed the orphan');
+    assert.deepEqual(remote.removed, []);
+    const { ADMISSION_SCRIPT } = await import('../packages/core/src/agents/agentRunAdmissionScript.js');
+    assert.equal(await redis.eval(ADMISSION_SCRIPT, 4, key, configKey, parents, agentAdmissionRunnersKey(config.instance), 'release', token), 0);
+    assert.equal(await redis.hlen(key), 2, 'a bare release cannot clear a quarantined holder');
+    await healthy.finish();
+});
+
+test('a live owner lease estimate cannot release before revocation, and confirmed reconnect can recover', integration, async () => {
+    const remote = remoteRunner('remote:disconnected');
+    const other = remoteRunner('remote:healthy-peer');
+    const config = { instance: 'ordinary-remote-no-proof', limit: 2 };
+    const run = (await admitRemote({ id: 'disconnected' }, remote.hooks, { config }))!;
+    await run.attach('synthetic-still-running');
+    remote.alive.add('synthetic-still-running');
+    let attempted = 0;
+    let unreachable = true;
+    const remoteHooks = { ...remote.hooks, remove: async (handle: string) => {
+        attempted++;
+        if (unreachable) throw new Error('offline synthetic fixture');
+        await remote.hooks.remove(handle);
+    } };
+    const [key] = agentAdmissionKeys(config.instance);
+    // DB revocation (if any) has not yet reached Redis. The attached physical
+    // charge must survive this ordinary lease completion regardless.
+    await run.finish(false);
+    const retained = JSON.parse((await redis.hget(key, run.token))!);
+    assert.equal(retained.unconfirmedIdentity, 'remote:disconnected');
+    assert.equal(retained.revokedIdentity, undefined);
+    const runners = (id: string) => id === 'disconnected' ? remoteHooks : undefined;
+    const healthy = (await admitRemote({ id: 'healthy-peer' }, other.hooks, { config, runners }))!;
+    assert.equal(attempted, 0, 'work with healthy spare capacity is never queued behind an offline RPC');
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+    assert.ok(remote.alive.has('synthetic-still-running'), 'an unreachable runner is not physically cleaned up by an estimate');
+
+    const needed = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-peer' }, other.hooks,
+        { config, runners, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await needed.reason, 'global_limit');
+    await until(async () => attempted > 0);
+    assert.ok(await redis.hget(key, run.token), 'a failed cleanup probe retains the charge');
+    unreachable = false;
+    const afterReconnect = await needed.admission as AgentExecutionHoldLike;
+    assert.deepEqual(remote.removed, ['synthetic-still-running'], 'a confirmed remove can reclaim the transient hold');
+    assert.equal(await redis.hget(key, run.token), null);
+    await healthy.finish();
+    await afterReconnect.finish();
+});
+
+test('a late isolated probe error does not fail a waiter after another worker confirms removal', integration, async () => {
+    const remote = remoteRunner('remote:dead-rpc');
+    const other = remoteRunner('remote:healthy-rpc');
+    const config = { instance: 'ordinary-remote-concurrent-proof', limit: 1 };
+    const orphan = (await admitRemote({ id: 'dead-rpc' }, remote.hooks, { config }))!;
+    await orphan.attach('synthetic-concurrent-cleanup');
+    remote.alive.add('synthetic-concurrent-cleanup');
+    await orphan.finish(false);
+
+    let started!: () => void;
+    let lostReply!: () => void;
+    const slowStarted = new Promise<void>(resolve => { started = resolve; });
+    const resumeSlow = new Promise<void>(resolve => { lostReply = resolve; });
+    const slowHooks = { ...remote.hooks, remove: async () => {
+        started();
+        await resumeSlow;
+        throw new Error('synthetic late transport failure');
+    } };
+    const slow = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-rpc' }, other.hooks,
+        { config, signal, onWaiting, pollMs: 10, runners: () => slowHooks }));
+    assert.equal(await slow.reason, 'global_limit');
+    await slowStarted;
+    try {
+        const confirmed = (await admitRemote({ id: 'healthy-rpc' }, other.hooks,
+            { config, pollMs: 10, runners: () => remote.hooks }))!;
+        assert.deepEqual(remote.removed, ['synthetic-concurrent-cleanup']);
+        assert.equal(await redis.hget(agentAdmissionKeys(config.instance)[0], orphan.token), null);
+        await confirmed.finish();
+    } finally { lostReply(); }
+    const admitted = await slow.admission as AgentExecutionHoldLike;
+    await admitted.finish();
+});
+
+test('revoked work occupying the full global limit is not treated as spare capacity', integration, async () => {
+    const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
+    const remote = remoteRunner('remote:dead-full');
+    const healthy = remoteRunner('remote:healthy-full');
+    const config = { instance: 'revoked-orphan-full', limit: 1 };
+    const active = (await admitRemote({ id: 'dead-full' }, remote.hooks, { config }))!;
+    await active.attach('synthetic-full-orphan');
+    await fenceAgentRunnerHolders('dead-full', { enrolled: true, client: redis, config });
+    await active.finish(false); // The live owner has an ordinary lease estimate, not proof.
+    const waiting = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-full' }, healthy.hooks, { config, signal, onWaiting, pollMs: 10 }));
+    assert.equal(await waiting.reason, 'global_limit');
+    waiting.cancel(); await assert.rejects(waiting.admission, /cancelled/);
+    assert.equal((await agentAdmissionMetrics(redis, config.instance)).recovering, 1);
+});
+
+test('a generation drain or nested revocation retains the strict recovery barrier', integration, async () => {
+    const { fenceAgentRunnerHolders } = await import('../packages/core/src/agents/agentRunAdmissionRunnerFence.js');
+    for (const withChild of [false, true]) {
+        const remote = remoteRunner('remote:dead-barrier');
+        const healthy = remoteRunner('remote:healthy-barrier');
+        const config = { instance: `revoked-barrier-${withChild}`, limit: 3, generation: 1 };
+        const parent = (await admitRemote({ id: 'dead-barrier' }, remote.hooks,
+            { config, nesting: withChild ? { register: 'goal:revoked-parent' } : undefined }))!;
+        await parent.attach('synthetic-parent');
+        if (withChild) {
+            const child = (await admitRemote({ id: 'dead-barrier' }, remote.hooks, { config, nesting: { parent: 'goal:revoked-parent' } }))!;
+            await child.attach('synthetic-child');
+            child.abandon();
+        }
+        parent.abandon();
+        await fenceAgentRunnerHolders('dead-barrier', { enrolled: true, client: redis, config });
+        const [key] = agentAdmissionKeys(config.instance);
+        const snapshot = Object.values(await redis.hgetall(key)).map(value => JSON.parse(value));
+        assert.equal(snapshot.some(record => record.revokedIdentity), !withChild, 'only a standalone execution is quarantined');
+        const nextConfig = withChild ? config : { ...config, generation: 2 };
+        const waiting = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-barrier' }, healthy.hooks,
+            { config: nextConfig, signal, onWaiting, pollMs: 10 }));
+        assert.equal(await waiting.reason, 'recovering');
+        waiting.cancel(); await assert.rejects(waiting.admission, /cancelled/);
+        await fenceAgentRunnerHolders('dead-barrier', { enrolled: true, client: redis, config: nextConfig });
+        const again = waitingFor((signal, onWaiting) => admitRemote({ id: 'healthy-barrier' }, healthy.hooks,
+            { config: nextConfig, signal, onWaiting, pollMs: 10 }));
+        assert.equal(await again.reason, 'recovering', 'a renewed revocation cannot lift that barrier');
+        again.cancel(); await assert.rejects(again.admission, /cancelled/);
+    }
+});
+
+test('a holder recovered while its start was pending (no execution found) refuses that late start', integration, async () => {
+    const remote = remoteRunner();
+    const config = { instance: 'runners-late-start', limit: 1 };
+    // The owner attached its Fly launch name, but its create is still in flight: nothing exists to find.
+    const suspended = await admitRemote({ id: 'fly-machines' }, remote.hooks, { config, leaseMs: 60_000 });
+    await suspended!.attach('propr-00000000-0000-4000-8000-000000000001');
+    await suspended!.confirmHeld(); // A live holder confirms (and renews).
+    const [key] = agentAdmissionKeys(config.instance);
+    const [[token, value]] = Object.entries(await redis.hgetall(key));
+    await redis.hset(key, token, JSON.stringify({ ...JSON.parse(value), deadline: 0 })); // Suspended past its lease.
+    // Recovery finds no execution, so it releases the holder and admits a replacement.
+    const replacement = await admitRemote({ id: 'fly-machines' }, remote.hooks, { config });
+    assert.deepEqual(remote.removed, ['propr-00000000-0000-4000-8000-000000000001']);
+    // The resumed owner's create then completes: its fence refuses the start, and its signal stops the run.
+    await assert.rejects(suspended!.confirmHeld(), /Agent admission lost before the execution started/);
+    assert.equal(suspended!.signal.aborted, true);
+    assert.equal(await redis.hlen(key), 1, 'only the replacement is charged');
+    suspended!.abandon();
+    await replacement!.finish();
+});
+
+test('two Docker-backed runners on different daemons share the ledger without a daemon conflict', integration, async () => {
+    const east = lifecycle(), west = lifecycle();
+    const config = { instance: 'runners-two-daemons', limit: 2 };
+    const onEast = await prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: { ...east.runtime, daemon: async () => 'daemon-east' }, config, runner: { id: 'docker' } });
+    const onWest = await prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: { ...west.runtime, daemon: async () => 'daemon-west' }, config, runner: { id: 'docker-west' } });
+    assert.ok(onEast && onWest);
+    assert.deepEqual(await redis.hgetall(agentAdmissionRunnersKey(config.instance)), { docker: 'daemon-east', 'docker-west': 'daemon-west' });
+    // A runner whose daemon changed while registered is still refused until drained.
+    await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: { ...west.runtime, daemon: async () => 'daemon-moved' }, config, runner: { id: 'docker-west' } }), /runner identity mismatch for runner docker-west/);
+    await onEast.finish(); await onWest.finish();
+    assert.equal(east.alive.size + west.alive.size, 0);
+});
+
+test('workers on the nested-v1, runners-v1 and runners-v2 admission protocols refuse to share a ledger', integration, async () => {
+    const { runtime, removed } = lifecycle();
+    const { admissionConfigurationIdentity, admissionConfigurationState, ADMISSION_PROTOCOL } = await import('../packages/core/src/agents/agentRunAdmissionConfigState.js');
+    // runners-v2 counts the runner's usage set (Fly build and retained Machines), which a runners-v1
+    // acquire ignores: the two must never admit against the same ledger.
+    assert.equal(ADMISSION_PROTOCOL, 'runners-v2');
+    const config = { instance: 'runners-protocol', limit: 1 };
+    const [holders, configKey] = agentAdmissionKeys(config.instance);
+    const older = {
+        'nested-v1': (generation: number) => JSON.stringify({ limit: 1, daemon: 'propr-agent-admission/nested-v1/test', ...(generation ? { generation } : {}) }),
+        'runners-v1': (generation: number) => JSON.stringify({ limit: 1, daemon: 'propr-agent-admission/runners-v1/ledger', ...(generation ? { generation } : {}) }),
+    };
+    // The comparisons both older protocols make before touching holders
+    // (acquire: the whole identity; recovery: the daemon field, even across a generation bump).
+    const olderChecks = `local config = redis.call('GET', KEYS[1])
+if ARGV[1] == 'acquire' and config ~= ARGV[2] then return 'refused' end
+if ARGV[1] == 'expired' and config ~= ARGV[2] and cjson.decode(config).daemon ~= cjson.decode(ARGV[2]).daemon then return 'refused' end
+return 'accepted'`;
+    for (const [protocol, identity] of Object.entries(older)) {
+        // New workers meet a ledger initialized by older workers: refused, even with a higher generation, before touching holders.
+        await redis.del(holders, configKey);
+        await redis.set(configKey, identity(0));
+        await redis.hset(holders, `${protocol}-owner`, JSON.stringify({ state: 'running', deadline: 0, id: 'old-execution', runner: 'docker' }));
+        for (const next of [config, { ...config, generation: 1 }]) await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config: next }), /mismatch/, protocol);
+        assert.deepEqual(removed, [], protocol);
+        assert.ok(await redis.hget(holders, `${protocol}-owner`), protocol);
+        assert.equal(admissionConfigurationState(identity(0), { limit: 1, generation: 0 }, 1).status, 'mismatch', protocol);
+        // Older workers meet a ledger initialized by runners-v2 workers: both their checks refuse.
+        await redis.set(configKey, admissionConfigurationIdentity({ limit: 1 }));
+        for (const generation of [0, 5]) {
+            for (const op of ['acquire', 'expired']) assert.equal(await redis.eval(olderChecks, 1, configKey, op, identity(generation)), 'refused', `${protocol} ${op} at generation ${generation}`);
+        }
+    }
+    await redis.del(holders, configKey);
+});
+
+test('runAgent takes the holder for a dispatch-boundary runtime; it attaches before starting and releases after the runner confirms', integration, async () => {
+    const { registerAgentRuntime, runAgent } = await import('../packages/core/src/agents/runtime/registry.js');
+    const { AgentRunSpecBuilder, agentRunNetwork } = await import('../packages/core/src/agents/runtime/agentRunSpec.js');
+    const instance = 'runners-dispatch';
+    const saved = { ...process.env };
+    Object.assign(process.env, { PROPR_INSTANCE_ID: instance, PROPR_AGENT_RUN_LIMIT: '1' });
+    delete process.env.PROPR_FLEET_CONTROL_SECRET;
+    const events: string[] = [];
+    let finishRun!: () => void;
+    const remote = remoteRunner();
+    const spec = new AgentRunSpecBuilder({
+        agentType: 'claude', image: 'propr/agent:test', name: 'claude-dispatch-admission', stdin: true, network: agentRunNetwork('bridge'),
+        workspace: { hostPath: '/tmp/w', containerPath: '/home/node/workspace', readOnly: false },
+    }).workspaceMount().command('claude', '-p', '-').build();
+    const ok = { stdout: '', stderr: '', exitCode: 0, messageTimestamps: new Map() };
+    registerAgentRuntime('remote-sim', () => ({
+        kind: 'remote-sim',
+        capabilities: { supportsBindMounts: true, supportsRestrictedNetwork: true, supportsMcpPrivateNetwork: true, reattach: false, supportsRuntimePackages: true },
+        admission: {
+            boundary: 'dispatch', identity: remote.hooks.identity, assertEmpty: remote.hooks.assertEmpty,
+            removeExecution: remote.hooks.remove,
+            confirmExecutionGone: async (handle: string) => { events.push(`confirm ${handle}`); },
+        },
+        start: (runSpec: typeof spec, options: { executionAdmission?: { runner: string; attach(handle: string): Promise<void> } }) => {
+            const result = (async () => {
+                assert.equal(options.executionAdmission?.runner, 'remote-sim');
+                await options.executionAdmission!.attach('remote-execution-1');
+                events.push('started');
+                await new Promise<void>(resolve => { finishRun = resolve; });
+                events.push('settled');
+                return ok;
+            })();
+            return { spec: runSpec, wait: () => result };
+        },
+    }) as never);
+    const { runtime } = lifecycle();
+    const config = { instance, limit: 1 };
+    try {
+        const run = runAgent({ runtime: 'remote-sim' } as never, spec, { agentAlias: 'local' });
+        const [key] = agentAdmissionKeys(instance);
+        await until(async () => events.includes('started'));
+        const [record] = Object.values(await redis.hgetall(key)).map(value => JSON.parse(value));
+        assert.deepEqual([record.runner, record.id, record.alias, record.state], ['remote-sim', 'remote-execution-1', 'local', 'running']);
+        // The one global limit holds a Docker launch back while the remote run holds the slot.
+        const docker = waitingFor((signal, onWaiting) => prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config, signal, onWaiting, pollMs: 10 }));
+        assert.equal(await docker.reason, 'global_limit');
+        finishRun();
+        await run;
+        assert.deepEqual(events, ['started', 'settled', 'confirm remote-execution-1'], 'confirmed gone before the slot is released');
+        const admitted = await docker.admission as Awaited<ReturnType<typeof prepareAdmittedAgent>>;
+        await admitted!.finish();
+
+        // A runtime that offers no admission hooks cannot run while admission is enabled.
+        registerAgentRuntime('unbounded', () => ({ kind: 'unbounded', capabilities: { supportsBindMounts: true, supportsRestrictedNetwork: true, supportsMcpPrivateNetwork: true, reattach: false, supportsRuntimePackages: true },
+            start: () => { throw new Error('must not start'); } }) as never);
+        await assert.rejects(runAgent({ runtime: 'unbounded' } as never, spec, {}), /offers no admission hooks/);
+    } finally {
+        for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+        Object.assign(process.env, saved);
+    }
+});
+
 test('review analysis retries the same alias acquire past its deadline, then enforces the remaining runtime once', integration, async () => {
     const { executeDockerCommand } = await import('../packages/core/src/claude/docker/dockerExecutor.js');
     const { runReviewAnalysis } = await import('../src/jobs/agentCapacityDeferral.js');
@@ -679,15 +1094,16 @@ test('a review pays for orphan recovery between an alias refusal and the next ac
     let acquires = 0;
     const client = {
         zadd: async () => 1, zrem: async () => 1,
+        hgetall: async () => ({ docker: await lifecycle().runtime.daemon() }),
         eval: async (_script: string, keys: number, ...args: string[]) => {
-            if (keys !== 3) return 1;
+            if (keys !== 5) return 1;
             const operation = args[keys];
             events.push(operation);
             if (operation === 'acquire') {
                 assert.ok(++acquires <= 2, 'must stop polling once cleanup consumes the budget');
                 return acquires === 1 ? 3 : 2;
             }
-            if (operation === 'expired') return acquires === 1 ? ['orphan', 'container-id'] : [];
+            if (operation === 'expired') return acquires === 1 ? ['orphan', 'container-id', 'docker'] : [];
             return 1;
         },
     };

@@ -78,7 +78,9 @@ function credentialSpellings(secret: string): CredentialSpelling[] {
     return [...exact.map(text => ({ text, anyCase: false })), { text: Buffer.from(value).toString('hex'), anyCase: true }];
   };
   const basic = `Basic ${Buffer.from(secret).toString('base64')}`;
-  return uniqueSpellings([...encodings(`Bearer ${secret}`), ...encodings(basic), ...encodings(secret)]);
+  // A raw token with its own scheme (`FlyV1 fm2_…`): its credential part is redacted on its own too.
+  const parts = secret.includes(' ') ? secret.split(' ').filter(part => part.length >= 16) : [];
+  return uniqueSpellings([...encodings(`Bearer ${secret}`), ...encodings(basic), ...encodings(secret), ...parts.flatMap(encodings)]);
 }
 /** Distinct spellings, longest first: the header value's encodings are not made of the secret's. */
 function uniqueSpellings(spellings: readonly CredentialSpelling[]): CredentialSpelling[] {

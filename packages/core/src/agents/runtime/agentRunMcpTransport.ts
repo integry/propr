@@ -5,6 +5,7 @@ import {
     SPRITES_MCP_FORWARD_ENV, SPRITES_MCP_TRANSPORT_ENV, spritesMcpForwardEnabled, spritesMcpForwardTarget, spritesMcpTransportPreference,
 } from './sprites/spritesMcpForwardConfig.js';
 import { getAgentRuntime, runtimeSupportsMcpReachableUrl, type ProviderAgentRuntime } from './registry.js';
+import { RUNNER_MCP_TRANSPORT_ENV, isPublicMcpUrl, runnerMcpForwardTarget, runnerMcpTransportPreference } from './remote/runnerMcpForwardConfig.js';
 import type { AgentConfig } from '../types.js';
 import type { AgentRunMcpTransport } from './types.js';
 
@@ -22,6 +23,7 @@ export type AgentRunMcpTransportPlan =
     | { transport: 'private-network'; reason: string }
     | { transport: 'reachable-url'; url: string; reason: string }
     | { transport: 'ssh-reverse-forward'; url: string; reason: string }
+    | { transport: 'runner-forward'; url: string; reason: string }
     | { transport: 'unavailable'; reason: string };
 
 /**
@@ -133,13 +135,46 @@ function selectReverseForward(
     return { transport: 'ssh-reverse-forward', url: target.url, reason };
 }
 
+/**
+ * Selection on a remote runner (a runtime that can carry MCP over a forward on
+ * its runner connection), with `PROPR_RUNNER_MCP_TRANSPORT=auto` (the default):
+ * a public MCP URL when one is configured (an unpinned `PROPR_AGENT_MCP_URL` or
+ * `API_PUBLIC_URL` that is not an internal address), else the runner forward to
+ * the internal API, which must be a plain http URL on a private address. With
+ * `forward` or restricted networking the runner uses the loopback forward even with a public URL.
+ */
+function selectRunnerForward(
+    runtime: Pick<ProviderAgentRuntime, 'kind' | 'capabilities'>,
+    plan: AgentRunMcpTransportPlan,
+    environment: NodeJS.ProcessEnv,
+    networkMode: AgentNetworkMode,
+): AgentRunMcpTransportPlan | undefined {
+    if (!runtime.capabilities.supportsMcpRunnerForward) return undefined;
+    const preference = runnerMcpTransportPreference(environment);
+    if (typeof preference !== 'string') {
+        return { transport: 'unavailable', reason: `Agent runtime "${runtime.kind}" cannot plan its ProPR MCP transport: ${preference.reason}; runs that need ProPR MCP are refused.` };
+    }
+    if (networkMode !== 'restricted' && preference === 'auto' && plan.transport === 'reachable-url' && isPublicMcpUrl(plan.url)) return undefined;
+    const target = runnerMcpForwardTarget(environment);
+    if ('reason' in target) {
+        if (networkMode === 'restricted') return { transport: 'unavailable', reason: `Restricted runs need the runner forward for ProPR MCP: ${target.reason}. Check PROPR_INTERNAL_API_URL.` };
+        return { transport: 'unavailable', reason: `Agent runtime "${runtime.kind}" has no public ProPR MCP URL${preference === 'forward' ? ` (${RUNNER_MCP_TRANSPORT_ENV}=forward)` : ''}, and the runner forward cannot reach the internal API: ${target.reason}. Set API_PUBLIC_URL (or PROPR_AGENT_MCP_URL) to a public URL, or fix PROPR_INTERNAL_API_URL.` };
+    }
+    const reason = networkMode === 'restricted'
+        ? 'Restricted runs reach ProPR MCP over the runner connection through a loopback listener without adding an allowlist entry.'
+        : preference === 'forward'
+        ? `${RUNNER_MCP_TRANSPORT_ENV}=forward: runs on agent runtime "${runtime.kind}" reach ProPR MCP on a loopback address inside the run, carried over the runner's connection to the internal API, with their per-run grant token; no public MCP URL is used.`
+        : `Agent runtime "${runtime.kind}" has no public ProPR MCP URL; runs reach ProPR MCP on a loopback address inside the run, carried over the runner's connection to the internal API, with their per-run grant token.`;
+    return { transport: 'runner-forward', url: target.url, reason };
+}
+
 export function planAgentRunMcpTransport(
     runtime: Pick<ProviderAgentRuntime, 'kind' | 'capabilities'>,
     environment: NodeJS.ProcessEnv = process.env,
     networkMode: AgentNetworkMode = 'open',
 ): AgentRunMcpTransportPlan {
     const selected = selectAgentRunMcpTransport(runtime, environment);
-    const plan = selectReverseForward(runtime, selected, environment) ?? selected;
+    const plan = selectRunnerForward(runtime, selected, environment, networkMode) ?? selectReverseForward(runtime, selected, environment) ?? selected;
     if (runtime.kind === 'sprites' && plan.transport === 'reachable-url' && isLoopbackMcpUrl(plan.url)) {
         return { transport: 'unavailable', reason: loopbackMcpUrlRefusal(plan.url) };
     }

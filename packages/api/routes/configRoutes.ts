@@ -401,7 +401,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   return {
     getFollowupKeywords, postFollowupKeywords, getFollowupIgnoreKeywords, postFollowupIgnoreKeywords, getRepos, postRepos, getSettings, postSettings,
     getPrLabel, postPrLabel, getAiPrimaryTag, postAiPrimaryTag, getPrimaryProcessingLabels, postPrimaryProcessingLabels,
-    getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
+    getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, patchAgentRuntime: agentsRoutes.patchAgentRuntime, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
     postSyntheticAgents: syntheticAgentRoutes.postSyntheticAgents,
     getSummarizationSettings,
     postSummarizationSettings: indexingRoutes.postSummarizationSettings, getRepositoriesIndexingStatus: indexingRoutes.getRepositoriesIndexingStatus,

@@ -398,6 +398,63 @@ finally:
         }
     }
 
+    describe('compact (after a remote login)', () => {
+        function withLoginDatabase(fn: (dir: string, db: string) => void): void {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-compact-'));
+            try {
+                fn(dir, path.join(dir, 'opencode.db'));
+            } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        }
+        const compact = (db: string) => runPython([credentialsScript, 'compact', db]);
+
+        test('keeps the credential rows and the OpenCode 2 markers, drops everything else, and baseline still reads it', () => {
+            withLoginDatabase((dir, db) => {
+                // A fresh OpenCode 2 database is mostly schema and other state.
+                runSql(db, `PRAGMA journal_mode=WAL; ${createCredentialTable}; CREATE INDEX credential_integration ON credential (integration_id); ${opencode2Tables};
+                    CREATE TABLE blob (id INTEGER PRIMARY KEY, data TEXT);
+                    INSERT INTO credential VALUES ('cred-1', 'anthropic', 'Anthropic', '{"type":"key","key":"sk-test"}', NULL, 'key', 1, 1, 2);
+                    INSERT INTO session_v2 VALUES ('s1'); INSERT INTO machine VALUES ('m1');
+                    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                    INSERT INTO blob (data) SELECT printf('%.4000c', 'x') || i FROM n;`);
+                const before = fs.statSync(db).size + (fs.existsSync(`${db}-wal`) ? fs.statSync(`${db}-wal`).size : 0);
+                compact(db);
+                assert.ok(fs.statSync(db).size < before / 10, `${fs.statSync(db).size} vs ${before}`);
+                assert.equal(fs.statSync(db).mode & 0o777, 0o600);
+                assert.deepEqual(fs.readdirSync(dir), ['opencode.db']);
+                assert.deepEqual(querySql(db, "SELECT name FROM sqlite_master WHERE type IN ('table','index') AND sql IS NOT NULL ORDER BY name"),
+                    [['credential'], ['credential_integration'], ['machine'], ['session_v2']]);
+                assert.deepEqual(querySql(db, 'SELECT * FROM credential'), [['cred-1', 'anthropic', 'Anthropic', '{"type":"key","key":"sk-test"}', null, 'key', 1, 1, 2]]);
+                assert.deepEqual(querySql(db, 'SELECT count(*) FROM session_v2'), [[0]]);
+                // The run side classifies it as an OpenCode 2 store and imports the row.
+                const base = JSON.parse(withPinnedSource(db, ['baseline']));
+                assert.equal(base.store, 'database');
+                assert.deepEqual(base.rows.map((row: unknown[]) => row[0]), ['cred-1']);
+            });
+        });
+
+        test('leaves a 1.x database and a missing database alone', () => {
+            withLoginDatabase((dir, db) => {
+                compact(db);
+                assert.deepEqual(fs.readdirSync(dir), []);
+                runSql(db, `${opencode1Tables}; ${createCredentialTable}`);
+                const before = fs.readFileSync(db);
+                compact(db);
+                assert.ok(fs.readFileSync(db).equals(before));
+            });
+        });
+
+        test('refuses a symlinked database', () => {
+            withLoginDatabase((dir, db) => {
+                const real = path.join(dir, 'real.db');
+                runSql(real, `${createCredentialTable}; ${opencode2Tables}`);
+                fs.symlinkSync(real, db);
+                assert.throws(() => compact(db));
+            });
+        });
+    });
+
     test('replaces runtime rows with the source rows when the source has OpenCode 2 credentials', () => {
         withDatabaseHost((sourceDb, runtimeDb) => {
             const baseline = JSON.parse(runCredentialsSeed(sourceDb, runtimeDb));

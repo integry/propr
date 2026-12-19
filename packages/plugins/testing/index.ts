@@ -53,6 +53,12 @@ export interface TestPluginContextOptions {
   propr?: Answers;
   /** Initial state. */
   state?: Record<string, PluginJsonValue>;
+  /**
+   * Secret inputs of the call (a runner provider's enrolment token and instance
+   * URL): as in the real context, `ctx.state` refuses a value containing one
+   * and log lines show them redacted.
+   */
+  secretInputs?: readonly string[];
 }
 
 export interface TestPluginContext {
@@ -112,7 +118,7 @@ function signed(init: PluginHttpRequestInit, connection: string | undefined, sec
   return { ...init, headers: { ...headers, [header.toLowerCase()]: `${prefix}${hmac.digest('hex')}` } };
 }
 
-function stateStore(state: Map<string, PluginJsonValue>): PluginContext['state'] {
+function stateStore(state: Map<string, PluginJsonValue>, secrets: readonly string[] = []): PluginContext['state'] {
   const size = (skip?: string) => [...state].reduce((sum, [key, value]) => (key === skip ? sum : sum + Buffer.byteLength(JSON.stringify(value))), 0);
   const check = (key: unknown) => {
     if (typeof key !== 'string' || !key.length || key.length > PLUGIN_STATE_LIMITS.keyLength || !/^[\x21-\x7e]+$/.test(key)) throw new PluginSdkError('invalid_input', 'Invalid state key');
@@ -120,6 +126,10 @@ function stateStore(state: Map<string, PluginJsonValue>): PluginContext['state']
   };
   const put = (key: string, value: PluginJsonValue) => {
     check(key);
+    const text = `${key}\u0000${JSON.stringify(value) ?? ''}`;
+    if (secrets.some(secret => secret && (text.includes(secret) || text.includes(encodeURIComponent(secret)) || text.includes(Buffer.from(secret).toString('base64'))))) {
+      throw new PluginSdkError('invalid_input', 'ctx.state cannot store the enrolment token or the instance URL of a runner provider call');
+    }
     const bytes = Buffer.byteLength(JSON.stringify(value) ?? '');
     if (bytes > PLUGIN_STATE_LIMITS.valueBytes) throw new PluginSdkError('state_limit', 'State value too large');
     if (!state.has(key) && state.size + 1 > PLUGIN_STATE_LIMITS.keys) throw new PluginSdkError('state_limit', 'Too many state keys');
@@ -208,15 +218,17 @@ export function createTestPluginContext(options: TestPluginContextOptions = {}):
     };
   };
 
+  const secrets = (options.secretInputs ?? []).filter(Boolean);
+  const redact = (text: string) => secrets.reduce((value, secret) => value.split(secret).join('[REDACTED]'), text);
   const write = (level: PluginLogLevel) => (message: string, fields?: Record<string, unknown>) => {
-    logs.push({ level, message: String(message), ...(fields ? { fields: JSON.parse(JSON.stringify(fields)) as Record<string, PluginJsonValue> } : {}), at: Date.now() });
+    logs.push({ level, message: redact(String(message)), ...(fields ? { fields: JSON.parse(redact(JSON.stringify(fields))) as Record<string, PluginJsonValue> } : {}), at: Date.now() });
   };
 
   const ctx: PluginContext = {
     pluginId: options.pluginId ?? 'test-plugin',
     settings: structuredClone(options.settings ?? {}),
     repositories: options.repositories ? [...options.repositories] : null,
-    propr, http, state: stateStore(state),
+    propr, http, state: stateStore(state, options.secretInputs),
     log: { debug: write('debug'), info: write('info'), warn: write('warn'), error: write('error') },
     signal: new AbortController().signal,
   };
@@ -247,3 +259,5 @@ export function testCommandInstruction(manifest: PluginManifest, command: string
     settings: options.settings ?? defaultPluginSettings(manifest.settings), repository: options.repository ?? 'owner/repo',
   });
 }
+
+export * from './runnerProvider.js';

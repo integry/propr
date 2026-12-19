@@ -72,10 +72,11 @@
         "pull_requests.comment",
         "labels.write",
         "repositories.read",
-        "notifications.send"
+        "notifications.send",
+        "runners.provision"
       ],
       "bounds": {
-        "maxItems": 11
+        "maxItems": 12
       }
     },
     "connections": {
@@ -205,6 +206,20 @@
         "raw",
         "basic"
       ]
+    },
+    "connections[]{type=token}.prefixes": {
+      "type": "string[]",
+      "required": false,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 8,
+        "items.minLength": 1,
+        "items.maxLength": 40
+      }
+    },
+    "connections[]{type=token}.check": {
+      "type": "string",
+      "required": false
     },
     "connections[]{type=signing_secret}.type": {
       "type": "\"signing_secret\"",
@@ -787,10 +802,11 @@
         "pull_requests.comment",
         "labels.write",
         "repositories.read",
-        "notifications.send"
+        "notifications.send",
+        "runners.provision"
       ],
       "bounds": {
-        "maxItems": 11
+        "maxItems": 12
       }
     },
     "contributes.commands[].promptSettings": {
@@ -939,13 +955,379 @@
     "contributes.webhooks[].respond": {
       "type": "string",
       "required": false
+    },
+    "contributes.runnerProviders": {
+      "type": "object[]",
+      "required": false,
+      "bounds": {
+        "maxItems": 8
+      }
+    },
+    "contributes.runnerProviders[].id": {
+      "type": "string",
+      "required": true
+    },
+    "contributes.runnerProviders[].name": {
+      "type": "string",
+      "required": true,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 80
+      }
+    },
+    "contributes.runnerProviders[].description": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].mode": {
+      "type": "string",
+      "required": true,
+      "enum": [
+        "host",
+        "ephemeral"
+      ]
+    },
+    "contributes.runnerProviders[].settings": {
+      "type": "object",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.type": {
+      "type": "\"object\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties": {
+      "type": "map",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>": {
+      "type": "object",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.type": {
+      "type": "\"string\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.label": {
+      "type": "string",
+      "required": true,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.help": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.default": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.enum": {
+      "type": "string[]",
+      "required": false,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 64,
+        "items.minLength": 1,
+        "items.maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.maxLength": {
+      "type": "integer",
+      "required": false,
+      "bounds": {
+        "exclusiveMinimum": 0,
+        "maximum": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.format": {
+      "type": "string",
+      "required": false,
+      "enum": [
+        "https-url"
+      ]
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.hosts": {
+      "type": "string[]",
+      "required": false,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 8,
+        "items.maxLength": 253
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=string}.optionsFrom": {
+      "type": "string",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.type": {
+      "type": "\"number\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.label": {
+      "type": "string",
+      "required": true,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.help": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.default": {
+      "type": "number",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.minimum": {
+      "type": "number",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.maximum": {
+      "type": "number",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=number}.integer": {
+      "type": "boolean",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=boolean}.type": {
+      "type": "\"boolean\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=boolean}.label": {
+      "type": "string",
+      "required": true,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=boolean}.help": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=boolean}.default": {
+      "type": "boolean",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.type": {
+      "type": "\"array\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.label": {
+      "type": "string",
+      "required": true,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.help": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.items": {
+      "type": "object",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.items.type": {
+      "type": "\"string\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.items.enum": {
+      "type": "string[]",
+      "required": false,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 64,
+        "items.minLength": 1,
+        "items.maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.default": {
+      "type": "string[]",
+      "required": false,
+      "bounds": {
+        "maxItems": 256,
+        "items.maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=array}.maxItems": {
+      "type": "integer",
+      "required": false,
+      "bounds": {
+        "exclusiveMinimum": 0,
+        "maximum": 256
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.type": {
+      "type": "\"object\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.label": {
+      "type": "string",
+      "required": true,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 100
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.help": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "minLength": 1,
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.format": {
+      "type": "\"repository-map\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.additionalProperties": {
+      "type": "object",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.additionalProperties.type": {
+      "type": "\"string\"",
+      "required": true
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.optionsFrom": {
+      "type": "string",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.default": {
+      "type": "map",
+      "required": false
+    },
+    "contributes.runnerProviders[].settings.properties.<key>{type=object}.default.<key>": {
+      "type": "string",
+      "required": false,
+      "bounds": {
+        "maxLength": 500
+      }
+    },
+    "contributes.runnerProviders[].settings.required": {
+      "type": "string[]",
+      "required": false
+    },
+    "contributes.runnerProviders[].handlers": {
+      "type": "object",
+      "required": true
+    },
+    "contributes.runnerProviders[].handlers.provision": {
+      "type": "string",
+      "required": true
+    },
+    "contributes.runnerProviders[].handlers.status": {
+      "type": "string",
+      "required": true
+    },
+    "contributes.runnerProviders[].handlers.destroy": {
+      "type": "string",
+      "required": true
+    },
+    "contributes.runnerProviders[].handlers.list": {
+      "type": "string",
+      "required": true
+    },
+    "contributes.runnerProviders[].handlers.price": {
+      "type": "string",
+      "required": false
+    },
+    "contributes.runnerProviders[].capabilities": {
+      "type": "object",
+      "required": false
+    },
+    "contributes.runnerProviders[].capabilities.add": {
+      "type": "string[]",
+      "required": false,
+      "enum": [
+        "restricted-network",
+        "runtime-packages",
+        "catalog-mcp"
+      ],
+      "bounds": {
+        "maxItems": 3
+      }
+    },
+    "contributes.runnerProviders[].capabilities.remove": {
+      "type": "string[]",
+      "required": false,
+      "enum": [
+        "restricted-network",
+        "runtime-packages",
+        "catalog-mcp"
+      ],
+      "bounds": {
+        "maxItems": 3
+      }
+    },
+    "contributes.runnerProviders[].machine": {
+      "type": "object",
+      "required": false
+    },
+    "contributes.runnerProviders[].machine.size": {
+      "type": "string | string[]",
+      "required": true,
+      "bounds": {
+        "minItems": 1,
+        "maxItems": 4
+      },
+      "schema": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+          },
+          {
+            "minItems": 1,
+            "maxItems": 4,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"
+            }
+          }
+        ]
+      }
+    },
+    "contributes.runnerProviders[].machine.region": {
+      "type": "string",
+      "required": false
     }
   },
   "events": {
     "envelope": {
       "seq": "number",
       "repository": "string",
-      "domain": "\"epic_queue\" | \"plan\" | \"plan_issue\" | \"pull_request\" | \"task\"",
+      "domain": "\"epic_queue\" | \"plan\" | \"plan_issue\" | \"pull_request\" | \"runner\" | \"task\"",
       "type": "string",
       "entityId": "string",
       "prNumber": "number | null",
@@ -1137,6 +1519,37 @@
         "durationMs": "number | null",
         "pullRequest": "\"opened\" | \"updated\" | null",
         "failureCategory": "string | null"
+      },
+      "runner.connected": {
+        "runner": "string",
+        "name": "string | null",
+        "kind": "string",
+        "usedBy": "string[]"
+      },
+      "runner.disconnected": {
+        "runner": "string",
+        "name": "string | null",
+        "kind": "string",
+        "usedBy": "string[]"
+      },
+      "runner.at_limit": {
+        "runner": "string",
+        "kind": "string",
+        "limit": "number",
+        "running": "number",
+        "waiting": "number",
+        "since": "string",
+        "sustainedSeconds": "number",
+        "usedBy": "string[]"
+      },
+      "runner.provision_failed": {
+        "runner": "string",
+        "plugin": "string",
+        "provider": "string",
+        "provisioningId": "string",
+        "attempt": "number",
+        "retrying": "boolean",
+        "error": "string | null"
       }
     }
   },
@@ -1212,6 +1625,52 @@
       "setting_options": [
         "kind",
         "setting"
+      ],
+      "connection_check": [
+        "kind",
+        "connection",
+        "runners"
+      ],
+      "runner_provision": [
+        "kind",
+        "provider",
+        "mode",
+        "provisioningId",
+        "runner",
+        "settings",
+        "enrolmentToken",
+        "instanceUrl",
+        "environment",
+        "tags",
+        "attempt",
+        "bootstrap?"
+      ],
+      "runner_status": [
+        "kind",
+        "provider",
+        "provisioningId",
+        "machineId",
+        "settings"
+      ],
+      "runner_destroy": [
+        "kind",
+        "provider",
+        "provisioningId",
+        "machineId",
+        "settings",
+        "attempt"
+      ],
+      "runner_list": [
+        "kind",
+        "provider",
+        "instance",
+        "settings"
+      ],
+      "runner_price": [
+        "kind",
+        "provider",
+        "size",
+        "region?"
       ]
     },
     "errorCodes": [
@@ -1229,12 +1688,15 @@
       "unavailable"
     ],
     "exports": [
+      "PLUGIN_CONNECTION_CHECK_REASON_CHARS",
+      "PLUGIN_CONNECTION_CHECK_TIMEOUT_MS",
       "PLUGIN_HANDLER_TIMEOUT_MS",
       "PLUGIN_HTTP_LIMITS",
       "PLUGIN_LOG_LIMITS",
       "PLUGIN_PROPR_LIMITS",
       "PLUGIN_PROPR_OPERATIONS",
       "PLUGIN_RETRY_AFTER_LIMITS_MS",
+      "PLUGIN_RUNNER_MACHINE_STATES",
       "PLUGIN_SDK_ERROR_CODES",
       "PLUGIN_SETTING_OPTIONS_LIMITS",
       "PLUGIN_STATE_LIMITS",
@@ -1244,7 +1706,12 @@
       "clampPluginRetryAfter",
       "definePluginHandler",
       "definePluginWebhookResponder",
+      "parsePluginConnectionCheckResult",
       "parsePluginRetryAfter",
+      "parsePluginRunnerListResult",
+      "parsePluginRunnerPriceResult",
+      "parsePluginRunnerProvisionResult",
+      "parsePluginRunnerStatusResult",
       "parsePluginSettingOptions"
     ],
     "types": {
@@ -1258,6 +1725,13 @@
       "PluginCommandInput.number": "number",
       "PluginCommandInput.repository": "string",
       "PluginCommandInput.target": "'issue' | 'pull_request'",
+      "PluginConnectionCheckInput.connection": "string",
+      "PluginConnectionCheckInput.kind": "'connection_check'",
+      "PluginConnectionCheckInput.runners": "PluginConnectionCheckRunner[]",
+      "PluginConnectionCheckResult": "{ status: 'verified'; reason?: string } | { status: 'refused'; reason: string } | { status: 'unverified'; reason: string }",
+      "PluginConnectionCheckRunner.provider": "string",
+      "PluginConnectionCheckRunner.runner": "string",
+      "PluginConnectionCheckRunner.settings": "PluginRunnerSettings",
       "PluginContext.http": "(connection?: string) => PluginHttpFetch",
       "PluginContext.log": "PluginLogger",
       "PluginContext.pluginId": "string",
@@ -1287,7 +1761,7 @@
       "PluginEventInput.kind": "'event'",
       "PluginEventInput.manual?": "boolean",
       "PluginHandler": "(input: I, ctx: PluginContext) => Promise<R>",
-      "PluginHandlerInput": "PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput",
+      "PluginHandlerInput": "PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput | PluginRunnerProviderInput | PluginConnectionCheckInput",
       "PluginHandlerResultValue": "PluginJsonValue | void",
       "PluginHttpFetch": "(url: string, init?: PluginHttpRequestInit) => Promise<PluginHttpResponse>",
       "PluginHttpRequestInit.body?": "string",
@@ -1338,6 +1812,48 @@
       "PluginPullRequestSummary.headRef": "string",
       "PluginPullRequestSummary.headSha": "string",
       "PluginPullRequestSummary.merged": "boolean",
+      "PluginRunnerBootstrap.code": "string",
+      "PluginRunnerBootstrap.url": "string",
+      "PluginRunnerDestroyInput.attempt": "number",
+      "PluginRunnerDestroyInput.kind": "'runner_destroy'",
+      "PluginRunnerDestroyInput.machineId": "string | null",
+      "PluginRunnerDestroyInput.provider": "string",
+      "PluginRunnerDestroyInput.provisioningId": "string",
+      "PluginRunnerDestroyInput.settings": "PluginRunnerSettings",
+      "PluginRunnerListInput.instance": "string",
+      "PluginRunnerListInput.kind": "'runner_list'",
+      "PluginRunnerListInput.provider": "string",
+      "PluginRunnerListInput.settings": "PluginRunnerSettings",
+      "PluginRunnerListedMachine": "{ machineId: string; tags: Record<string, string>; state?: PluginRunnerMachineState }",
+      "PluginRunnerMachineState": "typeof PLUGIN_RUNNER_MACHINE_STATES[number] = \"starting\" | \"running\" | \"failed\" | \"gone\"",
+      "PluginRunnerPriceInput.kind": "'runner_price'",
+      "PluginRunnerPriceInput.provider": "string",
+      "PluginRunnerPriceInput.region?": "string",
+      "PluginRunnerPriceInput.size": "string",
+      "PluginRunnerProviderInput": "PluginRunnerProvisionInput | PluginRunnerStatusInput | PluginRunnerDestroyInput | PluginRunnerListInput | PluginRunnerPriceInput",
+      "PluginRunnerProviderMode": "typeof PLUGIN_RUNNER_PROVIDER_MODES[number] = \"host\" | \"ephemeral\"",
+      "PluginRunnerProvisionInput.attempt": "number",
+      "PluginRunnerProvisionInput.bootstrap?": "PluginRunnerBootstrap",
+      "PluginRunnerProvisionInput.enrolmentToken": "string",
+      "PluginRunnerProvisionInput.environment": "Record<string, string>",
+      "PluginRunnerProvisionInput.instanceUrl": "string",
+      "PluginRunnerProvisionInput.kind": "'runner_provision'",
+      "PluginRunnerProvisionInput.mode": "PluginRunnerProviderMode",
+      "PluginRunnerProvisionInput.provider": "string",
+      "PluginRunnerProvisionInput.provisioningId": "string",
+      "PluginRunnerProvisionInput.runner": "string",
+      "PluginRunnerProvisionInput.settings": "PluginRunnerSettings",
+      "PluginRunnerProvisionInput.tags": "PluginRunnerTags",
+      "PluginRunnerSettings": "Record<string, string | number | boolean>",
+      "PluginRunnerStatusInput.kind": "'runner_status'",
+      "PluginRunnerStatusInput.machineId": "string",
+      "PluginRunnerStatusInput.provider": "string",
+      "PluginRunnerStatusInput.provisioningId": "string",
+      "PluginRunnerStatusInput.settings": "PluginRunnerSettings",
+      "PluginRunnerTags.'propr-instance'": "string",
+      "PluginRunnerTags.'propr-provisioning-id'": "string",
+      "PluginRunnerTags.'propr-runner'": "string",
+      "PluginRunnerTags[key: string]": "string",
       "PluginSdkError extends": "Error",
       "PluginSdkError.code": "readonly PluginSdkErrorCode",
       "PluginSdkError.constructor": "(readonly code: PluginSdkErrorCode, message: string) => PluginSdkError",
@@ -1389,11 +1905,16 @@
       "RepositoryEvent.repository": "string",
       "RepositoryEvent.seq": "number",
       "RepositoryEvent.type": "string",
-      "RepositoryEventDomain": "(typeof REPOSITORY_EVENT_DOMAINS)[number] = \"pull_request\" | \"epic_queue\" | \"plan_issue\" | \"plan\" | \"task\"",
+      "RepositoryEventDomain": "(typeof REPOSITORY_EVENT_DOMAINS)[number] = \"pull_request\" | \"epic_queue\" | \"plan_issue\" | \"plan\" | \"task\" | \"runner\"",
       "clampPluginRetryAfter()": "(ms: number) => number",
       "definePluginHandler()": "<I extends PluginHandlerInput, R extends PluginHandlerResultValue = void>(handler: PluginHandler<I, R>) => PluginHandler<I, R>",
       "definePluginWebhookResponder()": "(responder: PluginWebhookResponder) => PluginWebhookResponder",
+      "parsePluginConnectionCheckResult()": "(value: unknown) => PluginConnectionCheckResult | null",
       "parsePluginRetryAfter()": "(value: string | null | undefined, now: number = Date.now()) => number | null",
+      "parsePluginRunnerListResult()": "(value: unknown) => PluginRunnerListedMachine[] | null",
+      "parsePluginRunnerPriceResult()": "(value: unknown) => { perHourUsd?: number; perCpuSecondUsd?: number; perGiBHourUsd?: number } | null",
+      "parsePluginRunnerProvisionResult()": "(value: unknown) => { machineId: string; state: 'starting' | 'running' } | null",
+      "parsePluginRunnerStatusResult()": "(value: unknown) => { state: PluginRunnerMachineState; detail?: string } | null",
       "parsePluginSettingOptions()": "(value: unknown) => PluginSettingOption[] | null"
     },
     "suppliedTypes": [

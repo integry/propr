@@ -406,5 +406,153 @@
         }
       }
     ]
+  },
+  "runner.connected": {
+    "type": "message",
+    "attachments": [
+      {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "contentUrl": null,
+        "content": {
+          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+          "type": "AdaptiveCard",
+          "version": "1.2",
+          "body": [
+            {
+              "type": "TextBlock",
+              "text": "Runner `gpu-box` connected (used by claude-prod, codex)",
+              "weight": "Bolder",
+              "size": "Medium",
+              "wrap": true,
+              "color": "good"
+            },
+            {
+              "type": "FactSet",
+              "facts": [
+                {
+                  "title": "Name",
+                  "value": "GPU box"
+                },
+                {
+                  "title": "Kind",
+                  "value": "docker"
+                }
+              ]
+            }
+          ],
+          "actions": []
+        }
+      }
+    ]
+  },
+  "runner.disconnected": {
+    "type": "message",
+    "attachments": [
+      {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "contentUrl": null,
+        "content": {
+          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+          "type": "AdaptiveCard",
+          "version": "1.2",
+          "body": [
+            {
+              "type": "TextBlock",
+              "text": "Runner `gpu-box` disconnected (used by claude-prod, codex)",
+              "weight": "Bolder",
+              "size": "Medium",
+              "wrap": true,
+              "color": "warning"
+            },
+            {
+              "type": "FactSet",
+              "facts": [
+                {
+                  "title": "Name",
+                  "value": "GPU box"
+                },
+                {
+                  "title": "Kind",
+                  "value": "docker"
+                }
+              ]
+            }
+          ],
+          "actions": []
+        }
+      }
+    ]
+  },
+  "runner.at_limit": {
+    "type": "message",
+    "attachments": [
+      {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "contentUrl": null,
+        "content": {
+          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+          "type": "AdaptiveCard",
+          "version": "1.2",
+          "body": [
+            {
+              "type": "TextBlock",
+              "text": "Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m",
+              "weight": "Bolder",
+              "size": "Medium",
+              "wrap": true,
+              "color": "warning"
+            },
+            {
+              "type": "FactSet",
+              "facts": [
+                {
+                  "title": "Kind",
+                  "value": "docker"
+                },
+                {
+                  "title": "Used by",
+                  "value": "claude-prod, codex"
+                }
+              ]
+            }
+          ],
+          "actions": []
+        }
+      }
+    ]
+  },
+  "runner.provision_failed": {
+    "type": "message",
+    "attachments": [
+      {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "contentUrl": null,
+        "content": {
+          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+          "type": "AdaptiveCard",
+          "version": "1.2",
+          "body": [
+            {
+              "type": "TextBlock",
+              "text": "Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): server_limit_exceeded: the project has reached its server limit",
+              "weight": "Bolder",
+              "size": "Medium",
+              "wrap": true,
+              "color": "attention"
+            },
+            {
+              "type": "FactSet",
+              "facts": [
+                {
+                  "title": "Provisioning ID",
+                  "value": "prov-7f3a"
+                }
+              ]
+            }
+          ],
+          "actions": []
+        }
+      }
+    ]
   }
 }

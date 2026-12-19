@@ -538,6 +538,12 @@ test('Sprite setup skips Chromium installation when apt-get is missing', () => {
 test('Sprite setup reports Chromium and ffmpeg availability for the capability report', () => {
     const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-preview-probe-'));
     try {
+        // Do not let a host-installed ffmpeg turn the deliberately missing
+        // fixture into a successful production-binary probe.
+        for (const tool of ['awk', 'grep', 'rm']) {
+            const executable = execFileSync('sh', ['-c', 'command -v "$1"', 'fixture', tool], { encoding: 'utf8' }).trim();
+            fs.symlinkSync(executable, path.join(bin, tool));
+        }
         const probe = (libraries: string[], ffmpeg: 'encodes' | 'no-h264' | 'missing') => {
             fs.writeFileSync(path.join(bin, 'ldconfig'), `#!/bin/sh\necho "${libraries.length} libs found in cache"\n`
                 + libraries.map(lib => `printf '\\t%s (libc6,x86-64) => /lib/%s\\n' ${lib} ${lib}`).join('\n') + '\n');
@@ -547,8 +553,8 @@ test('Sprite setup reports Chromium and ffmpeg availability for the capability r
                 fs.writeFileSync(path.join(bin, 'ffmpeg'), ffmpeg === 'encodes' ? '#!/bin/sh\nfor last; do :; done\nprintf x > "$last"\n' : '#!/bin/sh\nexit 1\n');
                 fs.chmodSync(path.join(bin, 'ffmpeg'), 0o755);
             }
-            const result = spawnSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; report_visual_preview_tools'],
-                { env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+            const result = spawnSync('/bin/bash', ['-c', 'source scripts/sprites-agent-setup.sh; report_visual_preview_tools'],
+                { env: { ...process.env, PATH: bin }, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
             return result.stderr.trim().split('\n');
         };
@@ -974,7 +980,9 @@ test('reattach drains replay without joining it to a partial provider record', a
     t.after(() => runtime.close());
     const partial = '{"type":"assistant","message":';
     const first = '{"type":"user","message":{"id":"original"}}\n' + partial;
+    let gateWrites = 0, confirmations = 0;
     client.setup = sprite => {
+        sprite.beforeWrite = async p => { if (p.endsWith('.start')) gateWrites++; };
         sprite.exitCode = -1;
         sprite.output = first;
         sprite.attachedOutput = first + '{"id":"replay"},"session_id":"replayed"}\n';
@@ -982,7 +990,13 @@ test('reattach drains replay without joining it to a partial provider record', a
         sprite.attachedStderr = 'replayed diagnostics';
     };
     const sessions: string[] = [];
-    const run = runtime.start(builder.build(), { onSessionId: id => { sessions.push(id); } });
+    const run = runtime.start(builder.build(), {
+        onSessionId: id => { sessions.push(id); },
+        executionAdmission: {
+            runner: 'test-runner', signal: new AbortController().signal, attach: async () => {},
+            confirmHeld: async () => { confirmations++; },
+        },
+    });
     const stdout = text(run.stdout);
     const stderr = text(run.stderr);
     const result = await run.wait();
@@ -995,6 +1009,9 @@ test('reattach drains replay without joining it to a partial provider record', a
     assert.notEqual(result.exitCode, 0);
     assert.match(result.outputIncomplete!, /may be incomplete/);
     assert.deepEqual(client.created[0].events.filter(e => e === 'launch' || e === 'attach'), ['launch', 'attach']);
+    assert.equal(confirmations, 1, 'reattaching does not check out another holder');
+    assert.equal(gateWrites, 1, 'the same execution is started only once');
+    assert.equal(client.created[0].agentStarts.length, 1);
     await run.release!();
 });
 

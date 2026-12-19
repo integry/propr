@@ -20,6 +20,16 @@ on:
         required: true
         default: false
         type: boolean
+      cli_prerelease:
+        description: 'CLI prerelease only: publish the dispatched ref''s CLI to npm as expected_version (a prerelease, for example 0.9.5-runners.1) under a non-latest dist-tag; no images, no GitHub release'
+        required: false
+        default: false
+        type: boolean
+      cli_prerelease_tag:
+        description: 'npm dist-tag of a CLI prerelease (never latest)'
+        required: false
+        default: 'next'
+        type: string
 
 concurrency:
   group: docker-images-${{ github.ref }}
@@ -31,6 +41,9 @@ permissions:
 jobs:
   validate-release:
     name: Validate Release
+    # A CLI prerelease dispatch skips the release: every image, npm latest and
+    # GitHub release job below needs this one.
+    if: ${{ !inputs.cli_prerelease }}
     runs-on: ubuntu-24.04
     # The unsharded full server and UI suites alone exceed an hour on a hosted
     # runner (945 units); 60 minutes cancelled the v0.9.0 release mid-suite.
@@ -528,3 +541,76 @@ jobs:
           fi
           docker logout >/dev/null 2>&1 || true
           rm -rf -- "$DOCKER_CONFIG"
+
+  # A CLI prerelease for testing an unreleased branch (runner hosts install the
+  # CLI from npm): the dispatched ref's CLI, built and smoke-tested as for a
+  # release, published with provenance under a non-latest dist-tag through the
+  # same npm trusted publisher (this workflow). Nothing else is published.
+  publish-cli-prerelease:
+    name: Publish CLI prerelease with provenance
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cli_prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check the prerelease version and dist-tag
+        env:
+          VERSION: ${{ inputs.expected_version }}
+          DIST_TAG: ${{ inputs.cli_prerelease_tag }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.-]{0,40}$'; then
+            echo "expected_version must be a prerelease version such as 0.9.5-runners.1, got '$VERSION'" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$DIST_TAG" | grep -Eq '^[a-z][a-z0-9-]{0,30}$' || [ "$DIST_TAG" = latest ]; then
+            echo "cli_prerelease_tag must be a dist-tag other than latest, got '$DIST_TAG'" >&2
+            exit 1
+          fi
+
+      - name: Checkout the dispatched ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Install npm with trusted-publishing support
+        run: npm install --global 'npm@>=11.5.1 <12'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and verify CLI package
+        run: npm run cli:pack
+
+      - name: Stamp the prerelease version, pack and smoke test
+        id: package
+        env:
+          VERSION: ${{ inputs.expected_version }}
+        run: |
+          if npm view "propr-cli@$VERSION" version >/dev/null 2>&1; then
+            echo "propr-cli@$VERSION is already on npm; choose the next prerelease number" >&2
+            exit 1
+          fi
+          node -e 'const fs=require("fs"),f="dist-publish/propr-cli/package.json",p=JSON.parse(fs.readFileSync(f,"utf8"));p.version=process.env.VERSION;fs.writeFileSync(f,JSON.stringify(p,null,2)+"\n")'
+          TARBALL="$RUNNER_TEMP/$(npm pack --pack-destination "$RUNNER_TEMP" ./dist-publish/propr-cli | tail -1)"
+          PREFIX="$RUNNER_TEMP/propr-cli-install"
+          npm install --global --prefix "$PREFIX" "$TARBALL"
+          "$PREFIX/bin/propr" --version
+          "$PREFIX/bin/propr" runner --help >/dev/null
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the prerelease to npm
+        env:
+          DIST_TAG: ${{ inputs.cli_prerelease_tag }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+          VERSION: ${{ inputs.expected_version }}
+        run: |
+          npm publish "$TARBALL" --access public --tag "$DIST_TAG" --provenance
+          echo "Published propr-cli@$VERSION under dist-tag $DIST_TAG ($GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"

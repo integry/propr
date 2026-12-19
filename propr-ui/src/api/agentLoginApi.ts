@@ -31,12 +31,22 @@ function sessionUrl(agentId: string, sessionId?: string): string {
   return sessionId ? `${base}/${encodeURIComponent(sessionId)}` : base;
 }
 
+/** A login for the agent is already open elsewhere; starting again with `takeOver` cancels it. */
+export class AgentLoginActiveError extends Error {
+  readonly code = 'login_active';
+  constructor(message: string, readonly startedAt?: string, readonly takeoverToken?: string) {
+    super(message);
+    this.name = 'AgentLoginActiveError';
+  }
+}
+
 async function handleAgentLoginResponse(response: Response): Promise<void> {
   if (!response.ok && response.status !== 401) {
-    let data: { error?: string } | undefined;
+    let data: { error?: string; code?: string; startedAt?: string; takeoverToken?: string } | undefined;
     try {
-      data = await response.clone().json() as { error?: string };
+      data = await response.clone().json() as { error?: string; code?: string; startedAt?: string; takeoverToken?: string };
     } catch { /* Preserve the shared HTTP fallback for malformed responses. */ }
+    if (response.status === 409 && data?.code === 'login_active') throw new AgentLoginActiveError(data.error ?? 'A login for this agent is already open', data.startedAt, data.takeoverToken);
     if (data?.error) throw new Error(data.error);
   }
   await handleApiResponse(response);
@@ -44,9 +54,9 @@ async function handleAgentLoginResponse(response: Response): Promise<void> {
 
 export async function startAgentLogin(
   agentId: string,
-  options?: AgentLoginOptions,
+  options?: AgentLoginOptions & { takeoverToken?: string },
 ): Promise<AgentLoginSession> {
-  const hasOptions = Boolean(options?.provider || options?.apiKey);
+  const hasOptions = Boolean(options?.provider || options?.apiKey || options?.takeoverToken);
   const response = await apiFetch(sessionUrl(agentId), {
     method: 'POST',
     ...(hasOptions && {
@@ -54,6 +64,7 @@ export async function startAgentLogin(
       body: JSON.stringify({
         ...(options?.provider && { provider: options.provider }),
         ...(options?.apiKey && { apiKey: true }),
+        ...(options?.takeoverToken && { takeOver: true, takeoverToken: options.takeoverToken }),
       }),
     }),
     credentials: 'include',

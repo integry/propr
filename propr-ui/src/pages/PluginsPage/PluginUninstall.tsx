@@ -22,7 +22,7 @@ export function PluginUninstall({ view, busy, error, onUninstall }: { view: Plug
       <h2 id="plugin-uninstall" className="text-base font-semibold text-slate-900">Uninstall</h2>
       {!confirming && (
         <div className="mt-3 space-y-2 text-sm text-slate-700">
-          <p>To switch the plugin off and keep its settings, untick Enabled instead.</p>
+          {view.available && view.manifest && <p>To switch the plugin off and keep its settings, untick Turn the plugin on in step 4, Enable, instead.</p>}
           <button type="button" className={dangerButtonClass} disabled={busy} onClick={() => setConfirming(true)}>Uninstall…</button>
         </div>
       )}

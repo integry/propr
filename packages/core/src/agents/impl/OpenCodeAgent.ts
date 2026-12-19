@@ -1,4 +1,4 @@
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { assertToolPolicySupported, openCodeToolPolicyArgs, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import fs from 'fs';
@@ -98,7 +98,7 @@ export class OpenCodeAgent implements Agent {
 
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'opencode',
-                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
                     // MCP tokens and stdio secrets reach the runtime through its process environment, by name only.
                     ...(toolPolicy && { extraEnvVars: openCodeToolPolicyArgs(toolPolicy).env }),
                     timeout: this.timeoutMs,

@@ -8,6 +8,7 @@ import { resolveInstanceNetworkPolicyEnvDefault } from '../network/networkPolicy
 import { normalizeAgentTankSettings } from '../config/configManagerAgents.js';
 import { getConfigStrict, getConfigWithClient, saveConfig } from '../config/configStore.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
+import { loadAgentRunnerDefinitions } from '../agents/runtime/agentRunnerStore.js';
 import type { RepositoryFilter } from '../webhook/webhookHandler.js';
 import type { Knex } from 'knex';
 
@@ -466,5 +467,7 @@ export async function reloadConfigs(): Promise<void> {
         loadSettingsFromConfig(),
         loadAiPrimaryTagFromConfig(),
         loadPrimaryProcessingLabelsFromConfig(),
+        // Runner definitions live with the instance settings; a failed read keeps the loaded ones.
+        loadAgentRunnerDefinitions(),
     ]);
 }

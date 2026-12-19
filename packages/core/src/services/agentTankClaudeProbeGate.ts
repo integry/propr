@@ -26,7 +26,7 @@ import type { BundledCredentialSource } from './agentTankBundledSources.js';
 // each configured account has its own credential store and Retry-After.
 const cooldowns = new Map<string, { started: number; until: number }>();
 function cooldownKey({ entry, agent, hostPath }: BundledCredentialSource): string {
-    return usageAccount(entry.alias, entry.provider, [agent.id, agent.configPath, hostPath, agent.runtime ?? 'docker']).scope;
+    return usageAccount(entry.alias, entry.provider, [agent.id, agent.configPath, hostPath, Array.isArray(agent.runtime) ? JSON.stringify(agent.runtime) : agent.runtime ?? 'docker']).scope;
 }
 
 function readPastedClaudeOAuthToken(hostPath: string): string | undefined {

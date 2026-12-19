@@ -19,6 +19,13 @@ export class FakeSprite {
     pendingSpawn = false;
     private sessionRunning = false;
     private workdir?: string;
+    private sessionCommand = '';
+    private session?: EventEmitter;
+    private gateWaiters = new Map<string, () => void>();
+    /** Input paths whose launch session was let start the agent (its start gate opened while it waited). */
+    agentStarts: string[] = [];
+    /** Called for each file write before it lands; a test can hold a write (for example the start gate). */
+    beforeWrite = async (_path: string) => {};
     exitBeforeOutputEnds = false;
     launched = Promise.withResolvers<void>();
     output = 'agent output';
@@ -33,7 +40,11 @@ export class FakeSprite {
     filesystem() {
         return {
             mkdir: async () => {},
-            writeFile: async (p: string, b: string | Buffer) => { this.files.set(p, Buffer.from(b)); },
+            writeFile: async (p: string, b: string | Buffer) => {
+                await this.beforeWrite(p);
+                this.files.set(p, Buffer.from(b));
+                this.gateWaiters.get(p)?.();
+            },
             rm: async (p: string) => { for (const key of this.files.keys()) if (key.startsWith(p + '/')) this.files.delete(key); },
             readFile: async (p: string) => this.files.get(p) ?? null,
         };
@@ -73,29 +84,58 @@ export class FakeSprite {
         return completed();
     }
     async listSessions() {
-        return this.sessionRunning ? [{ id: 'test-session', workdir: this.workdir, tty: false, isActive: true }] : [];
+        return this.sessionRunning ? [{ id: 'test-session', command: this.sessionCommand, workdir: this.workdir, tty: false, isActive: true }] : [];
+    }
+    async killSession(id: string) {
+        if (id === 'test-session' && this.sessionRunning) {
+            this.events.push('kill');
+            this.session?.emit('exit', 137);
+        }
+        return { processAll: async () => {} };
     }
     spawn(_cmd: string, args: string[], options?: { sessionId?: string; cwd?: string }) {
         const cmd = Object.assign(new EventEmitter(), {
             stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
             kill: () => setImmediate(() => cmd.emit('exit', 143)), close: () => {},
         });
+        // A launch session starts inert, like scripts/sprites-launcher.py: the agent runs only once its start gate is written.
+        let gate: Promise<boolean> | undefined;
         if (options?.sessionId === 'test-session') this.events.push('attach');
         else {
+            const inputPath = args.at(-1)!;
             this.workdir = options?.cwd;
-            this.launches.push(this.files.get(args.at(-1)!)!.toString());
+            this.sessionCommand = ['sudo', ...args].join(' ');
+            this.session = cmd;
+            this.launches.push(this.files.get(inputPath)!.toString());
             this.events.push('launch');
+            const gatePath = inputPath + '.start';
+            gate = new Promise<boolean>(resolve => {
+                this.gateWaiters.set(gatePath, () => resolve(true));
+                cmd.once('exit', () => resolve(false));
+            }).then(opened => {
+                this.gateWaiters.delete(gatePath);
+                if (opened) {
+                    this.agentStarts.push(inputPath);
+                    this.launched.resolve();
+                }
+                return opened;
+            });
         }
         this.sessionRunning = true;
         cmd.once('exit', (code: number) => { if (code >= 0) this.sessionRunning = false; });
-        this.launched.resolve();
-        setImmediate(() => {
+        if (!gate) this.launched.resolve();
+        setImmediate(async () => {
             if (this.pendingSpawn) {
                 cmd.stdout.end();
                 cmd.stderr.end();
                 return;
             }
             cmd.emit('spawn');
+            if (gate && !await gate) {
+                cmd.stdout.end();
+                cmd.stderr.end();
+                return;
+            }
             const output = options?.sessionId ? this.attachedOutput ?? this.output : this.output;
             const stderr = options?.sessionId ? this.attachedStderr ?? this.stderr : this.stderr;
             cmd.stdout.write(output.slice(0, 4));

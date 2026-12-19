@@ -8,7 +8,8 @@ import InstanceSpritesSection from './InstanceSpritesSection';
 import AboutUpdatesSection from './AboutUpdatesSection';
 import type { SettingsNavigationSection } from './SettingsNavigation';
 import type { CurrentUser } from '../../api/proprTypes';
-import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage } from './settingsPermissions';
+import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage, canManageRunners } from './settingsPermissions';
+import RunnersSection from './runners/RunnersSection';
 
 /** MCP tools, skills and system packages that agents can use inside their containers. */
 export function agentExtensionSections(): SettingsNavigationSection[] {
@@ -91,5 +92,16 @@ export function aboutSections(user: CurrentUser | null): SettingsNavigationSecti
     category: 'about',
     searchText: 'about version update upgrade release latest release notes PROPR_UPDATE_CHECK air gapped',
     content: <AboutUpdatesSection canUpdate={canManageAgentRuntime(user)} />
+  }];
+}
+
+/** Settings > Runners: every runner with its state, limits, rate and actions; administrators who manage settings. */
+export function runnersSections(user: CurrentUser | null): SettingsNavigationSection[] {
+  if (!canManageRunners(user)) return [];
+  return [{
+    id: 'runners',
+    category: 'runners',
+    searchText: 'runners runner remote propr runner join enrol enrolment token provider plugin machines limit rate cost connection docker sprites fly machines emulated capacity waiting load revoke test connection',
+    content: <RunnersSection />
   }];
 }

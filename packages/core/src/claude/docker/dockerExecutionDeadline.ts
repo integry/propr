@@ -7,17 +7,25 @@ export interface ExecutionDeadline {
     stop(): void;
 }
 
-export function createExecutionDeadline(timeout: number, signal?: AbortSignal, ownershipSignal?: AbortSignal) {
+export function createExecutionDeadline(timeout: number, signal?: AbortSignal, ownershipSignal?: AbortSignal, options: {
+    timeoutError?: Error;
+    unref?: boolean;
+} = {}) {
     const signals = [signal, ownershipSignal].filter((signal): signal is AbortSignal => Boolean(signal));
     const ownerSignal = signals.length ? AbortSignal.any(signals) : undefined;
     const initialAbortError = getExecutionAbortError(ownerSignal);
     if (initialAbortError) throw initialAbortError;
     let expiresAt = performance.now() + timeout;
-    const timeoutError = new Error(`Command timed out after ${timeout}ms`);
+    const timeoutError = options.timeoutError ?? new Error(`Command timed out after ${timeout}ms`);
     const controller = new AbortController();
     const executionSignal = AbortSignal.any([...signals, controller.signal]);
     const expire = () => controller.abort(timeoutError);
-    let timer = setTimeout(expire, timeout);
+    const schedule = (ms: number) => {
+        const handle = setTimeout(expire, ms);
+        if (options.unref) handle.unref?.();
+        return handle;
+    };
+    let timer = schedule(timeout);
     let pausedAt: number | undefined;
     const deadline: ExecutionDeadline = {
         remaining() {
@@ -38,7 +46,7 @@ export function createExecutionDeadline(timeout: number, signal?: AbortSignal, o
             } else if (pausedAt !== undefined) {
                 expiresAt += performance.now() - pausedAt;
                 pausedAt = undefined;
-                timer = setTimeout(expire, deadline.remaining());
+                timer = schedule(deadline.remaining());
             }
         },
         stop() { clearTimeout(timer); },

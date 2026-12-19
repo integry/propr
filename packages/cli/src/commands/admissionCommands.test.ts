@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { AgentRunAdmissionReport } from "../api/index.js";
-import { ADMISSION_HEADERS, createAdmissionCommand, formatAdmissionReport, formatAdmissionRows, formatRuntimeLines } from "./admissionCommands.js";
+import { ADMISSION_HEADERS, ADMISSION_RUNNER_HEADERS, createAdmissionCommand, formatAdmissionReport, formatAdmissionRows, formatAdmissionRunnerRows, formatRuntimeLines } from "./admissionCommands.js";
 
 const originalFetch = globalThis.fetch;
 const originalConsoleLog = console.log;
@@ -170,4 +170,35 @@ test("the runtime section says when restricted runs are refused and how MCP is r
   assert.ok(!formatRuntimeLines(refusing).some((line) => line.includes("Visual previews")), "an older server without visual previews adds no line");
   const previews = { ...refusing, visualPreviews: { images: "available" as const, video: "unavailable" as const, source: "sprite-setup" as const, reason: "The Sprite is missing ffmpeg." } };
   assert.equal(formatRuntimeLines(previews).at(-1), "  Visual previews: images available, video unavailable. The Sprite is missing ffmpeg.");
+});
+
+test("the per-runner table follows the agent table with connection, effective limit and waits by reason", () => {
+  const withRunners: AgentRunAdmissionReport = {
+    ...report(),
+    runners: [
+      {
+        runner: "docker", limit: null, inUse: 2, holders: states(2), nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 },
+        waiting: { ...waiting(1, 0), runnerLimit: 0 }, connection: "not_applicable", effectiveLimit: null, waitReasons: ["1 waiting on the global limit"],
+      },
+      {
+        runner: "build-box", limit: 4, inUse: 2, holders: states(1, 1), nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 },
+        waiting: { total: 2, globalLimit: 0, agentCeiling: 0, runnerLimit: 2, recovering: 0, starting: 0 },
+        connection: "connected", effectiveLimit: 2, waitReasons: ["2 waiting on the runner limit"],
+      },
+      // An older server: no connection, effective limit or reasons.
+      { runner: "legacy", limit: 3, inUse: 0, holders: states(0), nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 }, waiting: waiting(0, 0) },
+    ],
+  };
+  assert.equal(ADMISSION_RUNNER_HEADERS.length, 9);
+  assert.deepEqual(formatAdmissionRunnerRows(withRunners), [
+    ["docker", "not_applicable", "—", "2", "2", "1", "0", "1", "1 waiting on the global limit"],
+    ["build-box", "connected", "2", "2", "1", "2", "2", "0", "2 waiting on the runner limit"],
+    ["legacy", "—", "3", "0", "0", "0", "0", "0", "—"],
+  ]);
+  const text = formatAdmissionReport(withRunners).join("\n");
+  assert.match(text, /^Runner +Connection +Limit +In use +Running +Waiting +Wait runner +Wait global +Wait reasons$/m);
+  assert.match(text, /^build-box +connected +2 +2 +1 +2 +2 +0 +2 waiting on the runner limit$/m);
+  assert.ok(text.indexOf("Wait reasons") > text.indexOf("local-llama"), "the runner table comes after the agent table");
+  assert.match(text, /Wait runner: launches waiting on the runner's limit/);
+  assert.doesNotMatch(formatAdmissionReport(report()).join("\n"), /Wait reasons/, "no runners, no runner table");
 });

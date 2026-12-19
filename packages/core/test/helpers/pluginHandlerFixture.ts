@@ -79,7 +79,7 @@ export function recordingBackend() {
  * An in-memory instance with the fixture plugin installed through the real
  * plugin store: `api-token` set (sealed), limited to `owner/allowed`, enabled.
  */
-export async function pluginHandlerFixture(t: TestContext, options: { secret?: string; repositories?: string[] | null; pluginId?: string; official?: boolean; connections?: Record<string, string>; settings?: Record<string, unknown>; hostLookup?: typeof lookup; enabled?: boolean } = {}) {
+export async function pluginHandlerFixture(t: TestContext, options: { secret?: string; /** How the `api-token` connection is sent (the fixture's default: Bearer). */ authorization?: 'raw'; repositories?: string[] | null; pluginId?: string; official?: boolean; connections?: Record<string, string>; settings?: Record<string, unknown>; hostLookup?: typeof lookup; enabled?: boolean } = {}) {
   const database = extensionTestResources(t).database();
   await database.schema.createTable('instance_members', c => { c.string('github_user_id').primary(); c.string('role'); });
   await database('instance_members').insert({ github_user_id: '1', role: 'admin' });
@@ -87,7 +87,10 @@ export async function pluginHandlerFixture(t: TestContext, options: { secret?: s
   for (const migrate of [identityMigration, grantMigration, libraryMigration, oauthMigration, pluginMigration, stateMigration, journalMigration, taskDomainMigration, deliveriesMigration, webhookKeysMigration, commandSettingsMigration]) await migrate(database);
   const pluginId = options.pluginId ?? FIXTURE_ID;
   // `official`: a plugin of the real registry (packages/plugins) instead of the test fixtures.
-  const manifest = options.official ? getOfficialPlugin(pluginId, { includeDevelopment: false })!.manifest : fixtureManifest(pluginId);
+  const declared = options.official ? getOfficialPlugin(pluginId, { includeDevelopment: false })!.manifest : fixtureManifest(pluginId);
+  const manifest = options.authorization
+    ? { ...declared, connections: declared.connections.map(c => (c.name === 'api-token' && c.type === 'token' ? { ...c, authorization: options.authorization } : c)) }
+    : declared;
   const catalog = async () => [manifest];
   const store = new PluginStore(database, ENVIRONMENT, catalog);
   if (options.hostLookup) store.hostLookup = options.hostLookup;

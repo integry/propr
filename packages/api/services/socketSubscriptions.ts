@@ -4,10 +4,13 @@ import type { QueueBroadcaster } from './queueBroadcaster.js';
 import { revalidateSocketAuthentication } from './socketAuthentication.js';
 import type { QueueDependencies } from './socketService.js';
 import type { TaskWatcherManager } from './taskWatcher.js';
+import { RUNNER_SUBSCRIBE, RUNNER_UNSUBSCRIBE } from '@propr/shared';
 
 import { ACTIVITY_ROOM, activityUserRoom } from './activitySocketRooms.js';
 export { ACTIVITY_ROOM, activityUserRoom } from './activitySocketRooms.js';
 export const INSTANCE_OPERATIONAL_ROOM = 'instance:operational';
+/** Runner state, counts and load: only sockets whose role may see instance settings join it. */
+export const RUNNERS_ROOM = 'instance:runners';
 const USER_ROOM_PREFIX = 'user:';
 const MAX_RESOURCE_ID_LENGTH = 512;
 const MAX_RESOURCE_ROOMS_PER_SOCKET = 100;
@@ -23,6 +26,8 @@ interface SocketSubscriptionDependencies {
   getQueueDependencies: () => QueueDependencies | null;
   getQueueBroadcaster: () => QueueBroadcaster | null;
   taskWatcherManager: TaskWatcherManager;
+  /** A socket joined the runner room (the runner monitor starts sending counts). */
+  onRunnerSubscribed?: (socketId: string) => void;
 }
 
 interface PendingSubscriptionState {
@@ -76,6 +81,7 @@ export class SocketSubscriptionManager {
     this.setupDraftHandlers(socket);
     this.setupIndexingHandlers(socket);
     this.setupQueueStatsHandlers(socket);
+    this.setupRunnerHandlers(socket);
     this.setupDisconnectHandler(socket);
   }
 
@@ -373,6 +379,23 @@ export class SocketSubscriptionManager {
       const room = 'queue:stats';
       this.cancelPendingSubscription(socket, room);
       await socket.leave(room);
+    });
+  }
+
+  private setupRunnerHandlers(socket: Socket): void {
+    // Runner names, hosts and counts are instance settings: the join is
+    // re-authorized (and refused with FORBIDDEN) for roles that may not see them.
+    socket.on(RUNNER_SUBSCRIBE, async () => {
+      if (!await this.join(socket, {
+        event: RUNNER_SUBSCRIBE,
+        room: RUNNERS_ROOM,
+        authorize: () => this.getPrincipal(socket).authorization.permissions.includes('instance.manage_settings'),
+      })) return;
+      this.dependencies.onRunnerSubscribed?.(socket.id);
+    });
+    socket.on(RUNNER_UNSUBSCRIBE, async () => {
+      this.cancelPendingSubscription(socket, RUNNERS_ROOM);
+      await socket.leave(RUNNERS_ROOM);
     });
   }
 

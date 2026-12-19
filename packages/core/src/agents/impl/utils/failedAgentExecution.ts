@@ -90,6 +90,12 @@ export function usageLimitExecutionResult(
  * result before a later step threw, its tokens, cost and identity are kept: the
  * spend happened even though the run failed.
  */
+/** The error's string code (e.g. a run refused before launch), for callers that act on it. */
+function errorCodeOf(error: Error): { errorCode?: string } {
+    const code: unknown = (error as Error & { code?: unknown }).code;
+    return typeof code === 'string' ? { errorCode: code } : {};
+}
+
 export function failedExecutionResult(
     error: Error, context: FailedResultContext & { completed?: AgentExecutionResult },
 ): AgentExecutionResult {
@@ -102,6 +108,7 @@ export function failedExecutionResult(
         }),
         executionId: completed?.executionId ?? assignExecutionId({}),
         success: false, error: error.message, executionTimeMs: context.executionTimeMs,
+        ...errorCodeOf(error),
         logs: (error as { stderr?: string }).stderr || error.message,
         modifiedFiles: [], commitMessage: null, summary: undefined,
         modelUsed: completed?.modelUsed ?? context.model,

@@ -1,9 +1,10 @@
 import type { AgentExecutionCapabilities } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
-import type { AgentFormData } from './agentCredentialSetupUtils';
+import { agentRuntimeIds, type AgentFormData } from './agentCredentialSetupUtils';
 
 export function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, formData: AgentFormData, agent: AgentConfig | null) {
-  const runtimeName = formData.runtime || runtimeData?.defaultRuntime;
+  // With a runner list, its preferred (first) runner.
+  const runtimeName = agentRuntimeIds(formData.runtime)[0] || runtimeData?.defaultRuntime;
   const runtime = runtimeData?.runtimes.find(item => item.runtime === runtimeName);
   const typeUnsupported = formData.type !== 'dot' && !!runtime && !runtime.agentTypes.includes(formData.type);
   const savedRuntime = runtimeData?.agents.find(item => item.id === agent?.id && item.runtime === runtimeName);

@@ -373,11 +373,12 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
                 await enqueueConfigReload();
 
                 // 2. Handle specific update types
-                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update'
+                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update' || event.subtype === 'agent_runtime_update'
                     || (event.subtype === 'repos_update' && readDotWorkerConfig().length > 0)) {
                     logger.info('Refreshing AgentRegistry...');
                     try {
-                        await AgentRegistry.getInstance().refresh();
+                        await AgentRegistry.getInstance().refresh(event.subtype === 'agent_runtime_update'
+                            ? { afterConfigWrite: true, runtimeOnly: true } : undefined);
                     } catch (agentError) {
                         const err = agentError as Error;
                         logger.error({ error: err.message }, 'Failed to refresh AgentRegistry');

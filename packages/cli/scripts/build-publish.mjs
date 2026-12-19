@@ -158,6 +158,8 @@ export async function buildStandalonePackage(preview) {
   // 5. Rewrite private workspace imports to their vendored relative paths.
   const vendoredImports = new Map([
     ["@propr/shared", join(vendorRoot, "shared", "index.js")],
+    ["@propr/shared/dist/egressBridge.js", join(vendorRoot, "shared", "egressBridge.js")],
+    ["@propr/shared/dist/runnerEgress.js", join(vendorRoot, "shared", "runnerEgress.js")],
     ["@propr/local-setup", join(vendorRoot, "local-setup", "index.js")],
   ]);
   const rewriteVendoredImports = (dir) => {
@@ -205,6 +207,16 @@ export async function buildStandalonePackage(preview) {
     }
   }
 
+  // Every public runtime dependency of the CLI itself ships too. A hand-picked
+  // list here once dropped `ssh2` and `ws` (runner commands), so the packed
+  // CLI failed on every command, `--version` included.
+  const cliDependencies = {};
+  for (const [name, range] of Object.entries(cliPkg.dependencies ?? {})) {
+    if (vendoredImports.has(name)) continue;
+    if (name.startsWith("@propr/")) throw new Error(`Unvendored private dependency: ${name}`);
+    cliDependencies[name] = range;
+  }
+
   const stagePkg = {
     name: "propr-cli",
     version: preview?.version ?? cliPkg.version,
@@ -216,10 +228,7 @@ export async function buildStandalonePackage(preview) {
     engines: cliPkg.engines,
     dependencies: {
       ...vendorDependencies,
-      commander: cliPkg.dependencies.commander,
-      dotenv: cliPkg.dependencies.dotenv,
-      ink: cliPkg.dependencies.ink,
-      react: cliPkg.dependencies.react,
+      ...cliDependencies,
     },
     keywords: ["propr", "cli", "github", "ai", "code-review", "automation"],
     license: rootPkg.license || "ISC",

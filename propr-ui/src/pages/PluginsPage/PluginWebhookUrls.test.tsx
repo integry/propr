@@ -40,6 +40,10 @@ const open = async (view: PluginView = withWebhooks()) => {
   vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...view, audit: [] } });
   renderPluginsPage('/plugins/example-pack');
   await screen.findByRole('heading', { level: 1, name: /Example pack/ });
+  // Connect is done, so it starts collapsed: open it.
+  const connect = screen.getByRole('region', { name: /^2\. Connect/ });
+  const toggle = within(connect).getAllByRole('button')[0];
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
 };
 const region = () => screen.getByRole('region', { name: 'Webhook URLs' });
 

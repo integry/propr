@@ -111,7 +111,7 @@ for (const [type, Adapter, model, stdout] of adapters) {
         }
         const repoResult = await agent.analyze('Inspect repo', { ...options, readOnlyWorkspacePath: root, allowReadOnlyCommands: true });
         assert.equal(repoResult.success, false);
-        assert.match(repoResult.error ?? '', /Clone workspace transport cannot enforce a read-only workspace/);
+        assert.match(repoResult.error ?? '', /cannot run .*: it needs a read-only workspace, which only a runner that bind-mounts the workspace/);
         assert.equal(launches.length, 2);
         assert.deepEqual(hostCommands, []);
         assert.equal(githubAuthCalls, 0);

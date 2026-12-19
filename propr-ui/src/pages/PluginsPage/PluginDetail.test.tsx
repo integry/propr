@@ -20,6 +20,15 @@ vi.mock('../../api/extensionProfilesApi', () => ({
 const detail = (plugin: PluginView) => ({ plugin: { ...plugin, audit: [] } });
 const step = (title: string) => screen.getByRole('region', { name: new RegExp(`^\\d\\. ${title}`) });
 const badge = () => screen.getAllByTestId('plugin-state')[0];
+/** Opens a collapsed step (only the first step still to do starts expanded) and returns it. */
+const expand = (title: string) => {
+  const toggle = within(step(title)).getAllByRole('button')[0];
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
+  return step(title);
+};
+const onOff = () => within(expand('Enable')).getByRole('checkbox', { name: /Turn the plugin on/ });
+/** Ticks or unticks the on/off checkbox, opening the Enable step first (outside the click's act, so it renders open). */
+const toggleOnOff = async () => { const box = onOff(); await act(async () => { fireEvent.click(box); }); };
 const open = async (plugin: PluginView) => {
   vi.mocked(getPlugin).mockResolvedValue(detail(plugin));
   renderPluginsPage('/plugins/example-pack');
@@ -32,7 +41,8 @@ describe('Plugin detail', () => {
 
   it('lists what the plugin adds and the permissions it asks for, with the steps in order', async () => {
     await open(examplePlugin());
-    expect(screen.getAllByTestId('plugin-step').map(s => s.querySelector('h2')?.textContent)).toEqual(['1. InstallTo do', '2. ConnectTo do', '3. ConfigureTo do', '4. EnableTo do']);
+    expect(screen.getAllByRole('region').filter(region => region.dataset.testid === 'plugin-step').map(region => region.getAttribute('aria-labelledby') && within(region).getAllByRole('button')[0].textContent))
+      .toEqual(['1. InstallNextHide', '2. ConnectTo doShow', '3. ConfigureTo doShow', '4. EnableTo doShow', '5. Use itTo doShow']);
     const install = step('Install');
     const summary = within(install).getByText('What it adds', { selector: 'summary' });
     expect(summary.parentElement).not.toHaveAttribute('open');
@@ -97,8 +107,8 @@ describe('Plugin detail', () => {
 
   it('blocks the enabled checkbox with the reason while a required connection is missing', async () => {
     await open(exampleAt('installed'));
-    const enable = step('Enable');
-    expect(within(enable).getByRole('checkbox', { name: /Enabled/ })).toBeDisabled();
+    const enable = expand('Enable');
+    expect(onOff()).toBeDisabled();
     expect(within(enable).getByRole('status')).toHaveTextContent('Connection Example API token (example-token) is not set');
   });
 
@@ -108,23 +118,23 @@ describe('Plugin detail', () => {
     const token = within(connect).getAllByTestId('plugin-connection')[1];
     expect(within(token).getByRole('link', { name: 'How to get it' })).toHaveAttribute('href', 'https://example.com/docs/tokens');
     const field = within(token).getByLabelText('Example API token');
-    expect(field).toHaveAttribute('type', 'password');
+    expect(field.tagName).toBe('TEXTAREA');
     vi.mocked(setPluginConnection).mockResolvedValue({ plugin: exampleAt('connected') });
     fireEvent.change(field, { target: { value: 'tok_123' } });
     await act(async () => { fireEvent.click(within(token).getByRole('button', { name: 'Save' })); });
     expect(setPluginConnection).toHaveBeenCalledWith('example-pack', 'example-token', 'tok_123');
-    expect(within(step('Connect')).getAllByTestId('plugin-connection')[1]).toHaveTextContent('Stored by administrator 42');
-    expect(within(step('Connect')).getByLabelText('Replace Example API token')).toHaveValue('');
+    expect(within(expand('Connect')).getAllByTestId('plugin-connection')[1]).toHaveTextContent('Stored by administrator 42');
+    expect(within(expand('Connect')).getByLabelText('Replace Example API token')).toHaveValue('');
     expect(badge()).toHaveTextContent('Off');
 
     vi.mocked(setPluginRepositories).mockResolvedValue({ plugin: exampleAt('connected', ['acme/web']) });
-    fireEvent.click(await within(step('Configure')).findByRole('checkbox', { name: 'acme/web' }));
-    await act(async () => { fireEvent.click(within(step('Configure')).getByRole('button', { name: 'Save repositories' })); });
+    fireEvent.click(await within(expand('Configure')).findByRole('checkbox', { name: 'acme/web' }));
+    await act(async () => { fireEvent.click(within(expand('Configure')).getByRole('button', { name: 'Save repositories' })); });
     expect(setPluginRepositories).toHaveBeenCalledWith('example-pack', ['acme/web']);
     expect(screen.getByTestId('plugin-repository-limit')).toHaveTextContent('Limited to acme/web.');
 
     vi.mocked(setPluginEnabled).mockResolvedValueOnce({ plugin: exampleAt('enabled', ['acme/web']) });
-    await act(async () => { fireEvent.click(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })); });
+    await toggleOnOff();
     expect(setPluginEnabled).toHaveBeenLastCalledWith('example-pack', true);
     expect(badge()).toHaveTextContent('Enabled');
     expect(screen.getByTestId('plugin-contributions')).toHaveTextContent('MCP server example-remote · Active');
@@ -132,7 +142,7 @@ describe('Plugin detail', () => {
     expect(within(screen.getByTestId('plugin-contributions')).getAllByRole('link', { name: 'Skills & MCP servers' })[0]).toHaveAttribute('href', '/settings?tab=agent-extensions');
 
     vi.mocked(setPluginEnabled).mockResolvedValueOnce({ plugin: exampleAt('connected', ['acme/web']) });
-    await act(async () => { fireEvent.click(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })); });
+    await toggleOnOff();
     expect(setPluginEnabled).toHaveBeenLastCalledWith('example-pack', false);
     expect(badge()).toHaveTextContent('Off');
   });
@@ -141,7 +151,7 @@ describe('Plugin detail', () => {
     const tab = { opener: {}, location: { href: '' }, close: vi.fn() };
     vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
     await open(exampleAt('installed'));
-    const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    const oauth = within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize?x=1', server: 'example-remote' });
     await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Connect' })); });
     expect(startPluginOAuth).toHaveBeenCalledWith('example-pack', 'example-account');
@@ -150,7 +160,7 @@ describe('Plugin detail', () => {
 
     vi.mocked(getPlugin).mockResolvedValue(detail(exampleAt('connected')));
     await act(async () => { window.dispatchEvent(new Event('focus')); });
-    const connected = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    const connected = within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     expect(within(connected).getByTestId('extension-oauth-connection')).toHaveAttribute('data-state', 'connected');
     expect(within(connected).getByText('Granted scopes: not available in this view')).toBeInTheDocument();
     expect(within(connected).queryByText(/none reported/i)).not.toBeInTheDocument();
@@ -165,7 +175,7 @@ describe('Plugin detail', () => {
     vi.spyOn(window, 'open').mockReturnValue({ opener: {}, location: { href: '' }, close: vi.fn() } as unknown as Window);
     await open(exampleAt('enabled'));
     vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
-    const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    const oauth = within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Reconnect' })); });
 
     let answerRead: (value: ReturnType<typeof detail>) => void = () => {};
@@ -174,13 +184,13 @@ describe('Plugin detail', () => {
     expect(getPlugin).toHaveBeenCalledTimes(2);
 
     vi.mocked(setPluginEnabled).mockResolvedValueOnce({ plugin: exampleAt('connected') });
-    await act(async () => { fireEvent.click(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })); });
+    await toggleOnOff();
     expect(setPluginEnabled).toHaveBeenLastCalledWith('example-pack', false);
     expect(badge()).toHaveTextContent('Off');
 
     await act(async () => { answerRead(detail(exampleAt('enabled'))); });
     expect(badge()).toHaveTextContent('Off');
-    expect(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })).not.toBeChecked();
+    expect(onOff()).not.toBeChecked();
     expect(screen.getByText('Disabled. Its settings and connections are kept.')).toHaveAttribute('role', 'status');
   });
 
@@ -188,12 +198,12 @@ describe('Plugin detail', () => {
     vi.spyOn(window, 'open').mockReturnValue({ opener: {}, location: { href: '' }, close: vi.fn() } as unknown as Window);
     await open(exampleAt('enabled'));
     vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
-    const oauth = () => within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    const oauth = () => within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     await act(async () => { fireEvent.click(await within(oauth()).findByRole('button', { name: 'Reconnect' })); });
 
     let answerDisable: (value: { plugin: PluginView }) => void = () => {};
     vi.mocked(setPluginEnabled).mockImplementationOnce(() => new Promise(resolve => { answerDisable = resolve; }));
-    await act(async () => { fireEvent.click(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })); });
+    await toggleOnOff();
     expect(within(oauth()).getByRole('button', { name: 'Disconnect' })).toBeDisabled();
     expect(within(oauth()).getByRole('button', { name: 'Reconnect' })).toBeDisabled();
 
@@ -209,7 +219,7 @@ describe('Plugin detail', () => {
     await open(exampleAt('connected'));
     vi.mocked(getPlugin).mockResolvedValueOnce(detail(exampleAt('enabled')));
     vi.mocked(setPluginEnabled).mockRejectedValueOnce(new PluginApiError(409, 'Already enabled elsewhere'));
-    await act(async () => { fireEvent.click(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })); });
+    await toggleOnOff();
     expect(screen.getByRole('alert')).toHaveTextContent('Already enabled elsewhere');
     expect(getPlugin).toHaveBeenCalledTimes(2);
     expect(badge()).toHaveTextContent('Enabled');
@@ -261,6 +271,8 @@ describe('Plugin detail', () => {
     vi.spyOn(window, 'open').mockReturnValue({ opener: {}, location: { href: '' }, close: vi.fn() } as unknown as Window);
     await open(installed);
     vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
+    const connect = within(step('Connect')).getAllByRole('button')[0];
+    if (connect.getAttribute('aria-expanded') === 'false') fireEvent.click(connect);
     const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
     await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Reconnect' })); });
     fireEvent.click(screen.getByRole('button', { name: 'Uninstall…' }));
@@ -284,7 +296,7 @@ describe('Plugin detail', () => {
   it('shows the error when an action is refused and when the plugin cannot be read', async () => {
     await open(exampleAt('connected'));
     vi.mocked(setPluginEnabled).mockRejectedValue(new PluginApiError(409, 'The plugin cannot be enabled: Required setting Verbosity (verbosity) is missing'));
-    await act(async () => { fireEvent.click(within(step('Enable')).getByRole('checkbox', { name: /Enabled/ })); });
+    await toggleOnOff();
     expect(screen.getByRole('alert')).toHaveTextContent('Required setting Verbosity (verbosity) is missing');
   });
 
@@ -317,7 +329,7 @@ describe('Plugin detail', () => {
     expect(within(approval()).getByRole('button', { name: 'Approve' })).toBeEnabled();
 
     vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
-    const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    const oauth = within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Reconnect' })); });
     vi.mocked(getPlugin).mockResolvedValueOnce(detail(pending('1.2.0', ['FIXTURE_TOKEN'])));
     await act(async () => { window.dispatchEvent(new Event('focus')); });
@@ -344,20 +356,20 @@ describe('Plugin detail', () => {
   ])('shows %s setting that a refresh after sign-in adds to the schema while the saved settings stay the same', async (_kind, key, setting, add) => {
     vi.spyOn(window, 'open').mockReturnValue({ opener: {}, location: { href: '' }, close: vi.fn() } as unknown as Window);
     await open(exampleAt('connected'));
-    fireEvent.change(within(step('Configure')).getByLabelText('Greeting'), { target: { value: 'hey' } });
+    fireEvent.change(within(expand('Configure')).getByLabelText('Greeting'), { target: { value: 'hey' } });
     vi.mocked(startPluginOAuth).mockResolvedValue({ authorizationUrl: 'https://auth.example.com/authorize', server: 'example-remote' });
-    const oauth = within(step('Connect')).getAllByTestId('plugin-connection')[0];
+    const oauth = within(expand('Connect')).getAllByTestId('plugin-connection')[0];
     await act(async () => { fireEvent.click(await within(oauth).findByRole('button', { name: 'Reconnect' })); });
     const upgraded = exampleAt('connected');
     const schema = upgraded.manifest!.settings as unknown as typeof EXAMPLE_SETTINGS;
     upgraded.manifest = { ...upgraded.manifest!, settings: { ...schema, properties: { ...schema.properties, [key]: setting } } as never };
     vi.mocked(getPlugin).mockResolvedValueOnce(detail(upgraded));
     await act(async () => { window.dispatchEvent(new Event('focus')); });
-    const field = within(step('Configure')).getAllByTestId('plugin-setting').find(element => element.dataset.setting === key)!;
+    const field = within(expand('Configure')).getAllByTestId('plugin-setting').find(element => element.dataset.setting === key)!;
     expect(within(field).getByTestId('plugin-setting-state')).toHaveTextContent('Not set.');
     expect(within(field).getByRole('button', { name: add })).toBeEnabled();
     // The form starts afresh from the saved settings under the new schema.
-    expect(within(step('Configure')).getByLabelText('Greeting')).toHaveValue('hello');
+    expect(within(expand('Configure')).getByLabelText('Greeting')).toHaveValue('hello');
   });
 
   it('clears a ticked install acknowledgement when the plugin read after a refusal changes that server', async () => {

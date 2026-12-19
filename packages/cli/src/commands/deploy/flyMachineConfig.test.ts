@@ -15,6 +15,7 @@ import {
   FLY_MANAGED_ENV_KEYS,
   renderFlyMachineConfigJson,
   renderFlyToml,
+  FLY_RUNNER_PORT,
   selectEnvFileSecrets,
   validateContainerFilePaths,
   validateFlyAppName,
@@ -134,6 +135,20 @@ test("idle shutdown uses on-failure restart, proxy autostop off, and autostart o
   assert.match(toml, /auto_start_machines = true/);
   assert.match(toml, /policy = "on-failure"/);
   assert.match(renderFlyToml(basePlan()), /policy = "always"/);
+});
+
+test("both deploy backends expose the runner port, which never starts a stopped Machine", () => {
+  for (const plan of [basePlan(), basePlan({ idleShutdownAfter: "20m" })]) {
+    const runner = (buildMachineConfig(plan).services as JsonObject[]).find(service =>
+      (service.ports as JsonObject[]).some(port => port.port === FLY_RUNNER_PORT));
+    assert.ok(runner, "Machines API config has the runner service");
+    assert.equal(runner.autostart, false);
+
+    // The flyctl backend deploys from fly.toml; without this block flyctl
+    // replaces the Machine's services and runners cannot join at all.
+    const toml = renderFlyToml(plan);
+    assert.match(toml, new RegExp(`\\[\\[services\\]\\]\\n {2}protocol = "tcp"\\n {2}internal_port = 4000\\n {2}auto_stop_machines = "off"\\n {2}auto_start_machines = false\\n\\n {2}\\[\\[services\\.ports\\]\\]\\n {4}port = ${FLY_RUNNER_PORT}\\n {4}handlers = \\["tls", "http"\\]`));
+  }
 });
 
 test("Connect tunnel adds a cloudflared sidecar that resolves api to loopback", () => {

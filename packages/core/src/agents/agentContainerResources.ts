@@ -23,7 +23,8 @@ function configuredValue(value: string | undefined, fallback: string): string {
     return value?.trim() || fallback;
 }
 
-function validateMemoryLimit(value: string): string {
+/** Bytes of a Docker memory value (`6g`, `512m`, `1048576`), or undefined when malformed. */
+function memoryBytesOf(value: string): bigint | undefined {
     const match = DOCKER_MEMORY_LIMIT_PATTERN.exec(value);
     let memoryBytes: bigint | undefined;
 
@@ -46,6 +47,16 @@ function validateMemoryLimit(value: string): string {
         }
     }
 
+    return memoryBytes;
+}
+
+/** Bytes of a validated Docker memory limit (see {@link resolveAgentContainerResources}). */
+export function dockerMemoryLimitBytes(value: string): number {
+    return Number(memoryBytesOf(value) ?? 0n);
+}
+
+function validateMemoryLimit(value: string): string {
+    const memoryBytes = memoryBytesOf(value);
     if (memoryBytes === undefined || memoryBytes < MIN_MEMORY_LIMIT_BYTES) {
         throw new Error(`AGENT_CONTAINER_MEMORY_LIMIT must be a Docker memory value of at least 6m, got: ${value}`);
     }

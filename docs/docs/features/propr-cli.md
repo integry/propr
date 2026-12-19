@@ -254,6 +254,32 @@ Package search and validation inspect the unified agent image with the local Doc
 
 Run `propr runtime packages verify` after replacing or pulling an agent base image, after applying runtime-package changes, or when local Docker images may have been pruned. Verification is read-only: it compares desired and active profiles, checks the current base-image lineage and derived-image labels/final user, and queries installed Debian packages in a short-lived container with networking disabled. It does not install packages or rebuild images. An unhealthy result exits nonzero and identifies missing images or packages, pinned-version mismatches, stale lineage, and profile drift; repair these with `propr runtime packages apply --wait` and verify again. An empty profile reports `DISABLED` successfully.
 
+## Runner Process
+
+`propr runner run` starts a runner that executes agent runs for an instance on this machine's Docker (Docker Engine on Linux, Docker Desktop on macOS). It speaks the runner protocol over the selected transport (`--transport stdio`: JSON lines on stdin/stdout, logs on stderr). Options: `--runner-id`, `--instance <hash>`, `--state-dir` (default `~/.propr/runner/<runner-id>/<identity-key>`, one per runner id and instance; a directory another runner id or instance claimed is refused, and so is a directory another live runner process is using; a lock left by a process that died is broken, by one starting process only), `--spool-cap-mib` (default 64) and `--grace-seconds` (default 180). After the channel closes, or when the handshake fails, it keeps enforcing the leases of its runs and retrying container removals it still owes until none remain, then exits. Meanwhile, and while a connection is open, it accepts a replacement connection: running `propr runner run` again with the same runner id, instance and state directory relays the new process's channel to the supervising one, so the instance reconnects within the grace window, resumes output from its offsets and renews leases. See [Agent Runtime](../architecture/agent-runtime.md#runner-process-propr-runner).
+
+`propr runner join [instance-url] --token <token>` enrols this machine with an instance on first use (the URL and token can also come from `PROPR_RUNNER_URL` and `PROPR_RUNNER_TOKEN`), stores its key with owner-only permissions in `$PROPR_RUNNER_HOME` (default `~/.propr/runner`) with the pinned instance host key, and connects out over a WebSocket; it reconnects with backoff. When the instance names an agent image (`PROPR_REMOTE_RUNNER_IMAGE`), `join` pulls it by digest and starts it once: a machine whose Docker engine cannot run the linux/amd64 image is refused with how to enable emulation, and one that runs it under emulation (Apple Silicon, arm64 Linux with binfmt) is accepted with a note that its runs are slower. Running `join` again repeats the check. For a service, add `--no-connect` to `join` so it returns after enrolment and probing instead of staying in the foreground. Once joined, `propr runner run` uses this transport and needs no token. `propr runner status` shows the identity and connection; `propr runner install` writes a systemd unit (Linux) or launchd user agent (macOS) that starts it at boot. See [Dial-out transport](../architecture/agent-runtime.md#dial-out-transport-propr-runner-join).
+
+## Managing Runners
+
+The operator subcommands of `propr runner` talk to the instance API (`/api/admin/runners`), not to a runner on this machine, and need an instance administrator, as Settings > Runners does. Each accepts `--json`.
+
+```bash
+propr runner list [--json]                         # Every runner: kind, OS/arch (emulated marked), connection, last seen, limit (inferred/operator/effective), running, waiting, rate and its source, packages, health; machines of provider-backed runners (state, age, cost so far) under their row
+propr runner add <name> [--id <id>] [--label <label>]... [--expires-in <seconds>] [--ssh <user@host>]   # Add a remote runner; prints the join command and the SSH command with the one-time token and its expiry (shown once)
+propr runner add --provider <plugin>/<provider> --id <id> --max-machines <n> [--min-warm n] [--runs-per-machine n] [--idle-seconds n] [--join-timeout-seconds n] [-l, --limit n] [--setting key=value]...   # Add a provider-backed runner; true/false and numbers in settings are coerced
+propr runner token <id> [--expires-in <seconds>] [--ssh <user@host>]   # A runner that has not joined yet: replace its lost or expired join token (the old one stops working) and print the join commands again
+propr runner set <id> [--max-machines n] [--min-warm n] [--runs-per-machine n] [--idle-seconds n] [--join-timeout-seconds n] [--setting key=value]... [--unset key]...   # Change a provider-backed runner's settings in place (same id); settings not named keep their value. Machines with the old provider settings finish their runs, then are retired
+propr runner limit <id> <n|none>                   # Set the operator limit on concurrent runs, or clear it
+propr runner rate <id> [--per-hour usd] [--per-cpu-second usd] [--per-gib-hour usd] [--monthly usd] [--billed-while-idle|--no-billed-while-idle]   # Replace the operator rate
+propr runner rate <id> --clear                     # Remove it: the provider's price or PROPR_COMPUTE_RATES applies
+propr runner enable <id>
+propr runner disable <id>                          # No new runs are placed on it; runs already on it finish
+propr runner revoke <id> [--yes]                   # Close its connections and fence its admission holders; asks first unless --yes
+```
+
+`propr admission` adds a per-runner table (connection, effective limit, in use, running, waiting, waits on the runner limit and the global limit, and the reasons launches wait) after the agent table, and `propr remote-status` (`propr backend status`) lists each runner's connection, health, running/limit, waiting and the agents using it, marking disconnected runners and runners that stayed at their limit with `[!!]`.
+
 ## Plans
 
 ```bash
@@ -603,7 +629,7 @@ propr backend status    # Backend health check (daemon, workers, Redis, GitHub a
 propr backend queue     # Queue statistics; same as queue
 propr remote-status
 propr queue
-propr admission [--json]  # Agent-run admission: global limit, per-agent ceilings, running/waiting/deferred work (not subscription usage; see propr tank)
+propr admission [--json]  # Agent-run admission: global limit, per-agent ceilings, per-runner limits and waits, running/waiting/deferred work (not subscription usage; see propr tank)
 propr stats review-scores --period 30d [-p owner/repo] [--json]  # Review quality per implementer model and effort
 propr stats cost --period 30d [-p owner/repo] [--group-by day,model] [--json|--csv]  # Recorded LLM cost export
 propr pr readiness <number> [-p owner/repo] [--json]  # Read-only readiness verdict with a reason code per gate

@@ -298,7 +298,7 @@ for (const mapped of [false, true]) {
     await page.goto('/ai-agents');
     await page.getByRole('button', { name: 'Add first agent' }).click();
     const modal = page.getByRole('dialog', { name: 'Add new agent' });
-    await expect(modal.getByLabel('Agent runtime')).toBeVisible();
+    await expect(modal.getByTestId('agent-runner-order')).toBeVisible();
     await modal.getByRole('button', { name: 'OpenCode', exact: true }).click();
     const existing = modal.getByRole('button', { name: 'Use existing config' });
     if (mapped) {

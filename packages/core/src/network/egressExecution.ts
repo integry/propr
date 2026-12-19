@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { EGRESS_BRIDGE_PRELUDE, EGRESS_CONTAINER_SOCKET_DIR, EGRESS_CONTAINER_PROXY_PORT, SOCKET_NAME } from '@propr/shared/dist/egressBridge.js';
 import logger from '../utils/logger.js';
 import type { AgentType } from '../agents/types.js';
 import { AGENT_EGRESS_PROXY_SUPPORT, AGENT_EGRESS_RESTRICTED_ENV, agentCommandModel, baseEgressAllowlist, compileEgressAllowlist } from './egressAllowlist.js';
@@ -19,9 +20,7 @@ import type { AgentNetworkMode, ResolvedNetworkPolicy } from './networkPolicy.js
  * variables point at.
  */
 
-export const EGRESS_CONTAINER_SOCKET_DIR = '/run/propr-egress';
-export const EGRESS_CONTAINER_PROXY_PORT = 3128;
-const SOCKET_NAME = 'proxy.sock';
+export { EGRESS_BRIDGE_PRELUDE, EGRESS_CONTAINER_SOCKET_DIR, EGRESS_CONTAINER_PROXY_PORT };
 const OWNER_FILE = 'owner.json';
 /** Directories left by a worker on another host are removed only after this long. */
 export const EGRESS_ORPHAN_MAX_AGE_MS = 48 * 60 * 60 * 1000;
@@ -65,6 +64,15 @@ interface NetworkEgressContext {
 const networkEgressExecution = new AsyncLocalStorage<NetworkEgressContext>();
 export const currentAgentNetworkPolicy = () => networkEgressExecution.getStore()?.policy;
 export const currentNetworkEgressDiagnostics = () => networkEgressExecution.getStore()?.diagnostics;
+// Capture the run's scope before a multiplexed runner channel delivers its events.
+export function remoteEgressReporter() {
+    const context = networkEgressExecution.getStore();
+    return (stats: EgressProxyStats) => {
+        if (!context) return;
+        context.restrictedContainers++;
+        context.recorder.merge(stats);
+    };
+}
 const activeProxies = new Map<string, EgressProxy>();
 /** Directories this process owns, from before the proxy listens until it is released. */
 const ownedDirectories = new Set<string>();
@@ -174,33 +182,35 @@ function withoutProxyEnv(args: string[]): string[] {
     return withoutEnvOptions(args, option => PROXY_ENV_KEYS.has(option.key));
 }
 
+/** Proxy variables for both Docker launch paths. Loopback includes the runner MCP listener. */
+const proxyEnvironment = {
+    PROPR_NETWORK_MODE: 'restricted', HTTP_PROXY: PROXY_URL, HTTPS_PROXY: PROXY_URL,
+    http_proxy: PROXY_URL, https_proxy: PROXY_URL, NO_PROXY, no_proxy: NO_PROXY,
+};
+
+function gitProxyEnvironment(count: number): Record<string, string> {
+    if (!Number.isSafeInteger(count) || count < 0) return {};
+    return { GIT_CONFIG_COUNT: String(count + 1), [`GIT_CONFIG_KEY_${count}`]: 'http.proxy', [`GIT_CONFIG_VALUE_${count}`]: PROXY_URL };
+}
+
+export function applyRestrictedEgressEnvironment(env: Map<string, string>, agent: AgentType): void {
+    for (const key of PROXY_ENV_KEYS) env.delete(key);
+    const git = gitProxyEnvironment(Number(env.get('GIT_CONFIG_COUNT') ?? 0));
+    for (const [key, value] of Object.entries({ ...proxyEnvironment, ...git })) env.set(key, value);
+    for (const [key, value] of AGENT_EGRESS_RESTRICTED_ENV[agent] ?? []) {
+        if (!env.has(key)) env.set(key, value);
+    }
+}
+
+const envOptions = (env: Record<string, string>) => Object.entries(env).flatMap(([key, value]) => ['-e', `${key}=${value}`]);
+
 /** `git` reads http.proxy from GIT_CONFIG_* as well as from https_proxy. */
 function withGitProxyConfig(args: string[]): string[] {
     const counts = dockerEnvOptions(args).filter(option => option.key === 'GIT_CONFIG_COUNT');
     const count = counts.length ? Number(counts.at(-1)!.value ?? process.env.GIT_CONFIG_COUNT ?? 0) : 0;
-    if (!Number.isSafeInteger(count) || count < 0) return args;
-    return [...withoutEnvOptions(args, option => option.key === 'GIT_CONFIG_COUNT'),
-        '-e', `GIT_CONFIG_COUNT=${count + 1}`, '-e', `GIT_CONFIG_KEY_${count}=http.proxy`, '-e', `GIT_CONFIG_VALUE_${count}=${PROXY_URL}`];
+    const git = envOptions(gitProxyEnvironment(count));
+    return git.length ? [...withoutEnvOptions(args, option => option.key === 'GIT_CONFIG_COUNT'), ...git] : args;
 }
-
-/**
- * Starts the in-container TCP-to-socket bridge before the wrapper runs. Its
- * output is discarded so it can never mix with the agent's JSON stdout. If the
- * socket is missing (the worker's socket directory is not shared with the
- * Docker host), say so: the run then has no network at all.
- */
-export const EGRESS_BRIDGE_PRELUDE = `
-if [ -S "${EGRESS_CONTAINER_SOCKET_DIR}/${SOCKET_NAME}" ]; then
-    node -e 'const net=require("net");net.createServer(c=>{const u=net.connect("${EGRESS_CONTAINER_SOCKET_DIR}/${SOCKET_NAME}");c.on("error",()=>u.destroy());u.on("error",()=>c.destroy());c.pipe(u);u.pipe(c)}).listen(${EGRESS_CONTAINER_PROXY_PORT},"127.0.0.1")' </dev/null >/dev/null 2>&1 &
-    for _propr_egress_wait in $(seq 1 100); do
-        (exec 3<>/dev/tcp/127.0.0.1/${EGRESS_CONTAINER_PROXY_PORT}) 2>/dev/null && break
-        sleep 0.05
-    done
-    unset _propr_egress_wait
-else
-    echo "ProPR restricted network: egress proxy socket ${EGRESS_CONTAINER_SOCKET_DIR}/${SOCKET_NAME} is missing; set PROPR_EGRESS_SOCKET_DIR and HOST_PROPR_EGRESS_SOCKET_DIR to a directory shared with the Docker host" >&2
-fi
-`.trim();
 
 /** Indices of every `--network`/`--net` option (either `--network x` or `--network=x`) and their values. */
 function dockerRunNetworkOptions(args: string[]): Array<{ index: number; value: string; inline: boolean }> {
@@ -417,9 +427,7 @@ export async function prepareDockerRunNetwork(command: string, args: string[], e
         'run', ...options,
         '--network', 'none',
         '-v', `${path.join(roots.host, id)}:${EGRESS_CONTAINER_SOCKET_DIR}:ro`,
-        '-e', 'PROPR_NETWORK_MODE=restricted',
-        ...[['HTTP_PROXY', PROXY_URL], ['HTTPS_PROXY', PROXY_URL], ['http_proxy', PROXY_URL], ['https_proxy', PROXY_URL], ['NO_PROXY', NO_PROXY], ['no_proxy', NO_PROXY]]
-            .flatMap(([key, value]) => ['-e', `${key}=${value}`]),
+        ...envOptions(proxyEnvironment),
         ...quietEnv,
         ...rewritten.slice(entrypointIndex),
     ];

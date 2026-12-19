@@ -12,7 +12,7 @@ const manifest = (id: string, name: string, overrides: Partial<NonNullable<Plugi
   id, name, description: `${name} for ProPR.`, version: "1.0.0", category: "messaging", homepage: `https://example.com/${id}`,
   permissions: [{ name: "events.read", description: "Receive ProPR task, pull request and automation events" }],
   connections: [], settings: { type: "object", properties: {}, required: [] }, outboundHosts: ["hooks.example.com"], outboundHostsFromSettings: [],
-  contributes: { mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: ["pull_request.merged"], webhooks: [] },
+  contributes: { mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: ["pull_request.merged"], webhooks: [], runnerProviders: [] },
   ...overrides,
 });
 
@@ -39,6 +39,7 @@ const detail: PluginDetail = {
       skills: ["linear-ticket"], automationTemplates: [], subscriptions: ["task.started"],
       commands: [{ name: "linear", description: "Link a ticket", where: ["issue"], kind: "handler", skills: [], servers: [], needsWrite: false, shared: false, specific: [] }],
       webhooks: [{ name: "events", description: "Linear updates", scheme: "hmac-sha256" }],
+      runnerProviders: [],
     },
   }),
   enableBlockers: ["Set the connection API key"],

@@ -1,5 +1,6 @@
-import { formatModelName, PLUGIN_REPOSITORY_PATTERN, type PluginSettingValues, type RepositoryEvent } from '@propr/shared';
+import { formatModelName, isInstanceEventStream, PLUGIN_REPOSITORY_PATTERN, type PluginSettingValues, type RepositoryEvent } from '@propr/shared';
 import { eventName } from './eventSelection.js';
+import { runnerCode, runnerCount, runnerDisplayName, runnerDuration, runnerErrorSummary, runnerId, runnerUsedBy } from './runnerEvents.js';
 
 /**
  * Event-to-message formatting shared by the chat notification plugins
@@ -11,13 +12,21 @@ import { eventName } from './eventSelection.js';
  * from an allowlist: numbers, identifiers, coded states (short, without
  * spaces) and links built from the repository name. Free text (the Ultrafix
  * reason, the epic queue's blocked reason, titles), code, logs, prompt text,
- * tool output and credentials never reach a message.
+ * tool output and credentials never reach a message. The one exception is a
+ * failed runner provision's error, which is summarized by
+ * `runnerErrorSummary` (one short line, URLs cut to their host, credentials
+ * replaced).
+ *
+ * Runner events are instance-level: their `repository` is the reserved
+ * `_instance/runners` stream, which is never shown as or linked to a GitHub
+ * repository, and they always go to the default destination.
  */
 
 /** The journal events the chat plugins subscribe to. */
 export const NOTIFICATION_SUBSCRIPTIONS = [
   'pull_request.opened', 'pull_request.review_scored', 'pull_request.ultrafix_ended', 'pull_request.merged', 'pull_request.closed',
   'task.failed', 'epic_queue.blocked', 'epic_queue.completed',
+  'runner.connected', 'runner.disconnected', 'runner.at_limit', 'runner.provision_failed',
 ] as const;
 
 /**
@@ -27,8 +36,15 @@ export const NOTIFICATION_SUBSCRIPTIONS = [
 export const NOTIFICATION_KINDS = [
   'pull_request.opened', 'review.below_threshold', 'review.at_or_above_threshold', 'pull_request.ultrafix_ended',
   'pull_request.merged', 'pull_request.closed', 'task.failed', 'epic_queue.blocked', 'epic_queue.completed',
+  'runner.connected', 'runner.disconnected', 'runner.at_limit', 'runner.provision_failed',
 ] as const;
 export type NotificationKind = typeof NOTIFICATION_KINDS[number];
+/**
+ * The `events` setting's default for a new installation: every kind except
+ * `runner.connected`, which is routine. Installed plugins keep the list they
+ * saved, so operators enable the runner events there.
+ */
+export const DEFAULT_NOTIFICATION_KINDS: readonly NotificationKind[] = NOTIFICATION_KINDS.filter(kind => kind !== 'runner.connected');
 
 /** The setting keys every chat plugin's manifest defines. */
 export const NOTIFICATION_SETTINGS = {
@@ -50,6 +66,7 @@ export interface Notification {
   facts: NotificationFact[];
   /** The pull request, the issue and the task in the ProPR UI, as far as the event names them. */
   links: NotificationLink[];
+  /** The `owner/repo` of the event, `a repository` when it is not one, or `the ProPR instance` for instance-level (runner) events. */
   repository: string;
 }
 
@@ -133,6 +150,8 @@ export function proprBaseUrl(settings: PluginSettingValues): string | null {
 }
 
 function links(event: RepositoryEvent, settings: PluginSettingValues): NotificationLink[] {
+  // Instance-level events (runners) belong to no repository: nothing to link.
+  if (isInstanceEventStream(event.repository) || event.domain === 'runner') return [];
   const repository = PLUGIN_REPOSITORY_PATTERN.test(event.repository) ? event.repository : null;
   const base = repository ? `https://github.com/${repository}` : null;
   const result: NotificationLink[] = [];
@@ -151,7 +170,54 @@ function links(event: RepositoryEvent, settings: PluginSettingValues): Notificat
   return result;
 }
 
-const repositoryName = (event: RepositoryEvent) => (PLUGIN_REPOSITORY_PATTERN.test(event.repository) ? event.repository : 'a repository');
+/** How messages name the instance-level stream of runner events. */
+export const INSTANCE_DISPLAY_NAME = 'the ProPR instance';
+const repositoryName = (event: RepositoryEvent) => {
+  if (isInstanceEventStream(event.repository) || event.domain === 'runner') return INSTANCE_DISPLAY_NAME;
+  return PLUGIN_REPOSITORY_PATTERN.test(event.repository) ? event.repository : 'a repository';
+};
+
+function describeRunner(kind: NotificationKind, event: RepositoryEvent): Pick<Notification, 'tone' | 'title' | 'facts'> {
+  const p = event.payload;
+  const id = runnerId(event);
+  const runner = id ? `Runner \`${id}\`` : 'A runner';
+  const usedBy = runnerUsedBy(p.usedBy);
+  const facts: NotificationFact[] = [];
+  const fact = (label: string, value: string | number | null) => { if (value !== null) facts.push({ label, value: String(value) }); };
+  const name = runnerDisplayName(p.name);
+  if (name && name !== id) fact('Name', name);
+  fact('Kind', runnerCode(p.kind));
+  switch (kind) {
+    case 'runner.connected':
+    case 'runner.disconnected': {
+      const connected = kind === 'runner.connected';
+      const users = usedBy.length ? ` (used by ${usedBy.join(', ')})` : '';
+      return { tone: connected ? 'success' : 'warning', title: `${runner} ${connected ? 'connected' : 'disconnected'}${users}`, facts };
+    }
+    case 'runner.at_limit': {
+      const limit = runnerCount(p.limit);
+      const running = runnerCount(p.running);
+      const waiting = runnerCount(p.waiting);
+      const seconds = runnerCount(p.sustainedSeconds);
+      const load = [running !== null && limit !== null ? `${running}/${limit}` : null, waiting !== null ? `${waiting} waiting` : null].filter(Boolean).join(', ');
+      fact('Used by', usedBy.length ? usedBy.join(', ') : null);
+      return { tone: 'warning', title: `${runner} has been at its limit${load ? ` (${load})` : ''}${seconds !== null ? ` for ${runnerDuration(seconds)}` : ''}`, facts };
+    }
+    case 'runner.provision_failed': {
+      const plugin = runnerCode(p.plugin);
+      const provider = runnerCode(p.provider);
+      const source = plugin && provider ? `provider plugin ${plugin}/${provider}` : plugin ? `provider plugin ${plugin}` : 'a provider plugin';
+      const attempt = runnerCount(p.attempt);
+      const retrying = p.retrying === true;
+      const state = [attempt !== null ? `attempt ${attempt}` : null, retrying ? 'retrying' : 'giving up'].filter(Boolean).join(', ');
+      const error = runnerErrorSummary(p.error);
+      fact('Provisioning ID', runnerCode(p.provisioningId));
+      return { tone: retrying ? 'warning' : 'failure', title: `${runner}: ${source} could not provision a machine (${state})${error ? `: ${error}` : ''}`, facts };
+    }
+    default:
+      return { tone: 'info', title: `${runner} changed`, facts };
+  }
+}
 
 function describe(kind: NotificationKind, event: RepositoryEvent, settings: PluginSettingValues): Pick<Notification, 'tone' | 'title' | 'facts'> {
   const p = event.payload;
@@ -199,6 +265,8 @@ function describe(kind: NotificationKind, event: RepositoryEvent, settings: Plug
       return { tone: 'warning', title: `An epic queue is blocked in ${repository}`, facts };
     case 'epic_queue.completed':
       return { tone: 'success', title: `An epic queue completed in ${repository}`, facts };
+    default:
+      return describeRunner(kind, event);
   }
 }
 

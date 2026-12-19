@@ -3,8 +3,8 @@
  *
  * The ceiling is the plan's own `context_config.maxPlanCostUsd`, or the instance
  * `default_max_plan_cost_usd` for a plan that sets none (0 or absent means none).
- * Before the plan dispatches an issue its spend (`readPlanSpend`) is compared with
- * the ceiling. Once spend reaches it the issue is not dispatched and the plan is
+ * Before the plan dispatches an issue its spend (`readPlanSpend`'s total: model
+ * cost plus the compute cost of the plan's runs) is compared with the ceiling. Once spend reaches it the issue is not dispatched and the plan is
  * paused with reason `spend_ceiling`; the pause is a guarded write, so however many
  * drivers (webhook, sweep, resume) observe the ceiling, one pause, one Inbox
  * notification and one journal event result. Running tasks and the review and fix
@@ -56,7 +56,7 @@ export interface PlanSpendCeilingDeps {
   now?: () => number;
   /** Instance `default_max_plan_cost_usd`. */
   loadInstanceCeiling?: () => Promise<unknown>;
-  /** The plan's total spend in USD, or null when the plan is missing. */
+  /** The plan's total spend in USD (model and compute cost), or null when the plan is missing. */
   readSpend?: (draftId: string, database: Knex) => Promise<number | null>;
   /** Raises the owner's Inbox notification after a spend-ceiling pause. */
   notify?: (pause: PlanSpendPause) => Promise<void>;

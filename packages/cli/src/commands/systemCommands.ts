@@ -10,6 +10,7 @@ import {
   getSystemStatus,
   getQueueStats,
   SystemStatus,
+  SystemStatusRunner,
   QueueStats,
 } from "../api/index.js";
 import { printOutput } from "../utils/index.js";
@@ -44,6 +45,30 @@ function formatStatusIndicator(value: string | undefined): string {
   }
 
   return `[--] ${status}`;
+}
+
+/**
+ * One line per runner: id, kind, connection, health, running/limit, waiting
+ * and the agents using it. Unhealthy runners (disconnected, at their limit)
+ * are marked `[!!]`, a disabled one `[--]`.
+ */
+export function formatRunnerStatusLines(runners: SystemStatusRunner[]): string[] {
+  if (!runners.length) return [];
+  const rows = runners.map((runner) => {
+    const marker = runner.health === "ok" ? "[OK]" : runner.health === "disabled" ? "[--]" : "[!!]";
+    const since = runner.health === "at_limit" && runner.atLimitSince ? ` since ${new Date(runner.atLimitSince).toLocaleString()}` : "";
+    return [
+      runner.id,
+      runner.kind,
+      runner.connection,
+      `${marker} ${runner.health}${since}`,
+      `${runner.running}/${runner.effectiveLimit ?? "—"} running`,
+      `${runner.waiting} waiting`,
+      runner.usedBy.length ? `used by ${runner.usedBy.join(", ")}` : "used by no agent",
+    ];
+  });
+  const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => row[column].length)));
+  return ["Runners", ...rows.map((row) => `  ${row.map((cell, column) => cell.padEnd(widths[column])).join("  ").trimEnd()}`)];
 }
 
 /** Indexing states that mean the component is degraded, not merely busy. */
@@ -149,6 +174,10 @@ export function displaySystemStatus(status: SystemStatus): void {
     console.log(
       `${"Routing WebSocket".padEnd(maxLabelWidth)}  ${formatStatusIndicator("unknown")} (no routing state published)`
     );
+  }
+  if (Array.isArray(status.runners) && status.runners.length) {
+    console.log("");
+    for (const line of formatRunnerStatusLines(status.runners)) console.log(line);
   }
   console.log("");
   console.log(

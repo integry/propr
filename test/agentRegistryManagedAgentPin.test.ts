@@ -152,6 +152,91 @@ after(async () => {
     fs.rmSync(testDataDir, { recursive: true, force: true });
 });
 
+test('runtime-only refresh updates the active agent despite an unrelated pending CLI image', async () => {
+    desktopRuntimeEnv(PIN);
+    engine.set(PIN, publishedPinImage());
+    const registry = freshRegistry(true);
+    await configManager.saveAgents(configuredRows());
+    await configManager.saveSettings({ default_agent_alias: 'claude' });
+    await registry.refresh();
+    const running = registry.getAgentByAlias('claude')!;
+    const unchanged = registry.getAgentByAlias('codex')!;
+    assert.ok(running && unchanged);
+
+    // The old image field normally gets migrated and the new Codex version's
+    // image cannot be registered yet. Neither should block the Claude update.
+    const rows = configuredRows().map((row, index) => ({
+        ...row, dockerImage: 'propr/agent:legacy-fixture',
+        ...(index === 0 ? { runtime: ['flym4', 'docker'] }
+            : { cliVersion: '0.99.999', cliVersionResolved: '0.99.999', cliVersionType: 'specific' as const }),
+    }));
+    await configManager.saveAgents(rows);
+    const previouslyInFlightFullRefresh = registry.refresh();
+    const runtimeRefresh = registry.refresh({ afterConfigWrite: true, runtimeOnly: true });
+    await Promise.all([previouslyInFlightFullRefresh, runtimeRefresh]);
+    assert.equal(registry.getOperationalStatus().unifiedAgentImage.status, 'unavailable');
+    assert.deepEqual(registry.getAgentById(running.config.id)?.config, { ...running.config, runtime: ['flym4', 'docker'] });
+    assert.equal(registry.getAgentByAlias('claude'), registry.getAgentById(running.config.id));
+    assert.equal(registry.getDefaultAgent(), registry.getAgentByAlias('claude'));
+    assert.equal(registry.getAgentByAlias('codex'), unchanged);
+    assert.equal(running.config.runtime, undefined, 'already selected agent retains the admitted runtime snapshot');
+
+    // A repeated runtime refresh must not even inspect the unavailable Docker image
+    // or persist migration changes. Start with the stale saved Docker image again.
+    await configManager.saveAgents(rows);
+    enqueuePreparation.mock.resetCalls();
+    dockerCalls.length = 0;
+    await registry.refresh({ afterConfigWrite: true, runtimeOnly: true });
+    assert.deepEqual(await configManager.loadAgents({ fresh: true }), JSON.parse(JSON.stringify(rows)));
+    assert.deepEqual(dockerCalls, []);
+    assert.equal(builtOrPulledBundle(), 0);
+    assert.equal(enqueuePreparation.mock.callCount(), 0);
+});
+
+test('runtime-only refresh never registers cold or disabled agents; a queued full reload still runs', async () => {
+    desktopRuntimeEnv(PIN);
+    engine.set(PIN, publishedPinImage());
+    const [claude, codex] = configuredRows();
+    await configManager.saveAgents([
+        { ...claude, runtime: ['flym4', 'docker'] },
+        { ...codex, enabled: false, runtime: 'sprites' },
+    ]);
+    const registry = freshRegistry(false);
+    await registry.refresh({ afterConfigWrite: true, runtimeOnly: true });
+    assert.deepEqual(registry.getAllAgents(), []);
+    assert.deepEqual(dockerCalls, []);
+    assert.equal(registry.isInitialized(), false);
+
+    const runtime = registry.refresh({ afterConfigWrite: true, runtimeOnly: true });
+    const full = registry.refresh();
+    await Promise.all([runtime, full]);
+    assert.equal(registry.isInitialized(), true);
+    assert.deepEqual(registry.getAgentByAlias('claude')?.config.runtime, ['flym4', 'docker']);
+    assert.equal(registry.getAgentByAlias('codex'), undefined);
+    assert.equal((await configManager.loadAgents({ fresh: true }))[1]?.runtime, 'sprites');
+});
+
+test('runtime-only refresh surfaces a malformed persisted read and keeps the existing registry', async () => {
+    desktopRuntimeEnv(PIN);
+    engine.set(PIN, publishedPinImage());
+    await configManager.saveAgents(configuredRows());
+    const registry = freshRegistry(false);
+    await registry.refresh();
+    const running = registry.getAgentByAlias('claude')!;
+    assert.ok(running);
+    const { db } = await import('../packages/core/src/db/connection.js');
+    await db('system_configs').where({ key: 'agents' }).update({ value: '{' });
+    dockerCalls.length = 0;
+    try {
+        await assert.rejects(registry.refresh({ afterConfigWrite: true, runtimeOnly: true }), SyntaxError);
+        assert.equal(registry.getAgentByAlias('claude'), running);
+        assert.ok(!registry.getAgentByAlias('default'));
+        assert.deepEqual(dockerCalls, []);
+    } finally {
+        await configManager.saveAgents(configuredRows());
+    }
+});
+
 for (const owner of [true, false]) {
     test(`configured default-version agents run the cached published pin without a bundle (${owner ? 'worker' : 'api'})`, async () => {
         desktopRuntimeEnv(PIN);

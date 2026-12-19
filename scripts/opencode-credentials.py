@@ -33,6 +33,11 @@ the steps are split by who runs them:
                    node, after the task. Prints the disposable credential
                    rows as one JSON record; exits nonzero, printing nothing,
                    when the database cannot be read.
+  compact LOGIN_DB node, after a remote login (never on a user's own store).
+                   Replaces an OpenCode 2 login database with a minimal one:
+                   the credential table and its rows, and the marker tables
+                   (empty), so it fits a returned login file and baseline
+                   still classifies it as an OpenCode 2 store.
   sync-from-stdin  root, after the task. Reads the baseline, the imported
                    identities and the exported record on stdin and writes OAuth refreshes back into the
                    pinned host store. A missing or invalid record (a failed
@@ -309,6 +314,65 @@ def export(runtime_path):
     return {"rows": [list(row) for row in rows]}
 
 
+# ---- compact (node, after a remote login) ---------------------------------
+
+def compact(database_path):
+    """Replace an OpenCode 2 login database with a minimal credential store.
+
+    A fresh OpenCode 2 database holds the whole schema (over 1 MiB), more than
+    a returned login file may be. The run side reads only the credential rows
+    and recognises an OpenCode 2 store by its marker tables, so the login keeps
+    the `credential` table with its rows and the marker tables, empty. Only for
+    a disposable login home (a remote login): never a user's own store.
+    Returns how many credential rows were kept, or None when there was nothing
+    to compact (no database, or a 1.x one, whose store is auth.json).
+    """
+    path = os.path.abspath(database_path)
+    if not os.path.lexists(path):
+        return None
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise WriteBackRefused(f"{path} is not a regular file (or is a symlink)")
+    source = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        if not is_opencode2_store(source):
+            return None
+        tables = ("credential",) + tuple(name for name in OPENCODE2_MARKER_TABLES if has_table(source, name))
+        schemas = []
+        for name in tables:
+            schemas.append(source.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0])
+            schemas.extend(row[0] for row in source.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (name,)))
+        rows = source.execute(f"SELECT {', '.join(COLUMNS)} FROM credential").fetchall()
+    finally:
+        source.close()
+    temporary = f"{path}.compact-{os.getpid()}"
+    for leftover in (temporary, f"{temporary}-journal"):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+    target = sqlite3.connect(temporary, isolation_level=None)
+    try:
+        target.execute("PRAGMA journal_mode=DELETE")
+        target.execute("BEGIN")
+        for sql in schemas:
+            target.execute(sql)
+        target.executemany(f"INSERT INTO credential ({', '.join(COLUMNS)}) VALUES ({','.join('?' * len(COLUMNS))})", rows)
+        target.execute("COMMIT")
+        target.execute("VACUUM")
+    finally:
+        target.close()
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    # The login's write-ahead log is already in the copy; a stale one must not be replayed over it.
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            os.unlink(path + suffix)
+        except FileNotFoundError:
+            pass
+    return len(rows)
+
+
 # ---- sync-from-stdin (root, after the task) ------------------------------
 
 def parse_oauth(value):
@@ -542,6 +606,11 @@ def main(argv):
         if len(argv) == 2 and argv[0] == "export":
             print(record(export(argv[1])))
             return 0
+        if len(argv) == 2 and argv[0] == "compact":
+            kept = compact(argv[1])
+            if kept is not None:
+                print(f"Kept {kept} OpenCode credential(s) in a compact credential store", file=sys.stderr)
+            return 0
         if argv == ["sync-from-stdin"]:
             written = sync_from_stdin(sys.stdin.buffer)
             if written:
@@ -554,7 +623,7 @@ def main(argv):
         warn(f"OpenCode credential transfer failed: {error}")
         return 2
     print(__doc__[:__doc__.index("\n\n")], file=sys.stderr)
-    print("Usage: opencode-credentials.py baseline [IMPORTED_DIR] | seed RUNTIME_DB | discard RUNTIME_DB | export RUNTIME_DB | sync-from-stdin", file=sys.stderr)
+    print("Usage: opencode-credentials.py baseline [IMPORTED_DIR] | seed RUNTIME_DB | discard RUNTIME_DB | export RUNTIME_DB | compact LOGIN_DB | sync-from-stdin", file=sys.stderr)
     return 64
 
 

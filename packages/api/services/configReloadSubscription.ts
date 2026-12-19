@@ -21,7 +21,7 @@ export interface ConfigReloadSubscription {
   close(): Promise<void>;
 }
 
-const RELOADABLE_SUBTYPES = ['settings_update', 'repos_update', 'mcp_settings_update', 'followup_keywords_update'];
+const RELOADABLE_SUBTYPES = ['settings_update', 'repos_update', 'mcp_settings_update', 'followup_keywords_update', 'agent_runtime_update'];
 
 function parseConfigUpdateSubtype(message: string): string | undefined {
   const event = JSON.parse(message) as { type?: unknown; subtype?: unknown };
@@ -37,16 +37,16 @@ function parseConfigUpdateSubtype(message: string): string | undefined {
  */
 export async function startConfigReloadSubscription(
   redisClient: DuplicableRedisClient,
-  reloadConfig: () => Promise<void>,
+  reloadConfig: (subtype?: string) => Promise<void>,
   logger: SubscriptionLogger = console,
   onConfigUpdate?: (subtype: string) => void,
 ): Promise<ConfigReloadSubscription> {
   const subscriber = redisClient.duplicate();
   let closed = false;
   let reloadQueue = Promise.resolve();
-  const enqueueReload = (): Promise<void> => {
+  const enqueueReload = (subtype?: string): Promise<void> => {
     reloadQueue = reloadQueue
-      .then(reloadConfig)
+      .then(() => reloadConfig(subtype))
       .catch(error => logger.error('Failed to reload API settings:', error));
     return reloadQueue;
   };
@@ -68,7 +68,7 @@ export async function startConfigReloadSubscription(
       if (!subtype) return;
       onConfigUpdate?.(subtype);
       if (!RELOADABLE_SUBTYPES.includes(subtype)) return;
-      void enqueueReload();
+      void enqueueReload(subtype);
     });
   } catch (error) {
     await subscriber.quit().catch(() => undefined);

@@ -10,6 +10,13 @@ import { pluginHttpsUrlSettingProblem, type PluginConnectionType, type PluginMan
 export const PLUGIN_API_BASE = '/api/instance/plugins/v1' as const;
 export const PLUGIN_REPOSITORY_LIMIT = 256;
 export const PLUGIN_SECRET_PATTERN = /^[\x21-\x7e]{1,4096}$/;
+/**
+ * A connection value as stored: 1 to 4,096 printable ASCII characters, single
+ * spaces inside allowed (a token with its own scheme, `FlyV1 fm2_…`), no
+ * leading or trailing space, tab or line break. Which connections may hold a
+ * space is `pluginTokenProblem`'s to say.
+ */
+export const PLUGIN_CONNECTION_VALUE_PATTERN = /^(?=[\x20-\x7e]{1,4096}$)[\x21-\x7e]+(?: [\x21-\x7e]+)*$/;
 export const PLUGIN_REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export type PluginSettingValue = string | number | boolean | string[] | Record<string, string>;
@@ -28,7 +35,22 @@ export interface PluginConnectionStatus {
   required: boolean;
   /** Who set the value and when; for an `oauth` connection, who configured its pre-registered client. */
   setBy?: string; setAt?: number;
+  /** For a stored `token` whose manifest entry has a `check`: what the check said when it was saved. */
+  check?: PluginConnectionCheckState;
+  /**
+   * For the stored `token` of a plugin with runner providers: the service refused it (HTTP 401 or 403) after it was
+   * saved, when a runner's machine was started or destroyed. The newest such refusal; it never contains the token.
+   */
+  refused?: PluginConnectionRefusal;
 }
+export interface PluginConnectionRefusal { reason: string; at: number; runner: string }
+/**
+ * The outcome of the connection check of a stored token, at `at`: `verified`,
+ * or `unverified` with the reason (the service could not be reached, or there
+ * was nothing to check it against yet). A token the check refused is never
+ * stored. The reason never contains the token.
+ */
+export interface PluginConnectionCheckState { status: 'verified' | 'unverified'; reason?: string; at: number }
 
 /** The extension library route that lists and edits managed items. */
 export const PLUGIN_LIBRARY_HREF = '/api/instance/extensions/v1' as const;

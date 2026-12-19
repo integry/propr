@@ -2,6 +2,12 @@
 
 set -e
 
+# A job service starts the image as uid 0 with a fresh kind=ephemeral token.
+# Leave ordinary agent launches and their default user unchanged.
+if [ "${PROPR_RUNNER_EPHEMERAL:-}" = 1 ]; then
+    exec /usr/local/bin/propr runner run --ephemeral
+fi
+
 agent_type="${PROPR_AGENT_TYPE:-}"
 if [ -z "$agent_type" ] && [ "$#" -gt 0 ]; then
     case "$1" in
