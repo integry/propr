@@ -7,7 +7,7 @@ import {
     DEFAULT_RUNNER_KEEPALIVE_COUNT_MAX,
     DEFAULT_RUNNER_KEEPALIVE_INTERVAL_MS,
     RUNNER_SESSION_CLOSE,
-    type InstanceSideChannel,
+    type InstanceSideChannel, type RunnerChannelKind,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { registerRunnerConnection } from './runnerConnections.js';
@@ -23,14 +23,14 @@ import { spkiPemFromSshBlob } from './runnerSshKeys.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
 import { acceptRunnerForward, openRunnerForward, settlesWithin } from './runnerSessionForwards.js';
 import {
-    RunnerNotConnectedError, RunnerProbeUnsupportedError, cancelPendingFence, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, sweepDueRunnerFences,
+    RunnerNotConnectedError, RunnerProbeUnsupportedError, RunnerLoginChannelUnsupportedError, cancelPendingFence, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, sweepDueRunnerFences,
     sweepLostRunnerSessions, type RunnerFenceQueue, type RunnerFenceSchedule, type RunnerSweepContext,
 } from './runnerSessionFences.js';
 import type { RunnerSessionHubOptions, RunnerSessionTransport, RunnerHubSession as Session } from './runnerSessionHubOptions.js';
 
 export type { RunnerSessionHubOptions, RunnerSessionTransport } from './runnerSessionHubOptions.js';
 export {
-    RunnerNotConnectedError, RunnerProbeUnsupportedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceClaim, type RunnerFenceQueue,
+    RunnerNotConnectedError, RunnerProbeUnsupportedError, RunnerLoginChannelUnsupportedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceClaim, type RunnerFenceQueue,
     type RunnerFenceSchedule, type RunnerFenceScope,
 } from './runnerSessionFences.js';
 
@@ -240,6 +240,7 @@ export class RunnerSessionHub {
             forwardReady,
             markForwardReady,
             probeForward: false,
+            loginForward: false,
             fenceCleared,
             markFenceCleared,
             replaced: false,
@@ -428,11 +429,10 @@ export class RunnerSessionHub {
     sweepFences(): Promise<string[]> { return sweepDueRunnerFences(this.sweepContext); }
 
     /**
-     * Opens a protocol connection to a runner whose session this process holds, as a byte stream; with
-     * `kind` `probe`, a probe channel instead (see `RUNNER_SESSION_PROBE_PORT`), which leaves the protocol
-     * connection in place. Throws {@link RunnerProbeUnsupportedError} for a runner that offers none.
+     * Opens the selected forward of a runner whose session this process holds. Probe and login forwards
+     * leave the worker connection in place and are refused unless the runner advertised support.
      */
-    async openStream(runnerId: string, kind: 'channel' | 'probe' = 'channel'): Promise<ServerChannel> {
+    async openStream(runnerId: string, kind: RunnerChannelKind = 'channel'): Promise<ServerChannel> {
         const session = this.sessions.get(runnerId);
         if (!session) throw new RunnerNotConnectedError(runnerId);
         // A channel opens only once the session's runner has no fence pending or being carried out.
@@ -446,6 +446,7 @@ export class RunnerSessionHub {
         }
         if (session.ended) throw new RunnerNotConnectedError(runnerId);
         if (kind === 'probe' && !session.probeForward) throw new RunnerProbeUnsupportedError(runnerId);
+        if (kind === 'login' && !session.loginForward) throw new RunnerLoginChannelUnsupportedError(runnerId);
         return openRunnerForward(session, kind);
     }
 
@@ -455,6 +456,14 @@ export class RunnerSessionHub {
         if (!session) return false;
         await settlesWithin(session.forwardReady, FORWARD_READY_TIMEOUT_MS);
         return session.probeForward;
+    }
+
+    /** The login forward is advertised before the primary protocol forward. */
+    async offersLoginChannel(runnerId: string): Promise<boolean> {
+        const session = this.sessions.get(runnerId);
+        if (!session) return false;
+        await settlesWithin(session.forwardReady, FORWARD_READY_TIMEOUT_MS);
+        return !session.ended && session.loginForward;
     }
 
     /** Opens a protocol connection to a runner whose session this process holds. */

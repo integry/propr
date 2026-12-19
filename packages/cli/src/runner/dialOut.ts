@@ -23,6 +23,7 @@ import {
   RUNNER_SESSION_FORWARD_HOST,
   RUNNER_SESSION_FORWARD_PORT,
   RUNNER_SESSION_PROBE_PORT,
+  RUNNER_SESSION_LOGIN_PORT,
   RUNNER_SESSION_SUBPROTOCOL,
 } from "@propr/shared";
 
@@ -54,6 +55,7 @@ export interface DialOutOptions {
   onChannel: (stream: Duplex) => void;
   /** Receives each probe channel the instance opens (answers `probe-image` only, beside the protocol connection); none are offered without it. */
   onProbeChannel?: (stream: Duplex) => void;
+  onLoginChannel?: (stream: Duplex) => void;
   log: (line: string) => void;
   onStatus?: (status: DialOutStatus) => void;
   keepaliveIntervalMs?: number;
@@ -224,6 +226,7 @@ export class DialOutConnector {
         client.on("ready", () => {
           // Asked for before the protocol forward, so the instance knows whether it is offered once that is ready.
           // An instance that predates probe channels refuses it; the session goes on without.
+          if (this.options.onLoginChannel) client.forwardIn(RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_LOGIN_PORT, () => undefined);
           if (this.options.onProbeChannel) client.forwardIn(RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_PROBE_PORT, () => undefined);
           client.forwardIn(RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, (forwardError) => {
             if (forwardError) {
@@ -237,6 +240,10 @@ export class DialOutConnector {
           });
         });
         client.on("tcp connection", (info, accept, reject) => {
+          if (info.destIP === RUNNER_SESSION_FORWARD_HOST && info.destPort === RUNNER_SESSION_LOGIN_PORT && this.options.onLoginChannel) {
+            this.options.onLoginChannel(accept());
+            return;
+          }
           if (info.destIP === RUNNER_SESSION_FORWARD_HOST && info.destPort === RUNNER_SESSION_PROBE_PORT && this.options.onProbeChannel) {
             this.options.onProbeChannel(accept());
             return;

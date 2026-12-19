@@ -175,6 +175,10 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
       );
     },
     onProbeChannel: (stream) => runner.serveProbe(createOwnedStreamRunnerChannel(stream)),
+    // An ephemeral provider machine is already exclusively leased for its one run.
+    ...(!options.backend.createProcess ? { onLoginChannel: stream => {
+      void runner.connectLogin(createOwnedStreamRunnerChannel(stream)).catch(error => log(`Login channel ended: ${error instanceof Error ? error.message : String(error)}`));
+    } } : {}),
     log,
     onStatus: status => writeStatus(options.statusPath, config, status),
     ...options.dialOut,

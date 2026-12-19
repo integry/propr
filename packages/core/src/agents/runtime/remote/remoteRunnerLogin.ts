@@ -11,7 +11,7 @@
  * Nothing is uploaded: the run carries no repository and no credential.
  */
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_RUNNER_GRACE_MS, type RunnerRunEvent, type RunnerRunSpec } from '@propr/shared';
+import { DEFAULT_RUNNER_GRACE_MS, ISOLATED_RUNNER_LOGIN_PREFIX, type RunnerRunEvent, type RunnerRunSpec } from '@propr/shared';
 import {
     RemoteLoginCleanupError, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS, assertRemoteLoginPath, remoteLoginEnvironment, shellQuote,
     type RemoteLoginProcess, type RemoteLoginRequest,
@@ -75,6 +75,7 @@ export function runnerLoginSpec(runId: string, image: string, request: Pick<Remo
 export interface RunnerLoginContext {
     connection: Pick<RemoteRunnerConnection, 'ensure' | 'request' | 'register' | 'unregister' | 'hello' | 'connected' | 'disconnectedSince' | 'reapedRun'>;
     runnerId: string;
+    isolatedChannel?: boolean;
     /** The agent image by digest the runner runs. */
     image: string;
     /** Records the start on the runner (an ephemeral runner takes exactly one run). */
@@ -160,7 +161,7 @@ export async function startRunnerLogin(context: RunnerLoginContext, request: Rem
         throw new RunnerLoginUnsupportedError(`Runner ${runnerId} cannot run a private interactive login: its \`propr runner\` is older than this instance. `
             + 'Update the runner (for a provider-backed runner, its agent image), or use "Paste a key or token" instead.');
     }
-    const runId = `login-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    const runId = `${context.isolatedChannel ? ISOLATED_RUNNER_LOGIN_PREFIX : 'login-'}${randomUUID().replace(/-/g, '').slice(0, 20)}`;
 
     let closed: Promise<void> | undefined;
     let pending = '';

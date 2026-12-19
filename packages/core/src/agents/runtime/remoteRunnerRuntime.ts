@@ -37,7 +37,7 @@ import logger from '../../utils/logger.js';
 import { dockerCapacityFromResources } from './dockerCapacity.js';
 import type { AgentRunOptions } from './dockerRuntime.js';
 import { extensionLaunchRefusal } from './extensionCapabilities.js';
-import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
+import { RemoteLoginCleanupError, type RemoteLoginProcess, type RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import { unsupportedRemoteRunnerMount } from './remote/remoteRunLaunch.js';
 import { startRemoteRun, type RemoteExecutionRecord } from './remote/remoteRunExecution.js';
@@ -70,6 +70,8 @@ export interface RemoteRunnerRuntimeOptions {
     authorizeRunnerStart?: (runnerId: string, runId: string, ephemeral: boolean) => Promise<void>;
     /** Opens a protocol channel to the runner; defaults to its dial-out session (in-process hub, or the API's internal endpoint). */
     channel?: () => Promise<InstanceSideChannel>;
+    /** Opens the isolated interactive-login channel. Never use the worker channel as a fallback. */
+    loginChannel?: () => Promise<InstanceSideChannel>;
     /** Lease given to each run, and the grace window a run survives a lost connection (default 3 minutes). */
     graceMs?: number;
     timeline?: RemoteRunTimelineRecorder;
@@ -199,6 +201,9 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     }
     readonly unsupportedMount = unsupportedRemoteRunnerMount;
     readonly connection: RemoteRunnerConnection;
+    private loginConnection?: RemoteRunnerConnection;
+    private loginUsers = 0;
+    private readonly openLoginChannel: () => Promise<InstanceSideChannel>;
     readonly runnerId: string;
     private readonly authorizeRunnerStart: NonNullable<RemoteRunnerRuntimeOptions['authorizeRunnerStart']>;
     private readonly environment: NodeJS.ProcessEnv;
@@ -252,6 +257,10 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
         if (options.serviceEnforcesAllowlist) this.baseCapabilities = { ...this.baseCapabilities, supportsRestrictedNetwork: true };
         const environment = this.environment;
+        this.openLoginChannel = options.loginChannel ?? (async () => {
+            const { openRunnerLoginChannel } = await import('../../runners/runnerChannelClient.js');
+            return openRunnerLoginChannel(this.runnerId, { directory: await sessionDirectory(environment), environment });
+        });
         this.connection = new RemoteRunnerConnection({
             runnerId: this.runnerId,
             channel: options.channel ?? (() => defaultRunnerChannel(this.runnerId, environment)),
@@ -345,6 +354,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     async close(): Promise<void> {
         this.closing = true;
         this.connection.close();
+        this.loginConnection?.close();
     }
 
     /** The forward a run needs: for its ProPR MCP grant over the runner forward, or for an extension gateway on the forward listener. */
@@ -383,15 +393,46 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
      * instance without a local Docker daemon. `image` is the agent's image, used when the runner's
      * settings name no agent image by digest.
      */
-    async startLogin(request: RemoteLoginRequest, options: { image?: string; location?: string; onClosing?: () => void; onClose?: () => Promise<void> } = {}): Promise<RemoteLoginProcess> {
+    async startLogin(request: RemoteLoginRequest, options: {
+        image?: string; location?: string; onClosing?: () => void; onClose?: () => Promise<void>;
+        /** Only a provider claim for a fresh, single-use machine owns the primary channel. */
+        exclusiveMachine?: boolean;
+    } = {}): Promise<RemoteLoginProcess> {
         if (this.closing) throw new Error(`The runtime of runner ${this.runnerId} is closed`);
         const { startRunnerLogin } = await import('./remote/remoteRunnerLogin.js');
-        return startRunnerLogin({
-            connection: this.connection, runnerId: this.runnerId, image: this.agentImage(options.image),
-            authorize: (runId, ephemeral) => this.authorizeRunnerStart(this.runnerId, runId, ephemeral),
-            graceMs: this.graceMs, onClosing: options.onClosing,
-            ...(options.location ? { location: options.location } : {}), ...(options.onClose ? { onClose: options.onClose } : {}),
-        }, request);
+        const image = this.agentImage(options.image);
+        request.signal.throwIfAborted();
+        if (this.closing) throw new Error(`The runtime of runner ${this.runnerId} is closed`);
+        const isolatedChannel = options.exclusiveMachine !== true;
+        const connection = isolatedChannel
+            ? this.loginConnection ??= new RemoteRunnerConnection({ runnerId: this.runnerId, channel: this.openLoginChannel })
+            : this.connection;
+        if (isolatedChannel) this.loginUsers++;
+        let released = false;
+        const releaseLoginChannel = () => {
+            if (!isolatedChannel || released) return;
+            released = true;
+            if (--this.loginUsers === 0) {
+                connection.close();
+                this.loginConnection = undefined;
+            }
+        };
+        try {
+            return await startRunnerLogin({
+                connection, isolatedChannel, runnerId: this.runnerId, image,
+                authorize: (runId, ephemeral) => this.authorizeRunnerStart(this.runnerId, runId, ephemeral),
+                graceMs: this.graceMs, onClosing: options.onClosing,
+                ...(options.location ? { location: options.location } : {}),
+                onClose: async () => {
+                    // A cleanup retry retains the same login connection until physical removal is confirmed.
+                    releaseLoginChannel();
+                    await options.onClose?.();
+                },
+            }, request);
+        } catch (error) {
+            if (!(error instanceof RemoteLoginCleanupError)) releaseLoginChannel();
+            throw error;
+        }
     }
 
     /** Removes a run on the runner and resolves once the runner confirms it gone (or reports it does not hold it). */

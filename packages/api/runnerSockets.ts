@@ -6,8 +6,9 @@ import {
   RUNNER_CONNECT_PATH,
   RUNNER_SESSION_SUBPROTOCOL,
   parseRunnerInternalPath,
+  type RunnerChannelKind,
 } from '@propr/shared';
-import { RUNNER_PROBE_UNSUPPORTED_STATUS, RunnerNotConnectedError, verifyRunnerChannelRequest, type RunnerSessionHub } from '@propr/core';
+import { RUNNER_LOGIN_UNSUPPORTED_STATUS, RUNNER_PROBE_UNSUPPORTED_STATUS, RunnerNotConnectedError, verifyRunnerChannelRequest, type RunnerSessionHub } from '@propr/core';
 
 /**
  * The runner WebSocket endpoints, separate from the dashboard's Socket.IO
@@ -23,6 +24,8 @@ import { RUNNER_PROBE_UNSUPPORTED_STATUS, RunnerNotConnectedError, verifyRunnerC
  *   - `/api/internal/runners/:id/probe`: the same, spliced to a probe channel
  *     (answers `probe-image` only, beside the protocol connection, which it
  *     never replaces). Refused with HTTP 501 when the runner offers none.
+ *   - `/api/internal/runners/:id/login`: the same authentication, but only
+ *     interactive logins on a separate, non-replacing channel.
  *
  * Upgrades are handled on the HTTP server directly, never through the Express
  * pipeline, so runner sessions and their keepalives are not idle-shutdown
@@ -79,7 +82,7 @@ export function attachRunnerSockets(server: HttpServer, options: RunnerSocketOpt
     });
   };
 
-  const spliceChannel = async (socket: WebSocket, runnerId: string, kind: 'channel' | 'probe') => {
+  const spliceChannel = async (socket: WebSocket, runnerId: string, kind: RunnerChannelKind) => {
     const stream = createWebSocketStream(socket);
     stream.on('error', () => undefined);
     try {
@@ -107,6 +110,14 @@ export function attachRunnerSockets(server: HttpServer, options: RunnerSocketOpt
     }
     if (!options.hub.hasSession(runnerId)) {
       refuseUpgrade(socket, 409, `This API process holds no session of runner ${runnerId}`);
+      return;
+    }
+    if (kind === 'login') {
+      void options.hub.offersLoginChannel(runnerId).then((offered) => {
+        if (socket.destroyed) return;
+        if (!offered) refuseUpgrade(socket, RUNNER_LOGIN_UNSUPPORTED_STATUS, `Runner ${runnerId} does not offer a dedicated login channel`);
+        else wss.handleUpgrade(request, socket, head, ws => void spliceChannel(ws, runnerId, kind));
+      });
       return;
     }
     if (kind === 'probe') {

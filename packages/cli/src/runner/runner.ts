@@ -36,6 +36,7 @@ import {
   renderDockerResourceArgs,
   renderDockerRunArgs,
   isDigestImageReference,
+  isIsolatedRunnerLogin,
   isRunnerRuntimeImage,
   runnerImageExecution,
   type InstanceToRunnerMessage,
@@ -74,6 +75,29 @@ const REAPING_FILE = "reaping.json";
 const UNCONFIRMED_FILE = "unconfirmed.json";
 const IDENTITY_FILE = "identity.json";
 const OWNER_FILE = "owner.lock";
+
+
+/** The dedicated connection must not accept task specs, repository transport, or uploaded files. */
+function isLoginStart(request: RunnerRequestMap["start"]["request"]): boolean {
+  const { spec, runId } = request;
+  return isIsolatedRunnerLogin(runId) && spec.name === runId && request.interactiveStdin === true && request.files.length === 0
+    && request.stdinBase64 === undefined && request.admissionToken === undefined
+    && spec.stdin && spec.user === "node" && spec.workdir === "/home/node" && spec.workspace.mode === "none"
+    && !spec.workspace.clone && !spec.repoSetup && !spec.env.length && !spec.mounts.length && !spec.envFiles.length
+    && spec.security.noNewPrivileges === true && spec.security.capAdd.length === 0;
+}
+
+function isLoginCollect(request: RunnerRequestMap["collect"]["request"]): boolean {
+  return !request.directories?.length && !!request.files?.length && request.files.every(path =>
+    path.startsWith("/home/node/") && posix.normalize(path) === path && !/[\0\r\n]/.test(path));
+}
+
+interface LoginChannel {
+  channel: RunnerSideChannel;
+  welcomed: boolean;
+  /** A reconnect resumes only runs the authenticated instance says it already holds. */
+  runs: Set<string>;
+}
 
 export interface ProprRunnerOptions {
   /** Successful socket probe at enrolment. Absent on older runners. */
@@ -559,6 +583,7 @@ export class ProprRunner {
   private readonly runsDir: string;
   private channel?: RunnerSideChannel;
   private welcomed = false;
+  private login?: LoginChannel;
   /** The channel whose backed-up buffer has every forward paused until it drains. */
   private forwardsPausedFor?: RunnerSideChannel;
   private pendingReaped: RunnerReapedRun[] = [];
@@ -818,32 +843,58 @@ export class ProprRunner {
    * {@link RunnerRefusedError} when the instance refuses the runner.
    */
   connect(channel: RunnerSideChannel): Promise<void> {
+    return this.connectScoped(channel);
+  }
+
+  /** One independent connection for private login runs, without replacing an active login owner or worker. */
+  connectLogin(channel: RunnerSideChannel): Promise<void> {
+    if (channel.closed) return Promise.reject(new Error("Login channel closed before the runner connected"));
+    if (this.backend.createProcess || (this.login && !this.login.channel.closed)) {
+      channel.close("The runner already has a login connection or is a single-run ephemeral runner");
+      return Promise.reject(new Error("Runner is busy with another login connection; try again once it completes"));
+    }
+    const login = { channel, welcomed: false, runs: new Set<string>() };
+    this.login = login;
+    return this.connectScoped(channel, login);
+  }
+
+  private connectScoped(channel: RunnerSideChannel, login?: LoginChannel): Promise<void> {
     // A closed channel never delivers a close notification again: the handshake would never settle.
     if (channel.closed) return Promise.reject(new Error("Channel closed before the runner connected"));
-    if (this.channel && !this.channel.closed) this.channel.close("replaced by a new connection");
-    this.channel = channel;
-    this.welcomed = false;
-    const reported = [...this.pendingReaped];
+    const scoped = (runId: string) => isIsolatedRunnerLogin(runId) === !!login;
+    const owner = () => login ? this.login === login : this.channel === channel;
+    if (!login) {
+      if (this.channel && !this.channel.closed) this.channel.close("replaced by a new connection");
+      this.channel = channel;
+      this.welcomed = false;
+    }
+    const reported = this.pendingReaped.filter(report => scoped(report.runId));
     return new Promise((resolve, reject) => {
       let settled = false;
       channel.onMessage((message) => {
-        if (this.channel !== channel) return;
+        if (!owner() || channel.closed) return;
         if (message.type === "welcome") {
-          this.welcomed = true;
+          if (settled) return;
+          const resume = message.resume ?? {};
+          if (login) {
+            login.welcomed = true;
+            for (const id of this.runs.keys()) if (scoped(id) && Object.hasOwn(resume, id)) login.runs.add(id);
+          } else this.welcomed = true;
           this.clearReported(reported);
-          this.resume(message.resume ?? {});
-          if (!settled) { settled = true; resolve(); }
+          this.resume(resume, login);
+          settled = true;
+          resolve();
           return;
         }
         if (message.type === "refused") {
-          channel.close("refused");
           if (!settled) { settled = true; reject(new RunnerRefusedError(message.message)); }
+          channel.close("refused");
           return;
         }
-        this.handle(message, channel);
+        if (settled) this.handle(message, channel, login);
       });
       channel.onClose((reason) => {
-        if (this.channel === channel) this.disconnected();
+        if (owner()) this.disconnected(login);
         if (!settled) { settled = true; reject(new Error(`Channel closed before the instance welcomed the runner: ${reason}`)); }
       });
       channel.send({
@@ -853,7 +904,7 @@ export class ProprRunner {
         protocolVersion: RUNNER_PROTOCOL_VERSION,
         runnerId: this.options.runnerId,
         ...(this.options.instanceHash ? { instanceHash: this.options.instanceHash } : {}),
-        runs: [...this.runs.values()].map(run => this.runState(run)),
+        runs: [...this.runs.values()].filter(run => scoped(run.runId)).map(run => this.runState(run)),
         reaped: reported,
       });
     });
@@ -895,6 +946,7 @@ export class ProprRunner {
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     const closing: Promise<void>[] = [];
     this.channel?.close("runner shutting down");
+    this.login?.channel.close("runner shutting down");
     for (const run of this.runs.values()) {
       run.ending = true;
       this.stopSampler(run);
@@ -917,15 +969,25 @@ export class ProprRunner {
     return Boolean(this.channel && !this.channel.closed && this.welcomed);
   }
 
+  private runChannel(runId: string): RunnerSideChannel | undefined {
+    if (!isIsolatedRunnerLogin(runId)) return this.connected() ? this.channel : undefined;
+    const login = this.login;
+    return login?.welcomed && !login.channel.closed && login.runs.has(runId) ? login.channel : undefined;
+  }
+
   private send(message: RunnerToInstanceMessage): void {
     if (this.connected()) this.channel!.send(message);
   }
 
-  private disconnected(): void {
-    this.welcomed = false;
-    this.forwardsPausedFor = undefined;
+  private disconnected(login?: LoginChannel): void {
+    if (login) this.login = undefined;
+    else {
+      this.welcomed = false;
+      this.forwardsPausedFor = undefined;
+    }
     const graceUntil = this.now() + (this.options.graceMs ?? DEFAULT_RUNNER_GRACE_MS);
     for (const run of this.runs.values()) {
+      if (isIsolatedRunnerLogin(run.runId) !== !!login || (login && !login.runs.has(run.runId))) continue;
       for (const forward of run.forwards.values()) forward.close();
       run.forwards.clear();
       if (run.leaseExpiresAt < graceUntil) {
@@ -935,8 +997,9 @@ export class ProprRunner {
     }
   }
 
-  private resume(offsets: Record<string, number>): void {
+  private resume(offsets: Record<string, number>, login?: LoginChannel): void {
     for (const run of this.runs.values()) {
+      if (isIsolatedRunnerLogin(run.runId) !== !!login || (login && !login.runs.has(run.runId))) continue;
       const held = offsets[run.runId];
       if (typeof held === "number" && held > run.spool.ackedOffset) run.spool.ack(held);
       run.sentOffset = run.spool.ackedOffset;
@@ -944,8 +1007,10 @@ export class ProprRunner {
     }
   }
 
-  private handle(message: InstanceToRunnerMessage, channel: RunnerSideChannel): void {
+  private handle(message: InstanceToRunnerMessage, channel: RunnerSideChannel, login?: LoginChannel): void {
+    const scoped = (runId: string) => isIsolatedRunnerLogin(runId) === !!login;
     if (message.type === "ack") {
+      if (!scoped(message.runId) || (login && !login.runs.has(message.runId))) return;
       const run = this.runs.get(message.runId);
       if (!run) return;
       run.spool.ack(Math.min(message.offset, run.sentOffset));
@@ -953,22 +1018,44 @@ export class ProprRunner {
       return;
     }
     if (message.type === "forward") {
-      this.forwardFromInstance(message);
+      if (!login) this.forwardFromInstance(message);
       return;
     }
     if (message.type === "reaped-ack") {
-      this.acknowledgeReaped(message.runId, message.reapedAt);
+      if (scoped(message.runId)) this.acknowledgeReaped(message.runId, message.reapedAt);
       return;
     }
     if (message.type === "request") {
       const { id, request } = message;
-      // A response belongs to the connection that asked: request ids restart with every connection,
-      // so a response finishing after a reconnect must never reach the replacement.
-      // Operations that fail synchronously (an unknown run's lease) still answer with an error response.
-      new Promise<unknown>((resolve) => resolve(this.dispatch(request))).then(
+      // A response belongs to the connection that asked, even if finishing after a reconnect.
+      new Promise<unknown>((resolve) => {
+        if ("runId" in request && !scoped(request.runId)) throw new Error("Run belongs to a different runner channel");
+        if (login) {
+          switch (request.op) {
+          case "capabilities": break;
+          case "start":
+            if (!isLoginStart(request) || (this.runs.has(request.runId) && !login.runs.has(request.runId))) throw new Error("Login channel requires a private interactive login spec");
+            login.runs.add(request.runId);
+            break;
+          case "remove":
+            // A cleanup retry can confirm absence of its run after reconnecting.
+            if (!this.runs.has(request.runId)) break;
+            if (!login.runs.has(request.runId)) throw new Error("Login connection does not hold this run");
+            break;
+          case "renew-lease": case "write-stdin": case "stop": case "collect":
+            if (!login.runs.has(request.runId) || (request.op === "collect" && !isLoginCollect(request))) throw new Error("Login connection does not hold this run or file");
+            break;
+          default: throw new Error("Operation not available on the login channel");
+          }
+        }
+        resolve(this.dispatch(request));
+      }).then(
         (result) => { if (!channel.closed) channel.send({ type: "response", id, ok: true, result }); },
         (error: unknown) => { if (!channel.closed) channel.send({ type: "response", id, ok: false, error: errorMessage(error) }); },
-      );
+      ).finally(() => {
+        // Failed starts and completed removals cannot accumulate channel ownership entries.
+        if (login && (request.op === "start" || request.op === "remove") && !this.runs.has(request.runId)) login.runs.delete(request.runId);
+      }).catch(() => undefined);
     }
   }
 
@@ -1407,7 +1494,8 @@ export class ProprRunner {
 
   /** Sends spooled events while the unacknowledged window has room. */
   private pump(run: ActiveRun): void {
-    if (!this.connected()) return;
+    const channel = this.runChannel(run.runId);
+    if (!channel) return;
     const window = this.options.sendWindowBytes ?? DEFAULT_RUNNER_SEND_WINDOW_BYTES;
     while (this.active(run)) {
       run.sentOffset = Math.max(run.sentOffset, run.spool.ackedOffset);
@@ -1416,7 +1504,7 @@ export class ProprRunner {
       const records = run.spool.readFrom(run.sentOffset, room);
       if (records.length === 0) return;
       for (const record of records) {
-        this.channel!.send({ type: "event", runId: run.runId, offset: record.offset, end: record.end, event: record.event });
+        channel.send({ type: "event", runId: run.runId, offset: record.offset, end: record.end, event: record.event });
         run.sentOffset = record.end;
       }
     }
@@ -1559,7 +1647,7 @@ export class ProprRunner {
     }
     // Removal is final: the event is not spooled, since the spool goes with the run.
     const end = run.spool.endOffset;
-    this.send({ type: "event", runId, offset: end, end, event: { kind: "lifecycle", state: "removed", exitCode: run.exitCode } });
+    this.runChannel(runId)?.send({ type: "event", runId, offset: end, end, event: { kind: "lifecycle", state: "removed", exitCode: run.exitCode } });
     this.discard(run);
     if (owed) this.dropReapObligation(run.container);
     return { removed: true };
@@ -1926,7 +2014,8 @@ export class ProprRunner {
   private recordReaped(report: RunnerReapedRun): void {
     this.pendingReaped.push(report);
     this.savePendingReaped();
-    this.send({ type: "run-reaped", report });
+    this.runChannel(report.runId)?.send({ type: "run-reaped", report });
+    this.login?.runs.delete(report.runId);
   }
 
   private acknowledgeReaped(runId: string, reapedAt: number): void {

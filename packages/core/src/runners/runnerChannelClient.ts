@@ -7,11 +7,13 @@ import {
     runnerChannelSignaturePayload,
     runnerInternalChannelPath,
     runnerInternalProbePath,
+    runnerInternalLoginPath,
+    type RunnerChannelKind,
     trimTrailingSlashes,
     type InstanceSideChannel,
     type RunnerImageProbe,
 } from '@propr/shared';
-import { getProcessRunnerSessionHub, RunnerNotConnectedError, RunnerProbeUnsupportedError, type RunnerSessionHub } from './runnerSessionHub.js';
+import { getProcessRunnerSessionHub, RunnerNotConnectedError, RunnerProbeUnsupportedError, RunnerLoginChannelUnsupportedError, type RunnerSessionHub } from './runnerSessionHub.js';
 import type { RunnerSessionDirectory } from './runnerSessionDirectory.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
 
@@ -78,8 +80,9 @@ function webSocketUrl(base: string, path: string): string {
 
 /** HTTP status the API refuses a probe channel upgrade with when the runner offers none. */
 export const RUNNER_PROBE_UNSUPPORTED_STATUS = 501;
+export const RUNNER_LOGIN_UNSUPPORTED_STATUS = 501;
 
-async function openKind(runnerId: string, kind: 'channel' | 'probe', options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
+async function openKind(runnerId: string, kind: RunnerChannelKind, options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
     const hub = options.hub ?? getProcessRunnerSessionHub();
     if (hub?.hasSession(runnerId)) return createInstanceStreamChannel(await hub.openStream(runnerId, kind));
     const record = await options.directory.lookup(runnerId);
@@ -87,7 +90,7 @@ async function openKind(runnerId: string, kind: 'channel' | 'probe', options: Op
     const environment = options.environment ?? process.env;
     const timestamp = (options.now ?? Date.now)();
     const base = record.url || internalApiUrl(environment);
-    const path = kind === 'probe' ? runnerInternalProbePath(runnerId) : runnerInternalChannelPath(runnerId);
+    const path = kind === 'probe' ? runnerInternalProbePath(runnerId) : kind === 'login' ? runnerInternalLoginPath(runnerId) : runnerInternalChannelPath(runnerId);
     const socket = new WebSocket(webSocketUrl(base, path), {
         headers: {
             [RUNNER_CHANNEL_TIMESTAMP_HEADER]: String(timestamp),
@@ -102,6 +105,7 @@ async function openKind(runnerId: string, kind: 'channel' | 'probe', options: Op
             socket.terminate();
             if (response.statusCode === 404 || response.statusCode === 409) reject(new RunnerNotConnectedError(runnerId));
             else if (kind === 'probe' && response.statusCode === RUNNER_PROBE_UNSUPPORTED_STATUS) reject(new RunnerProbeUnsupportedError(runnerId));
+            else if (kind === 'login' && response.statusCode === RUNNER_LOGIN_UNSUPPORTED_STATUS) reject(new RunnerLoginChannelUnsupportedError(runnerId));
             else reject(new Error(`The API refused the runner channel (HTTP ${response.statusCode})`));
         });
         socket.once('error', reject);
@@ -116,6 +120,11 @@ async function openKind(runnerId: string, kind: 'channel' | 'probe', options: Op
  */
 export function openRunnerChannel(runnerId: string, options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
     return openKind(runnerId, 'channel', options);
+}
+
+/** Opens only the dedicated interactive login channel; never falls back to the worker channel. */
+export function openRunnerLoginChannel(runnerId: string, options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
+    return openKind(runnerId, 'login', options);
 }
 
 /** How a probe through the probe channel ended: the runner's outcome, or its refusal of the image. */

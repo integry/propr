@@ -163,7 +163,7 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
             request.signal.throwIfAborted();
             const runtime = this.deps.machineRuntime(machineRunner, this.runner, this.provider) as Partial<Pick<RemoteRunnerRuntime, 'startLogin'>>;
             if (typeof runtime.startLogin !== 'function') throw new Error(`The machine of runner ${this.runner.id} cannot run a login`);
-            return await runtime.startLogin(request, { ...options, location: `runner ${this.runner.id} (machine runner ${machineRunner})`, onClosing: stopRenewing, onClose: release });
+            return await runtime.startLogin(request, { ...options, exclusiveMachine: acquired.machine.mode === 'ephemeral', location: `runner ${this.runner.id} (machine runner ${machineRunner})`, onClosing: stopRenewing, onClose: release });
         } catch (error) {
             stopRenewing();
             // The outstanding removal knows how to release the claim once the run is gone.

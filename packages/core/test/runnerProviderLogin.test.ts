@@ -6,10 +6,12 @@ import { RemoteLoginCleanupError, type RemoteLoginProcess, type RemoteLoginReque
 
 const RUNNER = { id: 'flym2', kind: PLUGIN_PROVIDER_AGENT_RUNTIME, enabled: true, settings: {} } as unknown as AgentRunnerDefinition;
 
-function harness(startLogin: (request: RemoteLoginRequest, options: { image?: string; location?: string; onClose?: () => Promise<void> }) => Promise<RemoteLoginProcess>, failRelease = false) {
+type LoginOptions = { image?: string; location?: string; onClose?: () => Promise<void>; exclusiveMachine?: boolean };
+
+function harness(startLogin: (request: RemoteLoginRequest, options: LoginOptions) => Promise<RemoteLoginProcess>, failRelease = false, mode: 'host' | 'ephemeral' = 'host') {
     const calls: string[] = [];
     const controller = {
-        acquire: async (runner: string) => { calls.push(`acquire ${runner}`); return { machine: { runnerId: 'pm-1' }, claimId: 'claim-1', waitedMs: 91_000 }; },
+        acquire: async (runner: string) => { calls.push(`acquire ${runner}`); return { machine: { runnerId: 'pm-1', mode }, claimId: 'claim-1', waitedMs: 91_000 }; },
         renew: async () => { calls.push('renew'); },
         release: async (claim: string) => { calls.push(`release ${claim}`); if (failRelease) { failRelease = false; throw new Error('Retry'); } },
     };
@@ -24,7 +26,7 @@ function harness(startLogin: (request: RemoteLoginRequest, options: { image?: st
 const request = (): RemoteLoginRequest => ({ agentType: 'codex', command: ['codex', 'login', '--device-auth'], directories: ['/home/node/.codex'], signal: new AbortController().signal });
 
 test('a login on a provider-backed runner claims a machine, runs on its runner and releases the claim when it closes', async () => {
-    let options: { image?: string; location?: string; onClose?: () => Promise<void> } | undefined;
+    let options: LoginOptions | undefined;
     const process = { location: 'x', close: async () => { await options?.onClose?.(); } } as unknown as RemoteLoginProcess;
     const { runtime, calls } = harness(async (_request, given) => { options = given; return process; });
     const progress: string[] = [];
@@ -32,6 +34,7 @@ test('a login on a provider-backed runner claims a machine, runs on its runner a
     assert.equal(login, process);
     assert.deepEqual(calls, ['acquire flym2', 'runtime pm-1']);
     assert.equal(options?.image, 'propr/agent:x');
+    assert.equal(options?.exclusiveMachine, false, 'shared machines may already host worker runs');
     assert.equal(options?.location, 'runner flym2 (machine runner pm-1)');
     assert.ok(progress[0].startsWith('Starting a machine on runner flym2'));
     assert.match(progress[1], /Machine ready after 91 s \(runner pm-1\)/);
@@ -74,4 +77,13 @@ test('recovery confirms a provider run gone only when every machine that may hol
     answers['pm-old'] = async () => {};
     await both.admission!.removeExecution('run-1');
     await new ProviderRunnerRuntime(RUNNER, machines([])).admission!.removeExecution('run-1');
+});
+
+test('an exclusive one-run provider machine may use its own primary connection', async () => {
+    let options: LoginOptions | undefined;
+    const process = { location: 'x', close: async () => { await options?.onClose?.(); } } as unknown as RemoteLoginProcess;
+    const { runtime } = harness(async (_request, given) => { options = given; return process; }, false, 'ephemeral');
+    const login = await runtime.startLogin(request());
+    assert.equal(options?.exclusiveMachine, true);
+    await login.close();
 });

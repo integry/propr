@@ -31,7 +31,9 @@ export const RUNNER_CONNECT_PATH = '/api/runners/connect';
 /** WebSocket subprotocol of the runner session: SSH bytes in binary frames. */
 export const RUNNER_SESSION_SUBPROTOCOL = 'propr-runner-ssh.v1';
 
-/** Prefix of the internal endpoint a worker opens a protocol connection to a runner through. */
+export type RunnerChannelKind = 'channel' | 'probe' | 'login';
+
+/** Prefix shared by the internal endpoints that reach the runner's session. */
 export const RUNNER_INTERNAL_CHANNEL_PATH_PREFIX = '/api/internal/runners/';
 
 /** Internal channel path for a runner id. */
@@ -44,13 +46,17 @@ export function runnerInternalProbePath(runnerId: string): string {
     return `${RUNNER_INTERNAL_CHANNEL_PATH_PREFIX}${encodeURIComponent(runnerId)}/probe`;
 }
 
+export function runnerInternalLoginPath(runnerId: string): string {
+    return `${RUNNER_INTERNAL_CHANNEL_PATH_PREFIX}${encodeURIComponent(runnerId)}/login`;
+}
+
 /** The runner id and channel kind of an internal channel or probe path, or null when the path is neither. */
-export function parseRunnerInternalPath(path: string): { runnerId: string; kind: 'channel' | 'probe' } | null {
+export function parseRunnerInternalPath(path: string): { runnerId: string; kind: RunnerChannelKind } | null {
     if (!path.startsWith(RUNNER_INTERNAL_CHANNEL_PATH_PREFIX)) return null;
-    const match = /^([^/]+)\/(channel|probe)$/.exec(path.slice(RUNNER_INTERNAL_CHANNEL_PATH_PREFIX.length));
+    const match = /^([^/]+)\/(channel|probe|login)$/.exec(path.slice(RUNNER_INTERNAL_CHANNEL_PATH_PREFIX.length));
     if (!match) return null;
     try {
-        return { runnerId: decodeURIComponent(match[1]), kind: match[2] as 'channel' | 'probe' };
+        return { runnerId: decodeURIComponent(match[1]), kind: match[2] as RunnerChannelKind };
     } catch {
         return null;
     }
@@ -89,6 +95,10 @@ export const RUNNER_SESSION_FORWARD_PORT = 1;
  * when the worker would reject its v1 hello. The worker's own forward stays stable.
  */
 export const RUNNER_SESSION_PROBE_PORT = RUNNER_SESSION_FORWARD_PORT + RUNNER_PROTOCOL_VERSION;
+/** Dedicated virtual forward; advertises isolated login support without using the primary channel. */
+export const RUNNER_SESSION_LOGIN_PORT = 100 + RUNNER_PROTOCOL_VERSION;
+export const ISOLATED_RUNNER_LOGIN_PREFIX = 'isolated-login-';
+export const isIsolatedRunnerLogin = (runId: string): boolean => /^isolated-login-[0-9a-f]{20}$/.test(runId);
 
 /** How often each side of a session sends a keepalive when the session is otherwise quiet. */
 export const DEFAULT_RUNNER_KEEPALIVE_INTERVAL_MS = 15_000;

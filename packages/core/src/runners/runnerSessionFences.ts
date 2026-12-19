@@ -21,6 +21,14 @@ export class RunnerProbeUnsupportedError extends Error {
     }
 }
 
+/** An enrolled runner that predates the dedicated login transport must be updated, never opened on the worker channel. */
+export class RunnerLoginChannelUnsupportedError extends Error {
+    readonly name = 'RunnerLoginChannelUnsupportedError';
+    constructor(runnerId: string) {
+        super(`Runner ${runnerId} does not offer isolated interactive login. Update and restart its ProPR CLI, or use "Paste a key or token" instead.`);
+    }
+}
+
 /** Deadlines kept per runner (the watch over live sessions). */
 export interface RunnerFenceSchedule {
     schedule(runnerId: string, dueAt: number): Promise<void>;
