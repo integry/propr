@@ -284,9 +284,9 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
 
   useEffect(() => {
     if (normalizedQuery || pendingFocus.current?.section.category !== activeCategory) return;
-    const { target } = pendingFocus.current;
+    const match = pendingFocus.current;
     pendingFocus.current = null;
-    if (panelsRef.current?.contains(target)) focusSettingsMatch(target);
+    if (panelsRef.current?.contains(match.target)) focusSettingsMatch(match);
   }, [normalizedQuery, activeCategory]);
 
   // Phones search from the category list, so clearing a search returns there

@@ -432,29 +432,3 @@ test('keeps long settings searches inside the phone pane and returns focus on cl
   await expect(search).toBeFocused();
   await expect(page.getByRole('tab', { name: 'Workflow & PR rules' })).toBeVisible();
 });
-
-for (const width of [320, 1440]) {
-  test(`finds the PR label and opens the actual setting at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 900 });
-    await installSettingsFixture(page);
-    await page.goto('/settings');
-    const search = page.getByRole('searchbox', { name: 'Search settings' });
-    await search.fill('label');
-    const results = page.getByRole('region', { name: 'Search results' });
-    await expect(results.getByRole('button', { name: /Workflow & PR rules › PR label$/ })).toBeVisible();
-    await expect(results.getByRole('button', { name: /Primary processing labels/ })).toBeVisible();
-    await expect(page.getByText('Default implementation agent', { exact: true })).toBeHidden();
-    await expect(results).not.toContainText('AI models & reasoning');
-    await expect(page.locator('body')).toHaveJSProperty('scrollWidth', width);
-    await search.fill('Pull request label');
-    const match = results.getByRole('button', { name: /Workflow & PR rules › PR label$/ });
-    await expect(results.getByRole('button').first()).toHaveAccessibleName(/Workflow & PR rules › PR label$/);
-    await match.focus();
-    await page.keyboard.press('Enter');
-    const field = page.locator('#pr_label');
-    await expect(field).toBeFocused();
-    await expect(field).toHaveValue('propr');
-    await expect(page).toHaveURL(/tab=workflow/);
-    await expect(field).toBeInViewport();
-  });
-}

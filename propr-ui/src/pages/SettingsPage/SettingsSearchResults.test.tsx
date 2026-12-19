@@ -28,7 +28,7 @@ test('ranks the exact field above helper-copy matches, focuses it on open and re
     'Workflow & PR rules › PR rules › PR label', 'AI models & reasoning › Review › Summary',
   ]);
   fireEvent.click(results[0]);
-  expect(screen.getByLabelText('PR label')).toHaveFocus();
+  expect(screen.getByRole('group', { name: 'Setting: PR label' })).toHaveFocus();
   expect(screen.getByLabelText('PR label')).toHaveValue('configured');
   fireEvent.click(screen.getByRole('tab', { name: 'AI models & reasoning' }));
   expect(screen.getByLabelText('Summary')).toHaveValue('my draft');

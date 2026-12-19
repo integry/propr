@@ -68,12 +68,17 @@ export function findSettingsMatches(panels: HTMLElement, sections: SettingsNavig
   return found.sort((a, b) => b.score - a.score);
 }
 
-/** Reading a result must never activate a checkbox, submit a form, or bypass a disabled fieldset. */
-export function focusSettingsMatch(target: HTMLElement) {
-  const controls = [...target.querySelectorAll<HTMLElement>('input:not([type="hidden"]), select, textarea')]
-    .filter(field => !field.matches(':disabled') && !field.closest('[hidden], [aria-hidden="true"], details:not([open])'));
-  const focus = controls.length === 1 ? controls[0] : target;
-  if (focus === target) focus.tabIndex = -1;
-  focus.focus({ preventScroll: true });
+/**
+ * Focus the non-editable setting wrapper. Many inputs persist on blur, even if
+ * unchanged. Navigating away from a search result must not write configuration.
+ * The next Tab enters the field through its ordinary interaction path.
+ */
+export function focusSettingsMatch({ target, title }: SettingsMatch) {
+  target.tabIndex = -1;
+  if (!target.hasAttribute('aria-labelledby')) {
+    target.setAttribute('role', 'group');
+    target.setAttribute('aria-label', `Setting: ${title}`);
+  }
+  target.focus({ preventScroll: true });
   target.scrollIntoView?.({ block: 'center' });
 }
