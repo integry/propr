@@ -11,15 +11,15 @@ provider mark unless its proposed use is covered by the provider's rules.
 - **Sentry**: [official Sentry glyph](https://github.com/getsentry/skills/blob/c6bfe453920f579a497019f3b03e8adbf182c32d/skills/presentation-creator/references/sentry-glyph.svg), distributed with Sentry’s [Apache-2.0 licensed source](https://github.com/getsentry/skills/blob/c6bfe453920f579a497019f3b03e8adbf182c32d/LICENSE). ProPR converted the supplied SVG to PNG; the glyph, clear space and color are unchanged. The [license copy](../../../../public/third-party/sentry-glyph-LICENSE.txt) ships in the built UI. Sentry also offers this compact mark in its [public logo generator](https://sentry.io/branding/); the mark identifies Sentry as the service sending error events, not as the publisher of this plugin.
 - **Vercel**: [official black symbol](https://vercel.com/geist/brands/assets/vercel-symbol-black.svg), rasterized without altering its silhouette or proportions. The [brand guidelines](https://vercel.com/geist/brands#usage) describe using the compact symbol among other product marks and identifying Vercel products and services. The catalog and detail use it to identify the Vercel platform for PR previews, not the plugin publisher. Both display the required attribution.
 
-## When not to use a leading logo
+- **Notion**: the original `made-for-notion-white.png` in the [official “Made for/with Notion badge” download](https://notion.notion.site/Notion-s-brand-usage-guidelines-How-to-use-Notion-s-brand-in-your-marketing-30a5510bc5644475a28844e427008bee#b70348ead5da4f26a269b66914ca36be), stored as `notion-made-for.png` without modification. The full badge sits below the integration summary, once per layout; no cube is extracted for a leading icon. Both surfaces display Notion’s [required attribution](https://notion.notion.site/Notion-Trademark-Usage-Guidelines-9826313c686a4f6e9d8a48347162714b).
+- **Slack**: the [first-party full-color compact octothorpe](https://a.slack-edge.com/80588/marketing/img/icons/icon_slack_hash_colored.png), stored as the original PNG and displayed at 20px on white, per the [small-symbol guidance](https://a.slack-edge.com/be7f1/marketing/img/media-kit/Slack-Brand-Guidelines.pdf#page=20). Uses the [international attribution](https://slack.com/terms-of-service/slack-brand).
+- **Microsoft Teams**: the current [`Teams-Icon-FY26`](https://cdn-dynmedia-1.microsoft.com/is/content/microsoftcorp/Teams-Icon-FY26), used on [Microsoft’s Teams page](https://www.microsoft.com/en-us/microsoft-teams/group-chat-software), rasterized from the original viewBox and colors including the source clear space. Includes the [Microsoft trademark notice](https://www.microsoft.com/en-us/legal/intellectualproperty/trademarks).
+- **Cloudflare**: the original, standalone two-color logomark from [Cloudflare’s Kumo source at `7026ae8`](https://github.com/cloudflare/kumo/blob/7026ae8fa4899a21b4f81b928652122b43abb3f0/packages/kumo/src/components/cloudflare-logo/cloudflare-logo.tsx), rasterized with both paths, brand colors and original viewBox intact. The [MIT license copy](../../../../public/third-party/cloudflare-kumo-LICENSE.txt) ships in the built UI. The UI follows the [Cloudflare trademark marking and attribution guidance](https://www.cloudflare.com/trademark/), not the separate protected-site badge guidance.
 
-A public brand download does not necessarily cover redistribution in a plugin directory. Use a neutral placeholder unless the specific use is covered; do not hotlink a favicon or substitute third-party artwork.
+The ProPR maintainer confirmed permission to use the Slack, Microsoft Teams, and
+Cloudflare marks in this catalog. Asset source and trademark use are separate;
+a public download or code license alone does not establish that permission.
+Keep the marks scoped to identifying their respective third-party services.
 
-| Provider | Why the leading tile stays neutral |
-| --- | --- |
-| [Slack](https://slack.com/terms-of-service/slack-brand) | Its public terms limit logo use and redistribution; an integration name or an OAuth button is not approval for a distributed catalog mark. |
-| [Microsoft Teams](https://www.microsoft.com/en-us/legal/intellectualproperty/trademarks) | Product icons require authorization. This tile opens ProPR configuration, not the Teams app. |
-| [Notion](https://notion.notion.site/Notion-s-brand-usage-guidelines-How-to-use-Notion-s-brand-in-your-marketing-30a5510bc5644475a28844e427008bee) | The integration badge is a secondary, intact lockup, not permission to extract its cube for a square icon. |
-| [Cloudflare](https://www.cloudflare.com/trademark/) | Logo use requires written permission; a protected-site web badge serves a different purpose. |
-
-Outbound Webhooks is not an external brand and uses a webhook glyph. Category glyphs stay next to their labels, independent of provider identity.
+Outbound Webhooks is not an external brand and uses a webhook glyph. Category
+glyphs stay next to their labels, independent of provider identity.

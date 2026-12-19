@@ -10,7 +10,7 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginCategory, PluginMark, PluginStateBadge, VercelAttribution } from './PluginBits';
+import { ExternalLink, PluginBrandAttributions, PluginCategory, NotionIntegrationBadge, PluginMark, PluginProviderName, PluginStateBadge } from './PluginBits';
 import { PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
@@ -31,7 +31,7 @@ function PluginDetailHeader({ view, health }: { view: PluginView; health?: Plugi
       <PluginMark id={view.id} />
       <div className="min-w-0 space-y-1">
         <PageHeading className="flex flex-wrap items-center gap-2">
-          <span className="[overflow-wrap:anywhere]">{manifest?.name ?? view.id}</span>
+          <span className="[overflow-wrap:anywhere]"><PluginProviderName id={view.id} name={manifest?.name ?? view.id} /></span>
           <PluginStateBadge view={view} />
           {view.installation && <PluginHealthBadge health={health} />}
         </PageHeading>
@@ -42,6 +42,7 @@ function PluginDetailHeader({ view, health }: { view: PluginView; health?: Plugi
           {homepage && <ExternalLink href={homepage}>{manifest && isOfficialPlugin(manifest.id) ? 'Setup guide' : 'Homepage'}</ExternalLink>}
         </p>
         {presentation?.note && <p className="text-sm text-slate-700 [overflow-wrap:anywhere]">{presentation.note}</p>}
+        {view.id === 'notion' && <div className="pt-1"><NotionIntegrationBadge /></div>}
         {!view.available && <p className="text-sm text-amber-800">This plugin is no longer in this ProPR version. It can only be disabled or uninstalled.</p>}
       </div>
     </header>
@@ -81,7 +82,7 @@ export function PluginDetail({ id }: { id: string }) {
       <PluginCommandSettings view={view} busy={detail.busy} onSetWrite={detail.setCommandWrite} onSetOwner={detail.setSharedOwner} />
       {view.installation && <PluginActivity activity={activity} retryEnabled={view.installation.enabled} />}
       {view.installation && <PluginUninstall key={`uninstall:${installationKey}`} view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />}
-      {view.id === 'vercel' && <VercelAttribution />}
+      <PluginBrandAttributions ids={[view.id]} />
     </div>
   );
 }
