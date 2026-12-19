@@ -16,11 +16,12 @@ interface GatedComment {
     user: { id: number; login: string };
 }
 
-export function polledProseIsTriggered(comment: GatedComment, hasProcessingLabel: boolean, policy: { correlationId: string; ignoreKeywords: string[]; triggerKeywords: string[] }): boolean {
+export function polledProseTrigger(comment: GatedComment, hasProcessingLabel: boolean, policy: { correlationId: string; ignoreKeywords: string[]; triggerKeywords: string[] }) {
     const { correlationId, ignoreKeywords, triggerKeywords } = policy;
-    if (filterCommentByAuthor(comment.user.login, correlationId).shouldFilter) return false;
-    if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) return false;
-    return hasProcessingLabel || checkCommentTrigger(comment.body ?? '', correlationId, triggerKeywords).isTriggered;
+    if (filterCommentByAuthor(comment.user.login, correlationId).shouldFilter) return;
+    if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) return;
+    const trigger = checkCommentTrigger(comment.body ?? '', correlationId, triggerKeywords);
+    return hasProcessingLabel || trigger.isTriggered ? trigger : undefined;
 }
 
 /**

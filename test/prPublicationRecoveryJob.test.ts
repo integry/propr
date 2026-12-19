@@ -1,5 +1,7 @@
 import * as admissionNesting from '../packages/core/src/agents/agentRunNesting.js';
 import assert from 'node:assert/strict';
+import { DelayedError } from 'bullmq';
+import type { AutomaticCiCooldownJob, CommentJobData } from '@propr/core';
 import { refineWorkflowPreviews, repositoryWorkflowPrompt } from '../packages/core/src/workflow/repositoryWorkflow.js';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -80,8 +82,14 @@ const log = { info() {}, warn() {}, error() {}, debug() {} };
 const noOp = async () => {};
 const completions: Array<{ taskId: string; metadata: any }> = [];
 const taskStates = new Map<string, string>();
+const ciFixture = {
+    primaryId: 'failed-ci-primary', fallbackId: 'stable-ci-fallback', commentId: 91, correlationId: 'ci-fixture-correlation',
+    claimed: 0, settled: 0, data: undefined as CommentJobData | undefined,
+};
 const stateManager = {
-    getTaskState: async (taskId: string) => taskStates.has(taskId) ? { state: taskStates.get(taskId) } : null, updateHistoryMetadata: noOp,
+    getTaskState: async (taskId: string) => taskId === ciFixture.primaryId && ciFixture.data ? {
+        taskId, state: 'failed', correlationId: ciFixture.correlationId, issueRef: { repoOwner: 'upstream', repoName: 'project', number: ciFixture.data.pullRequestNumber },
+    } : taskStates.has(taskId) ? { state: taskStates.get(taskId) } : null, updateHistoryMetadata: noOp,
     updateTaskState: async (taskId: string, state: string, metadata: any) => {
         if (state === 'completed' && failTaskCompletion) throw new Error('Task completion failed');
         if (taskStates.get(taskId) === 'failed' && !(state === 'processing' && metadata.isRetry === true)) return;
@@ -111,6 +119,18 @@ await mock.module('@propr/core', { namedExports: {
     retryConfigs: { githubApi: {} }, withRetry: async (fn: () => unknown) => fn(),
     runWithExecutionAbortSignal: async (_signal: unknown, fn: () => unknown) => fn(),
     TaskStates: { PROCESSING: 'processing', COMPLETED: 'completed', CLAUDE_EXECUTION: 'claude_execution', FAILED: 'failed', CANCELLED: 'cancelled' },
+    issueQueue: { getJob: async (id: string) => id === ciFixture.primaryId && ciFixture.data ? {
+        id, data: ciFixture.data, attemptsMade: 3, opts: { attempts: 3 }, getState: async () => 'failed',
+    } : undefined },
+    AutomaticCiCooldownSpool: class {
+        claim = async (_scope: unknown, _lease: unknown, approval?: { primaryState?: string }) => {
+            ciFixture.claimed++;
+            return approval?.primaryState === 'primary-unavailable' ? { status: 'claimed', fence: 1, version: 1 } : { status: 'primary-pending' };
+        };
+        seal = async () => ({ status: 'sealed' });
+        readHandoff = async () => ({ status: 'sealed', comments: [{ id: ciFixture.commentId, revision: 1, payload: 'synthetic accepted report' }] });
+        settleHandoff = async () => { ciFixture.settled++; return { status: 'released' }; };
+    },
     ensureGitRepository: async () => { calls.push({ operation: 'ensureGitRepository', args: [] }); }, createLogFiles: noOp, UsageLimitError: class extends Error {},
     recordLLMMetrics: noOp, loadPrimaryProcessingLabels: async () => ['propr'], sanitizeAgentReport,
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
@@ -171,6 +191,14 @@ await mock.module('@propr/core', { namedExports: {
     cleanupWorktree: async (_repo: string, worktree: string, _branch: string, options: { success?: boolean } = {}) => {
         calls.push({ operation: 'cleanup', args: { worktree, options } });
         await rm(worktree, { recursive: true, force: true });
+    },
+    pushPinnedFollowupHead: async (worktree: string, branchName: string, options: {
+        repoUrl: string; expectedRemoteHead: string; mergeHead: string; beforePush(): Promise<void>;
+    }) => {
+        await options.beforePush();
+        assert.equal(git(options.repoUrl, 'rev-parse', branchName), options.expectedRemoteHead);
+        git(worktree, 'push', options.repoUrl, `${options.mergeHead}:refs/heads/${branchName}`);
+        return { rebased: false, commitHash: options.mergeHead };
     },
     pushBranch: async (worktree: string, branchName: string, options: { repoUrl: string; authToken: string }) => {
         assert.equal(options.authToken, token);
@@ -296,6 +324,17 @@ const modules: Record<string, Record<string, unknown>> = {
             return { status: 'complete' };
         },
     },
+    prAutomaticCiEvidence: {
+        createAutomaticCiVerifier: () => ({ verifyOverlay: async (_scope: unknown, row: { id: number }) => {
+            assert.equal(row.id, ciFixture.commentId);
+            return { status: 'current', headSha: ciFixture.data?.automaticCiCooldown?.expectedHeadSha, comment: { id: row.id, author: 'fixture-propr[bot]', type: 'issue',
+                body: 'Independently accepted CI report', automaticCiOverlay: true, automaticCiExact: true } };
+        } }),
+        collectAutomaticCiInputs: async ({ ordinaryComments, activation }: { ordinaryComments: unknown[]; activation: { overlay: unknown[]; headSha: string } }) => {
+            assert.deepEqual(ordinaryComments, []);
+            return { comments: activation.overlay, headSha: activation.headSha };
+        },
+    },
     reviewFollowupRequests: { scopeDecisionsSectionForFix: () => '' },
     // Scope exclusions read the database; covered by test/reviewScopeExclusions.test.ts.
     reviewScopeExclusions: { scopeExclusionsSectionForFix: async () => '' },
@@ -374,6 +413,7 @@ beforeEach(async () => {
     heldLocks.clear(); losePushResponse = false; comparisonError = undefined; onPRCreated = undefined;
     completedCheckHeads = new Set([sourceSha]); deferredReviews = [];
     taskStates.clear(); pendingComments = []; restoredComments = []; skipValidation = false;
+    ciFixture.claimed = 0; ciFixture.settled = 0; ciFixture.data = undefined;
     await database('pr_continuations').delete();
     await database('tasks').delete();
     await database('tasks').insert({ task_id: 'task-1' });
@@ -541,6 +581,53 @@ test('completion recovery runs even when the instruction comments would now be f
     assert.equal((await run()).status, 'complete');
     assert.equal(taskStates.get('task-1'), 'completed');
     assert.equal(prompts.length, 1);
+});
+
+test('a failed primary’s empty CI fallback survives unrelated publication recovery and later handles the accepted overlay once', async () => {
+    failCompletion = true;
+    await assert.rejects(run(), /Completion comment failed/);
+    // Legacy publication checkpoints can survive without a matching handoff row.
+    await database('pr_followup_handoffs').delete();
+    const prior = (await findPRContinuation(ref))!;
+    assert.equal(JSON.parse(prior.publication_completion!).taskId, 'task-1');
+    assert.equal(prior.publication_bundle, null);
+    failCompletion = false;
+
+    const marker: Omit<AutomaticCiCooldownJob, 'role'> = {
+        generation: 'fixture-generation', primaryJobId: ciFixture.primaryId, fallbackJobId: ciFixture.fallbackId,
+        expectedHeadSha: git(repoPath('upstream'), 'rev-parse', prior.branch_name), route: { branchName: prior.branch_name, llm: 'model' },
+    };
+    assert.ok(prior.continuation_pr);
+    const queueData = { ...ref, pullRequestNumber: prior.continuation_pr, branchName: marker.route.branchName, llm: marker.route.llm, correlationId: ciFixture.correlationId };
+    ciFixture.data = { ...queueData, comments: [], automaticCiCooldown: { ...marker, role: 'primary' } };
+    let moves = 0;
+    const fallback = {
+        id: ciFixture.fallbackId, token: 'live-queue-token', updateData: noOp,
+        moveToDelayed: async (wake: number, token: string) => { assert.ok(wake > Date.now()); assert.equal(token, 'live-queue-token'); moves++; },
+        data: { ...queueData, comments: [], automaticCiCooldown: { ...marker, role: 'fallback' as const } },
+    };
+
+    await assert.rejects(processPullRequestCommentJob(fallback as never), DelayedError);
+    assert.equal(taskStates.get('task-1'), 'completed');
+    assert.equal(taskStates.get(ciFixture.fallbackId), undefined, 'an unrelated result must not close the empty fallback');
+    assert.equal((await findPRContinuation(ref))?.publication_completion, null);
+    assert.equal(heldLocks.size, 0);
+    assert.equal(moves, 1);
+    assert.equal(ciFixture.claimed, 0);
+    assert.equal(ciFixture.settled, 0);
+    assert.equal(prompts.length, 1, 'recovering the old task never relaunches its agent');
+
+    assert.equal((await processPullRequestCommentJob(fallback as never)).status, 'complete');
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[0], 'Original instructions');
+    assert.match(prompts[1], /Independently accepted CI report$/);
+    assert.doesNotMatch(prompts[1], /Original instructions/);
+    assert.equal(taskStates.get(ciFixture.fallbackId), 'completed');
+    assert.equal(ciFixture.claimed, 2, 'empty fallback must prove the original primary has exhausted the queue');
+    assert.equal(ciFixture.settled, 1);
+    assert.equal(moves, 1);
+    assert.equal(restoredComments.length, 0);
+    assert.equal(heldLocks.size, 0);
 });
 
 test('a force push that removes the captured baseline fails before execution and allows preparation retry', async () => {

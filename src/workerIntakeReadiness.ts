@@ -6,14 +6,38 @@ import {
     type AgentConfig, type AgentIntakeReadiness, type JobResult,
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
+import { deferAutomaticCiFallbackPreflight } from './jobs/prAutomaticCiBatch.js';
 import { probeDockerApi } from './workerDockerReadiness.js';
 import type { BeforeWithdrawal } from './workerFactory.js';
 
-type IntakeJob = Pick<Job, 'id' | 'name' | 'data' | 'token' | 'moveToDelayed'>;
+type IntakeJob = Pick<Job, 'id' | 'name' | 'data' | 'token' | 'moveToDelayed'> & Partial<Pick<Job, 'timestamp'>>;
+type CheckWithdrawn = (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<string | null>;
+
+async function checkIntakeIntent(job: IntakeJob, check: CheckWithdrawn, beforeWithdrawal?: BeforeWithdrawal): Promise<string | null> {
+    // Durable parents do their own intent read before trigger labels are projected.
+    if (job.name === DURABLE_ISSUE_JOB) return null;
+    try {
+        return await check(job, beforeWithdrawal);
+    } catch (error) {
+        if (job.name === 'processPullRequestComment' && job.data?.automaticCiCooldown) await deferAutomaticCiFallbackPreflight(job, error);
+        throw error;
+    }
+}
+
+async function readCommentWithdrawal(job: IntakeJob, redis: Pick<Redis, 'get'>): Promise<JobResult | null> {
+    if (job.name !== 'processPullRequestComment' || !job.id) return null;
+    const signal = await redis.get(`worker:abort:${job.id}`);
+    if (!signal) return null;
+    let abort: { reason?: unknown; commentId?: unknown } | null = null;
+    try { abort = JSON.parse(signal); } catch { /* Legacy abort signal. */ }
+    if (abort?.reason !== 'comment_deleted' && abort?.reason !== 'comment_edited') return null;
+    const { commentId } = abort;
+    const canIdentifySource = job.data?.automaticCiCooldown && typeof commentId === 'number' && Number.isSafeInteger(commentId) && commentId > 0;
+    return { status: 'cancelled', reason: abort.reason, ...(canIdentifySource ? { automaticCiWithdrawnCommentId: commentId } : {}) };
+}
 
 export function guardWorkerIntake(
-    isReady: () => boolean, redis: Pick<Redis, 'get'>,
-    preventWithdrawnJob: (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<string | null>,
+    isReady: () => boolean, redis: Pick<Redis, 'get'>, preventWithdrawnJob: CheckWithdrawn,
 ): (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<JobResult | null> {
     return async (job, beforeWithdrawal) => {
         // A finished implementation with a retained checkpoint has its own
@@ -25,27 +49,13 @@ export function guardWorkerIntake(
             throw new DelayedError();
         };
         if (requiresReadiness && !isReady()) return delay();
-
-        // Durable parents have not projected explicit trigger labels yet.
-        // They do their own read-only source check; the old withdrawal gate
-        // might mark a real task cancelled for that intentionally absent label.
-        const reason = job.name === DURABLE_ISSUE_JOB ? null : await preventWithdrawnJob(job, beforeWithdrawal);
+        const reason = await checkIntakeIntent(job, preventWithdrawnJob, beforeWithdrawal);
         if (reason === 'issue_already_processing') return { status: 'skipped', reason };
         if (reason) return { status: 'cancelled', reason };
 
-        // A webhook may have set the abort signal while we held the BullMQ
-        // lock and were checking PR intent. Check before starting the processor.
-        if (job.name === 'processPullRequestComment' && job.id) {
-            const signal = await redis.get(`worker:abort:${job.id}`);
-            if (signal) {
-                let abortReason: unknown;
-                try { abortReason = JSON.parse(signal)?.reason; } catch { /* Legacy abort signal. */ }
-                if (abortReason === 'comment_deleted' || abortReason === 'comment_edited') {
-                    return { status: 'cancelled', reason: abortReason };
-                }
-            }
-        }
-
+        // A webhook may have set the abort signal during the live intent read.
+        const withdrawn = await readCommentWithdrawal(job, redis);
+        if (withdrawn) return withdrawn;
         if (requiresReadiness && !isReady()) return delay();
         return null;
     };

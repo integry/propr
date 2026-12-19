@@ -1,3 +1,4 @@
+import type { AutomaticCiReport } from '../webhook/automaticCiFollowupEvidence.js';
 import type { ManualDotMergeRoute } from '../config/manualDotMergeRoute.js';
 // Task queue type definitions
 import type { Job } from 'bullmq';
@@ -186,7 +187,20 @@ export interface AutoResolveContext {
     triggerSource: 'pull_request' | 'push' | 'auto_merge' | 'comment' | 'sweep';
 }
 
+export type AutomaticCiCooldownJob = {
+    generation: string;
+    role: 'primary' | 'fallback';
+    primaryJobId: string;
+    fallbackJobId: string;
+    /** Exact authenticated PR head pinned by both registered queue jobs. */
+    expectedHeadSha?: string;
+    /** Original batch route; agent selection can update fields on the live job attempt. */
+    route: { branchName: string; llm?: string | null; reasoningLevel?: ReasoningLevel };
+};
+
 export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
+    /** Internal generation reference; automatic reports stay in a separate Redis ledger. */
+    automaticCiCooldown?: AutomaticCiCooldownJob;
     /** Verified goal parent from the triggering comment; scope alone grants no authority. */
     agentAdmissionParent?: string;
     /** Stable GitHub user ID when a verified triggering recipient is known. */
@@ -257,6 +271,12 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 }
 
 export interface UnprocessedComment {
+    /** Compact authenticated source evidence; not execution authority. */
+    automaticCiReport?: AutomaticCiReport;
+    /** A verified live batch revision which normal validation must not replace after an edit. */
+    automaticCiExact?: true;
+    /** Handoff receipt only. Never return this live overlay to the generic pending queue. */
+    automaticCiOverlay?: true;
     /** Trusted per-comment provenance. Explicit API submissions can quote or reproduce a CI report. */
     ciRequestOrigin?: 'automatic' | 'explicit_api';
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */

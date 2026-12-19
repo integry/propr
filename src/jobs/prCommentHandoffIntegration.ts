@@ -257,6 +257,8 @@ export interface PredecessorHandoffGateParams {
     pickedUpComments: UnprocessedComment[];
     /** The job's full captured comment set, filtered in place like `pickedUpComments`. */
     commentsToProcess?: UnprocessedComment[];
+    /** Same PR-lease cancellation evidence for inputs which are loaded after this gate. */
+    releasedCancelledClaims?: Set<number>;
     lockKey: string;
     lockToken: string;
     correlatedLogger: Logger;
@@ -372,6 +374,7 @@ export async function gatePredecessorHandoff(params: PredecessorHandoffGateParam
     if (!blocked) {
         if ('releasedCancelledClaimIds' in adoption) cancelledClaimIds.push(...adoption.releasedCancelledClaimIds);
         if (cancelledClaimIds.length === 0) return undefined;
+        if (params.releasedCancelledClaims) for (const id of cancelledClaimIds) params.releasedCancelledClaims.add(id);
         const skipped = dropReleasedCancelledClaims(params, cancelledClaimIds);
         if (skipped) await releaseLock();
         return skipped;

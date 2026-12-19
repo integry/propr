@@ -210,9 +210,11 @@ function failureReport(excerpt?: string) {
 // gate source so both intake paths are exercised against one fake GitHub.
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
 const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
+const { classifyAutomaticCiReport } = await import('../packages/core/src/webhook/automaticCiFollowupEvidence.js');
+const { parseSlashCommand } = await import('../packages/core/src/webhook/slashCommandParser.js');
 await mock.module('@propr/core', {
     namedExports: {
-        isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker,
+        classifyAutomaticCiReport, parseSlashCommand, isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker,
         skipAgentIntake,
         pollPublishedIssueUpdates: async () => undefined,
         processCommentEvent,
@@ -543,6 +545,27 @@ describe('processCommentEvent with the assignment gate', () => {
         const disposition = await processCommentEvent(prCommentEvent(body, { id: 999, login: BOT_LOGIN, type: 'Bot' }), 'issue_comment', 'ci-removed', createConfig());
         assert.deepEqual(disposition, { status: 'ignored', reason: 'missing_ci_pr_label' });
         assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
+    test('only an opted-in automatic webhook report reaches the cooldown collector; quoted human requests stay ordinary', async () => {
+        const collect = mock.fn(async () => true);
+        const intake = async (author: Parameters<typeof prCommentEvent>[1]) => {
+            const event = prCommentEvent(failureReport(), author);
+            event.comment.issue_url = `https://api.github.com/repos/${OWNER}/${REPO}/issues/${PR}`;
+            event.comment.updated_at = '2026-10-09T10:01:00Z';
+            return processCommentEvent(event, 'issue_comment', 'joint-ci', Object.assign(createConfig(), { collectAutomaticCiReport: collect }));
+        };
+        const bot = { id: 999, login: BOT_LOGIN, type: 'Bot' as const };
+        ownershipLabels = ['AI'];
+        assert.deepEqual(await intake(bot), { status: 'ignored', reason: 'missing_ci_pr_label' });
+        assert.equal(collect.mock.callCount(), 0);
+        ownershipLabels = ['AI', 'propr'];
+        assert.equal((await intake(bot)).status, 'accepted');
+        assert.equal(collect.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        assert.equal((await intake(ALICE)).status, 'accepted');
+        assert.equal(collect.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
     });
 
     test('an authorized explicit API request with an actual CI report retains independent provenance on its queued comment', async () => {
@@ -1337,6 +1360,31 @@ describe('pollForPullRequestComments with the assignment gate', () => {
                 assert.equal(mockLoggerInstance.info.mock.calls.some(call => call.arguments[1] === 'Follow-up comment refused by the assignment gate'), false);
             });
         }
+
+        test('polling checks the configured label before collecting; the ordinary fallback retains provenance but not control markers', async () => {
+            const created = '2026-10-09T10:00:00Z';
+            const fixture = { id: 15, body: ciFollowup, user: { ...BOT, type: 'Bot' }, created_at: created, updated_at: created,
+                issue_url: `https://api.github.com/repos/${OWNER}/${REPO}/issues/${PR}` };
+            const collect = mock.fn(async () => false);
+            const run = async () => {
+                const redisClient = createMockRedis();
+                redisClient._store.set(`pr-command-polling:since:${OWNER}/${REPO}`, '1');
+                await pollForPullRequestComments(pollingOctokit([fixture]), `${OWNER}/${REPO}`, 'poll', {
+                    redisClient: redisClient as never, resolveReceiptAuthor: async () => BOT_LOGIN, PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
+                    MODEL_LABEL_PATTERN: '^llm-(.+)$', collectAutomaticCiReport: collect,
+                });
+            };
+            ownershipLabels = ['AI'];
+            await run();
+            assert.equal(collect.mock.callCount(), 0);
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+            ownershipLabels = ['AI', 'propr'];
+            await run();
+            assert.equal(collect.mock.callCount(), 1);
+            const job = (mockQueueAdd.mock.calls[0].arguments as unknown[])[1] as { comments: Array<{ ciRequestOrigin?: string; body: string }> };
+            assert.equal(job.comments[0].ciRequestOrigin, 'automatic');
+            assert.doesNotMatch(job.comments[0].body, /<!-- propr:ci-failure-followup/);
+        });
 
         test('a whitelisted app CI report cannot be picked up by polling without the configured PR label', async () => {
             ownershipLabels = ['AI'];

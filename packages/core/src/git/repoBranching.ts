@@ -342,6 +342,29 @@ export async function pushPinnedMergeHead(
     if (head.trim() !== mergeHead || parents.length !== 2 || !parents.includes(expectedRemoteHead)) {
         throw new Error('Pinned merge publication would not fast-forward the expected branch.');
     }
+    return sendPinnedHead(git, ref, { expectedRemoteHead, mergeHead, repoUrl, authToken, remote, beforePush });
+}
+
+/** Publish a single follow-up commit only while its sole original parent is the remote head. */
+export async function pushPinnedFollowupHead(worktreePath: string, branchName: string, options: PinnedMergePushOptions): Promise<PushBranchResult> {
+    const { expectedRemoteHead, mergeHead } = options;
+    const commit = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+    if (!commit.test(expectedRemoteHead) || !commit.test(mergeHead) || mergeHead === expectedRemoteHead) {
+        throw new Error('Invalid pinned follow-up publication.');
+    }
+    const git = createHooklessGit(worktreePath);
+    const ref = `refs/heads/${branchName}`;
+    await git.raw(['check-ref-format', ref]);
+    const raw = await git.raw(['--no-replace-objects', 'cat-file', 'commit', mergeHead]);
+    const parents = raw.split('\n\n', 1)[0].split('\n').filter(line => line.startsWith('parent '));
+    if ((await git.revparse(['HEAD'])).trim() !== mergeHead || parents.length !== 1 || parents[0] !== `parent ${expectedRemoteHead}`) {
+        throw new Error('Pinned follow-up publication would not fast-forward the expected branch.');
+    }
+    return sendPinnedHead(git, ref, options);
+}
+
+async function sendPinnedHead(git: SimpleGit, ref: string, options: PinnedMergePushOptions): Promise<PushBranchResult> {
+    const { expectedRemoteHead, mergeHead, repoUrl, authToken, remote = 'origin', beforePush } = options;
     if (repoUrl && authToken) await setupAuthenticatedRemote(git, repoUrl, authToken);
     else await configureGitRemoteAuthentication(git, authToken, remote);
     // Caller authority and the remote lease protect different things; the

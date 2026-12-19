@@ -125,7 +125,7 @@ export type { BranchConfiguration } from './git/branchConfig.js';
 export { createHooklessGit, DISABLED_GIT_HOOKS_PATH } from './git/hooklessGit.js';
 export { AI_COMMIT_AUTHOR, InvalidCheckpointScopeError, commitChanges, isGeneratedRuntimePath } from './git/commitOperations.js';
 export type { CommitResult } from './git/commitOperations.js';
-export { configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, pushPinnedMergeHead } from './git/repoBranching.js';
+export { configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, pushPinnedMergeHead, pushPinnedFollowupHead } from './git/repoBranching.js';
 export { ensureRepoCloned, createWorktreeForIssue, getRepoUrl, fetchLatestChanges } from './git/repoManager.js';
 export type { WorktreeResult, WorktreeInfo, FetchLatestChangesOptions, FetchLatestChangesResult } from './git/repoManager.js';
 export { cleanupExistingBranch, clearMissingWorktreeRegistration, createWorktreeFromExistingBranch, releaseBranchFromSettledWorktree, releaseLostAttemptBranch, restartBranchFromRemoteHead, worktreeHoldingBranch } from './git/worktreeCreation.js';
@@ -179,6 +179,7 @@ export {
 export type {
     IssueJobData,
     AgentCapacityDeferralData,
+    AutomaticCiCooldownJob,
     CommentJobData,
     TaskImportJobData,
     SystemTaskJobData,
@@ -203,6 +204,8 @@ export { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevalua
 export { evaluateAutoMergeEligibilityWithReason, type AutoMergeEvaluationOutcome, type AutoMergeEligibility, type AutoMergeEligibilityReason, type AutoMergeEligibilityResult } from './webhook/autoMergeEvaluation.js';
 export * from './webhook/pullRequestReadiness.js';
 export { recoverCiFailureFollowups } from './webhook/ciFailureRecovery.js';
+export { AutomaticCiCooldownSpool } from './webhook/automaticCiCooldownSpool.js';
+export type { AutomaticCiAppendGuard, AutomaticCiSpoolScope, AutomaticCiSpoolLease, AutomaticCiSpoolComment } from './webhook/automaticCiCooldownSpool.js';
 export { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './webhook/pendingCommentDrain.js';
 export { loadDeferredUpToDateCandidates, settleDeferredUpToDateCandidate, type DeferredUpToDateCandidate } from './webhook/autoMergeUpToDateRetry.js';
 export * from './webhook/ciFailureFollowup.js';
@@ -969,3 +972,12 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
+export { classifyAutomaticCiReport, inspectAutomaticCiReport, readAutomaticCiOpenPRHead, rereadAutomaticCiReport, resolveAutomaticCiHead } from './webhook/automaticCiFollowupEvidence.js';
+export type { AutomaticCiEvidenceClient, AutomaticCiHeadProof, AutomaticCiReport, AutomaticCiScope } from './webhook/automaticCiFollowupEvidence.js';
+
+export { MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS } from './webhook/automaticCiCooldownPolicy.js';
+export { onlyAutomaticCiRetryComments, readAutomaticCiCooldownSchedule, verifyAutomaticCiFallbackWake, verifyAutomaticCiCooldownWake } from './queue/automaticCiCooldownWake.js';
+export { getSystemBotUsernames } from './webhook/followupAssignmentGate.js';
+export { automaticCiCooldownReceiptKey, createAutomaticCiCooldownIngress, publishAutomaticCiCooldownIngress } from './webhook/automaticCiCooldownIngress.js';
+export type { CollectAutomaticCiReport } from './webhook/automaticCiCooldownIngress.js';
+export { proveProprCiAmendment } from './webhook/automaticCiAmendmentEvidence.js';

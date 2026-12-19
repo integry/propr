@@ -1,4 +1,5 @@
 import type { Job, Worker } from 'bullmq';
+import { finishAutomaticCiQueueAttempt } from './jobs/prAutomaticCiBatch.js';
 import { DURABLE_ISSUE_JOB } from '@propr/core';
 import type {
     AgentRunJobData,
@@ -42,12 +43,16 @@ export function createMainJobProcessor(processors: MainJobProcessors, beforeProc
             return processors.processDurableIssueDispatch(job as Job<IssueDispatchEnvelope>, beforeProcess);
         }
         const stopped = await beforeProcess?.(job);
+        if (job.name === 'processPullRequestComment') {
+            const prJob = job as Job<CommentJobData>;
+            const result = stopped ?? await processors.processPullRequestCommentJob(prJob);
+            if (prJob.data?.automaticCiCooldown) await finishAutomaticCiQueueAttempt(prJob, result);
+            return result;
+        }
         if (stopped) return stopped;
         switch (job.name) {
             case 'processGitHubIssue':
                 return processors.processGitHubIssueJob(job as Job<IssueJobData>);
-            case 'processPullRequestComment':
-                return processors.processPullRequestCommentJob(job as Job<CommentJobData>);
             case 'processTaskImport':
                 return processors.processTaskImportJob(job as Job<TaskImportJobData>);
             case 'processSystemTask':

@@ -27,6 +27,10 @@ class RecoveryCancelledError extends Error {
 
 export interface ProcessingState {
     publication?: PullRequestPublication;
+    /** Validated model after reading current labels; absent before selection. */
+    effectiveFollowupModel?: string | null;
+    /** Internal coalesced cohort route, never stored as generic comment inputs. */
+    automaticCiRoute?: NonNullable<CommentJobData['automaticCiCooldown']>['route'];
     /** Policy resolved for this execution, retained if admission is refused. */
     repositoryWorkflow?: ResolvedRepositoryWorkflow;
     /** PR base branch the policy above was read from, including when it has no workflow. */
@@ -143,8 +147,13 @@ async function finalizeOriginatingTask({ stateManager, context, taskId }: Execut
     }
 }
 
+type PendingPublicationRecoveryParams = ExecuteProcessingParams & {
+    /** A verified empty-input worker still has a separate durable claim to check. */
+    onUnrelatedCompletionWithDeferredInputs?: () => void;
+};
+
 /** Recover under the shared PR lease, before comment filtering or review routing can skip completion. */
-export async function recoverPendingPublication(params: ExecuteProcessingParams, redisClient: Redis): Promise<JobResult | undefined> {
+export async function recoverPendingPublication(params: PendingPublicationRecoveryParams, redisClient: Redis): Promise<JobResult | undefined> {
     const pending = await loadPendingPublication(params);
     if (!pending) return;
     const originatingTaskId = pending.completion?.taskId;
@@ -188,7 +197,7 @@ async function resumeOriginatingTask(
 }
 
 async function completePendingPublication(
-    params: ExecuteProcessingParams, redisClient: Redis, pending: NonNullable<Awaited<ReturnType<typeof loadPendingPublication>>>,
+    params: PendingPublicationRecoveryParams, redisClient: Redis, pending: NonNullable<Awaited<ReturnType<typeof loadPendingPublication>>>,
 ): Promise<JobResult | undefined> {
     const { state, context, taskId, job, stateManager, lockKey, lockToken } = params;
     const octokit = state.octokit!;
@@ -242,6 +251,11 @@ async function completePendingPublication(
         });
     }
     if (context.commentsToProcess.length === 0) {
+        if (taskId !== completion.taskId && params.onUnrelatedCompletionWithDeferredInputs) {
+            await publication.finishCompletion();
+            params.onUnrelatedCompletionWithDeferredInputs();
+            return;
+        }
         if (taskId !== completion.taskId) await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
             reason: 'Recovered publication and completion of the originating task', commitHash: result.commitHash,
             historyMetadata: {

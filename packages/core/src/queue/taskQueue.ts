@@ -449,3 +449,5 @@ export async function shutdownQueue(): Promise<void> {
         throw err;
     }
 }
+
+export type { AutomaticCiCooldownJob } from './taskQueue.types.js';

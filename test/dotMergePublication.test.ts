@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { closeConnection, performConflictResolution, pushPinnedMergeHead } from '@propr/core';
+import { closeConnection, performConflictResolution, pushPinnedFollowupHead, pushPinnedMergeHead } from '@propr/core';
 import { applyDotMergeResolutions } from '../packages/core/src/agents/dot/dotMergeApply.js';
 import { bindDotMergeCarrier, captureDotMergeSnapshot, type DotMergeSnapshot } from '../packages/core/src/agents/dot/dotMergeSnapshot.js';
 import { DotMergePublicationRefusedError, PullRequestPublication } from '../src/jobs/prPublication.js';
@@ -12,6 +12,77 @@ import { DotMergePublicationRefusedError, PullRequestPublication } from '../src/
 after(closeConnection);
 
 const git = (root: string, ...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+test('a pinned CI follow-up cannot change a rewound, missing or concurrently advanced remote head', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ci-pinned-push-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const repo = join(dir, 'repo');
+    const remote = join(dir, 'remote');
+    mkdirSync(repo); mkdirSync(remote);
+    git(remote, 'init', '--bare', '-b', 'feature');
+    git(repo, 'init', '-b', 'feature');
+    git(repo, 'remote', 'add', 'origin', remote);
+    git(repo, 'config', 'user.name', 'Fixture');
+    git(repo, 'config', 'user.email', 'fixture@example.com');
+    const commit = (name: string) => {
+        git(repo, 'commit', '--allow-empty', '-m', name);
+        return git(repo, 'rev-parse', 'HEAD');
+    };
+    const ancestor = commit('ancestor');
+    const expectedRemoteHead = commit('original report');
+    git(repo, 'push', 'origin', 'feature');
+    const mergeHead = commit('CI follow-up');
+    const opts = { expectedRemoteHead, mergeHead };
+    const ref = 'refs/heads/feature';
+    await assert.rejects(pushPinnedFollowupHead(repo, 'feature', { ...opts, expectedRemoteHead: ancestor }), /would not fast-forward/);
+    await assert.rejects(pushPinnedFollowupHead(repo, 'feature', {
+        ...opts, beforePush: async () => { git(remote, 'update-ref', ref, ancestor); },
+    }));
+    assert.equal(git(remote, 'rev-parse', ref), ancestor);
+    git(remote, 'update-ref', '-d', ref);
+    await assert.rejects(pushPinnedFollowupHead(repo, 'feature', opts));
+    assert.throws(() => git(remote, 'rev-parse', '--verify', ref));
+    git(repo, 'checkout', '-b', 'contributor', expectedRemoteHead);
+    const advanced = commit('contributor change');
+    git(repo, 'push', 'origin', 'contributor');
+    git(repo, 'checkout', 'feature');
+    git(remote, 'update-ref', ref, advanced);
+    await assert.rejects(pushPinnedFollowupHead(repo, 'feature', opts));
+    assert.equal(git(remote, 'rev-parse', ref), advanced);
+    git(remote, 'update-ref', ref, expectedRemoteHead);
+    await assert.rejects(pushPinnedFollowupHead(repo, 'feature', {
+        ...opts, beforePush: async () => { throw new Error('ownership lost'); },
+    }), /ownership lost/);
+    assert.equal(git(remote, 'rev-parse', ref), expectedRemoteHead);
+    assert.deepEqual(await pushPinnedFollowupHead(repo, 'feature', opts), { rebased: false, commitHash: mergeHead });
+});
+
+test('a CI follow-up refuses a changed live PR before any later provider work', async () => {
+    const expected = 'a'.repeat(40);
+    const repository = { full_name: 'example/project' };
+    const source = {
+        state: 'open', head: { sha: expected, ref: 'feature', repo: repository }, base: { ref: 'main' },
+        title: 'Fixture', body: null, user: { login: 'author' },
+    };
+    let live = source;
+    let ownershipReads = 0;
+    const publication = new PullRequestPublication({ request: async () => ({ data: live }) } as never, {
+        repoOwner: 'example', repoName: 'project', pullRequestNumber: 7,
+    }, source);
+    publication.pinAutomaticCiHead(expected, async () => { ownershipReads++; });
+    await publication.assertAutomaticCiHead();
+    assert.equal(ownershipReads, 1);
+    for (const change of [
+        { head: { ...source.head, sha: 'b'.repeat(40) } },
+        { head: { ...source.head, repo: { full_name: 'fork/project' } } },
+        { base: { ref: 'retargeted' } },
+        { state: 'closed' },
+    ]) {
+        live = { ...source, ...change };
+        await assert.rejects(publication.assertAutomaticCiHead(), /superseded/);
+    }
+    assert.equal(ownershipReads, 1, 'a stale PR never acquires launch authority');
+});
 
 test('Dot can only publish a two-parent fast-forward at the exact untouched remote head', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'dot-pinned-push-'));

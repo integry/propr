@@ -65,6 +65,7 @@ import { scheduleSkippedIssueRecovery } from './daemon/skippedIssueRecovery.js';
 import { startEventIntake } from './daemon/eventIntakeStartup.js';
 import { createGitHubPollingScheduler } from './daemon/githubPollingScheduler.js';
 import { runGitHubPollingCycle } from './daemon/githubPollingCycle.js';
+import { createDaemonAutomaticCiIngress } from './daemon/automaticCiCooldownIngress.js';
 import { resolveShutdownTimeoutMs } from './allInOneConfig.js';
 import { recoverFromIdleWake, startDaemonIdleShutdown, type DaemonIdleShutdown } from './daemon/idleShutdown.js';
 
@@ -96,8 +97,10 @@ const ENABLE_PR_COMMENT_POLLING = process.env.ENABLE_PR_COMMENT_POLLING === unde
 const CONFIG_EVENT_CHANNEL = 'system:config:events';
 
 function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
+    const collectAutomaticCiReport = createDaemonAutomaticCiIngress();
     return {
         redisClient,
+        ...(collectAutomaticCiReport && { collectAutomaticCiReport }),
         PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
         readIntakeBlocker: blocker ? async () => blocker : () => readAgentIntakeSkipBlocker(redisClient),

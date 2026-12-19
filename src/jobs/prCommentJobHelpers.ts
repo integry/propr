@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { logger } from '@propr/core';
 import type { Logger } from 'pino';
 import fs from 'fs-extra';
@@ -94,6 +95,11 @@ export async function validateAndFilterComments(
             continue;
         }
 
+        if (comment.automaticCiExact && (!comment.automaticCiReport || !currentComment.updated_at
+            || currentComment.body !== comment.body
+            || createHash('sha256').update(JSON.stringify([currentComment.updated_at, currentComment.body])).digest('hex') !== comment.automaticCiReport.revision)) {
+            continue; // An edit after exact proof is a different request, never import its new text here.
+        }
         const commentWasEditedAfterQueuing = (comment as unknown as { updated_at?: string }).updated_at && currentComment.updated_at !== (comment as unknown as { updated_at?: string }).updated_at;
 
         // The completion footer binds the request this run executes. Command
@@ -141,6 +147,7 @@ export function filterUnprocessedComments(
             return !alreadyProcessed;
         })
         .map(comment => {
+            if (comment.automaticCiExact) return comment; // Keep CI prompt input independent of GitHub rendered HTML.
             // Enrich with body_html from API response (for signed image URLs)
             const apiComment = prCommentsForValidation.find(c => c.id === comment.id);
             if (apiComment && (apiComment as { body_html?: string }).body_html) {

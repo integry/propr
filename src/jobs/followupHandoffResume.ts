@@ -6,6 +6,7 @@ import {
 
 import { previousHandoffDelivery, recoveredBaseIntegrationVerified, recoveryRefsMatch } from './followupHandoffDeliveryProof.js';
 import { isNonFastForwardPushError } from './followupHandoffGitOps.js';
+import { PinnedRecoveryHeld, publishRecoveredFollowup } from './followupHandoffPinnedPush.js';
 import { handoffCommentMarker } from './followupHandoffMarker.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
 import {
@@ -390,7 +391,9 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // request is awaited: publication re-checks both before its mutation, and
     // they are re-checked again before restoring the claimed comments, or a
     // cancelled request would be requeued (or a successor's raced).
-    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record));
+    const claims = parseClaimedComments(record);
+    const holdAutomaticCi = claims.some(comment => comment.automaticCiExact || comment.automaticCiOverlay);
+    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record, holdAutomaticCi));
     if ('done' in notice) return notice.done;
     if (notice.delivery === 'normal_completion') {
         // The normal path already delivered its (no-change) completion and the
@@ -399,9 +402,15 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
         return delivered ? finishPublishedComment(params, delivered) : { outcome: 'superseded' };
     }
     if (notice.delivery === 'normal_failure') return finishDeliveredFailure(params, record, notice.url);
+    if (holdAutomaticCi) {
+        // The worker had already crossed the recorded launch boundary. An
+        // ambiguous execution may not spawn another identity, or restore its
+        // accepted automatic overlay as ordinary generic work.
+        return holdForOperator(params, record, 'automatic_ci_execution_interrupted');
+    }
     const hold = await cancellationHold(params, record);
     if (hold) return hold;
-    await params.restoreComments(record, parseClaimedComments(record));
+    if (claims.length) await params.restoreComments(record, claims);
     // A successor that adopts this phase restores (deduplicated) and schedules
     // again. A cancellation that landed while the restoration was awaited must
     // not schedule replacement work: the restored claims are withdrawn from
@@ -410,7 +419,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // withdrawal is reconciled by the next pass's initial cancellation hold.
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return lateHold;
-    await params.scheduleRestoredComments?.(record);
+    if (claims.length) await params.scheduleRestoredComments?.(record);
     // The user can cancel while the follow-up job is being queued, too. The
     // finalizer's state read is the last one before cleanup: a cancellation it
     // finds withdraws the restored claims and holds the handoff, so the job
@@ -523,14 +532,16 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     // cancellation or lease loss that landed during them must stop the push.
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return { done: lateHold };
-    const { owner, repo } = splitHandoffRepository(record.target_repository);
     let pushed: Awaited<ReturnType<typeof git.push>>;
     try {
-        pushed = await git.push(record.worktree_path, { repoOwner: owner, repoName: repo, branchName: record.branch_name });
+        pushed = await publishRecoveredFollowup({ params, record, commitHash: record.commit_hash }, {
+            checkCancelled: () => cancellationHold(params, record), hold: reason => holdForOperator(params, record, reason),
+        });
     } catch (error) {
         // An externally advanced head rejects the stale push; fail closed for
         // an operator instead of rebasing over the other actor's work.
-        if (isNonFastForwardPushError(error)) {
+        if (error instanceof PinnedRecoveryHeld) return { done: error.outcome };
+        if (isNonFastForwardPushError(error) || (error as Error).message?.includes('[rejected] (stale info)')) {
             return { done: await holdForOperator(params, record, 'head_advanced_externally') };
         }
         throw error;

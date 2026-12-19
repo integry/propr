@@ -1,6 +1,7 @@
 import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations, getAuthenticatedOctokit, getRepoUrl, logger, salvageFailedPush } from '@propr/core';
 import type { PushSalvageEvent } from '@propr/core';
 import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
+import { AutomaticCiHeadChanged, matchesAutomaticCiHead } from './prAutomaticCiHeadChanged.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
 import { DotMergeOwnershipUnverifiedError, DotMergePublicationRefusedError, DotMergePublicationStoppedError } from './dotMergePublicationError.js';
 import { FollowupHandoffOwnershipLostError } from './prCommentHandoffOwnership.js';
@@ -34,6 +35,8 @@ export class PullRequestPublication {
      * captured SHA is known to exist upstream.
      */
     private publishedHead?: string;
+    private automaticCiHead?: string;
+    private automaticCiOwnsRun?: PublishGuard;
 
     constructor(
         private readonly octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
@@ -66,6 +69,24 @@ export class PullRequestPublication {
         return !source.isFork && !isGeneratedContinuationBranch(source.branchName);
     }
     get status() { return continuationStatus(this.continuation); }
+
+    pinAutomaticCiHead(head: string, ownsRun: PublishGuard) {
+        if (head !== this.source.head.sha || this.target.isFork || this.continuation) throw new AutomaticCiHeadChanged();
+        this.automaticCiHead = head;
+        this.automaticCiOwnsRun = ownsRun;
+    }
+
+    async assertAutomaticCiHead() {
+        if (!this.automaticCiHead) return;
+        const { repoOwner, repoName, pullRequestNumber } = this.ref;
+        const { data: pr } = await this.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+            owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
+        });
+        if (!matchesAutomaticCiHead(pr, {
+            repoOwner, repoName, headSha: this.automaticCiHead, headRef: this.source.head.ref, baseRef: this.source.base.ref,
+        })) throw new AutomaticCiHeadChanged();
+        await this.automaticCiOwnsRun?.();
+    }
 
     private async adopt(publishHead?: PublishContinuationHead) {
         this.continuation = await ensurePRContinuation(this.octokit, this.ref, this.source, publishHead);
@@ -159,7 +180,7 @@ export class PullRequestPublication {
     private async createWorktree(worktreeDirName: string, token: string) {
         const checkpointBaseline = this.continuation?.source_sha ?? (this.target.isFork ? this.source.head.sha : undefined);
         if (this.target.isFork && (!checkpointBaseline || !/^[a-f0-9]{40}$/i.test(checkpointBaseline))) throw new Error('Cannot prepare fork publication without its exact head SHA');
-        const prepared = await createPullRequestHeadWorktree({ target: this.target, authToken: token, worktreeDirName, checkpointBaseline });
+        const prepared = await createPullRequestHeadWorktree({ target: this.target, authToken: token, worktreeDirName, checkpointBaseline, exactAutomaticCiHead: this.automaticCiHead });
         // The worktree was just fetched from the continuation branch, so its HEAD is published.
         this.publishedHead = this.continuation ? (await createHooklessGit(prepared.worktreeInfo.worktreePath).revparse(['HEAD'])).trim() : undefined;
         return prepared;
@@ -182,7 +203,13 @@ export class PullRequestPublication {
             // Resolve an existing mapping before checking permissions: once adopted,
             // later requests must not silently switch back to the contributor's branch.
             const existing = await findPRContinuation(this.ref);
-            if (existing) {
+            if (existing && this.automaticCiHead && (existing.continuation_pr !== this.ref.pullRequestNumber
+                || existing.branch_name !== this.source.head.ref || existing.publication_bundle || existing.publication_completion)) {
+                throw new AutomaticCiHeadChanged();
+            }
+            // The continuation itself may be the explicitly verified same-repository PR.
+            // Use its exact checked-out branch without adopting or reopening the source PR.
+            if (existing && !this.automaticCiHead) {
                 if (originalDirectOnly) throw new DotMergePublicationRefusedError();
                 this.continuation = existing;
                 // A checkpoint without a PR means creation failed earlier. If the base now
@@ -251,6 +278,19 @@ export class PullRequestPublication {
         }
     }
 
+    private async pushPinnedAutomaticCiFollowup(worktreePath: string, commitHash: string | undefined) {
+        if (this.continuation || !this.automaticCiHead || !commitHash) throw new AutomaticCiHeadChanged();
+        const target = this.target;
+        const { token } = await this.octokit.auth({ type: 'installation' }) as { token: string };
+        const { pushPinnedFollowupHead } = await import('@propr/core');
+        // Disallow generic rebase, continuation and salvage pushes for a stale CI head.
+        return pushPinnedFollowupHead(worktreePath, target.branchName, {
+            expectedRemoteHead: this.automaticCiHead, mergeHead: commitHash, authToken: token,
+            repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
+            beforePush: () => this.assertAutomaticCiHead(),
+        });
+    }
+
     /** With `salvage`, a failed final push runs the salvage ladder (credential refresh,
      * rescue ref, bundle, retained worktree) and rethrows a PushFailedError. */
     async push(
@@ -263,6 +303,7 @@ export class PullRequestPublication {
             integrateConflicts?: (worktreePath: string) => Promise<{ commitHash?: string } | null>;
         } = {},
     ) {
+        if (this.automaticCiHead) return this.pushPinnedAutomaticCiFollowup(worktreePath, completion?.commitResult?.commitHash);
         try {
             return await this.pushOnce(worktreePath, completion, options);
         } catch (error) {

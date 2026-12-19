@@ -66,7 +66,7 @@ export function worktreeWasLost(record: Pick<FollowupHandoffRecord, 'status_reas
     return record.status_reason === WORKTREE_LOST_REASON;
 }
 
-export function interruptedWithoutChangesBody(record: FollowupHandoffRecord): string {
+export function interruptedWithoutChangesBody(record: FollowupHandoffRecord, holdAutomaticCi = false): string {
     const worktreeLost = worktreeWasLost(record);
     const comments = filterRealComments(parseClaimedComments(record));
     const ids = comments.map(comment => comment.id);
@@ -74,12 +74,17 @@ export function interruptedWithoutChangesBody(record: FollowupHandoffRecord): st
     return [
         handoffCommentMarker(record),
         `⚠️ **Follow-up interrupted before any changes were produced**${authors ? ` (requested by ${authors})` : ''}`,
-        worktreeLost
-            ? 'The agent run was interrupted and its worktree was deleted before any changes were committed, so nothing could be published. The request has been returned to the queue and will be picked up by the next follow-up on this pull request.'
-            : 'A worker restart interrupted the agent run and its worktree holds no unpublished work. The request has been returned to the queue and will be picked up by the next follow-up on this pull request.',
-        ids.length ? `Returned comment ID${ids.length > 1 ? 's' : ''}: ${ids.join(', ')}` : '',
+        interruptionExplanation(worktreeLost, holdAutomaticCi),
+        ids.length ? `${holdAutomaticCi ? 'Held' : 'Returned'} comment ID${ids.length > 1 ? 's' : ''}: ${ids.join(', ')}` : '',
         buildWorkEvidenceMarker('failed', ids),
     ].filter(Boolean).join('\n\n');
+}
+
+function interruptionExplanation(worktreeLost: boolean, holdAutomaticCi: boolean): string {
+    if (holdAutomaticCi) return 'The interrupted automatic CI batch was not requeued. Check the original task before requesting another run.';
+    return worktreeLost
+        ? 'The agent run was interrupted and its worktree was deleted before any changes were committed, so nothing could be published. The request has been returned to the queue and will be picked up by the next follow-up on this pull request.'
+        : 'A worker restart interrupted the agent run and its worktree holds no unpublished work. The request has been returned to the queue and will be picked up by the next follow-up on this pull request.';
 }
 
 export interface OwedCommentDelivery {

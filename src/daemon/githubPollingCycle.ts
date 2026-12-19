@@ -22,6 +22,7 @@ import { pollForPullRequestComments } from '../polling/prCommentPolling.js';
 import type { DetectedIssue } from './issueDetection.js';
 import { readSkippedIssuesByRepository, scanIssueRepository } from './skippedIssueRecovery.js';
 import { reconcileTaskIntentsSafely } from './taskIntentReconciliation.js';
+import { createDaemonAutomaticCiIngress } from './automaticCiCooldownIngress.js';
 
 interface PollingCycleOptions {
     redisClient: Redis;
@@ -52,6 +53,7 @@ export async function runGitHubPollingCycle(
     }
 
     const allDetectedIssues: DetectedIssue[] = [];
+    const collectAutomaticCiReport = createDaemonAutomaticCiIngress();
     const repos = getRepos();
     const intakeBlocker = await readAgentIntakeBlocker(redisClient);
     // A worker that is still starting is no reason to skip: the work is queued.
@@ -72,6 +74,7 @@ export async function runGitHubPollingCycle(
             if (enablePullRequestComments && !signal?.aborted && getGitHubPollingRetryAt() <= Date.now()) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
+                    ...(collectAutomaticCiReport && { collectAutomaticCiReport }),
                     resolveReceiptAuthor: detectVerifiedBotUsername,
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN: modelLabelPattern,
