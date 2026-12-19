@@ -89,6 +89,16 @@ In the Dot agent configuration, you can save a subagent model identifier, a reas
 
 A worker client that handles these preferences adds `includeSubagentDefaults: true` to its existing claim call. With saved preferences, the assignment carries `dotSubagentDefaults: { model?, reasoningEffort? }` for implementation, reviews, plans, and merges alike. Empty preferences are omitted, and legacy clients get their previous assignment shape. A worker may use its normal defaults when it cannot honor a requested model or effort. ProPR does not claim that a worker is connected or that it used a preference simply because settings were saved.
 
+### Risk-based PR reviews
+
+For a single exact-head Dot PR review, a compatible worker adds `includeReviewStrategy: true` to the claim it was already going to make. The returned `reviewStrategy` is advice to the client, not a server-run reviewer panel. It recommends one High pass for clearly low-risk changes and one XHigh pass for ordinary changes. A change to permissions, account selection, asynchronous work or a migration warrants two independent looks: XHigh traces real entry points; Max checks failure and recovery. Ultra is reserved for a material disagreement or an unresolved serious failure, not every PR.
+
+The suggested child model is Astra 6.2. Configured child model and effort take precedence; an unavailable combination is not proof of execution. A client without safe delegation can review the pinned evidence itself and say which checks it missed. No extra assignment, repository access or GitHub review is created. The worker returns one consolidated result; any published model and effort refer to the actual **primary** review, not a child.
+
+### Implementation self-review and live progress
+
+Dot reviews the full final patch against the assigned commit and the task's acceptance criteria before it hands the patch to ProPR. If a check or review finds a problem, Dot corrects it, reruns the affected checks and reviews the revised patch. If a required check cannot run or a blocker remains, Dot reports failure without a patch. Progress is visible through the existing `report_dot_work_progress` milestones, separate from lease renewal. These milestones describe what the client reports; they are not independent proof of a passing test or permission to publish. ProPR retains publication control.
+
 ## Worker loop
 
 For the baseline foreground OAuth loop, call `claim_dot_work` with these arguments:

@@ -40,6 +40,23 @@ Add `"repository": "owner/repo"` for a loop restricted to one repository or for 
 4. Report only factual milestones or checks, and only when useful. `report_dot_work_progress` takes `progress: { stage, message }`; stages are `inspecting`, `editing`, `testing`, `preview`, and `reporting`. Do not send private reasoning, raw logs that could contain secrets, or uploads the worker cannot publish. Submit at most one `complete_dot_work` result for the live assignment, with `result.status` set to `succeeded` or `failed`, an honest `result.summary`, and only the applicable output fields. ProPR owns commits, pushes, PR publication, merge decisions, and deployment. The worker must not perform those actions directly.
 
 
+## Self-validate implementation before handoff
+
+For an `execute` assignment, identify what the change must do and the checks needed to establish that. Apply the full candidate patch against the exact assigned `baseSha` in isolation; inspect the full resulting diff, not just the last edit. Exercise the affected entry point with relevant tests, including the reported failure path. Check for regressions and out-of-scope changes. Compare the final patch with the acceptance criteria. Fix each material finding, rerun affected checks and self-review the revised full diff. A pass on an earlier patch does not clear a later edit.
+
+While the lease is live, use `report_dot_work_progress` for concise, factual milestones: for example, `editing` when the change is in place, `testing` for a failed check and later its verified fix, and `reporting` when the final diff passes self-review. Do not send sensitive details, raw command output or private reasoning. A progress call does not renew the lease; keep using `heartbeat_dot_work` independently. Progress is visibility, not proof.
+
+Only hand back a successful patch after required checks and self-review pass on the final candidate. State what was tested and what optional checks were not run. If a necessary check is unavailable, the patch cannot be verified or a material finding remains, return `failed` **without a patch or preview** before the deadline if the lease is still yours. Do not spin indefinitely, replay a completion, or bypass ProPR publication. Once the lease is lost, stop without submitting.
+
+## Choose a review strategy for the assigned head
+
+On an already authorized claim, add `includeReviewStrategy: true` **only if** tool discovery advertises it and the client understands the strategy. Keep the existing repository, lane flags and number of claims unchanged. Only use the returned `reviewStrategy` on a typed `prReview: true` at its exact `baseSha`; an ordinary analysis or an issue calling itself a “review” does not qualify. `includeSubagentDefaults` remains a separate opt-in. The strategy resolves saved child model and effort independently; the root model, configured ProPR reviewer panel and publication rules do not change.
+
+- Read the pinned diff and follow the real user/API entry point. For clearly small, low-risk changes use one High pass; default to one XHigh pass for substantive or uncertain scope. A one-line account, permission, retry, migration or process-boundary change can be high risk.
+- For elevated risk, use two independent parallel lenses when allowed: XHigh traces behavior through callers, Max checks failure modes, state/ownership invariants, races and rollback. Supply the same scoped evidence, not earlier reviews or each other's findings. Keep the lease, secrets and unrelated chat history out of child context. No child claims, publishes, or requests more access. Do not spawn unless the host enforces equivalent or narrower permissions and the parent can renew the lease.
+- Use at most one Ultra adjudication and only for material disagreement or a serious unresolved failure. Defaults above are for Astra 6.2 children when offered; honor explicit operator selections, returned preferences, and the host's supported combinations and budget. A null effort is not a request to choose a replacement.
+- If the server is older, the client cannot spawn, or an effort is unavailable, the primary can still trace the requested behavior and challenge the failure path itself. Say which independent lens or test was unavailable. If evidence is insufficient, report the limitation instead of declaring the path verified. Do not claim a new assignment, request another panel or change the output schema. Consolidate supported findings into one result and keep primary execution metadata separate from child preferences.
+
 ## Report actual PR review execution only when known
 
 For a successful assignment marked `prReview: true`, if the discovered
