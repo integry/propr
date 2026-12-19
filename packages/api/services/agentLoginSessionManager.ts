@@ -41,10 +41,7 @@ export type AgentLoginSessionStatus = 'starting' | 'running' | 'succeeded'
   | 'failed' | 'cancelled' | 'timed_out';
 
 const TERMINAL_STATUSES = new Set<AgentLoginSessionStatus>([
-  'succeeded',
-  'failed',
-  'cancelled',
-  'timed_out',
+  'succeeded', 'failed', 'cancelled', 'timed_out',
 ]);
 
 export interface AgentLoginSessionSnapshot {
