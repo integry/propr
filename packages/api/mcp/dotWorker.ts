@@ -25,6 +25,12 @@ const result = z.object({
   status: z.enum(['succeeded', 'failed']),
   summary: z.string().min(1).max(16 * 1024),
   patch: z.string().max(128 * 1024).optional(),
+  implementationValidation: z.object({
+    version: z.literal(1), assignmentId: z.string().regex(/^[a-z0-9_.:-]{1,255}$/iu),
+    attempt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    baseSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u), patchSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    checks: z.literal('passed'), selfReview: z.literal('clear'),
+  }).strict().optional().describe('Worker-reported checks and final self-review only. Required with a patch for implementationValidation claims. Hash the exact UTF-8 patch string, not its JSON encoding.'),
   planRefinementResult: z.string().min(1).max(DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES).optional()
     .describe('Raw refinement JSON text only for a successful analyze assignment marked planRefinement: true. Keep the summary short and do not repeat the JSON there.'),
   previewImage: z.object({
@@ -72,8 +78,8 @@ function assignmentForWorker(assignment: Awaited<ReturnType<Queue['claim']>>, in
   };
 }
 
-// Guidance for the executing client, not a server attestation or a change to the result schema.
-const EXECUTE_VALIDATION = 'For execute, verify the exact baseSha, run the required checks and self-review the whole final diff against the task before returning a patch. Fix findings, rerun affected checks and review the revised diff until clear within the live lease. Report useful milestones via report_dot_work_progress (editing, testing, reporting), separately renew with heartbeat_dot_work. Never stream raw logs or private reasoning. If required validation is unavailable or still fails, return failed without a patch while the lease is live. ProPR alone publishes.';
+// Client guidance; the worker reports its checks, ProPR only verifies their binding.
+const EXECUTE_VALIDATION = 'For execute, verify the exact baseSha, run the required checks and self-review the whole final diff against the task before returning a patch. Fix findings, rerun affected checks and review the revised diff until clear within the live lease. Report useful milestones via report_dot_work_progress (editing, testing, reporting), separately renew with heartbeat_dot_work. Never stream raw logs or private reasoning. If required validation is unavailable or still fails, return failed without a patch while the lease is live. ProPR alone publishes. On a compatible foreground claim set includeImplementationValidation:true. If the assignment includes implementationValidation, return its version and attempt, assignmentId (assignment.id), baseSha, patchSha256 (lowercase SHA-256 of exact UTF-8 patch bytes), checks:passed and selfReview:clear in result.implementationValidation. Do not copy a receipt across edits or claims.';
 
 function failure(message: string) {
   return { isError: true as const, content: [{ type: 'text' as const, text: message }] };
@@ -130,13 +136,15 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     inputSchema: z.object({
       repository: oauth ? repository.optional() : repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional(),
       reviewsOnly: z.boolean().optional().describe('Select only assignments created by the exact-head PR reviewer, before leasing work.'),
+      includeImplementationValidation: z.boolean().optional().describe('Negotiate a claim-bound validation record for pinned execute patches only. Does not select additional work.'),
       includeReviewStrategy: z.boolean().optional().describe(DOT_REVIEW_STRATEGY_HELP),
       includeSubagentDefaults: z.boolean().optional().describe('Set only if this client handles advisory subagent model and reasoning preferences. The root assignment model is unchanged.'),
     }).strict(),
-  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults, includeReviewStrategy, reviewsOnly }) => invoke(repo, async (queue, eligible) => {
+  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults, includeReviewStrategy, includeImplementationValidation, reviewsOnly }) => invoke(repo, async (queue, eligible) => {
     const plan = includePlanning ?? (oauth || undefined);
     const merge = includeMergeConflicts ?? (oauth || undefined);
-    const lanes = reviewsOnly ? { reviewsOnly } : plan;
+    const lanes = reviewsOnly ? { reviewsOnly } : includeImplementationValidation
+      ? { includePlanning: plan, includeMergeConflicts: merge, includeImplementationValidation } : plan;
     const assignment = repo
       ? await queue.claim(repo, holder, lanes, merge)
       : await queue.claimFrom!(eligible, holder, lanes, merge);
