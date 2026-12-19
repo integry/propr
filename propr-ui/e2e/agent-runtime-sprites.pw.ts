@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { openSettingsSearchResult } from './settings-search.fixture';
 
 const PREFIX = 'propr-a21b1d274add47ba-';
 
@@ -70,7 +71,7 @@ test('Settings → Maintenance → Agent runtime removes this instance\'s Sprite
   if (capture) await mkdir(capture, { recursive: true });
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('remove sprites');
+  await openSettingsSearchResult(page, 'remove sprites', 'Maintenance › Agent runtime');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
   await expect(section.getByText(`${PREFIX}7f3c9e2a`)).toBeVisible();
   await expect(section.getByText(PREFIX, { exact: true })).toBeVisible();
@@ -94,7 +95,7 @@ test('Settings → Agent runtime shows capacity and saves a smaller task pool', 
   await mockApi(page);
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('task pool size');
+  await openSettingsSearchResult(page, 'task pool size', 'Maintenance › Agent runtime');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
   const poolSize = section.getByRole('spinbutton', { name: 'Task pool size' });
   await expect(poolSize).toHaveValue('2');
@@ -115,7 +116,7 @@ test('Settings → Agent runtime shows capacity and saves a smaller task pool', 
 test('Settings → Agent runtime saves the Sprites version without removing Sprites', async ({ page }) => {
   const removals = await mockApi(page);
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  await openSettingsSearchResult(page, 'sprites version', 'Maintenance › Agent runtime');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
   const versions = section.getByRole('group', { name: 'Sprites version' });
   const save = section.getByRole('button', { name: 'Save version' });
@@ -128,7 +129,7 @@ test('Settings → Agent runtime saves the Sprites version without removing Spri
   await save.click();
   await expect(section.getByText('Sprites 2 saved for new runs and logins.')).toBeVisible();
   await page.reload();
-  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  await openSettingsSearchResult(page, 'sprites version', 'Maintenance › Agent runtime');
   await expect(versionRadio(versions, 2)).toBeChecked();
   await expect(inUseRadio(versions, 2)).toHaveCount(1);
   await expect(save).toBeDisabled();
@@ -146,7 +147,7 @@ test('Settings → Agent runtime saves the Sprites version without removing Spri
 test('An unreadable Sprites version does not hide inventory or suggest a default', async ({ page }) => {
   const removals = await mockApi(page, { versionUnavailable: true });
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  await openSettingsSearchResult(page, 'sprites version', 'Maintenance › Agent runtime');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
   await expect(section.getByRole('alert')).toHaveText('Could not read the Sprites version. Refresh to try again.');
   await expect(section.getByRole('group', { name: 'Sprites version' })).toHaveCount(0);
@@ -166,7 +167,7 @@ test('A failed Sprites version save keeps the draft for retry without changing t
     return route.fulfill({ status: 503, json: { error, code: 'SPRITES_SETTINGS_UNAVAILABLE' } });
   }, { times: 1 });
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('sprites version');
+  await openSettingsSearchResult(page, 'sprites version', 'Maintenance › Agent runtime');
   const section = page.getByRole('region', { name: 'Agent runtime', exact: true });
   const versions = section.getByRole('group', { name: 'Sprites version' });
   const save = section.getByRole('button', { name: 'Save version' });
