@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/NipunaRanasinghe/awesome-ai-agents"><img src="https://img.shields.io/badge/Featured_in-Awesome_AI_Agents-2ea44f" alt="Featured in Awesome AI Agents" /></a>
+</p>
+
+<p align="center">
   <a href="#quickstart"><strong>Quickstart</strong></a> ·
   <a href="https://docs.propr.dev/docs/intro"><strong>Docs</strong></a> ·
   <a href="https://demo.propr.dev"><strong>Live demo</strong></a> ·
