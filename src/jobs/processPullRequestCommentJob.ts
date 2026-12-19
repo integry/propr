@@ -70,7 +70,7 @@ import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScop
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
-import { automaticCiPromptCopy, separateAutomaticCiDiscussion } from './prAutomaticCiPrompt.js';
+import { automaticCiDiscussionCohort, automaticCiPromptCopy, separateAutomaticCiDiscussion } from './prAutomaticCiPrompt.js';
 import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay, verifyFreshMissingCollector } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
@@ -736,9 +736,13 @@ async function processLockedPRCommentJob(
     // A recoverable predecessor's interrupted publication is finished under this
     // same PR lease before any new worktree is prepared; a still-live or
     // unverifiable predecessor reschedules this writer instead of racing it.
+    const releasedCancelledClaims = batch ? new Set<number>() : undefined;
+    // The gate filters the working copy, not the queued input. Keep all queued
+    // CI IDs for excluding raw reports from the later discussion block.
+    const queuedCiIds = batch ? (job.data.comments ?? []).map(comment => comment.id) : [];
     const predecessorGate = await gatePredecessorHandoff({
         job, ref: { repoOwner, repoName, pullRequestNumber }, taskId, stateManager, redisClient,
-        pickedUpComments: context.pickedUpComments, commentsToProcess, lockKey, lockToken, correlatedLogger, releaseLock, executionSignal,
+        pickedUpComments: context.pickedUpComments, commentsToProcess, releasedCancelledClaims, lockKey, lockToken, correlatedLogger, releaseLock, executionSignal,
         pullRequestClosure: () => readPullRequestClosure(octokit as unknown as HandoffOctokit, repoOwner, repoName, pullRequestNumber),
     });
     if (predecessorGate) {
@@ -842,7 +846,7 @@ async function processLockedPRCommentJob(
                 readPrimary: handle => inspectAutomaticCiPrimary(handle,
                     async id => await issueQueue.getJob(id) as Job<CommentJobData> | undefined,
                     id => stateManager.getTaskState(id)),
-                verify: verifier.verifyOverlay,
+                verify: verifier.verifyOverlay, releasedCancelledClaims,
                 checkActive: async () => {
                     const currentState = await stateManager.getTaskState(taskId);
                     return currentState?.state !== TaskStates.CANCELLED && currentState?.state !== TaskStates.COMPLETED
@@ -864,7 +868,7 @@ async function processLockedPRCommentJob(
                     if (original?.comments.length && original.headSha) {
                         correlatedLogger.warn({ taskId }, 'CI collector unavailable; verifying only the original delayed CI reports');
                         context.automaticCiHead = original.headSha;
-                        context.automaticCiCohortIds = new Set(ordinaryComments.map(comment => comment.id));
+                        context.automaticCiCohortIds = automaticCiDiscussionCohort(queuedCiIds, releasedCancelledClaims);
                         context.automaticCiIds = new Set(original.comments.map(comment => comment.id));
                         context.commentsToProcess = original.comments;
                         state.automaticCiRoute = batch.descriptor.route;
@@ -886,7 +890,7 @@ async function processLockedPRCommentJob(
             }
             if (activation.status === 'ready') {
                 batchActive = true;
-                context.automaticCiCohortIds = new Set([...activation.cohortIds, ...ordinaryComments.map(comment => comment.id)]);
+                context.automaticCiCohortIds = automaticCiDiscussionCohort(queuedCiIds, releasedCancelledClaims, activation.cohortIds);
                 state.automaticCiRoute = batch.descriptor.route;
                 const combined = await collectAutomaticCiInputs({ scope: batch.scope, ordinaryComments, activation, verifier });
                 if (!combined) {

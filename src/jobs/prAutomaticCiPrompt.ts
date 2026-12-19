@@ -10,6 +10,14 @@ export function automaticCiPromptCopy(comment: UnprocessedComment): UnprocessedC
     return prompt;
 }
 
+/** Preserve a missing or withdrawn report's cancellation fence in the
+ * automatic batch history, even if its payload never reaches the handoff. */
+export function automaticCiDiscussionCohort(
+    queued: readonly number[], releasedClaims?: ReadonlySet<number>, handoff: readonly number[] = [],
+): Set<number> {
+    return new Set([...queued, ...handoff, ...(releasedClaims ?? [])]);
+}
+
 /** Do not reintroduce raw accepted CI reports as a second history block. */
 export function separateAutomaticCiDiscussion<T extends { id: number }>(
     discussion: T[], execution: readonly UnprocessedComment[], cohortIds: ReadonlySet<number> = new Set(),

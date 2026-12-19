@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { test, type TestContext } from 'node:test';
+import { after, mock, test, type TestContext } from 'node:test';
 import { Queue, QueueEvents, Worker } from 'bullmq';
+import { GitHubRateLimitError, MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS, closeConnection } from '@propr/core';
 import { Redis } from 'ioredis';
+import knex from 'knex';
+import { up as createFollowupHandoffs } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
+import { up as addHandoffRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 import type { AutomaticCiCooldownJob, CommentJobData, UnprocessedComment } from '../packages/core/src/queue/taskQueue.types.js';
 import { readAutomaticCiCooldownSchedule, verifyAutomaticCiCooldownWake } from '../packages/core/src/queue/automaticCiCooldownWake.js';
 import {
@@ -11,20 +15,31 @@ import {
 import { AutomaticCiCooldownSpool } from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
 import { classifyAutomaticCiReport } from '../packages/core/src/webhook/automaticCiFollowupEvidence.js';
 import { activateAutomaticCiBatch, automaticCiBatchHandle, finishAutomaticCiQueueAttempt, inspectAutomaticCiPrimary } from '../src/jobs/prAutomaticCiBatch.js';
+import { automaticCiDiscussionCohort, separateAutomaticCiDiscussion } from '../src/jobs/prAutomaticCiPrompt.js';
+import { guardWorkerIntake } from '../src/workerIntakeReadiness.js';
 import { automaticCiFixtureRedisPort } from './helpers/automaticCiFixtureRedis.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'c'.repeat(40);
 const BOT = 'propr-fixture[bot]';
+const handoffDb = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await createFollowupHandoffs(handoffDb);
+await addHandoffRuntime(handoffDb);
+const core = await import('@propr/core');
+await mock.module('@propr/core', { namedExports: { ...core, db: handoffDb } });
+const { gatePredecessorHandoff } = await import('../src/jobs/prCommentHandoffIntegration.js');
+const { recordCancelledClaims, handoffRepositoryKey } = await import('../src/jobs/followupHandoffStore.js');
+after(async () => { await handoffDb.destroy(); await closeConnection(); });
+type EarlyExit = 'global' | 'source' | 'source-edit' | 'source-edit-no-newer' | 'recovered' | 'source-then-stop' | 'closed-before-fallback' | 'missing-source';
 
-function makeComment(repoOwner: string, id: number) {
+function makeComment(repoOwner: string, id: number, newer = false) {
     const value = {
         id, user: { login: BOT, id: 33, type: 'Bot' },
         issue_url: `https://api.github.com/repos/${repoOwner}/sample/issues/23`,
         body: ['CI failed: fixtures', '', 'Please investigate and fix this CI failure.', '',
             '<!-- propr:ci-failure-followup key="' + 'e'.repeat(64) + '" -->',
             '<!-- propr:ci-failure-head sha="' + HEAD + '" -->'].join('\n'),
-        updated_at: '2026-01-03T03:02:01Z',
+        updated_at: newer ? '2026-01-03T03:02:02Z' : '2026-01-03T03:02:01Z',
     };
     const report = classifyAutomaticCiReport({ owner: repoOwner, repo: 'sample', prNumber: 23 }, value,
         { eventType: 'issue_comment', hasExplicitCommand: false, hasExplicitModel: false }, new Set([BOT]));
@@ -33,7 +48,7 @@ function makeComment(repoOwner: string, id: number) {
     return { report, comment };
 }
 
-async function startFixture(t: TestContext, port: number) {
+async function startFixture(t: TestContext, port: number, multiSource = false) {
     const name = `test-auto-ci-lifecycle-${randomUUID()}`;
     const connection = { host: '127.0.0.1', port, maxRetriesPerRequest: null };
     const redis = new Redis(connection);
@@ -77,7 +92,7 @@ async function startFixture(t: TestContext, port: number) {
         ...ref, comments: [], automaticCiCooldown: { ...marker, role: 'fallback' },
     }, { jobId: ids.fallbackJobId, delay: 1_800 });
     const primary = await queue.add('processPullRequestComment', {
-        ...ref, comments: [first.comment], automaticCiCooldown: { ...marker, role: 'primary' },
+        ...ref, comments: [first.comment, ...(multiSource ? [later[0].comment] : [])], automaticCiCooldown: { ...marker, role: 'primary' },
     }, { jobId: ids.primaryJobId, delay: 1_300 });
     const wake = await readAutomaticCiCooldownSchedule(queue, scope, ids);
     assert.ok(wake);
@@ -97,16 +112,29 @@ async function startFixture(t: TestContext, port: number) {
     assert.equal(await collect({ route: scope, evidence: later[0].report }), true);
     assert.equal((await primary.getState()), 'delayed');
     assert.equal((await fallback.getState()), 'delayed');
-    assert.deepEqual((await queue.getJob(primary.id!))?.data.comments?.map(comment => comment.id), [100]);
+    assert.deepEqual((await queue.getJob(primary.id!))?.data.comments?.map(comment => comment.id), multiSource ? [100, 101] : [100]);
 
-    async function run(stopPrimary: boolean, early?: 'global' | 'source' | 'source-then-stop' | 'closed-before-fallback') {
+    async function run(stopPrimary: boolean, early?: EarlyExit, githubBudgetPause = false, cancelledClaims?: number[]) {
         const executions: number[][] = [];
+        const revised = makeComment(name, 100, true);
+        if (cancelledClaims) {
+            await recordCancelledClaims({ Database: handoffDb, database: handoffDb }, {
+                repository: handoffRepositoryKey(ref.repoOwner, ref.repoName), pull_request: ref.pullRequestNumber,
+                task_id: 'cancelled-predecessor',
+            }, cancelledClaims);
+        }
+        let budgetReadCount = 0;
+        let retryAt = 0;
         if (stopPrimary) await primary.remove();
         if (early) {
-            // An accepted overlay entry for the original ID must not re-enter
-            // as a sibling after that original was withdrawn or recovered.
+            // Enqueue the original report again as an accepted overlay. The
+            // edit fixture also admits its genuinely newer, reverified revision.
             assert.equal(await collect({ route: scope, evidence: first.report }), true);
             usedKeys.add(automaticCiCooldownReceiptKey(first.report));
+            if (early === 'source-edit') {
+                assert.equal(await collect({ route: scope, evidence: revised.report }), true);
+                usedKeys.add(automaticCiCooldownReceiptKey(revised.report));
+            }
         }
         worker = new Worker<CommentJobData>(name, async job => {
             const token = `lease-${job.id}`;
@@ -114,27 +142,62 @@ async function startFixture(t: TestContext, port: number) {
             const handle = automaticCiBatchHandle(job, key, token);
             assert.ok(handle);
             if (job.id === ids.primaryJobId && early) {
-                const outcome = { status: 'cancelled', reason: early === 'global' ? 'cancelled_pr_closed' : 'comment_deleted' };
+                const guard = guardWorkerIntake(() => true, redis, async () => early === 'global' ? 'cancelled_pr_closed' : null);
+                if (early !== 'global' && early !== 'recovered') {
+                    const abortKey = 'worker:abort:' + job.id;
+                    usedKeys.add(abortKey);
+                    const reason = early === 'source-edit' || early === 'source-edit-no-newer' ? 'comment_edited' : 'comment_deleted';
+                    await redis.set(abortKey, JSON.stringify({ reason, ...(early !== 'missing-source' ? { commentId: 100 } : {}) }), 'EX', 15);
+                }
+                const outcome = early === 'recovered'
+                    ? { status: 'complete', automaticCiRecoveredPublication: true }
+                    : await guard(job);
+                assert.ok(outcome);
                 await assert.rejects(finishAutomaticCiQueueAttempt({ id: job.id, data: job.data, queueQualifiedName: job.queueQualifiedName,
                     token: 'not-the-active-lock' }, outcome, spool), /lease/);
                 await finishAutomaticCiQueueAttempt(job, outcome, spool);
                 await finishAutomaticCiQueueAttempt(job, outcome, spool); // lost acknowledgement
                 return 'retired';
             }
+            if (job.id === ids.fallbackJobId && githubBudgetPause) {
+                const guard = guardWorkerIntake(() => true, redis, async () => {
+                    assert.equal(job.id, ids.fallbackJobId);
+                    if (++budgetReadCount === 1) {
+                        retryAt = Date.now() + 1_200;
+                        throw new GitHubRateLimitError(retryAt);
+                    }
+                    assert.ok(Date.now() >= retryAt);
+                    assert.equal(job.attemptsMade, 0, 'same-ID delays must not consume the delivery attempt');
+                    return null;
+                });
+                assert.equal(await guard(job), null);
+            }
             if (job.id === ids.fallbackJobId && early === 'closed-before-fallback') {
                 await finishAutomaticCiQueueAttempt(job, { status: 'cancelled', reason: 'cancelled_pr_closed' }, spool);
                 assert.equal((await spool.readHandoff(scope, handle.lease)).status, 'terminal');
                 return 'skip';
             }
+            const releasedCancelledClaims = new Set<number>();
+            const ordinary = [...(job.data.comments ?? [])];
+            if (cancelledClaims) {
+                const stopped = await gatePredecessorHandoff({
+                    job, ref, taskId: job.id!, stateManager: { getTaskState: async () => null } as never,
+                    redisClient: redis, lockKey: key, lockToken: token, correlatedLogger: core.logger,
+                    executionSignal: new AbortController().signal, pickedUpComments: [], commentsToProcess: ordinary, releasedCancelledClaims,
+                });
+                assert.equal(stopped, undefined);
+                assert.deepEqual([...releasedCancelledClaims].sort(), [...cancelledClaims].sort());
+            }
             const result = await activateAutomaticCiBatch({
-                handle, spool,
+                handle, spool, releasedCancelledClaims,
                 readPrimary: handle => inspectAutomaticCiPrimary(handle, id => queue.getJob(id), async id => stopPrimary || early === 'source-then-stop'
                     ? { taskId: id, terminalReason: 'cancelled_by_user', state: 'cancelled', correlationId: ref.correlationId,
                         issueRef: { repoOwner: ref.repoOwner, repoName: ref.repoName, number: ref.pullRequestNumber } }
                     : null),
                 checkActive: async () => true,
                 verify: async (_scope, row) => {
-                    const expected = later.find(comment => comment.report.commentId === row.id);
+                    assert.ok(!cancelledClaims?.includes(row.id), 'never query blocked inputs for authorization');
+                    const expected = [...later, ...(early === 'source-edit' ? [revised] : [])].find(comment => comment.report.commentId === row.id);
                     assert.ok(expected);
                     assert.equal(row.revision, expected.report.updatedAt);
                     assert.deepEqual(JSON.parse(row.payload), { evidence: expected.report, headSha: HEAD });
@@ -142,13 +205,28 @@ async function startFixture(t: TestContext, port: number) {
                 },
             });
             if (result.status === 'ready') {
-                executions.push([...(job.data.comments ?? []), ...result.overlay].map(comment => comment.id));
+                const cohort = automaticCiDiscussionCohort((job.data.comments ?? []).map(comment => comment.id),
+                    releasedCancelledClaims, result.cohortIds);
+                const human = { id: 401, body: 'human: preserve this' };
+                const history = [first, ...later].map(({ comment }) => ({ id: comment.id, body: comment.body }));
+                const discussion = separateAutomaticCiDiscussion([...history, human], result.overlay, cohort);
+                for (const id of cancelledClaims ?? []) {
+                    assert.ok(!discussion.some(comment => comment.id === id), 'a cancelled row must not reappear in the history');
+                }
+                assert.ok(discussion.includes(human), 'unrelated manual discussion remains visible');
+                executions.push([...new Set([...ordinary, ...result.overlay].map(comment => comment.id))]);
                 await spool.settleHandoff(scope, handle.lease);
             } else assert.equal(result.status, 'skip');
             return result.status;
         }, { connection });
         if (!stopPrimary) assert.equal(await primary.waitUntilFinished(events, 5_000), early ? 'retired' : 'ready');
-        assert.equal(await fallback.waitUntilFinished(events, 5_000), early === 'source' ? 'ready' : 'skip');
+        assert.equal(await fallback.waitUntilFinished(events, 5_000),
+            early && ['source', 'source-edit', 'source-edit-no-newer', 'recovered'].includes(early)
+                && !(cancelledClaims?.includes(101) && cancelledClaims.includes(102)) ? 'ready' : 'skip');
+        if (githubBudgetPause) {
+            assert.equal(budgetReadCount, 2);
+            assert.equal((await queue.getJob(ids.fallbackJobId))?.attemptsMade, 1);
+        }
         // Replay after terminal disposition must not cause another normal task.
         assert.equal(await collect({ route: scope, evidence: later[0].report }), true);
         return executions;
@@ -156,15 +234,15 @@ async function startFixture(t: TestContext, port: number) {
     return { run };
 }
 
-function testLifecycle(name: string, stopPrimary: boolean, expected: number[][], early?: 'global' | 'source' | 'source-then-stop' | 'closed-before-fallback') {
+function testLifecycle(name: string, stopPrimary: boolean, expected: number[][], early?: EarlyExit, options?: { multiSource?: boolean; githubBudgetPause?: boolean; cancelledClaims?: number[] }) {
     test(name, { timeout: 10_000 }, async t => {
         const port = automaticCiFixtureRedisPort();
         if (!port) {
             t.skip('An explicitly isolated Redis port is required for the real BullMQ fixture');
             return;
         }
-        const fixture = await startFixture(t, Number(port));
-        assert.deepEqual(await fixture.run(stopPrimary, early), expected);
+        const fixture = await startFixture(t, Number(port), options?.multiSource);
+        assert.deepEqual(await fixture.run(stopPrimary, early, options?.githubBudgetPause, options?.cancelledClaims), expected);
     });
 }
 
@@ -175,3 +253,44 @@ testLifecycle('a pre-seal PR withdrawal retires every accepted report within one
 testLifecycle('a withdrawn original leaves only the independent accepted reports to the exact fallback', false, [[101, 102]], 'source');
 testLifecycle('a durable Stop after pre-seal source withdrawal wins over fallback', false, [], 'source-then-stop');
 testLifecycle('withdrawal at fallback preflight settles its own transferred reports without a run', false, [], 'closed-before-fallback');
+
+
+testLifecycle('withdrawing one source keeps the independently accepted original sibling and later report', false, [[101, 102]], 'source', { multiSource: true });
+testLifecycle('an edit withdraws the queued revision but a newer verified revision can remain in the one fallback', false, [[100, 101, 102]], 'source-edit', { multiSource: true });
+testLifecycle('an edit with no newer accepted revision leaves only independent reports', false, [[101, 102]], 'source-edit-no-newer', { multiSource: true });
+testLifecycle('a recovered prior publication never re-runs any original reports', false, [[102]], 'recovered', { multiSource: true });
+testLifecycle('an abort without a matching source never authorizes a fallback', false, [], 'missing-source', { multiSource: true });
+testLifecycle('GitHub pause at fallback preflight retains the exact wake and the accepted reports', false, [[101, 102]], 'source', { multiSource: true, githubBudgetPause: true });
+
+test('fallback preflight deferral never extends beyond the maximum collector lifetime or applies to ordinary PR work', async () => {
+    const now = Date.now();
+    const error = new GitHubRateLimitError(now + MAX_AUTOMATIC_CI_COOLDOWN_MS + AUTOMATIC_CI_WAKE_SLACK_MS + 1);
+    const guard = guardWorkerIntake(() => true, { get: async () => null }, async () => { throw error; });
+    const data = {
+        repoOwner: 'test', repoName: 'sample', pullRequestNumber: 23, branchName: 'fixture', comments: [],
+        automaticCiCooldown: { primaryJobId: 'original-1', fallbackJobId: 'fallback-1', role: 'fallback', generation: 'gen', expectedHeadSha: HEAD, route: { branchName: 'fixture' } },
+    };
+    const job = { id: 'fallback-1', name: 'processPullRequestComment', token: 'lock', timestamp: now, data,
+        moveToDelayed: async () => { throw new Error('an out-of-scope fallback must not be delayed'); } };
+    await assert.rejects(guard(job), error);
+    const brief = new GitHubRateLimitError(now + 3_000);
+    const ordinary = guardWorkerIntake(() => true, { get: async () => null }, async () => { throw brief; });
+    await assert.rejects(ordinary({ ...job, data: { ...data, automaticCiCooldown: undefined } }), brief);
+});
+
+testLifecycle('released cancellation fences an accepted report before the primary joins it to its original inputs',
+    false, [[100, 102]], undefined, { multiSource: true, cancelledClaims: [101] });
+testLifecycle('released cancellation fences an accepted report even when fallback joins after the predecessor gate',
+    false, [[102]], 'source', { multiSource: true, cancelledClaims: [101] });
+testLifecycle('fallback settles without execution when every accepted report was a released cancelled claim',
+    false, [], 'source', { multiSource: true, cancelledClaims: [101, 102] });
+
+testLifecycle('a durable cancelled source stays out of fallback history after the edit removes its only accepted row',
+    false, [[101, 102]], 'source-edit-no-newer', { multiSource: true, cancelledClaims: [100] });
+
+test('only automatic batch history uses the cancellation fence, even without a collector', () => {
+    const cancelled = { id: 100, body: 'canceled instruction' };
+    const manual = { id: 401, body: 'independent human discussion' };
+    assert.deepEqual(separateAutomaticCiDiscussion([cancelled, manual], [], automaticCiDiscussionCohort([], new Set([100]))), [manual]);
+    assert.deepEqual(separateAutomaticCiDiscussion([cancelled, manual], []), [cancelled, manual]);
+});

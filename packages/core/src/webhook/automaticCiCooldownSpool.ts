@@ -120,7 +120,10 @@ local function closeCollection(winner, retire, excluded)
     for _, field in ipairs(redis.call('HKEYS', key)) do
         if string.sub(field, 1, 2) == 'p:' then
             local id = string.sub(field, 3)
-            if not retire and not excluded[id] then
+            local cutoff = excluded[id]
+            local revision = cutoff and tonumber(redis.call('HGET', key, 'r:' .. id))
+            local withheld = cutoff and (cutoff == 'all' or not revision or revision <= tonumber(cutoff))
+            if not retire and not withheld then
                 redis.call('HSET', key, 'h:' .. id, redis.call('HGET', key, field))
             end
             redis.call('HDEL', key, field)
@@ -147,7 +150,7 @@ if op == 'finish-delivery' then
     end
     if not isPrimary then return {'duplicate'} end
     local excluded = {}
-    for i = 6, #ARGV do excluded[ARGV[i]] = true end
+    for i = 6, #ARGV, 2 do excluded[ARGV[i]] = ARGV[i + 1] end
     local retire = ARGV[5] ~= 'handoff'
     closeCollection(retire and primary or fallback, retire, excluded)
     return {retire and 'terminal' or 'sealed'}
@@ -417,10 +420,14 @@ export class AutomaticCiCooldownSpool {
 
     /** Non-executing disposition before queue acknowledgement, even if neither job ever gets the PR lease. */
     async finishQueueDelivery(scope: AutomaticCiSpoolScope, delivery: { queueQualifiedName: string; jobId: string; lockToken: string },
-        { peerJobId, disposition, excluded }: { peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff'; excluded: number[] }): Promise<void> {
+        { peerJobId, disposition, excluded }: { peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff'; excluded: Array<{ id: number; throughRevision?: number }> }): Promise<void> {
         jobIdentity(peerJobId);
-        for (const id of excluded) positiveInteger(id, 'excluded comment');
-        const [status] = await this.call(scope, 'finish-delivery', delivery, peerJobId, disposition, ...excluded);
+        const exclusions = excluded.flatMap(({ id, throughRevision }) => {
+            positiveInteger(id, 'excluded comment');
+            if (throughRevision !== undefined) positiveInteger(throughRevision, 'excluded revision');
+            return [id, throughRevision ?? 'all'];
+        });
+        const [status] = await this.call(scope, 'finish-delivery', delivery, peerJobId, disposition, ...exclusions);
         if (!['missing', 'duplicate', 'terminal', 'sealed'].includes(status)) throw new Error(`Could not finish automatic CI primary: ${status}`);
     }
 

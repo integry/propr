@@ -47,6 +47,7 @@ type Activation =
 type WorkerJob = Pick<Job<CommentJobData>, 'id' | 'data' | 'token' | 'moveToDelayed'>;
 type WorkerSpool = Pick<AutomaticCiCooldownSpool, 'claim' | 'seal' | 'readHandoff' | 'settleHandoff' | 'deferExecution' | 'withdraw'>;
 type PrimaryState = 'primary-stopped' | 'primary-unavailable' | undefined;
+type ExcludedSource = { id: number; throughRevision?: number };
 
 function hasNonAutomaticIntent(data: CommentJobData): boolean {
     return Boolean((data.commandMode && data.commandMode !== 'default')
@@ -76,9 +77,31 @@ export function automaticCiBatchHandle(
     return { scope, lease: { jobId: job.id, lockKey, lockToken }, descriptor, correlationId: job.data.correlationId };
 }
 
+function exclusionsForHandoff(data: CommentJobData, result: JobResult): ExcludedSource[] | undefined {
+    const originals = data.comments ?? [];
+    if (result.status === 'cancelled' && (result.reason === 'comment_deleted' || result.reason === 'comment_edited')) {
+        const id = result.automaticCiWithdrawnCommentId;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return;
+        const source = originals.find(comment => comment.id === id && comment.type === 'issue'
+            && comment.automaticCiReport?.commentId === id);
+        // Only the webhook's matching queued source can authorize source-only
+        // handoff. Do not treat an unscoped abort as permission to run siblings.
+        if (!source?.automaticCiReport) return;
+        if (result.reason === 'comment_deleted') return [{ id }];
+        const throughRevision = source.automaticCiReport.updatedAt;
+        if (!Number.isSafeInteger(throughRevision) || throughRevision <= 0) return;
+        return [{ id, throughRevision }];
+    }
+    if ((result.status === 'skipped' && result.reason === 'cancelled_predecessor_claims')
+        || (result.automaticCiRecoveredPublication === true && (result.status === 'complete' || result.status === 'partial'))) {
+        // This is whole-prior-claim disposition, not a single webhook abort.
+        return originals.map(comment => ({ id: comment.id }));
+    }
+}
+
 /** Called before successful queue acknowledgement, never on a thrown in-place delay.
  * A finished queue row alone is not authority: only an actual source withdrawal or
- * an already recovered publication may hand its *other* reports to the registered wake. */
+ * an already recovered publication may hand its independent reports to the registered wake. */
 export async function finishAutomaticCiQueueAttempt(
     job: Pick<Job<CommentJobData>, 'id' | 'data' | 'queueQualifiedName' | 'token'>, result: JobResult,
     spool?: Pick<AutomaticCiCooldownSpool, 'finishQueueDelivery'>,
@@ -88,20 +111,18 @@ export async function finishAutomaticCiQueueAttempt(
     const fallback = handle.descriptor.role === 'fallback';
     if (fallback && result.status !== 'cancelled') return;
     if (!job.token) throw new Error('Finishing an automatic CI primary requires its active delivery lease');
-    const sourceOnly = (result.status === 'cancelled' && (result.reason === 'comment_deleted' || result.reason === 'comment_edited'))
-        || (result.status === 'skipped' && result.reason === 'cancelled_predecessor_claims')
-        || (result.automaticCiRecoveredPublication === true && (result.status === 'complete' || result.status === 'partial'));
+    const excluded = fallback ? undefined : exclusionsForHandoff(job.data, result);
     if (!spool) {
         const { AutomaticCiCooldownSpool, getIssueQueue } = await import('@propr/core');
         const redis = await (await getIssueQueue()).client;
         if (!supportsCooldownSpool(redis)) throw new Error('Automatic CI primary disposition requires the queue Redis connection');
         spool = new AutomaticCiCooldownSpool(redis);
     }
-    const disposition = sourceOnly && !fallback ? 'handoff' : result.status === 'cancelled' ? 'withdraw' : 'retire';
+    const disposition = excluded ? 'handoff' : result.status === 'cancelled' ? 'withdraw' : 'retire';
     await spool.finishQueueDelivery(handle.scope, {
         jobId: handle.lease.jobId, lockToken: job.token, queueQualifiedName: job.queueQualifiedName,
     }, { peerJobId: fallback ? handle.descriptor.primaryJobId : handle.descriptor.fallbackJobId, disposition,
-        excluded: sourceOnly ? (job.data.comments ?? []).map(comment => comment.id) : [] });
+        excluded: excluded ?? [] });
 }
 
 type PrimaryQueueRecord = Pick<Job<CommentJobData>, 'id' | 'data' | 'getState' | 'attemptsMade' | 'opts'>;
@@ -151,6 +172,8 @@ type ActivationParams = {
     readPrimary: (handle: BatchHandle) => Promise<PrimaryState>;
     verify: (scope: AutomaticCiSpoolScope, row: AutomaticCiSpoolComment) => Promise<VerifiedAutomaticCiOverlay>;
     checkActive: () => Promise<boolean>;
+    /** Released cancelled claims read for this PR under the same processing lease. */
+    releasedCancelledClaims?: ReadonlySet<number>;
     now?: () => number;
 };
 
@@ -179,7 +202,7 @@ async function obtainAutomaticCiClaim(params: ActivationParams) {
 }
 
 async function readVerifiedOverlay(params: ActivationParams): Promise<Activation> {
-    const { handle, spool, verify, checkActive, now = Date.now } = params;
+    const { handle, spool, verify, checkActive, releasedCancelledClaims, now = Date.now } = params;
     const { scope, lease, descriptor } = handle;
     const handoff = await spool.readHandoff(scope, lease);
     if (handoff.status === 'terminal') return { status: 'skip' };
@@ -188,6 +211,10 @@ async function readVerifiedOverlay(params: ActivationParams): Promise<Activation
     const overlay: UnprocessedComment[] = [];
     let headSha: string | undefined;
     for (const row of handoff.comments) {
+        // A cancelled claim is ineligible even if this delivery had no
+        // original inputs at the predecessor gate. Keep it in cohortIds
+        // below so its raw body cannot return as a discussion prompt.
+        if (releasedCancelledClaims?.has(row.id)) continue;
         const current = await verify(scope, row);
         if (current.status === 'unverified') return waitForBatch(now);
         if (current.status === 'stale') continue;
@@ -239,6 +266,20 @@ export async function delayAutomaticCiJob(job: WorkerJob, when: number): Promise
     if (!job.token) throw new Error('Automatic CI defer requires the live queue token');
     await job.moveToDelayed(Math.max(when, Date.now() + 1_000), job.token);
     throw new DelayedError();
+}
+
+/** A budget pause while checking intent precedes all fallback execution. Do
+ * not spend generic retry attempts or create a new delivery while GitHub is
+ * unavailable. Keep the original marker and let the next pickup re-check it. */
+export async function deferAutomaticCiFallbackPreflight(
+    job: WorkerJob & Partial<Pick<Job<CommentJobData>, 'timestamp'>>, error: unknown,
+): Promise<void> {
+    if (automaticCiBatchHandle(job, '', '')?.descriptor.role !== 'fallback' || !job.timestamp) return;
+    const { GitHubRateLimitError } = await import('@propr/core');
+    if (!(error instanceof GitHubRateLimitError)) return;
+    const when = Math.max(Date.now() + 1_000, error.retryAt);
+    if (!await verifyFreshMissingCollector(job.timestamp, when)) return;
+    await delayAutomaticCiJob(job, when);
 }
 
 export async function verifyFreshMissingCollector(timestamp: number, now = Date.now()): Promise<boolean> {
