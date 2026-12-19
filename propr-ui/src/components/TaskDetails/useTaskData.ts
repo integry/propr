@@ -279,9 +279,13 @@ export const useTaskData = (taskId: string | undefined) => {
     }
   }, [requestScopeKey, taskId]);
 
+  const dotImplementation = taskInfo?.dotImplementationStatus || taskInfo?.llmProvider === 'dot' || taskInfo?.modelName?.startsWith('dot-');
   const scheduleTaskHistoryRefresh = useLiveRefreshScheduler({
     isConnected,
     refresh: fetchTaskHistory,
+    // Dot milestones are lease-scoped MCP writes, not task-state socket events.
+    // Reuse the visibility-aware coordinator for an open, active Dot task.
+    connectedPollMs: dotImplementation && !isFinishedTask(history.at(-1)?.state) ? 10_000 : undefined,
     scopeKey: requestScopeKey,
   });
 
