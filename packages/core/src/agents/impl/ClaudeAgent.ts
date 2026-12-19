@@ -1,4 +1,4 @@
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 /** Claude Agent Implementation. */
 
@@ -13,7 +13,7 @@ import {
     AnalysisResult,
     AnalyzeOptions
 } from '../types.js';
-import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
+import { assertNativeGoalRuntime, resolveNativeGoalLaunch, runAgent } from '../runtime/registry.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
 import {
     verifyWorktreeStructure,
@@ -170,7 +170,7 @@ export class ClaudeAgent implements Agent {
 
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'claude',
-                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
                     timeout: this.timeoutMs, cwd: worktreePath, onSessionId, onContainerId,
                     worktreePath, stdinData: prompt, taskId,
                     streamToRedis: true, preserveOutputOnTimeout: true, model: effectiveModel,
@@ -259,13 +259,11 @@ export class ClaudeAgent implements Agent {
      * the session's stream-json stdin and resumes the exact session later.
      */
     private async executeNativeGoal(options: AgentTaskOptions, model: string): Promise<AgentExecutionResult> {
-        const {
-            worktreePath, issueRef, systemPrompt, tools, environment, taskId,
-            reasoningLevel, resumeSessionId,
-        } = options;
+        const { worktreePath, issueRef, systemPrompt, tools, environment, taskId, reasoningLevel, resumeSessionId } = options;
         const startTime = Date.now();
         try {
-            assertNativeGoalRuntime(this.config);
+            const { runner: admissionRunner, remote } = resolveNativeGoalLaunch(this.config);
+            const goalConfig = { ...this.config, runtime: admissionRunner.id };
             await setWorktreeOwnership(worktreePath, issueRef.number, {
                 protectGitMetadata: environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct',
             });
@@ -276,11 +274,11 @@ export class ClaudeAgent implements Agent {
             // An identity persisted before the provider wrote its first
             // transcript record has nothing to resume; start it under that id.
             const resumable = Boolean(resumeSessionId) && await claudeSessionTranscriptExists(transcriptPath);
-            if (!getAgentRuntime(this.config).capabilities.supportsBindMounts) return await runClaudeRemoteGoalAttempt(options, { config: this.config, maxTurns: this.maxTurns, timeoutMs: this.timeoutMs, model, sessionId, transcriptPath, resumable, effectiveReasoningLevel, worktreeGitContent });
+            if (remote) return await runClaudeRemoteGoalAttempt(options, { config: goalConfig, maxTurns: this.maxTurns, timeoutMs: this.timeoutMs, model, sessionId, transcriptPath, resumable, effectiveReasoningLevel, worktreeGitContent });
             const operatorQuestions = await this.prepareOperatorQuestions(options);
             // The attempt binds the question launch to its own deadline before building the container.
             const buildGoalDockerArgs = async (boundQuestions?: OperatorQuestionLaunch) => {
-                assertNativeGoalRuntime(this.config);
+                assertNativeGoalRuntime(goalConfig);
                 const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
                 return buildDockerArgs(this.config, this.maxTurns, {
                     worktreePath, githubToken, gitMountArgs, modelName: model, issueNumber: issueRef.number,
@@ -292,7 +290,7 @@ export class ClaudeAgent implements Agent {
             };
             const response = await executeClaudeNativeGoal(
                 { ...options, resumeSessionId: resumable ? sessionId : undefined },
-                { agentAlias: this.config.alias, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, buildDockerArgs: buildGoalDockerArgs, sessionId, transcriptPath, model, timeoutMs: this.timeoutMs, operatorQuestions },
+                { agentAlias: this.config.alias, admissionRunner, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars }, buildDockerArgs: buildGoalDockerArgs, sessionId, transcriptPath, model, timeoutMs: this.timeoutMs, operatorQuestions },
             ).finally(() => operatorQuestions && removeOperatorQuestionExchange(operatorQuestions));
             if (effectiveReasoningLevel) response.reasoningLevel = effectiveReasoningLevel;
             if (response.success) verifyWorktreePostExecution(worktreePath, issueRef.number, worktreeGitContent);

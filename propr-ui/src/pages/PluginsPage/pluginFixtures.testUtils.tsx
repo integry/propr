@@ -46,7 +46,7 @@ export function examplePlugin(overrides: Partial<PluginView> = {}): PluginView {
           { kind: 'https', name: 'example-remote', url: 'https://mcp.example.com/mcp', tools: ['search'], capability: 'read', authentication: 'oauth', connection: 'example-account' },
           { kind: 'package', name: 'example-local', ecosystem: 'npm', package: 'propr-fixture-mcp', version: '1.0.0', tools: ['echo'], capability: 'read', secretEnv: [{ name: 'FIXTURE_TOKEN', connection: 'example-token' }] },
         ],
-        skills: ['example-notes'], automationTemplates: ['example-weekly-digest'], commands: [{ name: 'example-notes', description: 'Write release notes for the work so far', where: ['pull_request', 'issue'], kind: 'prompt', skills: ['example-notes'], servers: ['example-remote'], needsWrite: false, shared: false, specific: [] }], subscriptions: [], webhooks: [],
+        skills: ['example-notes'], automationTemplates: ['example-weekly-digest'], commands: [{ name: 'example-notes', description: 'Write release notes for the work so far', where: ['pull_request', 'issue'], kind: 'prompt', skills: ['example-notes'], servers: ['example-remote'], needsWrite: false, shared: false, specific: [] }], subscriptions: [], webhooks: [], runnerProviders: [],
       },
     },
     connections: [
@@ -93,6 +93,34 @@ export function exampleAt(step: Step, repositories: string[] | null = null): Plu
       skills: [{ name: 'example-notes', managed: { kind: 'skill', bundleId: 'bundle-1', enabled: true, active }, href: '/api/instance/extensions/v1' }],
       automationTemplates: [{ id: 'example-weekly-digest', catalogId: 'example-weekly-digest', available: enabled, href: '/api/automation-definitions/templates' }],
     },
+  };
+}
+
+/** A runner-provider plugin shaped like Fly Machines: one required token, no settings, one runner type. */
+export function runnerPluginAt(step: Step | 'available', repositories: string[] | null = null): PluginView {
+  const enabled = step === 'enabled';
+  const tokenSet = step === 'connected' || enabled;
+  return {
+    id: 'cloud-machines', available: true, state: step === 'available' ? 'available' : enabled ? 'enabled' : 'installed',
+    installation: step === 'available' ? null : {
+      installedVersion: '1.0.0', enabled, settings: {}, repositories, grantedPermissions: ['runners.provision'], acknowledgements: {},
+      installedBy: '42', installedAt: Date.UTC(2026, 11, 1), updatedBy: '42', updatedAt: Date.UTC(2026, 11, 1),
+    },
+    manifest: {
+      id: 'cloud-machines', name: 'Cloud Machines', description: 'Runs each ProPR run in a one-off cloud machine.', version: '1.0.0', category: 'deployment',
+      permissions: [{ name: 'runners.provision', description: 'Start and stop runner machines' }],
+      connections: [{ type: 'token', name: 'api-token', label: 'Cloud deploy token', required: true }],
+      settings: { type: 'object', properties: {}, required: [] },
+      outboundHosts: ['api.cloud.example'], outboundHostsFromSettings: [],
+      contributes: {
+        mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: [], webhooks: [],
+        runnerProviders: [{ id: 'machine', name: 'Cloud Machine', mode: 'ephemeral' }],
+      },
+    } as never,
+    connections: [{ name: 'api-token', type: 'token', label: 'Cloud deploy token', state: tokenSet ? 'connected' : 'not_connected', required: true }],
+    needsApproval: false, pendingPermissions: [], pendingAcknowledgements: [],
+    enableBlockers: tokenSet ? [] : ['Connection Cloud deploy token (api-token) is not set'],
+    contributions: { mcpServers: [], skills: [], automationTemplates: [] },
   };
 }
 

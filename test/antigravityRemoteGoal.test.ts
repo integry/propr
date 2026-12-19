@@ -324,6 +324,25 @@ describe('Antigravity conversation store carry', () => {
         assert.doesNotThrow(() => assertAntigravityGoalResumableOnDocker('goal-docker', undefined, root));
     });
 
+    test('a remote Antigravity goal only dispatches to the selected runner, not to the full runner list', () => {
+        const oldDir = process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH;
+        const oldToken = process.env.PROPR_SPRITES_TOKEN;
+        process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH = dir('ordered-runners');
+        process.env.PROPR_SPRITES_TOKEN = 'fixture-token';
+        try {
+            const config = { id: 'agy', type: 'antigravity', alias: 'antigravity', enabled: true, runtime: ['sprites', 'docker'] } as AgentConfig;
+            const launch = remoteAntigravityGoalLaunch(config, { goalId: 'goal-ordered', worktreePath: '/tmp/worktree' },
+                () => assert.fail('no run spec is built'), { agentAlias: 'antigravity', timeout: 1000 });
+            assert.equal(launch?.config.runtime, 'sprites');
+            assert.deepEqual(config.runtime, ['sprites', 'docker']);
+        } finally {
+            if (oldDir === undefined) delete process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH;
+            else process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH = oldDir;
+            if (oldToken === undefined) delete process.env.PROPR_SPRITES_TOKEN;
+            else process.env.PROPR_SPRITES_TOKEN = oldToken;
+        }
+    });
+
     test('switching a remote-started goal to Docker is refused before anything runs', () => {
         const root = dir('switch-stores');
         const previous = process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH;

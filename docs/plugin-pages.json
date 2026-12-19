@@ -8,5 +8,7 @@
   "plugins/sentry",
   "plugins/notion",
   "plugins/cloudflare",
-  "plugins/vercel"
+  "plugins/vercel",
+  "plugins/hetzner-cloud",
+  "plugins/fly-machines"
 ]

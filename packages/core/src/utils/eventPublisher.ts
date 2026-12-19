@@ -25,6 +25,7 @@ import {
   type GoalUpdateTriggerPayload,
   type NotificationUpdatePayload,
   type UsageUpdatePayload,
+  type RunnerUpdatePayload,
   type EventPayload
 } from '@propr/shared';
 // The activity envelope's own payload shapes. The barrel exports the shell
@@ -567,6 +568,14 @@ class EventPublisher {
       occurredAt: params.occurredAt ?? new Date().toISOString()
     };
     return this.bestEffort.publish(REDIS_CHANNELS.USAGE, payload);
+  }
+
+  /**
+   * Publish a runner state, count or load change. Best effort: the Runners
+   * page re-reads the status on its next change or refresh.
+   */
+  async publishRunnerUpdate(payload: RunnerUpdatePayload): Promise<boolean> {
+    return this.bestEffort.publish(REDIS_CHANNELS.RUNNERS, payload);
   }
 
   async close(): Promise<void> {

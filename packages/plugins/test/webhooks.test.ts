@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  PluginDeliveryError, PluginSdkError, parsePluginManifest, validatePluginSettings,
+  INSTANCE_EVENT_STREAM, PluginDeliveryError, PluginSdkError, parsePluginManifest, validatePluginSettings,
   type PluginEventInput, type PluginSettingValues, type RepositoryEvent,
 } from '@propr/shared';
 import { PLUGINS_ROOT, getOfficialPlugin } from '../src/index.js';
@@ -15,6 +15,7 @@ import { eventSelected, readEventSelection, repositorySelected } from '../_share
 
 const manifest = getOfficialPlugin('webhooks', { includeDevelopment: false })!.manifest;
 const ALL_EVENTS = manifest.contributes.subscriptions.map(s => s.on);
+const RUNNER_EVENTS = ['runner.connected', 'runner.disconnected', 'runner.at_limit', 'runner.provision_failed'];
 const SECRETS = { 'target-1-secret': 'whsec-target-one-0123456789abcdef', 'target-2-secret': 'whsec-target-two-0123456789abcdef', 'target-3-secret': 'whsec-target-three-0123456789abcd' };
 
 let seq = 100;
@@ -22,7 +23,8 @@ function event(on: string, overrides: Partial<RepositoryEvent> = {}): PluginEven
   const [domain, type] = on.split('.') as [RepositoryEvent['domain'], string];
   const s = overrides.seq ?? ++seq;
   const base: RepositoryEvent = {
-    seq: s, repository: 'acme/api', domain, type, entityId: domain === 'task' ? 'task-42' : domain === 'epic_queue' ? '7' : '12',
+    seq: s, repository: domain === 'runner' ? INSTANCE_EVENT_STREAM : 'acme/api', domain, type,
+    entityId: domain === 'task' ? 'task-42' : domain === 'epic_queue' ? '7' : domain === 'runner' ? 'gpu-box' : '12',
     prNumber: domain === 'pull_request' ? 12 : null, issueNumber: domain === 'epic_queue' ? 30 : null, planId: domain === 'epic_queue' ? 'plan-1' : null,
     headSha: domain === 'pull_request' ? '0123456789abcdef0123456789abcdef01234567' : null, payload: {}, occurredAt: '2026-11-16T12:00:00.000Z',
   };
@@ -60,15 +62,21 @@ test('the manifest is valid, derives its outbound hosts from the three target UR
   assert.deepEqual(manifest.permissions, ['events.read']);
   assert.deepEqual(ALL_EVENTS, [
     'pull_request.opened', 'pull_request.review_scored', 'pull_request.ultrafix_ended', 'pull_request.merged', 'pull_request.closed',
-    'task.queued', 'task.started', 'task.completed', 'task.failed', 'task.cancelled', 'epic_queue.blocked', 'epic_queue.completed',
+    'task.queued', 'task.started', 'task.completed', 'task.failed', 'task.cancelled', 'epic_queue.blocked', 'epic_queue.completed', ...RUNNER_EVENTS,
   ]);
+  for (const slot of [1, 2, 3]) {
+    const events = manifest.settings.properties[`target${slot}Events`];
+    assert.ok(events.type === 'array');
+    assert.deepEqual(events.items.enum, ALL_EVENTS);
+    assert.deepEqual(events.default, ALL_EVENTS.filter(on => on !== 'runner.connected'), 'a new installation sends every event but runner connections');
+  }
   assert.ok(manifest.contributes.subscriptions.every(s => s.handler === 'deliver'));
   assert.deepEqual(manifest.connections.map(c => [c.name, c.type]), [['target-1-secret', 'signing_secret'], ['target-2-secret', 'signing_secret'], ['target-3-secret', 'signing_secret']]);
 });
 
 test('every selected event produces one POST to each matching target; unselected events and filtered repositories produce none', async () => {
   const k = kit({
-    target1Url: 'https://hooks.one.example/propr',
+    target1Url: 'https://hooks.one.example/propr', target1Events: ALL_EVENTS,
     target2Url: 'https://hooks.two.example/in?source=propr', target2Events: ['pull_request.merged', 'task.failed'],
     target3Url: 'https://hooks.three.example/x', target3Repositories: ['Acme/Web'],
   });
@@ -76,15 +84,20 @@ test('every selected event produces one POST to each matching target; unselected
     const before = k.requests.length;
     const result = await deliver(event(on), k.ctx);
     const sent = k.requests.slice(before);
-    const expected = ['https://hooks.one.example/propr', ...(['pull_request.merged', 'task.failed'].includes(on) ? ['https://hooks.two.example/in?source=propr'] : [])];
+    // Runner events belong to no repository: target 3's repository filter does not hold them back (its default events skip connections).
+    const third = on.startsWith('runner.') && on !== 'runner.connected';
+    const expected = [
+      'https://hooks.one.example/propr', ...(['pull_request.merged', 'task.failed'].includes(on) ? ['https://hooks.two.example/in?source=propr'] : []),
+      ...(third ? ['https://hooks.three.example/x'] : []),
+    ];
     assert.deepEqual(sent.map(r => r.url), expected, on);
-    assert.deepEqual(result.delivered, expected.map((_, i) => (i === 0 ? 'target-1' : 'target-2')), on);
+    assert.deepEqual(result.delivered, expected.map(url => (url.includes('one') ? 'target-1' : url.includes('two') ? 'target-2' : 'target-3')), on);
     for (const request of sent) {
       assert.equal(request.init.method, 'POST');
       assert.equal(request.init.headers!['content-type'], 'application/json');
       assert.equal(request.init.headers![WEBHOOK_HEADERS.event], on);
       assert.equal(JSON.parse(request.init.body!).event, on);
-      assert.equal(request.connection, request.url.includes('two') ? 'target-2-secret' : 'target-1-secret');
+      assert.equal(request.connection, request.url.includes('two') ? 'target-2-secret' : request.url.includes('three') ? 'target-3-secret' : 'target-1-secret');
       assert.ok(verify(request, SECRETS[request.connection as keyof typeof SECRETS]), `${on}: the signature verifies with the target's secret`);
     }
   }
@@ -113,7 +126,7 @@ test('a delivery id is stable per event and target; the envelope is versioned an
     pullRequest: { number: 12, url: 'https://github.com/acme/api/pull/12', headSha: '0123456789abcdef0123456789abcdef01234567', state: null },
     issue: null, task: null,
     review: { score: 87.5, goal: 90, goalReached: false, source: 'ultrafix', cycle: 2, reviewerModel: 'claude-opus-5-5' },
-    ultrafix: null, epicQueue: null,
+    ultrafix: null, epicQueue: null, runner: null,
   });
   const task = webhookEnvelope(event('task.failed', { payload: { taskId: 'task-42', kind: 'implementation', issueNumber: 9, prNumber: null, agent: 'claude', model: 'claude-opus-5-5', attempts: 2, status: 'failed', terminalReason: 'timed_out', durationMs: 61000, pullRequest: null, failureCategory: 'timed_out' } }).event, 'x');
   assert.deepEqual(task.task, { id: 'task-42', kind: 'implementation', state: 'failed', agent: 'claude', model: 'claude-opus-5-5', attempts: 2, terminalReason: 'timed_out', failureCategory: 'timed_out', durationMs: 61000, pullRequestOutcome: null });
@@ -122,6 +135,25 @@ test('a delivery id is stable per event and target; the envelope is versioned an
   assert.deepEqual(blocked.epicQueue, { id: '7', planId: 'plan-1', state: 'blocked', headIssue: 31 });
   const merged = webhookEnvelope(event('pull_request.merged').event, 'x');
   assert.equal(merged.pullRequest!.state, 'merged');
+
+  // Runner events: the instance stream is not a GitHub repository, and the runner part carries the event's fields.
+  const usedBy = ['claude-prod', 'codex'];
+  const disconnected = webhookEnvelope(event('runner.disconnected', { payload: { runner: 'gpu-box', name: 'GPU box', kind: 'docker', usedBy } }).event, 'x');
+  assert.deepEqual(disconnected.repository, { fullName: '_instance/runners', url: null });
+  assert.deepEqual([disconnected.pullRequest, disconnected.issue, disconnected.task], [null, null, null]);
+  assert.deepEqual(disconnected.runner, { id: 'gpu-box', state: 'disconnected', kind: 'docker', usedBy, name: 'GPU box' });
+  const atLimit = webhookEnvelope(event('runner.at_limit', {
+    payload: { runner: 'gpu-box', kind: 'docker', limit: 4, running: 4, waiting: 3, since: '2026-11-16T11:54:00.000Z', sustainedSeconds: 360, usedBy },
+  }).event, 'x');
+  assert.deepEqual(atLimit.runner, { id: 'gpu-box', state: 'at_limit', kind: 'docker', usedBy, limit: 4, running: 4, waiting: 3, since: '2026-11-16T11:54:00.000Z', sustainedSeconds: 360 });
+  const failed = webhookEnvelope(event('runner.provision_failed', {
+    entityId: 'cloud-pool',
+    payload: { runner: 'cloud-pool', plugin: 'hetzner', provider: 'cx', provisioningId: 'prov-7f3a', attempt: 3, retrying: false, error: 'create failed: https://u:p@api.hetzner.cloud/v1?token=abc password=hunter2' },
+  }).event, 'x');
+  assert.deepEqual(failed.runner, {
+    id: 'cloud-pool', state: 'provision_failed', plugin: 'hetzner', provider: 'cx', provisioningId: 'prov-7f3a', attempt: 3, retrying: false,
+    error: 'create failed: https://api.hetzner.cloud password=[redacted]',
+  });
 });
 
 test('a 429 with Retry-After is retried after the delay, and the retry sends only to the targets still owed', async () => {
@@ -267,7 +299,7 @@ test('no payload contains code, logs, prompt text, tool output or credentials', 
     reviewerModel: prose, source: prose, outcome: prose, baseRef: prose, taskId: prose, score: SENTINEL, attempts: SENTINEL, nested: { secret: SENTINEL },
   };
   const secrets = { 'target-1-secret': `${SENTINEL}-signing-secret` };
-  const k = kit({ target1Url: 'https://hooks.one.example/propr' }, secrets);
+  const k = kit({ target1Url: 'https://hooks.one.example/propr', target1Events: ALL_EVENTS }, secrets);
   for (const on of ALL_EVENTS) await deliver(event(on, { payload: leaky, entityId: on.startsWith('task') ? prose : '12' }), k.ctx);
   assert.equal(k.requests.length, ALL_EVENTS.length);
   for (const request of k.requests) {
@@ -287,7 +319,7 @@ test('the signature test vector in the docs verifies with the documented algorit
   const field = (name: string) => new RegExp(`^${name}: (.*)$`, 'm').exec(vector)![1];
   const secret = field('Secret'); const timestamp = field('X-ProPR-Timestamp'); const body = field('Body'); const signature = field('X-ProPR-Signature');
   assert.equal(signature, `sha256=${createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')}`);
-  assert.equal(signature, 'sha256=0cd0e98a705d1a6619a32f0aac9963a02f059fe3d1b09630b3587b82036003dc');
+  assert.equal(signature, 'sha256=3c8c4e5489a7f14fc545bd88a026b9ecd7cef55c1d4860621adc0796cf60dc3d');
   // The body is the envelope the handler builds for that event.
   const input = event('pull_request.merged', { seq: 4211, headSha: null, occurredAt: '2025-11-16T12:00:00.000Z' });
   assert.equal(JSON.stringify(webhookEnvelope(input.event, 'evt-4211-deliver.target-1')), body);
@@ -300,5 +332,8 @@ test('the shared event selection matches event names and repositories without le
   assert.equal(eventSelected(selection, { domain: 'task', type: 'failed', repository: 'acme/api' }), false);
   assert.equal(eventSelected(selection, { domain: 'task', type: 'completed', repository: 'acme/web' }), false);
   assert.equal(repositorySelected([], 'any/repo'), true);
+  // Instance-level events (runners) pass any repository filter: they belong to no repository.
+  assert.equal(eventSelected({ events: ['runner.at_limit'], repositories: ['acme/api'] }, { domain: 'runner', type: 'at_limit', repository: INSTANCE_EVENT_STREAM }), true);
+  assert.equal(repositorySelected(['acme/api'], INSTANCE_EVENT_STREAM), true);
   assert.deepEqual(webhookTargets({ target1Url: 'http://insecure.example/x', target2Url: 'https://ok.example/x' }).map(t => t.name), ['target-2']);
 });

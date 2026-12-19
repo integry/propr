@@ -3,7 +3,7 @@ import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { sumComputeUsage, type AgentRunComputeUsage } from '../runtime/computeUsage.js';
 import type { AgentRunOptions } from '../runtime/dockerRuntime.js';
 import { stageRemoteGoalSession, type CollectedGoalSession, type RemoteGoalSessionStage, type ReturnedGoalSession } from '../runtime/goalSessionState.js';
-import { getAgentRuntime, runAgent } from '../runtime/registry.js';
+import { resolveNativeGoalLaunch, runAgent } from '../runtime/registry.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec } from '../runtime/types.js';
 import type { AgentConfig, AgentExecutionResult, AgentTaskOptions } from '../types.js';
 import type { AntigravityInvocation } from './antigravityGoalStream.js';
@@ -302,13 +302,14 @@ export function remoteAntigravityGoalLaunch(
     buildRunSpec: AntigravityRemoteGoalLaunch['buildRunSpec'],
     runOptions: Pick<AgentRunOptions, 'agentAlias' | 'diagnostics' | 'timeout' | 'model'>,
 ): AntigravityRemoteGoalLaunch | undefined {
-    if (getAgentRuntime(config).capabilities.supportsBindMounts) {
+    const { runner, remote } = resolveNativeGoalLaunch(config);
+    if (!remote) {
         assertAntigravityGoalResumableOnDocker(options.goalId, options.resumeConversationId || options.resumeSessionId);
         return undefined;
     }
     if (!options.goalId) throw new Error('Antigravity goal runs need the goal identity to keep their conversation');
     return {
-        config, buildRunSpec,
+        config: { ...config, runtime: runner.id }, buildRunSpec,
         storeDir: prepareAntigravityGoalStore(options.goalId, options.resumeConversationId || options.resumeSessionId),
         runOptions: { ...runOptions, cwd: options.worktreePath, worktreePath: options.worktreePath, taskId: options.taskId },
     };

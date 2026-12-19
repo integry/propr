@@ -11,6 +11,8 @@
     { "id": "notion" },
     { "id": "cloudflare" },
     { "id": "vercel" },
+    { "id": "hetzner-cloud" },
+    { "id": "fly-machines" },
     { "id": "example-pack", "development": true }
   ]
 }

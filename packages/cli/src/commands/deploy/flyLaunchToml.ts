@@ -39,10 +39,12 @@ import { FLY_EXIT_STOPS_MACHINE_ENV, FLY_LAUNCH_ENV } from "@propr/shared";
 import {
   buildAppEnv,
   buildHttpService,
+  buildRunnerService,
   restartPolicy,
   FLY_API_PORT,
   FLY_DATA_PATH,
   FLY_DEFAULTS,
+  FLY_RUNNER_PORT,
   vmSizeLabel,
   type FlyDeployPlan,
   type JsonObject,
@@ -105,6 +107,7 @@ export function renderFlyLaunchToml(configPath: string, version: string): string
   const fromSource = configPath === FLY_LAUNCH_SOURCE_CONFIG;
   const plan = { ...flyLaunchPlan(), idleShutdownAfter: FLY_DEFAULTS.idleShutdownAfter };
   const service = buildHttpService(plan);
+  const runnerService = buildRunnerService();
   const [check] = service.checks as JsonObject[];
   const env = flyLaunchEnv();
   const lines = [
@@ -158,6 +161,19 @@ export function renderFlyLaunchToml(configPath: string, version: string): string
     `  interval = ${toml(check.interval)}`,
     `  timeout = ${toml(check.timeout)}`,
     `  grace_period = ${toml(check.grace_period)}`,
+    "",
+    "# Dial-out runners join the public URL on port 8443. This port never starts a",
+    "# stopped Machine, so a runner retrying while the instance sleeps does not wake it.",
+    "[[services]]",
+    `  protocol = ${toml(runnerService.protocol)}`,
+    `  internal_port = ${FLY_API_PORT}`,
+    `  auto_stop_machines = ${toml(runnerService.autostop)}`,
+    `  auto_start_machines = ${toml(runnerService.autostart)}`,
+    "  processes = [\"app\"]",
+    "",
+    "  [[services.ports]]",
+    `    port = ${FLY_RUNNER_PORT}`,
+    "    handlers = [\"tls\", \"http\"]",
     "",
     "[[restart]]",
     "  # Only an idle stop exits 0; leave the Machine stopped then, restart anything else.",

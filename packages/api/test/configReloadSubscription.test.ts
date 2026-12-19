@@ -141,9 +141,27 @@ test('API config subscription exposes agent updates for status-cache invalidatio
 
   subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'agents_update' }));
   subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'synthetic_agents_update' }));
+  subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'agent_runtime_update' }));
   await subscription.close();
 
-  assert.deepEqual(updates, ['agents_update', 'synthetic_agents_update']);
+  assert.deepEqual(updates, ['agents_update', 'synthetic_agents_update', 'agent_runtime_update']);
+});
+
+test('API serializes runtime-specific reloads behind earlier configuration changes', async () => {
+  const subscriber = new FakeSubscriber();
+  const first = Promise.withResolvers<void>();
+  const seen: (string | undefined)[] = [];
+  const subscription = await startConfigReloadSubscription({ duplicate: () => subscriber }, async subtype => {
+    seen.push(subtype);
+    if (subtype === 'settings_update') await first.promise;
+  });
+  subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'settings_update' }));
+  subscriber.listener?.(JSON.stringify({ type: 'config_update', subtype: 'agent_runtime_update' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, ['settings_update']);
+  first.resolve();
+  await subscription.close();
+  assert.deepEqual(seen, ['settings_update', 'agent_runtime_update']);
 });
 
 test('a failed API settings reload does not block the next notification', async () => {

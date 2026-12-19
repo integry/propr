@@ -20,7 +20,7 @@ import {
     type StoredAgentRun,
 } from '@propr/core';
 import { buildAgentActionPrompt } from './agentRuns/actionPrompt.js';
-import { agentRunExecutionUpdate, agentTaskOptions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
+import { agentRunExecutionUpdate, agentTaskOptions, explicitRunExtensions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
 import { actingPausedReason, notifyAgentReportAwaitingApproval } from './agentRuns/autonomy.js';
 import { asAgentRunAdmissionParent, mcpGrantRuntimeOptions, requestAgentRunMcpGrant, revokeAgentRunMcpGrant, revokeGrantQuietly, type IssuedAgentRunMcpGrant, type RevokedAgentRunMcpGrant } from './agentRuns/mcpGrantClient.js';
 import {
@@ -477,7 +477,7 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
         };
         try {
             // Retry only transient resolution errors, before installation access or checkout.
-            const { agent, alias, model, runtime, recheckAutomationPolicy } = resolved ?? await deps.resolveAgent(definition, log);
+            const { agent, alias, model, runtime, agentConfig, recheckAutomationPolicy } = resolved ?? await deps.resolveAgent(definition, log);
             await recheckAutomationPolicy?.();
             await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Preparing agent workspace' });
             const { token, octokit } = await gitHubAccessFor(definition);
@@ -496,7 +496,7 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
             const runWorkspace = workspace;
             const execute = async () => {
                 await recheckAutomationPolicy?.();
-                mcpGrant = await deps.mcpGrants.request(runId, 'action', ...mcpGrantRuntimeOptions(runtime));
+                mcpGrant = await deps.mcpGrants.request(runId, 'action', ...mcpGrantRuntimeOptions(runtime, agentConfig, explicitRunExtensions(definition, issueRef, 'action')));
                 const mergeAllowed = actionMayMerge(definition, mcpGrant, log);
                 const prompt = deps.buildPrompt({ definition, run: { id: runId, triggerEvent: run.triggerEvent }, report: run.report ?? '', operatorNote: run.operatorNote ?? job.data.operatorNote, mergeAllowed });
                 const options = agentTaskOptions({ runId, taskId, definition, issueRef, prompt, model, token, workspace: runWorkspace, mcpGrant, phase: 'action' });

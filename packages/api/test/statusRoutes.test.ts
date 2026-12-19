@@ -506,7 +506,11 @@ test('/api/status uses stored remote credentials without inspecting Docker', {
   t.after(() => rm(configPath, { recursive: true, force: true }));
   const credentialPath = join(configPath, '.credentials.json');
   const now = Date.now();
-  for (const runtime of ['sprites', 'fly-machines']) {
+  // Named enrolled and provider-backed runners run off the worker too: their kind, not their id, decides.
+  const { setAgentRunnerDefinitions } = await import('@propr/core');
+  setAgentRunnerDefinitions([{ id: 'flym4', kind: 'plugin', enabled: true, settings: {} }, { id: 'mac-box', kind: 'remote', enabled: true, settings: {} }]);
+  t.after(() => setAgentRunnerDefinitions([]));
+  for (const runtime of ['sprites', 'fly-machines', 'flym4', 'mac-box']) {
     await rm(credentialPath, { force: true });
     const config = createAgentConfig({
       id: 'claude-prod', alias: 'claude-prod', type: 'claude', configPath,

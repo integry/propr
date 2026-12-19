@@ -10,9 +10,10 @@ function tone(status: AgentRuntimePackageRuntimeState['status']): SettingsStatus
 }
 
 /**
- * Each runtime in use applies its own list: Docker the last built image, Sprites and Fly Machines the
- * list they accepted after their own package index check. They can differ, e.g. while a change is
- * pending or after one runtime refused it, so each row shows that runtime's state and active list.
+ * Each runner in use applies its own list: Docker the last built image; Sprites, Fly Machines and each
+ * remote runner the list it accepted after its own package index check (a remote runner builds a derived
+ * image from it). They can differ, e.g. while a change is pending or after one runner refused it, so each
+ * row shows that runner's state and active list, and marks a remote runner that runs the image emulated.
  */
 export function AgentRuntimePackageRuntimes({ runtimes }: { runtimes?: AgentRuntimePackageRuntimeState[] }) {
   if (!runtimes?.some(runtime => runtime.runtime !== 'docker')) return null;
@@ -23,6 +24,14 @@ export function AgentRuntimePackageRuntimes({ runtimes }: { runtimes?: AgentRunt
           <div className="flex items-center justify-between gap-3">
             <span className="min-w-0">
               <span className="text-xs font-medium text-slate-800">{runtime.label}<RuntimeBetaBadge runtime={runtime.runtime} /></span>
+              {runtime.emulated && (
+                <span
+                  className="ml-2 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-800 ring-1 ring-inset ring-amber-200"
+                  title="This runner runs the amd64 agent image under emulation, so its runs are slower than on an amd64 host."
+                >
+                  emulated
+                </span>
+              )}
               <span className="ml-2 text-[11px] text-slate-500">{runtime.source}</span>
             </span>
             <SettingsStatus tone={tone(runtime.status)}>

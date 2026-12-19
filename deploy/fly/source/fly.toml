@@ -64,6 +64,19 @@ swap_size_mb = 512
   timeout = "5s"
   grace_period = "60s"
 
+# Dial-out runners join the public URL on port 8443. This port never starts a
+# stopped Machine, so a runner retrying while the instance sleeps does not wake it.
+[[services]]
+  protocol = "tcp"
+  internal_port = 4000
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  processes = ["app"]
+
+  [[services.ports]]
+    port = 8443
+    handlers = ["tls", "http"]
+
 [[restart]]
   # Only an idle stop exits 0; leave the Machine stopped then, restart anything else.
   policy = "on-failure"

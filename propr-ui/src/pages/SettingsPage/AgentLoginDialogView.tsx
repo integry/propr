@@ -3,6 +3,7 @@ import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import type { AgentLoginSession } from '../../api/agentLoginApi';
 import type { AgentConfig } from '../../api/proprApi';
 import { AgentLoginGuidedActions } from './AgentLoginGuidedActions';
+import { AgentLoginTakeoverNotice, type AgentLoginTakeover } from './AgentLoginModalParts';
 import { AgentLoginNotices, AgentLoginResponseForm } from './AgentLoginPresentation';
 import { AgentLoginTerminalDetails, AgentLoginTerminalKeys } from './AgentLoginTerminalView';
 import type { AgentLoginMethod, AgentLoginPrompt } from './AgentLoginPrompt';
@@ -16,6 +17,8 @@ interface DialogViewProps {
   status: ReturnType<typeof getAgentLoginStatus>;
   onClose: () => void;
   canCancel: boolean;
+  /** Set when a login for this agent is open elsewhere and can be taken over. */
+  takeover?: AgentLoginTakeover;
   canSend: boolean;
   dialogRef: RefObject<HTMLDivElement | null>;
   prompt: AgentLoginPrompt;
@@ -40,7 +43,7 @@ interface DialogViewProps {
 }
 
 export function AgentLoginDialogView({
-  agent, provider, sessionStatus, requestPhase, status, onClose, canCancel, canSend, dialogRef,
+  agent, provider, sessionStatus, requestPhase, status, onClose, canCancel, takeover, canSend, dialogRef,
   prompt, menuAction, menuFallback, onChooseMenuAction, showTerminal, onToggleTerminal, outputRef,
   output, loginError, enterKey, onSendTerminalKey, inputView, inputRef, input, onInputChange,
   onSubmitInput, sending, privateInput, onOpenRouterFallback,
@@ -91,8 +94,9 @@ export function AgentLoginDialogView({
               onChooseMenuAction={onChooseMenuAction}
             />
           )}
+          {takeover && <AgentLoginTakeoverNotice {...takeover} />}
           <AgentLoginNotices status={sessionStatus} requestPhase={requestPhase}
-            waitingForProvider={running && prompt.kind === 'waiting'} hasError={Boolean(loginError)} />
+            waitingForProvider={running && prompt.kind === 'waiting'} hasError={Boolean(loginError) && !takeover} />
 
           {!guidedInput && terminalDetails}
 

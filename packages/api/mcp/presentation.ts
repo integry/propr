@@ -128,7 +128,16 @@ const ACTIVITY_SUMMARIES: Record<string, (result: Args) => string> = {
     .join(', ')}.${notScannedNote(result)}`,
   get_recent_activity: result => `${countOf(result.events.length, 'event')} between ${result.window.since} and ${result.window.until}.${notScannedNote(result)}`,
   get_agent_run_admission: admissionSummary,
+  list_runners: runnersSummary,
 };
+
+/** One line for the runner list: how many, and the ones that need attention. */
+function runnersSummary(result: Args): string {
+  const runners = (Array.isArray(result.runners) ? result.runners : []) as Args[];
+  const attention = runners.filter(runner => runner.health === 'disconnected' || runner.health === 'at_limit')
+    .map(runner => `${runner.id} ${runner.health === 'at_limit' ? `at its limit (${runner.running}/${runner.limits?.effective ?? '—'}, ${runner.waiting} waiting)` : 'disconnected'}`);
+  return `${countOf(runners.length, 'runner')}${attention.length ? `; needs attention: ${attention.join('; ')}` : ''}.`;
+}
 
 /** One line per limit the report labels; admission first, then each capped agent. */
 function admissionSummary(result: Args): string {
@@ -160,18 +169,27 @@ function networkSummary(result: Args): string {
 }
 
 function admissionLimitSummary(result: Args): string {
-  const { admission, agents = [] } = result;
+  const { admission, agents = [], runners = [] } = result;
   if (!admission?.enabled) return 'Agent-run admission is off; queue worker and repository limits still apply.';
   if (!admission.global) return `Agent-run admission is on, but its state is unavailable: ${admission.unavailable ?? 'unknown reason'}.`;
   const { global } = admission;
   const capped = (agents as Args[]).filter(agent => agent.ceiling !== null)
     .map(agent => `${agent.alias} ${agent.inUse}/${agent.ceiling} (${agent.waiting.agentCeiling} waiting, ${agent.deferred} deferred)`);
+  const limitedRunners = (runners as Args[]).filter(runner => runner.limit !== null || (runner.effectiveLimit ?? null) !== null || runner.waiting?.total)
+    .map(runner => {
+      const limit = runner.effectiveLimit ?? runner.limit;
+      const reasons = Array.isArray(runner.waitReasons) && runner.waitReasons.length ? `: ${runner.waitReasons.join(', ')}` : '';
+      const connection = runner.connection === 'disconnected' ? ', disconnected' : '';
+      return `runner ${runner.runner} ${runner.inUse}/${limit ?? '—'} (${runner.waiting.total ?? runner.waiting.runnerLimit} waiting${connection}${reasons})`;
+    });
   const { configuration } = global;
   if (configuration && !configuration.admitting) {
     return `Agent-run admission refuses every launch: stored configuration ${configuration.status}${configuration.stored ? ` (limit ${configuration.stored.limit}, generation ${configuration.stored.generation})` : ''} vs configured limit ${global.limit}, generation ${global.generation}; ${global.inUse} holding, ${global.waiting.total} waiting, ${global.deferred} deferred.`;
   }
   const pending = configuration?.status === 'pending_generation' ? `; generation ${global.generation} pending: the next admission fences every older reservation first` : '';
-  return `Agent runs ${global.inUse}/${global.limit} in use, ${global.waiting.total} waiting (${global.waiting.globalLimit} on the global limit, ${global.waiting.agentCeiling} on an agent ceiling), ${global.deferred} deferred${pending}${capped.length ? `; ${capped.join('; ')}` : ''}.`;
+  const runnerWaits = global.waiting.runnerLimit ? `, ${global.waiting.runnerLimit} on a runner limit` : '';
+  const details = [...capped, ...limitedRunners];
+  return `Agent runs ${global.inUse}/${global.limit} in use, ${global.waiting.total} waiting (${global.waiting.globalLimit} on the global limit, ${global.waiting.agentCeiling} on an agent ceiling${runnerWaits}), ${global.deferred} deferred${pending}${details.length ? `; ${details.join('; ')}` : ''}.`;
 }
 
 function readSummary(tool: McpTool, args: Args, result: Args): string {

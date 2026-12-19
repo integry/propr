@@ -79,6 +79,7 @@ describe('Plugin OAuth recovery', () => {
       close() { callback = undefined; }
     });
     await open(exampleAt('connected'));
+    fireEvent.click(within(screen.getByRole('region', { name: /^2\. Connect/ })).getByRole('button'));
     await act(async () => { fireEvent.click(within(oauthRow()).getByRole('button', { name: 'Reconnect' })); });
     expect(tab.opener).toBeNull();
     expect(tab.location.href).toBe(authority);

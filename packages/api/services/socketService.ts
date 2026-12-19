@@ -23,6 +23,9 @@ import {
   ACTIVITY_UPDATE,
   NOTIFICATION_UPDATE,
   USAGE_UPDATE,
+  RUNNER_UPDATE,
+  isRunnerUpdatePayload,
+  type RunnerUpdatePayload,
   type ActivityUpdatePayload,
   type EventPayload,
   type NotificationUpdatePayload,
@@ -52,8 +55,10 @@ import {
   configureSocketAuthentication,
   type SocketAuthenticationOptions,
 } from './socketAuthentication.js';
+import { RunnerMonitor } from './runnerMonitor.js';
+import { recordRunnerLoad, sharedRunnerOperations } from './runnerOperations.js';
 import {
-  INSTANCE_OPERATIONAL_ROOM, ACTIVITY_ROOM, activityUserRoom,
+  INSTANCE_OPERATIONAL_ROOM, ACTIVITY_ROOM, RUNNERS_ROOM, activityUserRoom,
   SocketSubscriptionManager,
   taskRoom,
   userRoom,
@@ -122,6 +127,7 @@ export class SocketService {
   private taskUpdateTails = new Map<string, Promise<void>>();
   private draftUpdateTails = new Map<string, Promise<void>>();
   private notificationProjection: NotificationProjectionSink | null = null;
+  private runnerMonitor: RunnerMonitor | null = null;
 
   constructor(
     httpServer: HttpServer,
@@ -156,6 +162,7 @@ export class SocketService {
       getQueueDependencies: () => this.queueDeps,
       getQueueBroadcaster: () => this.queueBroadcaster,
       taskWatcherManager: this.taskWatcherManager,
+      onRunnerSubscribed: () => this.runnerMonitor?.resend(),
     });
 
     this.setupConnectionHandlers();
@@ -174,6 +181,12 @@ export class SocketService {
     this.queueBroadcaster = new QueueBroadcaster(this.io, deps.taskQueue);
     this.queueBroadcaster.init();
     this.notificationProjection = deps.notificationProjection ?? null;
+    this.runnerMonitor = new RunnerMonitor({
+      operations: () => sharedRunnerOperations(deps.db),
+      emit: payload => this.io.to(RUNNERS_ROOM).emit(RUNNER_UPDATE, payload),
+      hasSubscribers: () => (this.io.sockets.adapter.rooms.get(RUNNERS_ROOM)?.size ?? 0) > 0,
+    });
+    this.runnerMonitor.start();
     console.log('[SocketService] Queue features initialized');
   }
 
@@ -295,6 +308,10 @@ export class SocketService {
       case QUEUE_STATS_UPDATE:
         this.handleQueueStatsUpdate(payload as QueueStatsUpdatePayload);
         break;
+      case RUNNER_UPDATE:
+        if (isRunnerUpdatePayload(payload)) this.handleRunnerUpdate(payload);
+        else this.dropMalformedFrame(RUNNER_UPDATE);
+        break;
       default:
         console.warn(`[SocketService] Dropped unsupported event ${payload.eventType}`);
     }
@@ -324,6 +341,16 @@ export class SocketService {
     this.io.to(room).emit(ACTIVITY_UPDATE, { ...details, eventType: ACTIVITY_UPDATE, domain, entityId,
       repository, change, terminal: isTerminalActivityChange(change),
       occurredAt: frame.occurredAt ?? new Date().toISOString() });
+  }
+
+  /**
+   * Runner state, counts and load reach only the runner room, which sockets
+   * join only with a role that may see instance settings. The last load of
+   * each runner is kept for the Runners page's first read.
+   */
+  private handleRunnerUpdate(payload: RunnerUpdatePayload): void {
+    if (payload.change === 'load' && payload.load) recordRunnerLoad(payload.runnerId, payload.load);
+    this.io.to(RUNNERS_ROOM).emit(RUNNER_UPDATE, payload);
   }
 
   private async handleGoalUpdate(payload: IncomingGoalUpdate): Promise<void> {
@@ -579,6 +606,7 @@ export class SocketService {
       try { await close(); } catch (error) { errors.push(error); }
     };
     await attempt(() => this.shellBroadcaster?.close());
+    await attempt(() => { this.runnerMonitor?.stop(); this.runnerMonitor = null; });
     await attempt(async () => {
       await this.queueBroadcaster?.close();
       this.queueBroadcaster = null;

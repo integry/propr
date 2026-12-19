@@ -16,3 +16,11 @@ export const canManagePlugins = (user: CurrentUser | null): user is CurrentUser 
 /** The instance's agent runtime resources (Sprites cleanup). */
 export const canManageAgentRuntime = (user: CurrentUser | null): user is CurrentUser =>
   user?.role === 'admin' && userHasPermission(user, 'instance.manage_runtime');
+
+/**
+ * Runners (Settings > Runners and the agent's runner picker): the status route and its live room
+ * require `instance.manage_settings`; listing and every change (add, limit, rate, enable, revoke)
+ * require `instance.manage_members`. A user with only one of them would see controls that fail.
+ */
+export const canManageRunners = (user: CurrentUser | null): user is CurrentUser =>
+  userHasPermission(user, 'instance.manage_settings') && userHasPermission(user, 'instance.manage_members');

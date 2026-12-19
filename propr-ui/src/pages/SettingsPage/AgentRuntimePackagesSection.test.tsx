@@ -146,6 +146,30 @@ describe('AgentRuntimePackagesSection', () => {
     expect(screen.getAllByText('Sprites (Ubuntu 26.04 LTS (resolute)): Unknown package: postfix')).toHaveLength(1);
   });
 
+  it('shows each remote runner with its own list and marks one that runs the image under emulation', async () => {
+    getState.mockResolvedValueOnce({
+      installationId: 'test-installation', packages: ['jq'], activePackages: ['jq'], status: 'ready', images: {}, updatedAt: 'now',
+      appliedBy: 'Installed in a derived image on each remote runner; no Docker image is built',
+      runtimes: [
+        { runtime: 'build-box', kind: 'remote', label: 'build-box (Remote runner)', status: 'ready', activePackages: ['jq'],
+          source: 'derived image on the runner, Debian 12 (bookworm)' },
+        { runtime: 'mac-mini', kind: 'remote', label: 'mac-mini (Remote runner)', status: 'pending', activePackages: [],
+          source: 'derived image on the runner, Debian 12 (bookworm)', emulated: true },
+      ],
+    });
+    render(<AgentRuntimePackagesSection />);
+
+    const list = await screen.findByRole('list', { name: 'Runtime package state per runtime' });
+    const rows = Array.from(list.querySelectorAll('li'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('build-box (Remote runner)');
+    expect(rows[0]).toHaveTextContent('ready · 1 active');
+    expect(rows[0]).not.toHaveTextContent('emulated');
+    expect(rows[1]).toHaveTextContent('mac-mini (Remote runner)');
+    expect(rows[1]).toHaveTextContent('emulated');
+    expect(rows[1]).toHaveTextContent('pending');
+  });
+
   it('shows no per-runtime list on a Docker-only instance', async () => {
     getState.mockResolvedValueOnce({
       installationId: 'test-installation', packages: ['jq'], activePackages: ['jq'], status: 'ready', images: {}, updatedAt: 'now',

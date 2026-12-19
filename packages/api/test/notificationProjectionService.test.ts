@@ -789,6 +789,20 @@ describe('notification lifecycle projection', { concurrency: false }, () => {
     assert.equal(await countNotificationEvents(database), 0);
   });
 
+  test('alerts administrators when a runner agents depend on is disconnected, and closes it on recovery', async () => {
+    const runner = { id: 'gpu-box', kind: 'remote', connection: 'disconnected', health: 'disconnected', running: 0, waiting: 2, effectiveLimit: 2, usedBy: ['claude-prod'], atLimitSince: null };
+    const spare = { ...runner, id: 'spare', usedBy: [] };
+    await projection.projectSystemSnapshot({ timestamp: iso(), runners: [runner, spare] });
+    const events = await database('notification_events').where({ kind: 'system_failure' });
+    assert.equal(events.length, 1, 'a runner no agent lists raises nothing');
+    assert.equal(events[0].title, 'Runner “gpu-box” is disconnected');
+    assert.match(events[0].body, /runs of claude-prod cannot use it/);
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 1);
+    clock += 1_000;
+    await projection.projectSystemSnapshot({ timestamp: iso(), runners: [{ ...runner, connection: 'connected', health: 'ok' }] });
+    assert.equal(await countUndismissedNotificationReceipts(database, 'system_failure'), 0, 'recovery closes the alert');
+  });
+
   test('deduplicates system failures across instances and dismisses them on recovery', async () => {
     const unhealthy = {
       timestamp: iso(), api: 'healthy', redis: 'disconnected', daemon: 'running',

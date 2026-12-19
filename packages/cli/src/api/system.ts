@@ -76,14 +76,35 @@ export interface SystemStatus {
   indexing?: string;
 
   /**
-   * Operational warnings reported by the server.
+   * Operational warnings reported by the server (including `runner_disconnected`
+   * and `runner_at_limit`).
    */
   warnings?: Array<{ type?: string; message?: string }>;
+
+  /**
+   * Per-runner health; absent from servers before the runners read model.
+   */
+  runners?: SystemStatusRunner[];
 
   /**
    * Timestamp of the status check.
    */
   timestamp: string;
+}
+
+/** One runner in the system status. */
+export interface SystemStatusRunner {
+  id: string;
+  kind: string;
+  connection: string;
+  /** `ok`, `disabled`, `disconnected`, or `at_limit` once it stayed full for the alert window. */
+  health: "ok" | "disabled" | "disconnected" | "at_limit";
+  running: number;
+  waiting: number;
+  effectiveLimit: number | null;
+  /** Aliases of the enabled agents that list this runner. */
+  usedBy: string[];
+  atLimitSince: string | null;
 }
 
 /**

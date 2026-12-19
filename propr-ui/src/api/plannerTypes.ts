@@ -143,6 +143,8 @@ export interface PlanIssueSpend {
   totalUsd: number;
   implementationUsd: number;
   pullRequestUsd: number;
+  /** Compute cost of the issue's runs (part of `totalUsd`). */
+  computeUsd?: number;
   taskCount: number;
 }
 
@@ -150,9 +152,10 @@ export interface PlanIssueSpend {
 export interface PlanSpend {
   draftId: string;
   totalUsd: number;
-  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number };
+  /** `computeUsd` is the list price of the plan's runs' measured sandbox usage, not the provider's invoice (absent from older servers). */
+  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number; computeUsd?: number };
   issues: PlanIssueSpend[];
-  epicPullRequest: { prNumber: number | null; totalUsd: number; taskCount: number };
+  epicPullRequest: { prNumber: number | null; totalUsd: number; computeUsd?: number; taskCount: number };
   /** A linked task is still running or has no recorded cost: the total is a lower bound. */
   lowerBound: boolean;
   pendingTaskCount: number;

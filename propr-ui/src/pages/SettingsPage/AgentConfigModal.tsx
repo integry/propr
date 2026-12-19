@@ -21,13 +21,15 @@ import {
   createNewAgentFormData, buildAgentConfig,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
-  showsPastedCredentials, storedCredentialAgentId,
+  showsPastedCredentials, storedCredentialAgentId, agentRuntimeIds,
   updateModelReasoningLevel,
   applyCredentialSetup, credentialSetupConfigPath, credentialSetupState, setupAfterAgentTypeChange, setupNeedsManagedPath,
   validateAgentFormData,
   type AgentFormData, type CredentialSetup,
 } from './agentCredentialSetupUtils';
-import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
+import AgentTypeSelector from './AgentTypeSelector';
+import { AgentRunnerOrderPicker } from './AgentRunnerOrderPicker';
+import { agentRuntimeValue } from './agentRunnerOptions';
 import CliVersionSelector from './CliVersionSelector';
 import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
 import { PiModelEditor } from './PiModelDiscovery';
@@ -60,7 +62,8 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
   const cliVersionType = getCliVersionType(agent);
   return {
     ...config,
-    ...(runtime && { runtime: runtime.trim().toLowerCase() }),
+    // One runner id, or the ordered list of runner ids the picker edits.
+    ...(runtime && { runtime: agentRuntimeValue(agentRuntimeIds(runtime)) }),
     defaultModel: agent.type === 'pi' ? agent.defaultModel : agent.defaultModel || agent.supportedModels[0],
     modelCustomLabels: agent.modelCustomLabels || {},
     modelReasoningLevels: agent.modelReasoningLevels || {},
@@ -318,8 +321,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     >
       <form id={formId} onSubmit={handleSubmit} className={`min-h-0 flex-1 overflow-y-auto p-4 space-y-4 ${formData.type === 'dot' ? '[&_[data-testid=agent-runner-order]]:hidden' : ''}`}>
         {!modelsOnly && <>
-          <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
-            onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+          <AgentRunnerOrderPicker capabilities={runtimeData} value={agentRuntimeIds(formData.runtime)}
+            onChange={ids => setFormData(current => ({ ...current, runtime: agentRuntimeValue(ids) }))} />
           <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
           {formData.type !== 'dot' && <AgentCredentialSetup

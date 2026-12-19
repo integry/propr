@@ -6,12 +6,16 @@ import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
 import { noteStagedClaudeLogin } from './claudeRunLogin.js';
+import { isLegacyOpenCodeDatabase, isLegacyOpenCodeStoreFile, isManagedOpenCodeLogin, refreshOpenCodeLogin } from './openCodeLoginDatabase.js';
 import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
 import { parseDotenv } from './dotenv.js';
 import { operatorMutatedSince, readOperatorMutations, type OperatorMutationState } from './operatorMutations.js';
 import {
     isLoginCredentialEntry, providerCredentialManifest, type CredentialStoreKind, type ProviderCredentialManifest,
 } from './providerManifests.js';
+
+import { CredentialBrokerError, lstatInside, readRegularFileInside, type BoundedFileRead } from './credentialStoreReads.js';
+export { CredentialBrokerError, lstatInside, readRegularFileInside, type BoundedFileRead } from './credentialStoreReads.js';
 
 /**
  * Credential broker: materialises a per-run copy of a provider's credential
@@ -46,7 +50,7 @@ export interface CredentialFile {
     refresh: boolean;
 }
 
-export type CredentialSkipReason = 'symlink' | 'not-regular' | 'api-key-env';
+export type CredentialSkipReason = 'symlink' | 'not-regular' | 'api-key-env' | 'oversized' | 'unmanaged-database';
 
 export interface CredentialStoreBundle {
     id: string;
@@ -96,13 +100,6 @@ export interface CredentialWriteBackResult {
     outcome: CredentialWriteBackOutcome;
 }
 
-export class CredentialBrokerError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = 'CredentialBrokerError';
-    }
-}
-
 export interface CredentialBrokerOptions {
     lock: CredentialStoreLockOptions;
     /** Bounds a store copy so a misconfigured directory cannot be duplicated per run. */
@@ -120,7 +117,6 @@ export interface MaterializeOptions {
 const DEFAULT_MAX_FILES = 2_000;
 const DEFAULT_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_SECRET_ENV_FILE_BYTES = 64 * 1024;
-const READ_CHUNK_BYTES = 64 * 1024;
 /** Token files are small; a returned file beyond this is not a credential and is ignored. */
 export const MAX_RETURNED_CREDENTIAL_BYTES = 1024 * 1024;
 
@@ -129,78 +125,56 @@ const MAX_WRITE_BACK_ATTEMPTS = 3;
 
 const sha256 = (content: Buffer): string => createHash('sha256').update(content).digest('hex');
 
-function assertRelative(relative: string): void {
-    if (!relative || path.posix.isAbsolute(relative) || relative.split('/').some(part => !part || part === '.' || part === '..')) {
-        throw new CredentialBrokerError(`Invalid credential path: ${relative}`);
-    }
+export function openCodeDatabaseInUse(root: string, prefix = ''): boolean {
+    return ['-wal', '-shm', '-journal'].some(suffix => !!lstatInside(root, prefix + 'opencode.db' + suffix));
 }
 
-/**
- * `lstat` of `root/relative` refusing symlinked components below the root,
- * so a link planted in the store cannot redirect a read or a write-back.
- */
-export function lstatInside(root: string, relative: string): fs.Stats | 'symlink' | undefined {
-    assertRelative(relative);
-    let current = root;
-    const parts = relative.split('/');
-    for (let index = 0; index < parts.length; index++) {
-        current = path.join(current, parts[index]);
-        let stat: fs.Stats;
-        try { stat = fs.lstatSync(current); } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
-            throw error;
-        }
-        if (stat.isSymbolicLink()) return 'symlink';
-        if (index < parts.length - 1 && !stat.isDirectory()) return undefined;
-        if (index === parts.length - 1) return stat;
-    }
-    return undefined;
+type LoginSource = 'legacy' | 'unmanaged-database' | 'oversized' | BoundedFileRead;
+
+/** OpenCode 2 may leave auth.json behind on logout. Decide once, before
+ * reading *any* login files, and stage only the database bytes we inspected. */
+export function openCodeLoginSource(root: string, prefix: '' | 'xdg-data/opencode/' = ''): LoginSource {
+    const file = prefix + 'opencode.db';
+    const inUse = () => openCodeDatabaseInUse(root, prefix);
+    const legacy = () => isLegacyOpenCodeStoreFile(root, file);
+    if (inUse()) return legacy() ? 'legacy' : 'unmanaged-database';
+    if (!lstatInside(root, file)) return inUse() ? 'unmanaged-database' : 'legacy';
+    const db = readRegularFileInside(root, file, MAX_RETURNED_CREDENTIAL_BYTES);
+    if (db === 'oversized') return legacy() ? 'legacy' : 'oversized';
+    if (inUse()) return legacy() ? 'legacy' : 'unmanaged-database';
+    if (!db) return 'unmanaged-database';
+    if (isLegacyOpenCodeDatabase(db.content)) return 'legacy';
+    return isManagedOpenCodeLogin(db.content) ? db : 'unmanaged-database';
 }
 
-export interface BoundedFileRead {
-    content: Buffer;
-    /** `fstat` of the descriptor that was read. */
-    stat: fs.Stats;
+/** The config-tree fallback is also legacy-only; a data mount's authoritative
+ * database takes precedence regardless of the ordering of the requests. */
+function openCodeSources(requests: readonly CredentialStoreRequest[]): Map<string, LoginSource> {
+    const sources = new Map<string, LoginSource>();
+    for (const request of requests) {
+        if (request.provider === 'opencode' && request.store === 'data') sources.set(request.id, openCodeLoginSource(request.canonicalRoot));
+    }
+    const legacy = [...sources.values()].every(source => source === 'legacy');
+    for (const request of requests) {
+        if (request.provider !== 'opencode' || request.store !== 'config') continue;
+        const fallback = legacy && openCodeLoginSource(request.canonicalRoot, 'xdg-data/opencode/') === 'legacy';
+        sources.set(request.id, fallback ? 'legacy' : 'unmanaged-database');
+    }
+    return sources;
 }
 
-/**
- * Read the regular file `root/relative` without allocating more than
- * `maxBytes` (plus one read chunk): the size is checked before reading and
- * the read stops past the limit, so a file that grows meanwhile is still
- * refused. Returns `undefined` when the path is missing, a symlink (in any
- * component) or not a regular file, and `'oversized'` past the limit.
- */
-export function readRegularFileInside(root: string, relative: string, maxBytes: number): BoundedFileRead | 'oversized' | undefined {
-    const linkStat = lstatInside(root, relative);
-    if (!linkStat || linkStat === 'symlink' || !linkStat.isFile()) return undefined;
-    if (linkStat.size > maxBytes) return 'oversized';
-    let fd: number;
-    try {
-        // O_NONBLOCK: a FIFO swapped in after the lstat must not block the open.
-        fd = fs.openSync(path.join(root, relative), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return undefined;
-        throw error;
+export function assertOpenCodeLoginUnchanged(root: string, expected: Buffer | null, expectedLegacyAuth?: Buffer | null): void {
+    const current = readRegularFileInside(root, 'opencode.db', MAX_RETURNED_CREDENTIAL_BYTES);
+    const matches = expected ? current && current !== 'oversized' && current.content.equals(expected) : !lstatInside(root, 'opencode.db');
+    if (!matches || openCodeDatabaseInUse(root)) throw new CredentialBrokerError('OpenCode database changed or is in use. Close OpenCode and try again.');
+    if (expectedLegacyAuth === undefined) return;
+    if (expectedLegacyAuth === null) {
+        if (!lstatInside(root, 'auth.json')) return;
+    } else if (fs.realpathSync(root) === path.resolve(root)) {
+        const auth = readRegularFileInside(root, 'auth.json', MAX_RETURNED_CREDENTIAL_BYTES);
+        if (auth && auth !== 'oversized' && auth.content.equals(expectedLegacyAuth)) return;
     }
-    try {
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile()) return undefined;
-        if (stat.size > maxBytes) return 'oversized';
-        const chunks: Buffer[] = [];
-        let total = 0;
-        for (;;) {
-            const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, maxBytes + 1 - total));
-            const read = fs.readSync(fd, chunk, 0, chunk.length, null);
-            if (read === 0) break;
-            total += read;
-            if (total > maxBytes) return 'oversized';
-            chunks.push(read === chunk.length ? chunk : chunk.subarray(0, read));
-        }
-        return { content: Buffer.concat(chunks, total), stat };
-    } finally {
-        fs.closeSync(fd);
-    }
+    throw new CredentialBrokerError('OpenCode legacy login changed before saving. Close OpenCode and try again.');
 }
 
 class StoreReader {
@@ -211,17 +185,34 @@ class StoreReader {
 
     constructor(private readonly root: string, private readonly limits: { maxFiles: number; maxBytes: number }) {}
 
-    readEntry(relative: string, type: 'file' | 'directory', refresh: boolean): void {
-        const stat = lstatInside(this.root, relative);
-        if (!stat) return;
-        if (stat === 'symlink') { this.skipped.push({ path: relative, reason: 'symlink' }); return; }
-        if (type === 'file') {
-            if (!stat.isFile()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return; }
-            this.addFile(relative, stat, refresh);
-            return;
+    readOpenCodeLogin(source: LoginSource): boolean {
+        if (typeof source === 'string') {
+            if (source !== 'legacy') this.skip('opencode.db', source);
+            else {
+                const stat = lstatInside(this.root, 'opencode.db');
+                if (stat && stat !== 'symlink' && stat.size > MAX_RETURNED_CREDENTIAL_BYTES) this.skip('opencode.db', 'oversized');
+            }
+            return false;
         }
-        if (!stat.isDirectory()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return; }
+        this.addReadFile('opencode.db', source, true);
+        return true;
+    }
+
+    /** Reads one manifest entry; false when a file was left out for exceeding its own `maxBytes`. */
+    readEntry(relative: string, type: 'file' | 'directory', refresh: boolean, maxBytes?: number): boolean {
+        const stat = lstatInside(this.root, relative);
+        if (!stat) return true;
+        if (stat === 'symlink') { this.skipped.push({ path: relative, reason: 'symlink' }); return true; }
+        if (type === 'file') {
+            if (!stat.isFile()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return true; }
+            // An entry with its own bound is left out past it instead of failing the whole store.
+            if (maxBytes !== undefined && stat.size > maxBytes) { this.skipped.push({ path: relative, reason: 'oversized' }); return false; }
+            this.addFile(relative, stat, refresh);
+            return true;
+        }
+        if (!stat.isDirectory()) { this.skipped.push({ path: relative, reason: 'not-regular' }); return true; }
         this.walk(relative);
+        return true;
     }
 
     private walk(relative: string): void {
@@ -242,7 +233,12 @@ class StoreReader {
         const read = readRegularFileInside(this.root, relative, this.limits.maxBytes - this.bytes);
         if (read === 'oversized') this.overLimit();
         if (!read) return;
+        this.addReadFile(relative, read, refresh);
+    }
+
+    private addReadFile(relative: string, read: BoundedFileRead, refresh: boolean): void {
         const { content, stat: readStat } = read;
+        if (this.files.length + 1 > this.limits.maxFiles || this.bytes + content.length > this.limits.maxBytes) this.overLimit();
         this.bytes += content.length;
         this.files.push({ path: relative, content, mode: readStat.mode & 0o777, mtimeMs: readStat.mtimeMs, uid: readStat.uid, gid: readStat.gid, refresh });
     }
@@ -348,25 +344,31 @@ export class CredentialBroker {
         const definedEnv = new Set(options.definedEnv ?? []);
         const ids = new Set<string>();
         const secretEnv: Record<string, string> = {};
-        const stores = requests.map(request => {
+        const plans = requests.map(request => {
             if (ids.has(request.id) || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(request.id)) throw new CredentialBrokerError(`Invalid or duplicate credential store id: ${request.id}`);
             ids.add(request.id);
             const manifest = providerCredentialManifest(request.provider, request.store);
             if (!manifest) throw new CredentialBrokerError(`No credential manifest for ${request.provider} ${request.store} store`);
-            return this.materializeStore(request, manifest, definedEnv, secretEnv);
+            // Capture operator mutations before reading any login file, including
+            // the database used below to choose between 1.x and 2.x.
+            return { request, manifest, operatorMutations: readOperatorMutations(path.resolve(request.canonicalRoot)) };
+        });
+        const loginSources = openCodeSources(requests);
+        const stores = plans.map(({ request, manifest, operatorMutations }) => {
+            const source = loginSources.get(request.id);
+            const entries = source && source !== 'legacy'
+                ? manifest.entries.filter(entry => !isLoginCredentialEntry(entry) || entry.path === 'opencode.db')
+                : manifest.entries;
+            return this.materializeStore(request, { ...manifest, entries }, { definedEnv, secretEnv, operatorMutations, source });
         });
         return { stores, secretEnv };
     }
 
-    private materializeStore(
-        request: CredentialStoreRequest, manifest: ProviderCredentialManifest, definedEnv: Set<string>, secretEnv: Record<string, string>,
-    ): CredentialStoreBundle {
+    private materializeStore(request: CredentialStoreRequest, manifest: ProviderCredentialManifest, plan: {
+        definedEnv: Set<string>; secretEnv: Record<string, string>; operatorMutations: OperatorMutationState; source?: LoginSource;
+    }): CredentialStoreBundle {
+        const { definedEnv, secretEnv, operatorMutations, source } = plan;
         const root = path.resolve(request.canonicalRoot);
-        // Read before the files: a mutation beginning in between counts as
-        // after staging, and so does one still being published when it is
-        // read (its paths are pending; see operatorMutations.ts). Either only
-        // withholds the recency rule (below).
-        const operatorMutations = readOperatorMutations(root);
         const reader = new StoreReader(root, { maxFiles: this.options.maxFiles ?? DEFAULT_MAX_FILES, maxBytes: this.options.maxBytes ?? DEFAULT_MAX_BYTES });
         extractSecretEnv(root, manifest, definedEnv, secretEnv);
         // A key the run defines itself or one the broker extracted above (a
@@ -377,8 +379,10 @@ export class CredentialBroker {
         for (const entry of manifest.entries) {
             const refresh = entry.type === 'file' && entry.refresh === true;
             if (apiKeyRun && isLoginCredentialEntry(entry)) { reader.skip(entry.path, 'api-key-env'); continue; }
-            reader.readEntry(entry.path, entry.type, refresh);
-            if (refresh && !request.readOnly) outputs.push(entry.path);
+            const included = source && entry.path === 'opencode.db'
+                ? reader.readOpenCodeLogin(source)
+                : reader.readEntry(entry.path, entry.type, refresh, entry.type === 'file' ? entry.maxBytes : undefined);
+            if (refresh && !request.readOnly && included) outputs.push(entry.path);
         }
         const { files, directories, skipped } = reader.result();
         // The login a Claude run starts with, so its failure is noted against it (see claudeRunLogin.ts).
@@ -428,6 +432,28 @@ export class CredentialBroker {
         return results;
     }
 
+    private refreshLogin(store: CredentialStoreBundle, file: ReturnedCredentialFile, current: BoundedFileRead | undefined, lease: CredentialStoreLease): CredentialWriteBackOutcome {
+        if (operatorMutatedSince(store.operatorMutations, readOperatorMutations(store.canonicalRoot), file.path)) return 'kept-operator-change';
+        if (!current || sha256(current.content) !== store.baseline[file.path] || openCodeDatabaseInUse(store.canonicalRoot)) return 'kept-canonical';
+        const merged = refreshOpenCodeLogin(current.content, file.content);
+        if (!merged || merged.length > MAX_RETURNED_CREDENTIAL_BYTES) return 'kept-canonical';
+        writeCanonical(store.canonicalRoot, { ...file, content: merged }, current.stat.mode & 0o777, { lease, onBeforePublish: relative => {
+            this.options.onBeforePublish?.(relative);
+            assertOpenCodeLoginUnchanged(store.canonicalRoot, current.content);
+        } });
+        return 'written';
+    }
+
+    private writeBackOpenCode(store: CredentialStoreBundle, file: ReturnedCredentialFile, current: BoundedFileRead | undefined,
+        lease: CredentialStoreLease): CredentialWriteBackOutcome | undefined {
+        if (store.provider !== 'opencode') return;
+        if (file.path === 'opencode.db') return this.refreshLogin(store, file, current, lease);
+        // A legacy run can finish after a managed login switched to 2.x.
+        // Recheck authority under the same lock used to install the new DB.
+        if (store.store === 'data' && ['auth.json', 'account.json'].includes(file.path)
+            && openCodeLoginSource(store.canonicalRoot) !== 'legacy') return 'kept-canonical';
+    }
+
     private writeBack(store: CredentialStoreBundle, file: ReturnedCredentialFile, lease: CredentialStoreLease): CredentialWriteBackOutcome {
         // Bounded like the store copy: the canonical file may have grown since the run started.
         const current = readRegularFileInside(store.canonicalRoot, file.path, this.options.maxBytes ?? DEFAULT_MAX_BYTES);
@@ -438,6 +464,8 @@ export class CredentialBroker {
         if (currentHash === sha256(file.content)) return 'unchanged';
         const received = store.files.find(candidate => candidate.path === file.path);
         const mode = current ? current.stat.mode & 0o777 : received?.mode ?? 0o600;
+        const openCode = this.writeBackOpenCode(store, file, current, lease);
+        if (openCode) return openCode;
         if (store.provider === 'pi') {
             if (operatorMutatedSince(store.operatorMutations, readOperatorMutations(store.canonicalRoot), file.path)) return 'kept-operator-change';
             const merged = current && received && mergePiCredentialRefreshes(received.content, file.content, current.content);

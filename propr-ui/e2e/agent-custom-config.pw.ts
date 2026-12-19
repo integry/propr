@@ -161,7 +161,11 @@ test('changing type or runtime resets an existing-config draft once the new stoc
   const custom = modal.getByRole('button', { name: 'Use a custom config path' });
   const path = modal.getByLabel('Config path');
   const login = modal.getByRole('button', { name: 'Add Agent & Log In' });
-  const runtime = modal.getByLabel('Agent runtime');
+  const runners = modal.getByTestId('agent-runner-order');
+  const addRunner = async (id: string) => {
+    await runners.getByLabel('Runner to add').selectOption(id);
+    await runners.getByRole('button', { name: 'Add runner' }).click();
+  };
   await stock.click();
   await path.fill('/fixture/claude-only');
   await modal.getByRole('button', { name: 'OpenCode', exact: true }).click();
@@ -170,11 +174,12 @@ test('changing type or runtime resets an existing-config draft once the new stoc
   await expect(path).toHaveCount(0);
   await expect(login).toBeEnabled();
 
-  await runtime.selectOption('docker');
+  await addRunner('docker');
   await expect(stock).toBeEnabled();
   await stock.click();
   await expect(path).toHaveValue(AGENT_DEFAULTS.opencode.configPath);
-  await runtime.selectOption('sprites');
+  await addRunner('sprites');
+  await runners.getByRole('button', { name: 'Remove docker' }).click();
   await expect(stock).toBeDisabled();
   await expect(stock).toHaveAttribute('aria-pressed', 'false');
   await expect(path).toHaveCount(0);

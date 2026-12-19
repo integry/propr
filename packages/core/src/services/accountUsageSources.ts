@@ -41,7 +41,7 @@ async function resolveSources(settings: Settings): Promise<Source[]> {
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
     // Invalidate pre-fix observations and fence in-flight fallbacks when a sibling is configured.
-    const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
+    const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', Array.isArray(agent.runtime) ? JSON.stringify(agent.runtime) : agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
       settings.mode, settings.mode === 'external' ? settings.url : '',
       ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);
     return { account, agent, settings, credentialRoot, legacyAgy };

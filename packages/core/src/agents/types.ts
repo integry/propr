@@ -22,8 +22,12 @@ export interface AgentConfig {
     // Docker configuration
     dockerImage: string;    // e.g., 'propr/agent:latest'
     configPath: string;     // Host path or '~' path resolved before Docker bind use
-    /** Agent runtime the runs use (`docker` by default, or PROPR_AGENT_RUNTIME). */
-    runtime?: string;
+    /**
+     * Runner(s) the runs use: one runner id, or runner ids in order of
+     * preference (see `planAgentRunPlacement`). Unset follows PROPR_AGENT_RUNTIME,
+     * else `docker`.
+     */
+    runtime?: string | string[];
 
     // Model configuration
     supportedModels: string[]; // List of models this agent supports
@@ -115,6 +119,12 @@ export interface AgentTaskOptions {
      * ones. Worker-built only; never read from issue text or customer input.
      */
     extensions?: AgentExtensionRequest | null;
+    /**
+     * Set by the extension launch when it filtered the run's library items for
+     * a runner and none remained: the launch is still the run's agent launch,
+     * so placement keeps the run on runners that filter its items the same way.
+     */
+    extensionRuntimeFiltered?: boolean;
     worktreePath: string;
     issueRef: IssueRef;
     issueDetails?: IssueDetails;
@@ -443,6 +453,11 @@ export interface AgentExecutionResult {
     rawOutput?: string;
     exitCode?: number | null;
     error?: string;
+    /**
+     * The failure's error code where it has one, e.g. `AGENT_RUNTIME_CAPABILITY_UNSUPPORTED` for a run
+     * refused before launch (no listed runner can run it), whose message is meant for the operator.
+     */
+    errorCode?: string;
     /** Why an otherwise publishable implementation run stopped before completion. */
     terminationReason?: AgentTerminationReason;
     /**

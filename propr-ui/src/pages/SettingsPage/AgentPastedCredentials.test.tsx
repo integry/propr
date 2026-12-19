@@ -33,7 +33,10 @@ describe('pasted agent credentials', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Claude subscription token (claude setup-token)' }));
     const input = screen.getByLabelText('Claude subscription token (claude setup-token)');
-    expect(input).toHaveAttribute('type', 'text');
+    // Readable as pasted (a long token or an auth.json people need to check), never a password field.
+    expect(input.tagName).toBe('TEXTAREA');
+    expect(input.className).not.toContain('text-security');
+    expect(screen.queryByRole('button', { name: /^Show / })).toBeNull();
     expect(input).toHaveAttribute('autocomplete', 'off');
     expect(input).toHaveAttribute('autocapitalize', 'off');
     expect(input).toHaveAttribute('spellcheck', 'false');
@@ -41,9 +44,6 @@ describe('pasted agent credentials', () => {
     expect(input).toHaveAttribute('data-lpignore', 'true');
     expect(input).toHaveAttribute('data-bwignore');
     fireEvent.change(input, { target: { value: 'sk-ant-oat01-example' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Show Claude subscription token (claude setup-token)' }));
-    expect(input).toHaveAttribute('type', 'text');
-    fireEvent.click(screen.getByRole('button', { name: 'Hide Claude subscription token (claude setup-token)' }));
     expect(screen.getByRole('link', { name: /Claude Code authentication/ })).toHaveAttribute('href', 'https://code.claude.com/docs/en/iam');
     fireEvent.click(screen.getByRole('button', { name: 'Add Agent' }));
 

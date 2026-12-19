@@ -23,6 +23,8 @@ export interface AgentRuntimeCapabilityReport {
         restrictedNetwork: boolean;
         mcpPrivateNetwork: boolean;
         mcpReachableUrl: boolean;
+        /** ProPR MCP over a forward on a remote runner's connection. */
+        mcpRunnerForward?: boolean;
         reattach: boolean;
     };
     network: {
@@ -64,6 +66,7 @@ async function defaultLoadPolicy(): Promise<InstanceNetworkPolicy> {
 export async function readAgentRuntimeCapabilityReport(options: AgentRuntimeCapabilityReportOptions = {}): Promise<AgentRuntimeCapabilityReport> {
     const environment = options.environment ?? process.env;
     const runtime = getAgentRuntime(null, environment);
+    await runtime.refreshNetworkCapability?.();
     const { capabilities } = runtime;
     let policy: InstanceNetworkPolicy | null = null;
     let unavailable: string | undefined;
@@ -83,6 +86,7 @@ export async function readAgentRuntimeCapabilityReport(options: AgentRuntimeCapa
             restrictedNetwork: capabilities.supportsRestrictedNetwork,
             mcpPrivateNetwork: capabilities.supportsMcpPrivateNetwork,
             mcpReachableUrl: runtimeSupportsMcpReachableUrl(capabilities),
+            mcpRunnerForward: capabilities.supportsMcpRunnerForward === true,
             reattach: capabilities.reattach,
         },
         network: {

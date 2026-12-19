@@ -1,10 +1,10 @@
-import { PluginDeliveryError, type PluginContext, type PluginEventInput } from '@propr/shared';
+import { PluginDeliveryError, isInstanceEventStream, type PluginContext, type PluginEventInput } from '@propr/shared';
 import { MUTED_DESTINATION, type ChatDeliveryResult } from '../_shared/chatDelivery.js';
 import { eventName } from '../_shared/eventSelection.js';
 import { NOTIFICATION_SETTINGS, buildNotification } from '../_shared/notifications.js';
 import { SlackApiError, deliveryFailure, postMessage } from './api.js';
 import { slackMessage } from './format.js';
-import { repositoryChannel } from './mentions.js';
+import { defaultChannel, repositoryChannel } from './mentions.js';
 import { findThread, forgetThread, rememberThread } from './threads.js';
 
 /**
@@ -13,11 +13,13 @@ import { findThread, forgetThread, rememberThread } from './threads.js';
  * request. The first message about a pull request starts its thread (or, for
  * an issue created from a mention, the mention's thread is used); later
  * events about it reply there. The message itself is the same as in
- * incoming-webhook mode.
+ * incoming-webhook mode. Instance-level events (runner events) belong to no
+ * repository: they go to the Default channel, outside any thread.
  */
 
 /** Whether Repository destinations mutes the repository (`none`); the webhook names in it do not apply to app mode. */
 function muted(ctx: PluginContext, repository: string): boolean {
+  if (isInstanceEventStream(repository)) return false;
   const map = ctx.settings[NOTIFICATION_SETTINGS.repositoryDestinations];
   const name = repository.toLowerCase();
   const entry = map && typeof map === 'object' && !Array.isArray(map) ? Object.entries(map).find(([key]) => key.toLowerCase() === name)?.[1] : undefined;
@@ -33,10 +35,13 @@ export async function deliverAppNotification(input: PluginEventInput, ctx: Plugi
   if (!notification) return { event: name, kind: null, destination: null, skipped: 'not_selected', thread: null };
   if (muted(ctx, event.repository)) return { event: name, kind: notification.kind, destination: null, skipped: 'muted', thread: null };
 
-  const found = await findThread(ctx, event.repository, event.prNumber, event.issueNumber);
-  const channel = found?.thread.c ?? repositoryChannel(ctx.settings, event.repository);
+  const instance = isInstanceEventStream(event.repository);
+  const found = instance ? null : await findThread(ctx, event.repository, event.prNumber, event.issueNumber);
+  const channel = found?.thread.c ?? (instance ? defaultChannel(ctx.settings) : repositoryChannel(ctx.settings, event.repository));
   if (!channel) {
-    throw new PluginDeliveryError(`No Slack channel is set for ${notification.repository}. Map it in Repository channels or set Default channel`, { permanent: true });
+    throw new PluginDeliveryError(instance
+      ? 'No Slack channel is set for runner events. Set Default channel'
+      : `No Slack channel is set for ${notification.repository}. Map it in Repository channels or set Default channel`, { permanent: true });
   }
   const message = slackMessage(notification) as { text: string; blocks: never };
   let posted;

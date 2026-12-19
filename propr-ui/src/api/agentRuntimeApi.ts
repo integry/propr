@@ -4,7 +4,10 @@ export type AgentRuntimeBuildStatus = 'disabled' | 'pending' | 'building' | 'rea
 
 /** One runtime in use: the list it applies now, where it installs from, and its own status. */
 export interface AgentRuntimePackageRuntimeState {
+  /** The runner id; a built-in runner's id is its runtime kind. */
   runtime: string;
+  /** The runner's runtime kind (`remote` for an enrolled `propr runner`). */
+  kind?: string;
   label: string;
   status: AgentRuntimeBuildStatus;
   activePackages: string[];
@@ -12,6 +15,8 @@ export interface AgentRuntimePackageRuntimeState {
   source: string;
   error?: string;
   warning?: string;
+  /** A remote runner whose engine runs the amd64 agent image under emulation: its runs are slower. */
+  emulated?: boolean;
 }
 
 export interface AgentRuntimePackageState {

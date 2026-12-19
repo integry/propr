@@ -76,7 +76,8 @@ function CredentialSetupChoices({
       )}
       {credentialSetup === 'paste' && (
         <p className="mt-1.5 text-xs text-slate-600">
-          ProPR stores this credential separately from your other accounts. No interactive sign-in is needed.
+          ProPR stores this credential separately from your other accounts. No interactive sign-in is needed, and it
+          works on every runner.
         </p>
       )}
     </div>
@@ -132,6 +133,11 @@ const AgentCredentialSetup: React.FC<AgentCredentialSetupProps> = (props) => {
   const { showOptions, showLoginRepair, showConfigPath } = setupVisibility(isEditing, isAgentLoginSupported(type), credentialSetup);
   return (
     <>
+      {isEditing && isAgentLoginSupported(type) && (
+        <p className="rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900" data-testid="agent-edit-login-hint">
+          To sign in again or to another account, choose <strong>Log in</strong> in this agent&apos;s menu (⋯) on its card.
+        </p>
+      )}
       {showOptions && <CredentialSetupChoices {...props} />}
       {showLoginRepair && (
         <p className="text-xs text-slate-600">Save to open sign-in for this agent’s separate ProPR-managed config.</p>

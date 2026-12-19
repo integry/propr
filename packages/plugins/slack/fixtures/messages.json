@@ -281,5 +281,101 @@
         ]
       }
     ]
+  },
+  "runner.connected": {
+    "text": "Runner `gpu-box` connected (used by claude-prod, codex)",
+    "blocks": [
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": ":white_check_mark: *Runner `gpu-box` connected (used by claude-prod, codex)*"
+        }
+      },
+      {
+        "type": "section",
+        "fields": [
+          {
+            "type": "mrkdwn",
+            "text": "*Name*\nGPU box"
+          },
+          {
+            "type": "mrkdwn",
+            "text": "*Kind*\ndocker"
+          }
+        ]
+      }
+    ]
+  },
+  "runner.disconnected": {
+    "text": "Runner `gpu-box` disconnected (used by claude-prod, codex)",
+    "blocks": [
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": ":warning: *Runner `gpu-box` disconnected (used by claude-prod, codex)*"
+        }
+      },
+      {
+        "type": "section",
+        "fields": [
+          {
+            "type": "mrkdwn",
+            "text": "*Name*\nGPU box"
+          },
+          {
+            "type": "mrkdwn",
+            "text": "*Kind*\ndocker"
+          }
+        ]
+      }
+    ]
+  },
+  "runner.at_limit": {
+    "text": "Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m",
+    "blocks": [
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": ":warning: *Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m*"
+        }
+      },
+      {
+        "type": "section",
+        "fields": [
+          {
+            "type": "mrkdwn",
+            "text": "*Kind*\ndocker"
+          },
+          {
+            "type": "mrkdwn",
+            "text": "*Used by*\nclaude-prod, codex"
+          }
+        ]
+      }
+    ]
+  },
+  "runner.provision_failed": {
+    "text": "Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): server_limit_exceeded: the project has reached its server limit",
+    "blocks": [
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": ":x: *Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): server_limit_exceeded: the project has reached its server limit*"
+        }
+      },
+      {
+        "type": "section",
+        "fields": [
+          {
+            "type": "mrkdwn",
+            "text": "*Provisioning ID*\nprov-7f3a"
+          }
+        ]
+      }
+    ]
   }
 }

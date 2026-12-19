@@ -1,6 +1,7 @@
-import { Activity, BookOpen, CircleCheck, CircleDashed, MessageSquare, Puzzle, Rocket, Ticket, Webhook } from 'lucide-react';
+import { Activity, BookOpen, ChevronDown, CircleCheck, CircleDashed, MessageSquare, Puzzle, Rocket, Ticket, Webhook } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
+import { pluginStepToggleId } from './pluginSteps';
 import { BADGES, CATEGORY_LABELS, pluginBadge } from './pluginUi';
 import cloudflareMark from './marks/cloudflare.png';
 import discordMark from './marks/discord.png';
@@ -87,17 +88,44 @@ export function PluginStateBadge({ view }: { view: PluginView }) {
   );
 }
 
-/** One step of the plugin detail: a numbered heading with its done / to do state. */
-export function PluginStep({ number, title, done, children }: { number: number; title: string; done: boolean; children: ReactNode }) {
+/** How a step is shown: expanded or collapsed to its summary, and whether it is the step to do next. */
+export interface PluginStepDisplay {
+  number: number;
+  title: string;
+  done: boolean;
+  /** One line shown while the step is collapsed. */
+  summary: string;
+  expanded: boolean;
+  /** The first step still to do: highlighted. */
+  current: boolean;
+  onToggle: () => void;
+}
+
+/**
+ * One step of the plugin detail: a numbered heading button with its Done / Next / To do state. Collapsed, it shows
+ * its one-line summary; the body stays mounted (hidden) so unsaved drafts survive collapsing.
+ */
+export function PluginStep({ step, children }: { step: PluginStepDisplay; children: ReactNode }) {
+  const { number, title, done, summary, expanded, current, onToggle } = step;
   const id = `plugin-step-${number}`;
+  const state = done ? 'Done' : current ? 'Next' : 'To do';
   return (
-    <section aria-labelledby={id} data-testid="plugin-step" data-done={done} className="ledger-panel p-4 sm:p-5">
-      <h2 id={id} className="flex flex-wrap items-center gap-2 text-base font-semibold text-slate-900">
-        {done ? <CircleCheck aria-hidden="true" className="h-5 w-5 text-teal-700" /> : <CircleDashed aria-hidden="true" className="h-5 w-5 text-slate-400" />}
-        <span>{number}. {title}</span>
-        <span className={`text-xs font-medium ${done ? 'text-teal-800' : 'text-slate-500'}`}>{done ? 'Done' : 'To do'}</span>
+    <section aria-labelledby={id} data-testid="plugin-step" data-step={number} data-done={done} data-current={current} data-expanded={expanded}
+      className={`ledger-panel p-4 sm:p-5 ${current ? 'ring-2 ring-teal-600' : ''}`}>
+      <h2 id={id} className="text-base font-semibold text-slate-900">
+        <button type="button" id={pluginStepToggleId(number)} aria-expanded={expanded} aria-controls={`${id}-body`} onClick={onToggle}
+          className="flex min-h-11 w-full items-center gap-2 text-left sm:min-h-0">
+          {done ? <CircleCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-teal-700" /> : <CircleDashed aria-hidden="true" className={`h-5 w-5 shrink-0 ${current ? 'text-teal-700' : 'text-slate-400'}`} />}
+          <span>{number}. {title}</span>
+          <span className={`text-xs font-medium ${done ? 'text-teal-800' : current ? 'rounded bg-teal-50 px-1.5 py-0.5 text-teal-800' : 'text-slate-500'}`}>{state}</span>
+          <span aria-hidden="true" className="ml-auto flex shrink-0 items-center gap-1 text-xs font-medium text-teal-700">
+            {expanded ? 'Hide' : done ? 'Edit' : 'Show'}
+            <ChevronDown className={`h-4 w-4 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+          </span>
+        </button>
       </h2>
-      <div className="mt-3 space-y-3 text-sm text-slate-700">{children}</div>
+      {!expanded && <p data-testid="plugin-step-summary" className="mt-1 pl-7 text-sm text-slate-600 [overflow-wrap:anywhere]">{summary}</p>}
+      <div id={`${id}-body`} hidden={!expanded} className="mt-3 space-y-3 text-sm text-slate-700">{children}</div>
     </section>
   );
 }

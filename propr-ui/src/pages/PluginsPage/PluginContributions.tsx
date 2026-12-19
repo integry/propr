@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import type { PluginView } from '../../api/pluginsApi';
-import { EXTENSION_LIBRARY_PATH } from './pluginUi';
+import { commandTargets, EXTENSION_LIBRARY_PATH } from './pluginUi';
 
 const state = (managed: { enabled: boolean; active: boolean } | null) => {
   if (!managed) return 'Added when installed';
@@ -9,10 +9,6 @@ const state = (managed: { enabled: boolean; active: boolean } | null) => {
 };
 
 type PluginCommandView = NonNullable<PluginView['manifest']>['contributes']['commands'][number];
-const commandTargets = (where: PluginCommandView['where']) => {
-  const onPulls = where.includes('pull_request'); const onIssues = where.includes('issue');
-  return onPulls && onIssues ? 'in pull request and issue comments' : onIssues ? 'in issue comments' : 'in pull request comments';
-};
 const commandState = (view: PluginView, command: PluginCommandView) => {
   const active = view.state === 'enabled' ? 'Active' : 'Works once the plugin is enabled';
   if (!command.needsWrite) return active;

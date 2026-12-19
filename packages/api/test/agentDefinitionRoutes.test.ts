@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 /* eslint-disable max-lines -- one suite covers every automation definition and run route, including their race regressions */
 import assert from 'node:assert/strict';
-import { after, afterEach, beforeEach, describe, test } from 'node:test';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Request, RequestHandler, Response } from 'express';
 import knex, { type Knex } from 'knex';
@@ -104,10 +107,32 @@ describe('automation definition routes', () => {
     evaluateCapacity: async definition => ({ threshold: 90, capacity: { status: 'near_limit', provider: definition.agentAlias ?? 'claude', sessionPercent: 95 } }),
   });
 
+  // Running every migration for each test made this file outlast the per-unit
+  // CI timeout. Migrate one template once and give each test a fresh copy.
+  let templateDirectory: string;
+  let templateFile: string;
+  let databaseFile: string;
+
+  before(async () => {
+    templateDirectory = mkdtempSync(join(tmpdir(), 'propr-agent-definition-routes-'));
+    templateFile = join(templateDirectory, 'template.sqlite');
+    const template = knex({ client: 'better-sqlite3', connection: { filename: templateFile }, useNullAsDefault: true });
+    try {
+      await template.migrate.latest({ directory: migrations });
+    } finally {
+      await template.destroy();
+    }
+  });
+
+  after(() => {
+    rmSync(templateDirectory, { recursive: true, force: true });
+  });
+
   beforeEach(async () => {
-    database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    databaseFile = join(templateDirectory, `${randomUUID()}.sqlite`);
+    copyFileSync(templateFile, databaseFile);
+    database = knex({ client: 'better-sqlite3', connection: { filename: databaseFile }, useNullAsDefault: true });
     await database.raw('PRAGMA foreign_keys = ON');
-    await database.migrate.latest({ directory: migrations });
     accessible = new Set(['acme/app', 'acme/lib']);
     verified = [];
     stopped = [];
@@ -119,6 +144,7 @@ describe('automation definition routes', () => {
 
   afterEach(async () => {
     await database.destroy();
+    rmSync(databaseFile, { force: true });
   });
 
   async function createDefinition(owner = 'alice', body: Record<string, unknown> = {}) {

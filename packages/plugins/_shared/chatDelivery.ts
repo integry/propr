@@ -1,5 +1,5 @@
 import {
-  PLUGIN_CONNECTION_URL, PLUGIN_REPOSITORY_PATTERN, PluginDeliveryError, PluginSdkError, parsePluginRetryAfter,
+  PLUGIN_CONNECTION_URL, PLUGIN_REPOSITORY_PATTERN, PluginDeliveryError, PluginSdkError, isInstanceEventStream, parsePluginRetryAfter,
   type PluginContext, type PluginEventInput, type PluginJsonValue, type PluginSettingValues,
 } from '@propr/shared';
 import { eventName } from './eventSelection.js';
@@ -41,9 +41,12 @@ export type DestinationResolution = { destination: Destination } | { muted: true
 /**
  * The destination of `repository`: its entry in `repositoryDestinations`
  * (keys compared without letter case; the value a connection name or `none`),
- * otherwise the default destination.
+ * otherwise the default destination. Instance-level events (the reserved
+ * `_instance/runners` stream of runner events) always go to the default
+ * destination: they belong to no repository.
  */
 export function resolveDestination(service: Pick<ChatService, 'destinations'>, settings: PluginSettingValues, repository: string): DestinationResolution {
+  if (isInstanceEventStream(repository)) return { destination: service.destinations[0] };
   const map = settings[NOTIFICATION_SETTINGS.repositoryDestinations];
   const name = repository.toLowerCase();
   const entry = map && typeof map === 'object' && !Array.isArray(map)

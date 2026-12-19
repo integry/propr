@@ -62,6 +62,12 @@ export function channelRepositories(settings: PluginSettingValues, channel: stri
     .map(([repository]) => repository))];
 }
 
+/** The Default channel setting, checked; null when unset or not a channel ID. */
+export function defaultChannel(settings: PluginSettingValues): string | null {
+  const channel = text(settings[SLACK_APP_SETTINGS.defaultChannel]).toUpperCase();
+  return CHANNEL_ID.test(channel) ? channel : null;
+}
+
 /** The channel app mode posts a repository's updates to: its Repository channels entry, else the Default channel; null for none. */
 export function repositoryChannel(settings: PluginSettingValues, repository: string): string | null {
   const map = settings[SLACK_APP_SETTINGS.repositoryChannels];

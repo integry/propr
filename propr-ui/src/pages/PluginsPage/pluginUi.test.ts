@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { PluginView } from '../../api/pluginsApi';
 import { describePluginContributions, neededConnections, pluginBadge, safeHttpsUrl, secretAcknowledgementText } from './pluginUi';
 import { exampleAt, examplePlugin } from './pluginFixtures.testUtils';
+import { pluginStepStatuses } from './pluginSteps';
 
 describe('plugin page helpers', () => {
   it('follows each step with the state badge', () => {
@@ -83,6 +84,23 @@ describe('plugin page helpers', () => {
     ]);
   });
 
+  it('says a runner provider starts billable machines that receive credentials', () => {
+    const manifest = examplePlugin().manifest!;
+    const cloud = {
+      ...manifest, outboundHosts: ['api.acme.example.com'],
+      permissions: [{ name: 'runners.provision' as const, description: 'Start billable machines, containers or sandboxes on its service; each one runs the ProPR runner and will receive repository and agent credentials for the runs placed on it' }],
+      contributes: { ...manifest.contributes, mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: [], runnerProviders: [
+        { id: 'vm', name: 'Acme VM', mode: 'host' as const, settings: { type: 'object' as const, properties: {}, required: [] }, capabilities: { add: [], remove: [] }, priced: true },
+        { id: 'job', name: 'Acme Job', mode: 'ephemeral' as const, settings: { type: 'object' as const, properties: {}, required: [] }, capabilities: { add: [], remove: [] }, priced: false },
+      ] },
+    };
+    expect(describePluginContributions(cloud)).toEqual([
+      'Adds the runner type Acme VM: starts billable machines that each run several tasks on its service, which receive repository and agent credentials',
+      'Adds the runner type Acme Job: starts billable containers or sandboxes that each run one task on its service, which receive repository and agent credentials',
+      'Sends requests to api.acme.example.com',
+    ]);
+  });
+
   it('names the hosts the webhook URL connections accept', () => {
     const manifest = examplePlugin().manifest!;
     const chat = {
@@ -107,5 +125,13 @@ describe('plugin page helpers', () => {
   it('names the package, exact version and variables in the acknowledgement', () => {
     expect(secretAcknowledgementText({ package: 'pkg', version: '1.2.3', secretEnv: ['A', 'B'] }))
       .toBe('I understand that pkg@1.2.3 receives the secret variables A, B, and that they are readable by the agent CLI, its shell tools and repository setup scripts inside the task container.');
+  });
+
+  it('keeps Connect unfinished while a stored token was refused by the service after it was saved', () => {
+    const connected = exampleAt('connected');
+    const connect = (view: PluginView) => pluginStepStatuses(view, { runners: null, error: '' }).find(step => step.key === 'connect')!;
+    expect(connect(connected).done).toBe(true);
+    const refused = { ...connected, connections: connected.connections.map(c => (c.name === 'example-token' ? { ...c, refused: { reason: 'Example answered HTTP 403', at: 1, runner: 'r1' } } : c)) };
+    expect(connect(refused)).toMatchObject({ done: false, summary: 'Replace Example API token: the service refused it after it was saved.' });
   });
 });

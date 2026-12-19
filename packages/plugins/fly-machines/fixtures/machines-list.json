@@ -1,0 +1,14 @@
+[
+  {
+    "id": "3d8d9ea7f19248", "name": "propr-prv-00000000-0000-4000-8000-000000000001", "state": "started", "region": "fra",
+    "config": { "metadata": { "propr-instance": "test-instance", "propr-provisioning-id": "prv-00000000-0000-4000-8000-000000000001", "propr-runner": "cloud", "propr-plugin": "fly-machines" } }
+  },
+  {
+    "id": "e7843d1a2b3c4d", "name": "propr-prv-00000000-0000-4000-8000-000000000002", "state": "stopped", "region": "fra",
+    "config": { "metadata": { "propr-instance": "test-instance", "propr-provisioning-id": "prv-00000000-0000-4000-8000-000000000002", "propr-runner": "cloud", "propr-plugin": "fly-machines" } }
+  },
+  {
+    "id": "1781973f2e4d89", "name": "hand-made", "state": "started", "region": "fra",
+    "config": { "metadata": { "propr-instance": "another-instance" } }
+  }
+]

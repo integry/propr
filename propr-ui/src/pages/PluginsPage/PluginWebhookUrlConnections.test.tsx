@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react';
+import { fireEvent, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlugin, getPluginActivity, type PluginView } from '../../api/pluginsApi';
 import { exampleAt, renderPluginsPage } from './pluginFixtures.testUtils';
@@ -65,12 +65,34 @@ describe('Plugin webhook URL connections', () => {
     expect(row).toHaveTextContent('Stored by administrator 42');
     expect(row).toHaveTextContent('ProPR never shows it again.');
     const field = within(row).getByLabelText('Replace Default webhook URL');
-    expect(field).toHaveAttribute('type', 'password');
+    // A long token is pasted into a text box that shows it whole, never a one-line password field.
+    expect(field.tagName).toBe('TEXTAREA');
     expect(field).toHaveValue('');
     expect(field).toHaveAccessibleDescription('Accepted only on hooks.slack.com, hooks.slack-gov.com.');
     // An ordinary token connection keeps its label and has no host line.
     const token = screen.getAllByTestId('plugin-connection').find(item => item.textContent?.includes('Example API token'))!;
     expect(token).toHaveTextContent('API token');
     expect(token).not.toHaveTextContent('Accepted only on');
+  });
+
+  it('checks a token as it is entered and keeps Save off until it has the declared prefix', async () => {
+    const view = withWebhookUrl();
+    const manifest = view.manifest!;
+    vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...view, audit: [], manifest: { ...manifest, connections: [...manifest.connections, {
+      type: 'token', name: 'deploy-token', label: 'Fly.io deploy token', help: 'Paste it as printed.', helpUrl: 'https://fly.io/docs/security/tokens/', authorization: 'raw', prefixes: ['FlyV1 '],
+    }] }, connections: [...view.connections, { name: 'deploy-token', type: 'token', label: 'Fly.io deploy token', state: 'not_connected', required: true }] } });
+    renderPluginsPage('/plugins/example-pack');
+    await screen.findByRole('heading', { level: 1, name: /Example pack/ });
+    const row = screen.getAllByTestId('plugin-connection').find(item => item.textContent?.includes('Fly.io deploy token'))!;
+    const field = within(row).getByLabelText('Fly.io deploy token');
+    const save = within(row).getByRole('button', { name: 'Save' });
+    fireEvent.change(field, { target: { value: 'fm2_abc,fm2_def' } });
+    expect(within(row).getByRole('alert')).toHaveTextContent('The Fly.io deploy token must start with "FlyV1 ": paste it whole, as printed');
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    expect(save).toBeDisabled();
+    // As printed, with the trailing line break a terminal copy adds.
+    fireEvent.change(field, { target: { value: 'FlyV1 fm2_abc,fm2_def\n' } });
+    expect(within(row).queryByRole('alert')).toBeNull();
+    expect(save).toBeEnabled();
   });
 });
