@@ -48,7 +48,7 @@ function makeComment(repoOwner: string, id: number, newer = false) {
     return { report, comment };
 }
 
-type SourceFixtureOptions = { originalOnlySibling?: boolean; fullCollector?: boolean; newerSibling?: boolean; tombstonedSibling?: boolean; emptyCollector?: boolean; missingCollector?: boolean };
+type SourceFixtureOptions = { originalOnlySibling?: boolean; fullCollector?: boolean; newerSibling?: boolean; tombstonedSibling?: boolean; emptyCollector?: boolean; missingCollector?: boolean; failedRegistration?: boolean };
 async function startFixture(t: TestContext, port: number, multiSource = false, options: SourceFixtureOptions = {}) {
     const name = `test-auto-ci-lifecycle-${randomUUID()}`;
     const connection = { host: '127.0.0.1', port, maxRetriesPerRequest: null };
@@ -104,7 +104,13 @@ async function startFixture(t: TestContext, port: number, multiSource = false, o
     }, { jobId: ids.primaryJobId, delay: 1_300 });
     const wake = await readAutomaticCiCooldownSchedule(queue, scope, ids);
     assert.ok(wake);
-    assert.equal(await publishAutomaticCiCooldownIngress(tracked, spool, scope, wake.schedule, wake.proof, HEAD), true);
+    const proof = options.failedRegistration ? { ...wake.proof, fallbackScore: String(Number(wake.proof.fallbackScore) + 1) } : wake.proof;
+    assert.equal(await publishAutomaticCiCooldownIngress(tracked, spool, scope, wake.schedule, proof, HEAD), !options.failedRegistration);
+    if (options.failedRegistration) {
+        const key = spool.generationKey(scope);
+        assert.equal(await redis.exists(key), 1, 'a failed delayed-score CAS leaves only a provisional ledger');
+        assert.equal(await redis.hget(key, 'publishedHead'), null);
+    }
     const getGithub = async () => ({ request: async (route: string) => {
         assert.equal(route, 'GET /repos/{owner}/{repo}/pulls/{pull_number}');
         return { data: { id: 777, number: scope.pullRequestNumber, state: 'open',
@@ -168,8 +174,10 @@ async function startFixture(t: TestContext, port: number, multiSource = false, o
                     ? { status: 'complete', automaticCiRecoveredPublication: true }
                     : await guard(job);
                 assert.ok(outcome);
-                await assert.rejects(finishAutomaticCiQueueAttempt({ id: job.id, data: job.data, queueQualifiedName: job.queueQualifiedName,
-                    token: 'not-the-active-lock' }, outcome, spool), /lease/);
+                if (!options.missingCollector) {
+                    await assert.rejects(finishAutomaticCiQueueAttempt({ id: job.id, data: job.data, queueQualifiedName: job.queueQualifiedName,
+                        token: 'not-the-active-lock' }, outcome, spool), /lease/);
+                }
                 await finishAutomaticCiQueueAttempt(job, outcome, spool);
                 await finishAutomaticCiQueueAttempt(job, outcome, spool); // lost acknowledgement
                 return 'retired';
@@ -237,14 +245,17 @@ async function startFixture(t: TestContext, port: number, multiSource = false, o
         if (!stopPrimary) assert.equal(await primary.waitUntilFinished(events, 5_000), early ? 'retired' : 'ready');
         assert.equal(await fallback.waitUntilFinished(events, 5_000),
             early && ['source', 'source-edit', 'source-edit-no-newer', 'recovered'].includes(early)
-                && !options.missingCollector && !(cancelledClaims?.includes(101) && cancelledClaims.includes(102)) ? 'ready' : 'skip');
+                && !options.missingCollector && !options.failedRegistration && !(cancelledClaims?.includes(101) && cancelledClaims.includes(102)) ? 'ready' : 'skip');
         if (githubBudgetPause) {
             assert.equal(budgetReadCount, 2);
             assert.equal((await queue.getJob(ids.fallbackJobId))?.attemptsMade, 1);
         }
         // Replay after terminal disposition must not cause another normal task.
         if (collected[0]) assert.equal(await collect({ route: scope, evidence: collected[0].report }), true);
-        if (options.originalOnlySibling && !options.tombstonedSibling && !options.missingCollector) {
+        if (options.failedRegistration || options.missingCollector) {
+            assert.equal(await redis.get(automaticCiCooldownReceiptKey(sibling.report)), null);
+            assert.equal(await collect({ route: scope, evidence: sibling.report }), false, 'no pre-publication receipt can consume redelivery');
+        } else if (options.originalOnlySibling && !options.tombstonedSibling) {
             const receipt = automaticCiCooldownReceiptKey(sibling.report);
             usedKeys.add(receipt);
             assert.ok(await redis.get(receipt), 'the accepted original has a receipt even after fallback settles');
@@ -333,3 +344,6 @@ testLifecycle('a registered but empty collector can carry an exact original sibl
 
 testLifecycle('source withdrawal cannot grant fallback authority after the collector ledger is lost',
     false, [], 'source', { multiSource: true, originalOnlySibling: true, emptyCollector: true, missingCollector: true });
+
+testLifecycle('failed delayed-set CAS leaves provisional state unable to seed fallback originals or receipts',
+    false, [], 'source', { multiSource: true, originalOnlySibling: true, emptyCollector: true, failedRegistration: true });

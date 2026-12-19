@@ -6,7 +6,7 @@ import { resolveAutomaticCiHead, type AutomaticCiEvidenceClient, type AutomaticC
 
 type Route = Omit<AutomaticCiSpoolScope, 'generation'>;
 type IngressRedis = Pick<Redis, 'eval' | 'get'>;
-type PublishSpool = Pick<AutomaticCiCooldownSpool, 'open'>;
+type PublishSpool = Pick<AutomaticCiCooldownSpool, 'open' | 'generationKey'>;
 type AppendSpool = Pick<AutomaticCiCooldownSpool, 'appendGuarded'>;
 type WakeProof = { delayedKey: string; primaryScore: string; fallbackScore: string };
 type WakeVerifier = (
@@ -28,7 +28,15 @@ local wake = tonumber(ARGV[2])
 if wake <= now or wake - now > tonumber(ARGV[3]) then return 0 end
 if redis.call('ZSCORE', KEYS[2], ARGV[4]) ~= ARGV[5]
     or redis.call('ZSCORE', KEYS[2], ARGV[6]) ~= ARGV[7] then return 0 end
+local storage = KEYS[3]
+if redis.call('HGET', storage, 'wake') ~= ARGV[2] or redis.call('HGET', storage, 'primary') ~= ARGV[4]
+    or redis.call('HGET', storage, 'fallback') ~= ARGV[6] or redis.call('HEXISTS', storage, 'sealedBy') == 1 then return 0 end
+local published = redis.call('HGET', storage, 'publishedIndex')
+if published and published ~= ARGV[1] then return 0 end
 if not previous then redis.call('SET', key, ARGV[1], 'PXAT', wake + tonumber(ARGV[8])) end
+-- Seed or append admission needs this durable proof, not merely an open hash
+-- or discoverable index. Only the exact delayed-set CAS can write it.
+redis.call('HSET', storage, 'publishedIndex', ARGV[1], 'publishedHead', ARGV[9])
 return 1
 `;
 
@@ -68,7 +76,7 @@ function readCollector(raw: string | null): AdvertisedCollector | undefined {
  * Called only after the normal usage-limit retry checkpoint and Stop checks,
  * when both exact jobs were verified in the authoritative delayed set. An
  * existing collector stays discoverable until it expires. Opening an empty
- * spool without publishing its index cannot orphan any accepted report.
+ * spool without the advertisement proof grants no new admission authority.
  */
 // eslint-disable-next-line max-params -- Keep durable queue proof and verified head explicit at the scheduler boundary.
 export async function publishAutomaticCiCooldownIngress(
@@ -79,9 +87,9 @@ export async function publishAutomaticCiCooldownIngress(
     if (!readCollector(value)) return false;
     const opened = await spool.open(scope, schedule);
     if (opened.status !== 'created' && opened.status !== 'duplicate') return false;
-    return await redis.eval(PUBLISH_COLLECTOR, 2, indexKey(scope), proof.delayedKey, value, schedule.wakeAt,
+    return await redis.eval(PUBLISH_COLLECTOR, 3, indexKey(scope), proof.delayedKey, spool.generationKey(scope), value, schedule.wakeAt,
         MAX_AUTOMATIC_CI_COOLDOWN_MS, schedule.primaryJobId, proof.primaryScore,
-        schedule.fallbackJobId, proof.fallbackScore, AUTOMATIC_CI_WAKE_SLACK_MS) === 1;
+        schedule.fallbackJobId, proof.fallbackScore, AUTOMATIC_CI_WAKE_SLACK_MS, headSha) === 1;
 }
 
 export type CollectAutomaticCiReport = (input: {

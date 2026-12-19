@@ -259,6 +259,10 @@ withFixture('guarded append compares both exact delayed scores and active genera
     };
     await redis.set(indexKey, 'generation-a');
     await redis.zadd(delayedKey, guard.primaryScore, guard.primaryJobId, guard.fallbackScore, guard.fallbackJobId);
+    assert.equal((await spool.appendGuarded(scope, comment(1), guard)).status, 'changed', 'an index alone is not proof of publication');
+    assert.equal(await redis.exists(guard.receiptKey), 0);
+    // Stand in for the advertisement transaction in this direct spool guard fixture.
+    await redis.hset(spool.generationKey(scope), 'publishedIndex', guard.expectedIndexValue);
     assert.equal((await spool.appendGuarded(scope, comment(1), guard)).status, 'stored');
     assert.equal(await redis.get(guard.receiptKey), scope.generation);
     await redis.zrem(delayedKey, guard.fallbackJobId);

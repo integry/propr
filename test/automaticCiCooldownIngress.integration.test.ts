@@ -145,7 +145,13 @@ withRedis('rejects new head, stale report, or branch changes without swallowing 
 withRedis('rejects lost/superseded fallback during advertisement and if it changes between proof and append', async f => {
     await f.redis.zrem(f.proof.delayedKey, f.schedule.fallbackJobId);
     assert.equal(await f.publish(), false);
+    const key = f.spool.generationKey(f.scope);
+    assert.equal(await f.redis.exists(key), 1);
+    assert.deepEqual(await f.redis.hmget(key, 'publishedHead', 'publishedIndex'), [null, null]);
     await f.redis.zadd(f.proof.delayedKey, f.proof.fallbackScore, f.schedule.fallbackJobId);
+    assert.equal(await f.publish(), true);
+    assert.equal(await f.redis.hget(key, 'publishedHead'), HEAD);
+    assert.deepEqual(JSON.parse((await f.redis.hget(key, 'publishedIndex'))!), { ...f.schedule, generation: f.scope.generation, headSha: HEAD });
     assert.equal(await f.publish(), true);
     const evidence = f.comment(2);
     const collect = createAutomaticCiCooldownIngress({

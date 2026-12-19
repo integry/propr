@@ -33,12 +33,22 @@ if op == 'finish-delivery' then
     if not isPrimary then return {'duplicate'} end
     local retire = ARGV[5] ~= 'handoff'
     local excluded = {}
-    local originalStart = 8 + 2 * tonumber(ARGV[7])
-    for i = 8, originalStart - 1, 2 do excluded[ARGV[i]] = ARGV[i + 1] end
+    local originalStart = 9 + 2 * tonumber(ARGV[7])
+    for i = 9, originalStart - 1, 2 do excluded[ARGV[i]] = ARGV[i + 1] end
     if not retire and originalStart <= #ARGV then
-        local retain = math.max(tonumber(redis.call('HGET', key, 'expires')),
-            tonumber(redis.call('HGET', key, 'maxWake')) + tonumber(ARGV[6]))
-        addPrimaryOriginals(originalStart, excluded, retain)
+        local publishedHead = redis.call('HGET', key, 'publishedHead')
+        if publishedHead and publishedHead ~= ARGV[8] then return {'wrong-owner'} end
+        if publishedHead then
+            local retain = math.max(tonumber(redis.call('HGET', key, 'expires')),
+                tonumber(redis.call('HGET', key, 'maxWake')) + tonumber(ARGV[6]))
+            addPrimaryOriginals(originalStart, excluded, retain)
+        elseif tonumber(redis.call('HGET', key, 'count')) == 0 then
+            -- A provisional open hash is not a registration. Retire it
+            -- without making the fallback an executor or recording receipts.
+            retire = true
+        end
+        -- A pre-proof deployment may have accepted overlays using the old
+        -- writer. Preserve that existing handoff, but never seed originals.
     end
     closeCollection(retire and primary or fallback, retire, excluded)
     return {retire and 'terminal' or 'sealed'}

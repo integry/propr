@@ -126,7 +126,7 @@ export async function finishAutomaticCiQueueAttempt(
     await spool.finishQueueDelivery(handle.scope, {
         jobId: handle.lease.jobId, lockToken: job.token, queueQualifiedName: job.queueQualifiedName,
     }, { peerJobId: fallback ? handle.descriptor.primaryJobId : handle.descriptor.fallbackJobId, disposition,
-        excluded: excluded ?? [], originals });
+        excluded: excluded ?? [], expectedHeadSha: handle.descriptor.expectedHeadSha, originals });
 }
 
 type PrimaryQueueRecord = Pick<Job<CommentJobData>, 'id' | 'data' | 'getState' | 'attemptsMade' | 'opts'>;

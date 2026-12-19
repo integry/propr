@@ -148,6 +148,7 @@ ${AUTOMATIC_CI_FINISH_DELIVERY_SCRIPT}
 if op == 'append' or op == 'withdraw' then
     if op == 'append' and KEYS[2] then
         if redis.call('GET', KEYS[2]) ~= ARGV[6]
+            or redis.call('HGET', key, 'publishedIndex') ~= ARGV[6]
             or primary ~= ARGV[7] or fallback ~= ARGV[9]
             or redis.call('ZSCORE', KEYS[3], primary) ~= ARGV[8]
             or redis.call('ZSCORE', KEYS[3], fallback) ~= ARGV[10] then return {'changed'} end
@@ -307,7 +308,8 @@ type DeliveryLease = { queueQualifiedName: string; jobId: string; lockToken: str
 export class AutomaticCiCooldownSpool {
     constructor(private readonly redis: Pick<Redis, 'eval'>, private readonly keyPrefix = 'pr-auto-ci-cooldown:v1:') {}
 
-    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | DeliveryLease | undefined, ...args: Array<string | number>): Promise<string[]> {
+    /** Scoped generation key so advertisement and proof can be committed atomically. */
+    generationKey(scope: AutomaticCiSpoolScope): string {
         identity(scope.repoOwner, 'repository owner');
         identity(scope.repoName, 'repository name');
         identity(scope.generation, 'collector generation');
@@ -320,7 +322,11 @@ export class AutomaticCiCooldownSpool {
             owner, repo, scope.pullRequestNumber, scope.branchName, scope.llm ?? null,
             scope.reasoningLevel ?? null, scope.generation,
         ])).digest('hex');
-        const storageKey = this.keyPrefix + hash;
+        return this.keyPrefix + hash;
+    }
+
+    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | DeliveryLease | undefined, ...args: Array<string | number>): Promise<string[]> {
+        const storageKey = this.generationKey(scope);
         if (!lease) return await this.redis.eval(SPOOL_SCRIPT, 1, storageKey, operation, ...args) as string[];
         if ('indexKey' in lease) return await this.redis.eval(SPOOL_SCRIPT, 4,
             storageKey, lease.indexKey, lease.delayedKey, lease.receiptKey, operation, ...args) as string[];
@@ -335,7 +341,7 @@ export class AutomaticCiCooldownSpool {
         }
         // A continuation may share its source's PR lock. This does not change
         // the actual PR/branch/route used to derive the spool key above.
-        const prefix = `lock:pr:${owner}:${repo}:`;
+        const prefix = `lock:pr:${scope.repoOwner.toLowerCase()}:${scope.repoName.toLowerCase()}:`;
         if (!lease.lockKey.toLowerCase().startsWith(prefix)
             || !/^[1-9]\d{0,14}$/.test(lease.lockKey.slice(prefix.length))) throw new RangeError('Invalid PR lock scope');
         return await this.redis.eval(SPOOL_SCRIPT, 2, storageKey, lease.lockKey, operation, lease.jobId, lease.lockToken, ...args) as string[];
@@ -411,8 +417,8 @@ export class AutomaticCiCooldownSpool {
 
     /** Non-executing disposition before queue acknowledgement, even if neither job ever gets the PR lease. */
     async finishQueueDelivery(scope: AutomaticCiSpoolScope, delivery: { queueQualifiedName: string; jobId: string; lockToken: string },
-        { peerJobId, disposition, excluded, originals = [] }: {
-            peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff';
+        { peerJobId, disposition, excluded, expectedHeadSha, originals = [] }: {
+            peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff'; expectedHeadSha?: string;
             excluded: Array<{ id: number; throughRevision?: number }>; originals?: AutomaticCiOriginal[];
         }): Promise<void> {
         jobIdentity(peerJobId);
@@ -421,7 +427,7 @@ export class AutomaticCiCooldownSpool {
             if (throughRevision !== undefined) positiveInteger(throughRevision, 'excluded revision');
             return [id, throughRevision ?? 'all'];
         });
-        if (originals.length > MAX_AUTOMATIC_CI_ORIGINALS || (originals.length && disposition !== 'handoff')) {
+        if (originals.length > MAX_AUTOMATIC_CI_ORIGINALS || (originals.length && (disposition !== 'handoff' || !expectedHeadSha))) {
             throw new RangeError('Invalid primary CI transfer size or disposition');
         }
         const inputs = originals.flatMap(({ id, revision, payload, receiptKey }) => {
@@ -432,7 +438,7 @@ export class AutomaticCiCooldownSpool {
             return [id, revision, payload];
         });
         const [status] = await this.call(scope, 'finish-delivery', { ...delivery, receiptKeys: originals.map(row => row.receiptKey) },
-            peerJobId, disposition, AUTOMATIC_CI_WAKE_SLACK_MS, excluded.length, ...exclusions, ...inputs);
+            peerJobId, disposition, AUTOMATIC_CI_WAKE_SLACK_MS, excluded.length, expectedHeadSha ?? '', ...exclusions, ...inputs);
         if (!['missing', 'duplicate', 'terminal', 'sealed'].includes(status)) throw new Error(`Could not finish automatic CI primary: ${status}`);
     }
 
