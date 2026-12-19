@@ -12,10 +12,10 @@ let branchName = 'propr/42-fix';
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', { namedExports: {
     db: noOp,
-    readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
+    readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, promoteIssueUpdatePublication: noOp, releaseIssueUpdateDrain: noOp,
     drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
     isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp, pollIssueUpdates: noOp,
-    materializeSubmissionAttachments: noOp,
+    materializeSubmissionAttachments: noOp, redactSecrets: noOp, resolveAgentTerminationReason: noOp, sanitizeAgentReport: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }),
     pushBranch,
     TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },

@@ -21,6 +21,7 @@ const ALICE: GitHubUser = { id: 101, login: 'alice' };
 const BOB: GitHubUser = { id: 202, login: 'bob' };
 const BOT_LOGIN = 'propr-dev[bot]';
 
+let ownershipLabels = ['AI', 'propr'];
 const github = {
     assignees: new Map<number, GitHubUser[]>(),
     failRead: false,
@@ -40,7 +41,7 @@ const mockRequest = mock.fn(async (route: string, parameters: Record<string, unk
         return { data: { id: 1 } };
     }
     if (route.includes('/comments')) return { data: [] };
-    return { data: { head: { ref: 'feature-branch' }, labels: [{ name: 'AI' }] } };
+    return { data: { head: { ref: 'feature-branch' }, labels: ownershipLabels.map(name => ({ name })) } };
 });
 const mockOctokit = {
     request: mockRequest,
@@ -184,7 +185,7 @@ const { loadSettingsFromConfig } = await import('../packages/core/src/daemon/con
 const { shutdownQueue, getIssueQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const gate = await import('../packages/core/src/webhook/followupAssignmentGate.js');
 const { loadTaskAssignees } = await import('../packages/core/src/services/taskAssignmentService.js');
-const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
+const { processCommentEvent, dispatchPostedFollowup, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 // Enough of the ultrafix wiring for an accepted manual /fix or /review to dispatch.
 setUltrafixDeps({
     loadUltrafixRatingGoal: async () => 7,
@@ -198,7 +199,13 @@ setUltrafixDeps({
     invalidateAutomaticWork: async () => ({ workEpoch: 1, hadAutomaticWork: false }),
     getPendingReviewState: async () => ({ hasPendingReview: false }),
 });
-const { buildCiFailureFollowupMarker } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
+const { buildCiFailureFollowupComment, isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
+
+function failureReport(excerpt?: string) {
+    return buildCiFailureFollowupComment({ owner: 'o', repo: 'r', prNumber: 42, evidence: {
+        kind: 'status', state: 'failure', name: 'lint', sha: 'a'.repeat(40), source: 'status:lint', url: '',
+    } }, excerpt);
+}
 
 // The polling module sees @propr/core through this mock, wired to the same
 // gate source so both intake paths are exercised against one fake GitHub.
@@ -206,6 +213,7 @@ await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUlt
 const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
+        isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker,
         skipAgentIntake,
         pollPublishedIssueUpdates: async () => undefined,
         processCommentEvent,
@@ -311,6 +319,7 @@ function refusedKey(commentId: number): string {
 const pullRequest = { repoOwner: OWNER, repoName: REPO, pullRequestNumber: PR };
 
 beforeEach(() => {
+    ownershipLabels = ['AI', 'propr'];
     useRealAuthorFilter = false;
     gateEnabled = false;
     ignoreKeywords = [];
@@ -524,11 +533,28 @@ describe('processCommentEvent with the assignment gate', () => {
     test('the CI-failure follow-up comment is processed regardless of assignment', async () => {
         gateEnabled = true;
         github.assignees.set(PR, [ALICE]);
-        const body = `${buildCiFailureFollowupMarker('a'.repeat(64))}\nCI failed, please fix.`;
+        const body = failureReport();
         const disposition = await processCommentEvent(prCommentEvent(body, { id: 999, login: BOT_LOGIN, type: 'Bot' }), 'issue_comment', 'c7', createConfig());
         assert.equal(disposition.status, 'accepted');
         assert.equal(mockQueueAdd.mock.callCount(), 1);
         assert.equal(assigneeReads(), 0);
+    });
+
+    test('an app CI report cannot use the AI label or a keyword when the PR label was removed after posting', async () => {
+        ownershipLabels = ['AI'];
+        const body = failureReport('@propr fix CI');
+        const disposition = await processCommentEvent(prCommentEvent(body, { id: 999, login: BOT_LOGIN, type: 'Bot' }), 'issue_comment', 'ci-removed', createConfig());
+        assert.deepEqual(disposition, { status: 'ignored', reason: 'missing_ci_pr_label' });
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
+    test('an authorized explicit API request with an actual CI report retains independent provenance on its queued comment', async () => {
+        ownershipLabels = [];
+        const event = prCommentEvent(failureReport(), { id: 999, login: BOT_LOGIN, type: 'Bot' });
+        const outcome = await dispatchPostedFollowup({ owner: OWNER, repo: REPO, prNumber: PR, comment: event.comment, userId: '101' }, 'api', createConfig());
+        assert.equal(outcome.state, 'queued');
+        const queued = mockQueueAdd.mock.calls[0].arguments[1] as unknown as { comments: Array<{ id: number; ciRequestOrigin?: string }> };
+        assert.deepEqual(queued.comments.map(c => [c.id, c.ciRequestOrigin]), [[event.comment.id, 'explicit_api']]);
     });
 
     test('a failed live read fails the delivery so it can be redelivered, and logs it', async () => {
@@ -671,7 +697,7 @@ describe('processCommentEvent with the assignment gate', () => {
 const originRepository = { id: 377, html_url: `https://github.com/${OWNER}/${REPO}` };
 
 describe('pollForPullRequestComments with the assignment gate', () => {
-    const openPr = { number: PR, title: 'PR', labels: [{ name: 'AI' }], head: { ref: 'feature-branch' }, base: { repo: originRepository } };
+    const openPr = { number: PR, title: 'PR', get labels() { return ownershipLabels.map(name => ({ name })); }, head: { ref: 'feature-branch' }, base: { repo: originRepository } };
     const comments = [
         { id: 1, body: 'from alice', user: ALICE, created_at: '2026-10-09T10:00:00Z' },
         { id: 2, body: 'from bob', user: BOB, created_at: '2026-10-09T10:01:00Z' },
@@ -1281,7 +1307,7 @@ describe('pollForPullRequestComments with the assignment gate', () => {
     });
     describe('with ProPR\'s bot whitelisted and the real author filter', () => {
         const BOT: GitHubUser = { id: 999, login: BOT_LOGIN };
-        const ciFollowup = `${buildCiFailureFollowupMarker('b'.repeat(64))}\nCI failed, please fix.`;
+        const ciFollowup = failureReport();
         before(async () => {
             await actualConfigManager.saveSettings({ github_user_whitelist: ['alice', 'bob', BOT_LOGIN] });
             await loadSettingsFromConfig();
@@ -1309,6 +1335,11 @@ describe('pollForPullRequestComments with the assignment gate', () => {
                 assert.equal(mockLoggerInstance.info.mock.calls.some(call => call.arguments[1] === 'Follow-up comment refused by the assignment gate'), false);
             });
         }
+
+        test('a whitelisted app CI report cannot be picked up by polling without the configured PR label', async () => {
+            ownershipLabels = ['AI'];
+            assert.deepEqual(await poll(createMockRedis(), [{ id: 15, body: ciFollowup, user: BOT, created_at: '2026-10-09T10:00:00Z' }]), []);
+        });
 
         test('a plain comment from ProPR\'s whitelisted bot is refused without a notice addressed to itself', async () => {
             const queued = await poll(createMockRedis(), [{ id: 12, body: 'ProPR status update', user: BOT, created_at: '2026-10-09T10:00:00Z' }]);

@@ -1,3 +1,4 @@
+import { setupCiPrOwnership, readLabeledCiPr } from './fixtures/ciPrOwnership.js';
 import { after, describe, test, mock } from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -51,6 +52,8 @@ function runJobs(failedShards: number[], routeFailed = false): RunJob[] {
         { id: AGGREGATE_ID, name: AGGREGATE, conclusion: 'failure' },
     ];
 }
+
+setupCiPrOwnership();
 
 describe('relateFailedJob with the Full Test Suite layout', () => {
     const aggregate = { id: AGGREGATE_ID, name: AGGREGATE };
@@ -178,7 +181,7 @@ function fakeGitHub(options: {
 function dependencies(octokit: ReturnType<typeof fakeGitHub>['octokit'], nonBlockingChecks: string[] = []) {
     const values = new Map<string, string>();
     return {
-        isEnabled: async () => true,
+        readCurrentPr: readLabeledCiPr, isEnabled: async () => true,
         loadNonBlockingChecks: async () => nonBlockingChecks,
         getOctokit: async () => octokit,
         redisClient: {

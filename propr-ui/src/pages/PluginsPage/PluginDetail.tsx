@@ -11,12 +11,12 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginIcon, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
+import { ExternalLink, PluginBrandAttributions, PluginCategory, NotionIntegrationBadge, PluginMark, PluginProviderName, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
 import { PluginProgress } from './PluginProgress';
 import { currentStep, pluginStepStatuses, pluginStepToggleId, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
 import { PluginUseStep } from './PluginUseStep';
 import { usePluginRunners, type PluginRunners } from './usePluginRunners';
-import { buttonClass, CATEGORY_LABELS, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
+import { buttonClass, PLUGINS_PATH, safeHttpsUrl } from './pluginUi';
 import { usePluginDetail } from './usePluginDetail';
 import { usePluginActivity } from './usePluginActivity';
 import { isOfficialPlugin, pluginPresentation } from './pluginPresentation';
@@ -101,20 +101,21 @@ function PluginDetailHeader({ view, health, canSetUp }: { view: PluginView; heal
   const presentation = manifest ? pluginPresentation(manifest) : null;
   return (
     <header className="flex gap-3">
-      <PluginIcon category={manifest?.category} />
+      <PluginMark id={view.id} />
       <div className="min-w-0 space-y-1">
         <PageHeading className="flex flex-wrap items-center gap-2">
-          <span className="[overflow-wrap:anywhere]">{manifest?.name ?? view.id}</span>
+          <span className="[overflow-wrap:anywhere]"><PluginProviderName id={view.id} name={manifest?.name ?? view.id} /></span>
           <PluginStateBadge view={view} />
           {view.installation && <PluginHealthBadge health={health} />}
         </PageHeading>
         {presentation && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{presentation.summary}</p>}
         <p className="flex flex-wrap gap-x-3 text-xs text-slate-500">
-          {manifest && <span>{CATEGORY_LABELS[manifest.category]}</span>}
+          {manifest && <PluginCategory category={manifest.category} />}
           {manifest && <span>Version {manifest.version}</span>}
           {homepage && <ExternalLink href={homepage}>{manifest && isOfficialPlugin(manifest.id) ? 'Setup guide' : 'Homepage'}</ExternalLink>}
         </p>
         {presentation?.note && <p className="text-sm text-slate-700 [overflow-wrap:anywhere]">{presentation.note}</p>}
+        {view.id === 'notion' && <div className="pt-1"><NotionIntegrationBadge /></div>}
         {!canSetUp && <p className="text-sm text-amber-800">
           This plugin is no longer in this ProPR version.
           {view.installation?.enabled ? ' It can only be disabled or uninstalled.' : view.installation && ' It can only be uninstalled.'}
@@ -177,6 +178,7 @@ export function PluginDetail({ id }: { id: string }) {
       )}
       {view.installation && <PluginActivity activity={activity} canRunDeliveries={canSetUp} retryEnabled={view.installation.enabled} />}
       <PluginUninstall key={`uninstall:${installationKey}`} view={view} busy={detail.busy} error={detail.errors.uninstall} onUninstall={() => void detail.uninstall()} />
+      <PluginBrandAttributions ids={[view.id]} />
     </div>
   );
 }

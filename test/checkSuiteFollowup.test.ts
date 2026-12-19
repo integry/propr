@@ -6,6 +6,8 @@ import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
 const SHA = 'c'.repeat(40);
 const BOT = 'propr-dev[bot]';
 let enabled = true;
+let prLabels = ['propr'];
+let failPrRead = false;
 let nonBlocking: string[] = [];
 let head = SHA;
 let runs: Array<Record<string, unknown>> = [];
@@ -21,6 +23,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const octokit = {
     paginate: async (route: string, parameters: Record<string, unknown>): Promise<unknown[]> => {
         await tick();
+        if (route.includes('/commits/{ref}/check-runs')) return runs;
         if (route.includes('/check-suites/')) { listings.push(parameters); return runs; }
         if (route.endsWith('/annotations')) return [{ annotation_level: 'failure', path: 'src/a.ts', start_line: 3, message: `log of ${parameters.check_run_id}` }];
         if (route.endsWith('/comments')) return comments.map(comment => ({ ...comment }));
@@ -39,7 +42,8 @@ const octokit = {
             comments.find(comment => comment.id === parameters.comment_id)!.body = String(parameters.body);
             return { data: {} };
         }
-        if (route.endsWith('/pulls/{pull_number}')) return { data: { state: 'open', draft: true, labels: [], head: { sha: head, ref: 'f' }, base: { ref: 'main' } } };
+        if (route.endsWith('/pulls/{pull_number}') && failPrRead) throw new Error('GitHub unavailable');
+        if (route.endsWith('/pulls/{pull_number}')) return { data: { state: 'open', draft: true, labels: prLabels.map(name => ({ name })), head: { sha: head, ref: 'f' }, base: { ref: 'main' } } };
         return { data: {} };
     },
 };
@@ -67,7 +71,8 @@ await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports:
     getNonBlockingChecksForRepository: async () => nonBlocking,
 } });
 const { handleCheckRunEvent, handleCheckSuiteEvent, setUltrafixCheckRunHook } = await import('../packages/core/src/webhook/checkRunHandler.js');
-const { closeConnection } = await import('../packages/core/src/db/connection.js');
+const { closeConnection, db } = await import('../packages/core/src/db/connection.js');
+const { setPersistedConfig } = await import('./fixtures/persistedConfig.js');
 const { after } = await import('node:test');
 after(closeConnection);
 setUltrafixCheckRunHook(async (...args) => { hookCalls.push(args); });
@@ -94,7 +99,9 @@ function assertEachReportedOnce() {
     assert.equal(bodies.join('').match(/ci-failure-followup key=/g)?.length, runs.length);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+    await setPersistedConfig(db, 'pr_label', 'propr');
+    prLabels = ['propr']; failPrRead = false;
     enabled = true; nonBlocking = []; head = SHA; runs = []; listings = []; comments = []; edits = 0; postError = null; postErrorAfter = Infinity;
     redisValues.clear();
     hookCalls.length = 0;
@@ -279,4 +286,44 @@ test('a suite created by ProPR\'s own App is skipped without listing its runs', 
     } finally {
         resetProprReviewAppsForTesting();
     }
+});
+
+test('webhook failures require the live configured PR label; a refusal or transient read claims nothing', async () => {
+    await setPersistedConfig(db, 'pr_label', 'tracked');
+    runs = [run(1, 'validate')];
+    for (const labels of [[], ['AI', 'propr', 'llm-dot', 'tracked-extra']]) {
+        prLabels = labels;
+        await suiteEvent(); await runEvent(run(1, 'validate'));
+        assert.equal(comments.length, 0); assert.equal(redisValues.size, 0);
+    }
+    prLabels = ['tracked']; failPrRead = true;
+    await suiteEvent();
+    assert.equal(comments.length, 0); assert.equal(redisValues.size, 0);
+    failPrRead = false;
+    await runEvent(run(1, 'validate'));
+    assert.equal(comments.length, 1);
+    prLabels = []; runs = [run(2, 'second failure')];
+    await suiteEvent();
+    assert.equal(edits, 0, 'removing the label also prevents appending a new failure to the old report');
+});
+
+test('a failed ownership-config read never falls back to the default PR label', async () => {
+    runs = [run(1, 'lint')];
+    await db('system_configs').where({ key: 'pr_label' }).update({ value: '{broken' });
+    await suiteEvent();
+    assert.equal(comments.length, 0); assert.equal(redisValues.size, 0);
+    await setPersistedConfig(db, 'pr_label', 'propr');
+    await suiteEvent();
+    assert.equal(comments.length, 1);
+});
+
+test('polling recovery shares the webhook label gate even after the runner has verified the head', async () => {
+    const { recoverCiFailureFollowups } = await import('../packages/core/src/webhook/ciFailureRecovery.js');
+    runs = [run(1, 'lint')];
+    prLabels = ['AI', 'ultrafix'];
+    await recoverCiFailureFollowups('acme', 'widgets', 7, SHA);
+    assert.equal(comments.length, 0); assert.equal(redisValues.size, 0);
+    prLabels = ['propr'];
+    await recoverCiFailureFollowups('acme', 'widgets', 7, SHA);
+    assert.equal(comments.length, 1);
 });

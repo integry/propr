@@ -284,8 +284,12 @@ export async function publishTaskStateTransition(
     await settlePlanRefinementAfterTask(taskId, transition);
     // Follow-up, review, conflict resolution and implementation start/end all
     // change the pull request status; the update runs outside this transition.
-    requestPullRequestStatusSync(`${state.issueRef.repoOwner}/${state.issueRef.repoName}`,
-        pullRequestNumberOfTask(state.issueRef, metadata.prResult ?? state.prResult));
+    const prResult = metadata.prResult ?? state.prResult;
+    // Keep an already-published receipt visible without writing to a PR whose
+    // current scope ProPR could not verify.
+    if (!prResult?.publicationHold) {
+        requestPullRequestStatusSync(`${state.issueRef.repoOwner}/${state.issueRef.repoName}`, pullRequestNumberOfTask(state.issueRef, prResult));
+    }
 
     if (!publication.historyPersisted || !publication.eventPublished) {
         correlatedLogger.error({

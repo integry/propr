@@ -132,12 +132,11 @@ async function runChild(
         candidateProviderRetry(error, terminationReason) {
             if (isTransientProviderError(error, terminationReason)) providerRetry = sanitizeErrorMessage(reason(error)).slice(0, 500);
         },
-        async waitForRateLimit(payload, retryAt) {
-            // The agent returned a rate-limit outcome and the handler has
-            // completed its external updates. Commit before processor cleanup
-            // or Redis acknowledgement can interrupt the handoff.
-            if (!issueExecutionKnownStopped(evidence)) throw new Error('Rate-limit handoff requires a verified stop result');
-            const receipt = await ledger.handoffExecution(owner, { payload, notBefore: retryAt, reason: 'rate_limit' });
+        async waitForRateLimit(payload, retryAt, retryReason) {
+            // Commit the delayed handoff after verified stop and before
+            // processor cleanup or Redis acknowledgement can interrupt it.
+            if (!issueExecutionKnownStopped(evidence)) throw new Error('Delayed issue handoff requires a verified stop result');
+            const receipt = await ledger.handoffExecution(owner, { payload, notBefore: retryAt, reason: retryReason ?? 'rate_limit' });
             if (receipt.outcome === 'stale') throw lostClaim();
             handedOff = true;
             kickIssueDispatchPublication(ledger, owner.identity.dispatch_id);

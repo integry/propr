@@ -447,7 +447,8 @@ export class WorkerStateManager {
      */
     async markTaskCompleted(taskId: string, result: TaskResult = {}): Promise<TaskStateData> {
         const metadata: UpdateMetadata = {
-            prResult: result, reason: result.terminalReason === 'blocked' ? 'Agent stopped and reported a blocker; nothing was published' : 'Task completed successfully',
+            prResult: result, reason: typeof result.publicationHold === 'string' ? result.publicationHold
+                : result.terminalReason === 'blocked' ? 'Agent stopped and reported a blocker; nothing was published' : 'Task completed successfully',
             ...(result.terminalReason === 'timed_out' || result.terminalReason === 'cost_cap_exceeded' || result.terminalReason === 'stalled' || result.terminalReason === 'degenerate_output' || result.terminalReason === 'blocked' ? { terminalReason: result.terminalReason as TaskTerminalReason } : {}),
             historyMetadata: {
                 pr: (result.prUrl && result.prNumber) ? { number: result.prNumber, url: result.prUrl } : null,

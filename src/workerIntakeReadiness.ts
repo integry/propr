@@ -16,6 +16,9 @@ export function guardWorkerIntake(
     preventWithdrawnJob: (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<string | null>,
 ): (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<JobResult | null> {
     return async (job, beforeWithdrawal) => {
+        // A finished implementation with a retained checkpoint has its own
+        // live withdrawal check. It requires GitHub, not an available agent.
+        if (job.name === 'processGitHubIssue' && (job.data as { issuePublication?: unknown } | null)?.issuePublication) return null;
         const requiresReadiness = [DURABLE_ISSUE_JOB, 'processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name);
         const delay = async (): Promise<never> => {
             await job.moveToDelayed(Date.now() + 30_000, job.token);

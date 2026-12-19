@@ -224,7 +224,7 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
               <span>
                 <span className="block text-sm font-medium text-gray-700">Automatic CI follow-up</span>
                 <span className="block text-xs text-gray-500 mt-0.5">
-                  Start an automatic follow-up when this repository's CI fails.
+                  Automatically fix failed checks on pull requests with the configured PR label.
                 </span>
               </span>
             </label>

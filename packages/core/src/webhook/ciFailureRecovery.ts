@@ -45,6 +45,6 @@ export async function recoverCiFailureFollowups(
         });
         if (pr.state !== 'open' || pr.head.sha !== headSha) return;
         // Shares the webhook's atomic claim and durable comment deduplication.
-        await postCiFailureFollowup({ owner, repo, prNumber, evidence }, `ci-recovery-${prNumber}`);
+        await postCiFailureFollowup({ owner, repo, prNumber, evidence }, `ci-recovery-${prNumber}`, { readCurrentPr: async () => pr });
     }
 }
