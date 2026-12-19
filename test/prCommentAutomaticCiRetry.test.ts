@@ -84,6 +84,24 @@ test('disabled and mixed/unbound reports preserve the ordinary retry and expose 
     assert.equal(publications.length, 0);
 });
 
+test('oversize would-be primary originals use the ordinary retry without staging a fallback', async () => {
+    process.env[featureFlag] = '1';
+    const originals = Array.from({ length: 33 }, (_, i) => ({
+        ...report, id: report.id + i,
+        automaticCiReport: { ...report.automaticCiReport!, commentId: report.id + i },
+    }));
+    const countResult = await schedule(originals);
+    assert.equal(countResult.register, undefined);
+    assert.equal(jobs.get(countResult.id)?.data.comments?.length, 33);
+    const evidence = report.automaticCiReport!;
+    assert.equal(evidence.origin, 'propr-app');
+    const tooLarge = { ...report, automaticCiReport: { ...evidence, receiptKeys: Array.from({ length: 300 }, () => 'f'.repeat(64)) } };
+    const fieldResult = await schedule([tooLarge]);
+    assert.equal(fieldResult.register, undefined);
+    assert.deepEqual(order, ['ordinary', 'ordinary']);
+    assert.equal(publications.length, 0);
+});
+
 test('proves empty fallback before full primary, yet publishes nothing until authoritative activation', async () => {
     process.env[featureFlag] = '1';
     const { id, register } = await schedule();

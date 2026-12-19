@@ -1,4 +1,5 @@
 import { supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
+import { automaticCiOriginals } from './prCommentAutomaticCiOriginals.js';
 import { DelayedError, type Job } from 'bullmq';
 import type {
     AutomaticCiCooldownJob, AutomaticCiCooldownSpool, AutomaticCiSpoolComment, AutomaticCiSpoolLease,
@@ -119,10 +120,13 @@ export async function finishAutomaticCiQueueAttempt(
         spool = new AutomaticCiCooldownSpool(redis);
     }
     const disposition = excluded ? 'handoff' : result.status === 'cancelled' ? 'withdraw' : 'retire';
+    const originals = excluded && (result.reason === 'comment_deleted' || result.reason === 'comment_edited')
+        ? automaticCiOriginals(job.data, handle.descriptor.expectedHeadSha!) : [];
+    if (!originals) throw new Error('Could not prove the automatic CI withdrawal originals');
     await spool.finishQueueDelivery(handle.scope, {
         jobId: handle.lease.jobId, lockToken: job.token, queueQualifiedName: job.queueQualifiedName,
     }, { peerJobId: fallback ? handle.descriptor.primaryJobId : handle.descriptor.fallbackJobId, disposition,
-        excluded: excluded ?? [] });
+        excluded: excluded ?? [], originals });
 }
 
 type PrimaryQueueRecord = Pick<Job<CommentJobData>, 'id' | 'data' | 'getState' | 'attemptsMade' | 'opts'>;

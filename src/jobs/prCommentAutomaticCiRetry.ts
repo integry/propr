@@ -8,6 +8,8 @@ import type { AutomaticCiHeadPin, AutomaticCiWakeProof } from '../../packages/co
 import type { AutomaticCiSpoolSchedule } from '../../packages/core/src/webhook/automaticCiCooldownSpool.js';
 import { compatibleAutomaticCiRoute, MAX_AUTOMATIC_CI_COOLDOWN_MS } from '../../packages/core/src/webhook/automaticCiCooldownPolicy.js';
 
+import { automaticCiOriginals } from './prCommentAutomaticCiOriginals.js';
+
 const FALLBACK_DELAY_MS = 30_000;
 const MIN_COOLDOWN_MS = 60_000;
 const MAX_ORIGINAL_CI_PROOFS = 8;
@@ -71,7 +73,7 @@ export async function prepareAutomaticCiRetry(job: Job<CommentJobData>, data: Co
         const publish = overlayPublisher();
         if (!scope || !publish) return;
         const head = await proveHead();
-        if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) return;
+        if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) || !automaticCiOriginals(data, head)) return;
         const wake = descriptor(scope, primaryJobId, head);
         const queue = await core.getIssueQueue();
         await queue.add(job.name, emptyFallback(data, wake), { jobId: wake.fallbackJobId, delay: delay + FALLBACK_DELAY_MS });

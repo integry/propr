@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { AUTOMATIC_CI_WAKE_SLACK_MS, MAX_AUTOMATIC_CI_COOLDOWN_MS } from './automaticCiCooldownPolicy.js';
+import { AUTOMATIC_CI_FINISH_DELIVERY_SCRIPT } from './automaticCiFinishDeliveryScript.js';
 
 const MAX_COMMENTS = 32; // Includes withdrawn IDs so repeated deletes cannot grow the key.
-const MAX_PAYLOAD_BYTES = 16 * 1024;
+export const MAX_AUTOMATIC_CI_ORIGINALS = MAX_COMMENTS; // Reserve a separate bounded transfer for primary originals.
+export const MAX_AUTOMATIC_CI_PAYLOAD_BYTES = 16 * 1024;
 const MAX_LEASE_MS = 60_000;
 
 export type AutomaticCiSpoolScope = {
@@ -32,6 +34,8 @@ export type AutomaticCiSpoolComment = {
     /** Already-authorized, size-limited normal comment payload. */
     payload: string;
 };
+
+export type AutomaticCiOriginal = AutomaticCiSpoolComment & { receiptKey: string };
 
 export type AutomaticCiAppendGuard = {
     indexKey: string;
@@ -139,22 +143,7 @@ local function settleExecutor()
     end
 end
 
-if op == 'finish-delivery' then
-    local isPrimary = ARGV[2] == primary and ARGV[4] == fallback
-    local isFallback = ARGV[2] == fallback and ARGV[4] == primary
-    if not isPrimary and not isFallback then return {'wrong-owner'} end
-    if redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
-    if sealed then
-        if executor == ARGV[2] and ARGV[5] == 'withdraw' and not terminal then settleExecutor() end
-        return {'duplicate'}
-    end
-    if not isPrimary then return {'duplicate'} end
-    local excluded = {}
-    for i = 6, #ARGV, 2 do excluded[ARGV[i]] = ARGV[i + 1] end
-    local retire = ARGV[5] ~= 'handoff'
-    closeCollection(retire and primary or fallback, retire, excluded)
-    return {retire and 'terminal' or 'sealed'}
-end
+${AUTOMATIC_CI_FINISH_DELIVERY_SCRIPT}
 
 if op == 'append' or op == 'withdraw' then
     if op == 'append' and KEYS[2] then
@@ -304,6 +293,7 @@ function jobIdentity(value: string): void {
 
 /** Actual PR lock issued by acquireCurrentPRProcessingLock, not a surrogate worker token. */
 export type AutomaticCiSpoolLease = { jobId: string; lockKey: string; lockToken: string };
+type DeliveryLease = { queueQualifiedName: string; jobId: string; lockToken: string; receiptKeys: string[] };
 
 /**
  * Storage only; admission must confirm a durable same-generation wake job
@@ -317,7 +307,7 @@ export type AutomaticCiSpoolLease = { jobId: string; lockKey: string; lockToken:
 export class AutomaticCiCooldownSpool {
     constructor(private readonly redis: Pick<Redis, 'eval'>, private readonly keyPrefix = 'pr-auto-ci-cooldown:v1:') {}
 
-    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | { queueQualifiedName: string; jobId: string; lockToken: string } | undefined, ...args: Array<string | number>): Promise<string[]> {
+    private async call(scope: AutomaticCiSpoolScope, operation: string, lease: AutomaticCiSpoolLease | AutomaticCiAppendGuard | DeliveryLease | undefined, ...args: Array<string | number>): Promise<string[]> {
         identity(scope.repoOwner, 'repository owner');
         identity(scope.repoName, 'repository name');
         identity(scope.generation, 'collector generation');
@@ -339,8 +329,9 @@ export class AutomaticCiCooldownSpool {
         if (!lease.lockToken || Buffer.byteLength(lease.lockToken, 'utf8') > 512) throw new RangeError('Invalid PR lock token');
         if ('queueQualifiedName' in lease) {
             if (operation !== 'finish-delivery' || !lease.queueQualifiedName) throw new RangeError('Invalid queue delivery');
-            return await this.redis.eval(SPOOL_SCRIPT, 2, storageKey, `${lease.queueQualifiedName}:${lease.jobId}:lock`,
-                operation, lease.jobId, lease.lockToken, ...args) as string[];
+            const { receiptKeys } = lease;
+            return await this.redis.eval(SPOOL_SCRIPT, 2 + receiptKeys.length, storageKey, `${lease.queueQualifiedName}:${lease.jobId}:lock`,
+                ...receiptKeys, operation, lease.jobId, lease.lockToken, ...args) as string[];
         }
         // A continuation may share its source's PR lock. This does not change
         // the actual PR/branch/route used to derive the spool key above.
@@ -373,7 +364,7 @@ export class AutomaticCiCooldownSpool {
         guard?: AutomaticCiAppendGuard): Promise<Mutation> {
         positiveInteger(comment.id, 'comment ID');
         positiveInteger(comment.revision, 'comment revision');
-        if (Buffer.byteLength(comment.payload, 'utf8') > MAX_PAYLOAD_BYTES) return { status: 'full' };
+        if (Buffer.byteLength(comment.payload, 'utf8') > MAX_AUTOMATIC_CI_PAYLOAD_BYTES) return { status: 'full' };
         const result = await this.call(scope, 'append', guard, comment.id, comment.revision, comment.payload, MAX_COMMENTS, guard?.expectedIndexValue ?? '', guard?.primaryJobId ?? '', guard?.primaryScore ?? '',
             guard?.fallbackJobId ?? '', guard?.fallbackScore ?? '', scope.generation, AUTOMATIC_CI_WAKE_SLACK_MS);
         return { status: result[0] as MutationStatus };
@@ -420,14 +411,28 @@ export class AutomaticCiCooldownSpool {
 
     /** Non-executing disposition before queue acknowledgement, even if neither job ever gets the PR lease. */
     async finishQueueDelivery(scope: AutomaticCiSpoolScope, delivery: { queueQualifiedName: string; jobId: string; lockToken: string },
-        { peerJobId, disposition, excluded }: { peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff'; excluded: Array<{ id: number; throughRevision?: number }> }): Promise<void> {
+        { peerJobId, disposition, excluded, originals = [] }: {
+            peerJobId: string; disposition: 'retire' | 'withdraw' | 'handoff';
+            excluded: Array<{ id: number; throughRevision?: number }>; originals?: AutomaticCiOriginal[];
+        }): Promise<void> {
         jobIdentity(peerJobId);
         const exclusions = excluded.flatMap(({ id, throughRevision }) => {
             positiveInteger(id, 'excluded comment');
             if (throughRevision !== undefined) positiveInteger(throughRevision, 'excluded revision');
             return [id, throughRevision ?? 'all'];
         });
-        const [status] = await this.call(scope, 'finish-delivery', delivery, peerJobId, disposition, ...exclusions);
+        if (originals.length > MAX_AUTOMATIC_CI_ORIGINALS || (originals.length && disposition !== 'handoff')) {
+            throw new RangeError('Invalid primary CI transfer size or disposition');
+        }
+        const inputs = originals.flatMap(({ id, revision, payload, receiptKey }) => {
+            positiveInteger(id, 'original comment');
+            positiveInteger(revision, 'original revision');
+            if (Buffer.byteLength(payload, 'utf8') > MAX_AUTOMATIC_CI_PAYLOAD_BYTES
+                || !/^pr-auto-ci-cooldown-receipt:v1:[a-f0-9]{64}$/.test(receiptKey)) throw new RangeError('Invalid original CI evidence');
+            return [id, revision, payload];
+        });
+        const [status] = await this.call(scope, 'finish-delivery', { ...delivery, receiptKeys: originals.map(row => row.receiptKey) },
+            peerJobId, disposition, AUTOMATIC_CI_WAKE_SLACK_MS, excluded.length, ...exclusions, ...inputs);
         if (!['missing', 'duplicate', 'terminal', 'sealed'].includes(status)) throw new Error(`Could not finish automatic CI primary: ${status}`);
     }
 

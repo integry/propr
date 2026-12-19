@@ -48,7 +48,8 @@ function makeComment(repoOwner: string, id: number, newer = false) {
     return { report, comment };
 }
 
-async function startFixture(t: TestContext, port: number, multiSource = false) {
+type SourceFixtureOptions = { originalOnlySibling?: boolean; fullCollector?: boolean; newerSibling?: boolean; tombstonedSibling?: boolean; emptyCollector?: boolean; missingCollector?: boolean };
+async function startFixture(t: TestContext, port: number, multiSource = false, options: SourceFixtureOptions = {}) {
     const name = `test-auto-ci-lifecycle-${randomUUID()}`;
     const connection = { host: '127.0.0.1', port, maxRetriesPerRequest: null };
     const redis = new Redis(connection);
@@ -60,7 +61,14 @@ async function startFixture(t: TestContext, port: number, multiSource = false) {
     };
     const ids = { primaryJobId: 'original-1', fallbackJobId: 'fallback-1', expectedHeadSha: HEAD };
     const first = makeComment(name, 100);
-    const later = [makeComment(name, 101), makeComment(name, 102)];
+    const sibling = makeComment(name, 101);
+    const later = [options.newerSibling ? makeComment(name, 101, true) : sibling, makeComment(name, 102)];
+    if (options.fullCollector) for (let id = 103; id <= 133; id++) later.push(makeComment(name, id));
+    const rawSibling = options.originalOnlySibling ? {
+        ...sibling.comment, body: 'not an authoritative prompt',
+        automaticCiReport: { ...sibling.report, body: 'not approved evidence' },
+    } : sibling.comment;
+    const collected = options.emptyCollector ? [] : options.originalOnlySibling ? later.slice(1) : later;
     const ref = { repoOwner: scope.repoOwner, repoName: scope.repoName, pullRequestNumber: scope.pullRequestNumber,
         branchName: scope.branchName, llm: scope.llm, reasoningLevel: scope.reasoningLevel, correlationId: 'fixture-correlation' };
     const key = `lock:pr:${ref.repoOwner}:${ref.repoName}:${ref.pullRequestNumber}`;
@@ -92,7 +100,7 @@ async function startFixture(t: TestContext, port: number, multiSource = false) {
         ...ref, comments: [], automaticCiCooldown: { ...marker, role: 'fallback' },
     }, { jobId: ids.fallbackJobId, delay: 1_800 });
     const primary = await queue.add('processPullRequestComment', {
-        ...ref, comments: [first.comment, ...(multiSource ? [later[0].comment] : [])], automaticCiCooldown: { ...marker, role: 'primary' },
+        ...ref, comments: [first.comment, ...(multiSource ? [rawSibling] : [])], automaticCiCooldown: { ...marker, role: 'primary' },
     }, { jobId: ids.primaryJobId, delay: 1_300 });
     const wake = await readAutomaticCiCooldownSchedule(queue, scope, ids);
     assert.ok(wake);
@@ -107,15 +115,22 @@ async function startFixture(t: TestContext, port: number, multiSource = false) {
         redis: tracked, spool, getGithub,
         verifyWake: (scope, schedule) => verifyAutomaticCiCooldownWake(queue, scope, schedule),
     });
-    await Promise.all(later.map(async row => assert.equal(await collect({ route: scope, evidence: row.report }), true)));
+    await Promise.all(collected.map(async row => assert.equal(await collect({ route: scope, evidence: row.report }), true)));
+    if (options.fullCollector) assert.equal(await collect({ route: scope, evidence: makeComment(name, 134).report }), false);
+    if (options.tombstonedSibling) assert.deepEqual(await spool.withdraw(scope, sibling.report.commentId, sibling.report.updatedAt), { status: 'withdrawn' });
     assert.equal(await collect({ route: { ...scope, pullRequestNumber: 24 }, evidence: later[0].report }), false);
-    assert.equal(await collect({ route: scope, evidence: later[0].report }), true);
+    if (!options.originalOnlySibling) assert.equal(await collect({ route: scope, evidence: later[0].report }), true);
     assert.equal((await primary.getState()), 'delayed');
     assert.equal((await fallback.getState()), 'delayed');
     assert.deepEqual((await queue.getJob(primary.id!))?.data.comments?.map(comment => comment.id), multiSource ? [100, 101] : [100]);
 
     async function run(stopPrimary: boolean, early?: EarlyExit, githubBudgetPause = false, cancelledClaims?: number[]) {
         const executions: number[][] = [];
+        if (options.missingCollector) {
+            const keys = await redis.keys(`${name}:spool:*`);
+            assert.equal(keys.length, 1);
+            await redis.del(...keys);
+        }
         const revised = makeComment(name, 100, true);
         if (cancelledClaims) {
             await recordCancelledClaims({ Database: handoffDb, database: handoffDb }, {
@@ -126,7 +141,7 @@ async function startFixture(t: TestContext, port: number, multiSource = false) {
         let budgetReadCount = 0;
         let retryAt = 0;
         if (stopPrimary) await primary.remove();
-        if (early) {
+        if (early && !options.originalOnlySibling) {
             // Enqueue the original report again as an accepted overlay. The
             // edit fixture also admits its genuinely newer, reverified revision.
             assert.equal(await collect({ route: scope, evidence: first.report }), true);
@@ -222,26 +237,32 @@ async function startFixture(t: TestContext, port: number, multiSource = false) {
         if (!stopPrimary) assert.equal(await primary.waitUntilFinished(events, 5_000), early ? 'retired' : 'ready');
         assert.equal(await fallback.waitUntilFinished(events, 5_000),
             early && ['source', 'source-edit', 'source-edit-no-newer', 'recovered'].includes(early)
-                && !(cancelledClaims?.includes(101) && cancelledClaims.includes(102)) ? 'ready' : 'skip');
+                && !options.missingCollector && !(cancelledClaims?.includes(101) && cancelledClaims.includes(102)) ? 'ready' : 'skip');
         if (githubBudgetPause) {
             assert.equal(budgetReadCount, 2);
             assert.equal((await queue.getJob(ids.fallbackJobId))?.attemptsMade, 1);
         }
         // Replay after terminal disposition must not cause another normal task.
-        assert.equal(await collect({ route: scope, evidence: later[0].report }), true);
+        if (collected[0]) assert.equal(await collect({ route: scope, evidence: collected[0].report }), true);
+        if (options.originalOnlySibling && !options.tombstonedSibling && !options.missingCollector) {
+            const receipt = automaticCiCooldownReceiptKey(sibling.report);
+            usedKeys.add(receipt);
+            assert.ok(await redis.get(receipt), 'the accepted original has a receipt even after fallback settles');
+            assert.equal(await collect({ route: scope, evidence: sibling.report }), true, 'redelivery cannot start an ordinary task');
+        }
         return executions;
     }
     return { run };
 }
 
-function testLifecycle(name: string, stopPrimary: boolean, expected: number[][], early?: EarlyExit, options?: { multiSource?: boolean; githubBudgetPause?: boolean; cancelledClaims?: number[] }) {
+function testLifecycle(name: string, stopPrimary: boolean, expected: number[][], early?: EarlyExit, options?: { multiSource?: boolean; githubBudgetPause?: boolean; cancelledClaims?: number[] } & SourceFixtureOptions) {
     test(name, { timeout: 10_000 }, async t => {
         const port = automaticCiFixtureRedisPort();
         if (!port) {
             t.skip('An explicitly isolated Redis port is required for the real BullMQ fixture');
             return;
         }
-        const fixture = await startFixture(t, Number(port), options?.multiSource);
+        const fixture = await startFixture(t, Number(port), options?.multiSource, options);
         assert.deepEqual(await fixture.run(stopPrimary, early, options?.githubBudgetPause, options?.cancelledClaims), expected);
     });
 }
@@ -294,3 +315,21 @@ test('only automatic batch history uses the cancellation fence, even without a c
     assert.deepEqual(separateAutomaticCiDiscussion([cancelled, manual], [], automaticCiDiscussionCohort([], new Set([100]))), [manual]);
     assert.deepEqual(separateAutomaticCiDiscussion([cancelled, manual], []), [cancelled, manual]);
 });
+
+testLifecycle('source-only withdrawal carries a surviving original never offered to the collector',
+    false, [[101, 102]], 'source', { multiSource: true, originalOnlySibling: true });
+testLifecycle('a full collector does not crowd out a surviving original never offered to ingress',
+    false, [Array.from({ length: 33 }, (_, i) => 101 + i)], 'source', { multiSource: true, originalOnlySibling: true, fullCollector: true });
+testLifecycle('a newer accepted sibling revision wins over the older primary payload',
+    false, [[101, 102]], 'source', { multiSource: true, newerSibling: true });
+testLifecycle('durable Stop after handoff prevents execution of an original-only sibling',
+    false, [], 'source-then-stop', { multiSource: true, originalOnlySibling: true });
+
+testLifecycle('a primary-only original cannot revive an equal or newer collector withdrawal',
+    false, [[102]], 'source', { multiSource: true, originalOnlySibling: true, tombstonedSibling: true });
+
+testLifecycle('a registered but empty collector can carry an exact original sibling after source edit',
+    false, [[101]], 'source-edit-no-newer', { multiSource: true, originalOnlySibling: true, emptyCollector: true });
+
+testLifecycle('source withdrawal cannot grant fallback authority after the collector ledger is lost',
+    false, [], 'source', { multiSource: true, originalOnlySibling: true, emptyCollector: true, missingCollector: true });
