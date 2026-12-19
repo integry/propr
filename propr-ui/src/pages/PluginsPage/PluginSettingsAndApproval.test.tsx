@@ -15,6 +15,12 @@ vi.mock('../../api/extensionProfilesApi', () => ({
 
 const step = (title: string) => screen.getByRole('region', { name: new RegExp(`^\\d\\. ${title}`) });
 const badge = () => screen.getAllByTestId('plugin-state')[0];
+/** Opens a collapsed step (only the first step still to do starts expanded) and returns it. */
+const expand = (title: string) => {
+  const toggle = within(step(title)).getAllByRole('button')[0];
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
+  return step(title);
+};
 const open = async (plugin: PluginView) => {
   vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...plugin, audit: [] } });
   renderPluginsPage('/plugins/example-pack');
@@ -30,7 +36,7 @@ describe('Plugin settings and approval', () => {
 
   it('saves the generated settings form through the API and starts afresh from the values it returned', async () => {
     await open(exampleAt('connected'));
-    const configure = step('Configure');
+    const configure = expand('Configure');
     expect(within(configure).getByLabelText('Greeting')).toHaveValue('hello');
     fireEvent.change(within(configure).getByLabelText('Greeting'), { target: { value: 'hey' } });
     fireEvent.click(within(configure).getByRole('button', { name: 'Add entry to Labels to watch' }));
@@ -46,7 +52,7 @@ describe('Plugin settings and approval', () => {
   it('shows the API refusal of a setting next to that field, not at the top of the page', async () => {
     await open(exampleAt('connected'));
     vi.mocked(setPluginSettings).mockRejectedValue(new PluginApiError(400, 'greeting is longer than 500 characters'));
-    fireEvent.change(within(step('Configure')).getByLabelText('Greeting'), { target: { value: 'x'.repeat(20) } });
+    fireEvent.change(within(expand('Configure')).getByLabelText('Greeting'), { target: { value: 'x'.repeat(20) } });
     await act(async () => { fireEvent.click(within(step('Configure')).getByRole('button', { name: 'Save settings' })); });
     expect(settingError('greeting')).toHaveTextContent('greeting is longer than 500 characters');
     expect(within(step('Configure')).getByLabelText('Greeting')).toHaveValue('x'.repeat(20));
@@ -58,8 +64,9 @@ describe('Plugin settings and approval', () => {
     await open(withSettings(exampleAt('connected'), rest, ['Required setting Verbosity (verbosity) is missing']));
     expect(within(step('Configure')).getByRole('status')).toHaveTextContent('Set Verbosity to enable the plugin.');
     expect(step('Configure')).toHaveAttribute('data-done', 'false');
-    const enable = step('Enable');
-    expect(within(enable).getByRole('checkbox', { name: /Enabled/ })).toBeDisabled();
+    expect(step('Configure')).toHaveAttribute('data-current', 'true');
+    const enable = expand('Enable');
+    expect(within(enable).getByRole('checkbox', { name: /Turn the plugin on/ })).toBeDisabled();
     expect(within(enable).getByRole('status')).toHaveTextContent('Required setting Verbosity (verbosity) is missing');
   });
 

@@ -22,6 +22,7 @@ import { readSpritePoolStatus } from './spritePoolStatus.js';
 import type { Queue } from 'bullmq';
 import type { RedisClientType } from 'redis';
 import { readAgentRunAdmissionSnapshot, readAgentRuntimeCapabilityReport, type AgentRunAdmissionSnapshot, type AgentRuntimeCapabilityReport } from '@propr/core';
+import type { RunnerStatus } from '@propr/shared';
 
 const WORKER_SET_KEY = 'system:status:workers';
 const WORKER_CAPACITY_KEY = 'system:status:worker-capacity';
@@ -33,6 +34,24 @@ export interface AgentRunAdmissionReportDeps {
   readSnapshot?: () => Promise<AgentRunAdmissionSnapshot>;
   /** Test hook; defaults to the default agent runtime's capabilities against the instance network policy. */
   readRuntime?: () => Promise<AgentRuntimeCapabilityReport>;
+  /** The runners read model (connection, effective limit); omitted, runner rows carry the ledger's counts only. */
+  readRunners?: () => Promise<RunnerStatus[]>;
+}
+
+type LedgerRunner = AgentRunAdmissionSnapshot['runners'][number];
+
+/** Why launches wait on a runner, one sentence per reason with a count. */
+export function runnerWaitReasons(runner: Pick<LedgerRunner, 'waiting'>, status?: Pick<RunnerStatus, 'connection' | 'enabled' | 'limits'>): string[] {
+  const { waiting } = runner;
+  const reasons: string[] = [];
+  if (waiting.runnerLimit) reasons.push(`${waiting.runnerLimit} waiting on the runner's limit${status?.limits.effective !== null && status?.limits.effective !== undefined ? ` (${status.limits.effective})` : ''}`);
+  if (waiting.globalLimit) reasons.push(`${waiting.globalLimit} waiting on the instance-wide limit`);
+  if (waiting.agentCeiling) reasons.push(`${waiting.agentCeiling} waiting on an agent ceiling`);
+  if (waiting.recovering) reasons.push(`${waiting.recovering} waiting until an unconfirmed execution is removed`);
+  if (waiting.starting) reasons.push(`${waiting.starting} registered, first admission reply pending`);
+  if (waiting.total && status?.connection === 'disconnected') reasons.push('the runner is disconnected');
+  if (waiting.total && status && !status.enabled) reasons.push('the runner is disabled');
+  return reasons;
 }
 
 export interface AgentRunAdmissionReportAccess {
@@ -67,12 +86,13 @@ async function queueWorkers(deps: AgentRunAdmissionReportDeps) {
 
 export async function buildAgentRunAdmissionReport(deps: AgentRunAdmissionReportDeps, access: AgentRunAdmissionReportAccess) {
   const read = deps.readSnapshot ?? (() => readAgentRunAdmissionSnapshot({ queuePrefix: deps.taskQueue.opts?.prefix }));
-  const [snapshot, workers, runtime, spritePool] = await Promise.all([
+  const [snapshot, workers, runtime, spritePool, runnerStatuses] = await Promise.all([
     read(),
     queueWorkers(deps).catch(() => ({ label: QUEUE_WORKERS_LABEL, inUse: null, total: null, workers: null })),
     (deps.readRuntime ?? (() => readAgentRuntimeCapabilityReport()))()
       .then(report => ({ report }), (error: unknown) => ({ unavailable: runtimeUnavailable(error) })),
     readSpritePoolStatus(deps.redisClient).catch(() => undefined),
+    deps.readRunners ? deps.readRunners().catch(() => undefined) : Promise.resolve(undefined),
   ]);
   const taskIds = [...new Set(snapshot.agents.flatMap(agent => agent.tasks.map(task => task.taskId)))];
   const [visibleTasks, visibleRepositories] = await Promise.all([
@@ -90,6 +110,16 @@ export async function buildAgentRunAdmissionReport(deps: AgentRunAdmissionReport
       ...(snapshot.unavailable ? { unavailable: snapshot.unavailable } : {}),
     },
     agents: snapshot.agents.map(agent => ({ ...agent, tasks: agent.tasks.filter(task => visibleTasks.has(task.taskId)) })),
+    runners: (snapshot.runners ?? []).map(runner => {
+      const status = runnerStatuses?.find(entry => entry.id === runner.runner);
+      const tasks = snapshot.agents.flatMap(agent => agent.tasks.filter(task => task.runner === runner.runner && visibleTasks.has(task.taskId)));
+      return {
+        ...runner,
+        ...(status ? { connection: status.connection, effectiveLimit: status.limits.effective } : {}),
+        waitReasons: runnerWaitReasons(runner, status),
+        tasks,
+      };
+    }),
     queueWorkers: workers,
     ...(spritePool && { spritePool }),
     repositoryWorkflowSlots: {

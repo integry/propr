@@ -42,6 +42,18 @@ The hosted bridge for the shared ProPR GitHub App, relay tokens, routing
 WebSocket, and optional hosted UI tunnel is documented in
 [ProPR Connect](../operations/propr-connect.md).
 
+## Runners On Other Machines
+
+Agent runs do not have to execute on the control plane's host. A **runner** can execute them elsewhere:
+
+- a Linux or Mac machine that joined with `propr runner join` and dials out to the instance (it works behind NAT, with no inbound ports);
+- a disposable job container;
+- machines a provider plugin such as [Hetzner Cloud](../plugins/hetzner-cloud.md) or [Fly Machines](../plugins/fly-machines.md) starts on demand.
+
+An agent lists its runners in order of preference, and a run spills to the next one when the preferred runner is full.
+
+Supported runner hosts follow the same rule as the control plane: **Linux `amd64`** with Docker Engine is native and recommended. **Apple Silicon macOS** works through Docker Desktop, which runs the Linux `amd64` agent image under emulation; such a runner is shown as emulated, and its runs are slower. **Native `arm64` images are not available yet.** See [Operate runners](../operations/runner-operations.md) to add one and [Runner architecture](../architecture/runners.md) for how they work.
+
 ## Source Development
 
 Run from source when you want to:

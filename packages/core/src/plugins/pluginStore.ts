@@ -1,10 +1,12 @@
+import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_SECRET_PATTERN, defaultPluginSettings, pluginSecretUrlProblem, missingRequiredPluginSettings, pluginIdSchema,
+  PLUGIN_CONNECTION_VALUE_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
-  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
+  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
+import { DURABLE_ADMIN_REQUIRED } from '../extensions/extensionErrors.js';
 import { sealExtensionSecrets, unsealExtensionSecrets } from '../extensions/privateSecrets.js';
 import { officialPluginCatalog, type PluginCatalogSource } from './pluginCatalog.js';
 import { ExtensionError, ExtensionLibraryStore } from '../extensions/extensionProfileStore.js';
@@ -12,9 +14,12 @@ import { extensionOAuth, type ExtensionOAuthUrls } from '../extensions/extension
 import { discardOAuthConnectionsOf, oauthConnectionStates } from '../extensions/extensionOAuthState.js';
 import { PluginContributions, oauthServersOf, pluginContributionViews, type PluginOAuthClient } from './pluginContributions.js';
 import { pluginTemplateIds } from './pluginTemplates.js';
+import { parseOAuthClient, parseRepositories } from './pluginStoreInput.js';
 import { pluginSettingHostProblems } from './pluginSettingHosts.js';
+import { checkPluginConnection, providerTokenRefusals, storedConnectionChecks, type PluginConnectionCheckOptions, type PluginConnectionCheckOutcome } from './pluginConnectionCheck.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
+import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
 import { pluginCommandConflicts } from './pluginCommands.js';
@@ -26,12 +31,9 @@ import {
 
 export { PluginError } from './pluginState.js';
 
-/** Authenticated binding of a sealed connection secret: it opens only for this instance, plugin and connection. */
-export const pluginSecretIdentity = (instanceId: string, pluginId: string, connection: string) => `plugin/${instanceId}/${pluginId}/${connection}`;
 const AUDIT_LIMIT = 50;
 const SECRET_COLUMNS = ['plugin_id', 'connection_name', 'set_by', 'set_at'] as const;
 /** A pre-registered OAuth client id, as the extension library accepts it. */
-const CLIENT_ID_PATTERN = /^[\x21-\x7e]{1,512}$/;
 
 interface Loaded { manifest: PluginManifest | null; row: PluginInstallationRow | undefined; secrets: PluginSecretRow[] }
 type Change = { action: PluginAuditAction; detail?: Record<string, unknown>; resetRepositories?: boolean; deactivateOnly?: boolean };
@@ -63,7 +65,7 @@ export class PluginStore {
 
   async authorize(actor: string, database: Knex = this.database): Promise<void> {
     // Durable, uncached instance authority; no session or repository fallback.
-    if (!/^[1-9][0-9]*$/.test(actor) || !(await database('instance_members').where({ github_user_id: actor, role: 'admin' }).first('github_user_id'))) throw new PluginError(403, 'Current durable instance administrator access is required');
+    if (!/^[1-9][0-9]*$/.test(actor) || !(await database('instance_members').where({ github_user_id: actor, role: 'admin' }).first('github_user_id'))) throw new PluginError(403, DURABLE_ADMIN_REQUIRED);
   }
   private async instanceId(database: Knex): Promise<string> {
     const row = await database('extension_instance_identity').where({ id: 1 }).first('instance_id');
@@ -131,18 +133,21 @@ export class PluginStore {
     await viaLibrary(() => this.contributions.sync(trx, { pluginId, manifest: loaded.manifest, record: loaded.row ? installationRecord(loaded.row) : null, connections, oauthClients, actor, resetRepositories: options.resetRepositories ?? false, deactivateOnly: options.deactivateOnly ?? false }));
   }
   /** The state view with OAuth connection states and the managed items and templates the plugin contributes. */
-  private async view(pluginId: string, loaded: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
-    const view = pluginView(pluginId, loaded.manifest, loaded.row, loaded.secrets);
-    const { manifest, row } = loaded;
+  private async view(pluginId: string, { manifest, row, secrets }: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
+    const view = pluginView(pluginId, manifest, row, secrets);
     if (!manifest) return view;
     // A disabled plugin whose command another enabled plugin has cannot be enabled: say so before the attempt.
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;
     const snapshot = library ?? (await this.library.head()).snapshot;
     const ids = templateIds ?? pluginTemplateIds(await this.manifests());
+    const checks = row ? await storedConnectionChecks(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionCheckState>();
+    const refusals = row ? await providerTokenRefusals(this.database, pluginId, manifest, base.connections) : new Map<string, PluginConnectionRefusal>();
     const connections = [];
     for (const status of base.connections) {
       const servers = status.type === 'oauth' && row ? oauthServersOf(manifest, pluginId, snapshot, status.name) : [];
-      if (!servers.length) { connections.push(status); continue; }
+      const check = checks.get(status.name);
+      const refused = refusals.get(status.name);
+      if (!servers.length) { connections.push({ ...status, ...(check && { check }), ...(refused && { refused }) }); continue; }
       const states = Object.values(await oauthConnectionStates(this.database, snapshot.instanceId, servers));
       const state: PluginConnectionState = states.every(s => s === 'connected') ? 'connected' : states.includes('needs_sign_in') ? 'needs_sign_in' : 'not_connected';
       connections.push({ ...status, state });
@@ -257,21 +262,34 @@ export class PluginStore {
     });
   }
 
-  /** Set (a string) or clear (`null`) a `token` or `signing_secret` connection. The value is sealed and never returned. */
-  async setConnection(actor: string, id: unknown, name: unknown, value: unknown): Promise<PluginView> {
-    if (value !== null && (typeof value !== 'string' || !PLUGIN_SECRET_PATTERN.test(value))) throw new PluginError(400, 'A connection secret is 1 to 4096 printable characters without spaces');
+  /**
+   * Set (a string) or clear (`null`) a `token` or `signing_secret` connection. The value is sealed and never returned.
+   *
+   * A `token` whose manifest entry names a `check` handler is first verified
+   * against the service with the new value (`checkPluginConnection`): when
+   * the service clearly rejects it (the check says `refused`, typically HTTP
+   * 401 or 403) nothing is stored and the save is refused with the check's
+   * reason; when the check cannot tell (the service is unreachable, the
+   * check timed out or there is nothing to check against yet) the value is
+   * stored and the connection shows the check as `unverified` with its
+   * reason. The outcome is recorded in the `set_connection` audit event.
+   */
+  // eslint-disable-next-line max-params -- the actor, plugin, connection, value and check run options are explicit inputs
+  async setConnection(actor: string, id: unknown, name: unknown, value: unknown, checkOptions: PluginConnectionCheckOptions = {}): Promise<PluginView> {
+    if (value !== null && (typeof value !== 'string' || !PLUGIN_CONNECTION_VALUE_PATTERN.test(value))) throw new PluginError(400, 'A connection secret is 1 to 4096 printable characters on one line, with no space before or after it');
+    const check = value === null ? null : await this.checkConnection(actor, id, name, value, checkOptions);
     return this.write(actor, id, async (trx, loaded, pluginId) => {
       const row = PluginStore.installed(loaded); const manifest = PluginStore.current(loaded);
       const connection = manifest.connections.find(c => c.name === name);
       if (!connection) throw new PluginError(404, 'Connection not found');
       if (connection.type === 'oauth') throw new PluginError(400, 'An OAuth connection is connected through its sign-in, not with a value');
-      const urlProblem = value !== null && connection.type === 'token' && connection.secretUrl ? pluginSecretUrlProblem(connection.secretUrl, value) : null;
-      if (urlProblem) throw new PluginError(400, `${connection.label}: ${urlProblem}`);
-      if (value !== null && connection.type === 'token' && connection.authorization === 'basic' && !/^[^:]+:[^:].*$/.test(value)) {
-        throw new PluginError(400, `${connection.label}: enter the user name (the account email), a colon and the API token, such as name@example.com:<token>`);
-      }
+      const problem = value === null ? null : connection.type === 'token' ? pluginTokenProblem(connection, value) : (value.includes(' ') ? `The ${connection.label} must not contain spaces` : null);
+      if (problem) throw new PluginError(400, problem);
       if (value === null) {
         if (row.enabled && requiredPluginConnections(manifest).includes(connection.name)) throw new PluginError(409, `Connection ${connection.name} is required while the plugin is enabled; disable it first`);
+        // A disabled plugin still destroys its machines with this connection: clearing it would leave them billing.
+        const machines = await liveProviderMachineCount(trx, pluginId);
+        if (machines > 0) throw new PluginError(409, `The plugin still has ${machines} runner machine(s) up, and destroying them needs connection ${connection.name}; wait until they are destroyed (Runners page), then clear it`);
         await trx('plugin_secrets').where({ plugin_id: pluginId, connection_name: connection.name }).delete();
         await trx('plugin_installations').where({ plugin_id: pluginId }).update(this.touched(actor, loaded));
         return { action: 'clear_connection', detail: { connection: connection.name } };
@@ -280,8 +298,35 @@ export class PluginStore {
       await trx('plugin_secrets').insert({ plugin_id: pluginId, connection_name: connection.name, sealed, set_by: actor, set_at: this.now() })
         .onConflict(['plugin_id', 'connection_name']).merge();
       await trx('plugin_installations').where({ plugin_id: pluginId }).update(this.touched(actor, loaded));
-      return { action: 'set_connection', detail: { connection: connection.name, type: connection.type } };
+      // A refused check never reaches here; its reason never holds the value (the check's run redacts it).
+      const checked = check && check.status !== 'refused' ? { check: { status: check.status, ...(check.reason ? { reason: check.reason } : {}) } } : {};
+      return { action: 'set_connection', detail: { connection: connection.name, type: connection.type, ...checked } };
     });
+  }
+
+  /**
+   * Verify a new token value with the connection's `check` handler before the
+   * write: outside the write transaction, as it waits on the service, and only
+   * for an administrator. Null when there is nothing to check (no such token
+   * connection, no check declared, or a value the write refuses anyway).
+   * Throws the refusal when the service rejected the value.
+   */
+  // eslint-disable-next-line max-params -- the actor, plugin, connection, value and run options are explicit inputs
+  private async checkConnection(actor: string, id: unknown, name: unknown, value: string, options: PluginConnectionCheckOptions): Promise<PluginConnectionCheckOutcome | null> {
+    const pluginId = PluginStore.pluginId(id);
+    const manifest = (await this.manifests()).find(m => m.id === pluginId);
+    const connection = manifest?.connections.find(c => c.name === name);
+    if (!manifest || connection?.type !== 'token' || !connection.check || pluginTokenProblem(connection, value)) return null;
+    await this.authorize(actor);
+    const row = await this.database('plugin_installations').where({ plugin_id: pluginId }).first() as PluginInstallationRow | undefined;
+    if (!row) return null;
+    const target = { pluginId, manifest, record: installationRecord(row) };
+    const check = await checkPluginConnection(this.database, target, connection.name, value, (plugin, other) => this.connectionSecret(plugin, other),
+      { catalog: this.catalog, environment: this.environment, ...options });
+    if (check?.status === 'refused') {
+      throw new PluginError(400, `The ${connection.label} was not saved. Any previously saved token was left unchanged. ${check.reason}`);
+    }
+    return check;
   }
 
   /**
@@ -356,6 +401,9 @@ export class PluginStore {
     return this.write(actor, id, async (trx, loaded, pluginId) => {
       const row = PluginStore.installed(loaded);
       if (confirm !== pluginId) throw new PluginError(400, 'Confirm the uninstall by repeating the plugin id; settings and connections are deleted');
+      // Destroying a runner machine needs this installation and its connection: removing them would leave the machines billing.
+      const machines = await liveProviderMachineCount(trx, pluginId);
+      if (machines > 0) throw new PluginError(409, `The plugin still has ${machines} runner machine(s) up. Disable or remove the runners it provides and wait until their machines are destroyed (Runners page), then uninstall it`);
       await trx('plugin_secrets').where({ plugin_id: pluginId }).delete();
       // The installation row first: a concurrent ctx.state write holds it until it commits (so its row is deleted below) or finds it gone.
       await trx('plugin_installations').where({ plugin_id: pluginId }).delete();
@@ -391,10 +439,10 @@ export class PluginStore {
   }
 
   /** Core-internal: the stored secret of a connection, for applying contributions. Never exposed through the API. */
-  async connectionSecret(pluginId: string, connection: string, database: Knex = this.database): Promise<string | null> {
+  async connectionSecret(pluginId: string, connection: string, database: Knex = this.database, observe?: (generation: string) => void): Promise<string | null> {
     const row = await database('plugin_secrets').where({ plugin_id: pluginId, connection_name: connection }).first('sealed');
     if (!row) return null;
-    return unsealExtensionSecrets(row.sealed, pluginSecretIdentity(await this.instanceId(database), pluginId, connection), this.environment).value ?? null;
+    return unsealPluginCredential(row.sealed, pluginSecretIdentity(await this.instanceId(database), pluginId, connection), this.environment, observe);
   }
 
   /** Core-internal: the pre-registered client configured for an `oauth` connection, for applying contributions. Never exposed through the API. */
@@ -453,21 +501,4 @@ export class PluginStore {
     await this.auditOnly(target.pluginId, 'disconnect_oauth', actor, { connection: target.connection, servers: target.servers.map(s => s.name) });
     return this.view(target.pluginId, await this.load(target.pluginId, this.database, true));
   }
-}
-
-function parseOAuthClient(value: unknown): PluginOAuthClient | null {
-  if (value === null) return null;
-  const invalid = () => new PluginError(400, 'client must be null or { clientId, clientSecret? }: a client id of 1 to 512 printable characters without spaces and an optional secret of 1 to 4096');
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => key !== 'clientId' && key !== 'clientSecret')) throw invalid();
-  const { clientId, clientSecret } = value as Record<string, unknown>;
-  if (typeof clientId !== 'string' || !CLIENT_ID_PATTERN.test(clientId)) throw invalid();
-  if (clientSecret !== undefined && clientSecret !== null && (typeof clientSecret !== 'string' || !PLUGIN_SECRET_PATTERN.test(clientSecret))) throw invalid();
-  return { clientId, ...(typeof clientSecret === 'string' ? { clientSecret } : {}) };
-}
-
-function parseRepositories(value: unknown): string[] | null {
-  if (value === null) return null;
-  if (!Array.isArray(value) || value.length > PLUGIN_REPOSITORY_LIMIT || value.some(item => typeof item !== 'string' || !PLUGIN_REPOSITORY_PATTERN.test(item))) throw new PluginError(400, `repositories must be null or up to ${PLUGIN_REPOSITORY_LIMIT} owner/repo names`);
-  const unique = [...new Set(value as string[])];
-  return unique.length ? unique : null;
 }

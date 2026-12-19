@@ -1023,8 +1023,12 @@ protocol envelopes, tool inputs, and tool results are excluded.
 `admission.enabled`, the global limit and its source, and globally and per
 direct agent the ceiling, the executions holding a slot by state, nested
 executions apart from those holders, launches waiting split by reason
-(`globalLimit`, `agentCeiling`, a recovering holder, or a first reply still
-pending) and queue jobs deferred until their agent has capacity. It also
+(`globalLimit`, `agentCeiling`, `runnerLimit`, a recovering holder, or a first
+reply still pending) and queue jobs deferred until their agent has capacity.
+`runners` gives the same holder and waiter counts per runner (Docker, Sprites,
+Fly Machines, operator runners), with each runner's own limit, its connection,
+its effective limit, `waitReasons` (one sentence per reason with its count) and
+the tasks on it. It also
 lists queue worker concurrency and repository workflow slots, each labelled.
 With admission off it says so and still returns those limits. `global.configuration`
 compares the stored limit and generation with the configured ones; when
@@ -1034,6 +1038,16 @@ only within the grant; tokens, container IDs and environment values never do.
 It is not subscription usage: provider quota comes from `get_provider_usage`
 and `get_provider_status`. See the operations guide "Agent-run capacity" for
 the fields and for changing ceilings safely.
+
+`list_runners` lists every runner agents can run on with its kind, operating
+system and architecture, emulation, connection, last seen, capabilities,
+inferred, operator-set and effective limit, running and waiting counts, rate and
+its source, package status, load and health; provider-backed runners also list
+their machines with state, age and cost so far. It needs the instance-settings
+permission. `set_runner_limit` sets a runner's operator limit, or clears it with
+`null`, under the member-administration permission every runner change uses;
+built-in runners are configured from the environment and refuse. See the
+operations guide "Runners".
 ## Idempotency and retries
 
 Three idempotency key contracts exist. They differ in format and in whether a

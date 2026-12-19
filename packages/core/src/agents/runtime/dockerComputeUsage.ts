@@ -1,3 +1,4 @@
+import { CONTAINER_CGROUP_REPORT_SCRIPT } from '@propr/shared';
 import { executeDockerCommand } from '../../claude/docker/dockerExecutor.js';
 import type { AgentRunComputeUsage } from './computeUsage.js';
 import { ComputeUsageAccumulator, parseCgroupReport, parseDockerStatsLine, type ComputeUsageSample } from './computeUsageSampler.js';
@@ -11,14 +12,8 @@ const SAMPLE_TIMEOUT_MS = 10_000;
 /** Consecutive cgroup reads that failed on a running container before the sampler uses `docker stats` only. */
 const CGROUP_FAILURES_BEFORE_FALLBACK = 2;
 
-/**
- * Reads the container's own cgroup v2 accounting: cumulative CPU (`cpu.stat`),
- * current and peak memory. Labelled so a missing file (no `memory.peak` before
- * Linux 5.19) cannot shift the other figures.
- */
-const CGROUP_REPORT_SCRIPT = 'cd /sys/fs/cgroup 2>/dev/null || exit 3; '
-    + 'for f in memory.current memory.peak; do [ -r "$f" ] && printf "%s %s\\n" "$f" "$(cat "$f")"; done; '
-    + 'cat cpu.stat 2>/dev/null; exit 0';
+/** The container's own cgroup report (read inside the container, never from host cgroup files). */
+const CGROUP_REPORT_SCRIPT = CONTAINER_CGROUP_REPORT_SCRIPT;
 
 export function resolveComputeUsageSampleMs(environment: NodeJS.ProcessEnv = process.env): number {
     const raw = environment[COMPUTE_USAGE_SAMPLE_MS_ENV]?.trim();

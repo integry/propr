@@ -4,6 +4,7 @@ import { TaskStates, getExecutionLogDirectory } from '@propr/core';
 import fs from 'fs-extra';
 import type { Redis } from 'ioredis';
 import type { IssueJobData } from '@propr/core';
+import { agentRuntimeLabel } from '@propr/shared';
 
 export interface SessionIdCallback {
     (sessionId: string, conversationId?: string): Promise<void>;
@@ -13,8 +14,20 @@ export interface ContainerIdCallback {
     (containerId: string, containerName: string): Promise<void>;
 }
 
+/**
+ * The timeline reason of the transition into execution: the run's agent ("Codex execution started"),
+ * or a neutral "Agent execution started" when the caller does not know it. It used to say "Claude"
+ * for every agent.
+ */
+export function executionStartedReason(agentType?: string): string {
+    const label = agentType ? agentRuntimeLabel(agentType) : '';
+    return `${label || 'Agent'} execution started`;
+}
+
 export interface SessionIdCallbackOptions {
     modelName: string;
+    /** The run's agent type, named in the timeline entry. */
+    agentType?: string;
     stateManager: WorkerStateManager;
     correlatedLogger: Logger;
     redisClient: InstanceType<typeof Redis>;
@@ -25,7 +38,7 @@ export function createSessionIdCallback(
     issueRef: IssueJobData,
     options: SessionIdCallbackOptions
 ): SessionIdCallback {
-    const { modelName, stateManager, correlatedLogger, redisClient } = options;
+    const { modelName, agentType, stateManager, correlatedLogger, redisClient } = options;
     const TERMINAL_STATES: string[] = [TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED];
     return async (sessionId: string, conversationId?: string): Promise<void> => {
         try {
@@ -43,7 +56,7 @@ export function createSessionIdCallback(
             } else {
                 // Transition to claude_execution state
                 await stateManager.updateTaskState(taskId, TaskStates.CLAUDE_EXECUTION, {
-                    reason: 'Claude execution started',
+                    reason: executionStartedReason(agentType),
                     claudeResult: { success: false, sessionId, conversationId },
                     historyMetadata: { sessionId, conversationId, model: modelName }
                 });

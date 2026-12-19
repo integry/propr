@@ -85,13 +85,24 @@ fi
 // which need not be writable by the login user. A private server keeps the
 // selected XDG data store for credentials without needing that service file.
 // Probe inside the image (1.x has no --standalone), never reading the PTY.
+//
+// OpenCode 2 keeps the login as a row of opencode.db, whose fresh schema is
+// over the 1 MiB a returned login file may be. A remote login (a disposable
+// home, never a user's own store) sets OPENCODE_LOGIN_COMPACT_ENV, and the
+// database is then cut down to the credential store the runs read.
 const OPENCODE_LOGIN_COMMAND = `
 version="$(opencode --version </dev/null)" || exit $?
 case "$version" in
   1.*|"opencode v1."*) exec opencode auth login ;;
-  *) exec opencode auth login --standalone ;;
 esac
+opencode auth login --standalone || exit $?
+if [ "\${PROPR_OPENCODE_LOGIN_COMPACT:-}" = 1 ]; then
+  python3 -I -B /opt/propr/opencode-credentials.py compact "$HOME/.local/share/opencode/opencode.db" || exit $?
+fi
 `;
+
+/** Set in a remote login's environment: the OpenCode 2 login database is compacted (see OPENCODE_LOGIN_COMMAND). */
+export const OPENCODE_LOGIN_COMPACT_ENV = 'PROPR_OPENCODE_LOGIN_COMPACT';
 
 export const AGENT_LOGIN_DESCRIPTORS = {
   claude: {

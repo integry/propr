@@ -1,3 +1,4 @@
+import { isRunnerMcpForwardUrl } from './remote/runnerMcpForwardConfig.js';
 import { AGENT_WORKSPACE_PATH } from '@propr/shared';
 import { PROPR_MCP_SERVER_NAME } from '../agentToolPolicy.js';
 import type { AgentToolPolicy, AgentType } from '../types.js';
@@ -42,7 +43,7 @@ export function agentRunMcpGrant(policy: Pick<AgentToolPolicy, 'mcpServers' | 'd
     return {
         servers: policy.mcpServers.map(server => server.name),
         ...(network ? { network } : {}),
-        transport: network ? 'private-network' : isSpritesMcpForwardUrl(url) ? 'ssh-reverse-forward' : 'reachable-url',
+        transport: network ? 'private-network' : isSpritesMcpForwardUrl(url) ? 'ssh-reverse-forward' : isRunnerMcpForwardUrl(url) ? 'runner-forward' : 'reachable-url',
         ...(url ? { url } : {}),
     };
 }

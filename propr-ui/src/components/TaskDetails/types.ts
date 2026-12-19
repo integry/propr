@@ -1,3 +1,4 @@
+import type { AgentRunnerPlacement } from './agentRunner';
 import type { LiveOutputPosition, PublishedVisualPreview } from '@propr/shared';
 
 export interface TokenUsage {
@@ -97,6 +98,10 @@ export interface HistoryItemMetadata {
   networkEgress?: NetworkEgressSummary;
   /** `agent.runtime`: the agent CLI version and image a run used. */
   agentRuntime?: AgentRuntimeSummary;
+  /** `agent.runner`: the runner a run was placed on, the runners skipped and any spill. */
+  agentRunner?: AgentRunnerPlacement;
+  /** `agent.runner.startup` / `agent.runner.connection`: a step of a run on a remote runner, and the runner. */
+  remoteRunner?: { event?: string; runner?: string; state?: string; step?: string };
   /** `agent.mcp_policy`: account connectors blocked at a confirmed Claude launch. */
   accountConnectors?: 'blocked';
   pushFailure?: PushFailure;
@@ -272,12 +277,15 @@ export interface ComputeUsage {
   provisioningMs?: number;
   restoreMs?: number;
   runtime: string;
+  /** Runner the run was placed on, when it says more than the runtime kind. */
+  runner?: string;
   wallTimeMs: number;
   cpuSeconds: number | null;
   peakMemoryBytes: number | null;
   avgMemoryBytes: number | null;
   costUsd: number | null;
-  costSource: 'runtime' | 'rate_table' | null;
+  /** Where the cost came from: the runtime's own figure, the provider's price, the operator's runner rate, or the `PROPR_COMPUTE_RATES` table. */
+  costSource: 'runtime' | 'provider_price' | 'runner_rate' | 'rate_table' | null;
 }
 
 export interface AgentRuntimeSummary {

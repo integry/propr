@@ -20,9 +20,9 @@ interface: a manifest, one [handler](../features/plugins.md#handlers) and
    permission, `events.read`.
 2. In **Settings**, enter **Target 1 URL**, for example
    `https://hooks.example.com/propr`. Targets 2 and 3 are optional.
-3. For each target, choose its **events** (all of them by default) and,
-   optionally, its **repositories** (`owner/repo`; empty means every repository
-   the plugin is enabled for).
+3. For each target, choose its **events** (all of them but `runner.connected`
+   by default) and, optionally, its **repositories** (`owner/repo`; empty
+   means every repository the plugin is enabled for).
 4. Under **Connections**, set **Target 1 signing secret**, and one for each
    other target you use. Use a random value of at least 32 characters, for
    example `openssl rand -hex 32`, and configure the same value on the
@@ -65,10 +65,21 @@ from them: its manifest declares
 | `task.completed`, `task.failed`, `task.cancelled` | A task finished |
 | `epic_queue.blocked` | An epic queue's head issue is blocked |
 | `epic_queue.completed` | An epic queue finished |
+| `runner.connected`, `runner.disconnected` | An enrolled runner's session opened or ended |
+| `runner.at_limit` | A runner had no free slot, with launches waiting on it, for the alert window (5 minutes unless `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` sets another); once per episode |
+| `runner.provision_failed` | A provider plugin could not provision a machine for a provider-backed runner |
 
 Each event is sent once to each target whose events include it and whose
 repository filter, if any, includes the event's repository (compared without
 letter case).
+
+Runner events concern the whole ProPR instance, not a repository: their
+`repository.fullName` is the reserved name `_instance/runners` (never a GitHub
+repository, so `repository.url` is `null`), and a target's repository filter
+does not hold them back. They are sent even when the plugin is limited to some
+repositories. A new installation selects every event but `runner.connected`;
+an installation made before runner events existed keeps its saved selection,
+so select the runner events in each target's **events** to receive them.
 
 ## The request
 
@@ -81,7 +92,7 @@ X-ProPR-Event: pull_request.merged
 X-ProPR-Delivery: evt-4211-deliver.target-1
 X-ProPR-Timestamp: 1763294400
 X-ProPR-Envelope-Version: 1
-X-ProPR-Signature: sha256=0cd0e98a705d1a6619a32f0aac9963a02f059fe3d1b09630b3587b82036003dc
+X-ProPR-Signature: sha256=3c8c4e5489a7f14fc545bd88a026b9ecd7cef55c1d4860621adc0796cf60dc3d
 ```
 
 | Header | Value |
@@ -113,7 +124,8 @@ field gets a new version (and a new `X-ProPR-Envelope-Version`).
   "task": null,
   "review": null,
   "ultrafix": null,
-  "epicQueue": null
+  "epicQueue": null,
+  "runner": null
 }
 ```
 
@@ -124,13 +136,14 @@ field gets a new version (and a new `X-ProPR-Envelope-Version`).
 | `event` | string | The event name. |
 | `occurredAt` | string | When the event happened (ISO 8601, UTC). |
 | `sequence` | number | The event's position in ProPR's event journal. It only grows, so it orders the events of one ProPR instance. |
-| `repository` | object | `fullName` (`owner/repo`) and `url` (the GitHub repository page). |
+| `repository` | object | `fullName` (`owner/repo`) and `url` (the GitHub repository page). On runner events, `fullName` is `_instance/runners` and `url` is `null`. |
 | `pullRequest` | object or null | The pull request, when the event concerns one (below). |
 | `issue` | object or null | The issue, when the event concerns one: `number` and `url`. |
 | `task` | object or null | On `task.*` events (below). |
 | `review` | object or null | On `pull_request.review_scored` (below). |
 | `ultrafix` | object or null | On `pull_request.ultrafix_ended` (below). |
 | `epicQueue` | object or null | On `epic_queue.*` events (below). |
+| `runner` | object or null | On `runner.*` events (below). |
 
 **`pullRequest`**: `number`, `url`, `headSha` (the head commit, when the event
 names one, otherwise `null`) and, on `pull_request.*` events, `state`: `open`
@@ -155,6 +168,15 @@ finished it also has `terminalReason` (a code such as `timed_out`),
 `completed`), `headIssue` (the blocked issue, on `blocked`), `fromIssue` and
 `cursor` (on `completed`).
 
+**`runner`**: `id` (the runner id) and `state` (`connected`, `disconnected`,
+`at_limit` or `provision_failed`). On `connected` and `disconnected` it also
+has `name` (the enrolled runner's display name), `kind` and `usedBy` (the
+aliases of the enabled agents that use the runner). On `at_limit`: `kind`,
+`usedBy`, `limit`, `running`, `waiting`, `since` (when the runner was first
+seen full, ISO 8601) and `sustainedSeconds`. On `provision_failed`: `plugin`
+and `provider` (the provider plugin and its provider), `provisioningId`,
+`attempt`, `retrying` (`false` once the machine was given up) and `error`.
+
 A value that is unknown or does not apply is `null`.
 
 ### What is never sent
@@ -164,6 +186,12 @@ contains identifiers, links, states and scores only. It never contains code,
 diffs, logs, prompt text, comments, tool output, pull request or issue text,
 free-text reasons, settings or credentials. Text fields carry short codes only
 (no spaces). A value that is not a code, such as a sentence, is sent as `null`.
+The exceptions are a runner's display `name` (plain text of letters, digits,
+spaces and simple punctuation) and a failed provision's `error`: the provider
+plugin's message reduced to one line of at most 200 characters, with URLs cut
+to their scheme and host and anything that looks like a credential (bearer
+tokens, `key=value` secrets, known token prefixes, long opaque strings)
+replaced with `[redacted]`.
 
 ## Verifying a delivery
 
@@ -212,8 +240,8 @@ that check when you test with it.)
 ```text test-vector
 Secret: whsec_test_0123456789abcdef0123456789abcdef
 X-ProPR-Timestamp: 1763294400
-Body: {"version":1,"id":"evt-4211-deliver.target-1","event":"pull_request.merged","occurredAt":"2025-11-16T12:00:00.000Z","sequence":4211,"repository":{"fullName":"acme/api","url":"https://github.com/acme/api"},"pullRequest":{"number":12,"url":"https://github.com/acme/api/pull/12","headSha":null,"state":"merged"},"issue":null,"task":null,"review":null,"ultrafix":null,"epicQueue":null}
-X-ProPR-Signature: sha256=0cd0e98a705d1a6619a32f0aac9963a02f059fe3d1b09630b3587b82036003dc
+Body: {"version":1,"id":"evt-4211-deliver.target-1","event":"pull_request.merged","occurredAt":"2025-11-16T12:00:00.000Z","sequence":4211,"repository":{"fullName":"acme/api","url":"https://github.com/acme/api"},"pullRequest":{"number":12,"url":"https://github.com/acme/api/pull/12","headSha":null,"state":"merged"},"issue":null,"task":null,"review":null,"ultrafix":null,"epicQueue":null,"runner":null}
+X-ProPR-Signature: sha256=3c8c4e5489a7f14fc545bd88a026b9ecd7cef55c1d4860621adc0796cf60dc3d
 ```
 
 ProPR computes the signature itself, through `ctx.http` with the target's

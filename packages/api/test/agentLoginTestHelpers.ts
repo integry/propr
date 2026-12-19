@@ -105,7 +105,7 @@ export function runGrokLoginFixture(dir: string, args: readonly string[], manage
 
 // Run the actual PTY wrapper with a fake CLI. A version probe must not read
 // the choice intended for the interactive login.
-export function runOpenCodeLoginFixture(t: TestContext, command: readonly string[]) {
+export function runOpenCodeLoginFixture(t: TestContext, command: readonly string[], environment: Record<string, string> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-login-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'opencode'), `#!/bin/sh
@@ -116,8 +116,11 @@ if [ "$1" = "--version" ]; then
 fi
 read -r input
 printf '%s:%s' "$*" "$input"
+exit "\${LOGIN_EXIT:-0}"
 `, { mode: 0o755 });
-  return (version: string) => execFileSync(command[0], command.slice(1), {
-    input: 'choice\n', encoding: 'utf8', env: { PATH: `${dir}:/usr/bin:/bin`, VERSION: version },
+  // Records the compaction instead of running the image's helper.
+  fs.writeFileSync(path.join(dir, 'python3'), '#!/bin/sh\nprintf \' | python3 %s\' "$*"\n', { mode: 0o755 });
+  return (version: string, extra: Record<string, string> = {}) => execFileSync(command[0], command.slice(1), {
+    input: 'choice\n', encoding: 'utf8', env: { PATH: `${dir}:/usr/bin:/bin`, VERSION: version, HOME: '/home/node', ...environment, ...extra },
   });
 }

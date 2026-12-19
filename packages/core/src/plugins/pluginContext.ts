@@ -1,3 +1,4 @@
+import type { PluginCredentialBinding } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
   PLUGIN_LOG_LIMITS, PluginSdkError, defaultPluginSettings, pluginOutboundHosts, validatePluginSettings,
@@ -24,6 +25,8 @@ export interface PluginContextDeps {
   backend?: PluginProprBackend;
   /** The stored secret of a connection; defaults to the plugin store's sealed connection secrets. */
   connectionSecret?: (pluginId: string, connection: string) => Promise<string | null>;
+  /** Core-only observer for runner provider invocations, never exposed through the plugin SDK. */
+  observeCredential?: (response: object, status: number, binding: PluginCredentialBinding) => void;
   lookup?: ExtensionLookup;
   transport?: PluginHttpTransport;
   now?: () => number;
@@ -33,6 +36,37 @@ export interface PluginContextDeps {
    * installation must still be the one the run started with.
    */
   allowDisabled?: boolean;
+  /**
+   * Secret inputs of this run (a runner provider's enrolment token and
+   * instance URL): redacted from its logs, errors and result like a
+   * connection credential, and refused by `ctx.state`, so they are never stored.
+   */
+  secretInputs?: readonly string[];
+}
+
+/** Spellings of a secret input a handler could store: as is, percent-escaped and in base64. */
+function secretInputSpellings(secret: string): string[] {
+  return [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64'), Buffer.from(secret).toString('base64url')];
+}
+
+/** `ctx.state` refusing any value (or key) that contains one of `secrets`. */
+export function withoutSecretInputs(state: PluginContext['state'], secrets: readonly string[]): PluginContext['state'] {
+  const spellings = secrets.filter(secret => secret.length >= 8).flatMap(secretInputSpellings);
+  if (!spellings.length) return state;
+  const refuse = (key: unknown, value: unknown) => {
+    let text: string;
+    try { text = `${String(key)}\u0000${JSON.stringify(value) ?? ''}`; } catch { return; }
+    if (spellings.some(spelling => text.includes(spelling) || text.includes(JSON.stringify(spelling).slice(1, -1)))) {
+      throw new PluginSdkError('invalid_input', 'ctx.state cannot store the enrolment token or the instance URL of a runner provider call');
+    }
+  };
+  return {
+    get: (key => state.get(key)) as PluginContext['state']['get'],
+    set: async (key, value) => { refuse(key, value); return state.set(key, value); },
+    update: (key, change) => state.update(key, current => { const next = change(current); if (next !== undefined) refuse(key, next); return next; }),
+    delete: key => state.delete(key),
+    keys: prefix => state.keys(prefix),
+  };
 }
 
 /** What building a context returns besides `ctx`: the captured log and redaction of anything returned to the caller. */
@@ -61,7 +95,8 @@ export const retainForRedaction = (text: string, limit: number): string => text.
 
 /** The raw spellings of a credential whose start a cut message could end with (`[spelling, any letter case]`). */
 function cutSpellings(secret: string): [string, boolean][] {
-  return [secret, `Bearer ${secret}`].flatMap(value => [
+  const parts = secret.includes(' ') ? secret.split(' ').filter(part => part.length >= 16) : [];
+  return [secret, `Bearer ${secret}`, ...parts].flatMap(value => [
     [value, false], [Buffer.from(value).toString('base64'), false], [Buffer.from(value).toString('base64url'), false],
     [encodeURIComponent(value), false], [Buffer.from(value).toString('hex'), true],
   ] as [string, boolean][]);
@@ -137,13 +172,13 @@ function logFields(fields: Record<string, unknown> | undefined): Record<string, 
 }
 
 /** The connection secret of the installation `guard` names, read in one transaction with that installation; refused once it was removed, replaced or disabled. */
-async function defaultConnectionSecret({ database, environment, allowDisabled }: { database: Knex; environment: NodeJS.ProcessEnv; allowDisabled: boolean }, pluginId: string, connection: string, guard: PluginStateWriteGuard): Promise<string | null> {
+async function defaultConnectionSecret({ database, environment, allowDisabled, observe }: { database: Knex; environment: NodeJS.ProcessEnv; allowDisabled: boolean; observe?: (generation: string) => void }, pluginId: string, connection: string, guard: PluginStateWriteGuard) {
   const { PluginStore } = await import('./pluginStore.js');
   const store = new PluginStore(database, environment);
   return database.transaction(async trx => {
     const authority = await requireInstallation(trx, pluginId, guard);
     if (!authority.enabled && !allowDisabled) throw new PluginSdkError('unavailable', 'The plugin is disabled');
-    return store.connectionSecret(pluginId, connection, trx);
+    return store.connectionSecret(pluginId, connection, trx, observe);
   });
 }
 
@@ -157,7 +192,9 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   const { pluginId, manifest, record } = target;
   const now = deps.now ?? Date.now;
   const environment = deps.environment ?? process.env;
-  const credentials: string[] = [];
+  // Secret inputs are redacted from the start, like a credential already acquired.
+  const secretInputs = (deps.secretInputs ?? []).filter(secret => typeof secret === 'string' && secret.length > 0);
+  const credentials: string[] = [...secretInputs];
   // Messages are kept past their limit (`retainForRedaction`) and cut only after the final redaction: see `clip`.
   const logs: PluginLogLine[] = [];
   // The extension output redaction matches one URL-encoded spelling only; the response scrubbing also catches `%2f` and other escapes first.
@@ -207,6 +244,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     let credential: (() => Promise<string>) | undefined;
     let credentialUse: 'bearer' | 'raw' | 'basic' | 'signature' | 'url' = 'bearer';
     let secretUrl: PluginSecretUrl | undefined;
+    let binding: PluginCredentialBinding | undefined;
     if (connection !== undefined) {
       const declared = manifest.connections.find(c => c.name === connection);
       if (!declared) throw new PluginSdkError('connection_unavailable', `The plugin declares no connection ${String(connection).slice(0, 48)}`);
@@ -215,7 +253,9 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
       if (declared.type === 'token' && declared.secretUrl) { credentialUse = 'url'; secretUrl = declared.secretUrl; }
       else if (declared.type === 'token' && (declared.authorization === 'raw' || declared.authorization === 'basic')) credentialUse = declared.authorization;
       credential = async () => {
-        const secret = await (deps.connectionSecret ?? ((id, name) => defaultConnectionSecret({ database: deps.database, environment, allowDisabled }, id, name, installation)))(pluginId, connection);
+        const observe = declared.type === 'token' && deps.observeCredential ? (generation: string) => { binding = { connection, generation }; } : undefined;
+        const secret = deps.connectionSecret ? await deps.connectionSecret(pluginId, connection)
+          : await defaultConnectionSecret({ database: deps.database, environment, allowDisabled, observe }, pluginId, connection, installation);
         if (!secret) throw new PluginSdkError('connection_unavailable', `Connection ${connection} is not set`);
         // A secret URL is redacted whole and by its path and query, which carry its credential.
         // Basic credentials are redacted whole and by their secret part (the API token) too.
@@ -223,11 +263,17 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
         return secret;
       };
     }
-    return createPluginHttp({
+    const fetch = createPluginHttp({
       outboundHosts, credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
       authorize: credential ? authorize.request : undefined,
       onDecision: ({ host, allowed, reason }) => write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) }),
     });
+    if (!deps.observeCredential) return fetch;
+    return async (url, init) => {
+      const response = await fetch(url, init);
+      if (binding) deps.observeCredential?.(response, response.status, binding);
+      return response;
+    };
   };
 
   // Once the run has ended (returned, failed or timed out) nothing the handler left running can act through ctx.
@@ -251,14 +297,15 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     })),
     http: connection => live(http(connection)),
     // State is tied to this installation: once it is uninstalled (or replaced by a reinstall) every operation is refused.
-    state: liveMethods(pluginStateStore(deps.database, pluginId, now, { installedAt: record.installedAt, signal })),
+    // Secret inputs (a runner provider's enrolment token and instance URL) are never stored.
+    state: liveMethods(withoutSecretInputs(pluginStateStore(deps.database, pluginId, now, { installedAt: record.installedAt, signal }), secretInputs)),
     log: Object.freeze(log),
     signal,
   };
   // Lines logged before a credential was acquired were redacted without it: redact every line again with all the credentials of this run, then cut it.
-  const finalLogs = (): PluginLogLine[] => logs.map(line => {
-    const redacted = redact(line);
-    return { ...redacted, message: clip(redacted.message, PLUGIN_LOG_LIMITS.messageChars) };
-  });
+  // Redact the contents, not the fixed envelope keys: a short secret can match "message" itself.
+  const finalLogs = (): PluginLogLine[] => logs.map(({ level, at, message, fields }) => ({
+    level, at, message: clip(message, PLUGIN_LOG_LIMITS.messageChars), ...(fields ? { fields: redact(fields) } : {}),
+  }));
   return { ctx: Object.freeze(ctx), finalLogs, redact, clip };
 }

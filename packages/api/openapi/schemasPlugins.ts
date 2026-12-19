@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   COMMAND_TARGETS, PLUGIN_AUDIT_ACTIONS, PLUGIN_CATEGORIES, PLUGIN_COMMAND_KINDS, PLUGIN_CONNECTION_TYPES, PLUGIN_DELIVERY_KINDS, PLUGIN_DELIVERY_STATUSES, PLUGIN_HEALTH_STATES, PLUGIN_PERMISSIONS, PLUGIN_WEBHOOK_SCHEMES,
+  PLUGIN_RUNNER_CAPABILITIES, PLUGIN_RUNNER_PROVIDER_MODES,
 } from '@propr/shared';
 import { component } from './schemas.js';
 
@@ -15,6 +16,7 @@ const PluginManifestSummary = z.object({
     secretUrl: z.object({ hosts: z.array(z.string()), pathPrefixes: z.array(z.string()).optional() }).optional()
       .describe('A token connection whose value is a secret URL (an incoming webhook URL): accepted only on these hosts (`*.` for any subdomain) and paths. Never returned once stored.'),
     required: z.boolean().optional().describe('true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it.'),
+    check: z.string().optional().describe('A token connection the plugin verifies against its service when it is saved: the name of its check handler.'),
     authorization: z.enum(['bearer', 'raw', 'basic']).optional().describe('How the plugin\'s handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`).'),
   }).loose()),
   settings: z.object({ type: z.literal('object'), properties: z.record(z.string(), z.object({}).loose()), required: z.array(z.string()) }).describe('The settings schema: a JSON Schema subset (string, optionally an enum, an https-url format (optionally limited to `hosts`) or choices loaded through `optionsFrom`; number; boolean; string list, optionally of enum values; repository map, optionally with values loaded through `optionsFrom`).'),
@@ -33,6 +35,13 @@ const PluginManifestSummary = z.object({
       specific: z.array(z.string()).describe('This plugin\'s own commands that stand in for a shared name.'),
     })).describe('Slash commands the plugin adds; never their prompt text.'), subscriptions: z.array(z.string()),
     webhooks: z.array(z.object({ name: z.string(), description: z.string(), scheme: z.enum(PLUGIN_WEBHOOK_SCHEMES).describe('How ProPR verifies the webhook\'s requests.') })),
+    runnerProviders: z.array(z.object({
+      id: z.string().describe('Named by a provider-backed runner definition (kind `plugin`, `settings.provider`).'), name: z.string(), description: z.string().optional(),
+      mode: z.enum(PLUGIN_RUNNER_PROVIDER_MODES).describe('host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run.'),
+      settings: z.object({ type: z.literal('object'), properties: z.record(z.string(), z.object({}).loose()), required: z.array(z.string()) }).describe('What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings.'),
+      capabilities: z.object({ add: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)), remove: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)) }).describe('Runner capabilities the provider\'s service adds or removes.'),
+      priced: z.boolean().describe('Runs on this provider\'s machines are priced through its price handler.'),
+    })).describe('Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner.'),
   }),
 }).describe('The public projection of the plugin manifest.');
 const acknowledgement = z.object({ actor: z.string(), at: z.number(), package: z.string(), version: z.string(), secretEnv: z.array(z.string()) });
@@ -50,6 +59,12 @@ const PluginConnectionStatus = z.object({
   state: z.enum(['connected', 'not_connected', 'needs_sign_in']).describe('An `oauth` connection is connected once every managed server using it is signed in through the extension OAuth sign-in, and needs_sign_in after a failed refresh.'),
   required: z.boolean().describe('Enabling waits for it: a `token` connection a contributed MCP server uses, or a `token` or `signing_secret` connection the manifest marks required.'),
   setBy: z.string().optional().describe('Who set the value; for an `oauth` connection, who configured its pre-registered client.'), setAt: z.number().optional(),
+  check: z.object({
+    status: z.enum(['verified', 'unverified']), reason: z.string().optional(), at: z.number(),
+  }).optional().describe('For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored.'),
+  refused: z.object({
+    reason: z.string().describe('The provider error, never the token.'), at: z.number(), runner: z.string().describe('The provider-backed runner whose machine call was refused.'),
+  }).optional().describe('For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced.'),
 });
 const managedState = { enabled: z.boolean().describe('The library item\'s own enabled switch.'), active: z.boolean().describe('False while the plugin is disabled or a secret acknowledgement is pending: the item then never applies.') };
 const PluginContributions = z.object({

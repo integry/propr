@@ -12,6 +12,9 @@
  *     (the manifest schema refuses those, with the built-in list of
  *     @propr/shared's commands module); the schema also checks that each
  *     shared command names, in `specific`, a command of its plugin that performs the same operation;
+ *   - a plugin contributing runner providers has a handlers.ts (the schema
+ *     checks each provider's mode, settings, handler names, capabilities and
+ *     the `runners.provision` permission);
  *   - the README, the icon, every skill folder (with a SKILL.md naming the
  *     skill) and every automation template folder exist, and the templates
  *     pass the automation template contract.
@@ -71,6 +74,9 @@ function skillName(markdown) {
 
 function checkAssets(id, directory, manifest, errors) {
   if (!isFile(asset(directory, manifest.icon))) errors.push(`${id}: icon ${manifest.icon} does not exist in the plugin folder`);
+  if (manifest.contributes.runnerProviders.length && !isFile(path.join(directory, 'handlers.ts'))) {
+    errors.push(`${id}: runner providers need handlers.ts exporting their provision, status, destroy and list handlers`);
+  }
   for (const skill of manifest.contributes.skills) {
     const folder = asset(directory, skill.path);
     if (!isDirectory(folder)) { errors.push(`${id}: skill ${skill.name}: folder ${skill.path} does not exist`); continue; }

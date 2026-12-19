@@ -164,7 +164,8 @@ export function createAgentHealthCheck(dependencies: {
     if (config.type === 'pi') {
       if (!model) return { ...base, ...detail, status: 'error', errorCode: 'unknown', error: 'No models configured. Edit this agent to add a model.' };
       try {
-        const credentials = fresh
+        // A provider runner has no machine to ask without starting one: the stored login is checked instead.
+        const credentials = fresh && readiness.runtime !== 'plugin'
           ? await dependencies.createAgent({ ...config, runtime: readiness.runtime }).checkCredentials!(model)
           : checkStoredPiCredentials(config, model);
         return { ...base, ...detail, ...credentialCheckResult(config.id, model, credentials) };

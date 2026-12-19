@@ -20,7 +20,7 @@ import {
     type StoredAgentRun,
     type WorkerStateManager,
 } from '@propr/core';
-import { agentRunExecutionUpdate, agentTaskOptions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
+import { agentRunExecutionUpdate, agentTaskOptions, explicitRunExtensions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
 import { advanceAfterReport } from './agentRuns/autonomy.js';
 import { buildAgentReportPrompt } from './agentRuns/reportPrompt.js';
 import { asAgentRunAdmissionParent, mcpGrantRuntimeOptions, requestAgentRunMcpGrant, revokeAgentRunMcpGrant, revokeGrantQuietly, type IssuedAgentRunMcpGrant } from './agentRuns/mcpGrantClient.js';
@@ -498,7 +498,7 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
         let mcpGrant: IssuedAgentRunMcpGrant | null = null;
         try {
             // Retry only transient resolution errors, before installation access or checkout.
-            const { agent, alias, model, runtime, recheckAutomationPolicy } = resolved ?? await deps.resolveAgent(definition, log);
+            const { agent, alias, model, runtime, agentConfig, recheckAutomationPolicy } = resolved ?? await deps.resolveAgent(definition, log);
             await recheckAutomationPolicy?.();
             await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Preparing agent workspace' });
             const { token, octokit } = await gitHubAccessFor(definition);
@@ -524,7 +524,7 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
             const execute = async () => {
                 await recheckAutomationPolicy?.();
                 // The report reads ProPR context over MCP only with `propr_mcp`.
-                if (definition.capabilities.includes('propr_mcp')) mcpGrant = await deps.mcpGrants.request(runId, 'report', ...mcpGrantRuntimeOptions(runtime));
+                if (definition.capabilities.includes('propr_mcp')) mcpGrant = await deps.mcpGrants.request(runId, 'report', ...mcpGrantRuntimeOptions(runtime, agentConfig, explicitRunExtensions(definition, issueRef, 'report')));
                 const options = agentTaskOptions({ runId, taskId, definition, issueRef, prompt, model, token, workspace: runWorkspace, mcpGrant });
                 return asAgentRunAdmissionParent(mcpGrant, () => executeAgentRunTask(agent, options));
             };

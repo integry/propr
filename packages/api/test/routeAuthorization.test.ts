@@ -41,7 +41,8 @@ function createAuthorizationTestApp(operatorRateLimiter: RequestHandler = create
             'instance.manage_runtime',
             'instance.manage_settings',
           ]
-        : demo ? [...DEMO_VIEWER_PERMISSIONS] : [],
+        : demo ? [...DEMO_VIEWER_PERMISSIONS] : role === 'agent-manager' ? ['instance.manage_agents']
+          : role === 'settings-manager' ? ['instance.manage_settings'] : [],
       source: admin ? 'local' : demo ? 'demo' : 'implicit',
     };
     next();
@@ -87,6 +88,7 @@ const managementRequests = [
   ['PUT', '/api/admin/sprites/version'],
   ['GET', '/api/config/settings'],
   ['GET', '/api/config/agents'],
+  ['PATCH', '/api/config/agents/codex/runtime'],
   ['GET', '/api/config/synthetic-agents'],
   ['POST', '/api/config/synthetic-agents'],
   ['GET', '/api/config/agent-tank/usage'],
@@ -137,6 +139,14 @@ describe('assembled instance permission routes', () => {
         assert.equal(body.code, 'INSUFFICIENT_INSTANCE_PERMISSION');
         assert.match(body.message, /requires the instance\.manage_/);
       }
+    });
+  });
+
+  test('agent runtime patch requires agent management, not broad settings permission', async () => {
+    await withServer(async origin => {
+      const endpoint = `${origin}/api/config/agents/codex/runtime`;
+      assert.equal((await fetch(endpoint, { method: 'PATCH', headers: { 'x-test-role': 'agent-manager' } })).status, 200);
+      assert.equal((await fetch(endpoint, { method: 'PATCH', headers: { 'x-test-role': 'settings-manager' } })).status, 403);
     });
   });
 

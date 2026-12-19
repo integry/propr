@@ -9,7 +9,7 @@
  */
 
 /** Record kinds the journal covers. Additive: append, never reorder. */
-export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task'] as const;
+export const REPOSITORY_EVENT_DOMAINS = ['pull_request', 'epic_queue', 'plan_issue', 'plan', 'task', 'runner'] as const;
 export type RepositoryEventDomain = (typeof REPOSITORY_EVENT_DOMAINS)[number];
 
 export const PULL_REQUEST_EVENT_TYPES = [
@@ -50,6 +50,29 @@ export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
 export const TASK_EVENT_TYPES = ['queued', 'started', 'completed', 'failed', 'cancelled'] as const;
 export type TaskEventType = (typeof TASK_EVENT_TYPES)[number];
 
+/**
+ * Instance-level runner events; the entity is the runner id. They are written
+ * to the instance stream ({@link INSTANCE_EVENT_STREAM}), not to a repository:
+ * `connected` / `disconnected`: an enrolled runner's session opened or ended.
+ * `at_limit`: the runner had no free slot (and launches waited on it) for the
+ * alert window (`PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS`, default 300); once per episode.
+ * `provision_failed`: a provider plugin could not provision a machine for a provider-backed runner.
+ */
+export const RUNNER_EVENT_TYPES = ['connected', 'disconnected', 'at_limit', 'provision_failed'] as const;
+export type RunnerEventType = (typeof RUNNER_EVENT_TYPES)[number];
+
+/**
+ * The journal stream instance-level events (the `runner` domain) are written
+ * to, in place of a repository. GitHub owner names cannot start with `_`, so
+ * no repository shares it. Plugins limited to some repositories still receive
+ * it: it belongs to no repository.
+ */
+export const INSTANCE_EVENT_STREAM = '_instance/runners';
+
+export function isInstanceEventStream(repository: unknown): boolean {
+  return typeof repository === 'string' && repository.toLowerCase() === INSTANCE_EVENT_STREAM;
+}
+
 /** The event types each domain accepts. */
 export const REPOSITORY_EVENT_TYPES: { readonly [D in RepositoryEventDomain]: readonly string[] } = {
   pull_request: PULL_REQUEST_EVENT_TYPES,
@@ -57,6 +80,7 @@ export const REPOSITORY_EVENT_TYPES: { readonly [D in RepositoryEventDomain]: re
   plan_issue: PLAN_ISSUE_EVENT_TYPES,
   plan: PLAN_EVENT_TYPES,
   task: TASK_EVENT_TYPES,
+  runner: RUNNER_EVENT_TYPES,
 };
 
 export function isRepositoryEventType(domain: unknown, type: unknown): boolean {
@@ -85,6 +109,41 @@ export type UltrafixOutcome = (typeof ULTRAFIX_OUTCOMES)[number];
 
 export function isUltrafixOutcome(value: unknown): value is UltrafixOutcome {
   return typeof value === 'string' && (ULTRAFIX_OUTCOMES as readonly string[]).includes(value);
+}
+
+/** Payload of `runner` / `connected` and `runner` / `disconnected`. */
+export interface RunnerConnectionEventPayload {
+  runner: string;
+  /** The enrolled runner's display name. */
+  name: string | null;
+  kind: string;
+  /** Aliases of the enabled agents that list the runner. */
+  usedBy: string[];
+}
+
+/** Payload of `runner` / `at_limit`. */
+export interface RunnerAtLimitEventPayload {
+  runner: string;
+  kind: string;
+  limit: number;
+  running: number;
+  waiting: number;
+  /** When the runner was first seen full in this episode. */
+  since: string;
+  sustainedSeconds: number;
+  usedBy: string[];
+}
+
+/** Payload of `runner` / `provision_failed`. */
+export interface RunnerProvisionFailedEventPayload {
+  runner: string;
+  plugin: string;
+  provider: string;
+  provisioningId: string;
+  attempt: number;
+  /** Whether the provision is retried; false when the machine was given up. */
+  retrying: boolean;
+  error: string | null;
 }
 
 /** Payload of `pull_request` / `review_scored`. */

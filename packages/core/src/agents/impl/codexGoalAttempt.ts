@@ -1,5 +1,5 @@
 import { prepareAgentGitAccess } from '../agentGitAccess.js';
-import { getAgentRuntime } from '../runtime/registry.js';
+import { resolveNativeGoalLaunch } from '../runtime/registry.js';
 import { GoalSessionStateError } from '../runtime/goalSessionState.js';
 import type { AgentConfig, AgentExecutionResult, AgentTaskOptions } from '../types.js';
 import { executeCodexAppServerGoal } from './codexAppServer.js';
@@ -16,11 +16,13 @@ import {
  */
 export async function runCodexGoalAttempt(config: AgentConfig, options: AgentTaskOptions, timeoutMs: number): Promise<AgentExecutionResult> {
     try {
-        if (getAgentRuntime(config).capabilities.supportsBindMounts) {
+        const { runner, remote } = resolveNativeGoalLaunch(config);
+        const goalConfig = { ...config, runtime: runner.id };
+        if (!remote) {
             assertCodexGoalResumableOnDocker(options.goalId, options.resumeSessionId);
-            return await executeCodexAppServerGoal(config, options, timeoutMs);
+            return await executeCodexAppServerGoal(goalConfig, options, timeoutMs);
         }
-        return await executeRemoteGoalSteps(config, options, timeoutMs);
+        return await executeRemoteGoalSteps(goalConfig, options, timeoutMs);
     } catch (error) {
         if (!(error instanceof CodexGoalStoreError || error instanceof GoalSessionStateError)) throw error;
         return {

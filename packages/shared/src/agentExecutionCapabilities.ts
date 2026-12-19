@@ -1,7 +1,7 @@
 import type { AgentType } from './modelDefinitions.js';
 
 export const AGENT_EXECUTION_RUNTIME_LABELS: Readonly<Record<string, string>> = {
-  docker: 'Docker', sprites: 'Sprites', 'fly-machines': 'Fly Machines',
+  docker: 'Docker', sprites: 'Sprites', 'fly-machines': 'Fly Machines', remote: 'Remote runner',
 };
 export const runtimeLabel = (runtime: string) => AGENT_EXECUTION_RUNTIME_LABELS[runtime] ?? runtime;
 export const runtimeNames = (runtimes: readonly string[]) => runtimes.map(runtimeLabel).join(', ');
@@ -26,6 +26,8 @@ export interface AgentExecutionRuntimeCapability {
   mcpPrivateNetwork: boolean;
   mcpReachableUrl: boolean;
   mcpReverseForward: boolean;
+  /** ProPR MCP reaches the run over a forward on a remote runner's connection. */
+  mcpRunnerForward?: boolean;
   mcpUnavailable?: string;
   reattach: boolean;
   workspaceTransports: readonly ('bind' | 'clone' | 'none')[];

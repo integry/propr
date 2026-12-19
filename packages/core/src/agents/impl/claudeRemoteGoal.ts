@@ -676,7 +676,7 @@ export interface ClaudeRemoteGoalLaunch {
     timeoutMs: number;
     /** The steps offer `ask_operator` in boundary mode. */
     questions: boolean;
-    runtime?: string;
+    runtime?: string | string[];
 }
 
 function resolveCommand(options: AgentTaskOptions): string {

@@ -392,7 +392,7 @@ export interface AntigravityNativeGoalLaunch {
     agentAlias: string;
     diagnostics?: DiagnosticAgent;
     /** The agent's runtime selection, resolved before every segment: Docker segments launch `docker run` directly. */
-    runtime?: string;
+    runtime?: string | string[];
     /**
      * Set on Sprites and Fly Machines: every segment is one ordinary run that
      * carries the goal's conversation store (see antigravityRemoteGoal.ts);
@@ -430,7 +430,7 @@ export async function executeAntigravityNativeGoal(
     const startSegment: StartAntigravitySegment = async (message, segmentOptions) => {
         const stop = stopped();
         if (stop) throw stop;
-        assertNativeGoalRuntime({ runtime: launch.runtime, type: 'antigravity' });
+        const runner = assertNativeGoalRuntime({ runtime: launch.remote?.config.runtime ?? launch.runtime, type: 'antigravity' });
         const requestedCliModel = launch.requestedCliModel ?? (launch.model !== 'unknown' ? antigravityRequestedCliModel(launch.model, options.reasoningLevel) : undefined);
         if (launch.remote) {
             // Registered before the run spec is prepared: an abort or the
@@ -464,7 +464,7 @@ export async function executeAntigravityNativeGoal(
             const dockerChild = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
             attachProviderCapture(dockerChild, capture);
             return dockerChild;
-        }, { agentAlias: launch.agentAlias });
+        }, { agentAlias: launch.agentAlias, runner });
         // Spawning is asynchronous too: a stop that won meanwhile kills the child.
         const spawnStop = stopped();
         if (spawnStop) {

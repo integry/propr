@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  PLUGIN_PERMISSIONS, parsePluginManifest, pluginHttpsUrlHost, pluginSecretUrlHostAllowed, pluginSecretUrlProblem, pluginManifestSchema, pluginOutboundHosts, pluginSharedCommandSiblings, publicPluginManifest,
+  PLUGIN_PERMISSIONS, parsePluginManifest, pluginHttpsUrlHost, pluginSecretUrlHostAllowed, pluginSecretUrlProblem, pluginTokenProblem, pluginManifestSchema, pluginOutboundHosts, pluginSharedCommandSiblings, publicPluginManifest,
   type PluginManifestInput,
 } from '../src/plugins.js';
 import { neededPluginOAuthConnections, pluginConnectionNeeded, pluginSettingProblem, requiredPluginConnections, validatePluginSettings } from '../src/pluginInstallations.js';
-import { PLUGIN_SETTING_OPTIONS_LIMITS, parsePluginSettingOptions } from '../src/pluginSdk.js';
+import { PLUGIN_CONNECTION_CHECK_REASON_CHARS, PLUGIN_SETTING_OPTIONS_LIMITS, parsePluginConnectionCheckResult, parsePluginSettingOptions } from '../src/pluginSdk.js';
 
 const INTEGRITY = `sha512-${'A'.repeat(86)}==`;
 const valid = (): PluginManifestInput => ({
@@ -409,4 +409,58 @@ test('parsePluginSettingOptions keeps well-formed choices, each value once, with
   assert.equal(parsePluginSettingOptions({ options: [{ value: 'a' }] }), null);
   assert.equal(parsePluginSettingOptions([]), null);
   assert.equal(parsePluginSettingOptions({ options: Array.from({ length: 300 }, (_, i) => ({ value: `v${i}`, label: `L${i}` })) })!.length, PLUGIN_SETTING_OPTIONS_LIMITS.options);
+});
+
+test('a token is checked as entered: one line, no outer spaces, spaces only in a raw token, a declared prefix, and the value is never repeated', () => {
+  const fly = { label: 'Fly.io deploy token', authorization: 'raw' as const, prefixes: ['FlyV1 '] };
+  assert.equal(pluginTokenProblem(fly, 'FlyV1 fm2_abc,fm2_def'), null);
+  assert.equal(pluginTokenProblem(fly, 'fm2_abc,fm2_def'), 'The Fly.io deploy token must start with "FlyV1 ": paste it whole, as printed');
+  assert.equal(pluginTokenProblem(fly, 'FlyV1 fm2_abc\nfm2_def'), 'The Fly.io deploy token must be on one line: remove the line breaks');
+  assert.equal(pluginTokenProblem(fly, ' FlyV1 fm2_abc'), 'Remove the spaces before and after the Fly.io deploy token');
+  assert.equal(pluginTokenProblem(fly, 'FlyV1  fm2_abc'), 'The Fly.io deploy token contains two spaces in a row');
+  assert.equal(pluginTokenProblem(fly, 'FlyV1 fm2_é'), 'The Fly.io deploy token contains a character that is not printable ASCII');
+  assert.equal(pluginTokenProblem(fly, 'x'.repeat(4097)), 'The Fly.io deploy token is longer than 4,096 characters');
+  // A Bearer token never holds a space; a basic one is user:secret.
+  assert.equal(pluginTokenProblem({ label: 'API token' }, 'abc def'), 'The API token must not contain spaces');
+  assert.equal(pluginTokenProblem({ label: 'API token' }, 'ghp_abc'), null);
+  assert.match(pluginTokenProblem({ label: 'Jira', authorization: 'basic' }, 'token-only') ?? '', /^Jira: enter the user name/);
+  assert.match(pluginTokenProblem({ label: 'Hook', secretUrl: { hosts: ['hooks.slack.com'] } }, 'https://evil.example/x') ?? '', /^Hook: The URL must be on hooks\.slack\.com/);
+  for (const value of ['fm2_secret_value', 'FlyV1 fm2_secret_value\n']) assert.doesNotMatch(pluginTokenProblem(fly, value) ?? '', /secret_value/);
+});
+
+test('a token connection may declare prefixes of printable characters with at most one space', () => {
+  const connection = (prefixes: unknown) => ({ type: 'token', name: 'api-token', label: 'Token', help: 'h', helpUrl: 'https://example.com/', prefixes });
+  const parse = (prefixes: unknown) => pluginManifestSchema.shape.connections.safeParse([connection(prefixes)]).success;
+  assert.equal(parse(['FlyV1 ']), true);
+  assert.equal(parse(['lin_api_', 'lin_oauth_']), true);
+  assert.equal(parse([]), false);
+  assert.equal(parse(['a  b']), false);
+  assert.equal(parse(['a\nb']), false);
+});
+
+test('a token connection may name a check handler; other connection types may not', () => {
+  const parse = (connection: Record<string, unknown>) => pluginManifestSchema.shape.connections.safeParse([{ name: 'api-token', label: 'Token', help: 'h', helpUrl: 'https://example.com/', ...connection }]).success;
+  assert.equal(parse({ type: 'token', check: 'checkConnection' }), true);
+  assert.equal(parse({ type: 'token', check: 'not a name' }), false);
+  assert.equal(parse({ type: 'signing_secret', check: 'checkConnection' }), false);
+  assert.equal(parse({ type: 'oauth', check: 'checkConnection' }), false);
+  const input = valid();
+  const manifest = parsePluginManifest({ ...input, connections: [...(input.connections ?? []), { type: 'token', name: 'checked-token', label: 'Token', help: 'h', helpUrl: 'https://example.com/', check: 'checkConnection' }] });
+  assert.ok(manifest.ok, manifest.ok ? '' : manifest.errors.join('; '));
+  const checked = manifest.ok ? publicPluginManifest(manifest.manifest).connections.find(c => c.name === 'checked-token') : undefined;
+  assert.equal(checked && 'check' in checked && checked.check, 'checkConnection', 'the UI learns that saving the token checks it');
+});
+
+test('a connection check result is verified, or refused or unverified with a reason', () => {
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'verified' }), { status: 'verified' });
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'verified', reason: ' ok\n now ' }), { status: 'verified', reason: 'ok now' });
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'refused', reason: 'HTTP 401' }), { status: 'refused', reason: 'HTTP 401' });
+  assert.deepEqual(parsePluginConnectionCheckResult({ status: 'unverified', reason: 'down' }), { status: 'unverified', reason: 'down' });
+  assert.equal(parsePluginConnectionCheckResult({ status: 'refused' }), null, 'a refusal needs a reason');
+  assert.equal(parsePluginConnectionCheckResult({ status: 'unverified', reason: '  ' }), null);
+  assert.equal(parsePluginConnectionCheckResult({ status: 'ok' }), null);
+  assert.equal(parsePluginConnectionCheckResult(null), null);
+  assert.equal(parsePluginConnectionCheckResult([]), null);
+  const long = parsePluginConnectionCheckResult({ status: 'refused', reason: 'x'.repeat(1000) });
+  assert.equal(long?.status === 'refused' && long.reason.length, PLUGIN_CONNECTION_CHECK_REASON_CHARS);
 });

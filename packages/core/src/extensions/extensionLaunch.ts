@@ -15,17 +15,28 @@ import {
 } from './extensionRunResolution.js';
 import { ExtensionPackageCache, ExtensionPackageError, type InstalledPackage } from './packageCache.js';
 import { extensionMcpServerUrl, extensionMcpTokenEnv, extensionStdioSecretEnv } from '../agents/mcpLaunch/mcpLaunchContract.js';
-import { PACKAGE_MOUNT_ROOT, isPackageServer, packageBridgeConfig, packageMount, preparePackageServers } from './packageLaunch.js';
+import { PACKAGE_MOUNT_ROOT, isPackageServer, packageBridgeConfig, packageMount } from './packageLaunch.js';
 import { npmRegistryUrl } from './packageRegistry.js';
-import { packageServersLogFields, prepareRemotePackageServers, remotePackageDirectory, type RemotePackageServer } from './remotePackageServers.js';
+import { packageServersLogFields, remotePackageDirectory, type RemotePackageServer } from './remotePackageServers.js';
 import { extensionApplicationLog } from './extensionRuntimeSupport.js';
 
-import { EXTENSION_SKILLS_ROOT, launchContext, type ExtensionSkillFile } from './extensionLaunchContext.js';
-import { applyRuntimeSupport, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupport, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
+import { EXTENSION_SKILLS_ROOT, extensionRuntimeFilterContext, launchContext, type ExtensionSkillFile } from './extensionLaunchContext.js';
+import { extensionClassesOf, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupports, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
+import { selectExtensionRunner } from './extensionRunnerSelection.js';
+import { agentRunMcpGrant } from '../agents/runtime/agentRunSpec.js';
 export { currentExtensionLaunch, extensionLaunchForRun as extensionLaunchForDockerRun } from './extensionLaunchContext.js';
 export { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { closeExtensionGrantSessions } from './mcpUpstreamSessions.js';
+
+/**
+ * Whether the agent's own launch is the extension launch of its task: it
+ * carries library items, or its items were all dropped for the runner they
+ * were filtered for (placement must still honour that filter).
+ */
+export function isExtensionAgentLaunch(options: Pick<AgentTaskOptions, 'extensions' | 'extensionRuntimeFiltered'>): boolean {
+  return !!options.extensions || options.extensionRuntimeFiltered === true;
+}
 
 /** The launch context of a run's extension request, before any resolution. */
 function launchContextFor(config: Pick<AgentConfig, 'alias' | 'type' | 'cliVersionResolved'>, options: AgentTaskOptions, maxServers: number = EXTENSION_LIMITS.servers): ExtensionLaunchContext {
@@ -47,6 +58,8 @@ export interface ExtensionLaunchHooks {
   packageCache?: ExtensionPackageCache;
   /** What the run's agent runtime applies; default resolved from the agent configuration. */
   runtimeSupport?: ExtensionRuntimeSupport;
+  /** What each runner the agent lists applies, in order of preference; default resolved from the agent configuration. */
+  runtimeSupports?: readonly ExtensionRuntimeSupport[];
 }
 /**
  * Resolve the run's items against the current library revision, then apply
@@ -119,8 +132,10 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
     return execute({ ...options, extensions: null });
   }
   const { context, notes } = resolved;
-  // Items of a class the runtime cannot apply: explicit ones refuse the run, auto-applied ones are dropped with a note.
-  const support = hooks.runtimeSupport ?? await extensionRuntimeSupport(config, currentAgentNetworkPolicy()?.mode);
+  // What each listed runner applies, evaluated before placement so a runner that cannot apply the items is skipped, not the run.
+  // The run's ProPR MCP grant is already issued: a runner that cannot carry it is skipped here, as placement skips it.
+  const supports = hooks.runtimeSupport ? [hooks.runtimeSupport]
+    : hooks.runtimeSupports ?? await extensionRuntimeSupports(config, currentAgentNetworkPolicy()?.mode, process.env, agentRunMcpGrant(options.toolPolicy));
   // Each catalog server resolves once; the classifier and the launch share the result.
   type CatalogEntry = Awaited<ReturnType<typeof store.catalog.resolve>>;
   const catalogResolutions = new Map<string, Promise<{ entry: CatalogEntry } | { error: unknown }>>();
@@ -137,16 +152,20 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
     const resolution = await resolveCatalog(server);
     return 'error' in resolution ? 'unavailable' as const : serverExtensionClass(server, resolution.entry.kind);
   };
-  const runtimeFiltered = await applyRuntimeSupport(resolved.prepared.set, options.extensions, support, classify);
-  // Package servers install once per integrity value and are verified before use; refused ones leave the set.
+  // The classes the run's items use (dropped ones included): only these bind placement to the support they were filtered for.
+  const classes = await extensionClassesOf(resolved.prepared.set, classify);
   const packageCache = hooks.packageCache ?? new ExtensionPackageCache(store.environment);
-  const packages = await preparePackageServers(runtimeFiltered.set, options.extensions, packageCache);
-  // Without bind mounts the sandbox replays each install from its lock files; ones that cannot travel follow the runtime rule.
-  const remote = support.bindMounts ? undefined : await prepareRemotePackageServers(packages.set, options.extensions, { installed: packages.installed, cache: packageCache, runtime: support.kind });
-  if (remote?.refused) throw new ExtensionError(409, remote.refused.message);
+  // Items of a class a runner cannot apply: explicit ones refuse that runner (the run, once every listed runner refuses),
+  // auto-applied ones are dropped with a note. The items are prepared for the first runner that can apply them.
+  const selected = await selectExtensionRunner({ set: resolved.prepared.set, request: options.extensions, supports, classes, classify, packageCache });
+  const { support, runtimeFiltered, packages, remote, compatible } = selected;
+  if (selected.refusals.length) logger.info({ taskId: options.taskId, runner: support.runner ?? support.kind, skipped: selected.refusals.map(({ runner, error }) => ({ runner, reason: error.message })) }, 'Extension Library items prepared for a later listed runner');
   const dropped = mergeRuntimeDrops(support.kind, runtimeFiltered.dropped, remote?.dropped);
   if (dropped) notes.runtimeUnsupported = dropped;
   const notice = dropped && extensionRuntimeDropNotice(dropped);
+  // Items were filtered (and prepared) for this runner: placement keeps the run on a runner that applies the same to these classes.
+  const networkMode = currentAgentNetworkPolicy()?.mode;
+  const filter = { taskId: options.taskId, runner: support.runner ?? support.kind, key: selected.key, classes, ...(networkMode ? { networkMode } : {}) };
   const withNotice = async (run: Promise<AgentExecutionResult>) => {
     const result = await run;
     return notice ? { ...result, extensionNotice: notice } : result;
@@ -157,7 +176,10 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
   try { await store.recordResolution(options.taskId, event); }
   catch { logger.warn({ taskId: options.taskId }, 'Could not record extension resolution'); }
   if (set.skipped.length || set.omitted.length) logger.info({ taskId: options.taskId, skipped: set.skipped, omitted: set.omitted }, 'Some extension library items were not applied to this run');
-  if (!set.servers.length && !set.skills.length) return withNotice(execute({ ...options, extensions: null }));
+  if (!set.servers.length && !set.skills.length) {
+    // Nothing to carry: only a run that dropped items for this runner is bound to its support.
+    return withNotice(dropped ? extensionRuntimeFilterContext.run(filter, () => execute({ ...options, extensions: null, extensionRuntimeFiltered: true })) : execute({ ...options, extensions: null }));
+  }
   const launchServers = set.servers;
   const skillBundles = set.skills.map(s => s.bundle);
   const network = currentAgentNetworkPolicy();
@@ -185,11 +207,13 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
     const mounts: string[] = [];
     const skillFiles: ExtensionSkillFile[] = [];
     let validateStaging = async () => {};
-    // A runtime without bind mounts uploads the validated files into the run instead of mounting a staging directory.
-    for (const bundle of support.bindMounts ? [] : skillBundles) {
+    // A runtime without bind mounts uploads the validated files into the run instead of mounting a staging directory;
+    // skills bind no transport, so a list of both kinds gets both and the runner it is placed on uses its own.
+    const stageSkills = compatible.some(candidate => candidate.bindMounts);
+    for (const bundle of compatible.some(candidate => !candidate.bindMounts) ? skillBundles : []) {
       for (const file of await validatedSkillFiles(store, snapshot.instanceId, bundle)) skillFiles.push({ path: `${bundle.id}/${file.path}`, content: Buffer.from(file.content, 'base64') });
     }
-    if (skillBundles.length && support.bindMounts) {
+    if (skillBundles.length && stageSkills) {
       const root = path.join(roots.local, 'extensions', snapshot.instanceId);
       await ensureStagingRoot(root);
       const staging = await createStagingDirectory(root);
@@ -282,7 +306,7 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
       }
       await validateStaging();
       await store.activateGrant(token, prepared, context);
-    } }, () => execute(launchOptions)));
+    } }, () => extensionRuntimeFilterContext.run(filter, () => execute(launchOptions))));
   } finally {
     // Cleanup must attempt every obligation without replacing the run outcome.
     // Log fixed messages: database and filesystem errors can contain private data.

@@ -1,6 +1,7 @@
 import { readDotWorkerConfig } from '@propr/core';
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
-import { FlyMachinesRuntime, SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
+import { closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob } from '@propr/core';
+import { startWorkerAgentRunners } from './workerAgentRunners.js';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
@@ -160,14 +161,6 @@ export interface StartedWorker {
     close(): Promise<void>;
 }
 
-// Sprites warms up; Fly ends agent Machines an earlier worker left with nobody to collect them (launches sweep again).
-function initializeRemoteAgentRuntimes(): void {
-    const sprites = process.env.PROPR_SPRITES_TOKEN || process.env.SPRITES_TOKEN ? getAgentRuntime({ runtime: 'sprites' }) : undefined;
-    if (sprites instanceof SpritesRuntime) void sprites.initialize();
-    const fly = process.env.PROPR_FLY_APP ? getAgentRuntime({ runtime: 'fly-machines' }) : undefined;
-    if (fly instanceof FlyMachinesRuntime) void fly.initialize().catch(() => {});
-}
-
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
     // Opt-in (Fly legacy Docker): the API is already serving; only the worker
     // waits for a Docker daemon that is still booting.
@@ -184,7 +177,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     await runMigrations().then(async () => (await import('./extensionLibraryStartup.js')).migrateExtensionLibrary());
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
-    initializeRemoteAgentRuntimes();
+    // Operator-defined runners, idle-cost uptime tracking, the Sprites warm-up and the Fly orphan sweep.
+    const stopRunnerUptime = await startWorkerAgentRunners();
 
     await bootstrapEnvironmentSettings();
     await loadSettingsFromConfig();
@@ -354,7 +348,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 logger.info({ event }, 'Received config update event');
 
                 // Handle agent config updates by refreshing the registry
-                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update'
+                if (event.subtype === 'agents_update' || event.subtype === 'synthetic_agents_update' || event.subtype === 'agent_runtime_update'
                     || (event.subtype === 'repos_update' && readDotWorkerConfig().length > 0)) {
                     await refreshAgentRegistryForConfigUpdate(event.subtype);
                     intakeReadiness.refresh();
@@ -363,7 +357,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
                 if (event.subtype === 'settings_update' || event.subtype === 'followup_keywords_update') {
                     logger.info('Reloading worker runtime settings due to settings_update event...');
                     try {
-                        await loadSettingsFromConfig();
+                        await Promise.all([loadSettingsFromConfig(), loadAgentRunnerDefinitions()]);
                         logger.info('Worker runtime settings reloaded successfully');
                     } catch (settingsError) {
                         const err = settingsError as Error;
@@ -429,6 +423,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await taskStateRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
+        await stopRunnerUptime();
         await drainIssueDispatchTerminalReceipts();
         await closeAgentRuntimes();
         await attachedTaskStateFinalizers.close();

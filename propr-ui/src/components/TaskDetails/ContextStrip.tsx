@@ -10,7 +10,7 @@ import AttemptLineage from './AttemptLineage';
 import AssignmentControl from './AssignmentControl';
 import type { TaskAssignment } from './useTaskAssignment';
 import { METRIC_KEY_LABELS, humanizeMetricKey } from '../../utils/usageMetricLabels';
-import { ComputeUsageChip } from './ComputeUsageChip';
+import { ComputeUsageChip, RunnerChip } from './ComputeUsageChip';
 
 // GitHub icon component
 const GitHubIcon: React.FC<{ size?: number; className?: string }> = ({ size = 14, className = '' }) => (
@@ -281,8 +281,8 @@ const TelemetryGroups: React.FC<{
   computeUsage?: ComputeUsage;
   usageMetricRecords?: UsageMetricRecord[];
   budget?: TaskBudget | null;
-  lead?: React.ReactNode;
-}> = ({ modelName, duration, synthetic, tokenUsage, computeUsage, usageMetricRecords, budget, lead }) => {
+  lead?: React.ReactNode; runner?: string;
+}> = ({ modelName, duration, synthetic, tokenUsage, computeUsage, usageMetricRecords, budget, lead, runner }) => {
   return (
     <>
       {lead && (
@@ -292,6 +292,7 @@ const TelemetryGroups: React.FC<{
       )}
       <ContextGroup label="Execution runtime">
         <ModelChip modelName={modelName} duration={duration} synthetic={synthetic} />
+        <RunnerChip runner={runner} />
       </ContextGroup>
       <ConsumptionGroup tokenUsage={tokenUsage} computeUsage={computeUsage} usageMetricRecords={usageMetricRecords} budget={budget} />
     </>
@@ -392,11 +393,12 @@ export const MobileGitContext: React.FC<Pick<ContextStripProps, 'taskInfo' | 'pr
   );
 };
 
-export const MobilePeopleRuntime: React.FC<Pick<ContextStripProps, 'assignment' | 'modelName' | 'duration' | 'synthetic'>> = ({ assignment, modelName, duration, synthetic }) => (
+export const MobilePeopleRuntime: React.FC<Pick<ContextStripProps, 'assignment' | 'modelName' | 'duration' | 'synthetic' | 'runner'>> = ({ assignment, modelName, duration, synthetic, runner }) => (
   <div data-testid="task-mobile-people-runtime" className="flex min-w-0 flex-wrap items-center justify-between gap-2">
     {assignment?.taskId && <AssignmentControl assignment={assignment} dense />}
     <div role="group" aria-label="Execution runtime" className="ml-auto flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-1 whitespace-nowrap [&>span]:text-[10px] [&>span]:leading-3">
       <ModelChip modelName={modelName} duration={duration} synthetic={synthetic} compact />
+      <RunnerChip runner={runner} compact />
     </div>
   </div>
 );
@@ -410,6 +412,7 @@ interface ContextStripProps {
   tokenUsage?: TokenUsage;
   /** What the run's sandbox consumed (wall time, CPU, memory, compute cost). */
   computeUsage?: ComputeUsage;
+  runner?: string;
   usageMetricRecords?: UsageMetricRecord[];
   /** Estimated spend against the run's spend cap. */
   budget?: TaskBudget | null;
@@ -446,6 +449,7 @@ const ContextStrip: React.FC<ContextStripProps> = ({
   part,
   lead,
   assignment,
+  runner,
 }) => {
   if (mobileCompact) return <CompactTitleLine taskInfo={taskInfo} prInfo={prInfo} heading={compactHeading} />;
   if (part === 'repository') return taskInfo ? <RepoIdentity taskInfo={taskInfo} /> : null;
@@ -466,7 +470,7 @@ const ContextStrip: React.FC<ContextStripProps> = ({
           computeUsage={computeUsage}
           usageMetricRecords={usageMetricRecords}
           budget={budget}
-          lead={lead}
+          lead={lead} runner={runner}
         />
       )}
     </div>

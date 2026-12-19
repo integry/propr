@@ -1,0 +1,1 @@
+{ "error": { "code": "uniqueness_error", "message": "server name is already used", "details": { "fields": [{ "name": "name" }] } } }

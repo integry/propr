@@ -27,11 +27,11 @@ const failed = delivery({ id: 3, deliveryId: 'evt-43-onMerged', eventSeq: 43, st
 const retrying = delivery({ id: 2, deliveryId: 'evt-42-onTask', eventSeq: 42, eventType: 'task.completed', handler: 'onTask', status: 'retrying', attempt: 2, nextAttemptAt: AT + 300_000, durationMs: 30_000, timedOut: true, error: 'The handler did not finish within 30 seconds', logs: [] });
 const gap = delivery({ id: 4, deliveryId: 'gap-10-20-acme/web', kind: 'gap', eventSeq: 10, eventType: null, handler: null, status: 'skipped', attempt: 0, durationMs: null, error: 'Events after 9 up to 20 may have left the journal (retention) before they were delivered', logs: [] });
 
-const open = async (activity: PluginActivityView, state: 'installed' | 'enabled' = 'enabled') => {
-  vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...exampleAt(state), audit: [] } });
+const open = async (activity: PluginActivityView, plugin = exampleAt('enabled')) => {
+  vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...plugin, audit: [] } });
   vi.mocked(getPluginActivity).mockResolvedValue(activity);
   renderPluginsPage('/plugins/example-pack');
-  await screen.findByRole('heading', { level: 1, name: /Example pack/ });
+  await screen.findByRole('heading', { level: 1, name: plugin.available ? /Example pack/ : /example-pack/ });
   return screen.findByRole('list', { name: 'Deliveries' }).catch(() => null);
 };
 const region = () => screen.getByRole('region', { name: 'Activity' });
@@ -42,7 +42,7 @@ describe('Plugin activity', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   it('explains why failed event deliveries cannot be retried while the plugin is disabled', async () => {
-    await open({ health: healthy, deliveries: [failed] }, 'installed');
+    await open({ health: healthy, deliveries: [failed] }, exampleAt('installed'));
     expect(region()).toHaveTextContent('Enable the plugin before retrying deliveries.');
     expect(within(region()).queryByRole('button', { name: /Retry/ })).toBeNull();
     expect(retryPluginDelivery).not.toHaveBeenCalled();
@@ -124,6 +124,25 @@ describe('Plugin activity', () => {
     expect(screen.queryByTestId('plugin-health-notice')).toBeNull();
     expect(screen.queryByTestId('plugin-health')).toBeNull();
     expect(within(region()).getByRole('status')).toHaveTextContent('Deliveries resumed.');
+  });
+
+  it('keeps refreshing unavailable plugin history and health without Retry or Resume', async () => {
+    const paused: PluginHealthView = { ...healthy, state: 'paused', consecutiveFailures: 10, lastError: 'The service did not respond', lastErrorAt: AT, pausedAt: AT };
+    await open({ health: paused, deliveries: [failed, retrying] }, { ...exampleAt('enabled'), available: false, manifest: null, connections: [] });
+    expect(screen.getByTestId('plugin-health')).toHaveTextContent('Paused');
+    expect(screen.getByTestId('plugin-health-notice')).toHaveTextContent('Deliveries were paused after 10 failures in a row.');
+    expect(screen.getByTestId('plugin-health-notice')).toHaveTextContent('The service did not respond');
+    expect(region()).not.toHaveTextContent('wait until you resume');
+    expect(region()).toHaveTextContent('Delivery history is read-only');
+    expect(region()).toHaveTextContent('Recorded retry time');
+    expect(items().map(item => item.dataset.status)).toEqual(['failed', 'retrying']);
+    expect(within(region()).queryByRole('button', { name: /Retry|Resume/ })).toBeNull();
+    vi.mocked(getPluginActivity).mockResolvedValueOnce({ health: paused, deliveries: [failed, retrying, delivery({})] });
+    await act(async () => { fireEvent.click(within(region()).getByRole('button', { name: 'Refresh' })); });
+    expect(getPluginActivity).toHaveBeenCalledTimes(2);
+    expect(items().map(item => item.dataset.status)).toEqual(['failed', 'retrying', 'succeeded']);
+    expect(retryPluginDelivery).not.toHaveBeenCalled();
+    expect(resumePluginDeliveries).not.toHaveBeenCalled();
   });
 
   it('lists a webhook delivery by its webhook, without a repository, event number or Retry (its request is not kept)', async () => {

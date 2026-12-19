@@ -8,8 +8,9 @@ import {
 } from '@propr/shared';
 import { PLUGINS_ROOT, getOfficialPlugin, loadPluginHandlers } from '../src/index.js';
 import { createTestPluginContext, type ScriptedHttpResponse } from '../testing/index.js';
-import { NOTIFICATION_KINDS, NOTIFICATION_SUBSCRIPTIONS, buildNotification, notificationKind } from '../_shared/notifications.js';
+import { DEFAULT_NOTIFICATION_KINDS, NOTIFICATION_KINDS, NOTIFICATION_SUBSCRIPTIONS, buildNotification, notificationKind } from '../_shared/notifications.js';
 import { resolveDestination } from '../_shared/chatDelivery.js';
+import { runnerDuration, runnerErrorSummary } from '../_shared/runnerEvents.js';
 import { CHAT_FIXTURE_EVENTS, CHAT_FIXTURE_SETTINGS, eventInput } from './fixtures/chatEvents.js';
 
 /**
@@ -49,6 +50,9 @@ const PLUGINS = {
 type PluginId = keyof typeof PLUGINS;
 const IDS = Object.keys(PLUGINS) as PluginId[];
 const DESTINATIONS = ['default-webhook', 'webhook-2', 'webhook-3', 'webhook-4'] as const;
+/** Every notification kind selected (`runner.connected` is not in the default). */
+const ALL = { events: [...NOTIFICATION_KINDS] };
+const RUNNER_KINDS = NOTIFICATION_KINDS.filter(kind => kind.startsWith('runner.'));
 
 const fixture = <T>(id: PluginId, file: string): T => JSON.parse(readFileSync(path.join(PLUGINS_ROOT, id, 'fixtures', file), 'utf8')) as T;
 const plugin = (id: PluginId) => getOfficialPlugin(id, { includeDevelopment: false })!;
@@ -72,6 +76,11 @@ async function kit(id: PluginId, values: PluginSettingValues = {}, secrets: Reco
   const handlers = await loadPluginHandlers(id, { includeDevelopment: false });
   return { ...k, notify: handlers.notify as PluginHandler<PluginEventInput> };
 }
+
+/** A provider error with credentials in it: none of `PROVIDER_ERROR_SECRETS` may reach a message. */
+const PROVIDER_ERROR_SECRETS = ['hunter2', 'abc123tokenvalue', 'ghp_0123456789abcdef', 'sk-live-0123456789', 'q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8', 'servers?token', '/v1/', '<!channel>', 'svc:pw'];
+const LEAKY_PROVIDER_ERROR = 'create failed: POST https://svc:pw@api.hetzner.cloud/v1/servers?token=abc123tokenvalue answered 403\n'
+  + 'Authorization: Bearer abc123tokenvalue password=hunter2 key ghp_0123456789abcdef sk-live-0123456789 <!channel> q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8';
 
 const scripted = (r: ResponseFixture): ScriptedHttpResponse => ({ status: r.status, headers: r.headers, body: r.body });
 const deliveryError = (check: (error: PluginDeliveryError) => void) => (error: unknown) => {
@@ -100,7 +109,8 @@ for (const id of IDS) {
     const events = manifest.settings.properties.events;
     assert.ok(events.type === 'array');
     assert.deepEqual(events.items.enum, [...NOTIFICATION_KINDS]);
-    assert.deepEqual(events.default, [...NOTIFICATION_KINDS]);
+    assert.deepEqual(events.default, [...DEFAULT_NOTIFICATION_KINDS], 'every kind but runner.connected for a new installation');
+    assert.deepEqual(NOTIFICATION_KINDS.filter(kind => !DEFAULT_NOTIFICATION_KINDS.includes(kind)), ['runner.connected']);
     assert.equal(manifest.settings.properties.repositoryDestinations.type, 'object');
     for (const reviewThreshold of [1, 8.5, 10]) {
       assert.equal(validatePluginSettings(manifest.settings, { reviewThreshold }).ok, true);
@@ -124,7 +134,7 @@ for (const id of IDS) {
   test(`${id}: every selected event produces the expected request; unselected events produce none`, async () => {
     const messages = fixture<Record<string, unknown>>(id, 'messages.json');
     assert.deepEqual(Object.keys(messages), [...NOTIFICATION_KINDS], 'one fixture message per notification kind');
-    const k = await kit(id);
+    const k = await kit(id, ALL);
     for (const kind of NOTIFICATION_KINDS) {
       const before = k.requests.length;
       const result = await k.notify(eventInput(CHAT_FIXTURE_EVENTS[kind]), k.ctx);
@@ -155,6 +165,26 @@ for (const id of IDS) {
     // A journal event the plugins do not cover (task.completed) posts nothing, even if delivered.
     const unsubscribed = { ...CHAT_FIXTURE_EVENTS['task.failed'], type: 'completed' };
     assert.equal((await k.notify(eventInput(unsubscribed), k.ctx) as { skipped: string }).skipped, 'not_selected');
+  });
+
+  test(`${id}: runner events go to the default destination, never link a repository and are selected like other events`, async () => {
+    // Repository destinations cannot move or mute them: they belong to no repository.
+    const k = await kit(id, { ...ALL, repositoryDestinations: { 'acme/api': 'webhook-2', '_instance/runners': 'none' } });
+    for (const kind of RUNNER_KINDS) {
+      const result = await k.notify(eventInput(CHAT_FIXTURE_EVENTS[kind]), k.ctx);
+      assert.deepEqual(result, { event: kind, kind, destination: 'default-webhook', skipped: null });
+    }
+    assert.deepEqual(k.requests.map(r => r.url), RUNNER_KINDS.map(() => PLUGINS[id].urls[0]));
+    for (const request of k.requests) {
+      for (const word of ['github.com', '_instance', 'acme/']) assert.equal(request.init.body!.includes(word), false, `${word} in ${request.init.body}`);
+    }
+    assert.deepEqual(resolveDestination({ destinations: [{ connection: 'default-webhook', label: 'd' }, { connection: 'webhook-2', label: 'w' }] }, { repositoryDestinations: { '_instance/runners': 'webhook-2' } }, '_instance/runners'),
+      { destination: { connection: 'default-webhook', label: 'd' } });
+    // An installation with the default selection posts every runner event but connections.
+    const defaults = await kit(id);
+    const skipped = [];
+    for (const kind of RUNNER_KINDS) skipped.push((await defaults.notify(eventInput(CHAT_FIXTURE_EVENTS[kind]), defaults.ctx) as { skipped: string | null }).skipped);
+    assert.deepEqual(skipped, ['not_selected', null, null, null]);
   });
 
   test(`${id}: a task failure renders a catalog name and preserves the model ID in the input`, async () => {
@@ -263,7 +293,7 @@ for (const id of IDS) {
       headIssue: SENTINEL, cycle: SENTINEL, finalScore: SENTINEL, nested: { secret: SENTINEL },
     };
     const secretUrls = PLUGINS[id].urls.map(url => url.replace(/[a-d]{12,}|tok-[a-d]+|sig-[a-d]+/, match => `${match}${SENTINEL}`));
-    const k = await kit(id, { reviewThreshold: 5 }, Object.fromEntries(DESTINATIONS.map((name, i) => [name, secretUrls[i]])));
+    const k = await kit(id, { ...ALL, reviewThreshold: 5 }, Object.fromEntries(DESTINATIONS.map((name, i) => [name, secretUrls[i]])));
     const results: unknown[] = [];
     for (const kind of NOTIFICATION_KINDS) {
       const event = { ...CHAT_FIXTURE_EVENTS[kind], payload: kind.startsWith('review') ? { ...leaky, score: kind === 'review.below_threshold' ? 1 : 9 } : leaky, entityId: kind === 'task.failed' ? prose : CHAT_FIXTURE_EVENTS[kind].entityId };
@@ -276,11 +306,43 @@ for (const id of IDS) {
       for (const word of ['Traceback', 'ghp_', 'diff --git', 'prompt', 'hooks.slack.com/services', 'api/webhooks', 'sig=']) assert.equal(sent.includes(word), false, `${word} in ${sent}`);
     }
     assert.equal(JSON.stringify({ logs: k.logs, results }).includes(SENTINEL), false, 'nor the log lines or results');
+    // A failed provision's error is the one text shown: one short line, without URLs' paths, credentials or markup.
+    const failed = CHAT_FIXTURE_EVENTS['runner.provision_failed'];
+    const before = k.requests.length;
+    await k.notify(eventInput({ ...failed, payload: { ...failed.payload, error: LEAKY_PROVIDER_ERROR } }), k.ctx);
+    const sent = k.requests.slice(before).map(r => r.init.body!).join('');
+    assert.match(sent, /could not provision a machine \(attempt 3, giving up\): create failed/);
+    for (const secret of PROVIDER_ERROR_SECRETS) assert.equal(sent.includes(secret), false, `${secret} in ${sent}`);
     // A failure message names the destination, never its URL.
     k.respond(() => true, { status: 404, body: 'no_service' });
     await assert.rejects(k.notify(eventInput(CHAT_FIXTURE_EVENTS['pull_request.merged']), k.ctx), deliveryError(error => assert.equal(error.message.includes(SENTINEL), false)));
   });
 }
+
+test('runner messages are short and name the runner, its users, its load and the provider', () => {
+  const title = (kind: typeof RUNNER_KINDS[number], payload: Record<string, unknown> = {}) => {
+    const event = CHAT_FIXTURE_EVENTS[kind];
+    return buildNotification({ ...event, payload: { ...event.payload, ...payload } as RepositoryEvent['payload'] }, ALL)!.title;
+  };
+  assert.equal(title('runner.disconnected'), 'Runner `gpu-box` disconnected (used by claude-prod, codex)');
+  assert.equal(title('runner.connected', { usedBy: [] }), 'Runner `gpu-box` connected');
+  assert.equal(title('runner.at_limit'), 'Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m');
+  assert.equal(title('runner.provision_failed', { retrying: true, attempt: 1, error: null }), 'Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 1, retrying)');
+  assert.equal(title('runner.provision_failed'), 'Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): server_limit_exceeded: the project has reached its server limit');
+  assert.equal(buildNotification(CHAT_FIXTURE_EVENTS['runner.provision_failed'], ALL)!.tone, 'failure');
+  assert.equal(buildNotification({ ...CHAT_FIXTURE_EVENTS['runner.provision_failed'], payload: { ...CHAT_FIXTURE_EVENTS['runner.provision_failed'].payload, retrying: true } }, ALL)!.tone, 'warning');
+  assert.equal(title('runner.disconnected', { runner: 'Not An Id!', usedBy: ['ok', 'not ok'] }), 'Runner `gpu-box` disconnected (used by ok)', 'the entity id stands in; prose aliases are dropped');
+  assert.deepEqual([45, 360, 3_900, 7_200].map(runnerDuration), ['45s', '6m', '1h 5m', '2h']);
+  const summary = runnerErrorSummary(LEAKY_PROVIDER_ERROR)!;
+  assert.ok(summary.length <= 200, summary);
+  assert.doesNotMatch(summary, /[\n<>`]/);
+  for (const secret of PROVIDER_ERROR_SECRETS) assert.equal(summary.includes(secret), false, `${secret} in ${summary}`);
+  assert.match(summary, /^create failed: POST https:\/\/api\.hetzner\.cloud answered 403/);
+  assert.equal(runnerErrorSummary('  \n '), null);
+  assert.equal(runnerErrorSummary(42), null);
+  const clipped = runnerErrorSummary(`${'x'.repeat(10)}${' y'.repeat(200)}`)!;
+  assert.ok(clipped.length <= 200 && clipped.endsWith('…'), clipped);
+});
 
 test('the shared formatting compares a review with the threshold setting, else the review goal, else 8', () => {
   const review = (score: number, goal: number | null): RepositoryEvent => ({ ...CHAT_FIXTURE_EVENTS['review.below_threshold'], payload: { score, goal } });

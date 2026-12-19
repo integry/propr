@@ -4,19 +4,39 @@ import {
   findAgentCliVersionConflicts,
   generateAgentBundleImageTag,
   getAgentCliVersionMatrix,
+  readAgentRunnerDefinitions,
+  registeredAgentRuntimes,
   resolveVersion,
 } from '@propr/core';
+import { BUILT_IN_AGENT_RUNNER_IDS } from '@propr/shared';
 import type { AgentConfig, AgentType, CliVersionType } from '@propr/core';
 import { normalizeDotSubagentDefaults } from '@propr/shared';
 import { normalizeAgentsConfig, validateAgentsConfig } from './configHelpers.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 
 export const AGENT_VERSION_LOOKUP_UNAVAILABLE_CODE = 'AGENT_VERSION_LOOKUP_UNAVAILABLE';
+export const AGENT_RUNNER_LOOKUP_UNAVAILABLE = 'Could not verify runner IDs. Please try again.';
+
+/**
+ * Runner ids an agent may name: the built-in runners, kinds registered in this
+ * process, and the operator-defined runners stored with the settings. Undefined
+ * (no check) when the stored runners cannot be read; the launch still refuses
+ * an unknown runner.
+ */
+async function knownAgentRunnerIds(): Promise<readonly string[] | undefined> {
+  try {
+    const stored = await readAgentRunnerDefinitions();
+    return [...BUILT_IN_AGENT_RUNNER_IDS, ...registeredAgentRuntimes(), ...stored.map(runner => runner.id)];
+  } catch {
+    return undefined;
+  }
+}
 
 export const DEFAULT_PREPARATION_DEPS: AgentPreparationDeps = {
   resolveVersion,
   computeContentHash,
   generateAgentBundleImageTag,
+  knownAgentRunnerIds,
 };
 
 export function resolveDefaultAgentAlias(
@@ -81,18 +101,27 @@ function classifyVersionResolutionError(error: unknown): { code?: string; public
   return { publicMessage: 'Agent version resolution failed', status: 500 };
 }
 
+async function validatePreparedAgentConfigurations(
+  agents: AgentConfig[], deps: AgentPreparationDeps, requireKnownRunners: boolean,
+): Promise<{ error: string; status: number } | undefined> {
+  const needsRunnerInventory = agents.some(agent => agent?.runtime !== undefined);
+  const knownRunnerIds = needsRunnerInventory ? await deps.knownAgentRunnerIds?.() : undefined;
+  if (requireKnownRunners && needsRunnerInventory && !knownRunnerIds) return { status: 503, error: AGENT_RUNNER_LOOKUP_UNAVAILABLE };
+  const validationError = validateAgentsConfig(agents, knownRunnerIds);
+  return validationError ? { status: 400, error: validationError } : undefined;
+}
+
 export async function prepareAgentsUpdate(
   agents: unknown,
   preparationDeps: AgentPreparationDeps = DEFAULT_PREPARATION_DEPS,
+  requireKnownRunners = false,
 ): Promise<{ code?: string; error?: string; processedAgents?: AgentConfig[]; status?: number }> {
   if (!Array.isArray(agents)) {
     return { error: 'agents must be an array', status: 400 };
   }
   const normalizedAgents = normalizeAgentsConfig(agents);
-  const validationError = validateAgentsConfig(normalizedAgents);
-  if (validationError) {
-    return { error: validationError, status: 400 };
-  }
+  const invalid = await validatePreparedAgentConfigurations(normalizedAgents, preparationDeps, requireKnownRunners);
+  if (invalid) return invalid;
 
   const processedAgents: AgentConfig[] = [];
   for (const agent of normalizedAgents) {

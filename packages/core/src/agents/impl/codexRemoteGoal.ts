@@ -711,7 +711,7 @@ export interface CodexRemoteGoalLaunch {
     buildRunSpec(session: RemoteGoalSessionStage): AgentRunSpec | Promise<AgentRunSpec>;
     model?: string;
     timeoutMs: number;
-    runtime?: string;
+    runtime?: string | string[];
 }
 
 /** Runs one attempt of a Codex native goal as boundary steps on Sprites or Fly Machines. */

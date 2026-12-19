@@ -30,6 +30,8 @@ export interface AgentPreparationDeps {
   resolveVersion: typeof resolveVersion;
   computeContentHash: typeof computeContentHash;
   generateAgentBundleImageTag: typeof generateAgentBundleImageTag;
+  /** Every runner id an agent's `runtime` may name (built-in, registered and operator-defined); undefined skips the check. */
+  knownAgentRunnerIds?: () => Promise<readonly string[] | undefined>;
 }
 
 export interface AgentConfigStore {
@@ -71,6 +73,7 @@ export interface PublishAgentUpdatesParams {
   publishConfigUpdate: AgentsRoutesDeps['publishConfigUpdate'];
   logActivityHelper: AgentsRoutesDeps['logActivityHelper'];
   username?: string;
+  runtimeOnly?: boolean;
 }
 
 export interface PersistAgentConfigurationResult {
@@ -86,4 +89,5 @@ export interface RollbackAgentConfigStateParams {
   database: Pick<Knex, 'transaction'>;
   lock?: ConfigLockContext;
   errorContext?: string;
+  runtimeOnly?: boolean;
 }

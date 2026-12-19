@@ -2,10 +2,12 @@ import { z } from 'zod';
 import { PLUGIN_MANIFEST_VERSION, pluginManifestSchema } from './plugins.js';
 import * as pluginSdk from './pluginSdk.js';
 import type {
-  PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginStateStore, PluginWebhookInput,
+  PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginConnectionCheckInput, PluginStateStore, PluginWebhookInput,
+  PluginRunnerDestroyInput, PluginRunnerListInput, PluginRunnerPriceInput, PluginRunnerProvisionInput, PluginRunnerStatusInput,
 } from './pluginSdk.js';
 import {
   REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type EpicQueueFinalizedEventPayload, type PlanIssueStatusChangedEventPayload, type PlanLandedEventPayload, type PlanStartRefusedEventPayload, type PlanWaitingEventPayload, type PlanGenerationStartedEventPayload, type PlanGeneratedEventPayload, type PlanGenerationFailedEventPayload, type RepositoryEvent,
+  type RunnerAtLimitEventPayload, type RunnerConnectionEventPayload, type RunnerProvisionFailedEventPayload,
   type ReviewScoredEventPayload, type TaskEventPayload, type TaskTerminalEventPayload, type UltrafixEndedEventPayload,
   type UltrafixStartedEventPayload,
 } from './repositoryEvents.js';
@@ -90,6 +92,14 @@ export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
   'task.completed': taskTerminalFields(),
   'task.failed': taskTerminalFields(),
   'task.cancelled': taskTerminalFields(),
+  'runner.connected': { runner: 'string', name: 'string | null', kind: 'string', usedBy: 'string[]' },
+  'runner.disconnected': { runner: 'string', name: 'string | null', kind: 'string', usedBy: 'string[]' },
+  'runner.at_limit': {
+    runner: 'string', kind: 'string', limit: 'number', running: 'number', waiting: 'number', since: 'string', sustainedSeconds: 'number', usedBy: 'string[]',
+  },
+  'runner.provision_failed': {
+    runner: 'string', plugin: 'string', provider: 'string', provisioningId: 'string', attempt: 'number', retrying: 'boolean', error: 'string | null',
+  },
 } as const satisfies Record<string, Record<string, string>>;
 
 function taskTerminalFields() {
@@ -116,6 +126,12 @@ export const PLUGIN_SDK_INPUT_FIELDS = {
   command: ['kind', 'command', 'args', 'repository', 'number', 'target', 'actor', 'commentId', 'deliveryId', 'attempt'],
   invoke: ['kind', 'payload'],
   setting_options: ['kind', 'setting'],
+  connection_check: ['kind', 'connection', 'runners'],
+  runner_provision: ['kind', 'provider', 'mode', 'provisioningId', 'runner', 'settings', 'enrolmentToken', 'instanceUrl', 'environment', 'tags', 'attempt', 'bootstrap?'],
+  runner_status: ['kind', 'provider', 'provisioningId', 'machineId', 'settings'],
+  runner_destroy: ['kind', 'provider', 'provisioningId', 'machineId', 'settings', 'attempt'],
+  runner_list: ['kind', 'provider', 'instance', 'settings'],
+  runner_price: ['kind', 'provider', 'size', 'region?'],
 } as const;
 
 // Compile-time checks: the lists above name exactly the members of the SDK and payload types.
@@ -132,6 +148,12 @@ assertExact<Exact<FieldKey<PluginWebhookInput>, typeof PLUGIN_SDK_INPUT_FIELDS.w
 assertExact<Exact<FieldKey<PluginCommandInput>, typeof PLUGIN_SDK_INPUT_FIELDS.command[number]>>();
 assertExact<Exact<FieldKey<PluginInvokeInput>, typeof PLUGIN_SDK_INPUT_FIELDS.invoke[number]>>();
 assertExact<Exact<FieldKey<PluginSettingOptionsInput>, typeof PLUGIN_SDK_INPUT_FIELDS.setting_options[number]>>();
+assertExact<Exact<FieldKey<PluginConnectionCheckInput>, typeof PLUGIN_SDK_INPUT_FIELDS.connection_check[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerProvisionInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_provision[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerStatusInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_status[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerDestroyInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_destroy[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerListInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_list[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerPriceInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_price[number]>>();
 assertExact<Exact<keyof RepositoryEvent, keyof typeof PLUGIN_EVENT_ENVELOPE_FIELDS>>();
 assertExact<Exact<FieldKey<ReviewScoredEventPayload>, PayloadKeys<'pull_request.review_scored'>>>();
 assertExact<Exact<FieldKey<UltrafixStartedEventPayload>, PayloadKeys<'pull_request.ultrafix_started'>>>();
@@ -147,6 +169,10 @@ assertExact<Exact<FieldKey<PlanStartRefusedEventPayload>, PayloadKeys<'plan.star
 assertExact<Exact<FieldKey<PlanGenerationStartedEventPayload>, PayloadKeys<'plan.generation_started'>>>();
 assertExact<Exact<FieldKey<PlanGeneratedEventPayload>, PayloadKeys<'plan.generated'>>>();
 assertExact<Exact<FieldKey<PlanGenerationFailedEventPayload>, PayloadKeys<'plan.generation_failed'>>>();
+assertExact<Exact<FieldKey<RunnerConnectionEventPayload>, PayloadKeys<'runner.connected'>>>();
+assertExact<Exact<FieldKey<RunnerConnectionEventPayload>, PayloadKeys<'runner.disconnected'>>>();
+assertExact<Exact<FieldKey<RunnerAtLimitEventPayload>, PayloadKeys<'runner.at_limit'>>>();
+assertExact<Exact<FieldKey<RunnerProvisionFailedEventPayload>, PayloadKeys<'runner.provision_failed'>>>();
 assertExact<Exact<FieldKey<TaskEventPayload>, PayloadKeys<'task.queued'>>>();
 assertExact<Exact<FieldKey<TaskTerminalEventPayload>, PayloadKeys<'task.completed'>>>();
 
@@ -159,6 +185,8 @@ export interface PluginManifestContractField {
    * as in `items.maxLength`. Where variants of a union disagree, the loosest limit any of them allows.
    */
   bounds?: Record<string, number>;
+  /** Full input schema when a field needs compatibility checks beyond the summary above. */
+  schema?: JsonSchema;
 }
 export interface PluginContract {
   manifestVersion: number;
@@ -354,13 +382,46 @@ function recordedLimits(bounds: Record<string, number> = {}): Limits {
   return limits;
 }
 
+const RUNNER_MACHINE_SIZE = 'contributes.runnerProviders[].machine.size';
+
+// The old snapshot summarized this as a required string, omitting its pattern.
+// Pin the historical schema separately from the live schema to prove the old
+// scalar branch is unchanged. The only approved addition is this bounded list.
+const LEGACY_MACHINE_SIZE = { type: 'string', required: true };
+const LEGACY_MACHINE_SIZE_KEY = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,47}$' };
+const MACHINE_SIZE_WITH_LIST: PluginManifestContractField = {
+  type: 'string | string[]', required: true, bounds: { minItems: 1, maxItems: 4 },
+  schema: {
+    anyOf: [LEGACY_MACHINE_SIZE_KEY, { type: 'array', minItems: 1, maxItems: 4, items: LEGACY_MACHINE_SIZE_KEY }],
+  },
+};
+
+/** Compare JSON data independently of object key order, without discarding any schema keyword. */
+function canonicalJson(input: unknown): string | undefined {
+  return JSON.stringify(input, (_key, value: unknown) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, (value as Record<string, unknown>)[key]]))
+      : value);
+}
+
+function matchesMachineSizeListAddition(path: string, previous: PluginManifestContractField, current: PluginManifestContractField): boolean {
+  return path === RUNNER_MACHINE_SIZE &&
+    canonicalJson(previous) === canonicalJson(LEGACY_MACHINE_SIZE) &&
+    canonicalJson(current) === canonicalJson(MACHINE_SIZE_WITH_LIST);
+}
+
 /** The current plugin interface; `manifestSchema` is the manifest's JSON Schema (`pluginManifestJsonSchema()`). */
 export function buildPluginContract(manifestSchema: JsonSchema = pluginManifestJsonSchema()): PluginContract {
   const manifest: Record<string, PluginManifestContractField> = {};
   for (const { path, node, required } of walkPluginManifestSchema(manifestSchema)) {
     const values = enumOf(node);
     const bounds = boundsOf(node);
-    manifest[path] = { type: jsonSchemaTypeName(node), required, ...(values ? { enum: [...values] } : {}), ...(bounds ? { bounds } : {}) };
+    manifest[path] = {
+      type: jsonSchemaTypeName(node), required,
+      ...(values ? { enum: [...values] } : {}), ...(bounds ? { bounds } : {}),
+      // This union's scalar regex and list item restrictions are not in the flattened summary.
+      ...(path === RUNNER_MACHINE_SIZE ? { schema: structuredClone(node) } : {}),
+    };
   }
   const payloads = Object.fromEntries(Object.entries(PLUGIN_EVENT_PAYLOAD_FIELDS).map(([name, fields]) => [name, { ...fields }]));
   return {
@@ -503,6 +564,11 @@ function compareManifest(previous: PluginContract, current: PluginContract, supp
   for (const [path, field] of Object.entries(previous.manifest)) {
     const now = current.manifest[path];
     if (!now) { result.breaking.push(`manifest: field ${path} was removed ${bump}`); continue; }
+    if (matchesMachineSizeListAddition(path, field, now)) {
+      result.additions.push(`manifest: field ${path} now also accepts string[]`);
+      continue;
+    }
+    const before = result.breaking.length;
     if (now.type !== field.type) result.breaking.push(`manifest: field ${path} changed type from ${field.type} to ${now.type} ${bump}`);
     if (now.required && !field.required) result.breaking.push(`manifest: field ${path} became required ${bump}`);
     // An unrestricted field (or list item) that gains an enum rejects every value outside it; dropping an enum is compatible.
@@ -510,6 +576,12 @@ function compareManifest(previous: PluginContract, current: PluginContract, supp
     for (const value of field.enum ?? []) if (now.enum && !now.enum.includes(value)) result.breaking.push(`manifest: field ${path} no longer accepts ${JSON.stringify(value)} ${bump}`);
     for (const value of now.enum ?? []) if (field.enum && !field.enum.includes(value)) result.additions.push(`manifest: field ${path} accepts ${JSON.stringify(value)}`);
     compareLimits(path, field, now, bump, result);
+    // Once recorded, fail closed on any other change to this full schema that
+    // the flattened checks did not diagnose, including patterns and item enums.
+    if (path === RUNNER_MACHINE_SIZE && result.breaking.length === before &&
+        canonicalJson(field.schema) !== canonicalJson(now.schema)) {
+      result.breaking.push(`manifest: field ${path} changed its input schema ${bump}`);
+    }
   }
   for (const [path, field] of Object.entries(current.manifest)) {
     if (previous.manifest[path]) continue;

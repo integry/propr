@@ -16,6 +16,7 @@ import {
   type NotificationUpdatePayload as RecipientListNotificationUpdatePayload,
   type UsageUpdatePayload as ScopedUsageUpdatePayload,
 } from './activityEvents.js';
+import type { RunnerUpdatePayload } from './runnerStatus.js';
 /**
  * Event names for real-time updates via WebSocket
  * These events are published to Redis and broadcast to WebSocket clients
@@ -75,7 +76,9 @@ export const REDIS_CHANNELS = {
   /** Channel for notification create/read/dismiss changes */
   NOTIFICATIONS: 'propr:events:notifications',
   /** Channel for agent usage change triggers */
-  USAGE: 'propr:events:usage'
+  USAGE: 'propr:events:usage',
+  /** Channel for runner state, counts and load (relayed only to clients that may see instance settings) */
+  RUNNERS: 'propr:events:runners'
 } as const;
 
 /** Event payload for task updates */
@@ -441,6 +444,7 @@ export type EventPayload =
   | NotificationUpdatePayload
   | UsageUpdatePayload
   | GoalUpdatePayload
+  | RunnerUpdatePayload
   | ScopedActivityUpdatePayload
   | RecipientListNotificationUpdatePayload
   | ScopedUsageUpdatePayload;

@@ -15,6 +15,10 @@ import {
 } from '../../config/modelDefinitions';
 
 export type AgentFormData = Omit<AgentConfig, 'id'> & { id?: string };
+
+/** The runner ids of an agent's `runtime` (one id, a comma-separated list or an array), in order of preference. */
+export const agentRuntimeIds = (runtime: AgentConfig['runtime']): string[] =>
+  (Array.isArray(runtime) ? runtime : (runtime ?? '').split(',')).map(id => id.trim().toLowerCase()).filter(Boolean);
 export type CredentialSetup = 'login' | 'paste' | 'existing' | 'custom';
 
 /** A custom remote path names a directory visible to the worker, not a local browser path. */

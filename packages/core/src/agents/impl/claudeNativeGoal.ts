@@ -1,3 +1,4 @@
+import type { AdmissionRunnerRef } from '../agentRunAdmission.js';
 import { assertNativeLogAdmission, prepareProviderCapture, attachProviderCapture, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 /* eslint-disable max-lines -- the live Claude goal session, its transcript goal state, and the protocol loop share one boundary */
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
@@ -730,6 +731,8 @@ async function detectContainer(
 export interface ClaudeNativeGoalLaunch {
     /** Direct agent alias charged by physical admission. */
     agentAlias: string;
+    /** The runner admission charges the session to (resolved by `assertNativeGoalRuntime`). */
+    admissionRunner?: AdmissionRunnerRef;
     diagnostics?: DiagnosticAgent;
     /** Receives the question launch bound to this attempt's deadline, when the session has the tool. */
     buildDockerArgs(operatorQuestions?: OperatorQuestionLaunch): Promise<string[]>;
@@ -776,7 +779,7 @@ export async function executeClaudeNativeGoal(
         const spawned = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
         attachProviderCapture(spawned, capture);
         return spawned;
-    }, { agentAlias: launch.agentAlias });
+    }, { agentAlias: launch.agentAlias, runner: launch.admissionRunner });
     const abort = (): void => { child.kill('SIGTERM'); };
     ownership?.signal.addEventListener('abort', abort, { once: true });
     const stream = new ClaudeGoalStream(child, options.taskId, records => control.appendOutput(records));

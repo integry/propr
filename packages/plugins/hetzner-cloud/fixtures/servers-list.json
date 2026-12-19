@@ -1,0 +1,17 @@
+{
+  "servers": [
+    {
+      "id": 42, "name": "propr-prv-00000000-0000-4000-8000-000000000001", "status": "running",
+      "labels": { "propr-instance": "test-instance", "propr-provisioning-id": "prv-00000000-0000-4000-8000-000000000001", "propr-runner": "cloud", "propr-plugin": "hetzner-cloud" }
+    },
+    {
+      "id": 43, "name": "propr-prv-00000000-0000-4000-8000-000000000002", "status": "off",
+      "labels": { "propr-instance": "test-instance", "propr-provisioning-id": "prv-00000000-0000-4000-8000-000000000002", "propr-runner": "cloud", "propr-plugin": "hetzner-cloud" }
+    },
+    {
+      "id": 99, "name": "someone-elses", "status": "running",
+      "labels": { "propr-instance": "another-instance", "propr-plugin": "hetzner-cloud" }
+    }
+  ],
+  "meta": { "pagination": { "page": 1, "per_page": 50, "previous_page": null, "next_page": null, "last_page": 1, "total_entries": 3 } }
+}
