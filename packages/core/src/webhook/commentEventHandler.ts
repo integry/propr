@@ -803,19 +803,19 @@ function acceptedCommentDisposition(commentId: number, seatConsumed: boolean): D
     };
 }
 
-function prepareCiFollowupComment(
-    comment: PRComment,
-    commentAuthor: string,
-    configuredBotUsernames: Set<string>,
-): { comment: PRComment; isSystemCiFollowupComment: boolean } {
-    const isSystemCiFollowupComment = configuredBotUsernames.has(commentAuthor)
-        && isCiFailureFollowupComment(comment.body);
-    return {
-        isSystemCiFollowupComment,
-        comment: isSystemCiFollowupComment
-            ? { ...comment, ciRequestOrigin: undefined, body: stripCiFailureFollowupMarker(comment.body) }
-            : { ...comment, ciRequestOrigin: undefined },
-    };
+function prepareCiFollowupComment(comment: PRComment, eventType: CommentEventType, configuredBotUsernames: Set<string>) {
+    const app = configuredBotUsernames.has(comment.user.login);
+    const isSystemCiFollowupComment = app && isCiFailureFollowupComment(comment.body);
+    const automatic = eventType === 'issue_comment' && isAutomaticCiRequest(comment.user, comment.body, app);
+    return { isSystemCiFollowupComment, comment: {
+        ...comment,
+        ciRequestOrigin: automatic ? 'automatic' as const : undefined,
+        body: isSystemCiFollowupComment ? stripCiFailureFollowupMarker(comment.body) : comment.body,
+    } };
+}
+
+async function automaticCiWithdrawn(comment: PRComment, labels: Label[]): Promise<boolean> {
+    return comment.ciRequestOrigin === 'automatic' && !await hasAutoCiPrLabel(labels);
 }
 
 function shouldFilterSystemComment(shouldFilter: boolean, isSystemUltrafixComment: boolean, isSystemCiFollowupComment: boolean): boolean {
@@ -1213,13 +1213,9 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     // The marker authenticates the otherwise-filtered ProPR bot comment at the
     // intake boundary. It is control metadata and must never reach the agent.
     const { comment, isSystemCiFollowupComment } = prepareCiFollowupComment(
-        rawComment,
-        commentAuthor,
-        configuredBotUsernames,
+        rawComment, eventType, configuredBotUsernames,
     );
 
-    const automaticCi = eventType === 'issue_comment' && isAutomaticCiRequest(rawComment.user, rawComment.body, configuredBotUsernames.has(commentAuthor));
-    if (automaticCi) comment.ciRequestOrigin = 'automatic';
     const authorType = comment.user.type ?? null;
     const filterResult = filterCommentByAuthor(commentAuthor, authorType, correlationId);
     if (shouldFilterSystemComment(filterResult.shouldFilter, isSystemUltrafixComment, isSystemCiFollowupComment)) {
@@ -1260,18 +1256,16 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         correlatedLogger.debug({ repository: repoFullName, pullRequestNumber: prNumber, commentId: comment.id }, 'Ignoring PR comment for a verified foreign origin');
         return true;
     };
-    // A bot report is never an explicit user command, even when its evidence contains a trigger.
-    const ciPr = automaticCi ? await getLivePRBranchAndLabels({ owner, repo, prNumber }) : undefined;
-    if (ciPr && !await hasAutoCiPrLabel(ciPr.prLabels)) return { status: 'ignored', reason: 'missing_ci_pr_label' };
-    const command = !ciPr && await processPrCommand({
+    const command = await processPrCommand({
         parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId,
         correlatedLogger, configuredBotUsernames, gateCheck, isForeignOrigin,
     }, skipIfPaused);
     if (command) return command;
 
     // Reuse the live branch and labels for intake and the queue payload.
-    const prData = ciPr ?? await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
+    const prData = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
     const { prLabels } = prData;
+    if (await automaticCiWithdrawn(comment, prLabels)) return { status: 'ignored', reason: 'missing_ci_pr_label' };
     const hasProcessingLabel = await prHasProcessingLabel(prLabels);
 
     // Check trigger: PR must have a processing label OR comment must contain trigger keyword
@@ -1290,10 +1284,6 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const refusal = await checkFollowupAssignmentGate(gateCheck);
     if (refusal) return refusal;
 
-    if (hasProcessingLabel) {
-        correlatedLogger.debug({ pullRequestNumber: prNumber, commentId: comment.id, prLabels: prLabels.map(l => l.name) }, 'PR has processing label, processing comment');
-    }
-
     const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
     const alreadyQueued = await redisClient.get(commentTrackingKey);
     if (alreadyQueued) {
@@ -1308,7 +1298,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
     }
 
-    await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, prefetchedPRData: ciPr, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
+    await enqueueNewCommentJob(comment, commentAuthor, { eventType, prNumber, owner, repo }, { payload, redisClient, prefetchedPRData: prData, PR_FOLLOWUP_TRIGGER_KEYWORDS: config.PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN, correlationId });
     return acceptedCommentDisposition(comment.id, commentSeatConsumed(commentAuthor, authorType, configuredBotUsernames));
 }
 

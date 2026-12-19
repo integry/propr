@@ -1,5 +1,5 @@
 import type { Redis } from 'ioredis';
-import { logger } from '@propr/core';
+import { checkCommentIgnore, checkCommentTrigger, filterCommentByAuthor, logger } from '@propr/core';
 import { createFollowupGateEvaluator, getSystemBotUsernames, isSystemFollowupComment, refuseGatedComment, rememberRefusedComment, type FollowupGateEvaluator } from '@propr/core';
 
 /** The follow-up assignment gate as polling intake applies it, with the refused comments it remembers. */
@@ -14,6 +14,13 @@ interface GatedComment {
     id: number;
     body: string | null;
     user: { id: number; login: string };
+}
+
+export function polledProseIsTriggered(comment: GatedComment, hasProcessingLabel: boolean, policy: { correlationId: string; ignoreKeywords: string[]; triggerKeywords: string[] }): boolean {
+    const { correlationId, ignoreKeywords, triggerKeywords } = policy;
+    if (filterCommentByAuthor(comment.user.login, correlationId).shouldFilter) return false;
+    if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) return false;
+    return hasProcessingLabel || checkCommentTrigger(comment.body ?? '', correlationId, triggerKeywords).isTriggered;
 }
 
 /**
