@@ -1,7 +1,7 @@
 import { antigravitySupportedModel } from './antigravityCompatibility.js';
 import type { SyntheticAgentConfig } from './syntheticAgents.js';
 
-export const DOT_AUTOMATION_REFUSAL = 'Dot cannot enforce ProPR Automation tool permissions. Choose a managed coding agent or a routing pool without Dot.';
+export const DOT_AUTOMATION_REFUSAL = 'Dot uses the tools available in its connected host. ProPR Automations, including Dry Run, currently require a managed runtime. Choose a managed coding agent or a routing pool without Dot.';
 export const DOT_PLAYGROUND_REFUSAL = 'Dot needs an assigned repository and cannot run in Playground. Choose another model or use a ProPR task.';
 
 interface DirectAgentReference {
