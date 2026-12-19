@@ -453,3 +453,22 @@ describe('request receipts in filterUnprocessedComments', () => {
         assert.deepEqual(remaining([bot(`Returned comment ID: ${REQUEST_ID}\n\n<!-- propr:work-evidence phase=failed trigger-comment-ids=${REQUEST_ID} -->`)]), [REQUEST_ID]);
     });
 });
+
+test('worker pickup: withdrawn bot work makes no writes; a shared batch runs only the separate human request', async () => {
+    const ciId = REQUEST_ID + 100;
+    const full = core.buildCiFailureFollowupComment({ owner: 'acme', repo: 'web', prNumber: 42, evidence: { kind: 'status', state: 'failure', sha: 'a'.repeat(40), source: 'status:lint', name: 'lint', url: '', fallbackExcerpt: 'UNIQUE_WITHDRAWN_CI' } }, undefined);
+    const ci = { id: ciId, body: core.stripCiFailureFollowupMarker(full), author: BOT, type: 'issue' };
+    addComment(ciId, BOT, full);
+    const only = originalJob();
+    only.id = 'only-withdrawn-ci';
+    only.data.comments = [ci];
+    assert.deepEqual(await run(only), { status: 'skipped', reason: 'missing_required_label', pullRequestNumber: 42 });
+    assert.equal(github.writes.length, 0); assert.equal(agentRuns.length, 0);
+    const mixed = originalJob();
+    mixed.data.comments = [ci, request];
+    agentOutcomes = ['succeed'];
+    assert.equal((await run(mixed)).status, 'complete'); assert.equal(agentRuns.length, 1);
+    assert.ok(agentRuns[0].prompt.includes(request.body));
+    assert.ok(!agentRuns[0].prompt.includes('UNIQUE_WITHDRAWN_CI'));
+    assert.ok(github.writes.every(w => !w.body.includes(ciId + '✓')));
+});

@@ -1,5 +1,5 @@
 import type { Redis } from 'ioredis';
-import { logger } from '@propr/core';
+import { checkCommentIgnore, checkCommentTrigger, filterCommentByAuthor, logger } from '@propr/core';
 import { createFollowupGateEvaluator, getSystemBotUsernames, isSystemFollowupComment, refuseGatedComment, rememberRefusedComment, type FollowupGateEvaluator } from '@propr/core';
 
 /** The follow-up assignment gate as polling intake applies it, with the refused comments it remembers. */
@@ -14,6 +14,31 @@ interface GatedComment {
     id: number;
     body: string | null;
     user: { id: number; login: string };
+}
+
+export function polledProseIsTriggered(comment: GatedComment, hasProcessingLabel: boolean, policy: { correlationId: string; ignoreKeywords: string[]; triggerKeywords: string[] }): boolean {
+    const { correlationId, ignoreKeywords, triggerKeywords } = policy;
+    if (filterCommentByAuthor(comment.user.login, correlationId).shouldFilter) return false;
+    if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) return false;
+    return hasProcessingLabel || checkCommentTrigger(comment.body ?? '', correlationId, triggerKeywords).isTriggered;
+}
+
+/**
+ * Check CI ownership once per PR poll. No extra GitHub call: the poll already
+ * loaded the labels. Authorisation for ordinary commands and the author
+ * whitelist remain separate, including for GitHub Actions.
+ */
+export function createPollingCiFilter(labels: { name: string }[], botLogin: string) {
+    let owned: Promise<boolean> | undefined;
+    return async (comment: GatedComment & { pull_request_review_id?: number }) => {
+        if (comment.pull_request_review_id || !comment.body?.includes('<!-- propr')) return;
+        const { login } = comment.user;
+        const app = login === botLogin || login === 'propr-dev[bot]';
+        if (!app && login !== 'github-actions[bot]') return;
+        const ci = await import('@propr/core');
+        if (!ci.isAutomaticCiRequest(comment.user, comment.body, app)) return;
+        return await (owned ??= ci.hasAutoCiPrLabel(labels)) ? ci : 'withdrawn' as const;
+    };
 }
 
 /**

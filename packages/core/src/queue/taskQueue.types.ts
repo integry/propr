@@ -257,6 +257,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 }
 
 export interface UnprocessedComment {
+    /** Trusted per-comment provenance. Explicit API submissions can quote or reproduce a CI report. */
+    ciRequestOrigin?: 'automatic' | 'explicit_api';
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */
     agentAdmissionParentProof?: string;
     /** Verified parent hint; the selected comment body is validated again before admission. */
