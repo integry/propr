@@ -33,6 +33,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Closed-PR cleanup tests need a Git that reports its ref backend.
+      # Fail in seconds, not after the multi-hour suite.
+      - name: Require runner Git with ref-format support
+        run: ./scripts/ci-git-preflight.sh
+
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:

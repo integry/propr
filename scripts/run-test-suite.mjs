@@ -42,9 +42,11 @@ const SLOWEST_RUNS_REPORTED = 15;
 export const TIMEOUT_MARGIN_RATIO = 0.6;
 // Each native Jest/Vitest workspace runs as this many `--shard` parts. As one
 // unit, propr-ui alone took 88s on a hosted runner and more than the per-unit
-// timeout on a worker limited to two CPUs. Parts keep every unit well inside
-// the timeout and let consecutive parts land in different CI shards.
-export const NATIVE_WORKSPACE_PARTS = 4;
+// timeout on a worker limited to two CPUs. Four parts still timed out on the
+// nightly runner (a part was printing passing tests at 180s), so use eight.
+// Parts keep every unit well inside the timeout and let consecutive parts
+// land in different CI shards.
+export const NATIVE_WORKSPACE_PARTS = 8;
 
 export function usesNativeWorkspaceTestRunner(workspacePackage) {
     const testScript = workspacePackage.scripts?.test;
