@@ -2,6 +2,7 @@ import { DOT_MODEL_ID, type AgentType } from '@propr/shared';
 import type { DotSubagentDefaults } from '../../api/proprTypes';
 import { DotPrimaryModelSummary } from './DotPrimaryModelSummary';
 import { DotSetupGuide } from './DotSetupGuide';
+import { DotStatusRefresh } from './DotStatusRefresh';
 import { DotSubagentFields } from './DotSubagentFields';
 import type { AgentHealthState } from './useAgentHealth';
 
@@ -21,7 +22,10 @@ export function DotConfigFields({ type, alias, customLabels, defaults, modelErro
     <section aria-label="Dot settings" className="min-w-0 space-y-3">
       <DotPrimaryModelSummary alias={alias} customTrigger={customLabels?.[DOT_MODEL_ID]} onChange={onTriggerChange} />
       <DotSubagentFields value={defaults} error={modelError} onChange={onDefaultsChange} />
-      <DotSetupGuide health={health} onRecheck={onRecheck} />
+      <div className="space-y-1">
+        <DotSetupGuide health={health} />
+        <DotStatusRefresh checking={health?.status === 'checking'} onRefresh={onRecheck} />
+      </div>
     </section>
   );
 }
