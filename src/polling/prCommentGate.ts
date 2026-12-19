@@ -17,6 +17,24 @@ interface GatedComment {
 }
 
 /**
+ * Check CI ownership once per PR poll. No extra GitHub call: the poll already
+ * loaded the labels. Authorisation for ordinary commands and the author
+ * whitelist remain separate, including for GitHub Actions.
+ */
+export function createPollingCiFilter(labels: { name: string }[], botLogin: string) {
+    let owned: Promise<boolean> | undefined;
+    return async (comment: GatedComment & { pull_request_review_id?: number }) => {
+        if (comment.pull_request_review_id || !comment.body?.includes('<!-- propr')) return;
+        const { login } = comment.user;
+        const app = login === botLogin || login === 'propr-dev[bot]';
+        if (!app && login !== 'github-actions[bot]') return;
+        const ci = await import('@propr/core');
+        if (!ci.isAutomaticCiRequest(comment.user, comment.body, app)) return;
+        return await (owned ??= ci.hasAutoCiPrLabel(labels)) ? ci : 'withdrawn' as const;
+    };
+}
+
+/**
  * The follow-up assignment gate for one pull request, shared by every comment
  * on it: the setting and the live assignees are read at most once per poll,
  * and each refused author is reported once. A comment refused because its

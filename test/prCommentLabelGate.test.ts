@@ -41,3 +41,42 @@ test('explicit commands run on an unlabelled pull request, such as a running goa
 test('a trigger keyword runs on an unlabelled pull request, as intake accepted it', async () => {
     assert.equal(await allowed([], { commandMode: 'default' }, '@propr please fix the typo'), true);
 });
+
+test('a delayed mixed batch drops only automatic CI fixes when ownership changed', async () => {
+    const { eligibleCiComments, omitWithdrawnCiReports } = await import('../src/jobs/prCommentLabelGate.js');
+    const { buildCiFailureFollowupMarker, buildCiFailureFollowupComment } = await import('@propr/core');
+    const { db } = await import('@propr/core');
+    await setPersistedConfig(db, 'pr_label', 'tracked');
+    const bot = 'propr-dev[bot]';
+    const marker = buildCiFailureFollowupMarker('a'.repeat(64));
+    const report = buildCiFailureFollowupComment({ owner: 'o', repo: 'r', prNumber: 1, evidence: {
+        kind: 'status', state: 'failure', name: 'lint', sha: 'a'.repeat(40), source: 'status:lint', url: '',
+    } }, undefined);
+    const actions = { id: 41898282, login: 'github-actions[bot]', type: 'Bot' };
+    const build = '<!-- propr-build-check-results -->\n### Checks Failed\nValidation failed during unit tests';
+    const entries = [
+        { ...comment('old sanitized CI report'), id: 11, author: bot },
+        { ...comment('queued automatic report'), id: 12, author: bot, ciRequestOrigin: 'automatic' as const },
+        { ...comment('/fix'), id: 13 },
+        { ...comment('marked but not from app'), id: 14 },
+        { ...comment('workflow failure'), id: 15, author: actions.login },
+        { ...comment('workflow success'), id: 16, author: actions.login },
+        { ...comment('/fix'), id: 17, author: bot },
+        { ...comment('please improve docs'), id: 18, author: bot },
+        { ...comment(report), id: 19, author: bot, ciRequestOrigin: 'explicit_api' as const },
+    ];
+    const live = [
+        { id: 11, body: report, user: { login: bot } }, { id: 12, body: 'edited', user: { login: bot } },
+        { id: 13, body: '/fix', user: { login: 'integry' } }, { id: 14, body: marker, user: { login: 'integry' } },
+        { id: 18, body: `Please update the docs, using this report as an example:\n${report}`, user: { login: bot } },
+        { id: 19, body: report, user: { login: bot } },
+        { id: 17, body: `/fix\nQuoted receipt: ${marker}`, user: { login: bot } },
+        { id: 15, body: build, user: actions }, { id: 16, body: '<!-- propr-build-check-results -->\n### Checks Passed', user: actions },
+    ];
+    assert.deepEqual((await eligibleCiComments(entries, [{ name: 'tracked' }], live, bot)).eligible, entries);
+    for (const labels of [[], ['AI', 'propr', 'llm-dot']]) {
+        const allowed = await eligibleCiComments(entries, labels.map(name => ({ name })), live, bot);
+        assert.deepEqual(allowed.eligible.map(c => c.id), [13, 14, 16, 17, 18, 19]);
+        assert.deepEqual(omitWithdrawnCiReports(live, allowed.withdrawnIds).map(c => c.id).sort(), [13, 14, 16, 17, 18, 19]);
+    }
+});

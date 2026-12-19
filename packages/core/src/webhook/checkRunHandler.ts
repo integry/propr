@@ -350,13 +350,7 @@ async function unlessNonBlocking(failure: CiFailureEvidence | null, owner: strin
 /** Reports failures on a PR whose current head they belong to; a failed report is only logged. */
 async function followUpOnFailures(ctx: PRContext, failures: CiFailureEvidence[], correlationId: string): Promise<void> {
     const { owner, repoName, prNumber, log } = ctx;
-    const { sha } = failures[0];
     try {
-        const currentPrHead = await getCurrentPRHead(owner, repoName, prNumber);
-        if (currentPrHead !== sha) {
-            log.debug({ owner, repoName, prNumber, failedCiSha: sha, currentPrHead }, 'Failed CI SHA does not match current PR head, skipping follow-up');
-            return;
-        }
         await postCiFailureFollowups({ owner, repo: repoName, prNumber }, failures, correlationId);
     } catch (error) {
         log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Failed to post automatic failed-CI follow-up');

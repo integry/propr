@@ -8,7 +8,7 @@ import {
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
-import { createPollingGate } from './prCommentGate.js';
+import { createPollingGate, createPollingCiFilter } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
 import { commentPollPolicy, pollRepositoryCommentChanges, type CommentPollPR } from './repositoryCommentPolling.js';
@@ -28,7 +28,7 @@ interface PullRequest extends CommentPollPR {
 interface PRComment {
     id: number;
     body: string | null;
-    user: { id: number; login: string };
+    user: { id: number; login: string; type?: string };
     created_at: string;
     pull_request_review_id?: number;
     path?: string;
@@ -289,8 +289,11 @@ async function collectUnprocessedComments(
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
 
     const { ignoreKeywords } = config;
+    const checkCi = createPollingCiFilter(pr.labels, botUsername);
     for (const comment of commentsByTime) {
-        if (await interceptPolledCommand(comment, { pr, commentsByTime, commentContext, config, onDeferred })) continue;
+        const ci = await checkCi(comment);
+        if (ci === 'withdrawn') continue;
+        if (!ci && await interceptPolledCommand(comment, { pr, commentsByTime, commentContext, config, onDeferred })) continue;
         const commentAuthor = comment.user.login;
         const filterResult = filterCommentByAuthor(commentAuthor, correlationId);
         if (filterResult.shouldFilter) continue;
@@ -338,7 +341,8 @@ async function collectUnprocessedComments(
 
         unprocessedComments.push({
             id: comment.id,
-            body: enhancedCommentBody,
+            body: ci ? ci.stripCiFailureFollowupMarker(enhancedCommentBody) : enhancedCommentBody,
+            ...(ci ? { ciRequestOrigin: 'automatic' as const } : {}),
             ...commentAdmissionProof(comment, commentContext, pr.number),
             author: commentAuthor,
             type: commentType,
