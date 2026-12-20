@@ -79,6 +79,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as completed when the plan lands. Labels and comments on it start no
   task. (#4073)
 
+- **Gemini Helium (Antigravity)**: Google's successor to Gemini 4 Hydrogen,
+  released 2026-12-18, is in the Antigravity catalog as
+  `antigravity-gemini-helium` (label `llm-antigravity-helium`, alias `helium`,
+  1M context) and runs as `--model gemini-helium`. Antigravity CLI 1.6.1 lists
+  it for `agy login` accounts on Google AI Pro; the CLI gets it from the
+  signed-in account's model list rather than its built-in model IDs. It
+  offers low, medium and high effort and is priced at $1.50/M input and
+  $7.50/M output, like Hydrogen. It needs Antigravity CLI 1.6.1 and supersedes
+  no model: Gemini 4 Hydrogen stays the Antigravity default. (#4374)
+
 ### Changed
 
 - **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm

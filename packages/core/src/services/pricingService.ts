@@ -55,7 +55,8 @@ const perMillion = (price: number): number => price / 1_000_000;
  * OpenAI: https://developers.openai.com/api/docs/models/compare
  * Google: https://openrouter.ai/google/gemini-4-hydrogen,
  *         https://openrouter.ai/google/gemini-4-neon,
- *         https://openrouter.ai/google/gemini-4-carbon
+ *         https://openrouter.ai/google/gemini-4-carbon,
+ *         https://openrouter.ai/google/gemini-helium
  */
 const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
     // Fable 5.2 cached reads cost 2.5% of input, like Fable 5.1.
@@ -229,6 +230,13 @@ const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
     'google/gemini-4-carbon': {
         prompt: perMillion(2), completion: perMillion(10),
         cacheRead: perMillion(0.1)
+    },
+    // Gemini Helium, OpenRouter `google/gemini-helium` checked 2026-12-20:
+    // $1.50/M input, $7.50/M output, cached reads $0.075/M (5% of input), the
+    // same as Hydrogen. Cache writes are billed as input (Gemini caches implicitly).
+    'google/gemini-helium': {
+        prompt: perMillion(1.5), completion: perMillion(7.5),
+        cacheRead: perMillion(0.075)
     }
 };
 

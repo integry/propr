@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.js';
-import { antigravityModelIdsMatch, toAntigravityCliModelId } from '../packages/core/src/agents/impl/antigravityModelIds.js';
+import { antigravityCliModelArgs, antigravityModelIdsMatch, toAntigravityCliModelId } from '../packages/core/src/agents/impl/antigravityModelIds.js';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
@@ -226,6 +226,23 @@ describe('toAntigravityCliModelId', () => {
         assert.ok(!antigravityModelIdsMatch('gemini-4-carbon-high', 'Gemini 4 Argon (High)'));
         assert.equal(toAntigravityCliModelId('antigravity-gemini-4-carbon', 'xhigh'), 'gemini-4-carbon-high');
         assert.equal(toAntigravityCliModelId('antigravity-gemini-4-carbon', 'auto'), 'gemini-4-carbon-medium');
+    });
+
+    test('maps Gemini Helium to its Google model ID and caps XHigh at High', () => {
+        assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-helium', 'high'), ['--model', 'gemini-helium']);
+        assert.deepEqual(antigravityCliModelArgs('antigravity:antigravity-gemini-helium'), ['--model', 'gemini-helium']);
+        for (const effort of ['low', 'medium', 'high'] as const) {
+            const expected = `gemini-helium-${effort}`;
+            assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', effort), expected);
+            assert.equal(toAntigravityCliModelId(`antigravity:antigravity-gemini-helium`, effort), expected);
+            assert.ok(antigravityModelIdsMatch(expected, expected));
+        }
+        // agy 1.6.1 /model on Google AI Pro shows the display name "Gemini Helium".
+        assert.ok(antigravityModelIdsMatch('antigravity-gemini-helium', 'gemini-helium'));
+        assert.ok(antigravityModelIdsMatch('gemini-helium-high', 'Gemini Helium (High)'));
+        assert.ok(!antigravityModelIdsMatch('antigravity-gemini-helium', 'Gemini 4 Hydrogen (High)'));
+        assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', 'xhigh'), 'gemini-helium-high');
+        assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', 'auto'), 'gemini-helium-medium');
     });
 
     test('selects the closest supported effort going down for GPT-OSS', () => {

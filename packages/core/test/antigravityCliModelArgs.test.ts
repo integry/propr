@@ -29,8 +29,10 @@ test('pinned Antigravity catalog contains 58 distinct built-in model IDs', () =>
 
 // Catalog models whose CLI ID the pinned binary does not list. The CLI has a
 // GPT-OSS 120B model (MODEL_OPENAI_GPT_OSS_120B_MEDIUM) but no built-in ID for
-// it, so only a signed-in `agy models` can confirm `gpt-oss-120b`.
-const NOT_IN_BUILT_IN_CATALOG = new Set(['gpt-oss-120b']);
+// it, so only a signed-in `agy models` can confirm `gpt-oss-120b`. Gemini
+// Helium comes from the signed-in account's model list: agy 1.6.1 on Google AI
+// Pro lists it in /model, but the binary has no built-in gemini-helium ID.
+const NOT_IN_BUILT_IN_CATALOG = new Set(['gpt-oss-120b', 'gemini-helium']);
 const helpFlags = new Set([...help.matchAll(/^\s+(--[a-z-]+)\s/gm)].map(match => match[1]));
 const effortLine = help.split('\n').find(line => /^\s+--effort\s/.test(line));
 const cliEfforts = new Set(effortLine?.match(/\(([a-z|]+)\)/)?.[1].split('|') ?? []);

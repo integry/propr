@@ -52,6 +52,7 @@ test('Antigravity reasoning validation respects each model effort range', async 
     ['antigravity-gemini-4-hydrogen', 'xhigh'],
     ['antigravity-gemini-4-neon', 'xhigh'],
     ['antigravity-gemini-4-carbon', 'high'],
+    ['antigravity-gemini-helium', 'high'],
     ['antigravity-gpt-oss-120b', 'medium'],
   ] as const) {
     assert.equal(validateAgentsConfig([createAgentConfig({ modelReasoningLevels: { [model]: level } })]), null);
