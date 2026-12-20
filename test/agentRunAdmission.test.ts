@@ -9,9 +9,10 @@ import { mkdtemp, mkdir, readFile, readdir, writeFile, rename, chmod, rm } from 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Redis } from 'ioredis';
-import { agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey, prepareAdmittedAgent, resolveAgentRunAdmission, type AdmissionDocker } from '../packages/core/src/agents/agentRunAdmission.js';
+import { agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnersKey, prepareAdmittedAgent, resolveAgentRunAdmission, type AdmissionDocker, type AdmissionRunnerHooks } from '../packages/core/src/agents/agentRunAdmission.js';
 
 const binary = process.env.PROPR_TEST_REDIS_SERVER || 'redis-server';
 const available = spawnSync(binary, ['--version']).status === 0;
@@ -616,10 +617,139 @@ function remoteRunner(identity = 'remote-account') {
     return { hooks, alive, removed, block(error?: Error) { blocked = error; } };
 }
 
-async function admitRemote(runner: { id: string; limit?: number }, hooks: ReturnType<typeof remoteRunner>['hooks'], options: Record<string, unknown>) {
+async function admitRemote(runner: { id: string; limit?: number }, hooks: AdmissionRunnerHooks, options: Record<string, unknown>) {
     const { admitAgentExecution } = await import('../packages/core/src/agents/agentRunAdmission.js');
     return admitAgentExecution({ client: redis, runner, hooks, ownRemoval: 'caller', ...options } as Parameters<typeof admitAgentExecution>[0]);
 }
+
+test('remote teardown reports release only for a holder the ledger actually released', integration, async () => {
+    const { settleDispatchedRun } = await import('../packages/core/src/agents/runtime/settleDispatchedRun.js');
+    const remote = remoteRunner('remote:teardown');
+    const handle = 'private-test-handle';
+    for (const [outcome, expectedHolders] of [['confirmed', 0], ['lease_elapsed', 1], ['unconfirmed', 1]] as const) {
+        const config = { instance: 'runner-teardown-' + outcome, limit: 1 };
+        const hold = await admitRemote({ id: 'my-runner' }, remote.hooks, { config });
+        assert.ok(hold);
+        await hold.attach(handle);
+        const entries: unknown[] = [];
+        await settleDispatchedRun({ kind: 'remote', admission: {
+            boundary: 'dispatch', ...remote.hooks, removeExecution: remote.hooks.remove,
+            confirmExecutionGone: async h => {
+                assert.equal(h, handle);
+                if (outcome === 'unconfirmed') throw new Error('ordinary disconnect');
+                if (outcome === 'lease_elapsed') return 'lease_elapsed';
+            },
+        } }, hold, { run: 'attempt-two', taskId: 'task-id', record: async (task, reason, entry) => {
+            assert.equal(task, 'task-id'); assert.ok(!reason.includes(handle));
+            entries.push(entry);
+        } });
+        assert.deepEqual(entries, [{ event: 'agent.runner.teardown', runner: 'my-runner', run: 'attempt-two', outcome,
+            ...(outcome === 'confirmed' && { slotReleased: true }) }]);
+        assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), expectedHolders);
+    }
+});
+
+test('provider teardown records a ledger release even if the machine only reports lease expiry', integration, async () => {
+    const { ProviderRunnerRuntime, PLUGIN_PROVIDER_AGENT_RUNTIME } = await import('../packages/core/src/runners/providers/runnerProviderRuntime.js');
+    const { RemoteRunnerRuntime } = await import('../packages/core/src/agents/runtime/remoteRunnerRuntime.js');
+    const { admissionHooksOf } = await import('../packages/core/src/agents/runtime/agentRunPlacementLaunch.js');
+    const { settleDispatchedRun } = await import('../packages/core/src/agents/runtime/settleDispatchedRun.js');
+    const { AgentRunSpecBuilder, agentRunNetwork } = await import('../packages/core/src/agents/runtime/agentRunSpec.js');
+    type Deps = ConstructorParameters<typeof ProviderRunnerRuntime>[1];
+    const spec = new AgentRunSpecBuilder({
+        agentType: 'codex', image: 'propr/agent:test', name: 'provider-attempt', stdin: true, network: agentRunNetwork('bridge'),
+        workspace: { hostPath: '/tmp/w', containerPath: '/home/node/workspace', readOnly: false },
+    }).workspaceMount().command('codex', 'exec').build();
+    const runner = { id: 'my-managed-runner', kind: PLUGIN_PROVIDER_AGENT_RUNTIME, enabled: true, settings: {} } as const;
+    const handle = 'private-test-handle';
+    for (const [outcome, released] of [['lease_elapsed', true], ['unconfirmed', false]] as const) {
+        const config = { instance: 'provider-teardown-' + outcome, limit: 1 };
+        const calls: string[] = [];
+        const runtime = new ProviderRunnerRuntime(runner, {
+            controller: async () => ({
+                acquire: async () => ({ machine: { runnerId: 'pm-fixture' }, claimId: 'mock-claim', waitedMs: 0 }),
+                release: async () => {},
+            } as unknown as Awaited<ReturnType<Deps['controller']>>),
+            provider: () => undefined,
+            timeline: async () => {},
+            machineRuntime: machineRunner => ({
+                kind: 'remote',
+                capabilities: RemoteRunnerRuntime.capabilities,
+                admission: {
+                    boundary: 'dispatch', ...remoteRunner('remote:physical-fixture').hooks,
+                    removeExecution: async () => { assert.fail('known handle must use the machine confirmation hook'); },
+                    confirmExecutionGone: async id => {
+                        calls.push(machineRunner); assert.equal(id, handle);
+                        if (outcome === 'unconfirmed') throw new Error('ordinary disconnect');
+                        return 'lease_elapsed';
+                    },
+                },
+                start(runSpec, options) {
+                    const result = async () => {
+                        assert.ok(options?.executionAdmission);
+                        await options.executionAdmission.attach(handle);
+                        return { stdout: '', stderr: '', exitCode: 0, messageTimestamps: new Map<string, string>() };
+                    };
+                    return {
+                        spec: runSpec, stdout: new PassThrough().end(), stderr: new PassThrough().end(),
+                        wait: result, stop: async () => {}, inspect: async () => ({ liveness: 'stopped', name: runSpec.name, diagnostics: [] }), isAlive: async () => false,
+                    };
+                },
+            }),
+        });
+        const hold = await admitRemote({ id: runner.id }, admissionHooksOf(runtime.admission), { config });
+        assert.ok(hold);
+        assert.equal(await redis.hget(agentAdmissionRunnersKey(config.instance), runner.id), `provider:${runner.id}`);
+        await runtime.start(spec, { taskId: 'task-id', executionAdmission: {
+            runner: hold.runner, runnerShared: hold.runnerShared, signal: hold.signal,
+            attach: id => hold.attach(id), confirmHeld: () => hold.confirmHeld(),
+        } }).wait();
+        assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), 1);
+        const entries: unknown[] = [];
+        await settleDispatchedRun(runtime, hold, { run: spec.name, taskId: 'task-id', record: async (task, reason, entry) => {
+            assert.equal(task, 'task-id');
+            assert.equal(reason, released ? 'Runner lease elapsed; removal not confirmed; admission holder released' : 'Runner execution removal not confirmed');
+            entries.push(entry);
+        } });
+        assert.deepEqual(calls, ['pm-fixture']);
+        assert.deepEqual(entries, [{ event: 'agent.runner.teardown', runner: runner.id, run: spec.name, outcome, ...(released && { slotReleased: true }) }]);
+        assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), released ? 0 : 1);
+    }
+});
+
+test('a nested runner teardown records child release even if draining parent cleanup fails', integration, async () => {
+    const { settleDispatchedRun } = await import('../packages/core/src/agents/runtime/settleDispatchedRun.js');
+    const config = { instance: 'runner-teardown-parent-drain', limit: 1 };
+    const runner = { id: 'my-runner' };
+    const remote = remoteRunner('remote:teardown-parent-drain');
+    const removalAttempts: string[] = [];
+    const hooks = { ...remote.hooks, remove: async (id: string) => {
+        removalAttempts.push(id);
+        throw new Error('ordinary parent cleanup failure');
+    } };
+    const scope = 'goal:parent-teardown-fixture';
+    const parent = await admitRemote(runner, hooks, { config, nesting: { register: scope } });
+    assert.ok(parent);
+    await parent.attach('parent-private-handle');
+    const child = await admitRemote(runner, hooks, { config, nesting: { parent: scope } });
+    assert.ok(child);
+    await child.attach('child-private-handle');
+    const [key] = agentAdmissionKeys(config.instance);
+    await parent.finish(true);
+    assert.equal(JSON.parse((await redis.hget(key, parent.token))!).state, 'draining');
+    assert.equal(await redis.hexists(key, child.token), 1);
+
+    const events: unknown[] = [];
+    await settleDispatchedRun({ kind: 'remote', admission: {
+        boundary: 'dispatch', ...hooks, removeExecution: hooks.remove,
+        confirmExecutionGone: async id => { assert.equal(id, 'child-private-handle'); },
+    } }, child, { run: 'child-attempt', taskId: 'task-id', record: async (_task, _reason, entry) => { events.push(entry); } });
+
+    assert.deepEqual(removalAttempts, ['parent-private-handle']);
+    assert.equal(await redis.hexists(key, child.token), 0);
+    assert.equal(JSON.parse((await redis.hget(key, parent.token))!).state, 'recovering');
+    assert.deepEqual(events, [{ event: 'agent.runner.teardown', runner: runner.id, run: 'child-attempt', outcome: 'confirmed', slotReleased: true }]);
+});
 
 function waitingFor(start: (signal: AbortSignal, onWaiting: (reason: string) => void) => Promise<unknown>) {
     const controller = new AbortController();
