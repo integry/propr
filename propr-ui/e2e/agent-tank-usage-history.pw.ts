@@ -220,8 +220,9 @@ test('tapping a weekly metric in the mobile usage sheet charts two weeks', async
 });
 
 test('canonical quotas fit the sidebar and a narrow mobile usage sheet without clipping', async ({ page }) => {
-  const quota = (type: string, label: string, model: string | null, remaining_percent: number) => ({
-    type, label, model, remaining_percent, used_percent: null, resets_at: null, resets_in_seconds: null,
+  const resetAt = new Date(now + 2 * HOUR).toISOString();
+  const quota = (type: string, label: string, model: string | null, remaining_percent: number, resets_at: string | null = null) => ({
+    type, label, model, remaining_percent, used_percent: null, resets_at, resets_in_seconds: null,
   });
   const agents = {
     claude: { name: 'claude', usage: null, windows: [
@@ -233,7 +234,7 @@ test('canonical quotas fit the sidebar and a narrow mobile usage sheet without c
     antigravity: { name: 'antigravity', usage: null, windows: [
       quota('weekly', 'Gemini · Weekly Limit Remaining', 'Gemini', 1.39),
       quota('five_hour', 'Gemini · Five Hour Limit Remaining', 'Gemini', 99.67),
-      quota('weekly', 'Claude and GPT · Weekly Limit Remaining', 'Claude and GPT', 89.02),
+      quota('weekly', 'Claude and GPT · Weekly Limit Remaining', 'Claude and GPT', 89.02, resetAt),
       quota('five_hour', 'Claude and GPT · Five Hour Limit Remaining', 'Claude and GPT', 100),
     ] },
   };
@@ -265,5 +266,14 @@ test('canonical quotas fit the sidebar and a narrow mobile usage sheet without c
       .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
       .map(el => el.textContent));
     expect(clipped).toEqual([]);
+    const sharedPool = panel.getByRole('button', { name: 'Claude and GPT · Weekly Limit 10.98% used' });
+    await expect(sharedPool.locator('[title]:not([title=""])')).toHaveCount(0);
+    await sharedPool.click();
+    const details = page.getByRole('dialog', { name: 'Antigravity · Claude and GPT · Weekly Limit usage history' });
+    await expect(details).toBeVisible();
+    await expect(details).toContainText('in 2h');
+    await expect(details.locator('time')).toHaveAttribute('datetime', resetAt);
+    await details.getByRole('button', { name: 'Close usage history' }).click();
+    await expect(details).toBeHidden();
   }
 });
