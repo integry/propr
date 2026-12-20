@@ -99,8 +99,10 @@ need to re-enter those URLs.
 Named URLs are write-only. To move a repository to a different URL, add the
 new destination and update its mapping explicitly. Removing a destination
 leaves any old mapping unavailable: its events are not sent to the default
-webhook. Newly added destinations do not receive earlier events. To limit the
-plugin to some repositories altogether, use its repository limit.
+webhook and do not count as delivery failures. A retry stays bound to its
+original named destination; it is skipped if the repository has since been
+reassigned or muted. Newly added destinations do not receive earlier events.
+To limit the plugin to some repositories altogether, use its repository limit.
 
 Runner events concern the whole ProPR instance, not a repository: they always
 go to the default webhook, whatever **Repository destinations** says, carry no

@@ -24,7 +24,7 @@ const migrations = await Promise.all([
   '20261013210000_extension_profiles', '20261013220000_extension_grant_network', '20261113000000_extension_library', '20261113120000_extension_oauth',
   '20261114000000_plugin_installations', '20261114180000_plugin_state', '20261112160000_create_repository_events', '20261114120000_add_task_repository_event_domain',
   '20261115000000_plugin_event_deliveries', '20261116000000_plugin_webhook_keys', '20261116120000_plugin_command_settings',
-  '20261219170000_create_plugin_webhook_destinations',
+  '20261219170000_create_plugin_webhook_destinations', '20261220010000_bind_named_chat_delivery_destination',
 ].map(name => import(`../src/db/migrations/${name}.js`) as Promise<{ up: (database: unknown) => Promise<void> }>));
 
 const ENVIRONMENT = { SYSTEM_TASK_SECRET: 'plugin-chat-test-root' };
@@ -277,8 +277,8 @@ for (const pluginId of Object.keys(namedUrls) as (keyof typeof namedUrls)[]) tes
   assert.equal(removed.installation?.settings.repositoryDestinations && JSON.stringify(removed.installation.settings.repositoryDestinations).includes(destination.id), true);
   assert.equal(await s.store.connectionSecret(pluginId, destination.id), null);
   const unavailable = await runPluginHandler(pluginId, 'notify', merged(9, 'acme/routed'), s.options);
-  assert.equal(unavailable.permanent, true);
-  assert.match(unavailable.error ?? '', /selected for this repository is no longer available/);
+  assert.equal(unavailable.outcome, 'succeeded');
+  assert.deepEqual(unavailable.result, { event: 'pull_request.merged', kind: 'pull_request.merged', destination: null, skipped: 'destination_unavailable' });
   assert.deepEqual(s.sent.map(request => request.url), [url, fallback], 'removed explicit route does not use Default');
   const readded = await changeChatWebhookDestination(s.store, '1', pluginId, { type: 'create', input: { name: 'Release notes', url } });
   assert.notEqual(readded.chatWebhookDestinations!.destinations[0].id, destination.id, 'names do not recycle route identity');
@@ -350,4 +350,117 @@ test('a preparation error cannot reschedule a webhook after an operator repoints
   } });
   assert.deepEqual(missed.result, { event: 'pull_request.merged', kind: 'pull_request.merged', destination: destination.id, skipped: 'destination_changed' });
   assert.equal(s.sent.length, 0);
+});
+
+async function namedDispatcherFixture(t: TestContext) {
+  const s = await setup(t);
+  await s.store.install('1', 'slack');
+  await s.store.setConnection('1', 'slack', 'default-webhook', SLACK_URL);
+  const alternate = 'https://hooks.slack.com/services/TEST/ROUTED/synthetic-second-workspace';
+  const add = async (name: string, url: string) => {
+    const result = await changeChatWebhookDestination(s.store, '1', 'slack', { type: 'create', input: { name, url } });
+    return result.chatWebhookDestinations!.destinations.find(destination => destination.name === name)!.id;
+  };
+  const initialId = await add('Initial channel', SLACK_URL_2);
+  const alternateId = await add('Different channel', alternate);
+  const route = (id: string, mode = 'incoming-webhook') => s.store.updateSettings('1', 'slack', { mode, repositoryDestinations: { 'acme/api': id } });
+  await route(initialId);
+  await s.store.setEnabled('1', 'slack', true);
+  const clock = { now: 1_800_000_000_000 };
+  const invocations: Array<{ id: string; attempt: number }> = [];
+  const dispatcher = (extra: Partial<ConstructorParameters<typeof PluginDispatcher>[0]> = {}) => {
+    const worker = new PluginDispatcher({ ...s.options, now: () => clock.now, timeoutMs: 5000, notify: async () => undefined, run: (...args) => {
+      const input = args[2];
+      if (input.kind === 'event') invocations.push({ id: input.deliveryId, attempt: input.attempt });
+      return runPluginHandler(...args);
+    }, ...extra });
+    t.after(() => worker.stop());
+    return worker;
+  };
+  const append = (repo: string, n: number) => appendRepositoryEvent(s.database, { repository: repo, domain: 'pull_request', type: 'merged', entityId: n, prNumber: n, payload: {} }, { publish: false });
+  const activity = () => listPluginActivity(s.database, 'slack');
+  const retrying = async () => {
+    await append('acme/api', 12);
+    s.answerWith({ status: 429, headers: { 'retry-after': '2' }, body: 'rate_limited' });
+    const worker = dispatcher();
+    await drain(worker);
+    const [prior] = (await activity()).deliveries;
+    assert.equal(prior.status, 'retrying');
+    assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2]);
+    await worker.stop();
+    clock.now = prior.nextAttemptAt!;
+    s.answerWith({ status: 200, body: 'ok' });
+    return prior;
+  };
+  return { s, alternate, initialId, alternateId, route, dispatcher, invocations, activity, append, retrying };
+}
+
+for (const change of ['different named route', 'Default', 'Slack app mode', 'mute', 'unchanged'] as const) test(`a new dispatcher preserves named retry identity after ${change}`, { timeout: 10000 }, async t => {
+  const fixture = await namedDispatcherFixture(t);
+  const { s, initialId, alternateId, route, invocations, dispatcher, activity } = fixture;
+  const prior = await fixture.retrying();
+  const [stored] = await s.database('plugin_deliveries').where({ delivery_id: prior.deliveryId }).select('chat_destination_id');
+  assert.equal(stored.chat_destination_id, initialId);
+  if (change === 'different named route') await route(alternateId);
+  if (change === 'Default') await route('default-webhook');
+  if (change === 'Slack app mode') await route(initialId, 'app');
+  if (change === 'mute') await route('none');
+  const worker = dispatcher();
+  await drain(worker);
+  const [after] = (await activity()).deliveries;
+  assert.equal(after.deliveryId, prior.deliveryId);
+  assert.equal(after.status, change === 'unchanged' ? 'succeeded' : 'skipped');
+  assert.equal(invocations.length, change === 'unchanged' ? 2 : 1, 'a superseded route must not reach the handler, including Slack app');
+  assert.deepEqual(s.sent.map(request => request.url), change === 'unchanged' ? [SLACK_URL_2, SLACK_URL_2] : [SLACK_URL_2]);
+  if (change === 'different named route') {
+    await fixture.append('acme/api', 13);
+    await drain(worker);
+    assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2, fixture.alternate], 'a new event uses current routing');
+  }
+});
+
+test('removing a mapped destination skips events without pausing healthy unrelated routing', { timeout: 10000 }, async t => {
+  const fixture = await namedDispatcherFixture(t);
+  const { s, initialId, dispatcher, activity, append } = fixture;
+  await s.database('plugin_dispatch').where({ plugin_id: 'slack' }).update({ consecutive_failures: 9, degraded_at: 1 });
+  await changeChatWebhookDestination(s.store, '1', 'slack', { type: 'remove', id: initialId });
+  await append('acme/api', 14);
+  const worker = dispatcher();
+  await drain(worker);
+  const before = await activity();
+  assert.equal(before.deliveries[0].status, 'skipped');
+  assert.equal(before.health.state, 'healthy');
+  assert.equal(s.sent.length, 0);
+  assert.deepEqual((await s.store.get('1', 'slack')).installation?.settings.repositoryDestinations, { 'acme/api': initialId });
+  await append('acme/other', 15);
+  await drain(worker);
+  assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL]);
+});
+
+test('a lost dispatcher leaves its named route bound before the first transport, including across migration down/up', { timeout: 10000 }, async t => {
+  const fixture = await namedDispatcherFixture(t);
+  const { s, initialId, alternateId, route, dispatcher, activity, append, invocations } = fixture;
+  await append('acme/api', 16);
+  const first = dispatcher({ transport: async request => {
+    const row = await s.database('plugin_deliveries').where({ plugin_id: 'slack' }).first('chat_destination_id', 'status');
+    assert.deepEqual(row, { chat_destination_id: initialId, status: 'running' });
+    await s.database('plugin_dispatch').where({ plugin_id: 'slack' }).update({ lease_owner: 'fixture-writer-lost', lease_expires_at: 0 });
+    return s.options.transport(request);
+  } });
+  assert.equal((await first.pass()).attempts, 1);
+  const [unacknowledged] = (await activity()).deliveries;
+  assert.equal(unacknowledged.status, 'running');
+  assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2]);
+  await first.stop();
+  const migration = await import('../src/db/migrations/20261220010000_bind_named_chat_delivery_destination.js');
+  await migration.down();
+  await migration.up(s.database);
+  await route(alternateId);
+  const second = dispatcher();
+  await drain(second);
+  const [after] = (await activity()).deliveries;
+  assert.equal(after.status, 'skipped');
+  assert.equal(after.deliveryId, unacknowledged.deliveryId);
+  assert.equal(invocations.length, 1);
+  assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2]);
 });

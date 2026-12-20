@@ -245,10 +245,9 @@ for (const id of IDS) {
     assert.deepEqual(k.requests.map(request => request.url), [PLUGINS[id].urls[2], PLUGINS[id].urls[0]]);
 
     const removed = await kit(id, values, { 'default-webhook': PLUGINS[id].urls[0] });
-    await assert.rejects(removed.notify(merge(14, 'acme/ops'), removed.ctx), deliveryError(error => {
-      assert.equal(error.permanent, true);
-      assert.match(error.message, /selected for this repository is no longer available/);
-    }));
+    assert.deepEqual(await removed.notify(merge(14, 'acme/ops'), removed.ctx), {
+      event: 'pull_request.merged', kind: 'pull_request.merged', destination: null, skipped: 'destination_unavailable',
+    });
     assert.equal(removed.requests.length, 0, 'not even a delivery to Default');
   });
 

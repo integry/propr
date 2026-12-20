@@ -36,7 +36,7 @@ export interface ChatService {
 }
 
 export type Destination = { connection: string; label: string; startSeq?: number };
-export type DestinationResolution = { destination: Destination } | { muted: true } | { problem: string };
+export type DestinationResolution = { destination: Destination } | { muted: true } | { unavailable: true } | { problem: string };
 
 /**
  * The destination of `repository`: its entry in `repositoryDestinations`
@@ -57,7 +57,7 @@ export function resolveDestination(service: Pick<ChatService, 'destinations'>, s
   if (PLUGIN_WEBHOOK_DESTINATION_ID.test(value)) {
     const managed = managedChatRuntime(settings).find(row => row.id === value);
     if (managed) return { destination: { connection: managed.id, label: 'the selected webhook', startSeq: managed.startSeq } };
-    return { problem: 'The webhook selected for this repository is no longer available. Select another destination or mute this repository' };
+    return { unavailable: true };
   }
   const choices = [...service.destinations.map(d => d.connection), MUTED_DESTINATION].join(', ');
   // The setting value is the administrator's text: only a coded value is repeated.
@@ -87,6 +87,10 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
   if (!notification) return { event: name, kind: null, destination: null, skipped: 'not_selected' };
   const resolution = resolveDestination(service, ctx.settings, event.repository);
   if ('muted' in resolution) return { event: name, kind: notification.kind, destination: null, skipped: 'muted' };
+  if ('unavailable' in resolution) {
+    ctx.log.info('Skipped: the named webhook for this repository is unavailable. Select another destination or mute this repository');
+    return { event: name, kind: notification.kind, destination: null, skipped: 'destination_unavailable' };
+  }
   if ('problem' in resolution) throw new PluginDeliveryError(`${resolution.problem}. Fix the plugin's settings`, { permanent: true });
   const { destination } = resolution;
   if (destination.startSeq !== undefined && event.seq <= destination.startSeq) {
