@@ -1,3 +1,4 @@
+import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 import { hasAutoCiPrLabel } from './autoCiPrLabel.js';
 import { withGitHubCaller } from '../auth/githubRateLimit.js';
 import { createHash } from 'node:crypto';
@@ -87,7 +88,7 @@ export interface CiFailureFollowupResult {
      * or network problem the code cannot fix; no code follow-up is started,
      * and the pull request's status block says to re-run the failed jobs.
      */
-    reason: 'posted' | 'updated' | 'disabled' | 'ineligible_pr' | 'duplicate' | 'cancellation_induced' | 'infrastructure';
+    reason: 'posted' | 'updated' | 'disabled' | 'ineligible_pr' | 'foreign_origin' | 'duplicate' | 'cancellation_induced' | 'infrastructure';
     body?: string;
 }
 
@@ -217,9 +218,10 @@ export async function postCiFailureFollowups(
     if (!sha) return { posted: false, reason: 'duplicate' };
     const pr = dependencies.readCurrentPr ? await dependencies.readCurrentPr(sha)
         : (await withGitHubCaller('pr_head', () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: prNumber }))).data;
-    if (!isRecord(pr) || pr.state !== 'open' || !isRecord(pr.head) || pr.head.sha !== sha || !await hasAutoCiPrLabel(pr.labels)) {
-        log.debug({ owner, repo, prNumber, sha }, 'No current open pull request with the configured PR label; skipping automatic CI follow-up');
-        return { posted: false, reason: 'ineligible_pr' };
+    const refusalReason = await prReportRefusal(pr, sha, prNumber);
+    if (refusalReason) {
+        log.debug({ owner, repo, prNumber, sha, reason: refusalReason }, 'Skipping automatic CI follow-up for this pull request');
+        return { posted: false, reason: refusalReason };
     }
     const redis = dependencies.redisClient ?? getUltrafixStateRedis();
     const ctx: FollowupContext = { octokit, redis, dependencies, correlationId, log };
@@ -238,6 +240,14 @@ export async function postCiFailureFollowups(
 
     const headKey = [owner, repo, prNumber, prepared[0].evidence.sha].join('/').toLowerCase();
     return oneAtATime(headKey, () => claimAndReport(ctx, target, prepared));
+}
+
+/** Decide from the same live PR snapshot before claiming, preparing or publishing a report. */
+async function prReportRefusal(pr: unknown, sha: string, prNumber: number): Promise<'ineligible_pr' | 'foreign_origin' | undefined> {
+    if (!isRecord(pr) || pr.state !== 'open' || !isRecord(pr.head) || pr.head.sha !== sha || !await hasAutoCiPrLabel(pr.labels)) return 'ineligible_pr';
+    const origin = await readPrOriginRegistry();
+    if (origin?.(isRecord(pr.base) ? pr.base.repo : undefined, prNumber) === 'foreign') return 'foreign_origin';
+    return undefined;
 }
 
 /** Reads what the report says about one failure, or why it starts no follow-up. Claims nothing. */

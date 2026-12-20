@@ -223,8 +223,15 @@ and `origins` arrays:
   leave ownership unknown. Revoking a key or removing a receipt restores the
   unknown path, not ownership by another peer.
 
+The automatic failed-CI reporter also checks the live PR's base repository and
+PR number before claiming a failure or posting/updating a report. A peer with
+a verified foreign receipt skips the report, including during recovery polling.
+The owner and instances with no conclusive receipt use the usual PR label,
+head and failure checks. This neither forwards events nor withdraws work
+already queued.
+
 There is no automatic minting, registration, distribution, lease or transfer
-protocol in this increment. Existing queued work, CI-triggered work, branch and
+protocol in this increment. Existing queued work, other CI-triggered work, branch and
 conflict sweeps, status updates, direct API submissions and delivery policy are
 not governed by this check. Do not treat this as safe shared-repository mode;
 without an independently verified setup, keep repository lists disjoint.
