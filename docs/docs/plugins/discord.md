@@ -41,6 +41,8 @@ plugin's handler: ProPR substitutes it when the request is sent and removes it
 from the response, logs and error messages. A URL is accepted only on
 `discord.com`, `discordapp.com`, `ptb.discord.com` and `canary.discord.com`, with a path under `/api/webhooks/` or `/api/v10/webhooks/`. Clearing the connection stops the plugin posting there.
 
+The instance limit for additional named webhook destinations is 25 by default (1–64 under **Settings → Integrations & MCP → Plugin destination limits**). It is counted separately per chat plugin. Lowering it preserves saved URLs and existing repository routes; Default and legacy URLs do not consume named slots.
+
 ## What is posted
 
 | Choice in **Events to post** | Posted when |

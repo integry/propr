@@ -22,7 +22,7 @@ import { deletePluginState } from './pluginStateStore.js';
 import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
 import { chatWebhookView } from './chatWebhookDestinations.js';
-import { outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
+import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
 import { PLUGIN_WEBHOOK_DESTINATION_TABLE } from './pluginWebhookDestinations.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
 import { pluginCommandConflicts } from './pluginCommands.js';
@@ -232,6 +232,7 @@ export class PluginStore {
       const row = PluginStore.installed(loaded); const manifest = PluginStore.current(loaded);
       const result = validatePluginSettings(manifest.settings, settings);
       if (!result.ok) throw new PluginError(400, result.errors.join('; '));
+      await assertLegacyEndpointAdmission(trx, { row, manifest, secrets: loaded.secrets }, { settings: result.settings });
       const missing = missingRequiredPluginSettings(manifest.settings, result.settings);
       if (row.enabled && missing.length) throw new PluginError(409, `Required settings cannot be removed while the plugin is enabled: ${missing.join(', ')}`);
       const previous = installationRecord(row).settings;
@@ -252,6 +253,7 @@ export class PluginStore {
     if (!manifest?.outboundHostsFromSettings.length) return;
     await this.authorize(actor);
     const row = await this.database('plugin_installations').where({ plugin_id: pluginId }).first() as PluginInstallationRow | undefined;
+    await vetLegacyEndpointSettings(this, manifest, row, settings);
     const problems = await pluginSettingHostProblems(manifest, settings, row ? installationRecord(row).settings : {}, this.hostLookup);
     if (problems.length) throw new PluginError(400, problems.join('; '));
   }
@@ -298,6 +300,7 @@ export class PluginStore {
         await trx('plugin_installations').where({ plugin_id: pluginId }).update(this.touched(actor, loaded));
         return { action: 'clear_connection', detail: { connection: connection.name } };
       }
+      await assertLegacyEndpointAdmission(trx, { row, manifest, secrets: loaded.secrets }, { connection: connection.name });
       const sealed = sealExtensionSecrets({ value }, pluginSecretIdentity(await this.instanceId(trx), pluginId, connection.name), this.environment);
       await trx('plugin_secrets').insert({ plugin_id: pluginId, connection_name: connection.name, sealed, set_by: actor, set_at: this.now() })
         .onConflict(['plugin_id', 'connection_name']).merge();

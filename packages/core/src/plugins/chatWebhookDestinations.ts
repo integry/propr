@@ -1,11 +1,12 @@
 import type { Knex } from 'knex';
 import {
-  CHAT_WEBHOOK_DEFAULT, CHAT_WEBHOOK_DESTINATION_LIMIT, CHAT_WEBHOOK_NAME_MAX, PLUGIN_CONNECTION_VALUE_PATTERN,
+  CHAT_WEBHOOK_DEFAULT, CHAT_WEBHOOK_NAME_MAX, PLUGIN_CONNECTION_VALUE_PATTERN,
   PLUGIN_WEBHOOK_DESTINATION_ID, chatRepositoryMapping, defaultPluginSettings, isChatWebhookPlugin, pluginSecretUrlProblem,
   type ChatWebhookDestinationInput, type ChatWebhookDestinationList, type ChatWebhookRuntime, type PluginManifest, type PluginSettingValues,
 } from '@propr/shared';
 import { sealExtensionSecrets } from '../extensions/privateSecrets.js';
 import { pluginSecretIdentity } from './pluginCredentialGeneration.js';
+import { pluginDestinationLimit } from './pluginDestinationLimit.js';
 import { journalHead } from './pluginDeliveries.js';
 import { installationRecord, PluginError, type PluginInstallationRow } from './pluginState.js';
 import type { PluginStore } from './pluginStore.js';
@@ -27,7 +28,7 @@ const safeName = (value: string) => value.length <= CHAT_WEBHOOK_NAME_MAX && /^[
 export async function chatWebhookDestinations(db: Knex, pluginId: string, installedAt: number): Promise<ChatWebhookDestinationList> {
   const rows = await storedWebhookDestinations(db, pluginId, installedAt);
   const destinations = rows.filter(isChatDestination).map(row => ({ id: row.destination_id, name: row.display_name && safeName(row.display_name) ? row.display_name : 'Webhook destination' }));
-  return { destinations, limit: CHAT_WEBHOOK_DESTINATION_LIMIT };
+  return { destinations, limit: await pluginDestinationLimit(db, 'plugin_chat_destination_limit') };
 }
 
 export async function chatWebhookView(db: Knex, manifest: PluginManifest, row: PluginInstallationRow | undefined) {

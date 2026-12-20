@@ -21,6 +21,7 @@ export function PluginDestinationList({ title, description, empty, rows, limit, 
     </div>
     {rows.length ? <ul role="list" aria-label={title} className="space-y-2">{rows}</ul> : <p className="text-sm text-slate-500">{empty}</p>}
     {extra}
-    {rows.length >= limit && <p className="text-xs text-slate-600">Limit reached ({limit}). Remove a destination before adding another.</p>}
+    <p className="text-xs text-slate-600">{rows.length} configured · {limit > 0 ? `Limit: ${limit}` : 'New destinations unavailable'}.
+      {rows.length >= limit && limit > 0 && ' Existing destinations are kept. Remove destinations or raise the limit in Settings → Integrations & MCP.'}</p>
   </section>;
 }

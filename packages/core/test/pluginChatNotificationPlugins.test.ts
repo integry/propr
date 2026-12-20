@@ -21,7 +21,7 @@ const { runPluginHandler } = await import('../src/plugins/pluginHandlerRunner.js
 const { listPluginActivity } = await import('../src/plugins/pluginDeliveries.js');
 const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
 const migrations = await Promise.all([
-  '20261013210000_extension_profiles', '20261013220000_extension_grant_network', '20261113000000_extension_library', '20261113120000_extension_oauth',
+  '20251217000000_add_system_configs', '20261013210000_extension_profiles', '20261013220000_extension_grant_network', '20261113000000_extension_library', '20261113120000_extension_oauth',
   '20261114000000_plugin_installations', '20261114180000_plugin_state', '20261112160000_create_repository_events', '20261114120000_add_task_repository_event_domain',
   '20261115000000_plugin_event_deliveries', '20261116000000_plugin_webhook_keys', '20261116120000_plugin_command_settings',
   '20261219170000_create_plugin_webhook_destinations', '20261220010000_bind_named_chat_delivery_destination',
@@ -470,4 +470,27 @@ test('a lost dispatcher leaves its named route bound before the first transport,
   assert.equal(after.deliveryId, unacknowledged.deliveryId);
   assert.equal(invocations.length, 1);
   assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2]);
+});
+
+test('the per-chat limit admits past 25; shrinking retains a mapped URL without sending to Default or other destinations', async t => {
+  const s = await setup(t);
+  const cap = async (value: number) => {
+    await s.database('system_configs').insert({ key: 'settings', value: JSON.stringify({ plugin_chat_destination_limit: value }) }).onConflict('key').merge();
+  };
+  await cap(26);
+  await s.store.install('1', 'slack');
+  await s.store.setConnection('1', 'slack', 'default-webhook', SLACK_URL);
+  const add = (i: number) => changeChatWebhookDestination(s.store, '1', 'slack', { type: 'create', input: { name: 'Team ' + i, url: SLACK_URL_2 } });
+  for (let i = 1; i <= 25; i++) await add(i);
+  const last = (await add(26)).chatWebhookDestinations!.destinations.find(d => d.name === 'Team 26')!;
+  await cap(1);
+  await assert.rejects(add(27), refused(409, /up to 1 /));
+  assert.equal((await s.store.get('1', 'slack')).chatWebhookDestinations?.limit, 1);
+  await s.store.updateSettings('1', 'slack', { repositoryDestinations: { 'acme/routed': last.id } });
+  await s.store.setEnabled('1', 'slack', true);
+  const delivered = await runPluginHandler('slack', 'notify', merged(8, 'acme/routed'), s.options);
+  assert.equal(delivered.outcome, 'succeeded', delivered.error ?? '');
+  assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2]);
+  const after = await changeChatWebhookDestination(s.store, '1', 'slack', { type: 'remove', id: last.id });
+  assert.equal(after.chatWebhookDestinations?.destinations.length, 25);
 });

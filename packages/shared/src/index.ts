@@ -772,5 +772,6 @@ export {
     type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
 } from './dotSubagentDefaults.js';
 
+export * from './pluginDestinationLimits.js';
 export * from './pluginWebhookDestinations.js';
 export * from './pluginChatWebhookDestinations.js';

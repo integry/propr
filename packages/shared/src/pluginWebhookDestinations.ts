@@ -1,3 +1,4 @@
+import { PLUGIN_DESTINATION_LIMITS } from './pluginDestinationLimits.js';
 import type { PluginSettingValues } from './pluginInstallations.js';
 import { PluginSdkError } from './pluginSdk.js';
 import { isInstanceEventStream, type RepositoryEvent } from './repositoryEvents.js';
@@ -5,7 +6,8 @@ import { isInstanceEventStream, type RepositoryEvent } from './repositoryEvents.
 /** Stable, opaque IDs for the newer destination records. Earlier connection names remain valid for earlier records. */
 export const PLUGIN_WEBHOOK_DESTINATION_ID = /^destination-[a-f0-9]{24}$/;
 export const OUTBOUND_WEBHOOK_PLUGIN_ID = 'webhooks';
-export const OUTBOUND_WEBHOOK_ENDPOINT_LIMIT = 8;
+/** Default admission policy; not the maximum runtime collection size. */
+export const OUTBOUND_WEBHOOK_ENDPOINT_LIMIT = PLUGIN_DESTINATION_LIMITS.plugin_outbound_endpoint_limit.default;
 export const OUTBOUND_WEBHOOK_LEGACY_SLOTS = [1, 2, 3] as const;
 
 /** Internal runtime setting: a trusted projection of the installed plugin's non-secret endpoint records. */
@@ -71,7 +73,7 @@ export class OutboundWebhookEventUnselected extends PluginSdkError {
 export function managedWebhookRuntime(settings: Readonly<PluginSettingValues>): WebhookEndpointRuntime[] {
   const values = settings[OUTBOUND_WEBHOOK_RUNTIME_KEY];
   if (!values || typeof values !== 'object' || Array.isArray(values)) return [];
-  return Object.entries(values).slice(0, OUTBOUND_WEBHOOK_ENDPOINT_LIMIT).flatMap(([id, encoded]) => {
+  return Object.entries(values).slice(0, PLUGIN_DESTINATION_LIMITS.plugin_outbound_endpoint_limit.max).flatMap(([id, encoded]) => {
     if (!PLUGIN_WEBHOOK_DESTINATION_ID.test(id)) return [];
     try {
       const row = JSON.parse(encoded) as WebhookEndpointRuntime;
