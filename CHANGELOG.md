@@ -82,12 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gemini Helium (Antigravity)**: Google's successor to Gemini 4 Hydrogen,
   released 2026-12-18, is in the Antigravity catalog as
   `antigravity-gemini-helium` (label `llm-antigravity-helium`, alias `helium`,
-  1M context) and runs as `--model gemini-helium`. Antigravity CLI 1.6.1 lists
-  it for `agy login` accounts on Google AI Pro; the CLI gets it from the
-  signed-in account's model list rather than its built-in model IDs. It
-  offers low, medium and high effort and is priced at $1.50/M input and
-  $7.50/M output, like Hydrogen. It needs Antigravity CLI 1.6.1 and supersedes
-  no model: Gemini 4 Hydrogen stays the Antigravity default. (#4374)
+  512K context). It requires Antigravity CLI 1.6.1 or later and passes the
+  selected Low, Medium, High (default), or Extra High effort to `agy`. Token
+  costs are estimates based on Google's standard global API rates, not
+  Antigravity plan charges. Gemini 4 Hydrogen stays the ProPR default. (#4374)
 
 ### Changed
 

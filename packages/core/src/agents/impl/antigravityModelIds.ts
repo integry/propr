@@ -39,7 +39,8 @@ function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: Mode
 
     const levels = getReasoningLevelsForAgentType('antigravity', model.id);
     // Start at the requested effort and go down to the closest supported level.
-    const preferred = !reasoningLevel || reasoningLevel === 'auto' ? 'medium' : reasoningLevel;
+    const defaultLevel = model.id === 'antigravity-gemini-helium' ? 'high' : 'medium';
+    const preferred = !reasoningLevel || reasoningLevel === 'auto' ? defaultLevel : reasoningLevel;
     const preferredIndex = REASONING_LEVELS.indexOf(preferred);
     // Use the lowest supported effort when none is at or below the request (GPT-OSS).
     const level = [...levels].reverse().find(candidate =>

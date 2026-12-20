@@ -402,7 +402,7 @@ test('Gemini 4 Hydrogen is a new Antigravity model with 1M limits and XHigh effo
     assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high', 'xhigh']);
     assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', `antigravity:${modelId}`), ['low', 'medium', 'high', 'xhigh']);
     // Hydrogen supersedes nothing: the other Antigravity models keep their levels.
-    for (const other of ANTIGRAVITY_MODELS.filter(candidate => candidate.id !== modelId && !candidate.id.includes('gpt-oss') && !candidate.id.includes('gemini-4-neon'))) {
+    for (const other of ANTIGRAVITY_MODELS.filter(candidate => candidate.id !== modelId && !candidate.id.includes('gpt-oss') && !candidate.id.includes('gemini-4-neon') && candidate.id !== 'antigravity-gemini-helium')) {
         assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', other.id), ['low', 'medium', 'high'], other.id);
     }
     // Labels and aliases stay unique across the whole catalog.
@@ -410,7 +410,7 @@ test('Gemini 4 Hydrogen is a new Antigravity model with 1M limits and XHigh effo
     assert.strictEqual(ALL_MODELS.filter(candidate => candidate.shortAlias === model?.shortAlias).length, 1);
 });
 
-test('Antigravity compatibility routes give Gemini 4 Hydrogen and Neon, and only those, an XHigh route', () => {
+test('Antigravity compatibility routes give Hydrogen, Neon and Helium, and only those, an XHigh route', () => {
     const hydrogen = 'antigravity-gemini-4-hydrogen';
     for (const effort of ['low', 'medium', 'high', 'xhigh'] as const) {
         assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${hydrogen}-${effort}`], { model: hydrogen, effort });
@@ -421,7 +421,10 @@ test('Antigravity compatibility routes give Gemini 4 Hydrogen and Neon, and only
     assert.strictEqual(currentAntigravityModel(hydrogen), hydrogen);
     const neon = 'antigravity-gemini-4-neon';
     assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${neon}-xhigh`], { model: neon, effort: 'xhigh' });
-    for (const model of ANTIGRAVITY_MODELS.filter(candidate => candidate.id !== hydrogen && candidate.id !== neon)) {
+    const helium = 'antigravity-gemini-helium';
+    assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${helium}-xhigh`], { model: helium, effort: 'xhigh' });
+    const withXHigh = [hydrogen, neon, helium];
+    for (const model of ANTIGRAVITY_MODELS.filter(candidate => !withXHigh.includes(candidate.id))) {
         assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${model.id}-xhigh`], undefined, model.id);
     }
     // Only retired Gemini models are routed to Hydrogen, and none gains an XHigh alias.
@@ -488,7 +491,7 @@ test('Gemini 4 Carbon is a new Antigravity model with 1M limits and low to high 
     assert.strictEqual(ALL_MODELS.filter(candidate => candidate.shortAlias === model?.shortAlias).length, 1);
 });
 
-test('Gemini Helium is a new Antigravity model with 1M limits and low to high effort', () => {
+test('Gemini Helium uses the documented Antigravity limits and four efforts', () => {
     const modelId = 'antigravity-gemini-helium';
     const model = MODEL_INFO_MAP[modelId];
     assert.ok(ANTIGRAVITY_MODELS.some(candidate => candidate.id === modelId));
@@ -500,17 +503,18 @@ test('Gemini Helium is a new Antigravity model with 1M limits and low to high ef
     assert.strictEqual(model?.githubLabel, 'llm-antigravity-helium');
     assert.strictEqual(model?.shortAlias, 'helium');
     assert.strictEqual(model?.openRouterId, 'google/gemini-helium');
-    // Signed-in agy 1.6.1 (Google AI Pro) is the first CLI known to list it.
+    // Antigravity CLI 1.6.1 is the version supported by this integration.
     assert.strictEqual(model?.minAgentVersion, '1.6.1');
-    assert.strictEqual(model?.contextWindow, '1M');
-    assert.strictEqual(model?.maxTokens, 1_000_000);
-    assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high']);
-    for (const effort of ['low', 'medium', 'high'] as const) {
+    assert.strictEqual(model?.contextWindow, '512K');
+    assert.strictEqual(model?.maxTokens, 512_000);
+    assert.strictEqual(model?.cliEffort, true);
+    assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high', 'xhigh']);
+    for (const effort of ['low', 'medium', 'high', 'xhigh'] as const) {
         assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${modelId}-${effort}`], { model: modelId, effort });
         assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-helium-${effort}`], `${modelId}-${effort}`);
         assert.strictEqual(getModelInfoWithAntigravityCompatibility(`${modelId}-${effort}`), model);
     }
-    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${modelId}-xhigh`], undefined);
+    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${modelId}-max`], undefined);
     // A new model: no saved selection of another model is routed to Helium.
     assert.ok(!Object.entries(ANTIGRAVITY_COMPATIBILITY_ROUTES).some(([id, route]) =>
         route.model === modelId && !id.startsWith(`${modelId}-`)));

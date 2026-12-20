@@ -410,19 +410,16 @@ describe('AgentConfigModal', () => {
  it('offers one Antigravity entry per model with model-specific reasoning choices', () => {
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: /^Antigravity$/ }));
-    // Gemini 4 Carbon and Gemini Helium offer low to high.
-    for (const name of ['Gemini 4 Carbon', 'Gemini Helium']) {
-      const select = screen.getByLabelText(`Reasoning level for Antigravity ${name}`);
-      expect(select).toHaveValue('');
-      expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
-    }
+    const carbon = screen.getByLabelText('Reasoning level for Antigravity Gemini 4 Carbon');
+    expect(carbon).toHaveValue('');
+    expect(Array.from(carbon.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
     for (const retired of ['Gemini 4 Argon', 'Gemini 3.8 Flash']) {
       expect(screen.queryByText(`Antigravity ${retired}`)).not.toBeInTheDocument();
       expect(screen.queryByLabelText(`Reasoning level for Antigravity ${retired}`)).not.toBeInTheDocument();
     }
-    // Gemini 4 Hydrogen and Neon also offer XHigh, labelled as supported.
-    for (const name of ['Hydrogen', 'Neon']) {
-      const select = screen.getByLabelText(`Reasoning level for Antigravity Gemini 4 ${name}`);
+    // Hydrogen, Neon and Helium also offer XHigh, labelled as supported.
+    for (const name of ['Gemini 4 Hydrogen', 'Gemini 4 Neon', 'Gemini Helium']) {
+      const select = screen.getByLabelText(`Reasoning level for Antigravity ${name}`);
       expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high', 'xhigh']);
       expect(Array.from(select.querySelectorAll('option')).map(option => option.textContent)).toContain('XHigh');
     }

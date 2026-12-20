@@ -18,8 +18,8 @@ export interface ModelInfo {
   minAgentVersion?: string; // Minimum agent CLI version that supports this model (e.g., "2.1.45")
   /**
    * Antigravity only: the pinned `agy` accepts `--effort` for this model. Set it
-   * only after a signed-in `agy` run confirms it; without it the launch passes
-   * `--model <base>` alone and agy picks the model's default level.
+   * only when supported by provider documentation or signed-in `agy` evidence.
+   * Without it, `agy --model <base>` uses the model's default level.
    */
   cliEffort?: boolean;
 }
@@ -103,7 +103,7 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
-// None declares `cliEffort`: agy decides per model from the signed-in
+// agy decides per model from the signed-in
 // account's model list whether `--effort` is accepted, so it cannot be checked
 // offline. It rejects `--model gemini-3.8-flash --effort medium` with
 // "--effort is not supported for model", and accepts every base model without
@@ -119,10 +119,9 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Carbon ships in Antigravity CLI 1.5.8 as gemini-4-carbon-{low,medium,high};
   // `agy login` lists it for Google AI Ultra subscribers only.
   { id: 'antigravity-gemini-4-carbon', name: 'Antigravity Gemini 4 Carbon', shortName: 'Gemini 4 Carbon', shortAlias: 'carbon', githubLabel: 'llm-antigravity-carbon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-carbon', minAgentVersion: '1.5.8' },
-  // Gemini Helium (Google API ID gemini-helium, released 2026-12-18) is listed by
-  // signed-in agy 1.6.1 (Google AI Pro) in /model. It comes from the account's
-  // server-side model list: the 1.6.1 binary has no built-in gemini-helium-* IDs.
-  { id: 'antigravity-gemini-helium', name: 'Antigravity Gemini Helium', shortName: 'Gemini Helium', shortAlias: 'helium', githubLabel: 'llm-antigravity-helium', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-helium', minAgentVersion: '1.6.1' },
+  // Antigravity's documented CLI contract (not the Gemini API's 1M ceiling):
+  // https://antigravity.google/docs/models/#gemini-helium
+  { id: 'antigravity-gemini-helium', name: 'Antigravity Gemini Helium', shortName: 'Gemini Helium', shortAlias: 'helium', githubLabel: 'llm-antigravity-helium', contextWindow: '512K', maxTokens: 512000, openRouterId: 'google/gemini-helium', minAgentVersion: '1.6.1', cliEffort: true },
   { id: 'antigravity-claude-sonnet-5.5', name: 'Antigravity Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-antigravity-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   { id: 'antigravity-claude-opus-5.5', name: 'Antigravity Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-antigravity-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
   { id: 'antigravity-gpt-oss-120b', name: 'Antigravity GPT-OSS 120B', shortName: 'GPT-OSS 120B', shortAlias: 'gpt-oss-120b', githubLabel: 'llm-antigravity-gpt-oss-120b', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'openai/gpt-oss-120b' },

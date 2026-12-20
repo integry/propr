@@ -52,12 +52,12 @@ test('Antigravity reasoning validation respects each model effort range', async 
     ['antigravity-gemini-4-hydrogen', 'xhigh'],
     ['antigravity-gemini-4-neon', 'xhigh'],
     ['antigravity-gemini-4-carbon', 'high'],
-    ['antigravity-gemini-helium', 'high'],
+    ['antigravity-gemini-helium', 'xhigh'],
     ['antigravity-gpt-oss-120b', 'medium'],
   ] as const) {
     assert.equal(validateAgentsConfig([createAgentConfig({ modelReasoningLevels: { [model]: level } })]), null);
   }
-  // XHigh is specific to Gemini 4 Hydrogen and Neon.
+  // Carbon and Argon do not offer XHigh.
   assert.match(validateAgentsConfig([createAgentConfig({
     modelReasoningLevels: { 'antigravity-gemini-4-argon': 'xhigh' }
   })]) ?? '', /Supported levels: low, medium, high$/);
