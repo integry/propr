@@ -158,16 +158,27 @@ function providerRunner(history: HistoryItem[], run?: string): string | undefine
   return parents.size === 1 ? parents.values().next().value : undefined;
 }
 
-function recordedRunner(history: HistoryItem[], usage?: ComputeUsage) {
-  const placed = latest(history, item => item.metadata?.event === 'agent.runner' && identifier(item.metadata.agentRunner?.runner) !== undefined);
-  const remote = latest(history, item => isRemoteEvent(item.metadata?.event) && identifier(item.metadata?.remoteRunner?.runner) !== undefined);
+function currentPlacement(history: HistoryItem[], remote?: HistoryItem) {
+  const item = latest(history, item => item.metadata?.event === 'agent.runner' && identifier(item.metadata.agentRunner?.runner) !== undefined);
+  const placement = item?.metadata?.agentRunner;
+  const placementName = identifier(placement?.run);
   const remoteName = identifier(remote?.metadata?.remoteRunner?.run);
-  const placementName = identifier(placed?.metadata?.agentRunner?.run);
-  const laterAttempt = placed && remote && placementName && remoteName && placementName !== remoteName
-    && history.lastIndexOf(remote) > history.lastIndexOf(placed);
-  const placement = laterAttempt ? undefined : placed?.metadata?.agentRunner;
-  const configured = identifier(placement?.runner) ?? providerRunner(history, remoteName);
-  const observed = identifier(remote?.metadata?.remoteRunner?.runner) ?? (usage?.runner !== usage?.runtime ? identifier(usage?.runner) : undefined);
+  const laterAttempt = item && remote && placementName && remoteName && placementName !== remoteName
+    && history.lastIndexOf(remote) > history.lastIndexOf(item);
+  return { placement: laterAttempt ? undefined : placement, placementName };
+}
+
+function observedRunner(remote?: Remote, usage?: ComputeUsage) {
+  const measuredRunner = usage?.runner === usage?.runtime ? undefined : identifier(usage?.runner);
+  return identifier(remote?.runner) ?? measuredRunner;
+}
+
+function recordedRunner(history: HistoryItem[], usage?: ComputeUsage) {
+  const event = latest(history, item => isRemoteEvent(item.metadata?.event) && identifier(item.metadata?.remoteRunner?.runner) !== undefined);
+  const remote = event?.metadata?.remoteRunner;
+  const { placement, placementName } = currentPlacement(history, event);
+  const configured = identifier(placement?.runner) ?? providerRunner(history, identifier(remote?.run));
+  const observed = observedRunner(remote, usage);
   const runner = configured ? fact('Runner', configured, true) : observed ? fact('Observed runner', observed, true) : undefined;
   return { placement, placementName, runner };
 }

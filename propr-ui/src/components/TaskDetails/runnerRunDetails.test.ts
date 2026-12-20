@@ -45,12 +45,13 @@ describe('selected runner details', () => {
   });
 
   it('uses the same-attempt configured provider runner when explicit placement and usage are absent', () => {
+    const completion = {
+      step: 'machine', status: 'completed', run: 'current', runner: 'fly-staging', detail: 'opaque-provider-machine-only',
+    };
     const detail = runnerRunDetails([
       step(1, 'started', 'old', 'fly-previous', 'machine'),
       step(2, 'started', 'current', 'fly-staging', 'machine'),
-      entry(3, { event: 'agent.runner.startup', remoteRunner: {
-        step: 'machine', status: 'completed', run: 'current', runner: 'fly-staging', detail: 'opaque-provider-machine-only',
-      } }),
+      entry(3, { event: 'agent.runner.startup', remoteRunner: completion }),
       step(4, 'started', 'current', 'pm-current'),
     ])!;
     expect(detail.facts).toEqual([{ label: 'Runner', value: 'fly-staging', code: true }]);
