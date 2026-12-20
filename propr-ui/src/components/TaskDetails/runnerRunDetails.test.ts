@@ -104,6 +104,26 @@ describe('selected runner details', () => {
     ]);
   });
 
+  it('reports only observed holder release without turning a lease lapse into confirmed removal', () => {
+    const teardown = (seconds: number, run: string | undefined, outcome: string, slotReleased?: boolean) => entry(seconds,
+      { event: 'agent.runner.teardown', remoteRunner: { runner: 'configured-parent', run, outcome, slotReleased } });
+    const detail = runnerRunDetails([
+      step(1, 'started', 'first', 'pm-one'), step(2, 'started', 'second', 'pm-two'),
+      teardown(3, 'first', 'confirmed'), teardown(4, 'second', 'lease_elapsed', true),
+      teardown(5, 'third', 'unconfirmed'), teardown(6, 'fourth', 'confirmed', true),
+      teardown(7, 'ignored', 'vendor_error_secret', true), teardown(8, undefined, 'confirmed', true),
+      teardown(9, 'fifth', 'lease_elapsed'),
+    ])!;
+    expect(detail.facts).toEqual([{ label: 'Observed runner', value: 'pm-two', code: true }]);
+    expect(detail.attempts.map(({ name, teardown }) => [name, teardown])).toEqual([
+      ['first', [{ label: 'Execution confirmed gone', at: at(3) }]],
+      ['second', [{ label: 'Lease elapsed; removal not confirmed; admission holder released', at: at(4) }]],
+      ['third', [{ label: 'Removal not confirmed', at: at(5) }]],
+      ['fourth', [{ label: 'Execution confirmed gone; admission holder released', at: at(6) }]],
+      ['fifth', [{ label: 'Lease elapsed; removal not confirmed', at: at(9) }]],
+    ]);
+  });
+
   it('keeps a measured remote run usable when it never recorded a runner name', () => {
     const detail = runnerRunDetails([entry(2, { computeUsage: {
       runtime: 'remote', wallTimeMs: 2000, cpuSeconds: null, peakMemoryBytes: null, avgMemoryBytes: null, costUsd: null, costSource: null,

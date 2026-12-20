@@ -23,6 +23,7 @@ import { placedAgentAdmission, type AgentExecutionHold } from '../agentRunAdmiss
 import { AgentRunnerListAdmissionError, planAgentRunPlacement } from './agentRunPlacement.js';
 import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, priceOnRunner, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
 import logger from '../../utils/logger.js';
+import { settleDispatchedRun } from './settleDispatchedRun.js';
 
 import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
 import { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerEnvironment, agentRunnerKind, agentRuntimeConfigured,
@@ -369,7 +370,7 @@ async function runProviderAgent(
             return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun({ runtime, resolved, mode, options: hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options }, launchHooks), listed.length > 1));
         } finally {
             // The run settled (and was released): confirm its execution gone before its capacity is reused.
-            if (hold) await settleDispatchedRun(runtime, hold);
+            if (hold) await settleDispatchedRun(runtime, hold, spec.name, options.taskId);
         }
     }
     // Several capable runners: placement and slot taking in one atomic acquire.
@@ -392,7 +393,7 @@ async function runProviderAgent(
             : { ...options, placedAdmission: placedAgentAdmission(hold) };
         return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun({ runtime, resolved, mode, options: launchOptions }, launchHooks), true));
     } finally {
-        if (dispatched) await settleDispatchedRun(runtime, hold);
+        if (dispatched) await settleDispatchedRun(runtime, hold, spec.name, options.taskId);
         // Docker finishes the holder with its container; this releases one no container ever took.
         else await hold.finish().catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
     }
@@ -423,25 +424,6 @@ async function admitDispatchedRun(runtime: ProviderAgentRuntime, runner: AgentRu
 
 function executionAdmissionOf(hold: AgentExecutionHold): AgentExecutionAdmission {
     return { runner: hold.runner, runnerShared: hold.runnerShared, signal: hold.signal, attach: handle => hold.attach(handle), confirmHeld: () => hold.confirmHeld() };
-}
-
-/**
- * Releases a dispatched run's capacity once its runner confirms the execution
- * gone. An unconfirmed removal abandons the holder instead: it stays charged
- * until recovery removes the execution through the runner's own hook.
- */
-async function settleDispatchedRun(runtime: ProviderAgentRuntime, hold: AgentExecutionHold): Promise<void> {
-    let confirmed = false;
-    try {
-        if (hold.handle && runtime.admission?.confirmExecutionGone) {
-            confirmed = (await runtime.admission.confirmExecutionGone(hold.handle)) !== 'lease_elapsed';
-        }
-    } catch (error) {
-        logger.error({ runner: hold.runner, error: (error as Error).message }, 'Agent runner could not confirm the execution gone; its admission holder stays charged for recovery');
-        hold.abandon();
-        return;
-    }
-    await hold.finish(confirmed).catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
 }
 
 /**
