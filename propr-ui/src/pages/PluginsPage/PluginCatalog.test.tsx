@@ -38,7 +38,7 @@ describe('Plugins catalog', () => {
   });
 
   it('places decorative category icons by the label and permits only bundled provider marks', async () => {
-    const branded = ['cloudflare', 'discord', 'jira', 'linear', 'sentry', 'slack', 'teams', 'vercel'];
+    const branded = ['cloudflare', 'discord', 'jira', 'linear', 'notion', 'sentry', 'slack', 'teams', 'vercel'];
     const fallback = ['webhooks', 'constructor'];
     const plugins = [...branded, ...fallback].map(id => named(id, id, 'messaging'));
     vi.mocked(listPlugins).mockResolvedValue({ plugins });
@@ -62,25 +62,29 @@ describe('Plugins catalog', () => {
     }
   });
 
-  it('shows the complete Notion badge instead of a generic square and credits the providers still visible after filtering', async () => {
+  it('shows Notion’s cube and keeps trademark notices available without showing the list by default', async () => {
     vi.mocked(listPlugins).mockResolvedValue({ plugins: [
       named('notion', 'Notion', 'context'), named('slack', 'Slack', 'messaging'), named('teams', 'Microsoft Teams', 'messaging'),
       named('cloudflare', 'Cloudflare', 'deployment'), named('vercel', 'Vercel', 'deployment'), named('webhooks', 'Outbound webhooks', 'other'),
     ] });
     renderPluginsPage();
     const notion = await screen.findByRole('link', { name: 'Notion: open' });
-    expect(within(notion).getByRole('img', { name: 'Made for Notion' })).toBeVisible();
-    expect(within(notion).queryByTestId('plugin-mark')).not.toBeInTheDocument();
+    expect(within(notion).getByTestId('plugin-mark')).toHaveAttribute('data-brand', 'notion');
+    expect(within(notion).queryByRole('img', { name: 'Made for Notion' })).not.toBeInTheDocument();
     expect(within(notion).getByTestId('plugin-category')).toHaveTextContent('Context');
     const notices = [/^Notion and the Notion logo/, /^Slack is a trademark and service mark/, /^Microsoft and Microsoft Teams/, /^Cloudflare and the Cloudflare logo/, /^Vercel, the Vercel design,/];
-    for (const notice of notices) expect(screen.getAllByText(notice)).toHaveLength(1);
+    const disclosure = screen.getByText('Trademark notices', { selector: 'summary' });
+    expect(disclosure.parentElement).not.toHaveAttribute('open');
+    for (const notice of notices) expect(screen.getByText(notice)).not.toBeVisible();
+    fireEvent.click(disclosure);
+    for (const notice of notices) expect(screen.getByText(notice)).toBeVisible();
     expect(screen.getByRole('link', { name: 'Cloudflare: open' }).querySelector('sup')).toHaveTextContent('®');
     fireEvent.change(screen.getByLabelText('Category'), { target: { value: 'context' } });
-    expect(screen.getByRole('img', { name: 'Made for Notion' })).toBeVisible();
+    expect(within(notion).getByTestId('plugin-mark')).toHaveAttribute('data-brand', 'notion');
     expect(screen.getByText(notices[0])).toBeVisible();
     for (const notice of notices.slice(1)) expect(screen.queryByText(notice)).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Search by name'), { target: { value: 'no results' } });
-    expect(screen.queryByRole('img', { name: 'Made for Notion' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Trademark notices', { selector: 'summary' })).not.toBeInTheDocument();
     expect(screen.queryByText(notices[0])).not.toBeInTheDocument();
   });
 
