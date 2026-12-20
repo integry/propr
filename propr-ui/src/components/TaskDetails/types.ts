@@ -101,7 +101,7 @@ export interface HistoryItemMetadata {
   /** `agent.runner`: the runner a run was placed on, the runners skipped and any spill. */
   agentRunner?: AgentRunnerPlacement;
   /** Recorded setup, connectivity, emulation and teardown for a remote runner attempt. */
-  remoteRunner?: { event?: string; runner?: string; run?: string; state?: string; step?: string; status?: string; since?: string; architecture?: string | null; outcome?: string; slotReleased?: boolean };
+  remoteRunner?: { event?: string; runner?: string; run?: string; state?: string; step?: string; status?: string; since?: string; architecture?: string | null; outcome?: string; slotReleased?: boolean; reapedAt?: string };
   /** `agent.mcp_policy`: account connectors blocked at a confirmed Claude launch. */
   accountConnectors?: 'blocked';
   pushFailure?: PushFailure;

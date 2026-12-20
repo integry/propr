@@ -131,7 +131,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const timeline = (reason: string, entry: RemoteRunTimelineEvent) => {
         if (!options.taskId || options.costCapExempt) return;
         const taskId = options.taskId;
-        timelineChain = timelineChain.then(() => context.timeline(taskId, reason, entry)).catch(() => {});
+        timelineChain = timelineChain.then(() => context.timeline(taskId, reason, entry,
+            entry.event === 'agent.runner.startup' && entry.step === 'slot' && entry.status === 'completed' ? runId : undefined)).catch(() => {});
     };
     const step = (name: string, status: 'started' | 'progress' | 'completed' | 'failed', detail?: string) => {
         const line = describeStartupStep(runnerId, name, status, detail);

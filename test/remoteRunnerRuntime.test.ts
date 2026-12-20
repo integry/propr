@@ -17,7 +17,7 @@ import { eventually } from '../packages/cli/src/runner/testing/testInstance.ts';
 import { RemoteRunnerRuntime, REMOTE_AGENT_RUNTIME } from '../packages/core/src/agents/runtime/remoteRunnerRuntime.ts';
 import { RemoteRunnerConnection, RemoteRunnerTransportError } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
 import { ephemeralPackageInstall, REMOTE_RUN_PREPARATION_FAILURE_EXIT, REMOTE_RUN_STAGE } from '../packages/core/src/agents/runtime/remote/remoteRunLaunch.ts';
-import type { RemoteRunTimelineEvent } from '../packages/core/src/agents/runtime/remote/remoteRunTimeline.ts';
+import type { RemoteRunTimelineEvent, RemoteRunTimelineRecorder } from '../packages/core/src/agents/runtime/remote/remoteRunTimeline.ts';
 import { RUNNER_MCP_FORWARD_PORT } from '../packages/core/src/agents/runtime/remote/runnerMcpForwardConfig.ts';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
 import { planAgentRunMcpTransport } from '../packages/core/src/agents/runtime/agentRunMcpTransport.ts';
@@ -60,8 +60,8 @@ interface Harness {
     drop(): void;
 }
 
-async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, leaseMarginMs = 0, environment = {}, ephemeral = false }: {
-    runner?: Partial<ProprRunnerOptions>; graceMs?: number; leaseMarginMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
+async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, leaseMarginMs = 0, environment = {}, ephemeral = false, observe }: {
+    observe?: RemoteRunTimelineRecorder; runner?: Partial<ProprRunnerOptions>; graceMs?: number; leaseMarginMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
 } = {}): Promise<Harness> {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-runtime-'));
     const simulator = new DockerSimulator();
@@ -82,7 +82,8 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
             runnerRevoked: async runnerId => { assert.equal(runnerId, 'laptop'); return h.revoked; },
             runnerId: 'laptop', graceMs, leaseMarginMs, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
             environment: { ...process.env, PROPR_INTERNAL_API_URL: 'http://127.0.0.1:4000', ...environment },
-            timeline: async (_taskId, _reason, entry) => { timeline.push(entry); },
+            observeReap: async () => {},
+            timeline: async (task, reason, entry, protocolRun) => { timeline.push(entry); await observe?.(task, reason, entry, protocolRun); },
             channel: async () => {
                 if (h.offline) throw new Error('runner offline');
                 const pair = createInProcessRunnerChannelPair();
@@ -607,6 +608,33 @@ test('restricted remote run enforces its socket allowlist, reports denials and c
     assert.equal(report.restrictedContainers, 1);
     assert.equal(report.allowedConnections, 1);
     assert.deepEqual(report.deniedHosts, [{ host: `denied.example:${port}`, count: 1 }]);
+});
+
+test('pending admitted-run receipt diagnostics neither block synthetic runner start nor hold settlement', { timeout: 5000 }, async t => {
+    let attached: string | undefined, waiting: string | undefined, recorded: string | undefined;
+    let resumeHistory!: () => void;
+    const pendingHistory = new Promise<void>(resolve => { resumeHistory = resolve; });
+    const h = await harness(t, { observe: async (task, _reason, entry, protocolRun) => {
+        if (protocolRun) {
+            assert.equal(task, 'original-task');
+            assert.ok(entry.event === 'agent.runner.startup' && entry.step === 'slot' && entry.status === 'completed');
+            waiting = protocolRun;
+            void pendingHistory.then(() => { recorded = protocolRun; });
+        }
+    } });
+    t.after(resumeHistory);
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'original-task', executionAdmission: {
+        runner: 'laptop', signal: new AbortController().signal, confirmHeld: async () => {},
+        attach: async id => { attached = id; },
+    } });
+    assert.equal((await handle.wait()).exitCode, 0);
+    await handle.release!();
+    assert.equal(h.simulator.containers.size, 0);
+    assert.ok(waiting && waiting === attached && waiting === await runIdOf(handle), 'the delayed write is the original run binding');
+    assert.equal(recorded, undefined, 'settlement did not wait for history');
+    resumeHistory();
+    await eventually(() => recorded === waiting, 1000, 'pending history catches up');
 });
 
 test('a disconnect inside the grace window keeps the run going, shows the runner disconnected, and replays the missed output in order on reattach', async t => {
