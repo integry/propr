@@ -25,9 +25,14 @@ interface ReadOptions {
 const HTTP_BUDGET = 25_000;
 const probeBudget = (settings: Settings) => settings.mode === 'bundled' ? bundledProbeTimeoutMs() : HTTP_BUDGET;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
+// An ordered list is persisted in separate snapshots. Keep the same value
+// (and runner preference order) in both the read guard and the quota scope.
+const usageRuntimeKey = (runtime: AgentConfig['runtime']) => Array.isArray(runtime) ? JSON.stringify(runtime) : runtime;
 
 function matchesUsageConfig(current: AgentConfig | undefined, previous: AgentConfig, explicit?: string): boolean {
-  return !!current?.enabled && current.alias === previous.alias && current.type === previous.type && current.runtime === previous.runtime
+  return !!current?.enabled && current.alias === previous.alias && current.type === previous.type
+    && Array.isArray(current.runtime) === Array.isArray(previous.runtime)
+    && usageRuntimeKey(current.runtime) === usageRuntimeKey(previous.runtime)
     && current.configPath === previous.configPath && (current.type !== 'claude' || configuredClaudeProbeToken(current) === explicit);
 }
 
@@ -69,7 +74,7 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
     const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
     const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
     // Invalidate pre-fix observations and fence in-flight fallbacks when a sibling is configured.
-    const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', Array.isArray(agent.runtime) ? JSON.stringify(agent.runtime) : agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
+    const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', usageRuntimeKey(agent.runtime) ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
       settings.mode, settings.mode === 'external' ? settings.url : '',
       ...(credential ? [credential.scope] : unverified ? ['unverified-credential'] : []),
       ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);

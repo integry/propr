@@ -21,10 +21,27 @@ for (const agent of agents) {
     await mkdir(agent.configPath);
     await writeFile(path.join(agent.configPath, 'auth.json'), JSON.stringify({ fixture: agent.alias }));
 }
-const loadAgents = await persistedUsageAgents(db, () => agents);
+const persistAgents = await persistedUsageAgents(db, () => agents);
+const loadAgents = async (): Promise<AgentConfig[]> => {
+    await persistAgents();
+    const row = await db('system_configs').where({ key: 'agents' }).first('value');
+    // Production loadAgents({ fresh: true }) reads an independent parsed roster.
+    return JSON.parse(row.value);
+};
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
     loadAgentTankSettings: async () => settings, loadAgents,
+} });
+let orderedProbes = 0;
+await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { namedExports: {
+    probeBundledUsageAccount: async (agent: AgentConfig) => {
+        assert.equal(agent.alias, 'ordered');
+        return { name: agent.alias, lastUpdated: new Date().toISOString(), usage: {}, windows: [{ type: 'weekly', label: 'Weekly',
+            used_percent: ++orderedProbes * 10, model: null, resets_in_seconds: null }] };
+    },
+} });
+await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: {
+    getEventPublisher: () => ({ publishUsageUpdate: async () => true }),
 } });
 const { readAccountUsageForAlias, readAccountUsageForDisplay } = await import('../packages/core/src/services/accountUsageSources.js');
 const { AccountUsageLedger } = await import('../packages/core/src/services/accountUsageLedger.js');
@@ -90,4 +107,57 @@ test('history checks the file pin after preparing the final browser revision', a
     assert.equal(read, 2);
     assert.deepEqual(afterSwitch.agents, []);
     assert.equal(afterSwitch.scopeRevision, undefined);
+});
+
+
+test('ordered runtime snapshots keep verified quota and fence runner reordering or replacement', async () => {
+    const agent: AgentConfig = { id: 'ordered', alias: 'ordered', type: 'codex', enabled: true,
+        configPath: path.join(root, 'ordered'), supportedModels: [], runtime: ['docker', 'sprites'] };
+    await mkdir(agent.configPath);
+    await writeFile(path.join(agent.configPath, 'auth.json'), '{"fixture":"ordered-runtime-account"}');
+    const previousObserver = onObserve;
+    const render = () => readAgentTankUsageResponse({ observe: true });
+    agents.push(agent);
+    try {
+        onObserve = async () => {
+            // Independent JSON deserialization: each request and final guard has its own array.
+            const row = await db('system_configs').where({ key: 'agents' }).first('value');
+            const stored = JSON.parse(row.value).find((item: AgentConfig) => item.id === agent.id);
+            assert.notEqual(stored.runtime, agent.runtime);
+            assert.deepEqual(stored.runtime, agent.runtime);
+        };
+        let current = await readAccountUsageForAlias(agent.alias);
+        assert.equal(current?.state, 'fresh');
+        assert.equal(current?.sample?.windows[0].used_percent, 10);
+        assert.equal(orderedProbes, 1);
+        const first = await render();
+        assert.equal(first.agents?.ordered.identityUnverified, undefined);
+        assert.equal(first.agents?.ordered.windows?.[0].used_percent, 10);
+        assert.ok(first.measuredAt?.ordered);
+        assert.ok(first.scopeRevision);
+        assert.equal(orderedProbes, 1, 'a cache read does not need another provider probe');
+
+        for (const [index, runtime] of [['sprites', 'docker'], ['sprites', 'fly-machines']].entries()) {
+            const previousScope = current?.account.scope;
+            onObserve = async () => { agent.runtime = runtime; await loadAgents(); };
+            const changed = await render();
+            assert.equal(changed.agents?.ordered.accountState, 'unknown');
+            assert.deepEqual(changed.agents?.ordered.windows, []);
+            assert.equal(changed.measuredAt?.ordered, undefined);
+            assert.equal(changed.scopeRevision, undefined);
+
+            onObserve = async () => {};
+            const withoutRefresh = await readAccountUsageForAlias(agent.alias, { refresh: false });
+            assert.notEqual(withoutRefresh?.account.scope, previousScope);
+            assert.equal(withoutRefresh?.sample, undefined);
+            assert.equal(orderedProbes, index + 1);
+            current = await readAccountUsageForAlias(agent.alias);
+            assert.equal(current?.state, 'fresh');
+            assert.equal(current?.sample?.windows[0].used_percent, (index + 2) * 10);
+            assert.equal(orderedProbes, index + 2);
+        }
+    } finally {
+        agents.pop();
+        onObserve = previousObserver;
+    }
 });
