@@ -1,4 +1,6 @@
 import type { Request, RequestHandler } from 'express';
+import { OUTBOUND_WEBHOOK_PLUGIN_ID } from '@propr/shared';
+import { changeOutboundWebhookEndpoint } from '../../core/src/plugins/outboundWebhookEndpoints.js';
 import { currentRunnerProviderController, db } from '@propr/core';
 import { PluginError, PluginStore } from '../../core/src/plugins/pluginStore.js';
 import { loadPluginSettingOptions } from '../../core/src/plugins/pluginSettingOptions.js';
@@ -49,6 +51,9 @@ export function createPluginRoutes(store = new PluginStore(db), environment: Nod
   const id = (req: Request) => String(req.params.pluginId);
   const connection = (req: Request) => String(req.params.connectionName);
   const command = (req: Request) => String(req.params.commandName);
+  const outboundOnly = (req: Request) => {
+    if (id(req) !== OUTBOUND_WEBHOOK_PLUGIN_ID) throw new PluginError(404, 'Outbound webhook endpoints are not available for this plugin');
+  };
   return {
     list: handle(async (_req, actor) => ({ plugins: await store.list(actor) })),
     get: handle(async (req, actor) => ({ plugin: await store.get(actor, id(req)) })),
@@ -67,6 +72,19 @@ export function createPluginRoutes(store = new PluginStore(db), environment: Nod
       // A login or placement in this process sees a replaced provider token at once; the worker sees it on its next pass.
       await currentRunnerProviderController()?.pluginChanged(plugin.id).catch(() => undefined);
       return { plugin };
+    }),
+    createOutboundEndpoint: handle(async (req, actor) => {
+      outboundOnly(req);
+      return { plugin: await changeOutboundWebhookEndpoint(store, actor, { type: 'create', input: req.body }) };
+    }),
+    editOutboundEndpoint: handle(async (req, actor) => {
+      outboundOnly(req);
+      return { plugin: await changeOutboundWebhookEndpoint(store, actor, { type: 'edit', endpointId: String(req.params.endpointId), input: req.body }) };
+    }),
+    removeOutboundEndpoint: handle(async (req, actor) => {
+      outboundOnly(req);
+      body(req, []);
+      return { plugin: await changeOutboundWebhookEndpoint(store, actor, { type: 'remove', endpointId: String(req.params.endpointId) }) };
     }),
     setEnabled: handle(async (req, actor) => ({ plugin: await store.setEnabled(actor, id(req), body(req, ['enabled']).enabled) })),
     approve: handle(async (req, actor) => ({ plugin: await store.approve(actor, id(req), body(req, ['acknowledgements'], []).acknowledgements) })),

@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 409
-    documented: 167
+    total: 412
+    documented: 170
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -7588,6 +7588,161 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/PluginAcknowledgementRequest"
+      responses:
+        "200":
+          description: The plugin's new state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PluginResponse"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/plugins/v1/{pluginId}/outbound-endpoints:
+    post:
+      operationId: createPluginOutboundEndpoint
+      summary: Add an independently signed HTTPS endpoint to Outbound webhooks. New endpoints do not receive earlier events.
+      description: |-
+        Durable instance administrator with instance.manage_settings required. Mutations require application/json and X-ProPR-Plugins: 1, and are recorded in the plugin audit trail. Connection secrets are never returned.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          description: Plugin id, for example `example-pack`.
+          schema:
+            type: string
+        - name: X-ProPR-Plugins
+          in: header
+          required: true
+          description: Must equal 1; browser calls require an authorized CORS preflight.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PluginOutboundEndpointCreateRequest"
+      responses:
+        "200":
+          description: The plugin's new state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PluginResponse"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/plugins/v1/{pluginId}/outbound-endpoints/{endpointId}:
+    put:
+      operationId: editPluginOutboundEndpoint
+      summary: Edit the HTTPS URL, event selection or repository filter. Omit the signing secret to keep it. The delivery identity does not change.
+      description: |-
+        Durable instance administrator with instance.manage_settings required. Mutations require application/json and X-ProPR-Plugins: 1, and are recorded in the plugin audit trail. Connection secrets are never returned.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          description: Plugin id, for example `example-pack`.
+          schema:
+            type: string
+        - name: endpointId
+          in: path
+          required: true
+          description: Stable outbound webhook endpoint ID.
+          schema:
+            type: string
+        - name: X-ProPR-Plugins
+          in: header
+          required: true
+          description: Must equal 1; browser calls require an authorized CORS preflight.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PluginOutboundEndpointEditRequest"
+      responses:
+        "200":
+          description: The plugin's new state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PluginResponse"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+    delete:
+      operationId: removePluginOutboundEndpoint
+      summary: Remove the endpoint and delete its sealed signing secret, without transferring its previous deliveries.
+      description: |-
+        Durable instance administrator with instance.manage_settings required. Mutations require application/json and X-ProPR-Plugins: 1, and are recorded in the plugin audit trail. Connection secrets are never returned.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          description: Plugin id, for example `example-pack`.
+          schema:
+            type: string
+        - name: endpointId
+          in: path
+          required: true
+          description: Stable outbound webhook endpoint ID.
+          schema:
+            type: string
+        - name: X-ProPR-Plugins
+          in: header
+          required: true
+          description: Must equal 1; browser calls require an authorized CORS preflight.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PluginEmptyRequest"
       responses:
         "200":
           description: The plugin's new state.
@@ -19302,6 +19457,47 @@ components:
                   - version
                   - secretEnv
                 additionalProperties: false
+            outboundWebhookEndpoints:
+              description: Configured outbound endpoints; signing secrets are never returned.
+              type: object
+              properties:
+                endpoints:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      url:
+                        type: string
+                      events:
+                        type: array
+                        items:
+                          type: string
+                      repositories:
+                        type: array
+                        items:
+                          type: string
+                      hasSigningSecret:
+                        type: boolean
+                    required:
+                      - id
+                      - url
+                      - events
+                      - repositories
+                      - hasSigningSecret
+                    additionalProperties: false
+                eventOptions:
+                  type: array
+                  items:
+                    type: string
+                limit:
+                  type: number
+              required:
+                - endpoints
+                - eventOptions
+                - limit
+              additionalProperties: false
             enableBlockers:
               type: array
               items:
@@ -19662,6 +19858,57 @@ components:
       required:
         - authorizationUrl
         - server
+      additionalProperties: false
+    PluginOutboundEndpointCreateRequest:
+      type: object
+      properties:
+        url:
+          type: string
+          maxLength: 500
+        events:
+          type: array
+          items:
+            type: string
+        repositories:
+          maxItems: 256
+          type: array
+          items:
+            type: string
+        signingSecret:
+          type: string
+          minLength: 32
+          maxLength: 4096
+          description: Write-only signing secret; never returned.
+      required:
+        - url
+        - events
+        - repositories
+        - signingSecret
+      additionalProperties: false
+    PluginOutboundEndpointEditRequest:
+      type: object
+      properties:
+        url:
+          type: string
+          maxLength: 500
+        events:
+          type: array
+          items:
+            type: string
+        repositories:
+          maxItems: 256
+          type: array
+          items:
+            type: string
+        signingSecret:
+          description: Omit to keep the current signing secret. Never returned.
+          type: string
+          minLength: 32
+          maxLength: 4096
+      required:
+        - url
+        - events
+        - repositories
       additionalProperties: false
     PluginRepositoriesRequest:
       type: object
@@ -20318,6 +20565,47 @@ components:
               - version
               - secretEnv
             additionalProperties: false
+        outboundWebhookEndpoints:
+          description: Configured outbound endpoints; signing secrets are never returned.
+          type: object
+          properties:
+            endpoints:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  url:
+                    type: string
+                  events:
+                    type: array
+                    items:
+                      type: string
+                  repositories:
+                    type: array
+                    items:
+                      type: string
+                  hasSigningSecret:
+                    type: boolean
+                required:
+                  - id
+                  - url
+                  - events
+                  - repositories
+                  - hasSigningSecret
+                additionalProperties: false
+            eventOptions:
+              type: array
+              items:
+                type: string
+            limit:
+              type: number
+          required:
+            - endpoints
+            - eventOptions
+            - limit
+          additionalProperties: false
         enableBlockers:
           type: array
           items:

@@ -5,6 +5,8 @@ import {
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { officialPluginCatalog, type PluginCatalogSource } from './pluginCatalog.js';
+import { OUTBOUND_WEBHOOK_PLUGIN_ID } from '@propr/shared';
+import { publicWebhookDestination, storedWebhookDestinations } from './pluginWebhookDestinations.js';
 import { buildPluginContext, retainForRedaction, type PluginContextDeps, type PluginInstallationTarget } from './pluginContext.js';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
 
@@ -160,7 +162,10 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
       input.kind === 'webhook' ? input.webhook : input.kind === 'command' ? input.command : input.event.repository,
       input.deliveryId,
     ]) : undefined;
-    const built = buildPluginContext(target, { ...options, deliveryScope }, handlerName, controller.signal);
+    const outboundEndpoints = pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && input.kind === 'event'
+      ? (await storedWebhookDestinations(options.database, pluginId, target.record.installedAt)).flatMap(row => publicWebhookDestination(row) ?? [])
+      : undefined;
+    const built = buildPluginContext(target, { ...options, deliveryScope, outboundEndpoints }, handlerName, controller.signal);
     finalLogs = built.finalLogs; redact = built.redact; clip = built.clip;
     const value = await withTimeout(() => handler(input, built.ctx), options.timeoutMs ?? PLUGIN_HANDLER_TIMEOUT_MS, controller);
     const result = resultValue(value, resultBytes(input));

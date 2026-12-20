@@ -32,7 +32,8 @@ const PERMANENT_SDK_CODES = new Set(['host_not_allowed', 'insecure_url', 'privat
 /** Statuses that may succeed later: timeouts, rate limits and server errors. Every other non-2xx status is permanent. */
 const transientStatus = (status: number) => status === 408 || status === 425 || status === 429 || status >= 500;
 
-const label = (target: WebhookTarget) => `${target.name.replace('target-', 'Target ')} (${target.host})`;
+const label = (target: WebhookTarget) => target.startSeq === undefined
+  ? `${target.name.replace('target-', 'Target ')} (${target.host})` : `Endpoint (${target.host})`;
 
 async function send(ctx: PluginContext, target: WebhookTarget, event: RepositoryEvent, id: string): Promise<SendFailure | null> {
   const timestamp = String(Math.floor(Date.now() / 1000));
@@ -123,7 +124,7 @@ export interface WebhookDeliveryResult extends Json { event: string; delivered: 
 export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResult>(async (input, ctx) => {
   const { event } = input;
   const name = eventName(event);
-  const targets = matchingDestinations(webhookTargets(ctx.settings), event);
+  const targets = matchingDestinations(webhookTargets(ctx.settings).filter(target => target.startSeq === undefined || event.seq > target.startSeq), event);
   if (!targets.length) return { event: name, delivered: [] };
   const key = `${PROGRESS_PREFIX}${input.deliveryId}`;
   const now = Date.now();
@@ -133,14 +134,26 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
   const transient: SendFailure[] = [];
   const pending = targets.filter(t => !progress.sent.includes(t.name) && !Object.hasOwn(progress.refused, t.name));
   let stored = Boolean(saved);
-  for (const [index, target] of pending.entries()) {
-    const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+  const record = async (target: WebhookTarget, failure: SendFailure | null, checkpoint: boolean) => {
     if (!failure) progress.sent.push(target.name);
     else if (failure.permanent) progress.refused[target.name] = failure.message;
-    else { transient.push(failure); continue; }
-    // Kept before the next send: the run may reach its time limit during a later target, and the
-    // next attempt must then skip this one. The last target's outcome is kept below.
-    if (index < pending.length - 1) { await saveProgress(ctx, key, progress); stored = true; }
+    else { transient.push(failure); return; }
+    if (checkpoint) { await saveProgress(ctx, key, progress); stored = true; }
+  };
+  if (pending.some(target => target.startSeq !== undefined)) {
+    // At most eight administered destinations. A slow endpoint must not block
+    // unattempted siblings; serialize receipt checkpoints as sends settle.
+    let receipts = Promise.resolve();
+    await Promise.all(pending.map(async target => {
+      const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+      receipts = receipts.then(() => record(target, failure, true));
+      await receipts;
+    }));
+  } else {
+    for (const [index, target] of pending.entries()) {
+      const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+      await record(target, failure, index < pending.length - 1);
+    }
   }
   const delivered = targets.filter(t => progress.sent.includes(t.name)).map(t => t.name);
   const refused = targets.flatMap(t => (Object.hasOwn(progress.refused, t.name) ? [progress.refused[t.name]] : []));

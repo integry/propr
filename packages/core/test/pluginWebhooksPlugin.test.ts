@@ -14,6 +14,7 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: { getEventPu
 const { getOfficialPlugin, loadPluginHandlers } = await import('../../plugins/src/index.js');
 const { extensionTestResources } = await import('./helpers/extensionTestResources.js');
 const { drain } = await import('./helpers/pluginDispatcherFixture.js');
+const { changeOutboundWebhookEndpoint } = await import('../src/plugins/outboundWebhookEndpoints.js');
 const { PluginError, PluginStore } = await import('../src/plugins/pluginStore.js');
 const { PluginDispatcher } = await import('../src/plugins/pluginDispatcher.js');
 const { runPluginHandler } = await import('../src/plugins/pluginHandlerRunner.js');
@@ -22,7 +23,7 @@ const { appendRepositoryEvent } = await import('../src/services/repositoryEventJ
 const migrations = await Promise.all([
   '20261013210000_extension_profiles', '20261013220000_extension_grant_network', '20261113000000_extension_library', '20261113120000_extension_oauth',
   '20261114000000_plugin_installations', '20261114180000_plugin_state', '20261112160000_create_repository_events', '20261114120000_add_task_repository_event_domain',
-  '20261115000000_plugin_event_deliveries', '20261116000000_plugin_webhook_keys', '20261116120000_plugin_command_settings',
+  '20261115000000_plugin_event_deliveries', '20261116000000_plugin_webhook_keys', '20261116120000_plugin_command_settings', '20261219170000_create_plugin_webhook_destinations',
 ].map(name => import(`../src/db/migrations/${name}.js`) as Promise<{ up: (database: unknown) => Promise<void> }>));
 
 const ID = 'webhooks';
@@ -34,7 +35,7 @@ const catalog = async () => [manifest];
 /** Hosts the fake resolver knows: three public, one private. */
 const ADDRESSES: Record<string, string> = { 'hooks.public.example': '93.184.216.34', 'hooks.second.example': '93.184.216.35', 'hooks.third.example': '93.184.216.36', 'hooks.private.example': '10.0.0.5' };
 
-interface Sent { host: string; address: string; headers: Record<string, string>; body: string }
+interface Sent { url: string; host: string; address: string; headers: Record<string, string>; body: string }
 
 async function setup(t: TestContext) {
   const database = extensionTestResources(t).database();
@@ -61,7 +62,7 @@ async function setup(t: TestContext) {
     database, environment: ENVIRONMENT, catalog, lookup,
     handlers: (id: string) => loadPluginHandlers(id, { includeDevelopment: false }),
     transport: async (request: { url: URL; address: string; headers: Record<string, string>; body?: Buffer }) => {
-      sent.push({ host: request.url.hostname, address: request.address, headers: { ...request.headers }, body: request.body?.toString('utf8') ?? '' });
+      sent.push({ url: request.url.href, host: request.url.hostname, address: request.address, headers: { ...request.headers }, body: request.body?.toString('utf8') ?? '' });
       const reply = hostAnswers[request.url.hostname] ?? answer;
       const delay = hostDelays[request.url.hostname];
       if (delay) await new Promise<void>(resolve => { const timer = setTimeout(resolve, delay); request.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
@@ -241,4 +242,137 @@ test('targets that accepted before the run reached its time limit are skipped by
   assert.deepEqual(second.result, { event: 'pull_request.merged', delivered: ['target-1', 'target-2', 'target-3'] });
   assert.deepEqual(s.sent.map(r => r.host), ['hooks.public.example', 'hooks.second.example', 'hooks.third.example', 'hooks.third.example']);
   assert.equal(await s.database('plugin_state').where({ plugin_id: ID }).count({ n: '*' }).first().then(r => Number(r?.n)), 0, 'nothing is kept once every target has it');
+});
+
+test('fresh endpoint management is bounded, admin-only, sealed and independent of a numbered first slot', async t => {
+  const s = await setup(t);
+  const initial = await s.store.install('1', ID);
+  assert.deepEqual(initial.outboundWebhookEndpoints?.endpoints, []);
+  await assert.rejects(s.store.setEnabled('1', ID, true), refused(409, /Add an HTTPS endpoint/));
+  const destination = (url: string) => ({
+    type: 'create' as const, input: { url, events: ['pull_request.merged'], repositories: ['Acme/API'], signingSecret: SECRET },
+  });
+  const firstUrl = 'https://hooks.public.example/propr';
+  const refusedLookups = s.lookups.length;
+  await assert.rejects(changeOutboundWebhookEndpoint(s.store, '2', destination(firstUrl)), refused(403, /administrator/));
+  assert.equal(s.lookups.length, refusedLookups);
+  await assert.rejects(changeOutboundWebhookEndpoint(s.store, '1', destination('http://hooks.public.example/propr')), refused(400, /HTTPS|https/));
+  const applied = await changeOutboundWebhookEndpoint(s.store, '1', destination(firstUrl));
+  const first = applied.outboundWebhookEndpoints!.endpoints[0];
+  assert.match(first.id, /^destination-[a-f0-9]{24}$/);
+  assert.deepEqual(first, { id: first.id, url: firstUrl, events: ['pull_request.merged'], repositories: ['acme/api'], hasSigningSecret: true });
+  assert.equal(JSON.stringify(applied).includes(SECRET), false);
+  assert.equal(JSON.stringify(await s.database('plugin_secrets').select('sealed')).includes(SECRET), false);
+  assert.equal((await s.store.setEnabled('1', ID, true)).installation?.enabled, true);
+  await assert.rejects(changeOutboundWebhookEndpoint(s.store, '1', destination(firstUrl)), refused(409, /already configured/));
+  for (let i = 1; i < applied.outboundWebhookEndpoints!.limit; i++) {
+    await changeOutboundWebhookEndpoint(s.store, '1', destination('https://hooks.public.example/webhook-' + i));
+  }
+  await assert.rejects(changeOutboundWebhookEndpoint(s.store, '1', destination('https://hooks.public.example/overflow')), refused(409, /up to 8/));
+  delete s.addresses['hooks.public.example'];
+  const edited = await changeOutboundWebhookEndpoint(s.store, '1', { type: 'edit', endpointId: first.id,
+    input: { url: firstUrl, events: [], repositories: [] } });
+  assert.deepEqual(edited.outboundWebhookEndpoints?.endpoints.find(row => row.id === first.id)?.events, []);
+  assert.equal(await s.store.connectionSecret(ID, first.id + '-secret'), SECRET, 'an unchanged secret is kept, without a DNS lookup on unchanged URLs');
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: first.id });
+  assert.equal(await s.store.connectionSecret(ID, first.id + '-secret'), null);
+  await assert.rejects(changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: first.id }), refused(404, /not found/));
+  s.addresses['hooks.public.example'] = ADDRESSES['hooks.public.example'];
+  const recreated = await changeOutboundWebhookEndpoint(s.store, '1', destination(firstUrl));
+  assert.notEqual(recreated.outboundWebhookEndpoints?.endpoints.find(row => row.url === firstUrl)?.id, first.id);
+  await s.store.uninstall('1', ID, ID);
+  assert.deepEqual(await s.database('plugin_webhook_destinations').select(), []);
+  assert.deepEqual(await s.database('plugin_secrets').select(), []);
+});
+
+test('legacy slots and receipts stay byte-for-byte; added endpoints get only future events and retain stable IDs on retry', async t => {
+  const s = await setup(t);
+  const targetOne = 'https://hooks.public.example/propr';
+  const targetTwo = 'https://hooks.second.example/in';
+  const targetThree = 'https://hooks.third.example/x';
+  await enabled(s, { target1Url: targetOne, target2Url: targetTwo, target3Url: targetThree });
+  for (const id of ['target-2-secret', 'target-3-secret']) await s.store.setConnection('1', ID, id, SECRET);
+  assert.deepEqual((await s.store.get('1', ID)).outboundWebhookEndpoints?.endpoints.map(endpoint => endpoint.id), ['target-1', 'target-2', 'target-3']);
+  const secrets = () => s.database('plugin_secrets').whereIn('connection_name', ['target-1-secret', 'target-2-secret', 'target-3-secret']).orderBy('connection_name');
+  const storedLegacy = await secrets();
+  const old = await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type: 'merged', entityId: 7, prNumber: 7, payload: {} }, { publish: false });
+  s.hostAnswers['hooks.second.example'] = { status: 429 };
+  assert.equal((await runPluginHandler(ID, 'deliver', merged(old!.seq), s.options)).outcome, 'failed');
+  assert.equal(s.sent.length, 3);
+  assert.deepEqual(s.sent.map(send => JSON.parse(send.body).id.split('.').at(-1)), ['target-1', 'target-2', 'target-3']);
+
+  const newSecret = 'synthetic-only-other-endpoint-signing-secret';
+  const fourth = 'hooks.fourth.example';
+  s.addresses[fourth] = '93.184.216.37';
+  const added = await changeOutboundWebhookEndpoint(s.store, '1', { type: 'create',
+    input: { url: 'https://' + fourth + '/events', events: ['pull_request.merged'], repositories: ['acme/api'], signingSecret: newSecret } });
+  const nextId = added.outboundWebhookEndpoints!.endpoints.find(endpoint => endpoint.url.includes(fourth))!.id;
+  assert.deepEqual(await secrets(), storedLegacy);
+  s.hostAnswers['hooks.second.example'] = { status: 204 };
+  s.sent.length = 0;
+  assert.equal((await runPluginHandler(ID, 'deliver', { ...merged(old!.seq), attempt: 2 }, s.options)).outcome, 'succeeded');
+  assert.deepEqual(s.sent.map(send => send.host), ['hooks.second.example'], 'the new endpoint never receives old pending events and old siblings keep receipts');
+
+  const next = await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type: 'merged', entityId: 8, prNumber: 8, payload: {} }, { publish: false });
+  s.hostAnswers[fourth] = { status: 429 };
+  s.sent.length = 0;
+  assert.equal((await runPluginHandler(ID, 'deliver', merged(next!.seq), s.options)).outcome, 'failed');
+  const firstAttempt = s.sent.find(send => send.host === fourth)!;
+  assert.ok(verifies(firstAttempt, newSecret));
+  assert.equal(firstAttempt.headers.authorization, undefined);
+  assert.equal(JSON.parse(firstAttempt.body).id, merged(next!.seq).deliveryId + '.' + nextId);
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'edit', endpointId: nextId,
+    input: { url: 'https://' + fourth + '/updated', events: ['pull_request.merged'], repositories: ['acme/api'] } });
+  s.hostAnswers[fourth] = { status: 204 };
+  s.sent.length = 0;
+  assert.equal((await runPluginHandler(ID, 'deliver', { ...merged(next!.seq), attempt: 2 }, s.options)).outcome, 'succeeded');
+  assert.deepEqual(s.sent.map(send => send.host), [fourth]);
+  assert.equal(s.sent[0].headers['x-propr-delivery'], firstAttempt.headers['x-propr-delivery']);
+  assert.equal(s.sent[0].url, 'https://' + fourth + '/updated');
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: 'target-1' });
+  assert.equal(await s.store.connectionSecret(ID, 'target-1-secret'), null);
+  assert.equal((await s.store.get('1', ID)).installation?.enabled, true);
+  assert.deepEqual((await s.store.get('1', ID)).outboundWebhookEndpoints?.endpoints.map(endpoint => endpoint.id), ['target-2', 'target-3', nextId]);
+});
+
+test('real dispatcher keeps journal cursors and pending deliveries when a managed destination is removed', async t => {
+  const s = await setup(t);
+  await s.store.install('1', ID);
+  const create = (domain: string) => changeOutboundWebhookEndpoint(s.store, '1', {
+    type: 'create', input: { url: 'https://' + domain + '/events', events: ['pull_request.merged'], repositories: ['acme/api'], signingSecret: SECRET },
+  });
+  const primary = 'hooks.public.example', removed = 'hooks.second.example', next = 'hooks.third.example';
+  await create(primary);
+  const targets = await create(removed);
+  const removeId = targets.outboundWebhookEndpoints!.endpoints.find(row => row.url.includes(removed))!.id;
+  await s.store.setEnabled('1', ID, true);
+  const clock = { now: 1_800_000_000_000 };
+  const dispatcher = new PluginDispatcher({ ...s.options, now: () => clock.now, timeoutMs: 5_000, pauseAfterFailures: 100, notify: async () => undefined });
+  const append = (repo: string, prNumber: number) => appendRepositoryEvent(s.database, {
+    repository: repo, domain: 'pull_request', type: 'merged', entityId: prNumber, prNumber, payload: {},
+  }, { publish: false });
+  await append('acme/api', 12);
+  s.hostAnswers[removed] = { status: 429, headers: { 'retry-after': '5' } };
+  assert.equal(await drain(dispatcher), 1);
+  const [delaying] = (await listPluginActivity(s.database, ID)).deliveries;
+  assert.equal(delaying.status, 'retrying');
+  const sentBeforeEdit = s.sent.map(send => send.host).sort();
+  assert.deepEqual(sentBeforeEdit, [primary, removed].sort());
+  const cursors = await s.database('plugin_delivery_cursors').orderBy('repository');
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: removeId });
+  await create(next);
+  assert.deepEqual(await s.database('plugin_delivery_cursors').orderBy('repository'), cursors);
+  assert.deepEqual((await listPluginActivity(s.database, ID)).deliveries, [delaying]);
+  s.sent.length = 0;
+  clock.now += 6_000;
+  assert.equal(await drain(dispatcher), 1);
+  assert.deepEqual(s.sent, [], 'retry does not resend a successful target, resurrect the removed one or backfill the new one');
+  const [settled] = (await listPluginActivity(s.database, ID)).deliveries;
+  assert.equal(settled.status, 'succeeded');
+  assert.equal(settled.deliveryId, delaying.deliveryId);
+  await append('acme/other', 13);
+  await append('acme/api', 14);
+  assert.equal(await drain(dispatcher), 2);
+  assert.deepEqual(s.sent.map(send => send.host).sort(), [primary, next].sort());
+  assert.ok(s.sent.every(send => JSON.parse(send.body).pullRequest.number === 14));
 });

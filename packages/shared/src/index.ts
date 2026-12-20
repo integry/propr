@@ -771,3 +771,5 @@ export {
     isDotSubagentModelId, normalizeDotSubagentDefaults,
     type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
 } from './dotSubagentDefaults.js';
+
+export * from './pluginWebhookDestinations.js';
