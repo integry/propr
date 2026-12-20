@@ -11,7 +11,7 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginBrandAttributions, PluginCategory, PluginMark, PluginProviderName, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
+import { ExternalLink, PluginBrandAttributions, PluginCategory, PluginMark, PluginProviderName, PluginStateBadge, PluginStep, type PluginStepDisplay } from './PluginBits';
 import { PluginProgress } from './PluginProgress';
 import { currentStep, pluginStepStatuses, pluginStepToggleId, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
 import { PluginUseStep } from './PluginUseStep';
@@ -81,7 +81,7 @@ function useStepDisplays(view: PluginView | null, runners: PluginRunners, signin
     if (panelId && lastFocusedPanel.current === panelId && document.getElementById(panelId)?.hidden) completed?.focus();
   }, [currentNumber]);
   const byKey = Object.fromEntries(steps.map(step => [step.key, display(step)])) as Record<PluginStepKey, PluginStepDisplay>;
-  return { steps, current, byKey, open };
+  return { steps, current, byKey, open, keepConfigureOpen: () => setChosen(values => ({ ...values, configure: true })) };
 }
 
 /** The one-line state under the title: the next step to do and why, or that the plugin is set up. */
@@ -135,7 +135,7 @@ export function PluginDetail({ id }: { id: string }) {
   const activity = usePluginActivity(id, Boolean(view?.installation));
   const runners = usePluginRunners(view);
   const canSetUp = Boolean(view?.available && view.manifest);
-  const { steps, current, byKey, open } = useStepDisplays(canSetUp ? view : null, runners, Boolean(detail.signIn));
+  const { steps, current, byKey, open, keepConfigureOpen } = useStepDisplays(canSetUp ? view : null, runners, Boolean(detail.signIn));
   if (!view) {
     return (
       <div className="space-y-4">
@@ -157,13 +157,19 @@ export function PluginDetail({ id }: { id: string }) {
       {detail.notice && <p role="status" className="text-sm text-teal-800">{detail.notice}</p>}
       {canSetUp ? <>
         <PluginInstallStep key={`install:${installationKey}`} step={byKey.install} view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
-        <PluginConnections step={byKey.connect} view={view} actions={{
+        {view.outboundWebhookEndpoints ? <PluginStep step={byKey.connect}>
+          <p className="text-sm text-slate-600">Set each signing secret next to its endpoint in Configure.</p>
+        </PluginStep> : <PluginConnections step={byKey.connect} view={view} chatActions={{
+          busy: detail.busy, error: detail.errors.chatDestination, clearError: detail.clearChatDestinationError,
+          add: detail.addChatDestination, remove: detail.removeChatDestination,
+        }} actions={{
           redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
           signIn: detail.signIn, onRefreshSignIn: () => void detail.refreshSignIn(),
           onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,
           secretError: name => (detail.secretError?.name === name ? detail.secretError.message : undefined),
-        }} />
-        <PluginConfigureStep step={byKey.configure} view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories} />
+        }} />}
+        <PluginConfigureStep step={byKey.configure} view={view} busy={detail.busy} settingsError={detail.errors.settings} onSaveSettings={detail.setSettings} onSaveRepositories={detail.setRepositories}
+          outboundActions={{ error: detail.errors.endpoint, onOpen: () => { detail.clearOutboundError(); keepConfigureOpen(); }, onSave: detail.saveOutboundEndpoint, onRemove: detail.removeOutboundEndpoint }} />
         <PluginEnableStep step={byKey.enable} view={view} busy={detail.busy} onChange={detail.setEnabled} />
         <PluginUseStep step={byKey.use} view={view} runners={runners} onShowWebhooks={() => { const connect = steps.find(step => step.key === 'connect'); if (connect) open(connect); }} />
         <PluginContributions view={view} />

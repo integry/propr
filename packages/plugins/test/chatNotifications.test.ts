@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  PLUGIN_CONNECTION_URL, PluginDeliveryError, PluginSdkError, parsePluginManifest, pluginSecretUrlProblem, validatePluginSettings,
+  CHAT_WEBHOOK_RUNTIME_KEY, PLUGIN_CONNECTION_URL, PluginDeliveryError, PluginSdkError, parsePluginManifest, pluginSecretUrlProblem, validatePluginSettings,
   type PluginHandler, type PluginEventInput, type PluginSettingValues, type RepositoryEvent,
 } from '@propr/shared';
 import { PLUGINS_ROOT, getOfficialPlugin, loadPluginHandlers } from '../src/index.js';
@@ -50,6 +50,7 @@ const PLUGINS = {
 type PluginId = keyof typeof PLUGINS;
 const IDS = Object.keys(PLUGINS) as PluginId[];
 const DESTINATIONS = ['default-webhook', 'webhook-2', 'webhook-3', 'webhook-4'] as const;
+const ADDED_DESTINATION = 'destination-111111111111111111111111';
 /** Every notification kind selected (`runner.connected` is not in the default). */
 const ALL = { events: [...NOTIFICATION_KINDS] };
 const RUNNER_KINDS = NOTIFICATION_KINDS.filter(kind => kind.startsWith('runner.'));
@@ -65,11 +66,13 @@ function settings(id: PluginId, values: PluginSettingValues = {}): PluginSetting
   return { ...Object.fromEntries(Object.entries(manifest.settings.properties).flatMap(([key, s]) => (s.default !== undefined ? [[key, s.default]] : []))), ...result.settings } as PluginSettingValues;
 }
 
-async function kit(id: PluginId, values: PluginSettingValues = {}, secrets: Record<string, string> = Object.fromEntries(DESTINATIONS.map((name, i) => [name, PLUGINS[id].urls[i]]))) {
+async function kit(id: PluginId, values: PluginSettingValues = {}, secrets: Record<string, string> = Object.fromEntries(DESTINATIONS.map((name, i) => [name, PLUGINS[id].urls[i]])), startSeq?: number) {
   const { manifest } = plugin(id);
+  const runtime = startSeq === undefined ? {} : { [CHAT_WEBHOOK_RUNTIME_KEY]: { [ADDED_DESTINATION]: String(startSeq) } };
+  const connections = startSeq === undefined ? manifest.connections : [...manifest.connections, { ...manifest.connections[0], name: ADDED_DESTINATION }];
   const k = createTestPluginContext({
-    pluginId: id, settings: settings(id, values), grantedPermissions: manifest.permissions, outboundHosts: manifest.outboundHosts,
-    connections: manifest.connections.map(c => c.name), connectionDefinitions: manifest.connections, secrets,
+    pluginId: id, settings: { ...settings(id, values), ...runtime }, grantedPermissions: manifest.permissions, outboundHosts: manifest.outboundHosts,
+    connections: connections.map(c => c.name), connectionDefinitions: connections, secrets,
   });
   const accepted = fixture<Responses>(id, 'responses.json').accepted;
   k.respond(() => true, { status: accepted.status, headers: accepted.headers, body: accepted.body });
@@ -223,6 +226,29 @@ for (const id of IDS) {
     }));
     assert.equal(typo.requests.length, 0);
     assert.deepEqual(resolveDestination({ destinations: [{ connection: 'default-webhook', label: 'd' }] }, { repositoryDestinations: { 'acme/api': '' } }, 'acme/api'), { destination: { connection: 'default-webhook', label: 'd' } });
+  });
+
+  test(`${id}: added destination has stable routing after its creation, and removal never sends to Default`, async () => {
+    const values = { repositoryDestinations: { 'Acme/Ops': ADDED_DESTINATION, 'acme/quiet': 'none' } };
+    const secrets = { 'default-webhook': PLUGINS[id].urls[0], [ADDED_DESTINATION]: PLUGINS[id].urls[2] };
+    const k = await kit(id, values, secrets, 10);
+    const merge = (seq: number, repository: string) => eventInput({ ...CHAT_FIXTURE_EVENTS['pull_request.merged'], seq, repository });
+    assert.deepEqual(await k.notify(merge(10, 'acme/ops'), k.ctx), {
+      event: 'pull_request.merged', kind: 'pull_request.merged', destination: ADDED_DESTINATION, skipped: 'destination_added_later',
+    });
+    assert.equal(k.requests.length, 0);
+    assert.deepEqual(await k.notify(merge(11, 'acme/ops'), k.ctx), {
+      event: 'pull_request.merged', kind: 'pull_request.merged', destination: ADDED_DESTINATION, skipped: null,
+    });
+    await k.notify(merge(12, 'acme/quiet'), k.ctx);
+    await k.notify(merge(13, 'acme/other'), k.ctx);
+    assert.deepEqual(k.requests.map(request => request.url), [PLUGINS[id].urls[2], PLUGINS[id].urls[0]]);
+
+    const removed = await kit(id, values, { 'default-webhook': PLUGINS[id].urls[0] });
+    assert.deepEqual(await removed.notify(merge(14, 'acme/ops'), removed.ctx), {
+      event: 'pull_request.merged', kind: 'pull_request.merged', destination: null, skipped: 'destination_unavailable',
+    });
+    assert.equal(removed.requests.length, 0, 'not even a delivery to Default');
   });
 
   test(`${id}: a 429 with Retry-After is retried after the delay`, async () => {

@@ -1,3 +1,5 @@
+import type { ChatWebhookDestinationList } from './pluginChatWebhookDestinations.js';
+import type { OutboundWebhookEndpointList } from './pluginWebhookDestinations.js';
 import { pluginHttpsUrlSettingProblem, type PluginConnectionType, type PluginManifest, type PluginPermission, type PluginSetting, type PluginSettings, type PublicPluginManifest } from './plugins.js';
 
 /**
@@ -100,6 +102,10 @@ export interface PluginView {
   pendingAcknowledgements: PluginPendingAcknowledgement[];
   /** Why enabling is refused right now; empty when the plugin can be enabled. */
   enableBlockers: string[];
+  /** Outbound Webhooks destinations; signing secrets are never returned. */
+  outboundWebhookEndpoints?: OutboundWebhookEndpointList;
+  /** Stable IDs and display names of added chat webhooks. Their URL is always write-only. */
+  chatWebhookDestinations?: ChatWebhookDestinationList;
   /** Managed library items and templates; items are null until the plugin is installed. */
   contributions?: PluginContributionViews;
   /** Instance settings of the plugin's commands: write access and shared command owners. Absent for a plugin not in the registry. */

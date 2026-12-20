@@ -1,4 +1,4 @@
-import { PLUGIN_REPOSITORY_PATTERN, isInstanceEventStream, pluginHttpsUrlHost, type PluginContext, type PluginJsonValue, type RepositoryEvent } from '@propr/shared';
+import { managedWebhookRuntime, outboundWebhookConnection, PLUGIN_REPOSITORY_PATTERN, isInstanceEventStream, pluginHttpsUrlHost, type PluginContext, type PluginJsonValue, type RepositoryEvent } from '@propr/shared';
 import { eventName, readEventSelection, type EventSelection } from '../_shared/eventSelection.js';
 import { runnerCode, runnerCount, runnerDisplayName, runnerErrorSummary, runnerId, runnerUsedBy } from '../_shared/runnerEvents.js';
 
@@ -23,6 +23,7 @@ export const WEBHOOK_SIGNATURE_PREFIX = 'sha256=';
 export interface WebhookTarget extends EventSelection {
   /** `target-<n>`. */
   name: string;
+  startSeq?: number;
   url: string;
   host: string;
   /** The `signing_secret` connection that signs its deliveries. */
@@ -37,6 +38,12 @@ export function webhookTargets(settings: PluginContext['settings']): WebhookTarg
     const host = pluginHttpsUrlHost(url);
     if (typeof url !== 'string' || !host) continue;
     targets.push({ name: `target-${slot}`, url, host, connection: `target-${slot}-secret`, ...readEventSelection(settings, `target${slot}Events`, `target${slot}Repositories`) });
+  }
+  for (const endpoint of managedWebhookRuntime(settings)) {
+    const host = pluginHttpsUrlHost(endpoint.url);
+    if (!host) continue;
+    targets.push({ name: endpoint.id, url: endpoint.url, host, connection: outboundWebhookConnection(endpoint.id),
+      events: endpoint.events, repositories: endpoint.repositories, startSeq: endpoint.startSeq });
   }
   return targets;
 }

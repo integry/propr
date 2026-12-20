@@ -40,7 +40,9 @@ export function neededConnections(view: PluginView): PluginView['connections'] {
   const oauth = view.manifest ? neededPluginOAuthConnections(view.manifest.connections, mcpServersOf(view.manifest)) : [];
   return view.connections.filter(c => pluginConnectionNeeded(c, oauth));
 }
-const disconnected = (view: PluginView) => neededConnections(view).some(c => c.state !== 'connected');
+const disconnected = (view: PluginView) => view.outboundWebhookEndpoints
+  ? !view.outboundWebhookEndpoints.endpoints.some(endpoint => endpoint.url && endpoint.hasSigningSecret)
+  : neededConnections(view).some(c => c.state !== 'connected');
 
 /**
  * The one state badge of a plugin. An upgrade awaiting approval wins; an
