@@ -4,8 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { AntigravityAgent, checkRemoteRuntimeReadiness, closeConnection, shutdownQueue, type Agent, type AgentCredentialCheckResult, type AgentConfig, type AnalysisResult } from '@propr/core';
-import { accountIdentifier } from '../services/agentAccountIdentifier.js';
-import { readStoredAccountIdentifier } from '../services/agentCredentialStore.js';
 import { agentHealthModel, createAgentHealthCheck } from '../services/agentHealthCheck.js';
 
 const config: AgentConfig = {
@@ -17,7 +15,6 @@ const config: AgentConfig = {
 after(async () => { await shutdownQueue(); await closeConnection(); });
 const ok: AnalysisResult = { success: true, response: 'OK', modelUsed: 'gpt-6-luna', executionTimeMs: 1 };
 const expired: AnalysisResult = { ...ok, success: false, response: '', error: 'Login expired' };
-const accountId = '12345678-1234-1234-1234-123456789abc';
 const anthropic = 'pi-anthropic/claude-sonnet-5-5';
 const openrouter = 'pi-openrouter/mistralai/mistral-medium-3-5';
 
@@ -336,88 +333,4 @@ test('Coding Agents health reports an unmapped OpenCode configuration before che
   assert.partialDeepStrictEqual(result, { status: 'error', errorCode: 'runtime_unavailable' });
   assert.match(result?.error ?? '', /Sprites.*managed OpenCode login/);
   assert.doesNotMatch(result?.error ?? '', /HOST_OPENCODE/);
-});
-
-test('Codex health shows only the selected login identifier and rereads it after login', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-account-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'auth.json');
-  const account = { ...config, configPath: dir };
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [account], readAccountIdentifier: readStoredAccountIdentifier, createAgent: () => ({ analyze: async () => ok }),
-  });
-  const tokens = { account_id: accountId, access_token: 'private-access', refresh_token: 'private-refresh' };
-  const login = (email: string) => {
-    const payload = Buffer.from(JSON.stringify({ email, sub: 'private-sub' })).toString('base64url');
-    fs.writeFileSync(file, JSON.stringify({ tokens: { ...tokens, id_token: `header.${payload}.signature` } }));
-  };
-  login('first@example.com');
-  assert.deepEqual(await check(account.id), {
-    agentId: account.id, model: 'gpt-6-luna', status: 'ready', accountIdentifier: 'first@example.com',
-  });
-  login('second@example.com');
-  assert.equal((await check(account.id, true))?.accountIdentifier, 'second@example.com');
-  fs.writeFileSync(file, JSON.stringify({ tokens: { ...tokens, id_token: 'bad.payload.token' } }));
-  assert.equal(await readStoredAccountIdentifier(account), accountId);
-  fs.writeFileSync(file, JSON.stringify({ OPENAI_API_KEY: 'private-key', tokens }));
-  assert.equal(await readStoredAccountIdentifier(account), undefined);
-  fs.writeFileSync(file, 'invalid');
-  assert.equal(await readStoredAccountIdentifier(account), undefined);
-});
-
-test('account labels use provider-specific identity fields and omit ambiguous or key-only logins', async () => {
-  function identify(type: AgentConfig['type'], path: string, value: unknown, defaultModel?: string) {
-    return accountIdentifier({ ...config, type, defaultModel }, (store, file) => {
-      assert.equal(store, type === 'opencode' ? 'data' : 'config');
-      assert.equal(file, path);
-      return Buffer.from(JSON.stringify(value));
-    });
-  }
-  assert.equal(await identify('antigravity', 'antigravity-cli/antigravity-oauth-token', {
-    token: { access_token: 'secret' }, id_token_email: 'google@example.org',
-  }), 'google@example.org');
-  const session = { key: 'secret', user_id: 'google-oauth2|user_1234' };
-  assert.equal(await identify('grok', 'auth.json', { 'cursor::session': session }), 'Google sign-in · user_1234');
-  assert.equal(await identify('grok', 'auth.json', { 'https://auth.x.ai::one': session, 'https://auth.x.ai::two': session }), undefined);
-  assert.equal(await identify('vibe', 'credentials.json', { access_token: 'secret', email: 'vibe@example.org' }), 'vibe@example.org');
-  const auth = {
-    other: { type: 'oauth', access: 'secret', email: 'other@example.org' },
-    openai: { type: 'oauth', access: 'secret', accountId },
-    keyonly: { type: 'api', key: 'secret', email: 'unused@example.org' },
-  };
-  for (const type of ['opencode', 'pi'] as const) {
-    assert.equal(await identify(type, 'auth.json', auth, type + '-openai/model'), accountId);
-    assert.equal(await identify(type, 'auth.json', auth, type + '-keyonly/model'), undefined);
-    assert.equal(await identify(type, 'auth.json', auth, type + '-missing/model'), undefined);
-  }
-});
-
-test('Claude profile email must match the current login and profile failures fall back to its UUID', async () => {
-  const agent = { ...config, type: 'claude' as const };
-  const login = { accountUuid: accountId, accessToken: 'test-token' };
-  let settings = {};
-  const read = (_store: string, file: string) => Buffer.from(JSON.stringify(file === 'settings.json' ? settings : { claudeAiOauth: login }));
-  const profile = (uuid: string) => Response.json({ account: { uuid, email: 'claude@example.org' } });
-  assert.equal(await accountIdentifier(agent, read, async () => profile(accountId)), 'claude@example.org');
-  assert.equal(await accountIdentifier(agent, read, async () => profile('other')), accountId);
-  assert.equal(await accountIdentifier(agent, read, async () => { throw new Error('offline'); }), accountId);
-  assert.equal(await accountIdentifier(agent, read, async () => { login.accessToken = 'changed'; return profile(accountId); }), undefined);
-  settings = { env: { CLAUDE_CODE_OAUTH_TOKEN: 'override' } };
-  assert.equal(await accountIdentifier(agent, read, async () => profile(accountId)), undefined);
-});
-
-test('Grok whoami sees only the selected access session and must still match the active login', async () => {
-  const agent = { ...config, type: 'grok' as const };
-  const login = { user_id: 'google-oauth2|user_1234', key: 'access', refresh_token: 'private', email: null };
-  const read = () => Buffer.from(JSON.stringify({ 'cursor::session': login }));
-  const profile = { isAuthenticated: true, userInfo: { userId: 123, email: 'grok@example.org' } };
-  const identify = (whoami: (data: string) => Promise<unknown>) => accountIdentifier(agent, read, fetch, whoami);
-  let input = '';
-  assert.equal(await identify(async data => { input = data; return profile; }), 'Google sign-in · grok@example.org');
-  assert.deepEqual(JSON.parse(input), { 'cursor::session': { key: 'access', user_id: login.user_id } });
-  const fallback = 'Google sign-in · user_1234';
-  assert.equal(await identify(async () => { throw new Error('unsupported'); }), fallback);
-  const mismatch = { ...profile, userInfo: { ...profile.userInfo, userId: 'other' } };
-  assert.equal(await identify(async () => mismatch), fallback);
-  assert.equal(await identify(async () => { login.key = 'changed'; return profile; }), undefined);
 });

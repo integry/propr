@@ -2,7 +2,6 @@ import { API_BASE_URL, apiFetch, handleApiResponse, shareInFlightApiRead } from 
 
 export interface AgentHealthResult {
   agentId: string;
-  accountIdentifier?: string;
   status: 'ready' | 'error' | 'disabled' | 'preparing';
   model?: string;
   error?: string;

@@ -198,17 +198,6 @@ function getPiHealthCredentials(agent: AgentConfig, health?: AgentHealthState) {
   return health?.credentials;
 }
 
-function AgentAccountLabel({ agent, health }: Pick<AgentCardProps, 'agent' | 'health'>) {
-  if (!agent.enabled || health?.status === 'checking' || !health?.accountIdentifier) return null;
-  const label = agent.type === 'pi' || agent.type === 'opencode' ? 'Default model account' : 'Account';
-  return (
-    <div className="mt-1 break-all text-xs text-slate-600">
-      {label}{' '}
-      <bdi className="font-medium text-slate-800">{health.accountIdentifier}</bdi>
-    </div>
-  );
-}
-
 function AgentRuntimeLabel({ runtime }: { runtime?: string }) {
   if (!runtime || !isBetaAgentRuntime(runtime)) return null;
   return <p className="mt-1 text-xs text-slate-500">
@@ -388,7 +377,6 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
         </div>
       </div>
 
-      <AgentAccountLabel agent={agent} health={health} />
       <AgentCardHealth agent={agent} health={health} onLogin={onLogin} onRecheck={recheckHealth}
         readOnly={readOnly} modelActions={modelActions} />
       {agent.type !== 'dot' && <AgentRuntimeLabel runtime={executionRuntime} />}

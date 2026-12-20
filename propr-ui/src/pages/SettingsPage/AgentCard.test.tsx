@@ -41,20 +41,14 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
-  it('identifies the default model account on multi-provider cards', () => {
-    renderCard({
-      agent: { ...agent, id: 'one', type: 'opencode', alias: 'work' },
-      health: { agentId: 'one', status: 'ready', accountIdentifier: 'work@example.com' },
-    });
-    expect(screen.getByText('Default model account')).toHaveTextContent('work@example.com');
-  });
-
-  it('shows the stored Codex account on the collapsed card', () => {
+  it('ignores a stale account label from an older health response', () => {
+    const staleResponse = { agentId: 'one', status: 'ready' as const, accountIdentifier: 'private@example.test' };
     renderCard({
       agent: { ...agent, id: 'one', type: 'codex', alias: 'work' },
-      health: { agentId: 'one', status: 'ready', accountIdentifier: 'work@example.com' },
+      health: staleResponse,
     });
-    expect(screen.getByText('work@example.com')).toBeVisible();
+    expect(screen.getByText('Ready', { exact: true })).toBeVisible();
+    expect(screen.queryByText('private@example.test')).not.toBeInTheDocument();
   });
 
   it('does not show local image preparation for Dot even with a stale API status', () => {
