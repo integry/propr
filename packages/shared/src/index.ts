@@ -618,6 +618,7 @@ export {
   DEFAULT_AGENT_TANK_MODE,
   agentTankModeFromLegacyEnabled,
   agentTankWindowKey,
+  parseAgentTankResetCountdown,
   type AgentTankAccountState,
   type AgentTankUsageWindow,
   buildAgentTankSettingsRequest,

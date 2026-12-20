@@ -17,7 +17,9 @@ import { X } from 'lucide-react';
 import { formatUsagePercent, getProviderDisplayName, getTextColor, type UsageMetric } from '../agentTankMetrics';
 import { SkeletonBlock } from '../ui/Skeleton';
 import UsageMetricHistoryChart from './UsageMetricHistoryChart';
-import { currentPeriodStart, twoPeriodWindow } from './usageHistoryModel';
+import { formatShortDateTime } from '../../utils/dateFormat';
+import { usageReset, type UsageReset } from './usageReset';
+import { twoPeriodWindow } from './usageHistoryModel';
 import { useDemoMode } from '../../contexts/DemoModeContext';
 import { stripRemainingSuffix } from '../../utils/usageMetricLabels';
 import { useUsageHistoryDisabled, useUsageMetricHistory, type UsageMetricHistoryState } from './useUsageMetricHistory';
@@ -58,7 +60,7 @@ function placeOverlay(anchor: DOMRect, height: number): Position {
   return { top, left, width: OVERLAY_WIDTH };
 }
 
-const OverlayBody: React.FC<{ state: UsageMetricHistoryState | null; metric: UsageMetric }> = ({ state, metric }) => {
+const OverlayBody: React.FC<{ state: UsageMetricHistoryState | null; metric: UsageMetric; reset: UsageReset }> = ({ state, metric, reset }) => {
   if (!state || state.status === 'loading') {
     return <SkeletonBlock className="h-[132px] w-full" />;
   }
@@ -81,7 +83,7 @@ const OverlayBody: React.FC<{ state: UsageMetricHistoryState | null; metric: Usa
       points={points}
       since={state.since}
       until={state.until}
-      periodStart={currentPeriodStart(state, metric.resetsIn, metric.resetsAt)}
+      periodStart={reset.periodStart}
       currentPercent={metric.stale ? undefined : metric.percent}
     />
   );
@@ -93,6 +95,8 @@ interface OverlayPanelProps {
   metric: UsageMetric;
   state: UsageMetricHistoryState | null;
   pinned: boolean;
+  reset: UsageReset;
+  showHistory: boolean;
   position: Position | null;
   onClose: () => void;
   onPointerEnter: (event: React.PointerEvent) => void;
@@ -100,13 +104,13 @@ interface OverlayPanelProps {
 }
 
 const OverlayPanel = React.forwardRef<HTMLDivElement, OverlayPanelProps>(({
-  id, title, metric, state, pinned, position, onClose, onPointerEnter, onPointerLeave,
+  id, title, metric, state, pinned, reset, showHistory, position, onClose, onPointerEnter, onPointerLeave,
 }, ref) => (
   <div
     ref={ref}
     id={id}
     role="dialog"
-    aria-label={`${title} usage history`}
+    aria-label={`${title} ${showHistory ? 'usage history' : 'usage details'}`}
     data-testid="usage-metric-history-overlay"
     className="fixed z-[70] rounded-lg border border-slate-200 bg-white p-3 shadow-lg"
     style={{
@@ -119,11 +123,10 @@ const OverlayPanel = React.forwardRef<HTMLDivElement, OverlayPanelProps>(({
   >
     <div className="mb-2 flex items-start justify-between gap-2">
       <div className="min-w-0">
-        <div className="truncate text-xs font-semibold text-slate-800" title={title}>{title}</div>
-        <div className="text-[11px] text-slate-500">
+        <div className="text-xs font-semibold text-slate-800 [overflow-wrap:anywhere]">{title}</div>
+        {showHistory && <div className="text-[11px] text-slate-500">
           {rangeLabel(state?.periodMs ?? twoPeriodWindow(metric.cycle).periodMs)}
-          {metric.resetsIn ? ` · resets in ${metric.resetsIn}` : ''}
-        </div>
+        </div>}
       </div>
       <div className="flex flex-none items-center gap-1">
         <span className={`text-sm font-semibold ${getTextColor(metric.percent)}`}>{formatUsagePercent(metric.percent)}</span>
@@ -139,7 +142,18 @@ const OverlayPanel = React.forwardRef<HTMLDivElement, OverlayPanelProps>(({
         )}
       </div>
     </div>
-    <OverlayBody state={state} metric={metric} />
+    <dl className="mb-2 grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-0.5 text-[11px]">
+      <dt className="text-slate-500">Reset</dt>
+      <dd className="text-slate-800">
+        {reset.remaining}
+        {reset.deadline !== undefined && <> · <time dateTime={new Date(reset.deadline).toISOString()}>{formatShortDateTime(reset.deadline)} (local)</time></>}
+      </dd>
+      {reset.elapsedPercent !== undefined && <>
+        <dt className="text-slate-500">Window elapsed</dt>
+        <dd className="text-slate-800">{Math.floor(reset.elapsedPercent)}%</dd>
+      </>}
+    </dl>
+    {showHistory && <OverlayBody state={state} metric={metric} reset={reset} />}
   </div>
 ));
 OverlayPanel.displayName = 'OverlayPanel';
@@ -149,11 +163,12 @@ interface UsageMetricHistoryTriggerProps {
   metric: UsageMetric;
   children: React.ReactNode;
   className?: string;
+  reset?: UsageReset;
 }
 
-/** Wraps a metric row so it opens that metric's history; inert without a history key or in demo mode. */
+/** Opens a metric’s details. Known reset data remains readable even when live history is unavailable. */
 export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps> = ({
-  agent, metric, children, className = '',
+  agent, metric, children, className = '', reset = usageReset(metric, undefined, Date.now()),
 }) => {
   const { isDemoMode } = useDemoMode();
   // Demo viewers see the synthetic usage feed but may not read real history.
@@ -167,7 +182,11 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
   const openTimer = useRef<number | undefined>(undefined);
   const closeTimer = useRef<number | undefined>(undefined);
   const dialogId = useId();
-  const state = useUsageMetricHistory(agent, historyKey ?? '', metric.cycle, open && !!historyKey);
+  const canReadHistory = !!historyKey && !historyDisabled;
+  const canOpenDetails = reset.remaining !== 'Not reported';
+  const [detailOnly, setDetailOnly] = useState(false);
+  const showHistory = !!historyKey && !detailOnly && (!historyDisabled || open);
+  const state = useUsageMetricHistory(agent, historyKey ?? '', metric.cycle, open && showHistory);
 
   const clearTimers = useCallback(() => {
     window.clearTimeout(openTimer.current);
@@ -217,13 +236,13 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
   }, [open, close]);
 
   // An overlay that is already open keeps showing why history is unavailable.
-  if (!historyKey || (historyDisabled && !open)) return <div className={className}>{children}</div>;
+  if (!canReadHistory && !open && !canOpenDetails) return <div className={className}>{children}</div>;
 
   const hoverIn = (event: React.PointerEvent) => {
     if (event.pointerType !== 'mouse') return;
     window.clearTimeout(closeTimer.current);
     if (open) return;
-    openTimer.current = window.setTimeout(() => setOpen(true), HOVER_OPEN_DELAY_MS);
+    openTimer.current = window.setTimeout(() => { setDetailOnly(!canReadHistory); setOpen(true); }, HOVER_OPEN_DELAY_MS);
   };
   const hoverOut = (event: React.PointerEvent) => {
     if (event.pointerType !== 'mouse') return;
@@ -237,6 +256,7 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
       close();
       return;
     }
+    if (!open) setDetailOnly(!canReadHistory);
     setOpen(true);
     setPinned(true);
   };
@@ -254,8 +274,9 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
         // Compact cycle names can repeat under several different pools.
-        aria-label={metric.displayLabel ? `${label} ${formatUsagePercent(metric.percent)} used` : undefined}
-        aria-description="Show usage history"
+        aria-label={metric.displayLabel ? `${metric.title ?? label} ${formatUsagePercent(metric.percent)} used` : undefined}
+        aria-description={canReadHistory ? 'Show usage history' : 'Show usage details'}
+        title=""
         className={`cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400 ${className}`}
         onPointerEnter={hoverIn}
         onPointerLeave={hoverOut}
@@ -277,6 +298,8 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
           metric={metric}
           state={state}
           pinned={pinned}
+          reset={reset}
+          showHistory={showHistory}
           position={position}
           onClose={close}
           onPointerEnter={event => {

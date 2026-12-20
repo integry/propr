@@ -9,16 +9,20 @@ export const LOGIN_EXPIRED_LABEL = 'Login expired';
 // The roomy provider panel places the track below the label. Folded rows
 // and individual quotas share a shorter inline track. Only the track clips:
 // rounding the fill itself erases the difference between small percentages.
-export const UsageGauge: React.FC<{ percent: number; fullWidth?: boolean }> = ({ percent, fullWidth }) => (
+export const UsageGauge: React.FC<{ percent: number; elapsedPercent?: number; fullWidth?: boolean }> = ({ percent, elapsedPercent, fullWidth }) => (
   <div className="flex flex-none items-center gap-1">
     <div
       aria-hidden="true"
-      className={`h-1.5 overflow-hidden rounded-full bg-slate-200 ${fullWidth ? 'absolute inset-x-0 bottom-0' : 'w-12 flex-none'}`}
+      className={`h-1.5 overflow-hidden rounded-full bg-slate-200 ${fullWidth ? 'absolute inset-x-0 bottom-0' : 'relative w-12 flex-none'}`}
     >
       <div
         className={`h-full ${getStatusColor(percent)}`}
         style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
       />
+      {elapsedPercent !== undefined && (
+        <span data-testid="usage-window-marker" className="absolute inset-y-0 w-0.5 bg-slate-950 ring-1 ring-white"
+          style={{ left: `${elapsedPercent}%`, transform: `translateX(-${elapsedPercent}%)` }} />
+      )}
     </div>
     <span className={`min-w-11 flex-none whitespace-nowrap text-right text-[11px] font-medium leading-none tabular-nums ${getTextColor(percent)}`}>
       {formatUsagePercent(percent)}
@@ -31,10 +35,11 @@ export const AgentRowStatus: React.FC<{
   agent: AgentUsageData;
   primaryMetric?: UsageMetric | null;
   expanded: boolean;
+  elapsedPercent?: number;
   fullWidth?: boolean;
   quotaErrorDetail?: string;
 }> = ({
-  agent, primaryMetric, expanded, fullWidth, quotaErrorDetail,
+  agent, primaryMetric, elapsedPercent, expanded, fullWidth, quotaErrorDetail,
 }) => {
   if (agent.authError === 'expired') {
     return (
@@ -67,5 +72,5 @@ export const AgentRowStatus: React.FC<{
     );
   }
   if (!primaryMetric || expanded) return null;
-  return <UsageGauge percent={primaryMetric.percent} fullWidth={fullWidth} />;
+  return <UsageGauge percent={primaryMetric.percent} elapsedPercent={elapsedPercent} fullWidth={fullWidth} />;
 };

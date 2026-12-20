@@ -19,7 +19,7 @@ interface UsageMetricHistoryChartProps {
   since: number;
   until: number;
   /** Where the current period began. */
-  periodStart: number;
+  periodStart?: number;
   /** The live value the sidebar row shows, so the line ends on it. */
   currentPercent?: number;
   height?: number;
@@ -42,7 +42,7 @@ const UsageMetricHistoryChart: React.FC<UsageMetricHistoryChartProps> = ({
   const data = useMemo(() => toChartPoints(points, since, until, currentPercent), [points, since, until, currentPercent]);
   const span = until - since;
   const ticks = useMemo(() => [since, since + span / 2, until], [since, span, until]);
-  const showBoundary = periodStart > since && periodStart < until;
+  const showBoundary = periodStart !== undefined && periodStart > since && periodStart < until;
 
   return (
     <div style={{ height }} className="[&_.recharts-surface]:outline-none [&_.recharts-wrapper]:outline-none" data-testid="usage-metric-history-chart">
@@ -66,6 +66,7 @@ const UsageMetricHistoryChart: React.FC<UsageMetricHistoryChartProps> = ({
             tick={{ ...axisProps.tick, fontSize: 10 }}
             tickLine={false}
             axisLine={false}
+            tickMargin={10}
             interval={0}
             allowDataOverflow
           />
