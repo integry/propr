@@ -49,6 +49,7 @@ function Attempt({ attempt }: { attempt: RunnerAttemptDetails }) {
       <Facts facts={facts} />
       <Moments title="Runner setup" moments={attempt.setup} />
       <Moments title="Runner connection" moments={attempt.connection} />
+      {attempt.teardown && <Moments title="Runner teardown" moments={attempt.teardown} />}
     </section>
   );
 }

@@ -19,6 +19,7 @@ export interface RunnerAttemptDetails {
   name?: string;
   setup: RunnerMoment[];
   connection: RunnerMoment[];
+  teardown?: RunnerMoment[];
   emulatedArchitecture?: string;
 }
 
@@ -76,13 +77,27 @@ function addConnection(attempt: AttemptBuilder, remote: Remote, at?: string) {
   attempt.connection.push({ label: STATES[state as keyof typeof STATES], at, durationMs });
 }
 
+function addTeardown(attempt: AttemptBuilder, remote: Remote, at?: string): boolean {
+  // Match the exact attempt. Never use free-text reasons, handles or unrecognized outcomes.
+  if (!attempt.name) return false;
+  const removal = remote.outcome === 'confirmed' ? 'Execution confirmed gone'
+    : remote.outcome === 'lease_elapsed' ? 'Lease elapsed; removal not confirmed'
+    : remote.outcome === 'unconfirmed' ? 'Removal not confirmed' : undefined;
+  if (!removal) return false;
+  // A managed provider's holder can be released without a positive removal report.
+  const label = remote.slotReleased === true ? `${removal}; admission holder released` : removal;
+  (attempt.teardown ??= []).push({ label, at });
+  return true;
+}
+
 function recordAttempt(attempts: Map<string, AttemptBuilder>, item: HistoryItem) {
   const { event, remoteRunner } = item.metadata ?? {};
-  if (!remoteRunner || !isRemoteEvent(event)) return;
+  if (!remoteRunner || (!isRemoteEvent(event) && event !== 'agent.runner.teardown')) return;
   const name = identifier(remoteRunner.run);
   const lookup = name ?? '';
   const attempt: AttemptBuilder = attempts.get(lookup) ?? { name, setup: [], connection: [], waiting: new Map() };
   const at = timeOf(item.timestamp) === undefined ? undefined : item.timestamp;
+  if (event === 'agent.runner.teardown' && !addTeardown(attempt, remoteRunner, at)) return;
   if (event === 'agent.runner.startup') addSetup(attempt, remoteRunner, at);
   if (event === 'agent.runner.connection') addConnection(attempt, remoteRunner, at);
   if (event === 'agent.runner.emulation' && ARCHITECTURES.some(architecture => architecture === remoteRunner.architecture)) {
@@ -140,7 +155,7 @@ function runAttempts(history: HistoryItem[], placementName?: string): RunnerAtte
   const attempts = new Map<string, AttemptBuilder>();
   for (const item of history) recordAttempt(attempts, item);
   if (placementName && !attempts.has(placementName)) attempts.set(placementName, { name: placementName, setup: [], connection: [], waiting: new Map() });
-  return [...attempts.values()].map(({ name, setup, connection, emulatedArchitecture }) => ({ name, setup, connection, emulatedArchitecture }));
+  return [...attempts.values()].map(({ name, setup, connection, teardown, emulatedArchitecture }) => ({ name, setup, connection, teardown, emulatedArchitecture }));
 }
 
 function observedRunnerRuntime(usage?: ComputeUsage): string | undefined {
