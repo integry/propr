@@ -21,13 +21,28 @@ describe('selected runner details', () => {
     ])!;
     expect(detail.facts).toEqual(expect.arrayContaining([
       { label: 'Runner', value: 'gpu', code: true }, { label: 'Configured agent image digest', value: digest, code: true },
-      { label: 'Configured agent CLI', value: 'codex · 1.2.3', code: true }, { label: 'Spill from', value: 'local after 1s', code: false },
+      { label: 'Effective agent CLI', value: 'codex · 1.2.3', code: true }, { label: 'Spill from', value: 'local after 1s', code: false },
     ]));
     expect(detail.usage.map(fact => [fact.label, fact.value])).toEqual([
       ['Run wall time', '6s'], ['Queue time', '0s'], ['Provisioning time', '3s'], ['Peak memory', '1.0 KiB'], ['Estimated compute cost', '$0.12 (provider price)'],
     ]);
     expect(detail.attempts).toEqual([{ name: 'codex-fix-long', setup: [{ label: 'Connect to runner', status: 'Completed', at: at(5), durationMs: 3000 }], connection: [] }]);
     expect(JSON.stringify(detail)).not.toMatch(/sensitive mock reason|private.example|pm-machine/);
+  });
+
+  it.each([
+    { used: '0.171.0', configured: '0.170.0', expected: [['Effective agent CLI', 'codex · 0.171.0'], ['Configured agent CLI', 'codex · 0.170.0']] },
+    { used: '1.2.3', configured: '1.2.3', expected: [['Effective agent CLI', 'codex · 1.2.3']] },
+    { used: '1.2.3', configured: '/mock/private/path', expected: [['Effective agent CLI', 'codex · 1.2.3']] },
+    { used: null, configured: '1.2.3', expected: [['Configured agent CLI', 'codex · 1.2.3']] },
+    { used: '/mock/private/path', configured: undefined, expected: [] },
+  ])('keeps only independently valid CLI facts ($used / $configured)', ({ used, configured, expected }) => {
+    const detail = runnerRunDetails([
+      entry(0, { event: 'agent.runtime', agentRuntime: { agentAlias: 'codex', agentType: 'codex', cliVersion: used, configuredCliVersion: configured, image: 'configured-registry.example:latest' } }),
+      step(1, 'started', 'current'),
+    ])!;
+    expect(detail.facts.filter(fact => fact.label.endsWith(' agent CLI')).map(fact => [fact.label, fact.value])).toEqual(expected);
+    expect(JSON.stringify(detail)).not.toMatch(/mock\/private/);
   });
 
   it('never pairs across containers or physical runners and keeps unpaired started/failed evidence', () => {

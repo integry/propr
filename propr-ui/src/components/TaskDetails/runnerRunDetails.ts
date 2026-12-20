@@ -108,14 +108,20 @@ function latest(history: HistoryItem[], matches: (item: HistoryItem) => boolean)
   for (let index = history.length - 1; index >= 0; index -= 1) if (matches(history[index])) return history[index];
 }
 
+const cliVersion = (value: unknown) =>
+  typeof value === 'string' && /^v?\d+(?:\.\d+){1,3}(?:[-+][\w.-]{1,48})?$/i.test(value) ? value : undefined;
+
 function runtimeFacts(history: HistoryItem[]): RunnerFact[] {
   const runtime = latest(history, item => item.metadata?.event === 'agent.runtime')?.metadata?.agentRuntime;
   if (!runtime) return [];
-  const cli = typeof runtime.cliVersion === 'string' && /^v?\d+(?:\.\d+){1,3}(?:[-+][\w.-]{1,48})?$/i.test(runtime.cliVersion) ? runtime.cliVersion : undefined;
+  const effective = cliVersion(runtime.cliVersion);
+  const configured = cliVersion(runtime.configuredCliVersion);
   const image = typeof runtime.image === 'string' ? /(?:^|@)(sha256:[a-f0-9]{64})$/i.exec(runtime.image)?.[1] : undefined;
   const agent = identifier(runtime.agentAlias);
+  const displayVersion = (version: string) => agent ? `${agent} · ${version}` : version;
   return [
-    ...(cli ? [fact('Configured agent CLI', agent ? `${agent} · ${cli}` : cli, true)] : []),
+    ...(effective ? [fact('Effective agent CLI', displayVersion(effective), true)] : []),
+    ...(configured && configured !== effective ? [fact('Configured agent CLI', displayVersion(configured), true)] : []),
     ...(image ? [fact('Configured agent image digest', image, true)] : []),
   ];
 }

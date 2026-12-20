@@ -34,7 +34,11 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
         }] : []),
         ...(!old ? [{
           state: 'PROCESSING', timestamp: at(1), metadata: {
-            event: 'agent.runtime', agentRuntime: { agentAlias: 'codex', agentType: 'codex', cliVersion: '1.2.3', image: 'configured-registry.example/image@sha256:' + 'a'.repeat(64) },
+            event: 'agent.runtime', agentRuntime: {
+              agentAlias: 'codex', agentType: 'codex', cliVersion: '1.2.3',
+              ...(width === 390 ? { configuredCliVersion: '1.2.4' } : {}),
+              image: 'configured-registry.example/image@sha256:' + 'a'.repeat(64),
+            },
           },
         }] : []),
         step(2, 'started'), step(5, old ? 'failed' : 'completed'),
@@ -60,7 +64,10 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
   await toggle.press('Enter');
   await expect(disclosure.getByText('current-container-only')).toBeVisible();
   await expect(toggle).toBeFocused();
-  await expect(disclosure.getByText('Configured agent CLI', { exact: true })).toBeVisible();
+  await expect(disclosure.locator('dt', { hasText: /^Effective agent CLI$/ }).locator('+ dd')).toHaveText('codex · 1.2.3');
+  const configuredCli = disclosure.locator('dt', { hasText: /^Configured agent CLI$/ }).locator('+ dd');
+  if (width === 390) await expect(configuredCli).toHaveText('codex · 1.2.4');
+  else await expect(configuredCli).toHaveCount(0);
   await expect(disclosure.getByText('Configured agent image digest', { exact: true })).toBeVisible();
   if (width === 320) {
     await expect(disclosure.getByText('Observed runner', { exact: true })).toBeVisible();
