@@ -714,21 +714,39 @@ test('a run on a revoked runner fails as soon as the connection drops, without w
     assert.ok(Date.now() - droppedAt < 5_000, 'cleanup refusal does not hold the task open for the lease');
 });
 
-test('revocation during the ordinary cleanup grace does not infer a gone execution', async t => {
-    const h = await harness(t, { graceMs: 100, leaseMarginMs: 250 });
+test('revocation during the ordinary cleanup grace does not infer a gone execution', { timeout: 5000 }, async t => {
+    const graceMs = 100, leaseMarginMs = 250;
+    // This test checks the worker's grace and revocation gates. Do not let a
+    // short physical lease expire on the simulator while CI is busy starting it.
+    const runnerNow = Date.now();
+    const h = await harness(t, { graceMs, leaseMarginMs, runner: { now: () => runnerNow } });
+    const started = Promise.withResolvers<void>();
+    h.simulator.program = () => started.resolve();
     const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
-    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    await started.promise;
     const runId = await runIdOf(handle);
+    assert.equal((await h.runtime.connection.request({ op: 'inspect', runId })).running, true);
     h.offline = true;
     h.drop();
     await assert.rejects(handle.wait(), /grace window/);
-    let checked = false;
-    let revoked = false;
-    Object.defineProperty(h, 'revoked', { get() { checked = true; return revoked; } });
-    const result = assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), /offline/);
-    await eventually(() => checked, 5_000, 'the owner has decided it is an ordinary disconnect');
-    revoked = true;
-    await result;
+
+    // Advance the worker's cleanup clock only after it has seen a normal
+    // disconnect, so revocation arrives during (not before) the cleanup wait.
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    try {
+        const firstCheck = Promise.withResolvers<void>();
+        let checks = 0, revoked = false;
+        Object.defineProperty(h, 'revoked', { get() { if (++checks === 1) firstCheck.resolve(); return revoked; } });
+        const result = assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), /offline/);
+        await firstCheck.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(checks, 1, 'cleanup is still waiting after the initial unrevoked check');
+        revoked = true;
+        t.mock.timers.tick(graceMs + leaseMarginMs);
+        await result;
+        assert.equal(checks, 2, 'the worker rechecks revocation rather than claiming removal');
+        assert.equal(containerOf(h.simulator)?.state, 'running');
+    } finally { t.mock.timers.reset(); }
 });
 
 test('a transport failure that says Unknown run is not physical removal evidence', async t => {
