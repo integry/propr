@@ -154,5 +154,7 @@ export async function changeOutboundWebhookEndpoint(store: PluginStore, actor: s
     await trx('plugin_installations').where({ plugin_id: pluginId }).update({ ...settings, updated_by: actor, updated_at: now });
     await trx('plugin_audit').insert({ plugin_id: pluginId, at: now, actor, action: 'update_settings', detail: JSON.stringify({ endpointId: id, endpointAction: action.type }) });
   });
-  return store.get(actor, pluginId);
+  const { audit, ...view } = await store.get(actor, pluginId);
+  void audit; // Mutations return the standard plugin view, not the detail audit trail.
+  return view;
 }

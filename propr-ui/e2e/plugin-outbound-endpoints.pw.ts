@@ -62,6 +62,9 @@ for (const width of [320, 1440]) {
       if (i === 2) {
         await form.getByRole('checkbox', { name: 'task.failed' }).uncheck();
         await form.getByRole('checkbox', { name: 'integry/propr', exact: true }).check();
+        if (process.env.PROPR_OUTBOUND_PREVIEW_DIR) {
+          await form.screenshot({ path: process.env.PROPR_OUTBOUND_PREVIEW_DIR + '/outbound-form-' + width + '.png', animations: 'disabled' });
+        }
       }
       await form.getByRole('button', { name: 'Add endpoint' }).click();
       await expect(area.getByText(endpointUrl(i), { exact: true })).toBeVisible();
@@ -71,6 +74,9 @@ for (const width of [320, 1440]) {
     await expect(area.getByText('2 events · 1 repository')).toBeVisible();
     expect(saves[1].repositories).toEqual(['integry/propr']);
     expect(saves[1].events).toEqual(['pull_request.opened', 'pull_request.merged']);
+    await page.getByRole('checkbox', { name: /^Turn the plugin on/ }).check();
+    await expect(page.getByText('Enabled', { exact: true })).toBeVisible();
+    await expect(area.getByRole('listitem')).toHaveCount(2);
     await area.getByRole('button', { name: 'Edit ' + endpointUrl(1), exact: true }).click();
     const edit = area.getByRole('form', { name: 'Edit endpoint' });
     await expect(edit.getByLabel('Replace signing secret')).toHaveValue('');

@@ -14,7 +14,7 @@ export function PluginDestinationList({ title, description, empty, rows, limit, 
         <h3 id={titleId} className="font-medium text-slate-950">{title}</h3>
         <p className="mt-1 text-sm text-slate-600">{description}</p>
       </div>
-      <button type="button" ref={addButton} className={primaryButtonClass + ' whitespace-nowrap'}
+      <button type="button" ref={addButton} className={primaryButtonClass + ' inline-flex items-center gap-1.5 whitespace-nowrap'}
         disabled={addDisabled || rows.length >= limit} onClick={onAdd}>
         <Plus aria-hidden="true" size={16} /> {addLabel}
       </button>

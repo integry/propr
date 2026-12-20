@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { PLUGIN_REPOSITORY_PATTERN, pluginHttpsUrlSettingProblem, type OutboundWebhookEndpoint,
   type OutboundWebhookEndpointInput, type OutboundWebhookEndpointList } from '@propr/shared';
 import { ExtensionItemPicker } from '../SettingsPage/extensions/ExtensionItemPicker';
@@ -14,6 +14,11 @@ export type OutboundEndpointActions = {
 };
 
 const rowLabel = (row: OutboundWebhookEndpoint) => row.url || 'Endpoint needs a URL';
+function EndpointUrl({ endpoint }: { endpoint: OutboundWebhookEndpoint }) {
+  const parts = /^(https:\/\/[^/]+)(.*)$/.exec(endpoint.url);
+  return parts ? <>{parts[1]}<wbr />{parts[2]}</> : rowLabel(endpoint);
+}
+
 const usesAll = (count: number, selected: number) => count === selected ? 'All events' : selected + (selected === 1 ? ' event' : ' events');
 
 function EndpointEditor({ endpoint, eventOptions, repositoryOptions, busy, error, onSave, onCancel }: {
@@ -76,10 +81,17 @@ export function OutboundWebhookEndpoints({ list, repositoryOptions, busy, action
   const [mode, setMode] = useState<{ type: 'add' } | { type: 'edit' | 'remove'; id: string } | null>(null);
   const plus = useRef<HTMLButtonElement>(null);
   const focusBack = useRef<HTMLButtonElement | null>(null);
+  const restoreFocus = useRef<'row' | 'add' | null>(null);
   const managed = list.endpoints;
+  useLayoutEffect(() => {
+    if (busy || mode || !restoreFocus.current) return;
+    const target = restoreFocus.current === 'row' && focusBack.current?.isConnected ? focusBack.current : plus.current;
+    restoreFocus.current = null;
+    target?.focus();
+  }, [busy, mode]);
   const close = (stayOnRow: boolean) => {
+    restoreFocus.current = stayOnRow ? 'row' : 'add';
     setMode(null);
-    requestAnimationFrame(() => (stayOnRow && focusBack.current?.isConnected ? focusBack.current : plus.current)?.focus());
   };
   const editor = (endpoint?: OutboundWebhookEndpoint) => <EndpointEditor endpoint={endpoint} eventOptions={list.eventOptions}
     repositoryOptions={repositoryOptions} busy={busy} error={actions.error} onCancel={() => close(Boolean(endpoint))}
@@ -90,7 +102,7 @@ export function OutboundWebhookEndpoints({ list, repositoryOptions, busy, action
       return <li key={row.id} className="min-w-0 rounded-lg border border-slate-200 bg-white p-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-1 basis-52">
-            <p className="text-sm font-medium text-slate-950 [overflow-wrap:anywhere]">{rowLabel(row)}</p>
+            <p className="text-sm font-medium text-slate-950 [overflow-wrap:anywhere]"><EndpointUrl endpoint={row} /></p>
             <p className="mt-1 text-xs text-slate-600">{usesAll(list.eventOptions.length, row.events.length)} · {row.repositories.length ? row.repositories.length + (row.repositories.length === 1 ? ' repository' : ' repositories') : 'Plugin repository scope'}</p>
             <p className={'mt-1 text-xs ' + (row.hasSigningSecret ? 'text-teal-700' : 'text-amber-800')}>{row.hasSigningSecret ? 'Signing secret set' : 'Signing secret needed'}</p>
           </div>
