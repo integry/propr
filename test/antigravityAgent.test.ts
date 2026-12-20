@@ -6,6 +6,7 @@ import path from 'node:path';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.js';
 import { antigravityCliModelArgs, antigravityModelIdsMatch, toAntigravityCliModelId } from '../packages/core/src/agents/impl/antigravityModelIds.js';
+import { resolveAntigravityModelIdentity } from '../packages/core/src/agents/impl/utils/antigravityModelIdentity.js';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
@@ -268,6 +269,23 @@ describe('toAntigravityCliModelId', () => {
         assert.ok(!antigravityModelIdsMatch('gemini-helium-high', 'Gemini Carbon (High)'));
         // Flash models keep their version number and gain no alternate spelling.
         assert.ok(!antigravityModelIdsMatch('antigravity-gemini-3.6-flash', 'Gemini Flash (Medium)'));
+    });
+
+    test('does not credit a Hydrogen run for an unversioned Argon report', () => {
+        const hydrogen = 'antigravity-gemini-4-hydrogen';
+        const savedArgon = 'antigravity-gemini-4-argon';
+        for (const effort of ['Low', 'Medium', 'High']) {
+            const reported = `Gemini Argon (${effort})`;
+            for (const cliModel of ['gemini-4-hydrogen', `gemini-4-hydrogen-${effort.toLowerCase()}`]) {
+                const result = resolveAntigravityModelIdentity(reported, hydrogen, true, cliModel);
+                assert.match(result.error ?? '', /but .* was requested/);
+                assert.equal(result.modelUsed, reported);
+            }
+        }
+        // A saved Argon selection still routes to Hydrogen, which the provider must actually report.
+        const cliModel = toAntigravityCliModelId(savedArgon, 'high');
+        assert.equal(cliModel, 'gemini-4-hydrogen-high');
+        assert.deepEqual(resolveAntigravityModelIdentity('Gemini Hydrogen (High)', savedArgon, true, cliModel), { modelUsed: hydrogen });
     });
 
     test('selects the closest supported effort going down for GPT-OSS', () => {
