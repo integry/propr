@@ -172,6 +172,10 @@ function ConnectionRow({ connection, declared, help, helpUrl, actions, locked, w
   );
 }
 
+function needsSlackDefaultWebhookHint(pluginId: string, connections: readonly PluginConnectionView[]): boolean {
+  return pluginId === 'slack' && !connections.some(connection => connection.name === 'default-webhook' && connection.state === 'connected');
+}
+
 /** Connect: one row per connection with its state and the action its type needs, then the URL of each webhook the plugin receives. */
 export function PluginConnections({ step, view, actions, chatActions }: {
   step: PluginStepDisplay; view: PluginView; actions: PluginConnectionActions; chatActions?: ChatWebhookActions;
@@ -197,7 +201,7 @@ export function PluginConnections({ step, view, actions, chatActions }: {
           })}
         </ul>
       )}
-      {list && view.id === 'slack' && !connections.some(connection => connection.name === 'default-webhook' && connection.state === 'connected') && (
+      {list && needsSlackDefaultWebhookHint(view.id, connections) && (
         <p className="text-xs text-slate-600">Without a default webhook, unlisted repositories and instance-wide runner events won’t be posted.</p>
       )}
       {list && chatActions && <ChatWebhookDestinations key={view.installation?.installedAt} list={list} actions={chatActions} mappings={view.installation?.settings.repositoryDestinations} />}

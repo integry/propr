@@ -30,7 +30,9 @@ for (const provider of providers) for (const width of [320, 390, 1440]) test(`${
       } } },
       contributes: { ...MANIFEST.contributes, commands: [], mcpServers: [], automationTemplates: [], skills: [] },
     },
-    state: 'enabled', connections: connections.map(({ secretUrl: _, ...connection }, i) => ({ ...connection, state: i < 2 ? 'connected' : 'not_connected', required: false })),
+    state: 'enabled', connections: connections.map(({ type, name, label }, i) => ({
+      type, name, label, state: i < 2 ? 'connected' : 'not_connected', required: false,
+    })),
     installation: { settings: { repositoryDestinations: mappings }, enabled: true, repositories: null, installedBy: '1042', installedAt: NOW, installedVersion: '1.0.0' },
     chatWebhookDestinations: { destinations, limit: 25 }, enableBlockers: [], pendingPermissions: [], pendingAcknowledgements: [], needsApproval: false, audit: [],
   });
