@@ -3,7 +3,7 @@ import {
   PluginAcknowledgementRequest, PluginConnectionRequest, PluginDetailResponse, PluginEnabledRequest, PluginList, PluginRepositoriesRequest, PluginResponse,
   PluginSettingsRequest, PluginUninstallRequest, PluginEmptyRequest, PluginOAuthClientRequest, PluginOAuthCompleteRequest, PluginOAuthStartResponse,
   PluginActivityResponse, PluginDeliveryResponse, PluginHealthResponse, PluginWebhooksResponse, PluginCommandWriteRequest, PluginSharedCommandOwnerRequest,
-  PluginSettingOptionsResponse, PluginOutboundEndpointCreateRequest, PluginOutboundEndpointEditRequest,
+  PluginSettingOptionsResponse, PluginChatDestinationCreateRequest, PluginOutboundEndpointCreateRequest, PluginOutboundEndpointEditRequest,
 } from './schemasPlugins.js';
 import { JsonObject } from './schemas.js';
 import type { RouteDoc } from './types.js';
@@ -38,6 +38,10 @@ export const PLUGIN_ROUTE_DOCS: Record<string, RouteDoc> = {
   [`PUT ${BASE}/:pluginId/repositories`]: mutation('setPluginRepositories', 'Limit the plugin to repositories, or clear the limit (all repositories).', PluginRepositoriesRequest),
   [`PUT ${BASE}/:pluginId/connections/:connectionName`]: mutation('setPluginConnection', 'Set or clear a `token` or `signing_secret` connection. The secret is sealed and write-only.', PluginConnectionRequest, {
     pathParams: { ...pluginId, connectionName: 'Connection name from the manifest.' },
+  }),
+  [`POST ${BASE}/:pluginId/chat-destinations`]: mutation('createPluginChatDestination', 'Add a named Slack, Discord or Teams webhook URL. Its URL is write-only; select the new ID in Repository destinations.', PluginChatDestinationCreateRequest),
+  [`DELETE ${BASE}/:pluginId/chat-destinations/:destinationId`]: mutation('removePluginChatDestination', 'Remove an added chat destination and its sealed URL. Existing mappings do not fall back to Default.', PluginEmptyRequest, {
+    pathParams: { ...pluginId, destinationId: 'Stable named chat destination ID.' },
   }),
   [`POST ${BASE}/:pluginId/outbound-endpoints`]: mutation('createPluginOutboundEndpoint', 'Add an independently signed HTTPS endpoint to Outbound webhooks. New endpoints do not receive earlier events.', PluginOutboundEndpointCreateRequest),
   [`PUT ${BASE}/:pluginId/outbound-endpoints/:endpointId`]: mutation('editPluginOutboundEndpoint', 'Edit the HTTPS URL, event selection or repository filter. Omit the signing secret to keep it. The delivery identity does not change.', PluginOutboundEndpointEditRequest, {

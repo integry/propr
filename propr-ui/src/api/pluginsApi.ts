@@ -67,6 +67,10 @@ export const savePluginOutboundEndpoint = (id: string, endpointId: string | null
   request(plugin(id, `/outbound-endpoints${endpointId ? segment(endpointId) : ''}`), { method: endpointId ? 'PUT' : 'POST', body: data });
 export const removePluginOutboundEndpoint = (id: string, endpointId: string): Plugin =>
   request(plugin(id, `/outbound-endpoints${segment(endpointId)}`), { method: 'DELETE', body: {} });
+export const addPluginChatDestination = (id: string, value: ProprApi.PluginChatDestinationCreateRequest): Plugin =>
+  request(plugin(id, '/chat-destinations'), { method: 'POST', body: value });
+export const removePluginChatDestination = (id: string, destinationId: string): Plugin =>
+  request(plugin(id, `/chat-destinations${segment(destinationId)}`), { method: 'DELETE', body: {} });
 export const startPluginOAuth = (id: string, name: string) =>
   request<ProprApi.PluginOAuthStartResponse>(connection(id, name, '/oauth/start'), { method: 'POST', body: {} });
 export const disconnectPluginOAuth = (id: string, name: string): Plugin =>

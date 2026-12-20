@@ -35,8 +35,9 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
    stores it sealed and never shows it again. It is required to enable the
    plugin; the other webhook URLs are optional.
-4. Optionally add workflows of other channels as **Webhook URL 2** to **4** and
-   map repositories to them in **Repository destinations**.
+4. Under **Connections**, choose **Add webhook URL** to add another channel's
+   webhook. Give it a name, then select that name in **Repository destinations**
+   for each repository that should use it.
 5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
    so the card links to the task.
 6. **Enable** the plugin.
@@ -89,21 +90,19 @@ message, a log line or a result (`packages/plugins/test/chatNotifications.test.t
 
 ### Destinations
 
-Each plugin has four webhook URL connections: **Default webhook URL**
-(`default-webhook`) and **Webhook URL 2** to **4** (`webhook-2` to `webhook-4`).
-Every event goes to the default webhook unless **Repository destinations**
-names another one for its repository:
+Unlisted repositories use **Default webhook URL**. Under **Repository
+destinations**, choose a saved webhook by name for an individual repository, or
+choose **None** to mute it. Repository names are compared without letter case.
+Existing `webhook-2`, `webhook-3` and `webhook-4` mappings still work; there is no
+need to re-enter those URLs.
 
-| Repository (`owner/repo`) | Destination |
-| --- | --- |
-| `acme/web` | `webhook-2` |
-| `acme/sandbox` | `none` |
-
-Repository names are compared without letter case. `none` posts nothing for
-that repository. A destination that is not one of `default-webhook`,
-`webhook-2`, `webhook-3`, `webhook-4` or `none` fails the delivery with a
-message naming the repository. To limit the plugin to some repositories
-altogether, use the plugin's repository limit on the Plugins page.
+Named URLs are write-only. To move a repository to a different URL, add the
+new destination and update its mapping explicitly. Removing a destination
+leaves any old mapping unavailable: its events are not sent to the default
+webhook and do not count as delivery failures. A retry stays bound to its
+original named destination; it is skipped if the repository has since been
+reassigned or muted. Newly added destinations do not receive earlier events.
+To limit the plugin to some repositories altogether, use its repository limit.
 
 Runner events concern the whole ProPR instance, not a repository: they always
 go to the default webhook, whatever **Repository destinations** says, carry no
@@ -177,7 +176,7 @@ than four requests a second to a webhook are throttled with `429`.
 | **Events to post** (`events`) | The events above; all but `runner.connected` by default. |
 | **Review threshold** (`reviewThreshold`) | 1 to 10. Leave empty to use the review's goal, or 8 for an ordinary review. |
 | **ProPR address** (`proprUrl`) | The address people open ProPR at. Messages link to the task when it is set. |
-| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → `webhook-2`, `webhook-3`, `webhook-4` or `none`. |
+| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → a named webhook, Default or None. |
 
 ## Testing it
 

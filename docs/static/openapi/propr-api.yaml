@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 412
-    documented: 170
+    total: 414
+    documented: 172
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -7114,6 +7114,108 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/PluginAcknowledgementRequest"
+      responses:
+        "200":
+          description: The plugin's new state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PluginResponse"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/plugins/v1/{pluginId}/chat-destinations:
+    post:
+      operationId: createPluginChatDestination
+      summary: Add a named Slack, Discord or Teams webhook URL. Its URL is write-only; select the new ID in Repository destinations.
+      description: |-
+        Durable instance administrator with instance.manage_settings required. Mutations require application/json and X-ProPR-Plugins: 1, and are recorded in the plugin audit trail. Connection secrets are never returned.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          description: Plugin id, for example `example-pack`.
+          schema:
+            type: string
+        - name: X-ProPR-Plugins
+          in: header
+          required: true
+          description: Must equal 1; browser calls require an authorized CORS preflight.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PluginChatDestinationCreateRequest"
+      responses:
+        "200":
+          description: The plugin's new state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PluginResponse"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
+  /api/instance/plugins/v1/{pluginId}/chat-destinations/{destinationId}:
+    delete:
+      operationId: removePluginChatDestination
+      summary: Remove an added chat destination and its sealed URL. Existing mappings do not fall back to Default.
+      description: |-
+        Durable instance administrator with instance.manage_settings required. Mutations require application/json and X-ProPR-Plugins: 1, and are recorded in the plugin audit trail. Connection secrets are never returned.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Configuration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          description: Plugin id, for example `example-pack`.
+          schema:
+            type: string
+        - name: destinationId
+          in: path
+          required: true
+          description: Stable named chat destination ID.
+          schema:
+            type: string
+        - name: X-ProPR-Plugins
+          in: header
+          required: true
+          description: Must equal 1; browser calls require an authorized CORS preflight.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PluginEmptyRequest"
       responses:
         "200":
           description: The plugin's new state.
@@ -18744,6 +18846,21 @@ components:
         - health
         - deliveries
       additionalProperties: false
+    PluginChatDestinationCreateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        url:
+          type: string
+          maxLength: 4096
+          description: Write-only HTTPS webhook URL on the provider’s documented hosts and path; never returned.
+      required:
+        - name
+        - url
+      additionalProperties: false
     PluginCommandWriteRequest:
       type: object
       properties:
@@ -19457,6 +19574,29 @@ components:
                   - version
                   - secretEnv
                 additionalProperties: false
+            chatWebhookDestinations:
+              description: Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned.
+              type: object
+              properties:
+                destinations:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      name:
+                        type: string
+                    required:
+                      - id
+                      - name
+                    additionalProperties: false
+                limit:
+                  type: number
+              required:
+                - destinations
+                - limit
+              additionalProperties: false
             outboundWebhookEndpoints:
               description: Configured outbound endpoints; signing secrets are never returned.
               type: object
@@ -20565,6 +20705,29 @@ components:
               - version
               - secretEnv
             additionalProperties: false
+        chatWebhookDestinations:
+          description: Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned.
+          type: object
+          properties:
+            destinations:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                required:
+                  - id
+                  - name
+                additionalProperties: false
+            limit:
+              type: number
+          required:
+            - destinations
+            - limit
+          additionalProperties: false
         outboundWebhookEndpoints:
           description: Configured outbound endpoints; signing secrets are never returned.
           type: object

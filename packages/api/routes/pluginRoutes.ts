@@ -1,5 +1,6 @@
 import type { Request, RequestHandler } from 'express';
 import { OUTBOUND_WEBHOOK_PLUGIN_ID } from '@propr/shared';
+import { changeChatWebhookDestination } from '../../core/src/plugins/chatWebhookDestinations.js';
 import { changeOutboundWebhookEndpoint } from '../../core/src/plugins/outboundWebhookEndpoints.js';
 import { currentRunnerProviderController, db } from '@propr/core';
 import { PluginError, PluginStore } from '../../core/src/plugins/pluginStore.js';
@@ -72,6 +73,13 @@ export function createPluginRoutes(store = new PluginStore(db), environment: Nod
       // A login or placement in this process sees a replaced provider token at once; the worker sees it on its next pass.
       await currentRunnerProviderController()?.pluginChanged(plugin.id).catch(() => undefined);
       return { plugin };
+    }),
+    createChatDestination: handle(async (req, actor) => ({
+      plugin: await changeChatWebhookDestination(store, actor, id(req), { type: 'create', input: body(req, ['name', 'url']) }),
+    })),
+    removeChatDestination: handle(async (req, actor) => {
+      body(req, []);
+      return { plugin: await changeChatWebhookDestination(store, actor, id(req), { type: 'remove', id: String(req.params.destinationId) }) };
     }),
     createOutboundEndpoint: handle(async (req, actor) => {
       outboundOnly(req);

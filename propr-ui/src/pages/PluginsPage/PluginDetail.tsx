@@ -160,7 +160,10 @@ export function PluginDetail({ id }: { id: string }) {
         <PluginInstallStep key={`install:${installationKey}`} step={byKey.install} view={view} busy={detail.busy} onInstall={acks => void detail.install(acks)} onApprove={acks => void detail.approve(acks)} />
         {view.outboundWebhookEndpoints ? <PluginStep step={byKey.connect}>
           <p className="text-sm text-slate-600">Set each signing secret next to its endpoint in Configure.</p>
-        </PluginStep> : <PluginConnections step={byKey.connect} view={view} actions={{
+        </PluginStep> : <PluginConnections step={byKey.connect} view={view} chatActions={{
+          busy: detail.busy, error: detail.errors.chatDestination, clearError: detail.clearChatDestinationError,
+          add: detail.addChatDestination, remove: detail.removeChatDestination,
+        }} actions={{
           redirectUri: detail.redirectUri, busy: detail.busy, oauthBusy: detail.oauthBusy,
           signIn: detail.signIn, onRefreshSignIn: () => void detail.refreshSignIn(),
           onConnect: name => void detail.connectOAuth(name), onDisconnect: name => void detail.disconnectOAuth(name), onSetSecret: detail.setSecret,

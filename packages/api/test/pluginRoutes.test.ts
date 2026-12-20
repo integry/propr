@@ -240,5 +240,27 @@ test('plugin REST API and MCP read tools: administrators only, audited, secret-f
   assert.deepEqual((await call('GET', '/webhooks')).body.plugin.outboundWebhookEndpoints.endpoints, []);
   assert.equal((await call('DELETE', endpointPath + '/' + endpointId, {})).status, 404);
 
+  catalog.push(getOfficialPlugin('slack', { includeDevelopment: false })!.manifest);
+  assert.equal((await call('POST', '/slack/install', {})).status, 200);
+  const chatPath = '/slack/chat-destinations';
+  const chatInput = { name: 'Release notes', url: `https://hooks.slack.com/services/TEST/ROUTED/${SENTINEL}` };
+  assert.equal((await call('POST', `/${ID}/chat-destinations`, chatInput)).status, 404);
+  assert.equal((await call('POST', chatPath, { ...chatInput, secretUrlHosts: ['example.test'] })).status, 400);
+  assert.equal((await call('POST', chatPath, { ...chatInput, url: `https://example.test/services/${SENTINEL}` })).status, 400);
+  const addedChat = await call('POST', chatPath, chatInput);
+  assert.equal(addedChat.status, 200);
+  assertConforms(schemas.PluginResponse, addedChat.body, 'create chat destination');
+  const [chat] = addedChat.body.plugin.chatWebhookDestinations.destinations;
+  assert.deepEqual(chat, { id: chat.id, name: chatInput.name });
+  const savedChat = await call('GET', '/slack');
+  assertConforms(schemas.PluginDetailResponse, savedChat.body, 'read chat destination');
+  assert.deepEqual(savedChat.body.plugin.chatWebhookDestinations.destinations, [chat]);
+  assert.equal((await call('DELETE', `${chatPath}/default-webhook`, {})).status, 404);
+  const removedChat = await call('DELETE', `${chatPath}/${chat.id}`, {});
+  assert.equal(removedChat.status, 200);
+  assertConforms(schemas.PluginResponse, removedChat.body, 'remove chat destination');
+  assert.deepEqual(removedChat.body.plugin.chatWebhookDestinations.destinations, []);
+  assert.equal((await call('DELETE', `${chatPath}/${chat.id}`, {})).status, 404);
+
   for (const text of bodies) assert.ok(!text.includes(SENTINEL), 'no response carries a connection secret');
 });

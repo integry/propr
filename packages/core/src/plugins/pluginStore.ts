@@ -21,6 +21,7 @@ import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
+import { chatWebhookView } from './chatWebhookDestinations.js';
 import { outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
 import { PLUGIN_WEBHOOK_DESTINATION_TABLE } from './pluginWebhookDestinations.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
@@ -138,7 +139,7 @@ export class PluginStore {
   private async view(pluginId: string, { manifest, row, secrets }: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
     const raw = pluginView(pluginId, manifest, row, secrets);
     if (!manifest) return raw;
-    const view = { ...raw, ...await outboundWebhookView(this.database, manifest, row, secrets) };
+    const view = { ...raw, ...await outboundWebhookView(this.database, manifest, row, secrets), ...await chatWebhookView(this.database, manifest, row) };
     // A disabled plugin whose command another enabled plugin has cannot be enabled: say so before the attempt.
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;
     const snapshot = library ?? (await this.library.head()).snapshot;

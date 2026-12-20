@@ -5,7 +5,8 @@ import {
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { officialPluginCatalog, type PluginCatalogSource } from './pluginCatalog.js';
-import { OUTBOUND_WEBHOOK_PLUGIN_ID } from '@propr/shared';
+import { OUTBOUND_WEBHOOK_PLUGIN_ID, isChatWebhookPlugin } from '@propr/shared';
+import { chatWebhookRuntime } from './chatWebhookDestinations.js';
 import { publicWebhookDestination, storedWebhookDestinations } from './pluginWebhookDestinations.js';
 import { buildPluginContext, retainForRedaction, type PluginContextDeps, type PluginInstallationTarget } from './pluginContext.js';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
@@ -130,6 +131,17 @@ async function withTimeout<T>(run: () => Promise<T>, timeoutMs: number, controll
   } finally { clearTimeout(timer); }
 }
 
+async function deliveryDestinations(database: Knex, target: PluginInstallationTarget, handler: string, input: PluginHandlerInput) {
+  if (input.kind !== 'event') return {};
+  const { pluginId, record } = target;
+  if (pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && handler === 'deliver') {
+    const rows = await storedWebhookDestinations(database, pluginId, record.installedAt);
+    return { outboundEndpoints: rows.flatMap(row => publicWebhookDestination(row) ?? []), outboundWebhookEvent: input.event };
+  }
+  if (handler !== 'notify' || !isChatWebhookPlugin(pluginId) || (pluginId === 'slack' && record.settings.mode === 'app')) return {};
+  return { chatDestinations: await chatWebhookRuntime(database, pluginId, record.installedAt), chatRepository: input.event.repository };
+}
+
 /**
  * Run one handler of an installed, enabled plugin: load it from the registry,
  * build its `ctx`, apply the time limit and return the outcome, duration,
@@ -162,11 +174,8 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
       input.kind === 'webhook' ? input.webhook : input.kind === 'command' ? input.command : input.event.repository,
       input.deliveryId,
     ]) : undefined;
-    const outboundWebhookEvent = pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && input.kind === 'event' && handlerName === 'deliver' ? input.event : undefined;
-    const outboundEndpoints = outboundWebhookEvent
-      ? (await storedWebhookDestinations(options.database, pluginId, target.record.installedAt)).flatMap(row => publicWebhookDestination(row) ?? [])
-      : undefined;
-    const built = buildPluginContext(target, { ...options, deliveryScope, outboundEndpoints, outboundWebhookEvent }, handlerName, controller.signal);
+    const destinations = await deliveryDestinations(options.database, target, handlerName, input);
+    const built = buildPluginContext(target, { ...options, deliveryScope, ...destinations }, handlerName, controller.signal);
     finalLogs = built.finalLogs; redact = built.redact; clip = built.clip;
     const value = await withTimeout(() => handler(input, built.ctx), options.timeoutMs ?? PLUGIN_HANDLER_TIMEOUT_MS, controller);
     const result = resultValue(value, resultBytes(input));
