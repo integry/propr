@@ -1,7 +1,12 @@
-import type { IssuesLabeledEvent } from '@octokit/webhooks-types';
+import type { Redis } from 'ioredis';
+import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
+import { retainDeferredIssueLabel, skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
+import { isIssuesLabeledEvent } from './webhookPayloadGuards.js';
+import type { IssuesEvent, IssuesLabeledEvent } from '@octokit/webhooks-types';
 import { db } from '../db/connection.js';
 import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { restoreIssueTrigger } from '../services/taskIntent.js';
+import { normalizeMonitoredRepositoryName } from '../daemon/configLoader.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { hasStaleTriggerLabels, readCurrentIssueLabels, readCurrentTriggerEvidence, type TriggerEvidence } from '../daemon/triggerApplicationEvidence.js';
 import { loadPrimaryProcessingLabels } from '../config/configManager.js';
@@ -33,6 +38,46 @@ export async function shouldRecheckPausedTrigger(payload: IssuesLabeledEvent): P
     if (!triggers.some(trigger => labels.includes(`${trigger}-done`))) return true;
     const name = payload.label?.name;
     return !!name && labels.includes(name) && triggers.includes(name) && await readIssueDispatchMode(db) === 'durable';
+}
+
+/** Connect holds a failed delivery for its own ACK. Direct webhook IDs stay reserved
+ * even on processing failure, so preserve the observation for a live-state check. */
+async function retainRateLimitedTrigger(
+    payload: IssuesLabeledEvent, error: GitHubRateLimitError, redis: Pick<Redis, 'zadd'>,
+): Promise<DeliveryDisposition | null> {
+    const { issue, sender } = payload;
+    if (issue.pull_request || issue.state !== 'open' || !isAuthorizedIssueTriggerActor(sender?.login)
+        || !Number.isSafeInteger(sender?.id) || !Number.isSafeInteger(issue.id) || !Number.isSafeInteger(issue.number)) return null;
+    const trigger = payload.label?.name;
+    const observedAt = Date.parse(issue.updated_at);
+    if (!trigger || !Number.isFinite(observedAt) || !(await loadPrimaryProcessingLabels()).includes(trigger)
+        || !issue.labels?.some(label => (typeof label === 'string' ? label : label.name) === trigger)) return null;
+    await retainDeferredIssueLabel(redis, {
+        kind: 'issue', repository: normalizeMonitoredRepositoryName(payload.repository.full_name), number: issue.number,
+        issueId: issue.id, trigger, senderId: String(sender.id), observedAt, retryAt: error.retryAt, reason: 'github_rate_limited',
+    });
+    return { status: 'ignored', reason: 'github_rate_limited' };
+}
+
+export async function recoverDirectTriggerFailure(payload: IssuesEvent, error: unknown, redis: Pick<Redis, 'zadd'> | null): Promise<DeliveryDisposition> {
+    if (redis && error instanceof GitHubRateLimitError && isIssuesLabeledEvent(payload)) {
+        const retained = await retainRateLimitedTrigger(payload, error, redis);
+        if (retained) return retained;
+    }
+    throw error;
+}
+
+export async function handlePausedIssueTrigger(payload: IssuesEvent, blocker: AgentIntakeBlocker, redis: () => Redis): Promise<DeliveryDisposition> {
+    // Record eligible triggers before any handler can restore labels, post
+    // a follow-up, or begin a GitHub-side transition.
+    if (isIssuesLabeledEvent(payload) && !payload.issue.pull_request
+        && payload.issue.state !== 'closed' && isAuthorizedIssueTriggerActor(payload.sender?.login)) {
+        if (await shouldRecheckPausedTrigger(payload)) {
+            return skipAgentIntake(redis(),
+                { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
+        }
+    }
+    return { status: 'ignored', reason: blocker };
 }
 
 /** Resolves current issue labels for a label event, restoring stale `-processing`/`-cancelled` labels first for a trigger event. */

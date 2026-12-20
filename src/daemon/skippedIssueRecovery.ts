@@ -1,13 +1,13 @@
 import type { Redis } from 'ioredis';
 import {
-    clearAgentIntakeIssueSkips, fetchIssuesForRepo, generateCorrelationId, getAuthenticatedOctokit,
-    getRepos, logger, processDetectedIssue, readAgentIntakeBlocker, readAgentIntakeSkips,
-    type AgentIntakeBlocker,
+    clearAgentIntakeIssueSkips, fetchDeferredDirectIssue, fetchIssuesForRepo, generateCorrelationId, getAuthenticatedOctokit,
+    getGitHubPollingRetryAt, getRepos, GitHubRateLimitError, isMonitoredRepository, logger, normalizeMonitoredRepositoryName, processDetectedIssue,
+    readAgentIntakeBlocker, readAgentIntakeSkips, readDueDeferredIssueLabels, settleDeferredIssueLabel, type AgentIntakeBlocker,
 } from '@propr/core';
 
 export async function readSkippedIssuesByRepository(redis: Redis): Promise<Map<string, Map<number, string[]>>> {
     const repos = new Map<string, Map<number, string[]>>();
-    for (const { member, skip } of await readAgentIntakeSkips(redis, 'issue')) {
+    for (const { member, skip } of await readAgentIntakeSkips(redis, 'issue', undefined, false)) {
         const issues = repos.get(skip.repository) ?? new Map<number, string[]>();
         if (!repos.has(skip.repository)) repos.set(skip.repository, issues);
         issues.set(skip.number, [...(issues.get(skip.number) ?? []), member]);
@@ -42,10 +42,57 @@ export async function scanIssueRepository(
     return issues;
 }
 
+const MAX_DEFERRED_ISSUES_PER_PASS = 5;
+const MIN_DEFERRED_RECHECK_MS = 60_000;
+const DEFERRED_ISSUE_RETENTION_MS = 30 * 86400_000;
+
+async function recoverDeferredDirectIssues(redis: Redis, readBlocker: () => Promise<AgentIntakeBlocker | null>): Promise<void> {
+    const due = await readDueDeferredIssueLabels(redis, Date.now(), MAX_DEFERRED_ISSUES_PER_PASS);
+    for (const { member, receipt } of due) {
+        if (getGitHubPollingRetryAt() > Date.now() || await readBlocker()) return;
+        const repository = normalizeMonitoredRepositoryName(receipt.repository);
+        if (Date.now() - receipt.retryAt >= DEFERRED_ISSUE_RETENTION_MS) {
+            logger.warn({ repository: receipt.repository, issueNumber: receipt.number }, 'Deferred direct issue expired without verified recovery');
+            await settleDeferredIssueLabel(redis, member);
+            continue;
+        }
+        const nextCheck = Date.now() + MIN_DEFERRED_RECHECK_MS;
+        if (!isMonitoredRepository(repository)) {
+            // A disabled or unreadable scope authorizes no GitHub work. The
+            // cache's empty fallback cannot distinguish that from an outage.
+            await settleDeferredIssueLabel(redis, member, nextCheck);
+            continue;
+        }
+        try {
+            const correlationId = generateCorrelationId();
+            const issue = await fetchDeferredDirectIssue(await getAuthenticatedOctokit(), repository, receipt, correlationId);
+            if (issue === 'retry' || issue === 'discard') {
+                await settleDeferredIssueLabel(redis, member, issue === 'retry' ? nextCheck : undefined);
+                continue;
+            }
+            const result = await processDetectedIssue(issue, correlationId, redis, readBlocker);
+            const settled = result.status === 'accepted' || ['job_already_queued', 'user_not_allowed', 'issue_has_terminal_label',
+                'dispatch_replay', 'no_processing_label', 'epic_tracking_issue'].includes(result.reason ?? '');
+            await settleDeferredIssueLabel(redis, member, settled ? undefined : nextCheck);
+        } catch (error) {
+            if (error instanceof GitHubRateLimitError) {
+                await settleDeferredIssueLabel(redis, member, Math.max(nextCheck, error.retryAt));
+                return;
+            }
+            await settleDeferredIssueLabel(redis, member, nextCheck);
+            logger.warn({ repository, issueNumber: receipt.number, error: (error as Error).message }, 'Deferred direct issue could not be verified; retaining for recheck');
+        }
+    }
+}
+
 /** Webhook mode rechecks only issues observed while paused. */
-export async function recoverSkippedIssues(redis: Redis): Promise<void> {
+export async function recoverSkippedIssues(redis: Redis, includeDirect = false): Promise<void> {
     const readBlocker = () => readAgentIntakeBlocker(redis);
-    if (await readBlocker()) return;
+    if (getGitHubPollingRetryAt() > Date.now() || await readBlocker()) return;
+    if (includeDirect) {
+        await recoverDeferredDirectIssues(redis, readBlocker);
+        if (getGitHubPollingRetryAt() > Date.now() || await readBlocker()) return;
+    }
     const skipped = await readSkippedIssuesByRepository(redis);
     const repos = getRepos().filter(repository => skipped.has(repository.toLowerCase()));
     if (!repos.length) return;
@@ -58,10 +105,10 @@ export async function recoverSkippedIssues(redis: Redis): Promise<void> {
     }
 }
 
-export function scheduleSkippedIssueRecovery({ redis, intervalMs }: { redis: Redis; intervalMs: number }): () => Promise<void> {
+export function scheduleSkippedIssueRecovery({ redis, intervalMs, includeDirect = false }: { redis: Redis; intervalMs: number; includeDirect?: boolean }): () => Promise<void> {
     let running: Promise<void> | undefined;
     const scan = (): void => {
-        running ??= recoverSkippedIssues(redis)
+        running ??= recoverSkippedIssues(redis, includeDirect)
             .catch(error => logger.warn({ error: (error as Error).message }, 'Could not recheck issues skipped while intake was paused'))
             .finally(() => { running = undefined; });
     };
