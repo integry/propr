@@ -14,7 +14,11 @@ import { isExportSecretName } from '../src/storage/databaseExportWorker.js';
 import { recoverExpiredExportLocks } from '../src/storage/databaseExportLease.js';
 const SQLite = createRequire(import.meta.url)('better-sqlite3');
 const allow = async () => {};
-async function fixture(t: test.TestContext) {
+const BLOCK_BYTES = 4096;
+async function fixture(t: test.TestContext, availableBytes = 2 * 1024 ** 3) {
+  // Exercise export admission independently of free space on the machine running the suite.
+  // SQLite, the export worker, and the filesystem operations themselves remain real.
+  t.mock.method(fs, 'statfs', async () => ({ bavail: Math.floor(availableBytes / BLOCK_BYTES), bsize: BLOCK_BYTES }));
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'database-export-'));
   const source = path.join(root, 'customer.sqlite');
   const db = new SQLite(source);
@@ -215,12 +219,13 @@ test('ancestor replacement after admission is refused, cancellation releases adm
   assert.equal((await fs.readdir(path.join(f.root, 'exports'))).length, 0);
 });
 
-test('ENOSPC admission fails before creating an export job', async t => {
-  const f = await fixture(t);
-  t.mock.method(fs, 'statfs', async () => ({ bavail: 0, bsize: 4096 }));
-  await assert.rejects(f.start(), /Insufficient export space/);
-  assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
-});
+for (const availableBytes of [0, 3 * 512 * 1024 ** 2 - BLOCK_BYTES]) {
+  test(`ENOSPC admission fails before creating an export job with ${availableBytes} bytes free`, async t => {
+    const f = await fixture(t, availableBytes);
+    await assert.rejects(f.start(), /Insufficient export space/);
+    assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
+  });
+}
 
 test('download refuses hardlinked output and expired jobs', async t => {
   const f = await fixture(t); const job = await f.start(); await settled(f.exports, job.operationId);

@@ -1,15 +1,35 @@
 import assert from 'node:assert/strict';
+import childProcess, { type SpawnOptions } from 'node:child_process';
 import { existsSync, chmodSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { connect as openSocket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, mock, test } from 'node:test';
+import { rootRunner, unprivileged } from '../../../test/helpers/unprivilegedFixture.js';
 import { openRunnerChannel } from '@propr/core';
 import { joinInstance, runDialOutRunner, dialOutStateDir } from '../../cli/src/commands/runnerDialOutCommands.js';
 import { ProcessRunnerBackend } from '../../cli/src/runner/processBackend.js';
 import { runnerKeyPath } from '../../cli/src/runner/joinConfig.js';
 import { TestInstance, eventually } from '../../cli/src/runner/testing/testInstance.js';
 import { FAST_DIAL, cleanups, configDir, directory, installDialOutHarness, secretEnvironment, service, spec, startApi } from './runnerDialOutHarness.js';
+
+// The agent image supplies this fixed executable and the node user; a root-run
+// host test need not have the image installed. Translate only that exact launch
+// to a real unprivileged OS process. Never substitute a pass-through shim or
+// run the requested command as root if the privilege drop fails.
+const imageLauncher = '/usr/local/bin/su-exec';
+if (rootRunner && !existsSync(imageLauncher)) {
+    const spawn = childProcess.spawn;
+    const replacement = mock.method(childProcess, 'spawn', (file: string, args: string[] | SpawnOptions = [], options: SpawnOptions = {}) => {
+        if (file !== imageLauncher) return Array.isArray(args) ? spawn(file, args, options) : spawn(file, args);
+        assert.ok(Array.isArray(args) && args[0] === 'node' && args[1], 'expected the agent-image node launcher');
+        const [program, argv] = unprivileged(args[1], ...args.slice(2));
+        return spawn(program, argv, options);
+    });
+    syncBuiltinESMExports();
+    after(() => { replacement.mock.restore(); syncBuiltinESMExports(); });
+}
 
 installDialOutHarness();
 
@@ -99,7 +119,7 @@ test('lease expiry kills the direct process and ends the session without a remov
     const instance = await connect();
     assert.equal((await instance.request<'capabilities'>({ op: 'capabilities' })).restrictedNetwork, true);
     await instance.request<'start'>({ op: 'start', runId: 'lost', spec: {
-        ...direct, network: { ...direct.network, policy: { mode: 'restricted' } }, args: ['-c', 'echo $$; exec sleep 60'],
+        ...direct, network: { ...direct.network, policy: { mode: 'restricted', allow: [], privateAddressAllow: [] } }, args: ['-c', 'echo $$; exec sleep 60'],
     }, files: [] });
     await instance.waitFor(() => !!instance.output('lost'));
     const pid = Number(instance.output('lost'));
