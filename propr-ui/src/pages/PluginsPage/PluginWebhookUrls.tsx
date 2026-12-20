@@ -21,10 +21,14 @@ function CopyUrl({ endpoint }: { endpoint: Endpoint }) {
   const value = endpoint.url ?? endpoint.path;
   const currentValue = useRef(value);
   currentValue.current = value;
-  useEffect(() => {
+  // Clear the status only when the URL changes (during render, not in a mount effect): a deferred
+  // mount effect could otherwise run after a synchronous Copy failure and wipe its message.
+  const [statusFor, setStatusFor] = useState(value);
+  if (statusFor !== value) {
+    setStatusFor(value);
     setStatus(undefined);
-    return () => clearTimeout(reset.current);
-  }, [value]);
+  }
+  useEffect(() => () => clearTimeout(reset.current), [value]);
   const copy = async () => {
     clearTimeout(reset.current);
     try {
