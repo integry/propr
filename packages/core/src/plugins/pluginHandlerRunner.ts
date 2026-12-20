@@ -162,10 +162,11 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
       input.kind === 'webhook' ? input.webhook : input.kind === 'command' ? input.command : input.event.repository,
       input.deliveryId,
     ]) : undefined;
-    const outboundEndpoints = pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && input.kind === 'event'
+    const outboundWebhookEvent = pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && input.kind === 'event' && handlerName === 'deliver' ? input.event : undefined;
+    const outboundEndpoints = outboundWebhookEvent
       ? (await storedWebhookDestinations(options.database, pluginId, target.record.installedAt)).flatMap(row => publicWebhookDestination(row) ?? [])
       : undefined;
-    const built = buildPluginContext(target, { ...options, deliveryScope, outboundEndpoints }, handlerName, controller.signal);
+    const built = buildPluginContext(target, { ...options, deliveryScope, outboundEndpoints, outboundWebhookEvent }, handlerName, controller.signal);
     finalLogs = built.finalLogs; redact = built.redact; clip = built.clip;
     const value = await withTimeout(() => handler(input, built.ctx), options.timeoutMs ?? PLUGIN_HANDLER_TIMEOUT_MS, controller);
     const result = resultValue(value, resultBytes(input));

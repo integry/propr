@@ -1,4 +1,6 @@
 import type { PluginSettingValues } from './pluginInstallations.js';
+import { PluginSdkError } from './pluginSdk.js';
+import { isInstanceEventStream, type RepositoryEvent } from './repositoryEvents.js';
 
 /** Stable, opaque IDs for the newer destination records. Earlier connection names remain valid for earlier records. */
 export const PLUGIN_WEBHOOK_DESTINATION_ID = /^destination-[a-f0-9]{24}$/;
@@ -49,6 +51,20 @@ export function legacyWebhookEndpoint(settings: Readonly<PluginSettingValues>, s
   };
   const url = settings[`target${slot}Url`];
   return { id: `target-${slot}`, url: typeof url === 'string' ? url : '', events: values('Events'), repositories: values('Repositories') };
+}
+
+/** The queued event's eligibility, applied both when choosing a target and immediately before sending. */
+export function outboundWebhookEventSelected(endpoint: { events: readonly string[]; repositories: readonly string[]; startSeq?: number },
+  event: Pick<RepositoryEvent, 'seq' | 'domain' | 'type' | 'repository'>): boolean {
+  if ((endpoint.startSeq !== undefined && event.seq <= endpoint.startSeq) || !endpoint.events.includes(`${event.domain}.${event.type}`)) return false;
+  if (isInstanceEventStream(event.repository)) return true;
+  const repositories = endpoint.repositories.map(entry => entry.trim().toLowerCase()).filter(Boolean);
+  return !repositories.length || repositories.includes(event.repository.toLowerCase());
+}
+
+/** The endpoint was withdrawn for this event, not refused by its provider. */
+export class OutboundWebhookEventUnselected extends PluginSdkError {
+  constructor() { super('not_found', 'The webhook endpoint no longer selects this event'); }
 }
 
 /** Runtime carries no secrets, only bounded configuration chosen by the trusted installation store. */

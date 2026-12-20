@@ -376,3 +376,107 @@ test('real dispatcher keeps journal cursors and pending deliveries when a manage
   assert.deepEqual(s.sent.map(send => send.host).sort(), [primary, next].sort());
   assert.ok(s.sent.every(send => JSON.parse(send.body).pullRequest.number === 14));
 });
+
+/** Pause one functional delivery before the final authorization but after taking the handler's settings snapshot. */
+function pauseEndpointLookup(s: Awaited<ReturnType<typeof setup>>, targetHost: string) {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  return {
+    started: started.promise, release: () => resume.resolve(),
+    lookup: async (host: string) => {
+      if (host === targetHost) { started.resolve(); await resume.promise; }
+      return s.options.lookup(host);
+    },
+  };
+}
+
+for (const kind of ['managed', 'legacy'] as const) {
+  for (const change of ['events', 'repositories', 'removed', 'still selected'] as const) {
+    test(`an in-flight ${kind} endpoint rechecks selection before send (${change})`, { timeout: 10_000 }, async t => {
+      const s = await setup(t);
+      const host = 'hooks.public.example', sibling = 'hooks.second.example';
+      const url = `https://${host}/events`;
+      const events = ['pull_request.merged', 'pull_request.closed'];
+      const repositories = ['acme/api', 'acme/other'];
+      let endpointId = 'target-1';
+      if (kind === 'legacy') {
+        await enabled(s, { target1Url: url, target1Events: events, target1Repositories: repositories });
+      } else {
+        await s.store.install('1', ID);
+        const existing = await changeOutboundWebhookEndpoint(s.store, '1', {
+          type: 'create', input: { url, events, repositories, signingSecret: SECRET },
+        });
+        endpointId = existing.outboundWebhookEndpoints!.endpoints[0].id;
+      }
+      await changeOutboundWebhookEndpoint(s.store, '1', {
+        type: 'create', input: { url: `https://${sibling}/events`, events, repositories: [], signingSecret: SECRET },
+      });
+      if (kind === 'managed') await s.store.setEnabled('1', ID, true);
+      const gate = pauseEndpointLookup(s, host);
+      const dispatcher = new PluginDispatcher({ ...s.options, lookup: gate.lookup, timeoutMs: 5_000, pauseAfterFailures: 100, notify: async () => undefined });
+      t.after(async () => { gate.release(); await dispatcher.stop(); });
+      await appendRepositoryEvent(s.database, {
+        repository: 'acme/api', domain: 'pull_request', type: 'merged', entityId: 12, prNumber: 12, payload: {},
+      }, { publish: false });
+
+      const inFlight = drain(dispatcher);
+      await Promise.race([gate.started, inFlight.then(() => assert.fail('The delivery finished before the destination lookup'))]);
+      try {
+        await changeOutboundWebhookEndpoint(s.store, '1', change === 'removed' ? { type: 'remove', endpointId } : {
+          type: 'edit', endpointId, input: {
+            url,
+            events: change === 'events' ? ['pull_request.closed'] : ['pull_request.merged'],
+            repositories: change === 'repositories' ? ['acme/other'] : ['Acme/API'],
+          },
+        });
+      } finally { gate.release(); }
+      assert.equal(await inFlight, 1);
+      const [row] = (await listPluginActivity(s.database, ID)).deliveries;
+      assert.equal(row.status, 'succeeded');
+      assert.equal(row.error, null);
+      assert.equal(row.nextAttemptAt, null);
+      assert.deepEqual(s.sent.map(request => request.host).sort(), (change === 'still selected' ? [host, sibling] : [sibling]).sort());
+    });
+  }
+}
+
+test('repairing the URL during a queued attempt keeps the same target ID and retries without resending the successful sibling', { timeout: 10_000 }, async t => {
+  const s = await setup(t);
+  await s.store.install('1', ID);
+  const old = 'hooks.public.example', replacement = 'hooks.third.example', sibling = 'hooks.second.example';
+  const create = (host: string) => changeOutboundWebhookEndpoint(s.store, '1', {
+    type: 'create', input: { url: `https://${host}/events`, events: ['pull_request.merged'], repositories: ['acme/api'], signingSecret: SECRET },
+  });
+  const first = await create(old);
+  const endpointId = first.outboundWebhookEndpoints!.endpoints[0].id;
+  await create(sibling);
+  await s.store.setEnabled('1', ID, true);
+  const gate = pauseEndpointLookup(s, old);
+  const clock = { now: 1_800_000_000_000 };
+  const dispatcher = new PluginDispatcher({ ...s.options, lookup: gate.lookup, now: () => clock.now,
+    timeoutMs: 5_000, retryDelaysMs: [1_000], pauseAfterFailures: 100, notify: async () => undefined });
+  t.after(async () => { gate.release(); await dispatcher.stop(); });
+  await appendRepositoryEvent(s.database, {
+    repository: 'acme/api', domain: 'pull_request', type: 'merged', entityId: 15, prNumber: 15, payload: {},
+  }, { publish: false });
+  const inFlight = drain(dispatcher);
+  await Promise.race([gate.started, inFlight.then(() => assert.fail('The delivery finished before the destination lookup'))]);
+  try {
+    await changeOutboundWebhookEndpoint(s.store, '1', { type: 'edit', endpointId,
+      input: { url: `https://${replacement}/repaired`, events: ['pull_request.merged'], repositories: ['acme/api'] } });
+  } finally { gate.release(); }
+  assert.equal(await inFlight, 1);
+  const [delayed] = (await listPluginActivity(s.database, ID)).deliveries;
+  assert.equal(delayed.status, 'retrying');
+  assert.match(delayed.error!, /URL changed; retry with the current URL/);
+  assert.deepEqual(s.sent.map(request => request.host), [sibling]);
+  clock.now = delayed.nextAttemptAt!;
+  assert.equal(await drain(dispatcher), 1);
+  assert.deepEqual(s.sent.map(request => request.host), [sibling, replacement]);
+  assert.equal(s.sent[1].url, `https://${replacement}/repaired`);
+  assert.equal(s.sent[1].headers['x-propr-delivery'], `${delayed.deliveryId}.${endpointId}`);
+  const [done] = (await listPluginActivity(s.database, ID)).deliveries;
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.deliveryId, delayed.deliveryId);
+  assert.equal(done.attempt, 2);
+});

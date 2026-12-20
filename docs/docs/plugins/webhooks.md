@@ -29,7 +29,8 @@ interface: a manifest, one [handler](../features/plugins.md#handlers) and
    plugin. At least one endpoint with a signing secret must be configured.
 
 Edit an endpoint to change its filters, fix its URL or replace its secret.
-A blank replacement field leaves the saved secret unchanged. Removing an
+A blank replacement field leaves the saved secret unchanged. Queued work
+checks the endpoint’s current event and repository filters just before sending. Removing an
 endpoint deletes its signing secret. Re-adding it creates a new identity and
 does not receive past events or retries. Existing numbered targets appear as
 configured endpoints with their original secrets and delivery identities intact. If you update services separately, finish updating the dispatcher before creating new endpoints; older dispatchers only know the original slots.

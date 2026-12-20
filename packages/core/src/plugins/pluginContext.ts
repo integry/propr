@@ -1,9 +1,9 @@
 import type { PluginCredentialBinding } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  OUTBOUND_WEBHOOK_RUNTIME_KEY, outboundWebhookConnection, pluginHttpsUrlHost, type WebhookEndpointRuntime, PLUGIN_LOG_LIMITS, PluginSdkError, defaultPluginSettings, pluginOutboundHosts, validatePluginSettings,
+  legacyWebhookEndpoint, OUTBOUND_WEBHOOK_LEGACY_SLOTS, OUTBOUND_WEBHOOK_RUNTIME_KEY, outboundWebhookConnection, pluginHttpsUrlHost, type WebhookEndpointRuntime, PLUGIN_LOG_LIMITS, PluginSdkError, defaultPluginSettings, pluginOutboundHosts, validatePluginSettings,
   type PluginContext, type PluginHttpFetch, type PluginInstallationRecord, type PluginJsonValue, type PluginLogLevel, type PluginLogLine,
-  type PluginAuditAction, type PluginLogger, type PluginManifest, type PluginPermission, type PluginSecretUrl,
+  type PluginAuditAction, type PluginLogger, type PluginManifest, type PluginPermission, type PluginSecretUrl, type RepositoryEvent,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
@@ -11,7 +11,7 @@ import { redactExtensionOutput } from '../extensions/extensionOutput.js';
 import { basicCredentials, createPluginHttp, scrubCredentialValues, secretUrlCredentials, type PluginHttpTransport } from './pluginHttp.js';
 import { githubPluginProprBackend } from './pluginProprBackend.js';
 import { pluginActor, scopedProprClient, type PluginProprBackend, type PluginProprCallOutcome, type PluginProprCallRecord, type PluginProprCallScope } from './pluginProprClient.js';
-import { activeWebhookDestination } from './pluginWebhookDestinations.js';
+import { authorizeOutboundWebhookEvent } from './pluginWebhookDestinations.js';
 import { pluginStateStore, requireInstallation, type PluginInstallationAuthority, type PluginStateWriteGuard } from './pluginStateStore.js';
 
 /** An installed plugin as a handler runs it: the current manifest and the installation record. */
@@ -21,6 +21,8 @@ export interface PluginContextDeps {
   database: Knex;
   /** Trusted, non-secret destination projection for a built-in Outbound Webhooks event. */
   outboundEndpoints?: readonly WebhookEndpointRuntime[];
+  /** The actual queued event for an official outbound delivery, not handler-supplied metadata. */
+  outboundWebhookEvent?: RepositoryEvent;
   /** Trusted delivery scope, if this invocation may be retried. */
   deliveryScope?: string;
   environment?: NodeJS.ProcessEnv;
@@ -247,12 +249,19 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   }));
   // The manifest's hosts and those of the URL settings it names, as this run's settings have them.
   const outboundHosts = pluginOutboundHosts(manifest, settings);
+  const legacyEndpoints = deps.outboundWebhookEvent ? OUTBOUND_WEBHOOK_LEGACY_SLOTS.map(slot => legacyWebhookEndpoint(settings, slot)) : [];
   const http = (connection?: string): PluginHttpFetch => {
     let credential: (() => Promise<string>) | undefined;
     let credentialUse: 'bearer' | 'raw' | 'basic' | 'signature' | 'url' = 'bearer';
     let secretUrl: PluginSecretUrl | undefined;
     let binding: PluginCredentialBinding | undefined;
-    const destination = connection === undefined ? undefined : outboundEndpoints.find(endpoint => outboundWebhookConnection(endpoint.id) === connection);
+    const destination = outboundEndpoints.find(endpoint => outboundWebhookConnection(endpoint.id) === connection);
+    const outboundTarget = destination ?? legacyEndpoints.find(endpoint => outboundWebhookConnection(endpoint.id) === connection);
+    const outboundEvent = deps.outboundWebhookEvent;
+    const authorizeOutbound = outboundTarget && outboundEvent ? () => authorizeOutboundWebhookEvent(deps.database, {
+      pluginId, installation, endpoint: outboundTarget, event: outboundEvent,
+      legacySettings: current => handlerSettings(manifest, { ...record, settings: current }),
+    }) : undefined;
     if (connection !== undefined) {
       const declared = destination ? { type: 'signing_secret' as const } : manifest.connections.find(c => c.name === connection);
       if (!declared) throw new PluginSdkError('connection_unavailable', `The plugin declares no connection ${String(connection).slice(0, 48)}`);
@@ -264,7 +273,12 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
         const observe = declared.type === 'token' && deps.observeCredential ? (generation: string) => { binding = { connection, generation }; } : undefined;
         const secret = deps.connectionSecret ? await deps.connectionSecret(pluginId, connection)
           : await defaultConnectionSecret({ database: deps.database, environment, allowDisabled, observe }, pluginId, connection, installation);
-        if (!secret) throw new PluginSdkError('connection_unavailable', `Connection ${connection} is not set`);
+        if (!secret) {
+          // Removing an endpoint also removes its secret. Treat that as a
+          // skipped delivery, not a bad secret for a destination still active.
+          await authorizeOutbound?.();
+          throw new PluginSdkError('connection_unavailable', `Connection ${connection} is not set`);
+        }
         // A secret URL is redacted whole and by its path and query, which carry its credential.
         // Basic credentials are redacted whole and by their secret part (the API token) too.
         credentials.push(...(credentialUse === 'url' ? secretUrlCredentials(secret) : credentialUse === 'basic' ? basicCredentials(secret) : [secret]));
@@ -274,17 +288,15 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     const fetch = createPluginHttp({
       outboundHosts: destination ? [pluginHttpsUrlHost(destination.url) ?? ''] : outboundHosts,
       credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
-      authorize: destination ? async () => {
-        await authorize.request();
-        if (!await activeWebhookDestination(deps.database, pluginId, record.installedAt, destination)) {
-          throw new PluginSdkError('connection_unavailable', 'The webhook endpoint was removed or changed');
-        }
-      } : credential ? authorize.request : undefined,
-      onDecision: ({ host, allowed, reason }) => write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) }),
+      authorize: authorizeOutbound ?? (credential ? authorize.request : undefined),
+      onDecision: ({ host, allowed, reason }) => {
+        if (authorizeOutbound && reason === 'not_found') { write('debug', `Skipped webhook endpoint at ${host} because it no longer selects the event`); return; }
+        write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) });
+      },
     });
-    if (!deps.observeCredential && !destination) return fetch;
+    if (!deps.observeCredential && !outboundTarget) return fetch;
     return async (url, init) => {
-      if (destination && url !== destination.url) throw new PluginSdkError('host_not_allowed', 'This connection belongs to another webhook endpoint');
+      if (outboundTarget && url !== outboundTarget.url) throw new PluginSdkError('host_not_allowed', 'This connection belongs to another webhook endpoint');
       const response = await fetch(url, init);
       if (binding) deps.observeCredential?.(response, response.status, binding);
       return response;

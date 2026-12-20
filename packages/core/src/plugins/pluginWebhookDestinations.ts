@@ -1,6 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
-import { PLUGIN_WEBHOOK_DESTINATION_ID, type WebhookEndpointRuntime } from '@propr/shared';
+import {
+  isInstanceEventStream, legacyWebhookEndpoint, legacyWebhookSlot, outboundWebhookEventSelected, OutboundWebhookEventUnselected,
+  PLUGIN_WEBHOOK_DESTINATION_ID, PluginSdkError, type PluginSettingValues, type RepositoryEvent, type WebhookEndpointRuntime,
+} from '@propr/shared';
+import { requireInstallation, type PluginStateWriteGuard } from './pluginStateStore.js';
 
 export const PLUGIN_WEBHOOK_DESTINATION_TABLE = 'plugin_webhook_destinations';
 
@@ -25,10 +29,35 @@ export async function storedWebhookDestinations(db: Knex, pluginId: string, inst
     .where({ plugin_id: pluginId, installed_at: installedAt }).orderBy('created_at').orderBy('destination_id');
 }
 
-export async function activeWebhookDestination(db: Knex, pluginId: string, installedAt: number, endpoint: WebhookEndpointRuntime) {
-  const row = await db<PluginWebhookDestinationRow>(PLUGIN_WEBHOOK_DESTINATION_TABLE)
-    .where({ plugin_id: pluginId, destination_id: endpoint.id, installed_at: installedAt, public_url: endpoint.url }).first('destination_id');
-  return Boolean(row);
+/**
+ * Re-read the same installation, endpoint and actual queued event together.
+ * A removed/deselected endpoint is skipped; a still-selected endpoint whose
+ * URL was repaired is retried using its current URL and the original ID.
+ */
+export async function authorizeOutboundWebhookEvent(db: Knex, input: {
+  pluginId: string; installation: PluginStateWriteGuard; endpoint: { id: string; url: string };
+  event: RepositoryEvent; legacySettings: (current: PluginSettingValues) => PluginSettingValues;
+}) {
+  const { pluginId, installation, endpoint, event, legacySettings } = input;
+  await db.transaction(async trx => {
+    const authority = await requireInstallation(trx, pluginId, installation);
+    if (!authority.enabled) throw new PluginSdkError('unavailable', 'The plugin is disabled');
+    if (authority.repositories && !isInstanceEventStream(event.repository) &&
+      !authority.repositories.some(repo => repo.toLowerCase() === event.repository.toLowerCase())) throw new OutboundWebhookEventUnselected();
+
+    const slot = legacyWebhookSlot(endpoint.id);
+    let current;
+    if (slot) {
+      const row = await trx('plugin_installations').where({ plugin_id: pluginId }).first<{ settings: string }>('settings');
+      current = row && legacyWebhookEndpoint(legacySettings(JSON.parse(row.settings) as PluginSettingValues), slot);
+    } else {
+      const row = await trx<PluginWebhookDestinationRow>(PLUGIN_WEBHOOK_DESTINATION_TABLE)
+        .where({ plugin_id: pluginId, destination_id: endpoint.id, installed_at: installation.installedAt }).first();
+      current = row && publicWebhookDestination(row);
+    }
+    if (!current?.url || !outboundWebhookEventSelected(current, event)) throw new OutboundWebhookEventUnselected();
+    if (current.url !== endpoint.url) throw new PluginSdkError('unavailable', 'The webhook endpoint URL changed; retry with the current URL');
+  });
 }
 
 const stringList = (raw: string): string[] => {
