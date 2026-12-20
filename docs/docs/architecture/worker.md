@@ -70,7 +70,8 @@ partially published matrix can still finish enqueueing its siblings.
 
 This check isn't a distributed lock: two instances can both read the issue
 before either adds its label. It doesn't coordinate PR follow-ups or transfer
-ownership when an instance goes offline.
+ownership when an instance goes offline. For PR comments, see
+[Two instances respond to the same PR comment](../operations/troubleshooting.md#two-instances-respond-to-the-same-pr-comment).
 
 ## Phase 2: Agent Implementation
 
