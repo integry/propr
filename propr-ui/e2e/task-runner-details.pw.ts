@@ -4,6 +4,13 @@ import { events, startedAt, stubTaskDetailsApis, taskId } from './task-details-r
 const earlier = 'responsive-run-0';
 const at = (seconds: number) => new Date(startedAt + seconds * 1000).toISOString();
 
+function teardownReceipt(runner: string, run: string, old: boolean, width: number) {
+  return {
+    state: 'CLAUDE_EXECUTION', timestamp: at(15), metadata: { event: 'agent.runner.teardown',
+      remoteRunner: { runner, run, outcome: old || width === 320 ? 'lease_elapsed' : 'confirmed', ...(!old && { slotReleased: true }) } },
+  };
+}
+
 for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-run runner details at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 900 });
   await stubTaskDetailsApis(page, 1, 2);
@@ -50,7 +57,10 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
         }, { state: 'CLAUDE_EXECUTION', timestamp: at(15), metadata: {
           computeUsage: { runtime: 'remote', runner: alias, wallTimeMs: 9000, provisioningMs: 1000, cpuSeconds: 2, peakMemoryBytes: null, avgMemoryBytes: null, costUsd: null, costSource: null },
         } }]),
-        ...(!running ? [{ state: old ? 'FAILED' : 'COMPLETED', timestamp: at(16) }] : []),
+        ...(!running ? [
+          teardownReceipt(alias, name, old, width),
+          { state: old ? 'FAILED' : 'COMPLETED', timestamp: at(16) },
+        ] : []),
       ],
       taskInfo: { title: 'Run details fixture', type: 'issue', number: 2252, repoOwner: 'integry', repoName: 'propr-responsive-workspace-fixture' },
     } });
@@ -78,6 +88,10 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
     await expect(disclosure.getByText('internal-machine-ref', { exact: true })).toHaveCount(0);
   }
   await expect(disclosure.getByRole('list', { name: 'Runner setup' })).toContainText('Clone repository');
+  const teardown = disclosure.getByRole('list', { name: 'Runner teardown' });
+  if (width === 390) await expect(teardown).toHaveCount(0);
+  else if (width === 320) await expect(teardown).toContainText('Lease elapsed; removal not confirmed; admission holder released');
+  else await expect(teardown).toContainText('Execution confirmed gone; admission holder released');
   if (width === 390) {
     await expect(disclosure.getByRole('list', { name: 'Runner setup' }).getByText('Started', { exact: true })).toBeVisible();
     await expect(disclosure.getByText('Measured usage')).toHaveCount(0);
@@ -96,6 +110,8 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
   await expect(disclosure.getByText('old-container-only')).toBeVisible();
   await expect(disclosure.getByText('earlier-runner', { exact: true })).toBeVisible();
   await expect(disclosure.getByRole('list', { name: 'Runner setup' })).toContainText('Failed');
+  await expect(teardown).toContainText('Lease elapsed; removal not confirmed');
+  await expect(teardown).not.toContainText('holder released');
   await expect(disclosure.getByText('Measured usage')).toHaveCount(0);
   await expect(disclosure.getByRole('list', { name: 'Runner connection' })).toHaveCount(0);
 });

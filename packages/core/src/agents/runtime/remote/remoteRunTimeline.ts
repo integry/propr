@@ -3,7 +3,8 @@
  * startup steps (connecting to the runner, its slot, the image pull, the
  * container create, the upload, the start and the clone), an agent image the
  * runner executes under emulation, and the runner disconnecting (with since
- * when) and reconnecting. Written as `task_history` rows that keep the task's
+ * when), reconnecting, and the observed teardown of admitted executions.
+ * Written as `task_history` rows that keep the task's
  * current state, like the `agent.runner` placement event.
  */
 import logger from '../../../utils/logger.js';
@@ -11,6 +12,7 @@ import logger from '../../../utils/logger.js';
 export type RemoteRunTimelineEvent =
     | { event: 'agent.runner.startup'; runner: string; run: string; step: string; status: 'started' | 'progress' | 'completed' | 'failed'; detail?: string }
     | { event: 'agent.runner.connection'; runner: string; run: string; state: 'disconnected' | 'reconnected' | 'lost' | 'revoked'; since?: string; graceMs?: number }
+    | { event: 'agent.runner.teardown'; runner: string; run: string; outcome: 'confirmed' | 'lease_elapsed' | 'unconfirmed'; slotReleased?: true }
     | { event: 'agent.runner.emulation'; runner: string; run: string; image: string; architecture: string | null };
 
 /** Records one timeline entry for task `taskId`; failures are the recorder's to log, never the run's. */
