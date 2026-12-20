@@ -165,7 +165,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.345
+ARG CLAUDE_CLI_VERSION=2.1.352
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -174,7 +174,7 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
 
 
 FROM agent-base AS codex-cli
-ARG CODEX_CLI_VERSION=0.178.0
+ARG CODEX_CLI_VERSION=0.179.0
 USER root
 RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
     && npm cache clean --force \
@@ -183,7 +183,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.6.0
+ARG OPENCODE_CLI_VERSION=2.6.5
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -207,9 +207,9 @@ USER node
 # hash cannot be pinned. Fetch the immutable versioned binary from the same
 # feed instead and check it against the feed's published .sha256 and, for the
 # default version, against the digest pinned here as well.
-ARG GROK_CLI_VERSION=2.0.21
-ARG GROK_CLI_PINNED_VERSION=2.0.21
-ARG GROK_CLI_PINNED_SHA256=c2e1e0e9b2fdc73e22ca750b739661e937f235ae5813dd2c4549c350f55bc08a
+ARG GROK_CLI_VERSION=2.0.25
+ARG GROK_CLI_PINNED_VERSION=2.0.25
+ARG GROK_CLI_PINNED_SHA256=beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f
 RUN set -eu; \
     test "$(uname -m)" = x86_64; \
     fetch() { \
@@ -257,7 +257,7 @@ RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
 
 
 FROM agent-base AS vibe-cli
-ARG VIBE_CLI_VERSION=3.2.4
+ARG VIBE_CLI_VERSION=3.2.7
 # mistral-vibe only publishes cp312 wheels; Debian bookworm's system python3 is 3.11,
 # so have uv fetch a managed interpreter into UV_PYTHON_INSTALL_DIR (/opt/uv/python).
 ARG VIBE_PYTHON_VERSION=3.12
@@ -299,9 +299,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG ANTIGRAVITY_CLI_RELEASE_ID=6473668667244544
-ARG ANTIGRAVITY_CLI_SHA512=f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545
+ARG ANTIGRAVITY_CLI_VERSION=1.6.1
+ARG ANTIGRAVITY_CLI_RELEASE_ID=5833254750781440
+ARG ANTIGRAVITY_CLI_SHA512=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -522,12 +522,12 @@ WORKDIR /home/node/workspace
 FROM --platform=${AGENT_PLATFORM} scratch AS final
 ARG AGENT_NODE_VERSION
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.345
-ARG CODEX_CLI_VERSION=0.178.0
-ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG OPENCODE_CLI_VERSION=2.6.0
-ARG VIBE_CLI_VERSION=3.2.4
-ARG GROK_CLI_VERSION=2.0.21
+ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CODEX_CLI_VERSION=0.179.0
+ARG ANTIGRAVITY_CLI_VERSION=1.6.1
+ARG OPENCODE_CLI_VERSION=2.6.5
+ARG VIBE_CLI_VERSION=3.2.7
+ARG GROK_CLI_VERSION=2.0.25
 ARG PI_CLI_VERSION=1.10.0
 ARG AGENT_TANK_CLI_VERSION=0.11.0
 

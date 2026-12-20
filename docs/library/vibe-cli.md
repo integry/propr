@@ -2,14 +2,14 @@
 
 Mistral Vibe CLI options and commands for agentic code generation.
 
-> **Note:** This reference was written against `mistral-vibe==3.2.4` (pinned in
+> **Note:** This reference was written against `mistral-vibe==3.2.7` (pinned in
 > `Dockerfile.agent`). Flags and commands may change between releases. Always
 > verify against your installed version with `vibe --help` before treating this
 > as authoritative. ProPR allows overriding the default CLI invocation via the
 > `VIBE_CLI_ARGS` environment variable.
 
 > **Verified vs inferred:** The global options table below was derived from
-> `vibe --help` output for `mistral-vibe==3.2.4`. Programmatic execution behavior
+> `vibe --help` output for `mistral-vibe==3.2.7`. Programmatic execution behavior
 > (structured output and the `--prompt` flag) is verified through ProPR
 > integration tests but is not considered stable API by Mistral — pin the CLI
 > version and use `VIBE_CLI_ARGS` to override if a future release changes flags.

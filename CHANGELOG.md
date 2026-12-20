@@ -81,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
+  `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.5, Mistral
+  Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's
+  feed). Model labels, aliases and legacy models are unchanged. Antigravity
+  1.6 no longer puts line numbers in front of `read_file` output, so task logs
+  show file contents without them. From Claude Code 2.1.348, `claude -p`
+  stops instead of resuming a goal session started on a Claude subscription
+  if the agent has since been switched to a Console API key.
+  (#4373)
 - **Bundled agent versions (December 15 update).** Claude Code 2.1.345 (npm
   `stable`) and Antigravity CLI 1.5.31. Model labels, aliases and legacy
   models are unchanged. Antigravity 1.5.31 runs a non-default model family at

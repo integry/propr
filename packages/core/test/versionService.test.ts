@@ -48,7 +48,7 @@ test('Antigravity installer versions only allow latest', async () => {
         throw new Error('fetch should not be called for installer-backed CLI versions');
     };
 
-    assert.equal(await resolveVersion('antigravity', 'default'), '1.5.32');
+    assert.equal(await resolveVersion('antigravity', 'default'), '1.6.1');
     assert.equal(await resolveVersion('antigravity', 'tag', 'latest'), 'latest');
     await assert.rejects(
         () => resolveVersion('antigravity', 'tag', 'preview'),
@@ -79,10 +79,10 @@ test('default Claude Code, Codex, Antigravity and Vibe versions match the bundle
     const buildScript = repoFile('scripts/build-images.sh');
     const versions = getDefaultAgentCliVersionMatrix();
 
-    assert.equal(versions.claude, '2.1.345');
-    assert.equal(versions.codex, '0.178.0');
-    assert.equal(versions.antigravity, '1.5.32');
-    assert.equal(versions.vibe, '3.2.4');
+    assert.equal(versions.claude, '2.1.352');
+    assert.equal(versions.codex, '0.179.0');
+    assert.equal(versions.antigravity, '1.6.1');
+    assert.equal(versions.vibe, '3.2.7');
     for (const [arg, version] of [
         ['CLAUDE_CLI_VERSION', versions.claude],
         ['CODEX_CLI_VERSION', versions.codex],
