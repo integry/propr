@@ -11,7 +11,7 @@ import { PluginContributions } from './PluginContributions';
 import { PluginEnableStep } from './PluginEnableStep';
 import { PluginInstallStep } from './PluginInstallStep';
 import { PluginUninstall } from './PluginUninstall';
-import { ExternalLink, PluginBrandAttributions, PluginCategory, NotionIntegrationBadge, PluginMark, PluginProviderName, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
+import { ExternalLink, PluginBrandAttributions, PluginCategory, PluginMark, PluginProviderName, PluginStateBadge, type PluginStepDisplay } from './PluginBits';
 import { PluginProgress } from './PluginProgress';
 import { currentStep, pluginStepStatuses, pluginStepToggleId, type PluginStepKey, type PluginStepStatus } from './pluginSteps';
 import { PluginUseStep } from './PluginUseStep';
@@ -115,7 +115,6 @@ function PluginDetailHeader({ view, health, canSetUp }: { view: PluginView; heal
           {homepage && <ExternalLink href={homepage}>{manifest && isOfficialPlugin(manifest.id) ? 'Setup guide' : 'Homepage'}</ExternalLink>}
         </p>
         {presentation?.note && <p className="text-sm text-slate-700 [overflow-wrap:anywhere]">{presentation.note}</p>}
-        {view.id === 'notion' && <div className="pt-1"><NotionIntegrationBadge /></div>}
         {!canSetUp && <p className="text-sm text-amber-800">
           This plugin is no longer in this ProPR version.
           {view.installation?.enabled ? ' It can only be disabled or uninstalled.' : view.installation && ' It can only be uninstalled.'}
