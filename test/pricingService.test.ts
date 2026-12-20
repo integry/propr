@@ -258,6 +258,19 @@ describe('provider API pricing', () => {
     assert.strictEqual(pricing, getOfficialModelPricing(modelId));
   });
 
+  test('prices Gemini Helium at the published OpenRouter rates through model resolution', async () => {
+    const modelId = getOpenRouterId('antigravity-gemini-helium');
+    assert.strictEqual(modelId, 'google/gemini-helium');
+    assert.strictEqual(getOpenRouterId('antigravity-gemini-helium-high'), modelId);
+    const pricing = await getModelPricing(modelId);
+    assert.deepStrictEqual(pricing, {
+      prompt: 1.5 / 1_000_000,
+      completion: 7.5 / 1_000_000,
+      cacheRead: 0.075 / 1_000_000,
+    });
+    assert.strictEqual(pricing, getOfficialModelPricing(modelId));
+  });
+
   test('preserves Sol-specific cached-read costs through model resolution', async () => {
     // Standard short-context pricing: https://developers.openai.com/api/docs/pricing
     for (const [model, expectedCost] of [
