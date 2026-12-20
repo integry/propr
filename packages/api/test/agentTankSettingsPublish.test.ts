@@ -4,15 +4,17 @@ import type { Request, Response } from 'express';
 import * as core from '@propr/core';
 
 const savedSettings: unknown[] = [];
-const published: Array<{ eventType: string }> = [];
+const published: Array<{ eventType: string; accountChanged?: boolean }> = [];
+let previousSettings = { mode: 'disabled', url: 'http://agent-tank.test' };
 
 await mock.module('@propr/core', {
   namedExports: {
     ...core,
+    loadAgentTankSettings: async () => previousSettings,
     saveAgentTankSettings: async (settings: unknown) => { savedSettings.push(settings); },
     getEventPublisher: () => ({
-      publishUsageUpdate: async () => {
-        published.push({ eventType: 'usage:update' });
+      publishUsageUpdate: async (payload: { accountChanged?: boolean } = {}) => {
+        published.push({ eventType: 'usage:update', ...payload });
         return true;
       },
     }),
@@ -39,6 +41,7 @@ describe('agent tank settings publishing', { concurrency: false }, () => {
   });
 
   test('tells open sidebars that the integration was enabled', async () => {
+    previousSettings = { mode: 'disabled', url: 'http://agent-tank.test' };
     const { response, body } = responseRecorder();
 
     await createAgentTankRoutes().postAgentTankSettings(
@@ -48,10 +51,11 @@ describe('agent tank settings publishing', { concurrency: false }, () => {
 
     assert.deepEqual(body(), { success: true });
     assert.deepEqual(savedSettings, [{ mode: 'external', url: 'http://agent-tank.test' }]);
-    assert.deepEqual(published.map(payload => payload.eventType), ['usage:update']);
+    assert.deepEqual(published, [{ eventType: 'usage:update', accountChanged: true }]);
   });
 
   test('tells them about a disable too, so the widget can leave', async () => {
+    previousSettings = { mode: 'external', url: 'http://agent-tank.test' };
     const { response, body } = responseRecorder();
 
     await createAgentTankRoutes().postAgentTankSettings(
@@ -61,6 +65,19 @@ describe('agent tank settings publishing', { concurrency: false }, () => {
 
     assert.deepEqual(body(), { success: true });
     assert.deepEqual(savedSettings, [{ mode: 'disabled', url: 'http://agent-tank.test' }]);
-    assert.deepEqual(published.map(payload => payload.eventType), ['usage:update']);
+    assert.deepEqual(published, [{ eventType: 'usage:update', accountChanged: true }]);
+  });
+
+  test('an unchanged mode and URL refreshes readings without claiming an account change', async () => {
+    previousSettings = { mode: 'external', url: 'http://agent-tank.test' };
+    const { response, body } = responseRecorder();
+
+    await createAgentTankRoutes().postAgentTankSettings(
+      { body: { enabled: true, url: 'http://agent-tank.test' } } as Request,
+      response,
+    );
+
+    assert.deepEqual(body(), { success: true });
+    assert.deepEqual(published, [{ eventType: 'usage:update' }]);
   });
 });

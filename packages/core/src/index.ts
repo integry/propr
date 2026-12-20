@@ -1009,3 +1009,7 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
+
+export { noteUsageCredentialChange, usageAccountConfigurationChanged } from './services/accountUsageCredentialIdentity.js';
+export { changedUsageResults, withheldUsageRow } from './services/accountUsageReadGuard.js';
+export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';

@@ -38,6 +38,8 @@ export interface AgentTankHistoryResponse {
   source?: AgentTankHistorySource;
   /** How far back history can reach, in days. */
   retentionDays?: number;
+  /** Opaque account-view version: not a credential or provider account ID. */
+  scopeRevision?: string;
   agents: AgentTankHistoryAgent[];
   error?: string;
 }

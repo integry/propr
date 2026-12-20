@@ -21,7 +21,8 @@ process.env.NODE_ENV = 'test';
 const { hasAgentTankStatuses, hasUsableAgentTankStatuses, parseAgentTankStatusMap } = await import('../../core/src/services/agentTankTypes.js');
 
 let snapshot: Record<string, unknown> | undefined;
-const refreshCalls: Array<{ force?: boolean; operator?: boolean }> = [];
+const refreshCalls: Array<{ refresh?: boolean; cacheOnly?: boolean }> = [];
+let freshSnapshot: Record<string, unknown> | undefined;
 let support: { usable: boolean; agents: number; transports: string[]; reason?: string } = { usable: true, agents: 1, transports: ['docker'] };
 let probeIssue: string | undefined;
 let mode = 'bundled';
@@ -31,12 +32,11 @@ let lastKnownView: { agents: Record<string, unknown>; measuredAt: Record<string,
 await mock.module('@propr/core', {
   namedExports: {
     loadAgentTankSettings: async () => ({ mode, enabled: mode !== 'disabled', url: 'http://0.0.0.0:3456' }),
-    refreshBundledStatuses: async (options: { force?: boolean } = {}) => {
-      refreshCalls.push(options);
-      return snapshot;
-    },
     readBundledStatusesWithoutWaiting: () => snapshot,
-    getAgentTankStatuses: async () => snapshot,
+    getAgentTankStatuses: async (options?: { refresh?: boolean; cacheOnly?: boolean }) => {
+      if (options) refreshCalls.push(options);
+      return options?.refresh ? freshSnapshot ?? snapshot : snapshot;
+    },
     getBundledUsageView: async (current: Record<string, unknown> | undefined) => ({
       ...lastKnownView,
       agents: { ...lastKnownView.agents, ...(current ?? {}) },
@@ -98,7 +98,8 @@ test('a bundled run that failed outright keeps its own reason', async () => {
 
 test('a bundled snapshot describing a provider stays available', async () => {
   const routes = createAgentTankRoutes();
-  snapshot = { claude: { name: 'claude', usage: { session: { percent: 12 } } } };
+  snapshot = { claude: { name: 'claude', lastUpdated: '2026-01-01T10:00:00Z', usage: { session: { percent: 12 } } } };
+  freshSnapshot = { claude: { name: 'claude', lastUpdated: '2026-01-01T10:01:00Z', usage: { session: { percent: 13 } } } };
   refreshCalls.length = 0;
 
   const status = responseSpy();
@@ -109,7 +110,8 @@ test('a bundled snapshot describing a provider stays available', async () => {
   await routes.postAgentTankRefresh({} as never, refresh as never);
   assert.deepEqual(refresh.body, { success: true });
   // The status probe never waits for a run; only the operator's refresh does.
-  assert.deepEqual(refreshCalls, [{ force: true, operator: true }]);
+  assert.deepEqual(refreshCalls, [{ cacheOnly: true }, { refresh: true }]);
+  freshSnapshot = undefined;
 });
 
 test('a bundled snapshot whose every provider failed is not reported as ready', async () => {
@@ -133,7 +135,7 @@ test('a bundled snapshot whose every provider failed is not reported as ready', 
 test('a bundled snapshot with one working provider stays available despite another failing', async () => {
   const routes = createAgentTankRoutes();
   snapshot = {
-    claude: { name: 'claude', usage: { session: { percent: 12 } }, error: null },
+    claude: { name: 'claude', lastUpdated: '2026-01-01T11:00:00Z', usage: { session: { percent: 12 } }, error: null },
     codex: { name: 'codex', usage: {}, error: 'Timeout waiting for usage data' },
   };
 
@@ -141,9 +143,11 @@ test('a bundled snapshot with one working provider stays available despite anoth
   await routes.getAgentTankStatus({} as never, status as never);
   assert.deepEqual(status.body, { available: true, mode: 'bundled' });
 
+  freshSnapshot = { ...snapshot, claude: { name: 'claude', lastUpdated: '2026-01-01T11:01:00Z', usage: { session: { percent: 13 } } } };
   const refresh = responseSpy();
   await routes.postAgentTankRefresh({} as never, refresh as never);
   assert.deepEqual(refresh.body, { success: true });
+  freshSnapshot = undefined;
 });
 
 test('a provider status with no usage fields is not usable evidence', () => {
@@ -250,4 +254,92 @@ test('a bundled run that settled empty with a probe issue reads as never measure
   await routes.getAgentTankUsage({} as never, empty as never);
   assert.deepEqual(empty.body, { enabled: true, mode: 'bundled', agents: {}, measuredAt: {} });
   snapshot = undefined;
+});
+
+
+test('manual refresh reports only new exact-account measurements, never an old fresh-cache timestamp', async () => {
+  const routes = createAgentTankRoutes();
+  const window = { type: 'weekly', used_percent: 36 };
+  snapshot = { 'claude-work': { name: 'claude-work', accountProvider: 'claude', accountState: 'fresh',
+    lastUpdated: new Date(Date.now() - 60_000).toISOString(), windows: [window], usage: {} } };
+  const old = responseSpy();
+  await routes.postAgentTankRefresh({} as never, old as never);
+  assert.deepEqual(old.body, { success: false, error: 'no_new_usage' });
+  freshSnapshot = { 'claude-work': { name: 'claude-work', accountProvider: 'claude', accountState: 'fresh',
+    operatorRefreshVerified: true, lastUpdated: new Date(Date.now() - 59_000).toISOString(), windows: [window], usage: {} } };
+  const updated = responseSpy();
+  await routes.postAgentTankRefresh({} as never, updated as never);
+  assert.deepEqual(updated.body, { success: true }, 'a fresh operator receipt is valid without comparing against the request clock');
+  freshSnapshot = undefined;
+});
+
+
+test('external account refresh does not claim another daemon’s unscoped cache as a new measurement', async () => {
+  const routes = createAgentTankRoutes();
+  mode = 'external';
+  snapshot = { 'codex-work': { name: 'codex-work', accountProvider: 'codex', accountState: 'fresh',
+    lastUpdated: '2026-01-01T10:00:00Z', windows: [{ type: 'weekly', used_percent: 36 }], usage: {} } };
+  freshSnapshot = { ...snapshot, standalone: { name: 'standalone', usage: { weekly: { percent: 11 } }, lastUpdated: '2026-01-01T11:00:00Z' } };
+  try {
+    const refresh = responseSpy();
+    await routes.postAgentTankRefresh({} as never, refresh as never);
+    assert.deepEqual(refresh.body, { success: false, error: 'no_new_usage' });
+  } finally { mode = 'bundled'; freshSnapshot = undefined; }
+});
+
+
+test('an absent baseline or different account cannot verify an old external measurement', async () => {
+  const routes = createAgentTankRoutes();
+  mode = 'external';
+  snapshot = undefined;
+  const cached = { name: 'claude', usage: { session: { percent: 22 } }, lastUpdated: '2026-01-01T11:00:00Z' };
+  try {
+    freshSnapshot = { claude: cached };
+    const missing = responseSpy();
+    await routes.postAgentTankRefresh({} as never, missing as never);
+    assert.deepEqual(missing.body, { success: false, error: 'no_new_usage' });
+    snapshot = { claude: { ...cached, accountProvider: 'claude', accountState: 'fresh',
+      accountScope: 'previous', windows: [{ type: 'weekly', used_percent: 36 }], lastUpdated: '2026-01-01T10:00:00Z' } };
+    freshSnapshot = { claude: { ...snapshot.claude as object, accountScope: 'new', lastUpdated: '2026-01-01T11:00:00Z' } };
+    const switched = responseSpy();
+    await routes.postAgentTankRefresh({} as never, switched as never);
+    assert.deepEqual(switched.body, { success: false, error: 'no_new_usage' });
+  } finally { mode = 'bundled'; freshSnapshot = undefined; }
+});
+
+test('a bundled cold read can prove manual refresh via its own receipt, but not a passive or stale reading', async () => {
+  const routes = createAgentTankRoutes();
+  mode = 'bundled';
+  snapshot = undefined;
+  const candidate = { name: 'codex-work', accountProvider: 'codex', accountState: 'fresh',
+    lastUpdated: '2026-01-01T10:00:00Z', windows: [{ type: 'weekly', used_percent: 36 }], usage: {} };
+  try {
+    freshSnapshot = { 'codex-work': candidate };
+    const unverified = responseSpy();
+    await routes.postAgentTankRefresh({} as never, unverified as never);
+    assert.deepEqual(unverified.body, { success: false, error: 'no_new_usage' });
+
+    freshSnapshot = { 'codex-work': { ...candidate, operatorRefreshVerified: true } };
+    const cold = responseSpy();
+    await routes.postAgentTankRefresh({} as never, cold as never);
+    assert.deepEqual(cold.body, { success: true });
+
+    freshSnapshot = { 'codex-work': { ...candidate, accountState: 'stale', operatorRefreshVerified: true } };
+    const stale = responseSpy();
+    await routes.postAgentTankRefresh({} as never, stale as never);
+    assert.deepEqual(stale.body, { success: false, error: 'no_usage_data' });
+  } finally { freshSnapshot = undefined; }
+});
+
+test('a newer cached external status is not a receipt for the external refresh', async () => {
+  const routes = createAgentTankRoutes();
+  mode = 'external';
+  snapshot = { 'claude-work': { name: 'claude-work', accountProvider: 'claude', accountState: 'fresh',
+    accountScope: 'same-login', lastUpdated: '2026-01-01T09:00:00Z', windows: [{ type: 'weekly', used_percent: 25 }], usage: {} } };
+  freshSnapshot = { 'claude-work': { ...snapshot['claude-work'] as object, lastUpdated: '2026-01-01T10:00:00Z' } };
+  try {
+    const refresh = responseSpy();
+    await routes.postAgentTankRefresh({} as never, refresh as never);
+    assert.deepEqual(refresh.body, { success: false, error: 'no_new_usage' });
+  } finally { mode = 'bundled'; freshSnapshot = undefined; }
 });

@@ -26,6 +26,7 @@ export function accountDisplayName(agent: AgentUsageData): string {
 }
 
 export function accountStatusLabel(agent: AgentUsageData): string | undefined {
+  if (agent.identityUnverified) return 'Account unverified';
   if (agent.accountState === 'unknown') return 'Not measured';
   if (agent.accountState === 'error' && !agent.windows?.length) return 'Unavailable';
   return undefined;

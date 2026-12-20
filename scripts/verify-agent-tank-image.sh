@@ -66,7 +66,7 @@ esac
 # packages/core/src/services/agentTankBundledRunner.ts: this script is only
 # evidence about production if it runs the command production runs.
 # test/agentTankImageVerification.test.ts asserts the two stay in sync.
-BUNDLED_BOOTSTRAP='set -e; umask 077; mkdir -p "$(dirname "$1")"; printf %s "$PROPR_AGENT_TANK_CONFIG" > "$1"; exec node /home/node/agent-tank-runtime.mjs "$1" --run'
+BUNDLED_BOOTSTRAP='set -e; umask 077; mkdir -p "$(dirname "$1")"; printf %s "$PROPR_AGENT_TANK_CONFIG" > "$1"; if [ "$#" -gt 1 ]; then node -e "$2" "$1"; fi; exec node /home/node/agent-tank-runtime.mjs "$1" --run'
 # Same contract, different binary: clone the pinned ref, build it in the image,
 # and exec that build. The clone is quiet and npm's chatter goes to stderr so
 # stdout stays the pure JSON document the production parser reads. node-pty

@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { notifyAgentUsageAccountChanged } from '../../api/agentUsageEvents';
 import { getAgentTankHistory, getAgentTankUsage, refreshAgentTank } from '../../api/revertApi';
 import type { AgentTankHistoryResponse, AgentTankUsageResponse } from '../../api/revertApi';
 import AgentTankSidebar from '../AgentTankSidebar';
@@ -176,6 +177,26 @@ describe('sidebar usage history overlay', () => {
     await screen.findByRole('dialog');
     fireEvent.click(screen.getByRole('button', { name: 'Close usage history' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('does not reopen another account’s cached history', async () => {
+    const metric = { label: 'Session', percent: 9, historyKey: 'session', cycle: 'session' };
+    mockHistory.mockResolvedValueOnce(history('claude', 'session', [83, 84]));
+    let finish!: (value: AgentTankHistoryResponse) => void;
+    mockHistory.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<UsageMetricHistoryTrigger agent="claude" metric={metric}><span>Claude session</span></UsageMetricHistoryTrigger>);
+
+    const row = screen.getByText('Claude session').closest('[aria-haspopup="dialog"]') as HTMLElement;
+    fireEvent.click(row);
+    await screen.findByTestId('usage-metric-history-chart');
+    fireEvent.click(screen.getByRole('button', { name: 'Close usage history' }));
+
+    act(() => notifyAgentUsageAccountChanged());
+    fireEvent.click(row);
+    expect(screen.queryByTestId('usage-metric-history-chart')).not.toBeInTheDocument();
+    await waitFor(() => expect(mockHistory).toHaveBeenCalledTimes(2));
+    await act(async () => finish(history('claude', 'session', [11, 12])));
+    expect(await screen.findByTestId('usage-metric-history-chart')).toBeInTheDocument();
   });
 
   it('groups Gemini 4 Argon under its own pool and charts its weekly quota', async () => {

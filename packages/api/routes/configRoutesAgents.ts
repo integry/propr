@@ -16,6 +16,7 @@ import {
 import { withConfigLock, SETTINGS_CONFIG_LOCK_KEY, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext } from './configHelpers.js';
 import type { AgentConfigStore, AgentRegistrySync, AgentsRoutesDeps, ApplyAgentsUpdateParams, ApplyAgentsUpdateResult, PersistAgentConfigurationResult, PublishAgentUpdatesParams, RollbackAgentConfigStateParams } from './configRoutesAgentsTypes.js';
 import { DEFAULT_PREPARATION_DEPS, loadProcessedAgents, prepareAgentsUpdate, resolveDefaultAgentAlias } from './configRoutesAgentsPreparation.js';
+import { publishUsageAccountConfigChanged } from '../services/agentUsageConfigUpdate.js';
 import { createAgentRuntimePatch } from './configRoutesAgentRuntimePatch.js';
 import { disableRemovedStockDotAgent, validateDirectAgentUpdateIntegrity } from './configRoutesAgentsIntegrity.js';
 import { buildAgentsUpdateSuccessBody, loadAgentCliVersionStates } from './configRoutesAgentsCliVersions.js';
@@ -310,6 +311,7 @@ async function commitPreparedAgentUpdate({
     };
   }
 
+  publishUsageAccountConfigChanged(previousAgents, processedAgents);
   try {
     await publishAgentUpdates({ processedAgents, defaultChanged, publishConfigUpdate, logActivityHelper, username, runtimeOnly });
   } catch (error) {

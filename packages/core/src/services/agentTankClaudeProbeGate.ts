@@ -5,11 +5,16 @@
  * Anthropic's usage endpoint answers HTTP 429.
  */
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { quotaRefreshPin, resumeQuotaRenewal, stageQuotaRenewal, type UsageRenewalReceipt } from './accountUsageClaudeRenewal.js';
+import { parseMountedClaudeRefreshOutcome } from './agentTankClaudeMountedToken.js';
 import { usageAccount } from './accountUsageLedger.js';
 import { classifyUsageFailure } from './accountUsageFailure.js';
 import logger from '../utils/logger.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
-import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../agents/credentials/broker.js';
+import { retryOnSqliteContention } from '../db/sqliteRetry.js';
+import type { BundledUsageProof } from './agentTankBundledProof.js';
+import { configuredClaudeProbeToken, pastedClaudeProbeToken } from './agentTankClaudeOAuthSelection.js';
 import {
     buildClaudeRefreshScript,
     ensureFreshClaudeCredentials,
@@ -27,24 +32,6 @@ import type { BundledCredentialSource } from './agentTankBundledSources.js';
 const cooldowns = new Map<string, { started: number; until: number }>();
 function cooldownKey({ entry, agent, hostPath }: BundledCredentialSource): string {
     return usageAccount(entry.alias, entry.provider, [agent.id, agent.configPath, hostPath, Array.isArray(agent.runtime) ? JSON.stringify(agent.runtime) : agent.runtime ?? 'docker']).scope;
-}
-
-function readPastedClaudeOAuthToken(hostPath: string): string | undefined {
-    if (!backendSharesHostFilesystem()) return undefined;
-    try {
-        const file = readRegularFileInside(hostPath, 'settings.json', MAX_RETURNED_CREDENTIAL_BYTES);
-        if (!file || file === 'oversized') return undefined;
-        const parsed = JSON.parse(file.content.toString('utf8')) as { env?: Record<string, unknown> };
-        const token = parsed?.env?.CLAUDE_CODE_OAUTH_TOKEN;
-        return typeof token === 'string' && token.trim() ? token.trim() : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
-/** The account's long-lived Claude token, from its env vars or a pasted `settings.json`. */
-function resolveClaudeOAuthToken(source: BundledCredentialSource): string | undefined {
-    return source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim() || readPastedClaudeOAuthToken(source.hostPath);
 }
 
 export function recordClaudeRateLimitCooldown(source: BundledCredentialSource | undefined, status: AgentStatusResponse | undefined): void {
@@ -88,6 +75,9 @@ export function resetClaudeRateLimitCooldown(): void {
     cooldowns.clear();
 }
 
+const MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS = 2_000;
+const MOUNTED_CLAUDE_INSTALL_TIMEOUT_MS = 10_000;
+
 /**
  * Refresh expired Claude credentials where the rotated token can be persisted:
  * in this process when it can read and replace the file, otherwise in a
@@ -104,39 +94,94 @@ async function refreshClaudeCredentials(
     source: BundledCredentialSource,
     image: string,
     refreshTimeoutMs: number,
+    proof?: BundledUsageProof,
 ): Promise<ClaudeOAuthRefreshStatus> {
     if (backendSharesHostFilesystem()) {
-        const local = await ensureFreshClaudeCredentials(source.hostPath);
+        const local = await ensureFreshClaudeCredentials(source.hostPath, { expectedDigest: proof?.digest });
         if (local !== 'unwritable' && local !== 'inaccessible') return local;
     }
 
+    const pinned = proof?.kind === 'file' && quotaRefreshPin(source.hostPath) === proof.digest;
+    const run = (input?: MountRefreshInput) => mountedClaudeRefresh(source, image, { input, timeout: refreshTimeoutMs });
     try {
-        const result = await executeDockerCommand('docker', [
-            'run', '--rm', '--user', '0:0', '--entrypoint', 'node',
-            '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
-            '-e', 'PROPR_AGENT_TYPE=agent-tank',
-            '--mount', [
-                'type=bind',
-                mountField('source', source.hostPath),
-                mountField('target', source.entry.configPath),
-            ].join(','),
-            image,
-            '-e', buildClaudeRefreshScript(source.hostPath, source.entry.configPath),
-        ], {
-            timeout: refreshTimeoutMs, costCapExempt: true,
-            networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
-        });
-        // 125: the daemon never started the container, so no token was spent.
-        if (result.exitCode === 125) {
-            logger.warn({ stderr: (result.stderr || '').slice(0, 500) },
-                'Claude credential refresh container could not start');
-            return 'failed';
+        if (!pinned || !proof) {
+            const result = await run(proof);
+            return result === undefined ? 'failed' : settleClaudeHostRefresh(source.hostPath, result, !proof);
         }
-        return settleClaudeHostRefresh(source.hostPath, result.exitCode === 0 ? result.stdout || '' : '');
+        const prepared = await run({ ...proof, phase: 'prepare' });
+        if (prepared === undefined) return 'failed';
+        const staged = parseMountedClaudeRefreshOutcome(prepared, ['staged', 'recoverable']);
+        if (staged.status !== 'staged' && staged.status !== 'recoverable')
+            return settleClaudeHostRefresh(source.hostPath, prepared, false);
+        const { receipt } = staged;
+        if (!receipt || receipt.before !== proof.digest) return 'identity_unverified';
+        return await installMountedClaudeRotation(source, image, { proof, receipt, staged: staged.status === 'staged' });
     } catch (error) {
         logger.warn({ error: (error as Error).message }, 'Claude credential refresh container threw');
         return settleClaudeHostRefresh(source.hostPath, '');
     }
+}
+
+type MountRefreshInput = BundledUsageProof & { phase?: 'prepare' | 'install'; receipt?: UsageRenewalReceipt };
+
+async function prepareMountedQuotaContinuity(file: string, receipt: UsageRenewalReceipt, staged: boolean): Promise<boolean> {
+    const expiresAt = performance.now() + MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS;
+    const mayBind = () => performance.now() < expiresAt;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS);
+    });
+    try {
+        return await Promise.race([timeout, retryOnSqliteContention(
+            () => staged ? stageQuotaRenewal(file, receipt, mayBind) : resumeQuotaRenewal(file, receipt),
+            { operation: 'bind mounted Claude quota renewal', sharesBudget: true },
+            { maxAttempts: 1, maxTotalMs: MOUNTED_CLAUDE_CONTINUITY_BUDGET_MS },
+        ).catch(() => false)]);
+    } finally { clearTimeout(timer); }
+}
+
+async function installMountedClaudeRotation(source: BundledCredentialSource, image: string, input: {
+    proof: BundledUsageProof; receipt: UsageRenewalReceipt; staged: boolean;
+}): Promise<ClaudeOAuthRefreshStatus> {
+    const file = path.join(source.hostPath, '.credentials.json');
+    const { proof, receipt, staged } = input;
+    // The provider already exchanged the old token. SQLite continuity is best
+    // effort, not permission to restore authentication under the file lock.
+    const inherited = await prepareMountedQuotaContinuity(file, receipt, staged);
+    // Keep a separate bounded budget for the network-free install. With no
+    // helper outcome, repeat the same receipt once. The existing pinned digest
+    // check prevents rewriting newly installed or switched credentials; a
+    // typed outcome (including identity rejection) is not retried.
+    const install = () => mountedClaudeRefresh(source, image, {
+        timeout: MOUNTED_CLAUDE_INSTALL_TIMEOUT_MS, input: { ...proof, receipt, phase: 'install' },
+    }).catch(() => undefined);
+    const first = await install();
+    const installed = first?.trim() ? first : await install();
+    if (installed === undefined) return 'failed';
+    const reported = parseMountedClaudeRefreshOutcome(installed, ['refreshed']);
+    const exact = reported.receipt?.before === receipt.before && reported.receipt.after === receipt.after && reported.receipt.login === receipt.login;
+    return settleClaudeHostRefresh(source.hostPath, installed, inherited && exact);
+}
+
+async function mountedClaudeRefresh(source: BundledCredentialSource, image: string,
+    { input, timeout }: { input?: MountRefreshInput; timeout: number }): Promise<string | undefined> {
+    const installOnly = input?.phase === 'install';
+    const refreshProgram = buildClaudeRefreshScript(source.hostPath, source.entry.configPath, undefined, !!input);
+    const result = await executeDockerCommand('docker', [
+        'run', '--rm', ...(input ? ['--interactive'] : []), ...(installOnly ? ['--network', 'none'] : []),
+        '--user', '0:0', '--entrypoint', 'node', '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
+        '-e', 'PROPR_AGENT_TYPE=agent-tank', '--mount', [
+            'type=bind', mountField('source', source.hostPath), mountField('target', source.entry.configPath),
+        ].join(','), image, '-e', refreshProgram,
+    ], {
+        timeout, costCapExempt: true, ...(input ? { stdinData: JSON.stringify(input) } : {}),
+        ...(installOnly ? {} : { networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint' }),
+    });
+    if (result.exitCode === 125) {
+        logger.warn('Claude credential refresh container could not start');
+        return undefined;
+    }
+    return result.exitCode === 0 ? result.stdout || '' : '';
 }
 
 /**
@@ -151,11 +196,19 @@ async function claudeProbeAuth(
     source: BundledCredentialSource,
     image: string,
     refreshTimeoutMs: number,
+    proof?: BundledUsageProof,
 ): Promise<ClaudeProbeAuth | undefined> {
-    const token = resolveClaudeOAuthToken(source);
+    const token = configuredClaudeProbeToken(source.agent)
+        || (backendSharesHostFilesystem() ? pastedClaudeProbeToken(source.hostPath) : undefined);
     if (token) return { kind: 'token', token };
-    const status = await refreshClaudeCredentials(source, image, refreshTimeoutMs);
+    // A daemon-side pasted token is verified by the read-only bootstrap. It
+    // must not fall through to a writable refresh of an unrelated file login.
+    if (proof?.kind === 'pasted') return { kind: 'mounted' };
+    if (proof?.kind === 'configured') return { kind: 'unverified' };
+    const status = await refreshClaudeCredentials(source, image, refreshTimeoutMs, proof);
+    if (status === 'identity_unverified') return { kind: 'unverified' };
     await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
+    if (proof && status === 'refreshed') return { kind: 'advanced' };
     if (status === 'pasted') return { kind: 'mounted' };
     if (PROBEABLE_CLAUDE_STATUSES.has(status)) return { kind: 'login' };
     logger.debug({ agentAlias: source.entry.alias, status },
@@ -163,13 +216,13 @@ async function claudeProbeAuth(
     return undefined;
 }
 
-type ClaudeProbeAuth = { kind: 'login' } | { kind: 'mounted' } | { kind: 'token'; token: string };
+type ClaudeProbeAuth = { kind: 'login' } | { kind: 'mounted' } | { kind: 'unverified' } | { kind: 'advanced' } | { kind: 'token'; token: string };
 
 // A missing mount retry may have dropped Claude from the probe. Never give
 // the remaining providers the old token or attribute a result to a file login.
 export function stageClaudeProbeAuth(source: BundledCredentialSource | undefined, auth: ClaudeProbeAuth | undefined):
     { args: string[]; token?: string; login?: ClaudeProbeLogin } {
-    if (!source || !auth) return { args: [] };
+    if (!source || !auth || auth.kind === 'unverified' || auth.kind === 'advanced') return { args: [] };
     if (auth.kind === 'mounted') return { args: ['-e', 'PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN=1'] };
     if (auth.kind === 'token') return { args: ['-e', 'CLAUDE_CODE_OAUTH_TOKEN'], token: auth.token };
     return { args: [], login: stageClaudeProbeLogin(source.agent.id, source.hostPath) };
@@ -194,20 +247,27 @@ export interface AdmittedProbeSources {
 export async function admitBundledProbeSources(
     sources: BundledCredentialSource[],
     image: string,
-    options: { operator?: boolean; lastSuccessAt?: number; refreshTimeoutMs: number },
+    options: { operator?: boolean; lastSuccessAt?: number; ledgerManaged?: boolean; refreshTimeoutMs: number; proof?: BundledUsageProof },
 ): Promise<AdmittedProbeSources> {
     const admitted: AdmittedProbeSources = { probeable: [], unmeasured: {}, backedOffStatuses: {}, backedOffAliases: {} };
     for (const source of sources) {
         const provider = source.entry.provider;
         if (provider === 'claude') {
-            const backedOff = claudeRateLimitBackoff(source, options);
+            // Exact-account reads already enforce their credential-scoped SQLite throttle.
+            const backedOff = options.ledgerManaged ? undefined : claudeRateLimitBackoff(source, options);
             if (backedOff) {
                 admitted.unmeasured[provider] = backedOff.error ?? '';
                 admitted.backedOffStatuses[provider] = backedOff;
                 admitted.backedOffAliases[provider] = source.entry.alias;
                 continue;
             }
-            admitted.claudeAuth = await claudeProbeAuth(source, image, options.refreshTimeoutMs);
+            admitted.claudeAuth = await claudeProbeAuth(source, image, options.refreshTimeoutMs, options.proof);
+            if (admitted.claudeAuth?.kind === 'unverified' || admitted.claudeAuth?.kind === 'advanced') {
+                admitted.backedOffStatuses[provider] = { name: provider, usage: {}, ...(admitted.claudeAuth.kind === 'unverified'
+                    ? { identityUnverified: true } : { credentialProbeAdvanced: true }) };
+                admitted.backedOffAliases[provider] = source.entry.alias;
+                continue;
+            }
             if (!admitted.claudeAuth) {
                 admitted.unmeasured[provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
                 continue;

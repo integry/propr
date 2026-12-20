@@ -1,5 +1,5 @@
 /** Only this allowlist crosses the probe boundary. Never store or echo provider output. */
-export type UsageFailureKind = 'rate_limit' | 'auth' | 'timeout';
+export type UsageFailureKind = 'rate_limit' | 'auth' | 'timeout' | 'identity_unverified';
 export interface UsageFailure {
   failure: UsageFailureKind;
   retryAfterMs?: number;

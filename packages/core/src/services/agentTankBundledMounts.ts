@@ -2,7 +2,12 @@
  * Docker bind-mount helpers for the bundled Agent Tank probe: which credential
  * directories may be handed to the daemon, and how they are mounted.
  */
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { hostname } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { bundledDockerAvailable } from './agentTankBundledTransport.js';
 import logger from '../utils/logger.js';
 import type { AgentConfig } from '../agents/types.js';
 
@@ -18,6 +23,59 @@ export function backendSharesHostFilesystem(): boolean {
     if (flag === '1' || flag === 'true') return false;
     if (flag === '0' || flag === 'false') return true;
     return !fs.existsSync('/.dockerenv');
+}
+
+type DockerMount = { Type?: string; Source?: string; Destination?: string };
+
+function containsPath(root: string, file: string): boolean {
+    const relative = path.relative(root, file);
+    return relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative);
+}
+
+/** A nested bind, volume or tmpfs can shadow part of an otherwise valid bind. */
+export function hasIdentityCredentialMount(file: string, mounts: readonly DockerMount[]): boolean {
+    const covering = mounts
+        .filter(mount => mount.Destination && path.isAbsolute(mount.Destination) && containsPath(mount.Destination, file))
+        .sort((left, right) => right.Destination!.length - left.Destination!.length);
+    const nearest = covering[0];
+    return nearest?.Type === 'bind' && !!nearest.Source && path.isAbsolute(nearest.Source)
+        && path.normalize(nearest.Source) === path.normalize(nearest.Destination!);
+}
+
+const runDockerMetadata = promisify(execFile);
+let mountRead: { key: string; expiresAt: number; read: Promise<DockerMount[]> } | undefined;
+
+async function readOwnMounts(container: string): Promise<DockerMount[]> {
+    try {
+        const { stdout } = await runDockerMetadata('docker', [
+            'container', 'inspect', '--format', '{{json .Mounts}}', container,
+        ], { timeout: 2_000, maxBuffer: 128 * 1024 });
+        const rows: unknown = JSON.parse(stdout);
+        if (!Array.isArray(rows)) return [];
+        return rows.filter(row => row && typeof row === 'object').map(({ Type, Source, Destination }) => ({
+            Type: typeof Type === 'string' ? Type : undefined,
+            Source: typeof Source === 'string' ? Source : undefined,
+            Destination: typeof Destination === 'string' ? Destination : undefined,
+        }));
+    } catch { return []; }
+}
+
+/** Remote probes copy the API-visible file itself. A sibling Docker process
+ * instead reads a daemon path: verify the official HOST:HOST bind, don't trust
+ * a same-named local file in the container's own filesystem. */
+export async function credentialProbePathHasIdentity(file: string): Promise<boolean> {
+    if (!bundledDockerAvailable()) return true;
+    const endpoint = process.env.DOCKER_HOST?.trim();
+    const context = process.env.DOCKER_CONTEXT?.trim();
+    if ((endpoint && !endpoint.startsWith('unix://')) || (context && context !== 'default')) return false;
+    if (backendSharesHostFilesystem()) return true;
+    const container = hostname();
+    if (!/^(?:[0-9a-f]{12}|[0-9a-f]{64})$/.test(container)) return false;
+    const key = JSON.stringify([container, endpoint]);
+    if (mountRead?.key !== key || mountRead.expiresAt <= Date.now()) {
+        mountRead = { key, expiresAt: Date.now() + 30_000, read: readOwnMounts(container) };
+    }
+    return hasIdentityCredentialMount(file, await mountRead.read);
 }
 
 /**

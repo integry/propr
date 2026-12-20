@@ -275,10 +275,12 @@ describe('interactive login on a remote runtime (no Docker socket)', () => {
     const claude = agent('claude');
     const { backend, calls } = fakeRemote(0, { '/home/node/.claude/.credentials.json': '{"claudeAiOauth":{"refreshToken":"r"}}' });
     let docker = 0;
+    let rejectUsage: ((cause: Error) => void) | undefined;
     const manager = new AgentLoginSessionManager({
       resolveRemoteLogin: async () => backend,
       runDocker: async () => { docker++; return { stdout: '', stderr: '' }; },
       id: () => 'remote-1',
+      notifyUsageChange: async () => new Promise((_resolve, reject) => { rejectUsage = reject; }),
     });
     const started = await manager.start(claude, 'alice');
     assert.equal(started.status, 'starting');
@@ -290,6 +292,8 @@ describe('interactive login on a remote runtime (no Docker socket)', () => {
     manager.write('remote-1', 'alice', 'code\r');
     const done = await until(manager, 'remote-1', session => session.status !== 'running');
     assert.equal(done.status, 'succeeded', done.error);
+    assert.ok(rejectUsage, 'saved remote credentials announce a change without waiting');
+    rejectUsage(new Error('usage notification unavailable'));
     assert.match(done.output, /Saved 1 credential file to this agent's credential store/);
     assert.deepEqual(calls.inputs, ['code\r']);
     assert.equal(calls.closed, 1);
@@ -297,6 +301,7 @@ describe('interactive login on a remote runtime (no Docker socket)', () => {
     assert.equal(JSON.parse(fs.readFileSync(path.join(storeDir(claude), '.credentials.json'), 'utf8')).claudeAiOauth.refreshToken, 'r');
     assert.equal(readAgentCredentialStatus(claude).loginPresent, true);
     await manager.close();
+    assert.equal(done.status, 'succeeded');
   });
 
   test('a login that wrote no credential files fails, and the runtime is still destroyed', async () => {
