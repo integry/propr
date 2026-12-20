@@ -3,7 +3,7 @@ import React, { useMemo } from 'react';
 import type { RunRevealHistory } from './RunTimeline';
 import TaskStatusTable from './TaskStatusTable';
 import RunTimeline from './RunTimeline';
-import { RunnerRunDetails } from './RunnerRunDetails';
+import { RunnerRunDetails } from './RunnerRunDetailsPanel';
 import ExecutionRail from './ExecutionRail';
 import LiveFileChips from './LiveFileChips';
 import ReviewScoreHistory from './ReviewScoreHistory';
