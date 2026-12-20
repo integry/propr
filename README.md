@@ -376,3 +376,30 @@ Current boundaries, so you can tell quickly whether it fits:
 ## License
 
 ProPR is free and open source under the [Apache License 2.0](LICENSE). You supply your own AI provider credentials and accept those providers' terms. Third-party attributions are in [`NOTICE`](NOTICE) and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+
+## Featured at
+
+ProPR is listed in these directories:
+
+<p>
+  <a href="https://github.com/NipunaRanasinghe/awesome-ai-agents"><img src="https://img.shields.io/badge/Featured_in-Awesome_AI_Agents-2ea44f" alt="Featured in Awesome AI Agents" /></a>
+</p>
+
+### For directory and list maintainers
+
+If you maintain an awesome list, a GitHub directory, a web directory or a tool catalog, you are welcome to add ProPR. Use these details:
+
+- **Name:** ProPR
+- **Link:** https://github.com/integry/propr (website: https://propr.dev)
+- **Description:** Open-source, self-hosted GitHub orchestration for AI coding agents. Runs Claude Code, Codex and other agents in isolated workspaces and delivers their work as pull requests.
+- **Category suggestions:** coding agents, AI developer tools, GitHub automation, self-hosted
+- **License:** Apache 2.0
+- **Logo:** [`media/logo-and-name.png`](media/logo-and-name.png)
+
+To request a reciprocal link or badge here:
+
+1. Add ProPR to your list or directory.
+2. Open a pull request against this README that adds your badge or link to the list above. Keep it to one line, link to the page where ProPR appears, and use a static image (for example a [shields.io](https://shields.io) badge).
+3. In the pull request description, link to the change or page that lists ProPR.
+
+If you'd rather not open a pull request, start a [GitHub issue](https://github.com/integry/propr/issues) or ask on [Discord](https://discord.gg/VJxDASAE64) with the same details. Reciprocal links are added at the maintainers' discretion and are kept for directories that are maintained and relevant to ProPR's users.
