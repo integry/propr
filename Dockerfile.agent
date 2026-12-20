@@ -165,7 +165,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.345
+ARG CLAUDE_CLI_VERSION=2.1.352
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -174,7 +174,7 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
 
 
 FROM agent-base AS codex-cli
-ARG CODEX_CLI_VERSION=0.178.0
+ARG CODEX_CLI_VERSION=0.179.0
 USER root
 RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
     && npm cache clean --force \
@@ -183,7 +183,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.6.0
+ARG OPENCODE_CLI_VERSION=2.6.6
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -207,9 +207,9 @@ USER node
 # hash cannot be pinned. Fetch the immutable versioned binary from the same
 # feed instead and check it against the feed's published .sha256 and, for the
 # default version, against the digest pinned here as well.
-ARG GROK_CLI_VERSION=2.0.21
-ARG GROK_CLI_PINNED_VERSION=2.0.21
-ARG GROK_CLI_PINNED_SHA256=c2e1e0e9b2fdc73e22ca750b739661e937f235ae5813dd2c4549c350f55bc08a
+ARG GROK_CLI_VERSION=2.0.25
+ARG GROK_CLI_PINNED_VERSION=2.0.25
+ARG GROK_CLI_PINNED_SHA256=beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f
 RUN set -eu; \
     test "$(uname -m)" = x86_64; \
     fetch() { \
@@ -257,7 +257,7 @@ RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
 
 
 FROM agent-base AS vibe-cli
-ARG VIBE_CLI_VERSION=3.2.4
+ARG VIBE_CLI_VERSION=3.2.7
 # mistral-vibe only publishes cp312 wheels; Debian bookworm's system python3 is 3.11,
 # so have uv fetch a managed interpreter into UV_PYTHON_INSTALL_DIR (/opt/uv/python).
 ARG VIBE_PYTHON_VERSION=3.12
@@ -299,9 +299,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG ANTIGRAVITY_CLI_RELEASE_ID=6473668667244544
-ARG ANTIGRAVITY_CLI_SHA512=f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545
+ARG ANTIGRAVITY_CLI_VERSION=1.6.1
+ARG ANTIGRAVITY_CLI_RELEASE_ID=5833254750781440
+ARG ANTIGRAVITY_CLI_SHA512=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -373,8 +373,55 @@ RUN set -eu; \
     rm -f /tmp/propr-ffmpeg-check.mp4
 
 
+# Bundle the runner CLI from the same sources as the instance. ssh2 uses
+# its portable JS implementation without optional native bindings.
+FROM agent-base AS runner-cli
+USER root
+WORKDIR /build
+RUN npm install --ignore-scripts --no-audit --no-fund esbuild@0.27.1 commander@13.1.0 ssh2@1.17.0 ws@8.23.1
+COPY packages/cli/src/commands/runnerCommands.ts \
+    packages/cli/src/commands/runnerDialOutCommands.ts ./packages/cli/src/commands/
+COPY packages/cli/src/runner/attach.ts \
+    packages/cli/src/runner/backend.ts \
+    packages/cli/src/runner/dialOut.ts \
+    packages/cli/src/runner/dockerBackend.ts \
+    packages/cli/src/runner/egress.ts \
+    packages/cli/src/runner/forwardSidecar.ts \
+    packages/cli/src/runner/joinConfig.ts \
+    packages/cli/src/runner/processBackend.ts \
+    packages/cli/src/runner/runner.ts \
+    packages/cli/src/runner/runtimeImages.ts \
+    packages/cli/src/runner/serviceInstall.ts \
+    packages/cli/src/runner/spool.ts \
+    packages/cli/src/runner/stdioChannel.ts \
+    packages/cli/src/runner/transientSpool.ts ./packages/cli/src/runner/
+COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/
+COPY packages/shared/src/agentRunDocker.ts \
+    packages/shared/src/agentRunners.ts \
+    packages/shared/src/claudeCodeConnectors.ts \
+    packages/shared/src/computeUsageParsers.ts \
+    packages/shared/src/egressAllowlist.ts \
+    packages/shared/src/egressBridge.ts \
+    packages/shared/src/egressConnect.ts \
+    packages/shared/src/egressProxy.ts \
+    packages/shared/src/egressStats.ts \
+    packages/shared/src/pluginRunnerProviders.ts \
+    packages/shared/src/remoteRunners.ts \
+    packages/shared/src/runnerEgress.ts \
+    packages/shared/src/runnerExports.ts \
+    packages/shared/src/runnerProtocol.ts \
+    packages/shared/src/runnerTransport.ts \
+    packages/shared/src/tarArchive.ts ./packages/shared/src/
+COPY packages/cli/src/agentRunner.ts ./packages/cli/src/
+RUN node_modules/.bin/esbuild packages/cli/src/agentRunner.ts --bundle --platform=node --target=node22 --format=cjs \
+    --alias:@propr/shared/dist=./packages/shared/src \
+    --alias:@propr/shared=./packages/shared/src/runnerExports.ts '--external:*.node' \
+    --banner:js='#!/usr/local/bin/node' --outfile=/usr/local/bin/propr \
+    && chmod 0755 /usr/local/bin/propr && propr runner run --help | grep -q -- --ephemeral
+
 FROM agent-base AS agent-image-build
 USER root
+COPY --from=runner-cli /usr/local/bin/propr /usr/local/bin/propr
 COPY --from=claude-cli /usr/local/lib/node_modules/@anthropic-ai /usr/local/lib/node_modules/@anthropic-ai
 COPY --from=codex-cli /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
 COPY --from=opencode-cli /opt/opencode /opt/opencode
@@ -475,12 +522,12 @@ WORKDIR /home/node/workspace
 FROM --platform=${AGENT_PLATFORM} scratch AS final
 ARG AGENT_NODE_VERSION
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.345
-ARG CODEX_CLI_VERSION=0.178.0
-ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG OPENCODE_CLI_VERSION=2.6.0
-ARG VIBE_CLI_VERSION=3.2.4
-ARG GROK_CLI_VERSION=2.0.21
+ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CODEX_CLI_VERSION=0.179.0
+ARG ANTIGRAVITY_CLI_VERSION=1.6.1
+ARG OPENCODE_CLI_VERSION=2.6.6
+ARG VIBE_CLI_VERSION=3.2.7
+ARG GROK_CLI_VERSION=2.0.25
 ARG PI_CLI_VERSION=1.10.0
 ARG AGENT_TANK_CLI_VERSION=0.11.0
 

@@ -166,7 +166,7 @@ describe('OpenCode Docker launch', () => {
     test('executeTask wraps the extension launch and hands docker the launch flag and MCP environment', () => {
         const source = fs.readFileSync(new URL('../packages/core/src/agents/impl/OpenCodeAgent.ts', import.meta.url), 'utf8');
         assert.match(source, /executeWithExtensions\(this\.config, options/);
-        assert.match(source, /extensionAgentLaunch: !!options\.extensions/);
+        assert.match(source, /extensionAgentLaunch: isExtensionAgentLaunch\(options\)/);
         assert.match(source, /extraEnvVars: openCodeToolPolicyArgs\(toolPolicy\)\.env/);
         assert.match(source, /taskId, toolPolicy \}\)/);
     });

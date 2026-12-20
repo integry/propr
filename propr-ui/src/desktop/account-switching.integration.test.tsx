@@ -194,6 +194,7 @@ it('pairs two users through the production bridge, fences late A traffic, logs B
       </MemoryRouter></AuthProvider>
     </DesktopContext.Provider></StrictMode>);
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: 'voice' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Integrations & MCP › Voice briefings' }));
     const toggle = screen.getByRole('checkbox', { name: 'Enable voice briefings' });
     expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);

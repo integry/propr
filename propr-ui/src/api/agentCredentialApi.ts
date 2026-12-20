@@ -1,4 +1,5 @@
 import type { AgentCredentialStatusResponse, PastedAgentCredentialKind } from '@propr/shared';
+import { notifyAgentUsageAccountChanged } from './agentUsageEvents';
 import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 
 export type { AgentCredentialStatusResponse, PastedAgentCredentialKind };
@@ -37,7 +38,9 @@ export async function setAgentCredential(
     body: JSON.stringify({ kind, value }),
     credentials: 'include',
   });
-  return handleCredentialResponse(response);
+  const status = await handleCredentialResponse(response);
+  notifyAgentUsageAccountChanged();
+  return status;
 }
 
 export async function clearAgentCredential(
@@ -48,5 +51,7 @@ export async function clearAgentCredential(
     method: 'DELETE',
     credentials: 'include',
   });
-  return handleCredentialResponse(response);
+  const status = await handleCredentialResponse(response);
+  notifyAgentUsageAccountChanged();
+  return status;
 }

@@ -1,5 +1,5 @@
 import type { Request, RequestHandler } from 'express';
-import { db } from '@propr/core';
+import { currentRunnerProviderController, db } from '@propr/core';
 import { PluginError, PluginStore } from '../../core/src/plugins/pluginStore.js';
 import { loadPluginSettingOptions } from '../../core/src/plugins/pluginSettingOptions.js';
 import type { RunPluginHandlerOptions } from '../../core/src/plugins/pluginHandlerRunner.js';
@@ -58,8 +58,16 @@ export function createPluginRoutes(store = new PluginStore(db), environment: Nod
     /** The choices of a setting with `optionsFrom`, from its handler (through `ctx.http`); refused (409) with the handler's message when it fails, for example before the service is connected. */
     settingOptions: handle(async req => loadPluginSettingOptions(database, id(req), String(req.params.settingKey), { environment, ...runOptions })),
     setRepositories: handle(async (req, actor) => ({ plugin: await store.setRepositories(actor, id(req), body(req, ['repositories']).repositories) })),
-    /** `value` sets the secret; `null` clears it. */
-    setConnection: handle(async (req, actor) => ({ plugin: await store.setConnection(actor, id(req), String(req.params.connectionName), body(req, ['value']).value) })),
+    /**
+     * `value` sets the secret; `null` clears it. A token whose connection declares a `check` is verified first: refused (400)
+     * with the check's reason when the service rejects it, saved with `check.status: 'unverified'` when it cannot be verified.
+     */
+    setConnection: handle(async (req, actor) => {
+      const plugin = await store.setConnection(actor, id(req), String(req.params.connectionName), body(req, ['value']).value, { environment, ...runOptions });
+      // A login or placement in this process sees a replaced provider token at once; the worker sees it on its next pass.
+      await currentRunnerProviderController()?.pluginChanged(plugin.id).catch(() => undefined);
+      return { plugin };
+    }),
     setEnabled: handle(async (req, actor) => ({ plugin: await store.setEnabled(actor, id(req), body(req, ['enabled']).enabled) })),
     approve: handle(async (req, actor) => ({ plugin: await store.approve(actor, id(req), body(req, ['acknowledgements'], []).acknowledgements) })),
     uninstall: handle(async (req, actor) => ({ plugin: await store.uninstall(actor, id(req), body(req, ['confirm']).confirm) })),

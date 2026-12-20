@@ -123,7 +123,8 @@ It receives one input envelope, by `kind`: `event` (a
 [subscription](#events-and-payloads)), `webhook` (an
 [inbound webhook](#webhook-verification)), `command` (a `handler`
 [command](#commands)), `setting_options` (an [`optionsFrom`](#settings)
-setting) or `invoke`. It returns nothing or a small JSON result (16 KiB).
+setting), `connection_check` (a token connection's [`check`](#connection-checks))
+or `invoke`. It returns nothing or a small JSON result (16 KiB).
 `ctx` is the only way it touches anything:
 
 | `ctx` member | What it is |
@@ -213,6 +214,10 @@ Generated from `PLUGIN_EVENT_PAYLOAD_FIELDS` and `PLUGIN_EVENT_ENVELOPE_FIELDS` 
 | `task.completed` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |
 | `task.failed` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |
 | `task.cancelled` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |
+| `runner.connected` | `runner: string`, `name: string \| null`, `kind: string`, `usedBy: string[]` |
+| `runner.disconnected` | `runner: string`, `name: string \| null`, `kind: string`, `usedBy: string[]` |
+| `runner.at_limit` | `runner: string`, `kind: string`, `limit: number`, `running: number`, `waiting: number`, `since: string`, `sustainedSeconds: number`, `usedBy: string[]` |
+| `runner.provision_failed` | `runner: string`, `plugin: string`, `provider: string`, `provisioningId: string`, `attempt: number`, `retrying: boolean`, `error: string \| null` |
 
 {/* END GENERATED event-payloads: npm run plugins:docs */}
 
@@ -291,6 +296,45 @@ Each needs a `label`, `help` that says exactly what to paste, and a `helpUrl`
 where to get it. Secrets are stored sealed, are never shown again and never
 reach a handler.
 
+### Connection checks
+
+A `token` connection can name a `check` handler, so a wrong token is caught
+when the administrator saves it instead of at the first real request:
+
+```json
+{ "type": "token", "name": "api-token", "label": "API token", "help": "…", "helpUrl": "https://…", "check": "checkConnection" }
+```
+
+```ts
+import { definePluginHandler, type PluginConnectionCheckInput, type PluginConnectionCheckResult } from '@propr/shared';
+
+export const checkConnection = definePluginHandler<PluginConnectionCheckInput, PluginConnectionCheckResult>(async (input, ctx) => {
+  const response = await ctx.http(input.connection)('https://api.example.com/v1/me');
+  if (response.status === 401 || response.status === 403) return { status: 'refused', reason: 'Example refused the token: create one with read access and paste it whole.' };
+  if (!response.ok) return { status: 'unverified', reason: `Example answered HTTP ${response.status}` };
+  return { status: 'verified' };
+});
+```
+
+ProPR runs it before storing the token, with the new value behind
+`ctx.http(<connection>)` (the handler never sees it, and it is redacted from
+the run's logs, errors and result). Make one cheap, read-only request. The
+handler runs whether or not the plugin is enabled, without `ctx.propr`
+permissions, for at most 10 seconds.
+
+| Return | What the administrator sees |
+| --- | --- |
+| `{ status: 'verified', reason? }` | The token is saved and shows **Verified** (with `reason` as a note). |
+| `{ status: 'refused', reason }` | The token is **not saved**; `reason` is shown next to the field. Return it only when the service clearly rejects the credential (HTTP 401 or 403), and say what to do. |
+| `{ status: 'unverified', reason }` | The token is saved and shows **Saved, not verified** with `reason`. Use it when the service cannot be reached or there is nothing to check against yet. |
+
+A check that throws or runs out of time counts as `unverified`: an outage
+never blocks saving a token. A runner provider plugin also receives
+`input.runners`, its configured runners with their provider settings, for a
+credential scoped to something a runner setting names (the Fly Machines
+plugin checks its deploy token against each runner's app). `checkProviderToken`
+in `packages/plugins/_shared/providerHttp.ts` implements the common case.
+
 ## Permissions
 
 Request the fewest. `events.read` for subscriptions; read permissions before
@@ -299,6 +343,165 @@ only permissions the plugin requests. An upgrade that requests a new
 permission keeps the old grant until an administrator approves it, so adding
 one is a visible change. The list is in the
 [manifest reference](#permissions-1).
+
+## Runner providers
+
+A plugin can add a runner type: a **runner provider** starts and stops
+machines, containers or sandboxes on its service, and each one runs the ProPR
+runner (`propr runner join`) and joins the instance. Declare it in
+`contributes.runnerProviders[]`, request the `runners.provision` permission
+and list the service's API hosts in `outboundHosts`. The provider only
+provisions: runs never pass through the plugin. See
+[Runner architecture: runner providers](../architecture/runners.md#runner-providers)
+for how core scales its machines, and
+[Runner acceptance](../operations/runner-acceptance.md#a5-and-a6-official-provider-plugins-against-a-real-account)
+for the live acceptance an official provider needs before it ships:
+
+```json
+{
+  "permissions": ["runners.provision"],
+  "outboundHosts": ["api.acme.example"],
+  "contributes": {
+    "runnerProviders": [{
+      "id": "vm", "name": "Acme VM", "mode": "host",
+      "settings": { "type": "object", "required": ["region"], "properties": {
+        "region": { "type": "string", "label": "Region", "optionsFrom": "listRegions" },
+        "size": { "type": "string", "label": "Machine size", "default": "standard-4" }
+      } },
+      "handlers": { "provision": "provisionVm", "status": "vmStatus", "destroy": "destroyVm", "list": "listVms", "price": "vmPrice" },
+      "capabilities": { "add": [], "remove": [] },
+      "machine": { "size": "size", "region": "region" }
+    }]
+  }
+}
+```
+
+- **Mode.** `host`: a machine with Docker that runs the long-lived runner and
+  holds several runs. `ephemeral`: a container or sandbox started from the
+  agent image that runs one run and is destroyed when it ends.
+- **Settings** are what an administrator fills in when creating a runner of
+  this type; they are strings, numbers and booleans, and `optionsFrom`
+  handlers list choices from the service as for plugin settings.
+- **Capabilities** the service adds or removes: `restricted-network` (add it
+  when the service enforces the run's network allowlist), `runtime-packages`,
+  `catalog-mcp`.
+
+The install review tells the administrator that the plugin can start billable
+machines that will receive repository and agent credentials.
+
+Two official plugins are the reference examples:
+[Hetzner Cloud](./hetzner-cloud.md) (`packages/plugins/hetzner-cloud/`, a
+`host` provider: a cloud server with a boot script) and
+[Fly Machines](./fly-machines.md) (`packages/plugins/fly-machines/`, an
+`ephemeral` provider: a one-off container of the agent image).
+
+### Creating a runner of a provider type
+
+A provider-backed runner is a runner definition of kind `plugin` in the
+instance's runner settings. Its settings name the provider, the scaling limits
+and the provider settings, prefixed with `provider.`:
+
+```json
+{ "id": "acme", "kind": "plugin", "limit": 8, "settings": {
+    "plugin": "acme-cloud", "provider": "vm",
+    "maxMachines": 4, "runsPerMachine": 2, "minWarm": 1,
+    "idleSeconds": 600, "joinTimeoutSeconds": 600,
+    "provider.region": "eu-west", "provider.size": "standard-4" } }
+```
+
+`maxMachines` is a hard maximum of machines for this runner; `limit` bounds its
+concurrent runs; `minWarm` host machines stay up while idle; a host machine
+idle for `idleSeconds` is destroyed; a machine whose runner has not joined
+`joinTimeoutSeconds` after `provision` is destroyed. `PROPR_PROVIDER_MACHINES_MAX`
+(default 10) bounds the machines of all provider-backed runners together.
+Machines reach the instance at `PROPR_RUNNER_INSTANCE_URL` (default
+`API_PUBLIC_URL`).
+
+### What core does and what the handlers do
+
+ProPR core does the scaling, not the plugin. When runs wait for the runner and
+it is under its maximum, core mints a one-time enrolment token and calls
+`provision`. The machine is ready when its runner joins, not when the handler
+returns; until then the run waits with the startup step "Starting a machine",
+and the wait is reported as its `provisioningMs`. Core calls `destroy` when a
+host machine (or an ephemeral machine that never got a run) was idle past the
+limit, an ephemeral run ended, the join did not happen in time, the machine's
+runner is revoked, and when a ready machine's runner disconnected and `status`
+reports it `failed` or `gone` (or it stays disconnected past the join timeout).
+A periodic `list`
+finds machines the instance no longer tracks and destroys them.
+
+| Handler | Input `kind` | Returns |
+| --- | --- | --- |
+| `provision` | `runner_provision` | `{ machineId, state? }` at once; the machine may still be starting |
+| `status` | `runner_status` | `{ state: 'starting' \| 'running' \| 'failed' \| 'gone', detail? }` |
+| `destroy` | `runner_destroy` | nothing; must succeed for a machine that is already gone |
+| `list` | `runner_list` | `{ machines: [{ machineId, tags, state? }] }` |
+| `price` | `runner_price` | `{ perHourUsd?, perCpuSecondUsd?, perGiBHourUsd? }` or null |
+
+Handlers keep the usual limits: 30 seconds and a 16 KiB result.
+
+- **Idempotency.** `provisioningId` is generated by core and is the same on
+  every attempt, also after a worker restart. Use it as the service's
+  idempotency key or machine name, so a retried `provision` never creates a
+  second machine. Before retrying a call whose result was lost, core asks
+  `list` for a machine tagged with that id and adopts it.
+- **Tags.** Put `input.tags` (`propr-instance`, `propr-provisioning-id`,
+  `propr-runner`) on the machine as labels or metadata, and return them from
+  `list`. `list` reports only machines tagged with `input.instance`; core
+  never destroys a machine whose tags do not name this instance. The
+  `propr-instance` value is `PROPR_INSTANCE_ID` when the instance sets it,
+  else an id generated once and kept in the instance database, so two
+  instances sharing one provider account never see each other's machines.
+- **Destroy.** A failed `destroy` is retried with backoff and shown to the
+  administrators after three attempts: a machine not destroyed keeps costing
+  money. `machineId` is null when `provision` never returned one; find the
+  machine by `provisioningId`.
+- **Health.** While the plugin is paused, disabled or Degraded, or its calls
+  keep failing, its runners are unavailable to placement and runs spill to the
+  next listed runner. Machines already running keep their runs. Replacing a
+  token clears only failures and provisioning blocks tied to that connection's
+  previous credential. Unrelated failures keep their cooldown; editing plugin
+  metadata does not clear them.
+- **Refused tokens.** To report a provider's HTTP 401 or 403 under **Connect**,
+  throw an error whose message contains `answered HTTP 401` or `answered HTTP 403`, and set its `cause` to the exact `PluginHttpResponse` from
+  `await ctx.http(connection)(url, init)`, where `connection` is the declared
+  token connection. The shared `providerRequest` helper used by the official
+  providers does both. A message alone, a copied response, or just
+  its status code does not tie the refusal to the credential. ProPR displays
+  only refusals for the currently saved credential, so a late reply for the
+  previous token cannot block its replacement.
+- **Price.** `price` is asked for the size and region the `machine` settings
+  name, and its rate prices the runs on the provider's runners (cached and
+  refreshed daily, like other provider prices). `machine.size` is one string
+  setting (a server type), or a list of string and number settings whose
+  values are joined with `:` in order: Fly Machines declares
+  `["cpuKind", "cpus", "memoryMb"]` and is asked about `shared:2:4096`. A
+  setting the runner leaves unset counts at its declared `default`.
+
+### Secrets in a provider
+
+`enrolmentToken` and `instanceUrl` (and `environment`, which carries them as
+`PROPR_RUNNER_URL` and `PROPR_RUNNER_TOKEN`, plus `PROPR_RUNNER_EPHEMERAL=1`
+for an ephemeral provider) are secret inputs. Pass them to the machine's boot
+script or the container's environment and nowhere else: they are redacted from
+the handler's logs, errors and result, and `ctx.state` refuses any value that
+contains them. Run data, repository tokens and agent credentials never pass
+through the plugin: they travel over the runner connection.
+
+**Bootstrap handoff.** Some services can pass a new machine only a boot
+script that the guest keeps. For example, cloud-init writes its user data to
+disk and the metadata service keeps serving it. A provider for such a service
+must not put the token in the script. Put `input.bootstrap.url` and
+`input.bootstrap.code` there instead. The script's first step is
+`POST <url>` with `{"code": "<code>"}`, which answers `{"token": "<token>"}`
+once. It keeps the token in memory and passes it to `propr runner join` in that
+process's environment only. The code is a one-time secret input: the first
+redemption spends it, and it expires with the token. The instance stores the
+token sealed under a key derived from the code. The Hetzner Cloud plugin's
+`bootScript.ts` is the worked example. A container service that takes an
+environment directly (`ephemeral` mode) can pass `environment` as it is: the
+token there is a one-run enrolment token that expires.
 
 ## Delivery guarantees and limits
 
@@ -341,6 +544,13 @@ has the details.
   built-in scheme; a handler never verifies or trusts an unverified request.
 - **Never interact with a running task.** Handlers observe and create new
   work; they do not steer tasks in progress.
+- **Runner providers keep the enrolment token to the machine.** The token and
+  instance URL a `provision` call receives go to the machine's environment
+  only, and the bootstrap code goes to a boot script the guest keeps: never to
+  state, a log line, a result or another host. A boot script never prints
+  them; the machine's console log is often readable through the service. Tag
+  every machine with `input.tags`, and make `destroy` and `provision`
+  idempotent by `provisioningId`.
 
 ## Testing
 
@@ -362,6 +572,16 @@ kit.logs;     // captured log lines
 
 Pass the manifest's own permissions and hosts, as the scaffolded test does,
 so a handler that needs more fails in the test rather than in production.
+
+For runner providers the kit has envelope fakes (`testRunnerProvisionInput`,
+`testRunnerStatusInput`, `testRunnerDestroyInput`, `testRunnerListInput`,
+`testRunnerPriceInput`) with a fake enrolment token and instance URL; pass them
+(and `TEST_BOOTSTRAP_CODE`, the fake code of `input.bootstrap`)
+as `secretInputs` to `createTestPluginContext` to have `ctx.state` refuse them
+as the real context does. `createFakeRunnerProvider()` is an in-memory machine
+service with provider handlers over it (idempotent by provisioning id, with
+`failNext`, `loseNextProvisionReply` and foreign machines) for testing what
+drives a provider without the service.
 Record real service payloads as fixtures, and test repeated deliveries,
 refused credentials and the repository limit.
 
@@ -514,7 +734,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `category` | `string`; **required**; one of `messaging`, `issue-tracking`, `observability`, `deployment`, `context`, `other` | Catalog category. |
 | `homepage` | `string`; **required**; at most 2048 characters; an https:// URL | An `https://` URL with more information, usually the plugin folder on GitHub. |
 | `icon` | `string`; **required**; at most 256 characters; matches `^(?!\/)[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*$`; matches `\.(svg\|png)$` | Path of an `.svg` or `.png` file inside the plugin folder. |
-| `permissions` | `string[]`; default `[]`; at most 11 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send` | What the handlers may do through `ctx.propr`, from a closed list. Ask for the fewest: the administrator approves each one, and an upgrade that asks for more waits for approval. |
+| `permissions` | `string[]`; default `[]`; at most 12 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send`, `runners.provision` | What the handlers may do through `ctx.propr`, from a closed list. Ask for the fewest: the administrator approves each one, and an upgrade that asks for more waits for approval. |
 | `connections` | `object[]`; default `[]`; at most 16 entries | Named credentials the administrator provides. Handlers never read them; ProPR injects them. |
 | `settings` | `object`; default `{"type":"object","properties":{},"required":[]}` | The settings form, as a JSON Schema subset. Values are validated on save and passed to handlers as `ctx.settings`. |
 | `outboundHosts` | `string[]`; default `[]`; at most 32 entries; each at most 253 characters | Host names the handlers may call with `ctx.http`, such as `api.example.com`. No scheme, port, path, wildcard or IP address. |
@@ -543,6 +763,8 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `connections[]{type=token}.secretUrl.hosts` | `string[]`; **required**; at least 1 entry; at most 8 entries; each at most 253 characters | Hosts the URL must be on: host names, or `*.` and a name for any name under it. |
 | `connections[]{type=token}.secretUrl.pathPrefixes` | `string[]`; at least 1 entry; at most 8 entries; each at most 200 characters; each matches `^\/[A-Za-z0-9_.~/-]*$` | Paths the URL must start with, such as `/services/`. |
 | `connections[]{type=token}.authorization` | `string`; one of `bearer`, `raw`, `basic` | How `ctx.http` sends the token: `bearer` (`Authorization: Bearer <token>`, the default), `raw` (`Authorization: <token>`) or `basic` (the token is entered as `<user>:<secret>`). MCP servers always receive it as Bearer. |
+| `connections[]{type=token}.prefixes` | `string[]`; at least 1 entry; at most 8 entries; each not empty; each at most 40 characters; each matches `^[\x21-\x7e]+(?: [\x21-\x7e]*)?$` | Text the token must start with, such as `lin_api_`, or its own scheme with `raw`, such as `FlyV1 `: a mistyped or truncated token is refused as it is entered and when it is set. |
+| `connections[]{type=token}.check` | `string`; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | An exported handler (input kind `connection_check`) that verifies a new token against the service when an administrator saves it, with one cheap read-only request. A token the service rejects (it returns `refused`) is not saved and the reason is shown; one it cannot verify (`unverified`, an error or a timeout) is saved with a warning. |
 | `connections[]{type=signing_secret}.type` | `"signing_secret"`; **required** | Connection type: `oauth` (a sign-in), `token` (a pasted secret) or `signing_secret` (a shared secret that verifies inbound webhooks and signs outbound requests). |
 | `connections[]{type=signing_secret}.name` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | Name the manifest and `ctx.http(<name>)` use. Unique within the plugin. |
 | `connections[]{type=signing_secret}.label` | `string`; **required**; not empty; at most 100 characters | Label of the field on the Plugins page. |
@@ -654,7 +876,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.commands[].needsWrite` | `boolean`; default `false` | The command may use the write servers it names: it runs only when an administrator allowed it and the commenter has write permission. |
 | `contributes.commands[].shared` | `boolean`; default `false` | A name several plugins may offer, such as `/deploy`. |
 | `contributes.commands[].specific` | `string[]`; default `[]`; at most 32 entries; each matches `^[a-z][a-z0-9-]{0,31}$` | Of a shared command: this plugin's own commands that perform the same operation. |
-| `contributes.commands[].permissions` | `string[]`; default `[]`; at most 11 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send` | Permissions the command uses; each must be one the plugin requests. |
+| `contributes.commands[].permissions` | `string[]`; default `[]`; at most 12 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send`, `runners.provision` | Permissions the command uses; each must be one the plugin requests. |
 | `contributes.commands[].promptSettings` | `object[]`; default `[]`; at most 16 entries | Of a `prompt` command: plugin settings whose saved values (or defaults) the task instruction states. The comment's argument cannot change them. |
 | `contributes.commands[].promptSettings[].setting` | `string`; **required**; matches `^[A-Za-z][A-Za-z0-9_]{0,47}$` | The plugin setting to state. A repository map states the entry of the comment's repository. |
 | `contributes.commands[].promptSettings[].on` | `string`; not empty; at most 500 characters | Of a boolean setting: the sentence stated when it is on. Without it, the instruction states `<label>: on`. |
@@ -693,6 +915,29 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.webhooks[].deliveryIdHeader` | `string`; matches `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$` | The header carrying the sender's delivery id, used to refuse replays and as `deliveryId`. |
 | `contributes.webhooks[].respond` | `string`; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | An exported function that may answer the request at once (a challenge echo). It receives the request only, never `ctx`. |
 
+### Runner providers
+
+| Field | Type and rules | Description |
+| --- | --- | --- |
+| `contributes.runnerProviders` | `object[]`; default `[]`; at most 8 entries | Runner providers: runner types whose machines, containers or sandboxes the plugin starts and stops on its service. Needs the `runners.provision` permission and the service's hosts in `outboundHosts`. See [Runner providers](#runner-providers). |
+| `contributes.runnerProviders[].id` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | Provider id, named by a provider-backed runner's `settings.provider`. Unique within the plugin. |
+| `contributes.runnerProviders[].name` | `string`; **required**; not empty; at most 80 characters | Name of the runner type, shown in the install review and Settings. |
+| `contributes.runnerProviders[].description` | `string`; not empty; at most 500 characters | What the runner type runs on, shown in Settings. |
+| `contributes.runnerProviders[].mode` | `string`; **required**; one of `host`, `ephemeral` | `host`: a machine with Docker that runs the long-lived runner and holds several runs. `ephemeral`: a container or sandbox from the agent image that runs one run. |
+| `contributes.runnerProviders[].settings` | `object`; default `{"type":"object","properties":{},"required":[]}` | What an administrator fills in when creating a runner of this type (region, machine size, image), in the shape of [Settings](#settings) with string, number and boolean settings only; `optionsFrom` lists choices from the service. Saved as `provider.<key>` runner settings and passed to every handler as `input.settings`. |
+| `contributes.runnerProviders[].handlers` | `object`; **required** | The exported handlers of each role; each name is used for one role only. |
+| `contributes.runnerProviders[].handlers.provision` | `string`; **required**; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | Starts one machine with the enrolment token and instance URL it gets as secret inputs; returns the machine id at once. |
+| `contributes.runnerProviders[].handlers.status` | `string`; **required**; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | Reports a machine as `starting`, `running`, `failed` or `gone`. |
+| `contributes.runnerProviders[].handlers.destroy` | `string`; **required**; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | Stops and deletes a machine; succeeds for a machine already gone. |
+| `contributes.runnerProviders[].handlers.list` | `string`; **required**; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | Lists every machine it provisioned for this instance, with their tags, for orphan cleanup. |
+| `contributes.runnerProviders[].handlers.price` | `string`; matches `^[A-Za-z_$][A-Za-z0-9_$]{0,63}$` | Returns the rate of a machine size and region; feeds the run cost. Needs `machine`. |
+| `contributes.runnerProviders[].capabilities` | `object`; default `{"add":[],"remove":[]}` | Runner capabilities the service changes. |
+| `contributes.runnerProviders[].capabilities.add` | `string[]`; default `[]`; at most 3 entries; each one of `restricted-network`, `runtime-packages`, `catalog-mcp` | Capabilities the service adds, such as `restricted-network` (the service enforces the run's network allowlist). |
+| `contributes.runnerProviders[].capabilities.remove` | `string[]`; default `[]`; at most 3 entries; each one of `restricted-network`, `runtime-packages`, `catalog-mcp` | Capabilities the service takes away: `restricted-network`, `runtime-packages`, `catalog-mcp`. |
+| `contributes.runnerProviders[].machine` | `object` | The provider settings naming the machine a `price` call is asked about: `size` (one string setting, or a list of up to 4 string or number settings joined with `:`) and `region`. |
+| `contributes.runnerProviders[].machine.size` | `string \| string[]`; **required** | The string setting holding the machine size, or a list of up to 4 string or number settings whose values are joined with `:` (unset ones at their defaults). Each name matches `^[A-Za-z][A-Za-z0-9_]{0,47}$`. |
+| `contributes.runnerProviders[].machine.region` | `string`; matches `^[A-Za-z][A-Za-z0-9_]{0,47}$` | The string setting holding the region. |
+
 ### Permissions
 
 | Permission | What it allows |
@@ -708,6 +953,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `labels.write` | Add and remove labels on issues and pull requests |
 | `repositories.read` | List repositories ProPR manages |
 | `notifications.send` | Send ProPR notifications |
+| `runners.provision` | Start billable machines, containers or sandboxes on its service; each one runs the ProPR runner and will receive repository and agent credentials for the runs placed on it |
 
 ### Manifest limits
 
@@ -715,7 +961,7 @@ Most entries per list (`PLUGIN_LIMITS`); `text` is the longest free text such as
 
 | Limit | Value |
 | --- | --- |
-| `permissions` | 11 |
+| `permissions` | 12 |
 | `connections` | 16 |
 | `settings` | 64 |
 | `outboundHosts` | 32 |
@@ -725,6 +971,7 @@ Most entries per list (`PLUGIN_LIMITS`); `text` is the longest free text such as
 | `commands` | 32 |
 | `subscriptions` | 64 |
 | `webhooks` | 16 |
+| `runnerProviders` | 8 |
 | `enumValues` | 64 |
 | `listItems` | 256 |
 | `text` | 500 |
@@ -761,10 +1008,16 @@ Handler inputs (a `?` marks an optional field):
 | `command` | `kind`, `command`, `args`, `repository`, `number`, `target`, `actor`, `commentId`, `deliveryId`, `attempt` |
 | `invoke` | `kind`, `payload` |
 | `setting_options` | `kind`, `setting` |
+| `connection_check` | `kind`, `connection`, `runners` |
+| `runner_provision` | `kind`, `provider`, `mode`, `provisioningId`, `runner`, `settings`, `enrolmentToken`, `instanceUrl`, `environment`, `tags`, `attempt`, `bootstrap?` |
+| `runner_status` | `kind`, `provider`, `provisioningId`, `machineId`, `settings` |
+| `runner_destroy` | `kind`, `provider`, `provisioningId`, `machineId`, `settings`, `attempt` |
+| `runner_list` | `kind`, `provider`, `instance`, `settings` |
+| `runner_price` | `kind`, `provider`, `size`, `region?` |
 
 `PluginSdkError` codes: `permission_denied`, `repository_not_allowed`, `not_found`, `invalid_input`, `host_not_allowed`, `insecure_url`, `private_address`, `connection_unavailable`, `response_too_large`, `http_failed`, `state_limit`, `unavailable`.
 
-Runtime exports of the SDK module: `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginRetryAfter`, `parsePluginSettingOptions`.
+Runtime exports of the SDK module: `PLUGIN_CONNECTION_CHECK_REASON_CHARS`, `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`, `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginConnectionCheckResult`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
 
 Limits:
 
@@ -776,6 +1029,7 @@ Limits:
 | `ctx.log` | 200 lines per run, 2000 characters per message, 4 KiB of fields |
 | `ctx.propr` text | titles 256 characters, bodies 65536, 20 labels of 50, 100 events per `listEvents` |
 | Inbound webhooks | bodies 256 KiB, `respond` answers 4 KiB, delivery ids 200 characters, Slack timestamps within 300 s |
+| Connection check run time | 10 s |
 | `optionsFrom` choices | 250 options, values 500 characters, labels 200 |
 | `PluginDeliveryError` `retryAfterMs` | 1 s to 6 h |
 

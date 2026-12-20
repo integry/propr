@@ -417,9 +417,9 @@ describe('AgentConfigModal', () => {
       expect(screen.queryByText(`Antigravity ${retired}`)).not.toBeInTheDocument();
       expect(screen.queryByLabelText(`Reasoning level for Antigravity ${retired}`)).not.toBeInTheDocument();
     }
-    // Gemini 4 Hydrogen and Neon also offer XHigh, labelled as supported.
-    for (const name of ['Hydrogen', 'Neon']) {
-      const select = screen.getByLabelText(`Reasoning level for Antigravity Gemini 4 ${name}`);
+    // Hydrogen, Neon and Helium also offer XHigh, labelled as supported.
+    for (const name of ['Gemini 4 Hydrogen', 'Gemini 4 Neon', 'Gemini Helium']) {
+      const select = screen.getByLabelText(`Reasoning level for Antigravity ${name}`);
       expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high', 'xhigh']);
       expect(Array.from(select.querySelectorAll('option')).map(option => option.textContent)).toContain('XHigh');
     }

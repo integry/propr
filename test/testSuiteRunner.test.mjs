@@ -29,6 +29,9 @@ import {
 } from '../scripts/run-test-suite.mjs';
 import { RENDERER_WORKSPACES } from '../apps/desktop/scripts/prepare-renderer.mjs';
 
+// The fixture repository holds 13 Node test files and two native workspaces.
+const FIXTURE_UNIT_COUNT = 13 + 2 * NATIVE_WORKSPACE_PARTS;
+
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value));
 
 function createFixtureRepository() {
@@ -196,7 +199,7 @@ describe('release test-suite runner', () => {
         try {
             const unsharded = planRun({ root });
             const allKeys = unsharded.allUnits.map(unitKey);
-            assert.equal(allKeys.length, 21);
+            assert.equal(allKeys.length, FIXTURE_UNIT_COUNT);
             for (const workspace of ['apps/desktop', 'apps/web']) {
                 for (let part = 1; part <= NATIVE_WORKSPACE_PARTS; part += 1) {
                     assert.ok(allKeys.includes(`workspace:${workspace}#${part}/${NATIVE_WORKSPACE_PARTS}`));
@@ -217,7 +220,7 @@ describe('release test-suite runner', () => {
                         owners.set(unitKey(unit), index);
                     }
                     const sizes = shard.units.length;
-                    assert.ok(sizes >= Math.floor(21 / count) && sizes <= Math.ceil(21 / count));
+                    assert.ok(sizes >= Math.floor(FIXTURE_UNIT_COUNT / count) && sizes <= Math.ceil(FIXTURE_UNIT_COUNT / count));
                 }
                 assert.deepEqual([...owners.keys()].sort(), [...allKeys].sort());
             }
@@ -240,8 +243,9 @@ describe('release test-suite runner', () => {
             Array.from({ length: NATIVE_WORKSPACE_PARTS }, (_value, index) => `${workspace}#${index + 1}/${NATIVE_WORKSPACE_PARTS}`)
         )).sort());
         // propr-ui outlasted the per-unit timeout as one unit on a two-CPU
-        // worker; its parts must spread across the CI shards.
-        assert.ok(workspaceParts.every(parts => parts.length === nativeWorkspaces.length), JSON.stringify(workspaceParts));
+        // worker; its parts must spread evenly across the CI shards.
+        assert.equal(NATIVE_WORKSPACE_PARTS % 4, 0);
+        assert.ok(workspaceParts.every(parts => parts.length === nativeWorkspaces.length * NATIVE_WORKSPACE_PARTS / 4), JSON.stringify(workspaceParts));
     });
 
     test('runs each native workspace part through the package runner shard option', () => {
@@ -296,7 +300,7 @@ describe('release test-suite runner', () => {
         try {
             const manifest = buildManifest(planRun({ root, shard: { index: 2, count: 4 } }));
             assert.deepEqual(manifest.shard, { index: 2, count: 4 });
-            assert.equal(manifest.totalUnits, 21);
+            assert.equal(manifest.totalUnits, FIXTURE_UNIT_COUNT);
             assert.ok(manifest.units.every(unit => Object.keys(unit).sort().join() === 'id,kind'));
         } finally {
             rmSync(root, { recursive: true, force: true });

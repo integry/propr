@@ -3,8 +3,9 @@ import { formatTaskTerminalReason } from '@propr/shared';
 import { HistoryItem } from './types';
 import PushFailureDetails from './PushFailureDetails';
 import { NetworkEgressDetail, NetworkEgressIcon } from './NetworkEgressDetail';
-import { AgentRuntimeDetail } from './AgentRuntimeDetail';
+import { AgentRunnerDetail, AgentRuntimeDetail } from './AgentRuntimeDetail';
 import { isAgentRuntimeEvent } from './agentRuntime';
+import { isRemoteRunnerStep } from './agentRunner';
 import { coalescePipelineHistory } from './pipelineHistory';
 import { getReplacementEventLabel } from './timelineEventLabels';
 import { executionStarts } from './executionHistory';
@@ -74,6 +75,7 @@ const getEventLabel = (item: HistoryItem): string | null => {
   if (isAgentRuntimeEvent(item)) return 'Agent CLI';
   if (item.metadata?.event === 'review.digest') return item.metadata.description || 'Review Digest Prepared';
   if (item.metadata?.event === 'repository.validation') return item.reason || 'Repository Validation';
+  if (isRemoteRunnerStep(item)) return item.reason!;
   return extensionsEventLabel(item.metadata) ?? networkEgressLabel(item);
 };
 
@@ -208,6 +210,7 @@ const TimelineContent: React.FC<{
           <CapacityDeferral metadata={item.metadata} isRunning={isRunning} />
           <BudgetExceededDetail metadata={item.metadata} />
           <AgentRuntimeDetail metadata={item.metadata} />
+          <AgentRunnerDetail metadata={item.metadata} />
           <NetworkEgressDetail metadata={item.metadata} />
           {item.metadata?.terminalReason && (
             <div className="mt-1 break-words text-xs text-slate-500" data-testid="task-terminal-reason">
@@ -299,7 +302,7 @@ const TaskTimelineItem: React.FC<{
 };
 
 // Match the detail renderers, including salvage summaries that are already the label.
-const hasStepDetails = (metadata: HistoryItem['metadata']): boolean => !!(metadata?.terminalReason || metadata?.agentRuntime ||
+const hasStepDetails = (metadata: HistoryItem['metadata']): boolean => !!(metadata?.terminalReason || metadata?.agentRuntime || metadata?.agentRunner ||
   (metadata?.event === 'network.egress' && metadata.networkEgress) || metadata?.pushFailure ||
   (metadata?.pushSalvage && metadata.description !== metadata.pushSalvage.summary));
 
@@ -363,6 +366,7 @@ const BranchSteps: React.FC<{
               </span>
             )}
             <AgentRuntimeDetail metadata={item.metadata} inline />
+            <AgentRunnerDetail metadata={item.metadata} inline />
             <NetworkEgressDetail metadata={item.metadata} />
             <PushFailureDetails metadata={item.metadata} />
           </StepDisclosure>

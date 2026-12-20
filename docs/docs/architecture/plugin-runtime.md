@@ -39,6 +39,8 @@ Ordinary task runs stay one-shot.
 | Webhook receiver | `packages/core/src/plugins/pluginWebhookReceiver.ts` | One inbound request: lookup, verification, the `respond` function, de-duplication, enqueue. |
 | Webhook delivery runner | `packages/core/src/plugins/pluginWebhookRunner.ts`, started by the API (`packages/api/server.ts`) | Runs queued webhook deliveries in memory, with the event retry schedule, and records them in `plugin_deliveries`. |
 | Webhook routes | `packages/api/routes/pluginWebhookRoutes.ts` | `POST /api/plugins/:installationKey/hooks/:webhookName` (public), `GET …/:pluginId/webhooks`, `POST …/:pluginId/webhooks/regenerate`. |
+| Runner provider controller | `packages/core/src/runners/providers/runnerProviderController.ts`, started by the worker (`src/workerAgentRunners.ts`), tables `runner_provider_machines`, `runner_provider_claims` | Scales provider-backed runners: calls `provision`, `status`, `destroy` and `list`, times out joins, scales idle machines down, reaps orphans, retries failed destroys. |
+| Provider runtime | `packages/core/src/runners/providers/runnerProviderRuntime.ts` (runtime kind `plugin`) | The parent runner placement and admission see; starts each run on a ready machine's enrolled runner. |
 
 ## Invocation
 
@@ -86,6 +88,35 @@ but not enabled; the installation's granted permissions are replaced with none,
 so every `ctx.propr` call is refused. Nothing is recorded as a delivery. A failed
 run is a 409 carrying the redacted error; a result that is not
 `{ options: [{ value, label }] }` is a 502.
+
+`checkPluginConnection` (`packages/core/src/plugins/pluginConnectionCheck.ts`)
+calls it with `PluginConnectionCheckInput`
+(`{ kind: 'connection_check', connection, runners }`) when an administrator
+saves a `token` connection whose manifest entry names a `check` handler
+(`PluginStore.setConnection`, before its write transaction, as it waits on the
+service). The new value is not stored yet: the run's `connectionSecret` returns
+it for that connection (the others read their stored secrets), and it is also a
+secret input of the run, so it is redacted from the logs, error and result and
+refused by `ctx.state`. Like a setting options run it passes `allowDisabled` and
+grants no permission, and it is held to `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`
+(10 s) instead of the usual 30 s, as the save waits for it. `runners` lists the
+plugin's configured runners (`{ runner, provider, settings }`, read from the
+stored runner definitions) for a runner provider whose credential is scoped to
+something a runner setting names (a Fly deploy token belongs to one app);
+it is empty for other plugins.
+
+The outcome decides the save:
+
+| Check result | Save |
+| --- | --- |
+| `{ status: 'verified' }` | Stored; the connection shows Verified. |
+| `{ status: 'refused', reason }` | Refused (400) with `The <label> was not saved: <reason>`; nothing is stored. A check returns it only when the service clearly rejects the credential (HTTP 401 or 403). |
+| `{ status: 'unverified', reason }`, a failed run, a timeout or an unreadable result | Stored, and the connection shows "Saved, not verified" with the reason: a network blip never blocks saving. |
+
+The outcome (never the value) is recorded in the `set_connection` audit event
+as `check: { status, reason? }`; the connection's view (`PluginConnectionStatus.check`)
+reads it from the newest `set_connection` event of that connection, so it stays
+visible after a reload. A token saved before its plugin declared a check has none.
 
 ## Event dispatcher
 
@@ -507,7 +538,18 @@ from such a value either.
 **Raw tokens.** A `token` connection declared with `"authorization": "raw"` is
 sent as the whole `Authorization` value instead of `Bearer <token>` (Linear's
 personal API keys need this). It is redacted from responses, logs and errors in
-the same spellings as a Bearer token.
+the same spellings as a Bearer token. A raw token may carry its own scheme,
+separated by a single space (a Fly deploy token is `FlyV1 fm2_…`); each part of
+16 characters or more is then redacted on its own as well. A token connection
+that is not raw never holds a space.
+
+**Token checks.** `pluginTokenProblem` checks a token value: one line of
+printable ASCII, at most 4,096 characters, no space before or after it, and,
+with `prefixes`, starting with one of them (`["FlyV1 "]`, `["lin_api_"]`). The
+plugin page runs it as the token is entered and keeps **Save** off until it
+passes; the plugin store runs it again when the token is set. The message
+never repeats the value. The field is a multi-line text box, not a password
+field, so a long token can be checked by eye before it is saved.
 
 **Basic credentials.** A `token` connection declared with
 `"authorization": "basic"` holds `<user>:<secret>` (the plugin store refuses a
@@ -646,6 +688,96 @@ acquired. A credential that straddles the limit is replaced whole instead of
 being left one character short. A credential too long to be matched whole before the cut has
 its visible start withheld.
 
+## Runner providers
+
+A plugin's runner provider (`contributes.runnerProviders[]`, see
+[the authoring guide](../plugins/authoring.md#runner-providers)) adds a runner
+type. An administrator creates a runner definition of kind `plugin` naming the
+provider, its scaling limits and the provider settings. The plugin only talks
+to its service; core does the scaling and the runs never pass through it.
+
+**Parent and machines.** The runner definition is the parent: placement lists
+it, and the admission ledger charges its runs to it (its operator `limit`;
+its inferred capacity is `maxMachines` × the runs one machine holds). Each
+machine enrols its own runner in `runners` (kind `remote`, or `ephemeral` for an
+ephemeral provider, with `provider_plugin` and `provider_machine_id` set). A
+run admitted to the parent claims a place on a ready machine
+(`runner_provider_claims`, renewed every minute; a claim of a worker that died
+lapses after five minutes) and starts on that machine's runner through its
+remote runtime. The admission holder stays charged to the parent; the remote
+run id it attaches is mapped to the machine, so recovery removes it there.
+
+**The controller** runs in every worker, every 15 seconds and whenever a run
+starts waiting or ends:
+
+1. *Scale up.* When the runs waiting for a machine in this process exceed the
+   room on machines that are up or starting, and to keep `minWarm` host
+   machines, it reserves a machine row with a slot under the runner's
+   `maxMachines` and an instance slot under `PROPR_PROVIDER_MACHINES_MAX`. Both
+   slot columns are unique while the machine may exist, so two workers can
+   never exceed either maximum. It creates the machine's pending runner with a
+   one-time enrolment token and calls `provision` with the token, the instance
+   URL, the settings and the tags. It also stores a one-time **bootstrap
+   handoff** of the token (`runner_bootstrap_handoffs`, see
+   `runners/runnerBootstrapHandoff.ts`) and passes its URL and code as
+   `bootstrap`. The table holds the token encrypted under a key derived from
+   the code and only the code's SHA-256. A machine whose boot script the guest
+   keeps on disk carries the code instead of the token. It redeems the code
+   once at `POST /api/runners/bootstrap`, which is public, rate limited and
+   answers with `no-store`. The redemption deletes the row, and the row is
+   useless after the token's expiry; retiring the machine's runner revokes it.
+   The token, URL and code are the call's `secretInputs`: `buildPluginContext`
+   redacts them like credentials and wraps `ctx.state` so a value containing
+   them is refused.
+2. *Join.* A `starting` machine is `ready` once its runner is active and
+   connected; waiting runs are woken. `status` is asked at most once a minute;
+   `failed` or `gone` destroys the machine. A machine not joined within
+   `joinTimeoutSeconds` is destroyed.
+3. *Idempotency.* The provisioning id is generated before the first
+   `provision` and stored, so every retry (also after a restart) passes the same
+   id. A `provision` that failed is retried with backoff and a fresh token;
+   before retrying, `list` is asked for a machine tagged with the id and that
+   machine is adopted instead. After three failed attempts the machine is
+   destroyed by provisioning id.
+4. *Scale down.* A host machine with no live claim records when it became idle
+   and is destroyed after `idleSeconds` while more than `minWarm` remain. An
+   ephemeral machine is destroyed as soon as its run's claim is released (or
+   lapsed), and one that never got a run (the run stopped waiting before it
+   joined) is destroyed after `idleSeconds`. A machine whose runner was revoked
+   or deleted, or whose runner definition is gone, is destroyed.
+   *Lost machines.* A `ready` machine whose runner is no longer connected takes
+   no new runs and leaves no room, so waiting runs get a replacement. `status`
+   is asked at most once a minute; `failed` or `gone` destroys it, as does
+   staying disconnected longer than `joinTimeoutSeconds`.
+5. *Destroy.* The machine moves to `destroying` (no new runs) and `destroy` is
+   called; on success it is `destroyed`, its slots are freed and its runner is
+   revoked and deleted. A failure is retried with backoff (30 seconds doubling,
+   at most 30 minutes) and, after three attempts, the administrators get a
+   notification.
+6. *Orphans.* On start and every ten minutes, `list` is called per provider
+   and settings. A machine tagged with this instance whose provisioning id the
+   instance does not track (or tracks as destroyed) is destroyed; a machine
+   without this instance's tag is never touched. The tag is
+   `PROPR_INSTANCE_ID` when set, else an id generated once and stored in
+   `runner_provider_instance`, so it is unique to the instance and shared by
+   all its workers.
+
+**Health.** A runner is unavailable to placement while its plugin is not
+installed, disabled, not granted `runners.provision`, paused or Degraded (the
+dispatcher's health states), or after three failed provider calls in a row
+(for five minutes). `resolveAgentRunnerList` then gives it a refusal, so runs
+spill to the next listed runner; a run already waiting for a machine fails
+with the reason. Machines already running are left alone: runs reach them
+over their runner connection.
+
+**Price.** The worker registers a compute price source for kind `plugin`: the
+machine is the size and region the provider's `machine` settings name, keyed
+by `<plugin>/<provider>`, and the rate is what the `price` handler returns.
+
+**Restart.** Machines, their slots, attempts, errors and retry times are rows
+of `runner_provider_machines`, so a restarted worker resumes joins, timeouts,
+scale-down and destroy retries where the last one stopped.
+
 ## Import rule
 
 The root `eslint.config.js` has an override for `packages/plugins/**`, which
@@ -688,3 +820,10 @@ the signature header in `kit.requests[i].init.headers`. That includes `getTask`,
 repository outside the limit once the answer is read. `ctx.propr` calls nobody
 answered resolve with minimal placeholders. A placeholder task belongs to the
 first repository in the limit. An HTTP request with no scripted response throws `http_failed`.
+
+For runner providers the kit adds envelope fakes (`testRunnerProvisionInput`
+and the other `testRunner…Input` builders), a `secretInputs` option that makes
+the fake `ctx.state` refuse the token and URL and redacts them from the logs,
+and `createFakeRunnerProvider()`, an in-memory machine service with provider
+handlers over it that the core controller tests drive
+(`packages/core/test/runnerProviderController.test.ts`).

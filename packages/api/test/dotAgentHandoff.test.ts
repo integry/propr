@@ -24,16 +24,17 @@ import { startDotHandoff } from './dotAgentHandoff.fixture.js';
 
 test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolution using the real queue', async t => {
   const { temp, a, git, setupPath, setupMarker, setup, head, queue, repository, model, dotSubagentDefaults,
-    controls, assertPolicy, agent, call, claim, patch, workflow } = await startDotHandoff(t);
+    controls, assertPolicy, agent, call, claim, claimWith, patch, workflow } = await startDotHandoff(t);
   // Enter the same workflow scope as the implementation processor, without
   // starting any container or handing control to a real worker.
   const running = executeWithRepositoryWorkflow(workflow({ instructions: 'Keep notes concise.' }),
     () => agent.executeTask({ worktreePath: temp, issueRef: { repoOwner: 'Owner', repoName: 'Notes', number: 42 },
       prompt: 'Update the first line. Generic container setup guidance may mention running .propr/setup.sh.',
       githubToken: 'test-never-forwarded', taskId: 'task-22', dotPreviewImageAllowed: true }));
-  const work = await claim();
+  const work = await claimWith({ includePlanning: false, includeMergeConflicts: false, includeSubagentDefaults: true, includeImplementationValidation: true });
   assert.match(work.prompt, /^Dot execution: Skip the legacy \.propr\/setup\.sh bootstrap, even if generic container setup guidance mentions it\./);
   assert.match(work.prompt, /Update the first line\./);
+  assert.match(work.prompt, /self-review the whole final change/u);
   assert.equal(work.baseSha, head);
   assert.equal(work.previewImageAllowed, true);
   assert.deepEqual(work.dotSubagentDefaults, dotSubagentDefaults);
@@ -45,7 +46,13 @@ test('ProPR agent and MCP worker hand off a patch, review, plan and merge resolu
   const lease = { repository, id: work.id, lease: work.lease };
   assert.equal((await call('report_dot_work_progress', { ...lease, progress: { stage: 'testing', message: 'Checked the change.' } })).accepted, true);
   const previewImage = { pngBase64: dotPngFixture({ marker: 'fixture metadata removed' }).toString('base64') };
-  assert.equal((await call('complete_dot_work', { ...lease, result: { status: 'succeeded', summary: 'Updated notes.', patch, previewImage } })).accepted, true);
+  const candidate = { status: 'succeeded', summary: 'Updated notes.', patch, previewImage };
+  assert.deepEqual(work.implementationValidation, { version: 1, attempt: 1 });
+  assert.equal((await call('complete_dot_work', { ...lease, result: candidate })).accepted, false);
+  assert.equal(readFileSync(join(temp, 'notes.txt'), 'utf8'), 'Before\n', 'progress alone cannot hand off the patch');
+  const implementationValidation = { ...work.implementationValidation, assignmentId: work.id, baseSha: work.baseSha,
+    patchSha256: createHash('sha256').update(patch).digest('hex'), checks: 'passed', selfReview: 'clear' };
+  assert.equal((await call('complete_dot_work', { ...lease, result: { ...candidate, implementationValidation } })).accepted, true);
   const completed = await running;
   assert.equal(completed.success, true);
   assert.deepEqual(completed.modifiedFiles, ['notes.txt']);

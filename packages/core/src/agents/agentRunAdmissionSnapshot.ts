@@ -21,11 +21,14 @@ import { admissionConfigurationState, type AgentAdmissionConfigurationState } fr
 import { AGENT_RUN_ALIAS_LIMITS_ENV } from './agentRunAliasLimits.js';
 import { agentCapacityWaitersPrefix, jobWaitsForAgentCapacity } from './agentCapacity.js';
 import { AGENT_RUN_NESTED_LIMIT_ENV, DEFAULT_AGENT_RUN_NESTED_LIMIT } from './agentRunNesting.js';
+import { operatorAgentRunners } from './runtime/runtimeSelection.js';
 import { repositoryWorkflowSlotUsage, type RepositoryWorkflowSlotUsage } from '../workflow/workflowSlotUsage.js';
 
 /** Per token (in `agentAdmissionDetailsKey`): what the snapshot needs to know that the holder record and the waiting set do not say. */
 export interface AgentAdmissionDetail {
     alias?: string;
+    /** The runner the execution runs (or will run) on. */
+    runner?: string;
     taskId?: string;
     /** Set while waiting, once the first acquire reply said why. */
     reason?: AgentAdmissionWaitReason;
@@ -73,6 +76,8 @@ export interface AgentAdmissionWaitingCounts {
     globalLimit: number;
     /** Waiting because the agent's own ceiling is full. */
     agentCeiling: number;
+    /** Waiting because the runner's own limit is full. */
+    runnerLimit: number;
     /** Waiting until a holder whose lease expired is confirmed removed. */
     recovering: number;
     /** Registered, first acquire reply still pending. */
@@ -82,6 +87,8 @@ export interface AgentAdmissionWaitingCounts {
 export interface AgentAdmissionTaskRef {
     taskId: string;
     alias: string | null;
+    /** The runner the task's execution runs (or will run) on, when recorded. */
+    runner?: string;
     state: AgentAdmissionHolderState | 'waiting';
     waitReason?: AgentAdmissionWaitReason | 'starting';
     nested: boolean;
@@ -109,6 +116,24 @@ export interface AgentAdmissionAgentReport {
     tasks: AgentAdmissionTaskRef[];
 }
 
+export interface AgentAdmissionRunnerReport {
+    runner: string;
+    /** The runner's operator limit (its runner definition); null = limited by the global limit only. */
+    limit: number | null;
+    /** What the limit is compared with: holders executing on the runner, except nested executions charged under a parent on the same runner. */
+    inUse: number;
+    /** Top-level executions on this runner, by state. */
+    holders: AgentAdmissionStateCounts;
+    nested: {
+        total: number;
+        /** Nested under a parent on the same runner: charged under the parent's runner slot. */
+        chargedUnderParent: number;
+        /** Nested under a parent on another runner: counted against this runner's limit. */
+        countedAgainstLimit: number;
+    };
+    waiting: AgentAdmissionWaitingCounts;
+}
+
 export interface AgentRunAdmissionSnapshot {
     enabled: boolean;
     asOf: string;
@@ -134,6 +159,8 @@ export interface AgentRunAdmissionSnapshot {
     };
     agentCeilingsConfigured: boolean;
     agents: AgentAdmissionAgentReport[];
+    /** Holders and waiters per runner (Docker, Sprites, Fly Machines, operator runners), from the one ledger. */
+    runners: AgentAdmissionRunnerReport[];
     /** The complete list of repositories with a limit and running work; empty only when read and none. */
     repositoryWorkflowSlots: RepositoryWorkflowSlotUsage[];
     /** Why repository workflow slot usage could not be read; `repositoryWorkflowSlots` is then empty and means unknown, not idle. */
@@ -142,11 +169,11 @@ export interface AgentRunAdmissionSnapshot {
     unavailable?: string;
 }
 
-interface HolderRecord { state: AgentAdmissionHolderState; deadline?: number; alias?: string; parent?: string; shared?: boolean }
+interface HolderRecord { state: AgentAdmissionHolderState; deadline?: number; alias?: string; runner?: string; parent?: string; shared?: boolean; runnerShared?: boolean }
 
 const emptyStates = (): AgentAdmissionStateCounts => ({ reserved: 0, running: 0, draining: 0, recovering: 0, total: 0 });
-const emptyWaiting = (): AgentAdmissionWaitingCounts => ({ total: 0, globalLimit: 0, agentCeiling: 0, recovering: 0, starting: 0 });
-const WAIT_FIELDS: Record<AgentAdmissionWaitReason, keyof AgentAdmissionWaitingCounts> = { global_limit: 'globalLimit', alias_limit: 'agentCeiling', recovering: 'recovering' };
+const emptyWaiting = (): AgentAdmissionWaitingCounts => ({ total: 0, globalLimit: 0, agentCeiling: 0, runnerLimit: 0, recovering: 0, starting: 0 });
+const WAIT_FIELDS: Record<AgentAdmissionWaitReason, keyof AgentAdmissionWaitingCounts> = { global_limit: 'globalLimit', alias_limit: 'agentCeiling', runner_limit: 'runnerLimit', recovering: 'recovering' };
 
 function parseJson<T>(value: string): T | undefined {
     try { return JSON.parse(value) as T; } catch { return undefined; }
@@ -175,6 +202,12 @@ export interface AgentRunAdmissionSnapshotOptions {
     config?: AdmissionConfig | null;
     /** BullMQ key prefix of the queues deferred jobs live in. */
     queuePrefix?: string;
+    /** Operator limit per runner id; defaults to the runner definitions loaded in this process. */
+    runnerLimits?: Readonly<Record<string, number>>;
+}
+
+function loadedRunnerLimits(): Record<string, number> {
+    return Object.fromEntries(operatorAgentRunners().flatMap(runner => runner.limit === undefined ? [] : [[runner.id, runner.limit]]));
 }
 
 function limitSource(env: NodeJS.ProcessEnv): 'PROPR_AGENT_RUN_LIMIT' | 'hosted_entitlement' {
@@ -194,17 +227,41 @@ async function withClient<T>(client: Redis | undefined, operation: (client: Redi
 
 const sinceField = (detail: AgentAdmissionDetail) => detail.since ? { since: new Date(detail.since).toISOString() } : {};
 
-/** Counts one snapshot's holders and waiters, globally and per alias. */
+/** Counts one snapshot's holders and waiters, globally, per alias and per runner. */
 class AdmissionTally {
     readonly agents = new Map<string, AgentAdmissionAgentReport>();
+    readonly runners = new Map<string, AgentAdmissionRunnerReport>();
     readonly holders = emptyStates();
     readonly nested = { total: 0, chargedUnderParent: 0, countedAgainstOtherAgent: 0 };
     readonly waiting = emptyWaiting();
     unattributed = 0;
     private readonly holderTokens = new Set<string>();
 
-    constructor(private readonly ceilings: Readonly<Record<string, number>>, private readonly now: number, private readonly details: Map<string, AgentAdmissionDetail>) {
+    constructor(private readonly ceilings: Readonly<Record<string, number>>, private readonly now: number, private readonly details: Map<string, AgentAdmissionDetail>,
+        private readonly runnerLimits: Readonly<Record<string, number>> = {}) {
         for (const alias of Object.keys(ceilings)) this.agent(alias);
+        for (const runner of Object.keys(runnerLimits)) this.runner(runner);
+    }
+
+    runner(id: string): AgentAdmissionRunnerReport {
+        let entry = this.runners.get(id);
+        if (!entry) {
+            entry = {
+                runner: id, limit: Object.hasOwn(this.runnerLimits, id) ? this.runnerLimits[id] : null, inUse: 0, holders: emptyStates(),
+                nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 }, waiting: emptyWaiting(),
+            };
+            this.runners.set(id, entry);
+        }
+        return entry;
+    }
+
+    private runnerHolder(record: HolderRecord, state: AgentAdmissionHolderState): void {
+        if (!record.runner) return;
+        const entry = this.runner(record.runner);
+        if (!record.runnerShared) entry.inUse++;
+        if (!record.parent) { entry.holders[state]++; entry.holders.total++; return; }
+        entry.nested.total++;
+        if (record.runnerShared) entry.nested.chargedUnderParent++; else entry.nested.countedAgainstLimit++;
     }
 
     agent(alias: string): AgentAdmissionAgentReport {
@@ -222,6 +279,7 @@ class AdmissionTally {
     holder(token: string, record: HolderRecord): void {
         this.holderTokens.add(token);
         const state = effectiveState(record, this.now);
+        this.runnerHolder(record, state);
         const entry = record.alias ? this.agent(record.alias) : undefined;
         if (record.parent) this.nestedHolder(record, entry);
         else {
@@ -229,7 +287,7 @@ class AdmissionTally {
             if (entry) { entry.holders[state]++; entry.holders.total++; entry.inUse++; } else this.unattributed++;
         }
         const detail = this.details.get(token) ?? {};
-        if (entry && detail.taskId) entry.tasks.push({ taskId: detail.taskId, alias: entry.alias, state, nested: Boolean(record.parent), ...sinceField(detail) });
+        if (entry && detail.taskId) entry.tasks.push({ taskId: detail.taskId, alias: entry.alias, ...(record.runner ? { runner: record.runner } : {}), state, nested: Boolean(record.parent), ...sinceField(detail) });
     }
 
     /** Charged under its parent: no global slot; another alias's ceiling counts it. */
@@ -247,10 +305,11 @@ class AdmissionTally {
         const detail = this.details.get(token) ?? {};
         const field = detail.reason ? WAIT_FIELDS[detail.reason] : 'starting';
         this.waiting[field]++; this.waiting.total++;
+        if (detail.runner) { const runner = this.runner(detail.runner); runner.waiting[field]++; runner.waiting.total++; }
         if (!detail.alias) return;
         const entry = this.agent(detail.alias);
         entry.waiting[field]++; entry.waiting.total++;
-        if (detail.taskId) entry.tasks.push({ taskId: detail.taskId, alias: detail.alias, state: 'waiting', waitReason: detail.reason ?? 'starting', nested: false, ...sinceField(detail) });
+        if (detail.taskId) entry.tasks.push({ taskId: detail.taskId, alias: detail.alias, ...(detail.runner ? { runner: detail.runner } : {}), state: 'waiting', waitReason: detail.reason ?? 'starting', nested: false, ...sinceField(detail) });
     }
 }
 
@@ -322,13 +381,13 @@ function globalSettings(config: AdmissionConfig, env: NodeJS.ProcessEnv) {
     };
 }
 
-async function admissionPart(client: Redis, config: AdmissionConfig, env: NodeJS.ProcessEnv, prefix: string | undefined) {
+async function admissionPart(client: Redis, config: AdmissionConfig, env: NodeJS.ProcessEnv, { prefix, runnerLimits }: { prefix?: string; runnerLimits: Readonly<Record<string, number>> }) {
     const [holdersKey, configKey, waitingKey] = agentAdmissionKeys(config.instance);
     const [nowRaw, holdersFlat, waitingFlat, detailsFlat, storedConfig] = await client.eval(
         SNAPSHOT_SCRIPT, 4, holdersKey, waitingKey, agentAdmissionDetailsKey(config.instance), configKey,
     ) as [string, string[], string[], string[], string | null];
     const details = new Map(pairs(detailsFlat).map(([token, value]) => [token, parseJson<AgentAdmissionDetail>(value) ?? {}]));
-    const tally = new AdmissionTally(config.aliasLimits ?? {}, Number(nowRaw), details);
+    const tally = new AdmissionTally(config.aliasLimits ?? {}, Number(nowRaw), details, runnerLimits);
     for (const [token, value] of pairs(holdersFlat)) {
         const record = parseJson<HolderRecord>(value);
         if (record) tally.holder(token, record);
@@ -345,6 +404,7 @@ async function admissionPart(client: Redis, config: AdmissionConfig, env: NodeJS
     return {
         global: { ...settings, configuration, inUse: holders.total, holders, unattributedHolders: tally.unattributed, nested, waiting, deferred: deferred.size },
         agents: [...tally.agents.values()].sort((left, right) => left.alias.localeCompare(right.alias)),
+        runners: [...tally.runners.values()].sort((left, right) => left.runner.localeCompare(right.runner)),
     };
 }
 
@@ -379,7 +439,7 @@ export async function readAgentRunAdmissionSnapshot(options: AgentRunAdmissionSn
         invalid = `Invalid admission configuration: ${(error as Error).name}`;
     }
     const base = {
-        enabled: Boolean(config) || invalid !== undefined, asOf, agents: [],
+        enabled: Boolean(config) || invalid !== undefined, asOf, agents: [], runners: [],
         agentCeilingsConfigured: invalid !== undefined ? Boolean(env[AGENT_RUN_ALIAS_LIMITS_ENV]?.trim()) : Boolean(config?.aliasLimits),
     };
     return withClient(options.client, async (client): Promise<AgentRunAdmissionSnapshot> => {
@@ -387,7 +447,7 @@ export async function readAgentRunAdmissionSnapshot(options: AgentRunAdmissionSn
         if (invalid !== undefined) return { ...base, ...slots, unavailable: invalid };
         if (!config) return { ...base, ...slots };
         try {
-            return { ...base, ...await admissionPart(client, config, env, options.queuePrefix), ...slots };
+            return { ...base, ...await admissionPart(client, config, env, { prefix: options.queuePrefix, runnerLimits: options.runnerLimits ?? loadedRunnerLimits() }), ...slots };
         } catch (error) {
             logger.warn({ error: (error as Error).message }, 'Agent admission snapshot unavailable');
             return { ...base, ...slots, unavailable: REDIS_UNAVAILABLE };

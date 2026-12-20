@@ -1,4 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
+import { getAgentUsageAccountRevision } from '../../api/agentUsageEvents';
+import { useAgentUsageAccountRevision } from '../../hooks/useAgentUsageAccountRevision';
 import { getAgentTankHistory, type AgentTankHistorySeries } from '../../api/revertApi';
 import { useOptionalSocket } from '../../contexts/useSocket';
 import { twoPeriodWindow } from './usageHistoryModel';
@@ -15,6 +17,7 @@ interface CachedHistory {
 }
 
 const cache = new Map<string, CachedHistory>();
+let cacheScope = getAgentUsageAccountRevision();
 
 /**
  * Set when the backend reports history is off, so closed rows stop offering
@@ -78,7 +81,8 @@ export function useUsageMetricHistory(
   cycle: string | undefined,
   active: boolean,
 ): UsageMetricHistoryState | null {
-  const [state, setState] = useState<UsageMetricHistoryState | null>(null);
+  const [view, setView] = useState<{ scope: number; state: UsageMetricHistoryState } | null>(null);
+  const scope = useAgentUsageAccountRevision();
   // Bumped by a usage push while open; zero again once the overlay closes.
   const [revision, setRevision] = useState(0);
   // Rows also render outside the socket provider (Settings' agent cards);
@@ -102,6 +106,9 @@ export function useUsageMetricHistory(
   useEffect(() => {
     if (!active) return undefined;
     const { since, until, periodMs } = twoPeriodWindow(cycle);
+    if (cacheScope !== scope) { cacheScope = scope; cache.clear(); }
+    const currentScope = () => scope === getAgentUsageAccountRevision();
+    const setState = (state: UsageMetricHistoryState) => { if (currentScope()) setView({ scope, state }); };
     const cacheKey = `${agent}\u0000${historyKey}`;
     const cached = cache.get(cacheKey);
     if (cached && until - cached.fetchedAt < CACHE_TTL_MS) {
@@ -110,10 +117,11 @@ export function useUsageMetricHistory(
     }
     const controller = new AbortController();
     // A refresh keeps the chart on screen until the newer answer lands.
-    setState(current => (revision > 0 && current?.status === 'ready' ? current : { status: 'loading', since, until, periodMs }));
+    setView(current => revision > 0 && current?.scope === scope && current.state.status === 'ready'
+      ? current : { scope, state: { status: 'loading', since, until, periodMs } });
     getAgentTankHistory({ since, until, agents: [agent], metric: historyKey, signal: controller.signal })
       .then(response => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !currentScope()) return;
         const series = response.agents
           .find(entry => entry.agent === agent)?.series
           .find(entry => entry.key === historyKey) ?? null;
@@ -122,14 +130,16 @@ export function useUsageMetricHistory(
         setState({ status: 'ready', since, until, periodMs, series, enabled: response.enabled });
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !currentScope()) return;
         setState({
           status: 'error', since, until, periodMs,
           message: error instanceof Error && error.message ? error.message : 'Could not load usage history',
         });
       });
     return () => controller.abort();
-  }, [agent, historyKey, cycle, active, revision]);
+  }, [agent, historyKey, cycle, active, revision, scope]);
 
-  return active ? state : null;
+  if (!active) return null;
+  if (view?.scope === scope) return view.state;
+  return { status: 'loading', ...twoPeriodWindow(cycle) };
 }

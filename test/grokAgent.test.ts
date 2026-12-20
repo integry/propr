@@ -10,6 +10,11 @@ import { AGENT_LOGIN_DESCRIPTORS, buildAgentLoginCommand } from '@propr/shared';
 
 // Native Grok 2.0.21 output also exercised by the provider transport fixture.
 const STARTUP_VERIFICATION_ERROR = '{"type":"error","message":"Not signed in. To authenticate without a browser, set XAI_API_KEY"}';
+// Native Grok 2.0.25 output for a missing or rejected key and for a transport failure: stdout, then stderr.
+const STARTUP_VERIFICATION_ERROR_2_0_25 = '{"type":"error","message":"Not signed in. To authenticate without a browser, run:\\n  grok login --device-code\\n\\n'
+    + 'Alternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser."}';
+const STARTUP_VERIFICATION_STDERR_2_0_25 = 'Error: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n\n'
+    + 'Alternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.\n';
 const VERIFICATION_GUIDANCE = 'Grok could not verify credentials. Check the connected account or API key, and make sure ProPR can reach xAI.';
 
 test('both Compose workers can write refreshed Grok credentials back', () => {
@@ -52,10 +57,14 @@ test('Grok parses only native error envelopes and never forwards provider-suppli
         assert.equal(parsed.failure, failure);
         assert.equal(parsed.error, expected);
     }
-    assert.equal(parseGrokOutput(STARTUP_VERIFICATION_ERROR).failure, 'verification');
-    assert.equal(parseGrokOutput(STARTUP_VERIFICATION_ERROR).error, VERIFICATION_GUIDANCE);
+    for (const native of [STARTUP_VERIFICATION_ERROR, STARTUP_VERIFICATION_ERROR_2_0_25]) {
+        assert.equal(parseGrokOutput(native).failure, 'verification');
+        assert.equal(parseGrokOutput(native).error, VERIFICATION_GUIDANCE);
+    }
+    const hint2025 = JSON.parse(STARTUP_VERIFICATION_ERROR_2_0_25).message as string;
     for (const message of [privateText, 'Currently signed in', 'Already signed in', 'Not signed in', 'Sign in at ' + privateText,
         JSON.parse(STARTUP_VERIFICATION_ERROR).message + ': ' + privateText,
+        hint2025 + '\n' + privateText, hint2025.split('\n')[0] + '\n' + privateText,
         'Authentication failed: token=fake-secret', 'Authentication failed\nhttps://example.invalid/']) {
         const parsed = parsedError({ message });
         assert.equal(parsed.failure, undefined);
@@ -153,6 +162,14 @@ test('Grok analysis forwards the deadline and treats nonzero exits and timeouts 
     assert.match(malformed.error ?? '', /Malformed Grok text chunk/);
     exitCode = 7;
     assert.equal((await analyze()).error, 'Grok exited with status 7');
+
+    stdout = STARTUP_VERIFICATION_ERROR_2_0_25;
+    exitCode = 1;
+    assert.equal((await analyze()).error, VERIFICATION_GUIDANCE);
+    stdout = '';
+    stderr = STARTUP_VERIFICATION_STDERR_2_0_25;
+    assert.equal((await analyze()).error, VERIFICATION_GUIDANCE);
+    stderr = '';
 
     stdout = STARTUP_VERIFICATION_ERROR;
     exitCode = 1;

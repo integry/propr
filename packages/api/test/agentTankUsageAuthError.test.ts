@@ -20,6 +20,7 @@ await mock.module('@propr/core', {
     getBundledUsageView: async () => view,
     getBundledAgentTankProbeIssue: () => view.detail,
     observeAgentTankUsageSnapshot: async () => {},
+    changedUsageResults: async () => new Set(),
   },
 });
 

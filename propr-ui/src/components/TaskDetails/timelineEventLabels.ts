@@ -9,6 +9,8 @@ export const getReplacementEventLabel = (item: HistoryItem): string | null => {
       return item.reason || 'Replacement Skipped';
     case 'replacement.exhausted':
       return item.reason || 'Replacement Attempts Exhausted';
+    case 'agent.runner':
+      return item.metadata.agentRunner?.runner ? `Ran on runner ${item.metadata.agentRunner.runner}` : null;
     case 'pull_request.auto_assignment':
       return item.metadata.description || item.reason || 'Pull Request Assignment';
     default:

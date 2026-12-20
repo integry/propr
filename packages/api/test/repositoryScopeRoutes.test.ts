@@ -69,7 +69,7 @@ function assertNotAccessible(result: { status: number; body: Json }, label: stri
 }
 
 test('cost, tasks and pull request scores match a configured repository in any capitalization', async () => {
-  const cost = createCostExportRoutes({ db, now: () => NOW, repositoryScope });
+  const cost = createCostExportRoutes({ db, now: () => NOW, repositoryScope, idleCosts: null });
   const lower = await call(cost.getCost, { period: '7d', repository: 'integry/propr' });
   const upper = await call(cost.getCost, { period: '7d', repository: 'integry/PROPR' });
   assert.equal(lower.status, 200);
@@ -105,7 +105,7 @@ test('a repository configured in another capitalization still reads its stored r
     configuredRepositories: async () => [{ name: 'Integry/ProPR', enabled: true }],
     checksGitHubAccess: () => false,
   });
-  const cost = createCostExportRoutes({ db, now: () => NOW, repositoryScope: configuredAs });
+  const cost = createCostExportRoutes({ db, now: () => NOW, repositoryScope: configuredAs, idleCosts: null });
   const stats = createStatsRoutes({ db, now: () => NOW, repositoryScope: configuredAs });
   const scores = createReviewScoreRoutes({ db, now: () => NOW, repositoryScope: configuredAs });
   const tasks = createTaskRoutes({ db, repositoryScope: configuredAs });
@@ -207,7 +207,7 @@ test('an unknown repository is REPOSITORY_NOT_ACCESSIBLE on every repository-fil
   });
   const stats = createStatsRoutes({ db, now: () => NOW, repositoryScope });
   const scores = createReviewScoreRoutes({ db, now: () => NOW, repositoryScope });
-  const cost = createCostExportRoutes({ db, now: () => NOW, repositoryScope });
+  const cost = createCostExportRoutes({ db, now: () => NOW, repositoryScope, idleCosts: null });
   const reads: Array<[string, Handler, Json, Json?]> = [
     ['stats/dashboard', stats.getDashboardStats, { period: '7d' }],
     ['stats/review-scores', scores.getSummary, { period: '7d' }],

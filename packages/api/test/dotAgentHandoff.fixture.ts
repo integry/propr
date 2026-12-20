@@ -84,20 +84,22 @@ export async function startDotHandoff(t: TestContext) {
     assert.ok(!json.error && !json.result.isError, data);
     return JSON.parse(json.result.content[0].text);
   };
-  const claim = async (includePlanning = false, includeMergeConflicts = false, includeSubagentDefaults = true, reviewsOnly = false) => {
+  const claimWith = async (options: object) => {
     for (let attempt = 0; attempt < 300; attempt += 1) {
-      const { assignment } = await call('claim_dot_work', { repository, includePlanning, includeMergeConflicts, ...(reviewsOnly && { reviewsOnly }), ...(includeSubagentDefaults && { includeSubagentDefaults }) });
+      const { assignment } = await call('claim_dot_work', { repository, ...options });
       if (assignment) return assignment;
       await sleep(10);
     }
     throw new Error('No assignment arrived');
   };
+  const claim = (includePlanning = false, includeMergeConflicts = false, includeSubagentDefaults = true, reviewsOnly = false) =>
+    claimWith({ includePlanning, includeMergeConflicts, ...(reviewsOnly && { reviewsOnly }), ...(includeSubagentDefaults && { includeSubagentDefaults }) });
   const patch = ['diff --git a/notes.txt b/notes.txt', '--- a/notes.txt', '+++ b/notes.txt', '@@ -1 +1 @@', '-Before', '+After', ''].join('\n');
   const workflow = (config: RepositoryWorkflow) => ({
     revision: head, fileRevision: head, baseBranch: 'main', config, timeoutMs: 600_000, maxParallelTasks: 1,
   });
   return {
     temp, a, git, setupPath, setupMarker, setup, head, queue, repository, model, dotSubagentDefaults,
-    controls, assertPolicy, agent, call, claim, patch, workflow,
+    controls, assertPolicy, agent, call, claim, claimWith, patch, workflow,
   };
 }

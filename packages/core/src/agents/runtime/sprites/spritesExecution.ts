@@ -34,17 +34,28 @@ async function drainOutput(command: SpriteCommand) {
 const REATTACH_ATTEMPTS = 3;
 const REATTACH_DELAY_MS = 3000;
 
+/**
+ * Waits for a session connection to end. `onSpawn` runs once the provider confirms the
+ * session exists; when it rejects, the session is stopped and the rejection is thrown
+ * after the exit (an exit that raced it never stands for the agent's result).
+ */
 // eslint-disable-next-line max-params -- the connection, its stop signal, its output sink, and its spawn and error hooks
-function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: RunPipeline['write'], onSpawn: () => void, onError?: (error: Error) => void) {
+function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: RunPipeline['write'], onSpawn: () => void | Promise<void>, onError?: (error: Error) => void) {
     let force: ReturnType<typeof setTimeout> | undefined;
-    let abort: () => void;
+    let abort: () => void = () => {};
+    let spawning: Promise<void> | undefined;
+    let spawnFailure: { error: unknown } | undefined;
     const stdout = (data: Buffer) => write('stdout', data);
     const stderr = (data: Buffer) => write('stderr', data);
     command.stdout.on('data', stdout);
     command.stderr.on('data', stderr);
-    const spawned = () => { onSpawn(); command.stdin.end(); };
+    const spawned = () => {
+        command.stdin.end();
+        spawning = Promise.resolve().then(onSpawn).catch(error => { spawnFailure = { error }; abort(); });
+    };
     return new Promise<number>(resolve => {
         abort = () => {
+            if (force) return;
             command.kill('SIGTERM');
             force = setTimeout(() => { command.kill('SIGKILL'); resolve(-1); }, 5000);
             force.unref();
@@ -55,16 +66,24 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
         if (signal.aborted) abort();
         else signal.addEventListener('abort', abort, { once: true });
     }).then(async code => {
+        await spawning;
         clearTimeout(force);
         signal.removeEventListener('abort', abort);
+        if (spawnFailure) throw spawnFailure.error;
         if (code >= 0) await drainOutput(command);
         return code;
     }).finally(() => {
+        clearTimeout(force);
         command.off('spawn', spawned);
         command.stdout.off('data', stdout);
         command.stderr.off('data', stderr);
         command.close();
     });
+}
+
+/** Written by the worker to let the run's inert launch session start the agent (`scripts/sprites-launcher.py`). */
+export function spriteStartGate(inputPath: string): string {
+    return inputPath + '.start';
 }
 
 /**
@@ -73,7 +92,7 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
  * its work and its session with it. Each attempt and its outcome is logged.
  */
 // eslint-disable-next-line max-params -- the Sprite, the run's workdir, its stop signal, its pipeline and spawn hook
-async function reattach(sprite: Sprite, cwd: string, signal: AbortSignal, pipeline: RunPipeline, onSpawn: () => void): Promise<number> {
+async function reattach(sprite: Sprite, cwd: string, signal: AbortSignal, pipeline: RunPipeline, onSpawn: () => Promise<void>): Promise<number> {
     for (let attempt = 1; attempt <= REATTACH_ATTEMPTS && !signal.aborted; attempt++) {
         if (attempt > 1) await new Promise(resolve => setTimeout(resolve, REATTACH_DELAY_MS * (attempt - 1)));
         if (signal.aborted) break;
@@ -110,10 +129,19 @@ interface SpriteExecution {
     /** Ends the agent at a goal boundary: it is signalled and the run settles with `interrupted` set. */
     interrupt?: AbortSignal;
     prepared: ReturnType<typeof prepareSpriteRun>;
+    /** Runs once the agent was let start (its start gate opened). */
     onSpawn: () => void;
+    /**
+     * The admission fence. Runs after the run's launch session exists, inert behind its
+     * start gate, and before the gate opens; a rejection stops the session and fails the
+     * run, and the agent never starts. Because the session already exists, a recovery
+     * after this check finds it by its input path and kills it, so a delayed gate write
+     * cannot start it.
+     */
+    beforeStart?: () => Promise<void>;
 }
 
-export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, interrupt, prepared, onSpawn }: SpriteExecution): Promise<ExecutionResult> {
+export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, interrupt, prepared, onSpawn, beforeStart }: SpriteExecution): Promise<ExecutionResult> {
     const { spec, options, token, inputPath } = launch;
     const stop = new AbortController();
     const cancellation = AbortSignal.any([stop.signal, signal, ...(interrupt ? [interrupt] : [])]);
@@ -143,15 +171,26 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
         // Keep the non-TTY streams separate for workflow reports. The workdir
         // identifies the task in the provider's session list after a worker restart.
         const cwd = path.posix.dirname(inputPath);
+        // The launch session starts inert: the launcher waits for the start gate, which
+        // opens only after the session exists and the admission holder is confirmed.
         const command = sprite.spawn('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'setpriv', '--no-new-privs', '/usr/bin/python3', '-I', spriteLauncher, 'launch', inputPath],
             { cwd, detachable: true, maxRunAfterDisconnect: '60s' });
         let disconnect: string | undefined;
-        exitCode = await waitForConnection(command, cancellation, pipeline.write, onSpawn, error => { disconnect = error.message; });
+        // If the original connection drops before observing spawn, reattach
+        // must still confirm the same holder before opening the same gate.
+        let opening: Promise<void> | undefined;
+        const openGate = () => opening ??= (async () => {
+            if (beforeStart) await beforeStart();
+            cancellation.throwIfAborted();
+            await startupStep(cancellation, () => sprite.filesystem().writeFile(spriteStartGate(inputPath), '', { mode: 0o600 }));
+            onSpawn();
+        })();
+        exitCode = await waitForConnection(command, cancellation, pipeline.write, openGate, error => { disconnect = error.message; });
         if (exitCode < 0 && !cancellation.aborted) {
             outputIncomplete = 'Sprite execution disconnected. Provider output and workflow reports may be incomplete.';
             logger.warn({ sprite: sprite.name, cwd, reason: disconnect ?? 'the connection closed without an exit' },
                 'Sprite execution disconnected before exit; reattaching to its session');
-            exitCode = await reattach(sprite, cwd, cancellation, pipeline, onSpawn);
+            exitCode = await reattach(sprite, cwd, cancellation, pipeline, openGate);
             if (exitCode < 0 && !cancellation.aborted) throw new Error(`Sprite execution disconnected before exit${disconnect ? ` (${disconnect})` : ''}`);
         }
     } catch (error) {

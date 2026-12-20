@@ -1,6 +1,6 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ChevronDown, ChevronRight, Gauge, RefreshCw } from 'lucide-react';
-import { getAgentTankUsage, refreshAgentTank, AgentTankUsageResponse, AgentUsageData } from '../api/revertApi';
+import { getAgentTankUsage, AgentTankUsageResponse, AgentUsageData } from '../api/revertApi';
 import { ProviderLogo } from './ui/ProviderLogo';
 import {
   getAllMetrics,
@@ -12,7 +12,9 @@ import {
   type UsageMetric,
 } from './agentTankMetrics';
 import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/sidebarIconStroke';
+import { useAgentUsageAccountRevision } from '../hooks/useAgentUsageAccountRevision';
 import { useLiveResource } from '../hooks/useLiveResource';
+import { useManualUsageRefresh } from './agentTankManualRefresh';
 import { UsageMetricHistoryTrigger } from './usageHistory/UsageMetricHistoryOverlay';
 import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory';
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
@@ -300,39 +302,26 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   onOpenDetails,
   expandAll = false,
 }) => {
-  const [refreshing, setRefreshing] = useState(false);
+  const accountRevision = useAgentUsageAccountRevision();
   const [savedExpansion, setSavedExpansion] = useState<Set<string> | null>(() => loadExpandedAgents());
 
   const { data: usage, error: usageError, isLoading: loading, refreshNow } = useLiveResource<AgentTankUsageResponse>({
     read: signal => getAgentTankUsage({ signal }),
-    scopeKey: 'agent-tank-usage',
-    snapshotResource: 'usage',
+    // A receipt predating an account switch may still be on the wire.
+    // Use push-triggered, cancellable reads instead of unordered snapshots.
+    scopeKey: `agent-tank-usage:${accountRevision}`,
     interest: { usage: true },
   });
   // A failed read keeps the last good numbers; with nothing read yet the widget
   // stays out of the sidebar rather than showing an empty frame.
   const data = usage ?? (usageError ? { enabled: false } : null);
+  const { refreshing, refreshNotice, handleManualRefresh } = useManualUsageRefresh(accountRevision, usage, refreshNow);
   // Enabled usage means history is back too, after an earlier read found it off.
   useEffect(() => {
     if (usage?.enabled) noteAgentTankUsageEnabled();
   }, [usage]);
   // "as of 12m ago" has to age while no new measurement arrives.
   const now = useMinuteClock(usage);
-
-  const handleManualRefresh = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      // The button asks the backend to re-probe the providers; the immediate
-      // read keeps it responsive instead of waiting for the published event.
-      await refreshAgentTank();
-      await refreshNow();
-    } catch (err) {
-      console.error('Failed to refresh Agent Tank usage:', err);
-    } finally {
-      setRefreshing(false);
-    }
-  }, [refreshNow]);
-
 
   const { agents, freshness } = projectUsage(data, now);
   useRememberUsageShown(!loading && data !== null, freshness !== null);
@@ -392,6 +381,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
           </span>
           {refreshButton}
         </div>
+        {refreshNotice && <p role="status" className="mb-1 text-[11px] text-slate-500">{refreshNotice}</p>}
         <UsagePanelBody freshness={freshness} scrollable={false}>
           {agents.map(agent => (
             <AgentRow
@@ -439,6 +429,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
         </span>
         {refreshButton}
       </div>
+      {refreshNotice && <p role="status" className="mb-1 text-[11px] text-slate-500">{refreshNotice}</p>}
       <UsagePanelBody freshness={freshness} scrollable={scrollable}>{agentRows}</UsagePanelBody>
     </div>
   );

@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Runners: agent runs on other machines.** A machine with Docker joins an
+  instance with `propr runner join <url> --token <token> --no-connect && propr runner install`
+  (a systemd unit on Linux, a launchd user agent on macOS). It dials out, so it
+  works behind NAT with no inbound ports. Agents list runners in order of
+  preference, and a run spills to the next runner after
+  `PROPR_AGENT_RUNNER_SPILL_SECONDS` (default 60).
+  - Runner output is spooled on disk and replayed in order after a dropped
+    connection. A run that loses its runner past the grace window (3 minutes)
+    is removed by the runner itself before its slot is reused.
+  - Provider plugins (Hetzner Cloud servers, one-off Fly Machines) start
+    machines on demand and destroy them when idle.
+  - Each run's compute cost is priced at its runner's operator rate, the
+    provider's price or `PROPR_COMPUTE_RATES`, and shows its source.
+  - Runners are managed in **Settings > Runners**, with `propr runner` and with
+    the MCP runner tools.
+  - Supported runner hosts: Linux `amd64` native and recommended; Apple
+    Silicon macOS through Docker Desktop emulation (the runner is shown as
+    emulated). Native `arm64` images are not available yet.
+  - See the new [Runner architecture](docs/docs/architecture/runners.md),
+    [Operate runners](docs/docs/operations/runner-operations.md) and
+    [Runner acceptance](docs/docs/operations/runner-acceptance.md) pages. A
+    `Runner End-to-End` CI job drives a runner against a second Docker
+    daemon, and `test/remoteRunner.live.test.ts` drives a real runner on a
+    second host over SSH. (#4076, #4092)
+
 - **Visual previews on Fly and local Docker.** The agent image now includes
   headless Chromium's system libraries and fonts (the list Sprite setup
   installs) and a static `ffmpeg` with libx264, so screenshots and H.264
@@ -54,8 +79,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as completed when the plan lands. Labels and comments on it start no
   task. (#4073)
 
+- **Gemini Helium (Antigravity)**: Google's successor to Gemini 4 Hydrogen,
+  released 2026-12-18, is in the Antigravity catalog as
+  `antigravity-gemini-helium` (label `llm-antigravity-helium`, alias `helium`,
+  512K context). It requires Antigravity CLI 1.6.1 or later and passes the
+  selected Low, Medium, High (default), or Extra High effort to `agy`. Token
+  costs are estimates based on Google's standard global API rates, not
+  Antigravity plan charges. Gemini 4 Hydrogen stays the ProPR default. (#4374)
+
 ### Changed
 
+- **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
+  `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
+  Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's
+  feed). Model labels, aliases and legacy models are unchanged. Antigravity
+  1.6 no longer puts line numbers in front of `read_file` output, so task logs
+  show file contents without them. The 1.6.1 account model list drops the
+  "4" from Gemini element model names ("Gemini Neon (High)"), so runs that
+  report either spelling are matched to Hydrogen, Neon, Carbon or Helium.
+  From Claude Code 2.1.348, `claude -p` stops instead of resuming a goal
+  session started on a Claude subscription if the agent has since been
+  switched to a Console API key. (#4373)
 - **Bundled agent versions (December 15 update).** Claude Code 2.1.345 (npm
   `stable`) and Antigravity CLI 1.5.31. Model labels, aliases and legacy
   models are unchanged. Antigravity 1.5.31 runs a non-default model family at
@@ -109,6 +153,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved selections, the `flash38` alias and `llm-antigravity-flash38` labels
   run on Hydrogen at the saved effort. Old reports still show Gemini 3.8
   Flash. (#4151)
+
+### Upgrade notes
+
+- **Coordinated drain for the admission protocol change.** Agent-run
+  admission moves from `nested-v1` (0.9.4) to `runners-v2`, one ledger with
+  per-runner limits for every runner. Old and new processes refuse each
+  other's configuration, so **do not roll** across this upgrade. On an
+  instance with admission on (`PROPR_AGENT_RUN_LIMIT` and `PROPR_INSTANCE_ID`,
+  or Hosted):
+  1. Stop new intake and every source of new executions: scheduled work, API
+     analysis and indexing.
+  2. Let running work finish, or cancel it. Wait until `propr admission` shows
+     no holders, nested executions, waiting launches or deferred jobs.
+  3. Stop **every** API, worker and indexing worker process. Confirm no
+     execution survives on any runner: Docker containers labelled
+     `propr.agent-admission.instance`, Sprites sessions, Fly Machines.
+  4. Delete only the instance's admission configuration key,
+     `propr:agent-admission:{sha256(PROPR_INSTANCE_ID)}:config`, in the
+     instance's Redis database.
+  5. Deploy the new version to every process with the same limits and
+     generation, start them, and resume intake.
+
+  A rollback is the same procedure in reverse, and also deletes the
+  `…:runners` key. Instances without admission need no drain. The full
+  procedure is in
+  [Agent-run capacity: rolling restarts with mixed versions](docs/docs/operations/agent-run-capacity.md#rolling-restarts-with-mixed-versions).
+- **Runner protocol v2.** Runners that joined a pre-release build of this
+  version must be upgraded together with the instance. Disable them, upgrade
+  the instance, run `npm install -g propr-cli@<version>` on each runner,
+  restart its service, then run **Test connection**. An instance refuses a
+  runner whose protocol version it does not support, and the message names
+  both versions.
+- **Runner settings.** To place runs on joined machines, set `API_PUBLIC_URL`
+  (or `PROPR_RUNNER_INSTANCE_URL`) to a URL runners can reach, which must
+  forward WebSocket upgrades on `/api/runners/connect`. Also set
+  `PROPR_REMOTE_RUNNER_IMAGE` to the agent image by digest. Existing agents
+  keep their single runtime: nothing is placed on a runner until an agent
+  lists it.
 
 ## [0.9.4] - 2026-12-01
 

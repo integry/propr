@@ -259,10 +259,12 @@ async function defaultAutomationUsesDot(
 }
 
 async function extensionAdmissionRefusal(agent?: AgentConfig) {
-  const kind = agent?.runtime?.trim().toLowerCase();
-  if (!kind) return;
-  const { configuredExtensionRefusal } = await import('../../agents/runtime/registry.js');
-  return configuredExtensionRefusal(kind);
+  const [{ configuredExtensionRefusal }, { parseAgentRunnerList }] = await Promise.all([import('../../agents/runtime/registry.js'), import('../../agents/runtime/runtimeSelection.js')]);
+  const listed = parseAgentRunnerList(agent?.runtime);
+  if (!listed.length) return;
+  // Placement can choose any listed runner: refused only when none of them applies extensions.
+  const refusals = listed.map(id => configuredExtensionRefusal(id));
+  return refusals.every(Boolean) ? refusals[0] : undefined;
 }
 
 /**
@@ -287,7 +289,7 @@ function defaultAgent(agents: AgentConfig[], configuredAlias: string | null) {
  * - the agent alias is enabled and supports the model (same rule as
  *   `implement_plan`); without an alias the worker uses the default agent,
  *   which must resolve when propr_mcp is needed;
- * - every phase needs enforceable tool permissions; a Dot worker cannot provide them;
+ * - even a text-only report needs runtime-enforced tool isolation that external Dot workers do not provide;
  * - propr_mcp, requested by the capability or by the acting step of preview
  *   and auto runs, is only used with agent types that support it.
  */

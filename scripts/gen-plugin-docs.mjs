@@ -31,7 +31,7 @@ import {
 } from '../packages/shared/src/pluginContract.js';
 import { PLUGIN_CATEGORIES, PLUGIN_LIMITS, PLUGIN_MANIFEST_VERSION, PLUGIN_PERMISSION_DESCRIPTIONS } from '../packages/shared/src/plugins.js';
 import {
-  PLUGIN_HANDLER_TIMEOUT_MS, PLUGIN_HTTP_LIMITS, PLUGIN_LOG_LIMITS, PLUGIN_PROPR_LIMITS, PLUGIN_PROPR_OPERATIONS, PLUGIN_RETRY_AFTER_LIMITS_MS, PLUGIN_SDK_ERROR_CODES,
+  PLUGIN_CONNECTION_CHECK_TIMEOUT_MS, PLUGIN_HANDLER_TIMEOUT_MS, PLUGIN_HTTP_LIMITS, PLUGIN_LOG_LIMITS, PLUGIN_PROPR_LIMITS, PLUGIN_PROPR_OPERATIONS, PLUGIN_RETRY_AFTER_LIMITS_MS, PLUGIN_SDK_ERROR_CODES,
   PLUGIN_SETTING_OPTIONS_LIMITS, PLUGIN_STATE_LIMITS, PLUGIN_WEBHOOK_LIMITS,
 } from '../packages/shared/src/pluginSdk.js';
 import * as pluginSdk from '../packages/shared/src/pluginSdk.js';
@@ -78,6 +78,7 @@ const SECTIONS = [
   { title: 'Commands', match: p => p.startsWith('contributes.commands') },
   { title: 'Event subscriptions', match: p => p.startsWith('contributes.subscriptions') },
   { title: 'Webhooks', match: p => p.startsWith('contributes.webhooks') },
+  { title: 'Runner providers', match: p => p.startsWith('contributes.runnerProviders') },
 ];
 
 /** The description key matching `path`: the exact path, or the path with each union variant replaced by `*`. */
@@ -118,6 +119,8 @@ export function manifestReference() {
   const used = new Set();
   const sections = SECTIONS.map(section => ({ ...section, rows: [] }));
   for (const { path: fieldPath, node, required } of fields) {
+    // A runner provider's settings have the shape of the plugin's own settings, documented once under Settings.
+    if (fieldPath.startsWith('contributes.runnerProviders[].settings.')) continue;
     const description = descriptionFor(fieldPath);
     if (!description) problems.push(`manifest field ${fieldPath} has no description in scripts/plugin-manifest-descriptions.mjs`);
     else used.add(description.key);
@@ -168,6 +171,7 @@ export function sdkReference() {
     ['`ctx.log`', `${PLUGIN_LOG_LIMITS.lines} lines per run, ${PLUGIN_LOG_LIMITS.messageChars} characters per message, ${bytes(PLUGIN_LOG_LIMITS.fieldsBytes)} of fields`],
     ['`ctx.propr` text', `titles ${PLUGIN_PROPR_LIMITS.titleChars} characters, bodies ${PLUGIN_PROPR_LIMITS.bodyChars}, ${PLUGIN_PROPR_LIMITS.labels} labels of ${PLUGIN_PROPR_LIMITS.labelChars}, ${PLUGIN_PROPR_LIMITS.events} events per \`listEvents\``],
     ['Inbound webhooks', `bodies ${bytes(PLUGIN_WEBHOOK_LIMITS.bodyBytes)}, \`respond\` answers ${bytes(PLUGIN_WEBHOOK_LIMITS.responseBytes)}, delivery ids ${PLUGIN_WEBHOOK_LIMITS.deliveryIdChars} characters, Slack timestamps within ${ms(PLUGIN_WEBHOOK_LIMITS.timestampToleranceSeconds * 1000)}`],
+    ['Connection check run time', ms(PLUGIN_CONNECTION_CHECK_TIMEOUT_MS)],
     ['`optionsFrom` choices', `${PLUGIN_SETTING_OPTIONS_LIMITS.options} options, values ${PLUGIN_SETTING_OPTIONS_LIMITS.valueChars} characters, labels ${PLUGIN_SETTING_OPTIONS_LIMITS.labelChars}`],
     ['`PluginDeliveryError` `retryAfterMs`', `${ms(PLUGIN_RETRY_AFTER_LIMITS_MS.min)} to ${ms(PLUGIN_RETRY_AFTER_LIMITS_MS.max)}`],
   ]);

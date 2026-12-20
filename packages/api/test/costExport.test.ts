@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Request, Response } from 'express';
 import knex, { type Knex } from 'knex';
-import { costExportCsv, createCostExportRoutes, loadCostExport, parseCostGroupBy, type CostExport } from '../routes/costExport.js';
+import { costExportCsv, createCostExportRoutes, defaultIdleCosts, loadCostExport, parseCostGroupBy, type CostExport } from '../routes/costExport.js';
 import { addStatsTools } from '../mcp/toolsStats.js';
 import { redact } from '../mcp/adapter.js';
 import type { McpPrincipal } from '../mcp/policy.js';
@@ -227,6 +227,7 @@ test('CSV has a stable header, empty cells for unknowns, and escapes quotes, com
     ],
     totals: { executions: 3, tasks: 1, input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cost_usd: 1.5,
       compute_runs: 1, compute_wall_time_ms: 60000, compute_queue_ms: 1200, compute_cpu_seconds: 12.5, compute_cost_usd: 0.02 },
+    runners: [], idle_cost_usd: null, compute_cost_note: '',
   };
   assert.equal(costExportCsv(costExport), [
     'repository,model,executions,tasks,input_tokens,output_tokens,cache_creation_input_tokens,cache_read_input_tokens,cost_usd,compute_runs,compute_wall_time_ms,compute_cpu_seconds,compute_cost_usd,compute_queue_ms',
@@ -248,7 +249,7 @@ function fakeResponse() {
 }
 
 test('the routes read the analytics window, repository filter and group_by, and reject bad input', async () => {
-  const routes = createCostExportRoutes({ repositoryScope: unscopedRepositoryResolver, db, now: () => NOW });
+  const routes = createCostExportRoutes({ repositoryScope: unscopedRepositoryResolver, db, now: () => NOW, idleCosts: null });
   const call = async (handler: 'getCost' | 'getCostCsv', query: Record<string, unknown>) => {
     const { res, response } = fakeResponse();
     await routes[handler]({ query } as unknown as Request, res);
@@ -271,7 +272,7 @@ test('the routes read the analytics window, repository filter and group_by, and 
 });
 
 test('repeated or nested repository parameters are rejected rather than widened to every repository', async () => {
-  const routes = createCostExportRoutes({ repositoryScope: unscopedRepositoryResolver, db, now: () => NOW });
+  const routes = createCostExportRoutes({ repositoryScope: unscopedRepositoryResolver, db, now: () => NOW, idleCosts: null });
   for (const handler of ['getCost', 'getCostCsv'] as const) {
     for (const repository of [['acme/alpha', 'acme/beta'], ['acme/alpha'], { name: 'acme/alpha' }]) {
       const { res, response } = fakeResponse();
@@ -311,7 +312,7 @@ test('MCP result redaction keeps the token columns of get_cost_breakdown, matchi
   const args = { repository: 'acme/alpha', period: '7d', groupBy: ['outcome'] };
   const data = redact((await tool.run({ principal: {} as McpPrincipal, args: tool.schema.parse(args) })).data) as CostExport;
   const { res, response } = fakeResponse();
-  await createCostExportRoutes({ repositoryScope: unscopedRepositoryResolver, db, now: () => NOW }).getCost({ query: { period: '7d', repository: 'acme/alpha', group_by: 'outcome' } } as unknown as Request, res);
+  await createCostExportRoutes({ repositoryScope: unscopedRepositoryResolver, db, now: () => NOW, idleCosts: null }).getCost({ query: { period: '7d', repository: 'acme/alpha', group_by: 'outcome' } } as unknown as Request, res);
   assert.equal(response.statusCode, 200, JSON.stringify(response.body));
   const api = response.body as CostExport;
   assert.deepEqual(data.rows, api.rows);
@@ -354,5 +355,52 @@ test('compute usage sits beside token cost, counted only over runs that reported
       compute_runtime: null, compute_wall_time_ms: null, compute_queue_ms: null, compute_cpu_seconds: null, compute_peak_memory_bytes: null,
       compute_avg_memory_bytes: null, compute_cost_usd: null, compute_cost_source: null,
     });
+  }
+});
+
+test('groups compute by runner and cost source, with per-runner totals and idle cost only over every repository', async () => {
+  await db('llm_executions').where({ task_id: 'alpha-1', model_name: 'opus', session_id: 's-impl' }).update({
+    compute_runtime: 'fly-machines', compute_runner: 'fly-big', compute_wall_time_ms: 120000, compute_cost_usd: 0.004, compute_cost_source: 'runner_rate',
+  });
+  await db('llm_executions').where({ task_id: 'alpha-2' }).update({ compute_runtime: 'docker', compute_wall_time_ms: 30000 });
+  const idleCosts = async () => [{ runnerId: 'owned', kind: 'docker', connectedMs: 36_000_000, runCostUsd: 0, runs: 0, hourlyUsd: 0.1, rateSource: 'runner_rate' as const, idleCostUsd: 1 }];
+  try {
+    const bySource = await loadCostExport(db, window30d, ['runner', 'compute_cost_source'], { idleCosts });
+    assert.deepEqual(bySource.rows.filter(row => row.compute_runs > 0).map(row => [row.runner, row.compute_cost_source, row.compute_runs, row.compute_cost_usd]), [
+      ['docker', null, 1, null],
+      ['fly-big', 'runner_rate', 1, 0.004],
+    ]);
+    assert.deepEqual(bySource.runners.map(row => [row.runner, row.compute_runs, row.compute_cost_usd, row.billed_while_idle, row.idle_cost_usd]), [
+      ['docker', 1, null, false, null],
+      ['fly-big', 1, 0.004, false, null],
+      ['owned', 0, null, true, 1],
+    ]);
+    assert.equal(bySource.idle_cost_usd, 1);
+    assert.match(bySource.compute_cost_note, /list price .* not the provider's invoice/);
+    // Idle cost is never attributed to a repository (or a task).
+    const scoped = await loadCostExport(db, window30d, ['repository'], { repository: 'acme/alpha', idleCosts });
+    assert.equal(scoped.idle_cost_usd, null);
+    assert.ok(scoped.runners.every(row => row.idle_cost_usd === null));
+  } finally {
+    await db('llm_executions').update({ compute_runtime: null, compute_runner: null, compute_wall_time_ms: null, compute_cost_usd: null, compute_cost_source: null });
+  }
+});
+
+test('idle cost covers the timestamps of the window, not whole days, with the rates recorded in the ledger', async () => {
+  const { recordRunnerUptimeTick } = await import('@propr/core');
+  const hour = 3_600_000;
+  // A runner continuously up and idle from noon two days ago until now (noon), at $1/h.
+  const runner = { id: 'owned-idle', kind: 'docker', rate: { perHourUsd: 1, billedWhileIdle: true } };
+  for (let at = NOW.getTime() - 48 * hour; at <= NOW.getTime(); at += 60_000) await recordRunnerUptimeTick(runner, { at, database: db });
+  try {
+    const window24h = { timeframe: '24h' as const, from: new Date(NOW.getTime() - 24 * hour), to: NOW };
+    const exported = await loadCostExport(db, window24h, ['day'], { idleCosts: window => defaultIdleCosts(window, db) });
+    const row = exported.runners.find(entry => entry.runner === 'owned-idle');
+    // 24 hours of the window, not the 36 of the two calendar days it touches.
+    assert.equal(row?.uptime_ms, 24 * hour);
+    assert.equal(row?.idle_cost_usd, 24);
+    assert.equal(exported.idle_cost_usd, 24);
+  } finally {
+    await db('agent_runner_uptime').where({ runner_id: 'owned-idle' }).delete();
   }
 });

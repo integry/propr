@@ -31,12 +31,16 @@ test('Agent Tank shows a provider whose refreshed login was not written back unt
         main: bindAccountUsageIdentity({ name: 'main', accountProvider: 'claude', usage }, 'a', path.join(root, 'other')),
         secondary: bindAccountUsageIdentity({ name: 'secondary', accountProvider: 'claude', usage }, 'b', root),
         external: bindAccountUsageIdentity({ name: 'external', accountProvider: 'claude', usage }, 'c'),
+        withheld: bindAccountUsageIdentity({ name: 'withheld', accountProvider: 'claude', accountState: 'unknown',
+            identityUnverified: true, usage: {}, error: 'ProPR can’t verify the active account from this credential store.' }, 'd', root),
     });
-    assert.deepEqual(Object.keys(scoped).sort(), ['external', 'main', 'secondary']);
+    assert.deepEqual(Object.keys(scoped).sort(), ['external', 'main', 'secondary', 'withheld']);
     assert.equal(scoped.main.error, undefined);
     assert.equal(scoped.external.error, undefined);
     assert.match(scoped.secondary.error!, /Credentials need recovery/);
     assert.ok(!JSON.stringify(scoped.secondary).includes('accountScope'));
+    assert.equal(scoped.withheld.error, 'ProPR can’t verify the active account from this credential store.');
+    assert.doesNotMatch(JSON.stringify(scoped.withheld), /export failed|Machine m1|home\/node/);
 
     // A new login (or a later recovery) replaces the dead token: the issue resolves itself.
     fs.writeFileSync(path.join(root, '.credentials.json'), 'new login');

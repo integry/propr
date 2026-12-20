@@ -23,7 +23,7 @@ import { useDesktop } from '../../desktop/DesktopContext';
 import SettingsNavigation, { type SettingsNavigationSection } from './SettingsNavigation';
 import McpServerSection from './McpServerSection';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
-import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
+import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, runnersSections, settingsDataSections } from './settingsDataSections';
 import SettingsSaveStatusBar from './SettingsSaveStatusBar';
 
 const AdminSettingsPage: React.FC = () => {
@@ -105,7 +105,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'model-selection',
       category: 'models',
-      searchText: 'model selection AI implementation agent reasoning level effort GitHub level label planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout repository access read-only checkout worktree',
+      searchText: 'model selection AI implementation agent reasoning level effort planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout repository access read-only checkout worktree',
       content: (
         <AIModelSelectionSection
           settings={{
@@ -301,6 +301,7 @@ const AdminSettingsPage: React.FC = () => {
         />
       )
     },
+    ...runnersSections(user),
     ...agentExtensionSections(),
     {
       id: 'agent-tank',

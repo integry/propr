@@ -71,7 +71,7 @@ export function spritesMcpForwardEnabled(environment: NodeJS.ProcessEnv = proces
  * or IPv6 unique-local range, `localhost`, a single-label name (a Compose
  * service such as `api`), or a `.internal` / `.local` / `.localhost` name.
  */
-function isInternalForwardHost(host: string): boolean {
+export function isInternalForwardHost(host: string): boolean {
     const version = isIP(host);
     if (version === 4) {
         const [a, b] = host.split('.').map(Number);
@@ -98,23 +98,33 @@ function isInternalForwardHost(host: string): boolean {
  * accepted and anything else is refused with what to set.
  */
 export function spritesMcpForwardTarget(environment: NodeJS.ProcessEnv = process.env): SpritesMcpForwardTarget | { reason: string } {
+    return internalApiForwardTarget(environment, SPRITES_MCP_FORWARD_PORT, 'the SSH reverse forward');
+}
+
+/**
+ * The internal API as the target of a loopback forward listening on `port`
+ * inside the run (`transport` names the forward in refusals). The relay passes
+ * raw bytes and keeps the agent's `Host` header, so only a plain `http://` URL
+ * on a loopback, private or internal address is accepted.
+ */
+export function internalApiForwardTarget(environment: NodeJS.ProcessEnv, port: number, transport: string): SpritesMcpForwardTarget | { reason: string } {
     const raw = environment.PROPR_INTERNAL_API_URL?.trim() || 'http://api:4000';
     let url: URL;
     try { url = new URL(raw); } catch { return { reason: 'PROPR_INTERNAL_API_URL is not a valid URL' }; }
     if (url.protocol !== 'http:') {
-        return { reason: 'PROPR_INTERNAL_API_URL must be a plain http:// URL on a loopback, private or internal address for the SSH reverse forward (the relay keeps the agent\'s Host header, which an https or vhost-routed target would reject)' };
+        return { reason: `PROPR_INTERNAL_API_URL must be a plain http:// URL on a loopback, private or internal address for ${transport} (the relay keeps the agent's Host header, which an https or vhost-routed target would reject)` };
     }
     if (url.username || url.password || url.search || url.hash) return { reason: 'PROPR_INTERNAL_API_URL must not carry credentials, a query or a fragment' };
     const host = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
     if (!host) return { reason: 'PROPR_INTERNAL_API_URL has no host' };
     if (!isInternalForwardHost(host)) {
-        return { reason: `PROPR_INTERNAL_API_URL host ${host} is not a loopback, private or internal address; the SSH reverse forward relays only to an internal plain-HTTP API, where the Host header does not route` };
+        return { reason: `PROPR_INTERNAL_API_URL host ${host} is not a loopback, private or internal address; ${transport} relays only to an internal plain-HTTP API, where the Host header does not route` };
     }
-    const port = url.port ? Number(url.port) : 80;
+    const targetPort = url.port ? Number(url.port) : 80;
     let end = url.pathname.length;
     while (end > 0 && url.pathname[end - 1] === '/') end--;
     const path = url.pathname.slice(0, end);
-    return { protocol: 'http:', host, port, url: `http://${SPRITES_MCP_FORWARD_HOST}:${SPRITES_MCP_FORWARD_PORT}${path}/api/mcp` };
+    return { protocol: 'http:', host, port: targetPort, url: `http://${SPRITES_MCP_FORWARD_HOST}:${port}${path}/api/mcp` };
 }
 
 /** Whether `url` is the loopback forward listener (any base path). */

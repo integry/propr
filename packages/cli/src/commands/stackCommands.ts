@@ -10,6 +10,34 @@ import { isDevelopmentStack } from "../orchestrator/developmentImages.js";
 import { getHostConfig } from "../orchestrator/index.js";
 import { renderStatusTable, renderTunnelSection } from "../orchestrator/format.js";
 import { printOutput } from "../utils/index.js";
+import { getSystemStatus, type SystemStatusRunner } from "../api/system.js";
+import { formatRunnerStatusLines } from "./systemCommands.js";
+
+const RUNNER_STATUS_TIMEOUT_MS = 3_000;
+
+/**
+ * The instance's runners for `propr status`, read from the running stack's
+ * API (`/api/status`); undefined when the API cannot be reached in time or
+ * the caller may not read it. Never throws: runner rows are an addition to
+ * local stack status, not a condition of it.
+ */
+export async function readStackRunners(
+  read: () => Promise<{ runners?: SystemStatusRunner[] }> = () => getSystemStatus(),
+  timeoutMs = RUNNER_STATUS_TIMEOUT_MS,
+): Promise<SystemStatusRunner[] | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const status = await Promise.race([
+      read(),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeoutMs); }),
+    ]);
+    return Array.isArray(status?.runners) ? status.runners : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /** Creates the `status` command — local stack status. */
 export function createStackStatusCommand(): Command {
@@ -39,7 +67,8 @@ Examples:
         // of local status. The reachability probe is best-effort with its own
         // timeout and never throws, so it cannot fail the status command.
         const tunnel = await orch.getTunnelStatus(cfg, status);
-        if (printOutput({ ...status, tunnel }, options.json ?? false)) return;
+        const runners = status.running ? await readStackRunners() : undefined;
+        if (printOutput({ ...status, tunnel, ...(runners ? { runners } : {}) }, options.json ?? false)) return;
 
         console.log("");
         if (isDevelopmentStack(cfg)) console.log(`Selected build: dev-${cfg.managedAgent?.sourceRevision}`);
@@ -51,6 +80,11 @@ Examples:
         if (tunnel.configured || tunnel.enabled) {
           console.log("");
           console.log(renderTunnelSection(tunnel));
+        }
+        if (runners?.length) {
+          console.log("");
+          console.log("Runners:");
+          for (const line of formatRunnerStatusLines(runners)) console.log(line);
         }
         console.log("");
         if (!status.running) {

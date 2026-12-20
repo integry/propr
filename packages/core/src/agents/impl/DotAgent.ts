@@ -255,6 +255,7 @@ export class DotAgent implements Agent {
             ...(previewAllowed && { previewImageAllowed: true }),
             prompt: [
                 'Dot execution: Skip the legacy .propr/setup.sh bootstrap, even if generic container setup guidance mentions it. Report missing dependencies as a limitation or a blocker if the task cannot be completed.',
+                'Run required checks and self-review the whole final change before handing it back. Fix blockers, rerun affected checks and review again. If blocked, report failure without a patch. If the assignment includes implementationValidation, return its bound validation record with the final patch.',
                 previewAllowed
                     ? 'If this verified assignment says previewImageAllowed and your current completion tool advertises previewImage, you may attach one safe non-sensitive PNG using previewImage.pngBase64 alongside a successful text patch. Do not put preview files or Base64 in the patch or summary. If you cannot capture the changed state accurately, omit the image.'
                     : 'The external Dot worker cannot return a visual preview for this assignment. Ignore generic preview capture instructions and submit no preview artifacts.',

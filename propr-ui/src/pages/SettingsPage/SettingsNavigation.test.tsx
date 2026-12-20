@@ -2,10 +2,10 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { describe, expect, test, vi } from 'vitest';
 import SettingsNavigation, {
-  matchesSettingsSearch,
   type SettingsNavigationSection
 } from './SettingsNavigation';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
+import { matchesSettingsSearch } from './settingsSearch';
 
 const sections: SettingsNavigationSection[] = [
   {
@@ -217,9 +217,10 @@ describe('SettingsNavigation', () => {
     expect(container.querySelector('[data-settings-section="first"]')).toHaveClass('mb-8', 'border-b', 'pb-8');
     expect(container.querySelector('[data-settings-section="second"]')).not.toHaveClass('border-b');
 
-    // In search results the last visible block drops the rule, even when a hidden one follows it.
+    // A search shows links rather than exposing the editable blocks.
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: 'first' } });
-    expect(container.querySelector('[data-settings-section="first"]')).not.toHaveClass('border-b');
+    expect(container.querySelector('[data-settings-section="first"]')).not.toBeVisible();
+    expect(screen.getByRole('button', { name: /AI models & reasoning › First/ })).toBeVisible();
   });
 
   test('moves between rail items with the arrow keys', () => {
@@ -379,16 +380,16 @@ describe('SettingsNavigation', () => {
     const search = screen.getByRole('searchbox', { name: 'Search settings' });
 
     fireEvent.change(search, { target: { value: 'cache cleanup' } });
-    expect(screen.getByText('Instance data controls')).toBeVisible();
-    expect(screen.getByRole('heading', { name: 'Maintenance' })).toBeVisible();
+    expect(screen.getByText('Instance data controls')).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Maintenance › Instance storage' })).toBeVisible();
 
     fireEvent.change(search, { target: { value: 'held follow-ups' } });
-    expect(screen.getByText('Held follow-up controls')).toBeVisible();
-    expect(screen.getByRole('heading', { name: 'Maintenance' })).toBeVisible();
+    expect(screen.getByText('Held follow-up controls')).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Maintenance › Maintenance' })).toBeVisible();
 
     fireEvent.change(search, { target: { value: 'usage tips' } });
-    expect(screen.getByText('Tip controls')).toBeVisible();
-    expect(screen.getByRole('heading', { name: 'Experimental' })).toBeVisible();
+    expect(screen.getByText('Tip controls')).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Experimental › Usage tips' })).toBeVisible();
 
     // Opening the category a result came from shows it there.
     fireEvent.click(screen.getByRole('tab', { name: 'Maintenance' }));
@@ -424,11 +425,11 @@ describe('SettingsNavigation', () => {
       target: { value: 'quiet hours' }
     });
 
-    expect(screen.getByText('Notification controls')).toBeVisible();
+    expect(screen.getByText('Notification controls')).not.toBeVisible();
     expect(screen.getByText('Merge controls')).not.toBeVisible();
-    expect(screen.getByText(/1 section matching “quiet hours”/)).toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent('1 result matching “quiet hours”');
     // Results mix categories, so each group names where its match lives.
-    expect(screen.getByRole('heading', { name: 'Notifications' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Notifications › Personal notifications' })).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear settings search' }));
 

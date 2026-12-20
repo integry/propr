@@ -8,6 +8,10 @@ export { canManagePlugins } from '../SettingsPage/settingsPermissions';
 
 /** Where an enabled plugin's managed items are listed and edited. */
 export const EXTENSION_LIBRARY_PATH = '/settings?tab=agent-extensions';
+/** Settings → Runners, where a runner of a plugin's runner type is created. */
+export const RUNNERS_SETTINGS_PATH = '/settings?tab=runners';
+/** Settings → AI models & reasoning, where each agent's runner list is edited. */
+export const AGENTS_SETTINGS_PATH = '/settings?tab=models';
 export const PLUGINS_PATH = '/plugins';
 export const pluginPath = (id: string) => `${PLUGINS_PATH}/${encodeURIComponent(id)}`;
 
@@ -99,6 +103,7 @@ export function describePluginContributions(manifest: PluginManifestView): strin
   const write = remote.length - read;
   const local = servers.filter(s => s.kind === 'package').length;
   const { skills, automationTemplates, commands, subscriptions, webhooks } = manifest.contributes;
+  const runnerProviders = manifest.contributes.runnerProviders ?? [];
   const lines: string[] = [];
   if (read) lines.push(`Adds ${count(read, 'MCP server', 'MCP servers')} the agent can read from`);
   if (write) lines.push(`Adds ${count(write, 'MCP server', 'MCP servers')} the agent can read from and write to`);
@@ -108,12 +113,33 @@ export function describePluginContributions(manifest: PluginManifestView): strin
   for (const command of commandsToDescribe(commands)) lines.push(commandLine(command));
   if (subscriptions.length) lines.push(`Receives ProPR events: ${subscriptions.join(', ')}`);
   if (webhooks.length) lines.push(`Receives ${count(webhooks.length, 'webhook', 'webhooks')} from a service`);
+  for (const provider of runnerProviders) {
+    const what = provider.mode === 'ephemeral' ? 'containers or sandboxes that each run one task' : 'machines that each run several tasks';
+    lines.push(`Adds the runner type ${provider.name}: starts billable ${what} on its service, which receive repository and agent credentials`);
+  }
   if (manifest.outboundHosts.length) lines.push(`Sends requests to ${manifest.outboundHosts.join(', ')}`);
   const urlSettings = (manifest.outboundHostsFromSettings ?? []).map(key => settingLabel(manifest, key));
   if (urlSettings.length) lines.push(`Sends requests to the hosts of the URLs you enter in ${urlSettings.join(', ')}, and nowhere else`);
   const webhookHosts = [...new Set(manifest.connections.flatMap(c => c.secretUrl?.hosts ?? []))];
   if (webhookHosts.length) lines.push(`Posts to the webhook URLs you enter under Connections, which must be on ${webhookHosts.join(', ')}`);
   return lines.length ? lines : ['Adds nothing the agent uses yet'];
+}
+
+/**
+ * Whether the installation's repository limit changes anything the plugin does. It narrows the managed MCP servers
+ * and skills, where its commands answer, and which repositories' events, webhook handlers and `ctx.propr` calls
+ * reach. Runner providers place runs by runner and automation templates by automation, so neither reads it.
+ */
+export function usesRepositoryLimit(manifest: PluginManifestView): boolean {
+  const { mcpServers, skills, commands, subscriptions, webhooks } = manifest.contributes;
+  return [mcpServers, skills, commands, subscriptions, webhooks].some(items => items.length > 0);
+}
+
+type PluginCommandWhere = PluginCommandView['where'];
+/** Where a command is typed, in plain words. */
+export function commandTargets(where: PluginCommandWhere): string {
+  const onPulls = where.includes('pull_request'); const onIssues = where.includes('issue');
+  return onPulls && onIssues ? 'in pull request and issue comments' : onIssues ? 'in issue comments' : 'in pull request comments';
 }
 
 /** The acknowledgement text of one package server: its package, exact version and variable names. */

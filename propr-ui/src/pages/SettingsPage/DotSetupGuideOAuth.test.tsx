@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
 import { DotSetupGuide } from './DotSetupGuide';
 
@@ -9,97 +10,136 @@ const legacyHealth: AgentHealthResult = {
   dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'verified', workerPolling: 'verified' },
 };
 
+const oauthOnly: AgentHealthResult = {
+  ...legacyHealth,
+  dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
+};
+
 describe('Dot worker OAuth setup', () => {
-  it('cannot complete the OAuth checklist with a recent legacy poll alone', () => {
-    const { rerender } = render(<DotSetupGuide health={{
+  it('separates durable OAuth setup from legacy and recent OAuth activity', () => {
+    const { container, rerender } = render(<DotSetupGuide health={{
       ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
     }} />);
-    expect(screen.getByText('2 of 3 verified. Next: check for work in an open chat.')).toBeInTheDocument();
-    const [resource, authorization, poll] = screen.getAllByRole('listitem', { hidden: true });
-    expect(within(resource).getByText(endpoint)).toBeInTheDocument();
-    expect(within(authorization).getByText('Authorized')).toBeInTheDocument();
-    expect(within(authorization).getByText(/existing ProPR sign-in/)).toBeInTheDocument();
-    expect(within(poll).getByText('Not seen yet')).toBeInTheDocument();
-    expect(within(poll).getByText('start propr loop in foreground')).toBeInTheDocument();
-    expect(within(poll).getByText(/checks connectivity only/)).toBeInTheDocument();
-    expect(within(poll).queryByText('OAuth worker seen recently')).not.toBeInTheDocument();
+    const summary = container.querySelector('summary')!;
+    expect(within(summary).getByText('Setup unverified')).toBeVisible();
+    fireEvent.click(summary);
+    const [resource, authorization, repository] = within(screen.getByRole('list', { name: 'Setup requirements' })).getAllByRole('listitem');
+    const activity = screen.getByRole('list', { name: 'Activity' });
+    expect(within(resource).getByText(endpoint)).toBeVisible();
+    expect(within(authorization).getByText('Authorized')).toBeVisible();
+    expect(within(repository).getByText('Repository access')).toBeVisible();
+    expect(within(repository).getByText('Unverified')).toBeVisible();
+    expect(within(activity).getByText('Unverified')).toBeVisible();
+    expect(within(activity).queryByText('start propr loop in foreground')).not.toBeInTheDocument();
+    expect(container.querySelector('time')).toBeNull();
 
     rerender(<DotSetupGuide health={{
       ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'recent' },
     }} />);
-    expect(screen.getByText('3 of 3 verified')).toBeInTheDocument();
-    expect(within(poll).getByText('OAuth worker seen recently')).toBeInTheDocument();
+    expect(within(summary).getByText('Setup complete')).toBeVisible();
+    expect(within(activity).getByText('Recent activity')).toBeVisible();
+    expect(within(activity).getByText(/does not confirm a live connection/)).toBeVisible();
+    // A recent heartbeat need not include a last work check.
+    expect(container.querySelector('time')).toBeNull();
   });
 
   it('treats an older OAuth response without dedicated polling status as unknown', () => {
     render(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
+      ...oauthOnly, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized' },
     }} />);
-    expect(screen.getByText('2 of 3 verified. Some steps could not be verified.')).toBeInTheDocument();
-    const [, , poll] = screen.getAllByRole('listitem', { hidden: true });
-    expect(within(poll).getByText('Could not verify')).toBeInTheDocument();
-    expect(within(poll).getByText(/does not prove this chat is still connected/)).toBeInTheDocument();
+    expect(screen.getByText('Setup complete')).toBeVisible();
+    const [, , activity] = screen.getAllByRole('listitem', { hidden: true });
+    expect(within(activity).getByText('Unverified')).toBeInTheDocument();
   });
 
   it.each(['disabled', 'not_authorized', 'unknown'] as const)(
-    'never lets a stale OAuth poll complete the setup after authorization becomes %s',
+    'never attributes stale OAuth activity after authorization becomes %s',
     oauthAuthorization => {
-      render(<DotSetupGuide health={{
-        ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization, oauthPolling: 'recent' },
+      const { container } = render(<DotSetupGuide health={{
+        ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization, oauthPolling: 'recent', lastOAuthPollAt: new Date().toISOString() },
       }} />);
-      expect(screen.getByText(/^1 of 3 verified/)).toBeInTheDocument();
-      expect(screen.queryByText('OAuth worker seen recently')).not.toBeInTheDocument();
-      const [, authorization, poll] = screen.getAllByRole('listitem', { hidden: true });
+      expect(screen.queryByText('Setup complete')).not.toBeInTheDocument();
+      expect(screen.queryByText('Recent activity', { exact: true })).not.toBeInTheDocument();
+      expect(container.querySelector('time')).toBeNull();
+      const [, authorization, activity] = screen.getAllByRole('listitem', { hidden: true });
       if (oauthAuthorization === 'disabled') {
-        expect(screen.getByText(/Next: check MCP Execute access/)).toBeInTheDocument();
         expect(within(authorization).getByText('Unavailable')).toBeInTheDocument();
+        expect(within(authorization).getByText(/Allow Execute/)).toBeInTheDocument();
       }
-      expect(within(poll).getByText(oauthAuthorization === 'unknown' ? 'Could not verify' : 'Requires authorization')).toBeInTheDocument();
+      expect(within(activity).getByText(oauthAuthorization === 'unknown' ? 'Unverified' : 'Authorization required')).toBeInTheDocument();
     },
   );
 
   it.each([undefined, 'http://fixture.example/api/mcp/dot', 'https://fixture.example/api/mcp', 'https://fixture.example/api/mcp/dot?hidden=fixture', '//fixture.example/api/mcp/dot', 'https://user:fixture@fixture.example/api/mcp/dot'])(
-    'keeps the existing checklist without an advertised safe worker endpoint (%s)',
+    'keeps the legacy checklist without an advertised safe worker endpoint (%s)',
     endpointUrl => {
       render(<DotSetupGuide health={{
         ...legacyHealth, dotWorkerSetup: endpointUrl ? { endpointUrl, oauthAuthorization: 'authorized' } : undefined,
       }} />);
       expect(screen.getByText('Worker registration')).toBeInTheDocument();
       expect(screen.getByText('Client polling')).toBeInTheDocument();
-      expect(screen.getByText('3 of 3 verified')).toBeInTheDocument();
+      expect(screen.getByText('Setup complete')).toBeVisible();
       expect(screen.queryByRole('button', { name: 'Copy Dot MCP URL', hidden: true })).not.toBeInTheDocument();
-      expect(screen.queryByText('Worker polling')).not.toBeInTheDocument();
+      expect(screen.queryByText('Worker activity')).not.toBeInTheDocument();
     },
   );
 
-  it('shows a stale but known last check in the collapsed summary and exact local time when expanded', () => {
-    const lastOAuthPollAt = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+  it('shows just one last work check, relative on screen and exact in the tooltip and accessible text', () => {
+    const lastOAuthPollAt = new Date(Date.now() - 12 * 60_000).toISOString();
     const { container, rerender } = render(<DotSetupGuide health={{
       ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen', lastOAuthPollAt },
     }} />);
     const summary = container.querySelector('summary')!;
-    const time = within(summary).getByText('Last checked for work: 3h ago');
+    const time = within(summary).getByText('Last checked 12m ago');
     expect(time).toHaveAttribute('datetime', lastOAuthPollAt);
-    expect(time).toHaveAttribute('title');
-    expect(within(summary).getByText('2 of 3 verified')).toBeInTheDocument();
-    expect(within(summary).queryByText(/Next: check for work/)).not.toBeInTheDocument();
-    fireEvent.click(within(summary).getByText('Dot worker setup'));
-    const [, , check] = screen.getAllByRole('listitem');
-    expect(within(check).getByText('No recent worker activity')).toBeInTheDocument();
-    expect(check.querySelector('time')).toHaveAttribute('datetime', lastOAuthPollAt);
-    expect(check.querySelector('time')?.textContent).not.toBe('3h ago');
+    expect(time).toHaveAttribute('title', expect.stringMatching(/^Last checked for work: .+local time/));
+    expect(within(summary).getByText(time.getAttribute('title')!)).toHaveClass('sr-only');
+    expect(within(summary).getByText('Setup complete')).toBeVisible();
+    fireEvent.click(summary);
+    const [, , activity] = screen.getAllByRole('listitem');
+    expect(within(activity).getByText('No recent activity')).toBeVisible();
+    expect(container.querySelectorAll('time')).toHaveLength(1);
 
     rerender(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen', lastOAuthPollAt: null },
+      ...oauthOnly, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen', lastOAuthPollAt: null },
     }} />);
     expect(container.querySelector('time')).toBeNull();
-    expect(screen.getByText('No check for new work recorded in the last 7 days.')).toBeInTheDocument();
-    expect(within(summary).getByText('2 of 3 verified. Next: check for work in an open chat.')).toBeInTheDocument();
+    expect(screen.getByText('start propr loop in foreground')).toBeVisible();
+  });
 
-    rerender(<DotSetupGuide health={{
-      ...legacyHealth, dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'not_authorized', oauthPolling: 'not_seen', lastOAuthPollAt },
-    }} />);
+  it.each([false, true])('shows missing OAuth repository coverage with readOnly=%s', readOnly => {
+    const { container } = render(<MemoryRouter><DotSetupGuide readOnly={readOnly} health={{
+      agentId: 'dot', status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'repository_not_configured',
+      dotSetupChecks: { mcpHttps: 'verified', workerRegistration: 'not_configured', workerPolling: 'not_verified' },
+      dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'recent', lastOAuthPollAt: new Date().toISOString() },
+    }} /></MemoryRouter>);
+    const summary = container.querySelector('summary')!;
+    expect(within(summary).getByText('Needs repository')).toBeVisible();
+    fireEvent.click(summary);
+    const setup = screen.getByRole('list', { name: 'Setup requirements' });
+    expect(within(setup).getByText('Authorized')).toBeVisible();
+    expect(within(setup).getByText('Repository access')).toBeVisible();
+    if (readOnly) {
+      expect(screen.queryByRole('link', { name: 'Repositories' })).not.toBeInTheDocument();
+      expect(screen.getByText('Ask an administrator to enable a monitored repository.')).toBeVisible();
+    } else {
+      expect(screen.getByRole('link', { name: 'Repositories' })).toHaveAttribute('href', '/repositories');
+    }
+    expect(screen.getByRole('list', { name: 'Activity' })).toHaveTextContent('Repository required');
+    expect(screen.queryByText('start propr loop in foreground')).not.toBeInTheDocument();
+    expect(screen.queryByText('Recent activity', { exact: true })).not.toBeInTheDocument();
     expect(container.querySelector('time')).toBeNull();
+  });
+
+  it('does not infer repository access from a disabled agent’s checklist', () => {
+    render(<DotSetupGuide health={{
+      agentId: 'dot', status: 'disabled', dotSetupChecks: oauthOnly.dotSetupChecks,
+      dotWorkerSetup: { endpointUrl: endpoint, oauthAuthorization: 'authorized', oauthPolling: 'not_seen' },
+    }} />);
+    fireEvent.click(screen.getByText('Dot worker setup'));
+    expect(screen.getByText('Setup unverified')).toBeVisible();
+    expect(screen.getByRole('list', { name: 'Setup requirements' })).toHaveTextContent(/Repository access.*Unverified/);
+    expect(screen.queryByText('start propr loop in foreground')).not.toBeInTheDocument();
   });
 
   it('copies just the endpoint and announces success or a manual fallback without losing focus', async () => {

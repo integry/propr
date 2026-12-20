@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { openSettingsSearchResult } from './settings-search.fixture';
 
 const status = {
   enabled: true, afterMs: 900_000, source: 'settings', idle: false, idleSince: null, shutdownAt: null,
@@ -52,7 +53,7 @@ test('idle shutdown is off by default and can be turned on from Settings → Mai
   const saved = await mockApi(page);
   await page.setViewportSize({ width: 1280, height: 1000 });
   await page.goto('/settings?tab=maintenance');
-  await page.getByPlaceholder('Search settings...').fill('idle shutdown');
+  await openSettingsSearchResult(page, 'idle shutdown', 'Maintenance › Idle shutdown');
   const section = page.getByRole('region', { name: 'Idle shutdown', exact: true });
   await expect(section.getByText('1 open Web UI session')).toBeVisible();
   await expect(section.getByLabel('Sleep when idle')).not.toBeChecked();
@@ -66,7 +67,7 @@ test('idle shutdown is off by default and can be turned on from Settings → Mai
     await page.setViewportSize({ width: 390, height: 844 });
     await page.reload();
     await page.getByRole('button', { name: 'Back to Settings' }).click();
-    await page.getByPlaceholder('Search settings...').fill('idle shutdown');
+    await openSettingsSearchResult(page, 'idle shutdown', 'Maintenance › Idle shutdown');
     await expect(section.getByText('1 open Web UI session')).toBeVisible();
     await section.screenshot({ path: path.join(directory, 'idle-shutdown-mobile.png') });
     await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ previews: [

@@ -1,0 +1,99 @@
+{
+  "manifestVersion": 1,
+  "id": "hetzner-cloud",
+  "name": "Hetzner Cloud",
+  "description": "Runs ProPR runners on Hetzner Cloud servers: a host runner type whose servers ProPR starts from a stock Ubuntu image when runs wait and deletes when they are idle. The boot script installs Docker, pulls the agent image and joins the instance; it never holds the enrolment token, only a one-time code redeemed for it. Prices come from the Hetzner Cloud API.",
+  "version": "1.0.0",
+  "category": "deployment",
+  "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/hetzner-cloud",
+  "icon": "icon.svg",
+  "permissions": ["runners.provision"],
+  "connections": [
+    {
+      "type": "token",
+      "name": "api-token",
+      "label": "Hetzner Cloud API token",
+      "required": true,
+      "help": "A Read & Write API token of the Hetzner Cloud project the runner servers are created in (Cloud Console, the project, Security, API tokens). Use a project for ProPR's runners only: the token can manage every server in it. ProPR sends it only to api.hetzner.cloud, as a Bearer token; the handlers never see it.",
+      "helpUrl": "https://docs.hetzner.cloud/reference/cloud#authentication",
+      "check": "checkConnection"
+    }
+  ],
+  "settings": {
+    "type": "object",
+    "properties": {
+      "maxServers": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 100,
+        "default": 10,
+        "label": "Maximum servers",
+        "help": "The most Hetzner servers this instance has at once, across every Hetzner runner: a server is not created while this many exist. 0 for no limit beyond each runner's maxMachines and PROPR_PROVIDER_MACHINES_MAX."
+      },
+      "usdPerEur": {
+        "type": "number",
+        "minimum": 0.01,
+        "maximum": 100,
+        "default": 1.1,
+        "label": "USD per EUR",
+        "help": "Hetzner Cloud prices are in euros; run costs are in US dollars. The hourly price the API returns (without VAT) is multiplied by this rate."
+      }
+    },
+    "required": []
+  },
+  "outboundHosts": ["api.hetzner.cloud"],
+  "contributes": {
+    "runnerProviders": [
+      {
+        "id": "server",
+        "name": "Hetzner Cloud server",
+        "description": "A Hetzner Cloud server with Docker that runs the long-lived ProPR runner and holds several runs. ProPR creates one when runs wait and deletes it after the runner's idle time.",
+        "mode": "host",
+        "settings": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "string",
+              "maxLength": 20,
+              "label": "Location",
+              "help": "The Hetzner location the servers are created in, such as fsn1, nbg1, hel1, ash, hil or sin.",
+              "optionsFrom": "locationOptions"
+            },
+            "serverType": {
+              "type": "string",
+              "maxLength": 40,
+              "label": "Server type",
+              "help": "The Hetzner server type, such as cx32 or cpx41. Each run takes the agent's CPU and memory; pick a type that holds runsPerMachine runs. Its hourly price in this location prices the runs.",
+              "optionsFrom": "serverTypeOptions"
+            },
+            "image": {
+              "type": "string",
+              "maxLength": 40,
+              "default": "ubuntu-24.04",
+              "label": "Image",
+              "help": "The stock Hetzner image the server starts from. The boot script is written for Ubuntu (apt, systemd)."
+            },
+            "agentImage": {
+              "type": "string",
+              "maxLength": 300,
+              "label": "Agent image",
+              "help": "The agent image to pull at boot (registry/name@sha256:<digest>), normally the instance's PROPR_REMOTE_RUNNER_IMAGE. Empty: propr runner join pulls the image the instance names."
+            },
+            "cliVersion": {
+              "type": "string",
+              "maxLength": 64,
+              "default": "latest",
+              "label": "ProPR CLI version",
+              "help": "The propr-cli version (or npm dist-tag) the server installs to join. Pin it to the instance's version."
+            }
+          },
+          "required": ["location", "serverType"]
+        },
+        "handlers": { "provision": "provision", "status": "status", "destroy": "destroy", "list": "list", "price": "price" },
+        "capabilities": { "add": [], "remove": [] },
+        "machine": { "size": "serverType", "region": "location" }
+      }
+    ]
+  }
+}

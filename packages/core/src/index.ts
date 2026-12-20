@@ -319,6 +319,22 @@ export type { Attachment, MulterFile } from './services/attachmentService.js';
 export * from './services/visualPreviewService.js';
 export * from './services/publishedVisualPreviewService.js';
 export * from './services/visualPreviewOAuthCredentialService.js';
+export * from './services/instanceAudit.js';
+export * from './runners/remoteRunnerService.js';
+export * from './runners/runnerBootstrapHandoff.js';
+export * from './runners/runnerConnections.js';
+export * from './runners/runnerHostKey.js';
+export * from './runners/runnerSessionHub.js';
+export * from './runners/runnerSessionDirectory.js';
+export * from './runners/runnerChannelClient.js';
+export * from './runners/runnerStreamChannel.js';
+export * from './runners/runnerSshKeys.js';
+export * from './runners/runnerStatusService.js';
+export * from './runners/runnerEvents.js';
+export * from './runners/runnerDependents.js';
+export { listInstalledPluginManifests } from './runners/providers/runnerProviders.js';
+export { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from './agents/agentRunAdmissionRunnerFence.js';
+export { parseRunnerPublicKey, verifyRunnerSignature, type RunnerPublicKey } from './runners/runnerKeys.js';
 export { PLANNER_SYSTEM_PROMPT, GRANULARITY_INSTRUCTIONS, getPlannerPrompt, REFINER_SYSTEM_PROMPT } from './claude/prompts/plannerPrompts.js';
 export type { Plan, PlanItem, RefinementResponse } from './claude/prompts/plannerPrompts.js';
 export { parseLlmJson, JsonParseError } from './utils/jsonUtils.js';
@@ -417,7 +433,7 @@ export type {
 } from './agents/runtime/agentRuntimePackages.js';
 export * from './agents/runtime/agentRuntimePackageVerification.js';
 export { buildAgentExecutionCapabilities, describeAgentExecutionRuntime } from './agents/runtime/agentExecutionCapabilities.js';
-export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
+export { agentRuntimePackagesDigest, agentRuntimeUsage, describeRemoteAgentRuntimePackageInstall, effectiveAgentRunner, effectiveAgentRuntimeEnvironment, effectiveAgentRuntimeKind, effectiveAgentRuntimeName, publishWorkerAgentRuntime, remoteAgentRuntimeConfigured,
     remoteAgentRuntimePackageInstall, type AgentRuntimeUsage } from './agents/runtime/agentRuntimePackageProfile.js';
 export { acceptRemoteAgentRuntimePackages, describeAgentRuntimePackageRuntimes, loadAcceptedRemoteAgentRuntimePackages, remoteAgentRuntimePackageTargets,
     warmRemoteAgentRuntimePackageIndexes, type AgentRuntimePackageRuntimeState, type RemoteRuntimePackageRecord,
@@ -428,9 +444,12 @@ export type * from './agents/runtime/types.js';
 export { AgentRunSpecBuilder, agentRunEnvironment, agentRunMounts, agentRunMcpGrant, agentRunNetwork } from './agents/runtime/agentRunSpec.js';
 export { renderDockerRunArgs } from './agents/runtime/dockerRunArgs.js';
 export * from './agents/runtime/computeUsage.js';
+export * from './agents/runtime/computePriceSource.js';
+export * from './agents/runtime/runnerComputeCost.js';
 export { ComputeUsageAccumulator, parseCgroupReport, parseDockerSize, parseDockerStatsLine, type ComputeUsageSample } from './agents/runtime/computeUsageSampler.js';
 export { COMPUTE_USAGE_SAMPLE_MS_ENV, DEFAULT_COMPUTE_USAGE_SAMPLE_MS, DockerComputeUsageSampler, resolveComputeUsageSampleMs } from './agents/runtime/dockerComputeUsage.js';
 export * from './agents/credentials/broker.js';
+export { isLegacyOpenCodeDatabase, mergeOpenCodeLogin } from './agents/credentials/openCodeLoginDatabase.js';
 export * from './agents/credentials/providerManifests.js';
 export {
     applyPastedCredential, describePastedCredentials, MAX_PASTED_CREDENTIAL_BYTES, PastedCredentialError, removePastedCredential, storedLoginPresent,
@@ -456,16 +475,36 @@ export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export { loadSpriteVersion, saveSpriteVersion } from './agents/runtime/sprites/spritesVersion.js';
 export {
-    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
+    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, RemoteLoginCleanupError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
-export { checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
+export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
+export { emulatedRemoteRunnerIds, remoteRunnerAgentImage, REMOTE_RUNNER_IMAGE_SETTING } from './agents/runtime/remote/remoteRunnerImage.js';
+export { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerConnected, type RemoteRunnerRuntimeOptions } from './agents/runtime/remoteRunnerRuntime.js';
+export { RemoteRunnerConnection, RemoteRunnerTransportError } from './agents/runtime/remote/runnerConnection.js';
 export {
-    FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, selectedAgentRuntimeName,
+    FLY_MACHINES_AGENT_RUNTIME, OFF_WORKER_RUNNER_KINDS, SPRITES_AGENT_RUNTIME, agentRunnerKind, runsOffWorker, disabledAgentRunnerRefusal, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
+    AGENT_RUNNER_SPILL_SECONDS_ENV, DEFAULT_AGENT_RUNNER_SPILL_SECONDS, agentRunnerSpillAfterMs, agentRuntimeConfigured, parseAgentRunnerList, selectedAgentRuntimeNames,
+    type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';
+export { AgentRunnerListAdmissionError, AgentRunPlacementError, planAgentRunPlacement, type AgentRunPlacement, type AgentRunPlacementCandidate, type AgentRunPlacementRefusal } from './agents/runtime/agentRunPlacement.js';
+export { formatSpillWait, recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
+export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
+export { RunnerProviderController } from './runners/providers/runnerProviderController.js';
+export {
+    ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,
+    type ProviderRunnerTarget, type ProviderRunnerAvailability, type RunnerProviderControllerDeps,
+} from './runners/providers/runnerProviderTypes.js';
+export { ProviderMachineStore, type ProviderMachine, type ProviderMachineState, type ProviderMachineDestroyReason } from './runners/providers/runnerProviderMachines.js';
+export { PLUGIN_PROVIDER_AGENT_RUNTIME, ProviderRunnerRuntime, providerRunnerCapabilities } from './runners/providers/runnerProviderRuntime.js';
+export {
+    currentRunnerProviderController, defaultRunnerProviderControllerDeps, providerInstanceUrl, providerRunnerRefusal, runnerProviderController,
+    runnerProviderPluginHealth, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests, startRunnerProviders,
+} from './runners/providers/runnerProviders.js';
 export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';
 export {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, assertAgentRuntimeSupports, assertNativeGoalRuntime, closeAgentRuntimes, getAgentRuntime, registerAgentRuntime,
-    registeredAgentRuntimes, resolveAgentRuntimeKind, runAgent, runsRemoteGoalSteps, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
+    agentRunnerEnvironment, agentRunners, registeredAgentRuntimes, resolveAgentRunner, resolveAgentRuntimeKind, runAgent, runsRemoteGoalSteps,
+    getAgentRunnerRuntime, resolveAgentRunnerList, type ListedAgentRunner, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
     AgentRuntimeCapabilityError, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl, type AgentRuntimeCapability,
 } from './agents/runtime/registry.js';
 export { OPEN_AGENT_RUN_NETWORK_POLICY, agentRunEgressRules, agentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agents/runtime/agentRunNetworkPolicy.js';
@@ -474,7 +513,7 @@ export { readAgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReport, ty
 export { readVisualPreviewTools, VISUAL_PREVIEW_TOOLS_SINCE, type VisualPreviewToolsReport, type VisualPreviewToolStatus } from './agents/runtime/visualPreviewTools.js';
 export { DOCKER_RESTRICTED_NETWORK_ENFORCEMENT, executeDockerRunWithSpecNetwork } from './agents/runtime/dockerNetwork.js';
 export {
-    BindWorkspaceTransport, WORKSPACE_TRANSPORT_ENV, WorkspaceTransportError, createWorkspaceTransport, resolveWorkspaceTransportMode,
+    BindWorkspaceTransport, WORKSPACE_TRANSPORT_ENV, WorkspaceTransportError, configuredWorkspaceTransportRefusal, createWorkspaceTransport, resolveWorkspaceTransportMode,
     runWithWorkspaceTransport, runtimeWorkspaceTransports, type PreparedWorkspace, type WorkspaceCompletionOptions, type WorkspaceRunOutcome,
     type WorkspaceTransport,
 } from './git/workspaceTransport.js';
@@ -527,7 +566,7 @@ export type {
 
 export {
     getRepos,
-    isMonitoredRepository, monitoredRepositoryFilter, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
+    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,
@@ -548,13 +587,14 @@ export {
     loadAllConfigs,
     reloadConfigs
 } from './daemon/configLoader.js';
-export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
+export { processDetectedIssue, fetchIssuesForRepo, fetchDeferredDirectIssue } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
 export { DotCheckoutStore, type DotCheckoutPin } from './agents/dot/DotCheckoutStore.js';
 export { DotCheckoutTreePolicyError, makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
 export { DOT_CHECKOUT_TEXT_LIMITS, listDotCheckoutTextFiles, readDotCheckoutTextFile } from './agents/dot/dotCheckoutText.js';
+export { DOT_IMPLEMENTATION_START_ACK_MS } from './agents/dot/dotLeaseTiming.js';
 export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
@@ -922,6 +962,7 @@ export {
 
 export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';
+export { explicitExtensionRunnerRefusal, type ExplicitExtensionItems, type ExplicitExtensionLibrary } from './extensions/extensionRunnerRefusal.js';
 export { migrateExtensionProfilesToLibrary, ensureExtensionLibraryMigrated, extensionLibraryMigrationSettled, legacyAutomationExtensionsPending, type ExtensionLibraryMigrationReport } from './extensions/extensionLibraryMigration.js';
 
 export { runningContainerMountSources, probeWorktreeReclamationDocker, worktreeDockerAuthorityRequired, worktreeMountSources, worktreeLivenessSources, remoteTaskLivenessSources } from './git/worktreeMounts.js';
@@ -929,7 +970,7 @@ export { resolveRepositoryWorktreeRoot } from './git/repositoryPaths.js';
 
 export { validateAgentRunAdmissionPolicy, revalidateAgentRunAdmissionPolicy } from './agents/agentRunAdmissionPolicy.js';
 export {
-    readAgentRunAdmissionSnapshot, type AgentRunAdmissionSnapshot, type AgentAdmissionAgentReport, type AgentAdmissionTaskRef,
+    readAgentRunAdmissionSnapshot, type AgentRunAdmissionSnapshot, type AgentAdmissionAgentReport, type AgentAdmissionRunnerReport, type AgentAdmissionTaskRef,
     type AgentAdmissionStateCounts, type AgentAdmissionWaitingCounts,
 } from './agents/agentRunAdmissionSnapshot.js';
 export type { AgentAdmissionConfigurationState, AgentAdmissionConfigurationStatus } from './agents/agentRunAdmissionConfigState.js';
@@ -955,7 +996,8 @@ export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
     agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
-    type AgentIntakeBlocker, type AgentIntakeReadiness,
+    readDueDeferredIssueLabels, settleDeferredIssueLabel,
+    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip,
 } from './intake/agentIntakeReadiness.js';
 
 export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
@@ -981,3 +1023,7 @@ export { getSystemBotUsernames } from './webhook/followupAssignmentGate.js';
 export { automaticCiCooldownReceiptKey, createAutomaticCiCooldownIngress, publishAutomaticCiCooldownIngress } from './webhook/automaticCiCooldownIngress.js';
 export type { CollectAutomaticCiReport } from './webhook/automaticCiCooldownIngress.js';
 export { proveProprCiAmendment } from './webhook/automaticCiAmendmentEvidence.js';
+
+export { noteUsageCredentialChange, usageAccountConfigurationChanged } from './services/accountUsageCredentialIdentity.js';
+export { changedUsageResults, withheldUsageRow } from './services/accountUsageReadGuard.js';
+export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';

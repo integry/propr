@@ -15,13 +15,13 @@ after(() => rm(scratch, { recursive: true, force: true }));
 test('the registry root is the package folder', () => {
   assert.equal(PLUGINS_ROOT, path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
   assert.deepEqual(readPluginRegistryIndex(), [
-    { id: 'webhooks', development: false }, { id: 'slack', development: false }, { id: 'discord', development: false }, { id: 'teams', development: false }, { id: 'linear', development: false }, { id: 'jira', development: false }, { id: 'sentry', development: false }, { id: 'notion', development: false }, { id: 'cloudflare', development: false }, { id: 'vercel', development: false },
+    { id: 'webhooks', development: false }, { id: 'slack', development: false }, { id: 'discord', development: false }, { id: 'teams', development: false }, { id: 'linear', development: false }, { id: 'jira', development: false }, { id: 'sentry', development: false }, { id: 'notion', development: false }, { id: 'cloudflare', development: false }, { id: 'vercel', development: false }, { id: 'hetzner-cloud', development: false }, { id: 'fly-machines', development: false },
     { id: 'example-pack', development: true },
   ]);
 });
 
 test('example-pack is exported only when the development flag is set', () => {
-  assert.deepEqual(officialPlugins({ includeDevelopment: false }).map(p => p.manifest.id), ['webhooks', 'slack', 'discord', 'teams', 'linear', 'jira', 'sentry', 'notion', 'cloudflare', 'vercel']);
+  assert.deepEqual(officialPlugins({ includeDevelopment: false }).map(p => p.manifest.id), ['webhooks', 'slack', 'discord', 'teams', 'linear', 'jira', 'sentry', 'notion', 'cloudflare', 'vercel', 'hetzner-cloud', 'fly-machines']);
   assert.equal(getOfficialPlugin('example-pack', { includeDevelopment: false }), undefined);
   const example = getOfficialPlugin('example-pack', { includeDevelopment: true });
   assert.ok(example);
@@ -37,9 +37,9 @@ test('the development flag is read from the environment', () => {
   const previous = process.env[PLUGIN_DEVELOPMENT_FLAG];
   try {
     process.env[PLUGIN_DEVELOPMENT_FLAG] = '1';
-    assert.deepEqual(officialPlugins().map(p => p.manifest.id), ['webhooks', 'slack', 'discord', 'teams', 'linear', 'jira', 'sentry', 'notion', 'cloudflare', 'vercel', 'example-pack']);
+    assert.deepEqual(officialPlugins().map(p => p.manifest.id), ['webhooks', 'slack', 'discord', 'teams', 'linear', 'jira', 'sentry', 'notion', 'cloudflare', 'vercel', 'hetzner-cloud', 'fly-machines', 'example-pack']);
     delete process.env[PLUGIN_DEVELOPMENT_FLAG];
-    assert.deepEqual(officialPlugins().map(p => p.manifest.id), ['webhooks', 'slack', 'discord', 'teams', 'linear', 'jira', 'sentry', 'notion', 'cloudflare', 'vercel']);
+    assert.deepEqual(officialPlugins().map(p => p.manifest.id), ['webhooks', 'slack', 'discord', 'teams', 'linear', 'jira', 'sentry', 'notion', 'cloudflare', 'vercel', 'hetzner-cloud', 'fly-machines']);
   } finally {
     if (previous === undefined) delete process.env[PLUGIN_DEVELOPMENT_FLAG];
     else process.env[PLUGIN_DEVELOPMENT_FLAG] = previous;
@@ -80,10 +80,11 @@ test('released plugins are listed in registry order and an invalid manifest thro
   assert.throws(() => officialPlugins({ root: broken }), /example-pack\/manifest\.json: name:/);
 });
 
-test('every optionsFrom and subscription of an official plugin names an exported handler', async () => {
+test('every optionsFrom, connection check and subscription of an official plugin names an exported handler', async () => {
   for (const { manifest } of officialPlugins({ includeDevelopment: true })) {
     const named = [
       ...Object.values(manifest.settings.properties).flatMap(s => ((s.type === 'string' || s.type === 'object') && s.optionsFrom ? [s.optionsFrom] : [])),
+      ...manifest.connections.flatMap(c => (c.type === 'token' && c.check ? [c.check] : [])),
       ...manifest.contributes.subscriptions.map(s => s.handler),
     ];
     if (!named.length) continue;
@@ -111,5 +112,7 @@ test('each official plugin names the connections it needs: required ones block e
     notion: { required: [], signIn: ['notion-account'] },
     cloudflare: { required: ['read-token', 'deploy-token'], signIn: [] },
     vercel: { required: [], signIn: ['vercel-read', 'vercel-deploy'] },
+    'hetzner-cloud': { required: ['api-token'], signIn: [] },
+    'fly-machines': { required: ['api-token'], signIn: [] },
   });
 });

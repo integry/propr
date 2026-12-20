@@ -8,6 +8,7 @@ import { resolveInstanceNetworkPolicyEnvDefault } from '../network/networkPolicy
 import { normalizeAgentTankSettings } from '../config/configManagerAgents.js';
 import { getConfigStrict, getConfigWithClient, saveConfig } from '../config/configStore.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
+import { loadAgentRunnerDefinitions } from '../agents/runtime/agentRunnerStore.js';
 import type { RepositoryFilter } from '../webhook/webhookHandler.js';
 import type { Knex } from 'knex';
 
@@ -45,12 +46,12 @@ export function getRepos(): string[] {
     return monitoredRepos;
 }
 
-const normalizeRepositoryName = (repository: string): string => repository.trim().toLowerCase();
+export const normalizeMonitoredRepositoryName = (repository: string): string => repository.trim().toLowerCase();
 
 export function isMonitoredRepository(repository: string, repos: readonly string[] = monitoredRepos): boolean {
-    const normalizedRepository = normalizeRepositoryName(repository);
+    const normalizedRepository = normalizeMonitoredRepositoryName(repository);
     return normalizedRepository.length > 0
-        && repos.some(configured => normalizeRepositoryName(configured) === normalizedRepository);
+        && repos.some(configured => normalizeMonitoredRepositoryName(configured) === normalizedRepository);
 }
 
 /**
@@ -60,7 +61,7 @@ export function isMonitoredRepository(repository: string, repos: readonly string
  */
 export const monitoredRepositoryFilter: RepositoryFilter = Object.assign(
     (repository: string) => isMonitoredRepository(repository),
-    { monitoredRepositories: () => monitoredRepos.map(normalizeRepositoryName).filter(name => name.length > 0) },
+    { monitoredRepositories: () => monitoredRepos.map(normalizeMonitoredRepositoryName).filter(name => name.length > 0) },
 );
 
 /**
@@ -466,5 +467,7 @@ export async function reloadConfigs(): Promise<void> {
         loadSettingsFromConfig(),
         loadAiPrimaryTagFromConfig(),
         loadPrimaryProcessingLabelsFromConfig(),
+        // Runner definitions live with the instance settings; a failed read keeps the loaded ones.
+        loadAgentRunnerDefinitions(),
     ]);
 }

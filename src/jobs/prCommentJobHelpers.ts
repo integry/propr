@@ -14,6 +14,7 @@ import { resolveLinkedIssues } from '../github/linkedIssueReferences.js';
 import type { LinkedIssueReference } from '../github/prAutoAssignment.js';
 import { acceptedRequestDigest } from '../shared/workEvidenceMarker.js';
 import { receiptConsumesRequest } from './requestReceipts.js';
+import { executionStartedReason } from './issueJobCallbacks.js';
 
 interface ValidationComment {
     id: number;
@@ -57,6 +58,8 @@ export const REVIEW_ISSUE_BODY_MAX_LENGTH = 12_000;
 
 interface SessionIdOptions {
     llm: string;
+    /** The run's agent type, named in the timeline entry. */
+    agentType?: string;
     stateManager: WorkerStateManager;
     correlatedLogger: Logger;
     redisClient: InstanceType<typeof Redis>;
@@ -336,7 +339,7 @@ export function createSessionIdCallbackForPR(
     options: SessionIdOptions
 ): (sessionId: string, conversationId?: string) => Promise<void> {
     const { pullRequestNumber, repoOwner, repoName } = prContext;
-    const { llm, stateManager, correlatedLogger, redisClient } = options;
+    const { llm, agentType, stateManager, correlatedLogger, redisClient } = options;
     const TERMINAL_STATES: string[] = [TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED];
     return async (sessionId: string, conversationId?: string): Promise<void> => {
         try {
@@ -354,7 +357,7 @@ export function createSessionIdCallbackForPR(
             } else {
                 // Transition to claude_execution state
                 await stateManager.updateTaskState(taskId, TaskStates.CLAUDE_EXECUTION, {
-                    reason: 'Claude execution started',
+                    reason: executionStartedReason(agentType),
                     claudeResult: { success: false, sessionId, conversationId },
                     historyMetadata: { sessionId, conversationId, model: llm }
                 });

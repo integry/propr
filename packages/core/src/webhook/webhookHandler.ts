@@ -1,9 +1,8 @@
 import { cleanupClosedPullRequestBranch } from '../git/repoManager.js';
-import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
-import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
+import type { AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
 import { processIssueUpdate } from './issueUpdates.js';
-import { resolveIssueTriggerLabels, shouldRecheckPausedTrigger } from './issueTriggerRestoration.js';
+import { handlePausedIssueTrigger, recoverDirectTriggerFailure, resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
 import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
@@ -65,6 +64,10 @@ export interface DetectedIssue {
     /** Legacy discovery: null means no still-applied event was verified.
      * Deduplication only, never authorizes or restores a request. */
     legacyPollEventId?: string | null;
+    /** Timestamp of the live timeline application, for matching a deferred delivery. */
+    triggerAppliedAt?: string | null;
+    /** Exact active event observed while matching a deferred direct webhook. */
+    recoveredTriggerEventId?: string;
     // A possible renewed trigger, not proof: durable admission must verify
     // the timeline orders its active application after every stale marker.
     triggerReapplied?: boolean;
@@ -140,7 +143,7 @@ async function handleIssuesEvent(
     deliveryId?: string,
     blocker?: AgentIntakeBlocker,
 ): Promise<DeliveryDisposition> {
-    if (blocker && payload.action !== 'edited') return handlePausedIssueTrigger(payload, blocker);
+    if (blocker && payload.action !== 'edited') return handlePausedIssueTrigger(payload, blocker, () => webhookRedisClient ?? getUltrafixStateRedis());
     if (!processDetectedIssue) {
         throw new Error('Issue processor not initialized');
     }
@@ -312,14 +315,15 @@ async function processStandardWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    { blocker, deliveryId }: { blocker?: AgentIntakeBlocker; deliveryId?: string } = {},
+    { blocker, deliveryId, direct }: { blocker?: AgentIntakeBlocker; deliveryId?: string; direct?: boolean } = {},
 ): Promise<DeliveryDisposition> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     assertWebhookHandlerInitialized(correlatedLogger);
 
     switch (eventType) {
         case 'issues':
-            if (isIssuesEvent(payload)) return await handleIssuesEvent(payload, correlationId, deliveryId, blocker);
+            if (isIssuesEvent(payload)) return handleIssuesEvent(payload, correlationId, deliveryId, blocker).catch(error =>
+                recoverDirectTriggerFailure(payload, error, direct ? webhookRedisClient : null));
             break;
         case 'issue_comment':
             if (isIssueCommentEvent(payload)) return await handleIssueComment(payload, correlationId, blocker);
@@ -418,21 +422,8 @@ async function waitForIntentWithdrawal(
     }
 }
 
-async function handlePausedIssueTrigger(payload: IssuesEvent, blocker: AgentIntakeBlocker): Promise<DeliveryDisposition> {
-    // Record eligible triggers before any handler can restore labels, post
-    // a follow-up, or begin a GitHub-side transition.
-    if (isIssuesLabeledEvent(payload) && !payload.issue.pull_request
-        && payload.issue.state !== 'closed' && isAuthorizedIssueTriggerActor(payload.sender?.login)) {
-        if (await shouldRecheckPausedTrigger(payload)) {
-            return skipAgentIntake(webhookRedisClient ?? getUltrafixStateRedis(),
-                { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
-        }
-    }
-    return { status: 'ignored', reason: blocker };
-}
-
 /**
- * @param deliveryId - GitHub's `X-GitHub-Delivery` id. A redelivery carries the
+ * @param delivery - GitHub's `X-GitHub-Delivery` id. A redelivery carries the
  * same id, so the change journal uses it to tell a redelivered event from a new
  * occurrence of the same change.
  */
@@ -440,8 +431,12 @@ export async function processWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    deliveryId?: string,
+    delivery?: string | { directDeliveryId: string },
 ): Promise<DeliveryDisposition> {
+    // Mark the transport on the call, not in shared initialization: the API and
+    // daemon may register handlers in the same process, in either order.
+    const direct = typeof delivery === 'object';
+    const deliveryId = direct ? delivery.directDeliveryId : delivery;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
     const repository = getRepositoryFullName(payload);
@@ -465,7 +460,7 @@ export async function processWebhookEvent(
     // Keep trigger recovery and PR comment withdrawal, without other GitHub transitions.
     if (blocker) {
         if (eventType === 'issues' || eventType === 'issue_comment' || eventType === 'pull_request_review_comment') {
-            return processStandardWebhookEvent(payload, eventType, correlationId, { blocker, deliveryId });
+            return processStandardWebhookEvent(payload, eventType, correlationId, { blocker, deliveryId, direct });
         }
         return { status: 'ignored', reason: blocker };
     }
@@ -506,5 +501,5 @@ export async function processWebhookEvent(
     startConflictDetection(payload, eventType, correlationId, correlatedLogger);
 
     // 8. Standard Local Processing; 9. then a plan issue refines only while a PR comment left follow-up work
-    return await processStandardWebhookEvent(payload, eventType, correlationId, { deliveryId }).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
+    return await processStandardWebhookEvent(payload, eventType, correlationId, { deliveryId, direct }).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
 }

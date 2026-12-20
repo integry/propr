@@ -63,8 +63,14 @@ any `*.environment.api.powerplatform.com` host with a path under `/powerautomate
 | `task.failed` | A task fails, with its coded failure category, agent, model, attempts and duration. |
 | `epic_queue.blocked` | An epic queue is blocked, with the issue it is blocked at. |
 | `epic_queue.completed` | An epic queue completes. |
+| `runner.connected` | An enrolled runner connects, with the agents that use it: *Runner `gpu-box` connected (used by claude-prod, codex)*. |
+| `runner.disconnected` | An enrolled runner disconnects: *Runner `gpu-box` disconnected (used by claude-prod, codex)*. |
+| `runner.at_limit` | A runner has had no free slot, with launches waiting on it, for the alert window (5 minutes unless `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` sets another), once per episode: *Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m*. |
+| `runner.provision_failed` | A provider plugin could not provision a machine for a provider-backed runner: *Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): …*, ending with the provider's error. |
 
-All nine are selected by default. The review threshold is the **Review
+A new installation selects all of them but `runner.connected`. An installation
+made before runner events existed keeps its saved selection: select the runner
+events in **Events to post** to receive them. The review threshold is the **Review
 threshold** setting and uses the 1–10 review scale. Leave it empty to use
 the review's own goal, or 8 for an ordinary review. A score equal to the threshold is "at or above".
 
@@ -74,7 +80,10 @@ They are built only from numbers, identifiers, coded states (such as
 `timed_out` or `goal_reached`) and links made from the repository name. They
 never contain code, diffs, logs, prompt text, agent or tool output, pull
 request or issue titles, free-text reasons (such as the Ultrafix reason or why
-an epic queue is blocked) or credentials. A test sends every event with
+an epic queue is blocked) or credentials. The one exception is a failed
+provision's error from the provider plugin, which is reduced to one line of at
+most 200 characters, with URLs cut to their scheme and host and anything that
+looks like a credential replaced with `[redacted]`. A test sends every event with
 sentinel values in each of those places and checks that none reaches a
 message, a log line or a result (`packages/plugins/test/chatNotifications.test.ts`).
 
@@ -95,6 +104,11 @@ that repository. A destination that is not one of `default-webhook`,
 `webhook-2`, `webhook-3`, `webhook-4` or `none` fails the delivery with a
 message naming the repository. To limit the plugin to some repositories
 altogether, use the plugin's repository limit on the Plugins page.
+
+Runner events concern the whole ProPR instance, not a repository: they always
+go to the default webhook, whatever **Repository destinations** says, carry no
+GitHub links, and are posted even when the plugin is limited to some
+repositories.
 
 ## Message format
 
@@ -160,7 +174,7 @@ than four requests a second to a webhook are throttled with `429`.
 
 | Setting | Description |
 | --- | --- |
-| **Events to post** (`events`) | The events above; all by default. |
+| **Events to post** (`events`) | The events above; all but `runner.connected` by default. |
 | **Review threshold** (`reviewThreshold`) | 1 to 10. Leave empty to use the review's goal, or 8 for an ordinary review. |
 | **ProPR address** (`proprUrl`) | The address people open ProPR at. Messages link to the task when it is set. |
 | **Repository destinations** (`repositoryDestinations`) | `owner/repo` → `webhook-2`, `webhook-3`, `webhook-4` or `none`. |

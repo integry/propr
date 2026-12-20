@@ -1,11 +1,14 @@
-import { PLUGIN_REPOSITORY_PATTERN, pluginHttpsUrlHost, type PluginContext, type PluginJsonValue, type RepositoryEvent } from '@propr/shared';
+import { PLUGIN_REPOSITORY_PATTERN, isInstanceEventStream, pluginHttpsUrlHost, type PluginContext, type PluginJsonValue, type RepositoryEvent } from '@propr/shared';
 import { eventName, readEventSelection, type EventSelection } from '../_shared/eventSelection.js';
+import { runnerCode, runnerCount, runnerDisplayName, runnerErrorSummary, runnerId, runnerUsedBy } from '../_shared/runnerEvents.js';
 
 /**
  * The outbound webhook envelope and the configured targets. The envelope is
  * built from an allowlist of identifiers, links, states and scores: never
- * code, logs, prompt text, tool output, free text or credentials. The docs
- * page `docs/docs/plugins/webhooks.md` is its reference.
+ * code, logs, prompt text, tool output, free text or credentials. A failed
+ * runner provision's error is the one text sent, summarized by
+ * `runnerErrorSummary` (one short line, URLs cut to their host, credentials
+ * replaced). The docs page `docs/docs/plugins/webhooks.md` is its reference.
  */
 
 /** The envelope format; it changes only by adding fields, and a breaking change gets a new version. */
@@ -46,7 +49,8 @@ const number = (value: unknown): number | null => (typeof value === 'number' && 
 const flag = (value: unknown): boolean | null => (typeof value === 'boolean' ? value : null);
 const sha = (value: unknown): string | null => (typeof value === 'string' && /^[0-9a-f]{7,64}$/i.test(value) ? value : null);
 
-const repositoryUrl = (repository: string) => (PLUGIN_REPOSITORY_PATTERN.test(repository) ? `https://github.com/${repository}` : null);
+/** The GitHub URL of the event's repository; null for the instance-level stream of runner events, which is no repository. */
+const repositoryUrl = (repository: string) => (PLUGIN_REPOSITORY_PATTERN.test(repository) && !isInstanceEventStream(repository) ? `https://github.com/${repository}` : null);
 
 export type Json = { [key: string]: PluginJsonValue };
 export interface WebhookEnvelope extends Json {
@@ -64,6 +68,8 @@ export interface WebhookEnvelope extends Json {
   review: Json | null;
   ultrafix: Json | null;
   epicQueue: Json | null;
+  /** Runner events only (`repository.fullName` is then `_instance/runners`). */
+  runner: Json | null;
 }
 
 const PULL_REQUEST_STATES: Record<string, string> = { opened: 'open', merged: 'merged', closed: 'closed' };
@@ -119,6 +125,29 @@ function epicQueuePart(event: RepositoryEvent): Json | null {
   return part;
 }
 
+const timestamp = (value: unknown): string | null => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) && /^[0-9TZ:.+-]{10,40}$/.test(value) ? value : null);
+
+function runnerPart(event: RepositoryEvent): Json | null {
+  if (event.domain !== 'runner') return null;
+  const p = event.payload;
+  const part: Json = { id: runnerId(event), state: event.type };
+  if (event.type === 'provision_failed') {
+    Object.assign(part, {
+      plugin: runnerCode(p.plugin), provider: runnerCode(p.provider), provisioningId: runnerCode(p.provisioningId), attempt: integer(p.attempt),
+      retrying: flag(p.retrying), error: runnerErrorSummary(p.error),
+    });
+    return part;
+  }
+  part.kind = runnerCode(p.kind);
+  part.usedBy = runnerUsedBy(p.usedBy);
+  if (event.type === 'at_limit') {
+    Object.assign(part, {
+      limit: runnerCount(p.limit), running: runnerCount(p.running), waiting: runnerCount(p.waiting), since: timestamp(p.since), sustainedSeconds: runnerCount(p.sustainedSeconds),
+    });
+  } else part.name = runnerDisplayName(p.name);
+  return part;
+}
+
 /** The envelope of one event to one target: identifiers, links, states and scores, from an allowlist of fields. */
 export function webhookEnvelope(event: RepositoryEvent, id: string): WebhookEnvelope {
   const base = repositoryUrl(event.repository);
@@ -127,6 +156,7 @@ export function webhookEnvelope(event: RepositoryEvent, id: string): WebhookEnve
     repository: { fullName: event.repository, url: base },
     pullRequest: pullRequestPart(event, base), issue: issuePart(event, base),
     task: taskPart(event), review: reviewPart(event), ultrafix: ultrafixPart(event), epicQueue: epicQueuePart(event),
+    runner: runnerPart(event),
   };
 }
 

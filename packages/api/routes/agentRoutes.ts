@@ -8,8 +8,7 @@ import {
   AgentConfigPathUnavailableError,
   OpenCodeModelProbeError,
   agentDockerImageExists,
-  checkRemoteRuntimeReadiness,
-  effectiveAgentRuntimeName,
+  checkAgentRunnerReadiness,
   enqueueAgentImagePreparation,
   loadAgents,
   resolveConfigPath,
@@ -269,7 +268,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
     resolveExecutionImage: resolveHealthCheckImage,
-    remoteReadiness: async config => checkRemoteRuntimeReadiness(config, await effectiveAgentRuntimeName(config)),
+    remoteReadiness: config => checkAgentRunnerReadiness(config),
     remoteCredentialProblem,
   });
 

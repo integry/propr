@@ -53,6 +53,8 @@ after(async () => { auth.restore(); await redis.quit(); await core.closeConnecti
 await db.migrate.latest();
 await setPersistedConfig(db, 'settings', { github_user_whitelist: ['alice'] });
 await setPersistedConfig(db, 'primary_processing_labels', ['AI', 'build']);
+await setPersistedConfig(db, 'repos_to_monitor', [{ name: 'acme/widgets', enabled: true }]);
+await core.loadReposFromConfig();
 await core.loadSettingsFromConfig();
 await core.loadPrimaryProcessingLabelsFromConfig();
 await core.initializeWebhookHandler({
@@ -76,6 +78,35 @@ beforeEach(async () => {
     events = [event(1, 'AI-done'), event(2, 'AI', alice)];
     pages = 1;
     removed.length = 0;
+});
+
+const recoverCurrent = () => core.fetchDeferredDirectIssue(github as never, 'acme/widgets', {
+    kind: 'issue', repository: 'acme/widgets', number, issueId: issue().id, trigger: 'AI', senderId: String(alice.id),
+    observedAt: Date.parse(issue().updated_at), retryAt: Date.now(), reason: 'github_rate_limited',
+}, 'direct-recovery');
+
+test('a retained direct observation cannot reserve a replacement timeline event', async () => {
+    labels = ['AI'];
+    const at = issue().updated_at;
+    events = [event(41, 'AI', alice, at)];
+    const seen = await recoverCurrent();
+    assert.equal(typeof seen, 'object');
+    if (typeof seen !== 'object') assert.fail('Expected a direct observation bound to its timeline event');
+    assert.equal(seen.recoveredTriggerEventId, '41');
+    events = [...events, { ...event(42, 'AI', alice, at), event: 'unlabeled' }, event(43, 'AI', alice, at)];
+    assert.deepEqual(await core.processDetectedIssue(seen, 'direct-recovery', redis), { status: 'ignored', reason: 'intent_not_current' });
+    assert.equal((await attempts()).length, 0);
+});
+
+test('a verified direct observation admits exactly one durable dispatch bound to its event', async () => {
+    labels = ['AI'];
+    events = [event(41, 'AI', alice, issue().updated_at)];
+    const seen = await recoverCurrent();
+    if (typeof seen !== 'object') assert.fail('Expected a direct observation bound to its timeline event');
+    assert.equal((await core.processDetectedIssue(seen, 'direct-recovery', redis)).status, 'accepted');
+    assert.deepEqual(await core.processDetectedIssue(seen, 'direct-recovery', redis), { status: 'ignored', reason: 'dispatch_replay' });
+    assert.equal((await attempts()).length, 1);
+    assert.deepEqual(removed, []);
 });
 
 test('a human re-trigger after done, cancellation or processing gets one owned dispatch, never a producer-side restore', async () => {

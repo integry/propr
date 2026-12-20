@@ -6,9 +6,8 @@ import {
   hasAgentTankStatuses,
   hasUsableAgentTankStatuses,
   getBundledUsageView,
+  getAgentTankStatuses,
   parseAgentTankStatusMap,
-  readBundledStatusesWithoutWaiting,
-  refreshBundledStatuses,
   type AgentStatusResponse
 } from '@propr/core';
 import { readAgentTankUsageResponse } from '../services/agentTankUsageResponse.js';
@@ -23,9 +22,9 @@ import { AGENT_TANK_HISTORY_RETENTION_DAYS, AGENT_TANK_MODES, isAgentTankMode, n
  * instance hears about the change too, and a failed publish only costs those
  * tabs freshness - it must never fail the request that caused it.
  */
-function publishUsageChanged(): void {
+function publishUsageChanged(accountChanged?: true): void {
   try {
-    void configManager.getEventPublisher().publishUsageUpdate();
+    void configManager.getEventPublisher().publishUsageUpdate(accountChanged ? { accountChanged } : {}).catch(() => undefined);
   } catch {
     // Freshness only; the write that caused this already succeeded.
   }
@@ -78,6 +77,19 @@ export function parseHistoryQuery(
   };
 }
 
+function verifiedBundledRefresh(row: AgentStatusResponse, previous: AgentStatusResponse | undefined): boolean {
+  const measuredAt = Date.parse(row.lastUpdated ?? '');
+  const baseline = Date.parse(previous?.lastUpdated ?? '');
+  if (!Number.isFinite(measuredAt)) return false;
+  const sameBaseline = row.accountScope === previous?.accountScope && Number.isFinite(baseline);
+  if (row.accountProvider) {
+    // Configured accounts require this call’s own fresh ledger receipt. A cold
+    // account can succeed without a baseline, but an unchanged timestamp can't.
+    return row.operatorRefreshVerified === true && (!sameBaseline || measuredAt > baseline);
+  }
+  return sameBaseline && measuredAt > baseline;
+}
+
 export function createAgentTankRoutes() {
   async function getAgentTankSettings(_req: Request, res: Response): Promise<void> {
     try {
@@ -107,15 +119,16 @@ export function createAgentTankRoutes() {
       }
       // Keep a hand-tuned external URL when the caller omits one (bundled mode
       // has no URL to send), so switching modes back and forth is lossless.
+      const previous = await configManager.loadAgentTankSettings({ fresh: true });
       const resolvedUrl = typeof url === 'string' && url.trim()
         ? url.trim()
-        : (await configManager.loadAgentTankSettings({ fresh: true })).url;
+        : previous.url;
       await configManager.saveAgentTankSettings({ mode: resolvedMode, url: resolvedUrl });
       res.json({ success: true });
       // Enabling, disabling or repointing the integration changes what every
       // open sidebar should be showing, and the sidebar no longer polls to
       // find that out for itself.
-      publishUsageChanged();
+      publishUsageChanged(previous.mode !== resolvedMode || (resolvedMode === 'external' && resolvedUrl !== previous.url) ? true : undefined);
     } catch (error) {
       console.error('Error in /api/config/agent-tank POST:', error);
       res.status(500).json({ error: 'Failed to save Agent Tank settings' });
@@ -143,7 +156,7 @@ export function createAgentTankRoutes() {
         // expired (a refresh then starts in the background). That keeps the
         // status indicator honest instead of asserting health from image
         // presence alone, without holding the request for a remote probe.
-        const current = readBundledStatusesWithoutWaiting();
+        const current = await getAgentTankStatuses();
         const agents = current ?? await lastKnownBundledStatuses();
         if (!agents) {
           res.json({ available: false, mode: 'bundled', reason: 'bundled_run_failed', ...bundledFailureDetail() });
@@ -220,48 +233,31 @@ export function createAgentTankRoutes() {
         res.json({ success: false, error: 'Agent Tank not enabled' });
         return;
       }
-      if (settings.mode === 'bundled') {
-        // `force` because this is an explicit operator action: they pressed
-        // refresh precisely because they do not trust the cached snapshot.
-        const agents = await refreshBundledStatuses({ force: true, operator: true });
-        // Same evidence rule as the status route: a snapshot with no usable
-        // provider usage - no provider at all, or only failed ones - did not
-        // refresh any usage data, so it cannot be reported as a successful
-        // refresh.
-        if (!agents) {
-          res.json({ success: false, error: 'bundled_run_failed', ...bundledFailureDetail() });
-          return;
-        }
-        if (!hasAgentTankStatuses(agents)) {
-          res.json({ success: false, error: 'no_supported_agents' });
-          return;
-        }
-        const refreshed = hasUsableAgentTankStatuses(agents);
-        res.json(refreshed
-          ? { success: true }
-          : { success: false, error: 'no_usage_data' });
-        if (refreshed) publishUsageChanged();
+      const baseline = settings.mode === 'bundled' ? await getAgentTankStatuses({ cacheOnly: true }) : undefined;
+      // Read and refresh the same account-scoped ledger the sidebar projects.
+      // Refreshing only the legacy provider cache leaves these rows unchanged.
+      const agents = await getAgentTankStatuses({ refresh: true });
+      if (!agents) {
+        res.json(settings.mode === 'bundled'
+          ? { success: false, error: 'bundled_run_failed', ...bundledFailureDetail() }
+          : { success: false, error: 'unreachable' });
         return;
       }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
-      try {
-        const response = await fetch(`${settings.url}/refresh`, {
-          method: 'POST',
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        if (response.ok) {
-          res.json({ success: true });
-          // A successful re-probe is the moment the numbers actually moved.
-          publishUsageChanged();
-        } else {
-          res.json({ success: false, error: `HTTP ${response.status}` });
-        }
-      } catch {
-        clearTimeout(timer);
-        res.json({ success: false, error: 'unreachable' });
+      if (!hasAgentTankStatuses(agents)) {
+        res.json({ success: false, error: 'no_supported_agents' });
+        return;
       }
+      const accounts = Object.values(agents).some(row => row.accountProvider);
+      // A standalone daemon's POST may only enqueue a refresh. Its subsequent
+      // cached status isn't a receipt, even when it happens to be newer.
+      const refreshed = settings.mode === 'bundled' ? Object.fromEntries(Object.entries(agents).filter(([alias, row]) =>
+        (!accounts || row.accountProvider) && verifiedBundledRefresh(row, baseline?.[alias]))) : undefined;
+      const success = hasUsableAgentTankStatuses(refreshed);
+      res.json(success ? { success: true } : {
+        success: false,
+        error: hasUsableAgentTankStatuses(agents) ? 'no_new_usage' : 'no_usage_data',
+      });
+      if (success) publishUsageChanged();
     } catch (error) {
       console.error('Error in /api/config/agent-tank/refresh POST:', error);
       res.status(500).json({ error: 'Failed to refresh Agent Tank' });

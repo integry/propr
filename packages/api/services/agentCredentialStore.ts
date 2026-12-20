@@ -1,3 +1,4 @@
+import * as usageCore from '@propr/core';
 import { mkdirSync } from 'node:fs';
 import {
   AGENT_MODELS,
@@ -16,6 +17,7 @@ import {
   getStoredPiProviders,
   isLoginCredentialEntry,
   loadSettings,
+  openCodeLoginSource,
   PastedCredentialError,
   providerCredentialManifest,
   readAgentAuthFailure,
@@ -33,6 +35,7 @@ import {
   type CredentialStoreKind,
   type CredentialStoreWrite,
 } from '@propr/core';
+import { openCodeLoginWrites } from './agentOpenCodeLoginStore.js';
 import { AgentLoginInputError, resolveAgentLoginConfigPath, resolveOpenCodeDataPath } from './agentLoginDocker.js';
 
 /**
@@ -78,12 +81,18 @@ function storeRoot(stores: AgentCredentialStores, store: CredentialStoreKind): s
  * absent. Mutations must use {@link strictRead}, or a failed read would be
  * merged as an empty document and overwrite the existing file.
  */
-function reader(stores: AgentCredentialStores, onError?: () => void) {
+function reader(stores: AgentCredentialStores, onError?: () => void, remoteOpenCode = false) {
+  const source = remoteOpenCode && stores.data ? openCodeLoginSource(stores.data) : undefined;
+  const allowFallback = source === 'legacy' && openCodeLoginSource(stores.config, 'xdg-data/opencode/') === 'legacy';
   return (store: CredentialStoreKind, relative: string): Buffer | undefined => {
     const root = store === 'data' ? stores.data : stores.config;
     if (!root) return undefined;
-    try { return readCredentialStoreFile(root, relative); }
-    catch {
+    try {
+      if (source && relative === 'opencode.db') return typeof source === 'string' ? undefined : source.content;
+      if (source && store === 'data' && source !== 'legacy') return undefined;
+      if (source && relative.startsWith('xdg-data/opencode/') && !allowFallback) return undefined;
+      return readCredentialStoreFile(root, relative);
+    } catch {
       onError?.();
       return undefined;
     }
@@ -129,6 +138,23 @@ function definitionFor(agent: AgentConfig, kind: unknown) {
   return definition;
 }
 
+/** Credentials are already saved; do not report the login itself as failed
+ * if this best-effort UI notification could not be published. */
+export async function notifyUsageCredentialsChanged(agent: AgentConfig): Promise<void> {
+  try {
+    await usageCore.noteUsageCredentialChange?.(agent);
+  } catch {
+    // A readable credential file also invalidates usage on the next read.
+    console.warn('Could not notify Agent Tank of a credential change');
+  }
+}
+
+/** The credentials already committed. A pending queue notification must
+ * neither time out the login session nor prevent the next sign-in. */
+export function announceUsageChange(agent: AgentConfig, notify = notifyUsageCredentialsChanged): void {
+  try { void notify(agent).catch(() => undefined); } catch { /* best effort */ }
+}
+
 async function rewrite(
   agent: AgentConfig,
   kind: unknown,
@@ -148,6 +174,7 @@ async function rewrite(
     if (error instanceof PastedCredentialError) throw new AgentCredentialInputError(error.message);
     throw error;
   }
+  announceUsageChange(agent);
   return readAgentCredentialStatus(agent);
 }
 
@@ -203,13 +230,22 @@ export async function storeReturnedLoginFiles(
 ): Promise<number> {
   const allowed = new Set(loginCredentialPaths(agent).map(entry => `${entry.store}:${entry.path}`));
   const stores = resolveAgentCredentialStores(agent);
+  for (const file of files) {
+    if (!allowed.has(`${file.store}:${file.path}`)) throw new AgentCredentialInputError(`Unexpected login file ${file.path}`);
+  }
+  if (agent.type === 'opencode' && files.length) {
+    const root = storeRoot(stores, 'data');
+    prepareStore(agent, root);
+    // resolveAgentCredentialStores has already checked that any managed path
+    // matches this agent's ID/provider and cannot use the shared data override.
+    const managed = isManagedAgentConfigPath(agent.configPath);
+    await writeCredentialStoreFiles(root, () => openCodeLoginWrites(root, files, { managed }), { signal });
+    return 1;
+  }
   let written = 0;
   for (const store of ['config', 'data'] as const) {
     const writes = files.filter(file => file.store === store);
     if (writes.length === 0) continue;
-    for (const file of writes) {
-      if (!allowed.has(`${store}:${file.path}`)) throw new AgentCredentialInputError(`Unexpected login file ${file.path}`);
-    }
     const root = storeRoot(stores, store);
     prepareStore(agent, root);
     const loginWrites: CredentialStoreWrite[] = writes.map(file => ({ path: file.path, content: file.content }));
@@ -308,12 +344,12 @@ async function storedLoginStatus(
 export async function remoteCredentialProblem(
   agent: AgentConfig, options: RemoteCredentialProblemOptions = {},
 ): Promise<string | undefined> {
-  const auth = await readStoredAgentAuth(agent, options);
+  const auth = await readStoredAgentAuth(agent, { ...options, remote: true });
   return auth.status === 'ready' ? undefined : auth.problem;
 }
 
 export async function readStoredAgentAuth(
-  agent: AgentConfig, options: RemoteCredentialProblemOptions = {}, now = Date.now(),
+  agent: AgentConfig, options: RemoteCredentialProblemOptions & { remote?: boolean } = {}, now = Date.now(),
 ): Promise<StoredAgentAuth> {
   const pasted = supportsPastedAgentCredentials(agent.type);
   if (!pasted && loginCredentialPaths(agent).length === 0) return AUTH_READY;
@@ -323,7 +359,7 @@ export async function readStoredAgentAuth(
   try {
     // Vibe resolves its config directory as its run does (VIBE_CONFIG_PATH, no managed login path).
     const stores = agent.type === 'vibe' ? { config: resolveVibeExecutionConfigPath(agent) } : resolveAgentCredentialStores(agent);
-    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; });
+    const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; }, !!options.remote && agent.type === 'opencode');
     if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return AUTH_READY;
     const login = await storedLoginStatus(agent, read, now, options);
     if (login === 'ready') return AUTH_READY;

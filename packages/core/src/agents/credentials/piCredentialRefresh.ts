@@ -46,8 +46,10 @@ function validJwtRefresh(seededAccess: string, access: string, expires: number):
         Math.abs(payload.exp * 1000 - expires) <= JWT_EXPIRY_TOLERANCE_MS));
 }
 
-/** The same refresh fields and plausibility checks used by the Pi entrypoint. */
-function piRefreshFields(seeded: JsonObject, returned: JsonObject, now: number): JsonObject | undefined {
+const optionalFields = { pi: ['accountId', 'scope', 'scopes'], opencode: ['accountId'] };
+
+/** Shared plausibility checks; OpenCode never writes scope changes back. */
+export function oauthRefreshFields(seeded: JsonObject, returned: JsonObject, now: number, provider: 'pi' | 'opencode'): JsonObject | undefined {
     const { access, refresh, expires } = returned;
     if (seeded.type !== 'oauth' || returned.type !== 'oauth' ||
         typeof seeded.access !== 'string' || typeof seeded.refresh !== 'string' ||
@@ -55,7 +57,7 @@ function piRefreshFields(seeded: JsonObject, returned: JsonObject, now: number):
         !validToken(access) || !access || access === seeded.access || !validToken(refresh) || (!refresh && seeded.refresh) ||
         !validRefreshExpiry(expires, seeded.expires, now) || !validJwtRefresh(seeded.access, access, expires)) return;
     const fields: JsonObject = { access, refresh, expires };
-    for (const name of ['accountId', 'scope', 'scopes']) {
+    for (const name of optionalFields[provider]) {
         if (!Object.hasOwn(seeded, name) || !Object.hasOwn(returned, name)) continue;
         const value = returned[name];
         const valid = name === 'scopes' ? Array.isArray(value) && value.every(item => typeof item === 'string') : typeof value === 'string';
@@ -77,7 +79,7 @@ export function mergePiCredentialRefreshes(seededBytes: Buffer, returnedBytes: B
         const updated = returned[provider];
         if (!Object.hasOwn(current, provider) || !isObject(baseline) || !isObject(updated) ||
             !isDeepStrictEqual(current[provider], baseline)) continue;
-        const fields = piRefreshFields(baseline, updated, now);
+        const fields = oauthRefreshFields(baseline, updated, now, 'pi');
         if (!fields) continue;
         current[provider] = { ...baseline, ...fields };
         changed = true;

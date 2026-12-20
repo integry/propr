@@ -219,5 +219,96 @@
         "description": "[Epic #30](https://github.com/acme/api/issues/30)"
       }
     ]
+  },
+  "runner.connected": {
+    "username": "ProPR",
+    "allowed_mentions": {
+      "parse": []
+    },
+    "embeds": [
+      {
+        "title": "Runner `gpu-box` connected (used by claude-prod, codex)",
+        "color": 3046706,
+        "fields": [
+          {
+            "name": "Name",
+            "value": "GPU box",
+            "inline": true
+          },
+          {
+            "name": "Kind",
+            "value": "docker",
+            "inline": true
+          }
+        ]
+      }
+    ]
+  },
+  "runner.disconnected": {
+    "username": "ProPR",
+    "allowed_mentions": {
+      "parse": []
+    },
+    "embeds": [
+      {
+        "title": "Runner `gpu-box` disconnected (used by claude-prod, codex)",
+        "color": 16361509,
+        "fields": [
+          {
+            "name": "Name",
+            "value": "GPU box",
+            "inline": true
+          },
+          {
+            "name": "Kind",
+            "value": "docker",
+            "inline": true
+          }
+        ]
+      }
+    ]
+  },
+  "runner.at_limit": {
+    "username": "ProPR",
+    "allowed_mentions": {
+      "parse": []
+    },
+    "embeds": [
+      {
+        "title": "Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m",
+        "color": 16361509,
+        "fields": [
+          {
+            "name": "Kind",
+            "value": "docker",
+            "inline": true
+          },
+          {
+            "name": "Used by",
+            "value": "claude-prod, codex",
+            "inline": true
+          }
+        ]
+      }
+    ]
+  },
+  "runner.provision_failed": {
+    "username": "ProPR",
+    "allowed_mentions": {
+      "parse": []
+    },
+    "embeds": [
+      {
+        "title": "Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): server_limit_exceeded: the project has reached its server limit",
+        "color": 12986408,
+        "fields": [
+          {
+            "name": "Provisioning ID",
+            "value": "prov-7f3a",
+            "inline": true
+          }
+        ]
+      }
+    ]
   }
 }

@@ -123,7 +123,7 @@ export class AgentTankUsageWatcher {
       const fingerprint = status && typeof status === 'object'
         ? Object.entries(status as Record<string, AgentStatusResponse>)
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([name, agent]) => [name, agentTankUsageFingerprint({ ...agent, name: agent.name || name })])
+          .map(([name, agent]) => [name, agentTankUsageFingerprint(agent)])
         : 'unreachable';
       return JSON.stringify({ source, status: fingerprint });
     } catch {

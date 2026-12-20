@@ -18,8 +18,8 @@ export interface ModelInfo {
   minAgentVersion?: string; // Minimum agent CLI version that supports this model (e.g., "2.1.45")
   /**
    * Antigravity only: the pinned `agy` accepts `--effort` for this model. Set it
-   * only after a signed-in `agy` run confirms it; without it the launch passes
-   * `--model <base>` alone and agy picks the model's default level.
+   * only when supported by provider documentation or signed-in `agy` evidence.
+   * Without it, `agy --model <base>` uses the model's default level.
    */
   cliEffort?: boolean;
 }
@@ -103,12 +103,13 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
-// None declares `cliEffort`: agy 1.5.32 decides per model from the signed-in
+// agy decides per model from the signed-in
 // account's model list whether `--effort` is accepted, so it cannot be checked
 // offline. It rejects `--model gemini-3.8-flash --effort medium` with
 // "--effort is not supported for model", and accepts every base model without
-// `--effort`. Without `--effort`, agy 1.5.32 runs a non-default model family at
+// `--effort`. Without `--effort`, agy runs a non-default model family at
 // that family's server-configured default effort (before 1.5.31: `medium`).
+// Last checked signed in on agy 1.5.32; the 1.6.1 pin was checked offline only.
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.
   { id: 'antigravity-gemini-4-hydrogen', name: 'Antigravity Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen', shortAlias: 'hydrogen', githubLabel: 'llm-antigravity-hydrogen', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-hydrogen', minAgentVersion: '1.5.8' },
@@ -118,6 +119,9 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Carbon ships in Antigravity CLI 1.5.8 as gemini-4-carbon-{low,medium,high};
   // `agy login` lists it for Google AI Ultra subscribers only.
   { id: 'antigravity-gemini-4-carbon', name: 'Antigravity Gemini 4 Carbon', shortName: 'Gemini 4 Carbon', shortAlias: 'carbon', githubLabel: 'llm-antigravity-carbon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-carbon', minAgentVersion: '1.5.8' },
+  // Antigravity's documented CLI contract (not the Gemini API's 1M ceiling):
+  // https://antigravity.google/docs/models/#gemini-helium
+  { id: 'antigravity-gemini-helium', name: 'Antigravity Gemini Helium', shortName: 'Gemini Helium', shortAlias: 'helium', githubLabel: 'llm-antigravity-helium', contextWindow: '512K', maxTokens: 512000, openRouterId: 'google/gemini-helium', minAgentVersion: '1.6.1', cliEffort: true },
   { id: 'antigravity-claude-sonnet-5.5', name: 'Antigravity Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-antigravity-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   { id: 'antigravity-claude-opus-5.5', name: 'Antigravity Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-antigravity-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
   { id: 'antigravity-gpt-oss-120b', name: 'Antigravity GPT-OSS 120B', shortName: 'GPT-OSS 120B', shortAlias: 'gpt-oss-120b', githubLabel: 'llm-antigravity-gpt-oss-120b', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'openai/gpt-oss-120b' },
@@ -126,7 +130,7 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
 // Retired models the pinned Antigravity CLI no longer serves. Saved references
 // resolve through compatibility routes; metadata identifies historical runs.
 export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
-  // Discontinued; agy 1.5.32 rejects gemini-3.8-flash-* selections.
+  // Discontinued; signed-in agy 1.5.32 rejects gemini-3.8-flash-* selections.
   { id: 'antigravity-gemini-3.8-flash', name: 'Antigravity Gemini 3.8 Flash', shortName: 'Gemini 3.8 Flash', shortAlias: 'flash38', githubLabel: 'llm-antigravity-flash38', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.8-flash', minAgentVersion: '1.1.25' },
   { id: 'antigravity-gemini-4-argon', name: 'Antigravity Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-antigravity-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon', minAgentVersion: '1.4.0' },
   { id: 'antigravity-gemini-3.7-flash', name: 'Antigravity Gemini 3.7 Flash', shortName: 'Gemini 3.7 Flash', shortAlias: 'flash37', githubLabel: 'llm-antigravity-flash37', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.7-flash', minAgentVersion: '1.1.12' },
@@ -137,7 +141,7 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 // OpenCode built-in free models. IDs are namespaced for ProPR and converted
 // back to OpenCode's provider/model syntax at CLI execution time.
 // These are available from `opencode models` without provider login.
-// The default CLI pin is 2.6.0; the live check is historical.
+// The default CLI pin is 2.6.6; the live check is historical.
 // `opencode models` and live runs used OpenCode CLI 1.19.6 (2026-11-17).
 // Also checked against the OpenCode Zen `/models` list on 2026-11-18
 // (11 free models; Inkling 2 Small Free is geo-blocked here and left out, and
@@ -257,7 +261,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CLAUDE_MODELS.map(m => m.id),
     defaultAlias: 'claude',
     npmPackage: '@anthropic-ai/claude-code',
-    defaultCliVersion: '2.1.345'
+    defaultCliVersion: '2.1.352'
   },
   codex: {
     dockerImage: 'propr/agent:latest',
@@ -265,7 +269,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CODEX_MODELS.map(m => m.id),
     defaultAlias: 'codex',
     npmPackage: '@openai/codex',
-    defaultCliVersion: '0.178.0'
+    defaultCliVersion: '0.179.0'
   },
   antigravity: {
     dockerImage: 'propr/agent:latest',
@@ -273,7 +277,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.5.32'
+    defaultCliVersion: '1.6.1'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',
@@ -281,7 +285,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: OPENCODE_MODELS.map(m => m.id),
     defaultAlias: 'opencode',
     npmPackage: '@opencode/cli',
-    defaultCliVersion: '2.6.0'
+    defaultCliVersion: '2.6.6'
   },
   vibe: {
     dockerImage: 'propr/agent:latest',
@@ -289,13 +293,13 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: VIBE_MODELS.map(m => m.id),
     defaultAlias: 'vibe',
     npmPackage: 'mistral-vibe',
-    defaultCliVersion: '3.2.4'
+    defaultCliVersion: '3.2.7'
   },
   dot: { dockerImage: '', configPath: '', defaultModels: [DOT_MODEL_ID], defaultAlias: 'dot', npmPackage: '', defaultCliVersion: '' },
   grok: {
     dockerImage: 'propr/agent:latest', configPath: '~/.grok',
     defaultModels: GROK_MODELS.map(m => m.id), defaultAlias: 'grok',
-    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.21'
+    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.25'
   },
   pi: {
     dockerImage: 'propr/agent:latest',

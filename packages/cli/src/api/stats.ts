@@ -66,7 +66,7 @@ export async function getReviewScoreSummary(query: ReviewScoreQuery = {}, client
 }
 
 /** Dimensions `/api/stats/cost` groups by, in column order. */
-export const COST_GROUP_KEYS = ["day", "repository", "agent", "model", "reasoning_level", "execution_type", "outcome"] as const;
+export const COST_GROUP_KEYS = ["day", "repository", "agent", "model", "reasoning_level", "execution_type", "outcome", "runner", "compute_cost_source"] as const;
 export type CostGroupKey = typeof COST_GROUP_KEYS[number];
 
 /** Executions, tasks, tokens and recorded cost of one group, or of the whole export. */
@@ -79,6 +79,25 @@ export interface CostFigures {
   cache_read_input_tokens: number;
   /** Null when no execution in the group recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage (absent from older servers). */
+  compute_runs?: number;
+  compute_wall_time_ms?: number;
+  /** Compute cost: list price of the measured usage, not the provider's invoice; null when none was priced. */
+  compute_cost_usd?: number | null;
+}
+
+/** Compute totals of one runner, with idle cost for a runner billed while idle. */
+export interface RunnerCostRow {
+  runner: string;
+  compute_runs: number;
+  compute_wall_time_ms: number;
+  compute_cost_usd: number | null;
+  billed_while_idle: boolean;
+  uptime_ms: number | null;
+  hourly_usd: number | null;
+  rate_source: string | null;
+  /** Never attributed to a task. */
+  idle_cost_usd: number | null;
 }
 
 export type CostRow = Partial<Record<CostGroupKey, string | null>> & CostFigures;
@@ -89,6 +108,9 @@ export interface CostExport {
   group_by: CostGroupKey[];
   rows: CostRow[];
   totals: CostFigures;
+  runners?: RunnerCostRow[];
+  idle_cost_usd?: number | null;
+  compute_cost_note?: string;
 }
 
 export interface CostExportQuery {

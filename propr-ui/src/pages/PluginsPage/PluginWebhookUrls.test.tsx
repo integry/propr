@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlugin, getPluginActivity, getPluginWebhooks, PluginApiError, regeneratePluginWebhookKey, type PluginView, type PluginWebhooksView } from '../../api/pluginsApi';
 import { exampleAt, renderPluginsPage } from './pluginFixtures.testUtils';
@@ -40,6 +40,10 @@ const open = async (view: PluginView = withWebhooks()) => {
   vi.mocked(getPlugin).mockResolvedValue({ plugin: { ...view, audit: [] } });
   renderPluginsPage('/plugins/example-pack');
   await screen.findByRole('heading', { level: 1, name: /Example pack/ });
+  // Connect is done, so it starts collapsed: open it.
+  const connect = screen.getByRole('region', { name: /^2\. Connect/ });
+  const toggle = within(connect).getAllByRole('button')[0];
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
 };
 const region = () => screen.getByRole('region', { name: 'Webhook URLs' });
 
@@ -54,6 +58,10 @@ describe('Plugin webhook URLs', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   it('shows the URL of each webhook in the Connect step, with its verification scheme, Copy and the rejected count', async () => {
+    // Hold the 2 s "Copied" reset so a slow runner cannot revert the label before it is asserted.
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, ms?: number, ...args: unknown[]) =>
+      (ms === 2000 ? realSetTimeout(() => undefined, 0) : realSetTimeout(handler, ms, ...args))) as typeof setTimeout);
     await open();
     const events = await screen.findByRole('textbox', { name: 'URL of webhook events' });
     expect(getPluginWebhooks).toHaveBeenCalledWith('example-pack');
@@ -68,9 +76,15 @@ describe('Plugin webhook URLs', () => {
     expect(region()).toHaveTextContent('(wrong signature)');
     expect(within(screen.getByRole('heading', { name: /Connect/ }).closest('section')!).getByRole('region', { name: 'Webhook URLs' })).toBeInTheDocument();
 
+    // "Copied" resets after 2s of wall time, so settle the clipboard write and assert in the same
+    // turn: no polling gap in which a starved CI worker can let that reset fire first.
+    let settle!: () => void;
+    writeText.mockReturnValueOnce(new Promise<void>(resolve => { settle = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: 'Copy URL of webhook slack' }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`https://propr.example.com/api/plugins/${OLD_KEY}/hooks/slack`));
-    expect(await within(region()).findByText('Copied')).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(`https://propr.example.com/api/plugins/${OLD_KEY}/hooks/slack`);
+    await act(async () => { settle(); });
+    expect(within(region()).getByText('Copied')).toBeInTheDocument();
+    expect(within(region()).getByRole('status')).toHaveTextContent('Webhook URL copied.');
   });
 
   it.each(['denied', 'unavailable'])('selects the URL for manual copy when the clipboard is %s', async mode => {

@@ -1,3 +1,4 @@
+import { beginAgentUsageRead, observeAgentUsageScope } from './agentUsageEvents';
 import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 import {
   AGENT_TANK_LEGACY_BACKEND_MESSAGE,
@@ -147,6 +148,7 @@ export interface AgentUsageData {
   name: string;
   accountProvider?: string;
   accountState?: AgentTankAccountState;
+  identityUnverified?: true;
   windows?: AgentTankUsageWindow[];
   lastUpdated?: string;
   usage: {
@@ -170,6 +172,7 @@ export interface AgentUsageData {
 export interface AgentTankUsageResponse {
   enabled: boolean;
   mode?: string;
+  scopeRevision?: string;
   agents?: Record<string, AgentUsageData>;
   /** Bundled mode: agent -> when its row was measured (ISO 8601). */
   measuredAt?: Record<string, string>;
@@ -187,12 +190,15 @@ export interface AgentTankUsageResponse {
 export const getAgentTankUsage = async (
   options: { signal?: AbortSignal } = {}
 ): Promise<AgentTankUsageResponse> => {
+  const read = beginAgentUsageRead();
   const response = await apiFetch(`${API_BASE_URL}/api/config/agent-tank/usage`, {
     credentials: 'include',
     signal: options.signal,
   });
   await handleApiResponse(response);
-  return response.json();
+  const data = await response.json() as AgentTankUsageResponse;
+  observeAgentUsageScope(read, data.scopeRevision, options.signal);
+  return data;
 };
 
 export interface AgentTankHistoryQuery {
@@ -207,6 +213,7 @@ export interface AgentTankHistoryQuery {
 }
 
 export const getAgentTankHistory = async (query: AgentTankHistoryQuery): Promise<AgentTankHistoryResponse> => {
+  const read = beginAgentUsageRead();
   const params = new URLSearchParams({ since: String(Math.floor(query.since)) });
   if (query.until !== undefined) params.set('until', String(Math.floor(query.until)));
   if (query.agents?.length) params.set('agent', query.agents.join(','));
@@ -216,7 +223,9 @@ export const getAgentTankHistory = async (query: AgentTankHistoryQuery): Promise
     signal: query.signal,
   });
   await handleApiResponse(response);
-  return response.json();
+  const data = await response.json() as AgentTankHistoryResponse;
+  observeAgentUsageScope(read, data.scopeRevision, query.signal);
+  return data;
 };
 
 export const refreshAgentTank = async (): Promise<{ success: boolean; error?: string }> => {

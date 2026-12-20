@@ -16,7 +16,7 @@ import {
 import { parseAcknowledgements, pinPackageServers, secretAcknowledgements, type ManagedAcknowledgements } from './extensionPackageLibrary.js';
 import { assertManagedItemsUnchanged, isManagedCredential, withManagedMarkers } from './extensionManagedItems.js';
 import { currentSkillIds, migrateAutomationSkill, nextSkillReplacements } from './skillReplacement.js';
-import { ExtensionError as BaseExtensionError } from './extensionErrors.js';
+import { DURABLE_ADMIN_REQUIRED, ExtensionError as BaseExtensionError } from './extensionErrors.js';
 import { readOfficialPluginCatalog, type PluginCatalogSnapshotSource } from '../plugins/pluginCatalog.js';
 
 export interface ExtensionGrantNetwork { mode: 'open' | 'restricted'; allow: string[]; instanceAllow: string[] }
@@ -106,7 +106,7 @@ export class ExtensionLibraryStore {
   get catalog(): OperatorCatalog { return new OperatorCatalog(this.environment); }
   async authorize(actor: string, database = this.database): Promise<void> {
     // Durable, uncached instance authority. No Connect/repository/bootstrap/session fallback.
-    if (!/^[1-9][0-9]*$/.test(actor) || !(await database('instance_members').where({ github_user_id: actor, role: 'admin' }).first('github_user_id'))) throw new ExtensionError(403, 'Current durable instance administrator access is required');
+    if (!/^[1-9][0-9]*$/.test(actor) || !(await database('instance_members').where({ github_user_id: actor, role: 'admin' }).first('github_user_id'))) throw new ExtensionError(403, DURABLE_ADMIN_REQUIRED);
   }
   async instanceId(database = this.database): Promise<string> {
     const row = await database('extension_instance_identity').where({ id: 1 }).first('instance_id');

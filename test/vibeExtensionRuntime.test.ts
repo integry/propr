@@ -135,7 +135,7 @@ describe('Vibe Docker launch', () => {
     test('executeTask wraps the extension launch and hands docker the launch flag and MCP environment', () => {
         const source = fs.readFileSync(new URL('../packages/core/src/agents/impl/VibeAgent.ts', import.meta.url), 'utf8');
         assert.match(source, /executeWithExtensions\(this\.config, options/);
-        assert.match(source, /extensionAgentLaunch: !!options\.extensions/);
+        assert.match(source, /extensionAgentLaunch: isExtensionAgentLaunch\(options\)/);
         assert.match(source, /extraEnvVars: vibeToolPolicyArgs\(toolPolicy\)\.env/);
     });
 });
@@ -231,7 +231,7 @@ describe('Vibe entrypoint exclusive MCP', { skip: tomlPython() ? false : 'needs 
 
 // Optional contract check against the pinned PyPI package (no API calls):
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeExtensionRuntime.test.ts
-// Install mistral-vibe==3.2.4 and tomli-w==1.2.0 in that venv first.
+// Install mistral-vibe==3.2.7 and tomli-w==1.2.0 in that venv first.
 test('installed Vibe 3 resolves only the run catalog and skills, and reaches a stub stdio server through the bridge', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {

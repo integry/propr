@@ -312,6 +312,24 @@ test('app mode retries rate limits and server errors, refuses permanent errors a
   assert.equal((await findThread(gone.ctx, 'acme/api', 12, null))!.thread.t, '1763302400.001000');
 });
 
+test('runner events go to the Default channel outside any thread, whatever Repository channels and destinations say', async () => {
+  const k = await kit({
+    ...APP_SETTINGS, events: [...NOTIFICATION_KINDS], defaultChannel: 'c0default',
+    repositoryChannels: { ...APP_SETTINGS.repositoryChannels as Record<string, string>, '_instance/runners': 'C0APICHAN' }, repositoryDestinations: { '_instance/runners': 'none' },
+  });
+  // `destination` is the channel of Slack's answer (the fixture's); the request's channel is checked below.
+  for (const kind of NOTIFICATION_KINDS.filter(name => name.startsWith('runner.'))) {
+    assert.deepEqual(await k.notify(eventInput(CHAT_FIXTURE_EVENTS[kind]), k.ctx), { event: kind, kind, destination: 'C0APICHAN', skipped: null, thread: 'new' });
+  }
+  assert.deepEqual(k.posted().map(p => [p.channel, p.thread_ts]), Array(4).fill(['C0DEFAULT', undefined]));
+  assert.equal([...k.state.keys()].some(key => key.startsWith('thread:')), false, 'no thread is remembered');
+  assert.equal(k.posted()[1].text, 'Runner `gpu-box` disconnected (used by claude-prod, codex)');
+
+  const unset = await kit({ ...APP_SETTINGS, events: ['runner.disconnected'] });
+  await assert.rejects(unset.notify(eventInput(CHAT_FIXTURE_EVENTS['runner.disconnected']), unset.ctx),
+    deliveryError(error => { assert.equal(error.permanent, true); assert.equal(error.message, 'No Slack channel is set for runner events. Set Default channel'); }));
+});
+
 test('the incoming-webhook mode keeps working beside the app mode settings and connections', async () => {
   const k = await kit({ ...APP_SETTINGS, mode: 'incoming-webhook' });
   const result = await k.notify(eventInput(CHAT_FIXTURE_EVENTS['pull_request.merged']), k.ctx);
@@ -339,7 +357,7 @@ test('no message contains code, logs, prompt text, tool output or credentials (s
     token: `xoxb-${SENTINEL}`, reason: prose, blockedReason: prose, terminalReason: prose, failureCategory: prose, model: prose, agent: prose, kind: prose,
     reviewerModel: prose, source: prose, outcome: prose, baseRef: prose, taskId: prose, nested: { secret: SENTINEL },
   };
-  const k = await kit({ ...APP_SETTINGS, reviewThreshold: 5 });
+  const k = await kit({ ...APP_SETTINGS, reviewThreshold: 5, events: [...NOTIFICATION_KINDS], defaultChannel: 'C0DEFAULT' });
   const results: unknown[] = [];
   // A mention whose request is the sentinel: it goes into the issue, never into a Slack message, a log line or a result.
   const body = EVENTS.requests.mention.body.replace('Fix the redirect after login', `Fix ${SENTINEL} <https://x.example.com|${SENTINEL}>`);

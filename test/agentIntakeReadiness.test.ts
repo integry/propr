@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import type { Request, Response } from 'express';
 import { after, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -133,6 +135,128 @@ for (const [reason, override] of Object.entries(cases)) {
         assert.equal(await readDashboardAgentIntake(redis, 'all'), undefined);
     });
 }
+
+test('a direct label delivery interrupted by an installation pause is rechecked once after retryAt', async t => {
+    await redis.flushall();
+    github.request.mock.resetCalls();
+    github.paginate.mock.resetCalls();
+    enqueue.mock.resetCalls();
+    await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+    const { GitHubRateLimitError } = await import('../packages/core/src/auth/githubRateLimit.js');
+    let now = Date.now();
+    const retryAt = now + 30_000;
+    t.mock.method(Date, 'now', () => now);
+    const delivery = { repository, action: 'labeled', label, sender: issue.user, issue };
+    await initializeWebhookHandler({
+        redisClient: redis,
+        issueProcessor: (detected, cid) => processDetectedIssue(detected, cid, redis),
+        commentProcessor: async () => {}, commentDeletedHandler: async () => {}, commentEditedHandler: async () => {},
+    });
+    github.request.mock.mockImplementationOnce(async () => { throw new GitHubRateLimitError(retryAt); });
+    // Connect must withhold its ACK, not settle the delivery or bypass its billing and admission policy.
+    await assert.rejects(processWebhookEvent(delivery, 'issues', 'relay', 'relay-1'), GitHubRateLimitError);
+    assert.deepEqual(await readAgentIntakeSkips(redis, 'issue'), []);
+    github.request.mock.mockImplementationOnce(async () => { throw new GitHubRateLimitError(retryAt); });
+    // /webhook does not release the reserved delivery ID on a failure; secure the recovery before returning.
+    const { handleWebhookRequest } = await import('../packages/api/webhookHandler.js');
+    const body = Buffer.from(JSON.stringify(delivery));
+    const webhookSecret = 'inert-test-secret';
+    const request = { body, headers: { 'x-github-delivery': 'direct-1', 'x-github-event': 'issues',
+        'x-hub-signature-256': `sha256=${createHmac('sha256', webhookSecret).update(body).digest('hex')}` } } as unknown as Request;
+    const codes: number[] = [];
+    const response = { status(code: number) { codes.push(code); return this; }, send() {} } as unknown as Response;
+    const post = () => handleWebhookRequest(request, response, {
+        webhookSecret, correlationId: 'direct', redis: { set: async (key, value) => redis.getset(key, value) },
+        processor: async (payload, _type, cid, id) => { await processWebhookEvent(payload, 'issues', cid, { directDeliveryId: id }); },
+    });
+    await post();
+    await post();
+    assert.deepEqual(codes, [200, 409]);
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 1);
+    await recoverSkippedIssues(redis, true);
+    assert.equal(github.paginate.mock.callCount(), 0);
+    assert.equal(github.request.mock.callCount(), 2); // Only the original relay and direct deliveries.
+    assert.equal(enqueue.mock.callCount(), 0);
+    now = retryAt;
+    await recoverSkippedIssues(redis); // A change to Connect mode must not consume this direct receipt.
+    assert.equal(github.paginate.mock.callCount(), 0);
+    await recoverSkippedIssues(redis, true);
+    await recoverSkippedIssues(redis, true);
+    assert.equal(enqueue.mock.callCount(), 1);
+    assert.equal(github.paginate.mock.callCount(), 0);
+    assert.equal((enqueue.mock.calls[0].arguments as unknown as [string, { userId: string }])[1].userId, String(issue.user.id));
+    assert.deepEqual(await readAgentIntakeSkips(redis, 'issue'), []);
+});
+
+test('a deferred direct observation cannot start a replaced, withdrawn, denied or already-owned issue', async t => {
+    const { GitHubRateLimitError } = await import('../packages/core/src/auth/githubRateLimit.js');
+    const cases = ['closed', 'withdrawn', 'done', 'cancelled', 'waiting', 'different issue', 'changed actor', 'new application', 'same-second reapplication', 'unproven page boundary', 'configured label replaced', 'expired', 'duplicate job'] as const;
+    for (const [index, condition] of cases.entries()) {
+        await t.test(condition, async t => {
+            await redis.flushall();
+            await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+            enqueue.mock.resetCalls();
+            const numbered = { ...issue, number: 300 + index, id: 800 + index };
+            const delivery = { repository, action: 'labeled', label, sender: issue.user, issue: numbered };
+            const failed = new GitHubRateLimitError(Date.now());
+            const api = t.mock.method(github, 'request', async () => { throw failed; });
+            await initializeWebhookHandler({
+                redisClient: redis,
+                issueProcessor: (detected, cid) => processDetectedIssue(detected, cid, redis),
+                commentProcessor: async () => {}, commentDeletedHandler: async () => {}, commentEditedHandler: async () => {},
+            });
+            await processWebhookEvent(delivery, 'issues', 'direct', { directDeliveryId: `direct-${index}` });
+            assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 1);
+            api.mock.restore();
+            if (condition === 'configured label replaced') {
+                await setPersistedConfig(db, 'primary_processing_labels', ['build']);
+                await loadAllConfigs();
+                t.after(async () => { await setPersistedConfig(db, 'primary_processing_labels', [label.name]); await loadAllConfigs(); });
+            }
+            const currentLabel = condition === 'configured label replaced' ? { name: 'build' } : label;
+            const markers = condition === 'cancelled' || condition === 'waiting' || condition === 'done' ? [{ name: `AI-${condition}` }] : [];
+            const current = { ...numbered, id: condition === 'different issue' ? numbered.id + 1000 : numbered.id,
+                state: condition === 'closed' ? 'closed' : 'open', labels: condition === 'withdrawn' ? [] : [currentLabel, ...markers] };
+            const paginate = t.mock.method(github, 'paginate', async () => [current]);
+            const later = '2026-01-01T10:11:00Z';
+            const actor = condition === 'changed actor' ? { login: 'other', id: 987 } : issue.user;
+            const application = { id: 55, event: 'labeled', label: currentLabel, actor, created_at: condition === 'new application' ? later : issue.updated_at };
+            const earlier = condition === 'same-second reapplication' ? [
+                { ...application, id: 53 }, { ...application, id: 54, event: 'unlabeled' },
+            ] : [];
+            if (condition === 'same-second reapplication') {
+                // Prime the normal cache with the older application and the same issue.updated_at.
+                const before = t.mock.method(github, 'request', async () => ({ headers: {}, data: [earlier[0]] }));
+                const { fetchIssuesForRepo } = await import('@propr/core');
+                await fetchIssuesForRepo(github as never, repository.full_name, 'ordinary-poll');
+                before.mock.restore();
+                paginate.mock.resetCalls();
+            }
+            t.mock.method(github, 'request', async (route: string, input?: { page?: number }) => {
+                assert.match(route, /^GET /);
+                if (condition === 'unproven page boundary' && route.endsWith('/timeline')) {
+                    if (input?.page === 1) return { headers: { link: '<https://api.example.test/x?page=3>; rel="last"' }, data: [] };
+                    if (input?.page === 2) return { headers: {}, data: [] };
+                }
+                return route.endsWith('/timeline') ? { headers: {}, data: [...earlier, application, ...markers.map(marker => ({
+                    ...application, id: 56, label: marker, created_at: later,
+                }))] } : { data: current };
+            });
+            if (condition === 'expired') {
+                const later = Date.now() + 31 * 86400_000;
+                t.mock.method(Date, 'now', () => later);
+                await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+            }
+            if (condition === 'duplicate job') t.mock.method(queue, 'getJobs', async () => [{
+                name: 'processGitHubIssue', data: { number: current.number, repoOwner: 'example', repoName: 'widgets' },
+            }]);
+            await recoverSkippedIssues(redis, true);
+            assert.equal(enqueue.mock.callCount(), 0);
+            assert.equal(paginate.mock.callCount(), 0);
+            assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, condition === 'unproven page boundary' ? 1 : 0);
+        });
+    }
+});
 
 test('an unavailable worker does not overwrite a separate ready worker', async () => {
     await redis.flushall();
@@ -333,6 +457,17 @@ test('worker pickup defers when readiness drops during the intent check', async 
     assert.equal(job.moveToDelayed.mock.callCount(), 1);
 });
 
+test("the default agent's runners all down stops intake only when no other agent can run", async () => {
+    const other: AgentConfig = { ...agent, id: 'codex', alias: 'codex', type: 'codex', supportedModels: ['gpt-6'], defaultModel: 'gpt-6' };
+    const config = { agents: [agent, other], defaultAgent: agent, credentialsReady: readyCredentials };
+    // Every runner the default agent lists is offline, another agent's runner is up: intake goes on.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex' }), 'ready');
+    // Nothing can run: intake waits.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
+    // The other agent can run but cannot sign in: intake waits too.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex', credentialsReady: async () => false }), 'agent_credentials_missing');
+});
+
 test('an instance without agents reports runtime first, then missing credentials', async () => {
     const config = { agents: [], credentialsReady: readyCredentials };
     assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
@@ -347,4 +482,205 @@ test('a synthetic default uses its enabled members for runtime and credential ch
         credentialsReady: async (target, model) => target.id === agent.id && model === agent.defaultModel,
     });
     assert.equal(state, 'ready');
+});
+
+test('a default pool with every member down still lets work for another runnable agent in', async () => {
+    const outside: AgentConfig = { ...agent, id: 'codex', alias: 'codex', type: 'codex', supportedModels: ['gpt-6'], defaultModel: 'gpt-6' };
+    const defaultAgent = { ...agent, id: 'synthetic', alias: 'routing', defaultModel: 'balanced' };
+    const config = { agents: [agent, outside], defaultAgent, defaultRoutes: [{ alias: agent.alias, model: agent.defaultModel! }], credentialsReady: readyCredentials };
+    // Every runner of the pool's member is offline; an agent outside the pool is up and signed in.
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex' }), 'ready');
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async () => false }), 'runtime_unavailable');
+    assert.equal(await evaluateWorkerIntakeReadiness({ ...config, runtimeReady: async candidate => candidate?.id === 'codex', credentialsReady: async () => false }), 'agent_credentials_missing');
+});
+
+test('an agent is runnable when any runner it lists is ready, so a revoked or offline first runner does not block intake', async () => {
+    const { anyListedRunnerReady } = await import('../src/workerIntakeReadiness.js');
+    const runner = (id: string) => ({ id, kind: 'remote', settings: {}, enabled: true });
+    const probed: string[] = [];
+    const ready = (up: string[]) => async (id: string) => { probed.push(id); return up.includes(id); };
+
+    // The first runner is offline (revoked, or a laptop asleep): the next one carries the agent.
+    assert.equal(await anyListedRunnerReady([{ runner: runner('laptop') }, { runner: runner('server') }], ready(['server'])), true);
+    assert.deepEqual(probed, ['laptop', 'server']);
+
+    // Stops at the first ready runner; refused runners are not probed.
+    probed.length = 0;
+    assert.equal(await anyListedRunnerReady([
+        { runner: runner('off'), refusal: 'Agent runner "off" is disabled' }, { runner: runner('a') }, { runner: runner('b') },
+    ], ready(['a', 'b'])), true);
+    assert.deepEqual(probed, ['a']);
+
+    // None ready, or all refused: not runnable.
+    assert.equal(await anyListedRunnerReady([{ runner: runner('a') }, { runner: runner('b') }], ready([])), false);
+    assert.equal(await anyListedRunnerReady([{ runner: runner('a'), refusal: 'revoked' }], ready(['a'])), false);
+    assert.equal(await anyListedRunnerReady([], ready(['a'])), false);
+});
+test('exact recovery uses adjacent timeline pages and fails closed at ties or holes', async t => {
+    const cases = [
+        { name: 'application on page two with known older page one', total: 2, applied: 2, outcome: 'queued', calls: [1, 2] },
+        { name: 'same-second label change on page one', total: 2, applied: 2, tie: true, outcome: 'discarded', calls: [1, 2] },
+        { name: 'application on page three with older page two', total: 3, applied: 3, outcome: 'queued', calls: [1, 3, 2] },
+        { name: 'same-second comments extend over page two', total: 3, applied: 3, sameSecond: true, outcome: 'queued', calls: [1, 3, 2] },
+        { name: 'missing preceding page', total: 3, applied: 3, hole: 2, outcome: 'retained', calls: [1, 3, 2] },
+        { name: 'missing newer page', total: 3, applied: 2, hole: 3, outcome: 'retained', calls: [1, 3, 2] },
+        { name: 'gap before the bounded recent window', total: 8, applied: 4, outcome: 'retained', calls: [1, 8, 7, 6, 5, 4] },
+    ];
+    for (const [index, fixture] of cases.entries()) await t.test(fixture.name, async t => {
+        await redis.flushall();
+        await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+        enqueue.mock.resetCalls();
+        const target = { ...issue, id: 7001 + index, number: 171 + index };
+        const { GitHubRateLimitError } = await import('../packages/core/src/auth/githubRateLimit.js');
+        const fail = t.mock.method(github, 'request', async () => { throw new GitHubRateLimitError(Date.now()); });
+        await initializeWebhookHandler({
+            redisClient: redis, issueProcessor: (detected, cid) => processDetectedIssue(detected, cid, redis),
+            commentProcessor: async () => {}, commentDeletedHandler: async () => {}, commentEditedHandler: async () => {},
+        });
+        await processWebhookEvent({ repository, action: 'labeled', label, sender: target.user, issue: target },
+            'issues', 'direct', { directDeliveryId: `fixture-page-boundary-${index}` });
+        assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 1);
+        fail.mock.restore();
+        const paginate = t.mock.method(github, 'paginate', async () => assert.fail('Direct recovery enumerated repository issues'));
+        const pageReads: number[] = [];
+        t.mock.method(github, 'request', async (route: string, args?: { page?: number; issue_number?: number }) => {
+            assert.equal(args?.issue_number, target.number);
+            if (!route.endsWith('/timeline')) return { data: target };
+            const page = args?.page ?? 1;
+            pageReads.push(page);
+            const headers = page === 1 ? { link: `<https://api.example.test/x?page=${fixture.total}>; rel="last"` } : {};
+            const applied = { id: 900, event: 'labeled', label, actor: target.user, created_at: target.updated_at };
+            if (page === fixture.hole) return { headers, data: [] };
+            if (page === fixture.applied) return { headers, data: [applied] };
+            const created_at = page > fixture.applied ? '2026-01-01T10:10:01Z' : (page === 2 && fixture.sameSecond ? target.updated_at : '2026-01-01T10:09:59Z');
+            const comments = Array.from({ length: 100 }, (_, i) => ({ id: page * 100 + i, event: 'commented', created_at }));
+            return { headers, data: fixture.tie && page === 1 ? [...comments.slice(1), { ...applied, event: 'unlabeled', id: 899 }] : comments };
+        });
+        await recoverSkippedIssues(redis, true);
+        await recoverSkippedIssues(redis, true);
+        assert.equal(paginate.mock.callCount(), 0);
+        assert.deepEqual(pageReads, fixture.calls);
+        assert.equal(enqueue.mock.callCount(), fixture.outcome === 'queued' ? 1 : 0);
+        assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, fixture.outcome === 'retained' ? 1 : 0);
+    });
+});
+
+test('direct recovery is capped per pass and lets untouched due work through an inconclusive batch', async t => {
+    await redis.flushall();
+    await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+    enqueue.mock.resetCalls();
+    const { GitHubRateLimitError } = await import('../packages/core/src/auth/githubRateLimit.js');
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const targets = Array.from({ length: 12 }, (_, i) => ({ ...issue, number: 501 + i, id: 900 + i }));
+    const indexed = new Map(targets.map(target => [target.number, target]));
+    const fail = t.mock.method(github, 'request', async () => { throw new GitHubRateLimitError(now); });
+    await initializeWebhookHandler({
+        redisClient: redis, issueProcessor: (detected, cid) => processDetectedIssue(detected, cid, redis),
+        commentProcessor: async () => {}, commentDeletedHandler: async () => {}, commentEditedHandler: async () => {},
+    });
+    for (const target of targets) {
+        await processWebhookEvent({ repository, action: 'labeled', label, sender: target.user, issue: target },
+            'issues', 'direct', { directDeliveryId: `fixture-backlog-${target.number}` });
+        now += 1;
+    }
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, targets.length);
+    fail.mock.restore();
+    const paginate = t.mock.method(github, 'paginate', async () => assert.fail('Direct recovery enumerated repository issues'));
+    const issueReads: number[] = [];
+    t.mock.method(github, 'request', async (route: string, params: { issue_number: number }) => {
+        const target = indexed.get(params.issue_number);
+        assert.ok(target);
+        if (route.endsWith('/timeline')) return { headers: {}, data: target.number <= 505 ? []
+            : [{ id: target.id, created_at: target.updated_at, label, event: 'labeled', actor: target.user }] };
+        assert.equal(route, 'GET /repos/{owner}/{repo}/issues/{issue_number}');
+        issueReads.push(target.number);
+        return { data: target };
+    });
+    await recoverSkippedIssues(redis, true);
+    assert.deepEqual(issueReads, [501, 502, 503, 504, 505]);
+    assert.equal(enqueue.mock.callCount(), 0);
+    await recoverSkippedIssues(redis, true);
+    assert.deepEqual(issueReads.slice(5), [506, 507, 508, 509, 510]);
+    assert.equal(enqueue.mock.callCount(), 5);
+    await recoverSkippedIssues(redis, true);
+    assert.deepEqual(issueReads.slice(10), [511, 512]);
+    assert.equal(enqueue.mock.callCount(), 7);
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 5);
+    assert.equal(paginate.mock.callCount(), 0);
+    now += 60_000;
+    await recoverSkippedIssues(redis, true);
+    assert.deepEqual(issueReads.slice(12), [501, 502, 503, 504, 505]);
+    assert.equal(enqueue.mock.callCount(), 7);
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 5);
+});
+
+test('direct recovery uses normalized live scope without dropping receipts when monitoring is unavailable', async t => {
+    await redis.flushall();
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+    enqueue.mock.resetCalls();
+    const { getRepos, isMonitoredRepository, loadReposFromConfig, monitoredRepositoryFilter } = await import('@propr/core');
+    const { GitHubRateLimitError } = await import('../packages/core/src/auth/githubRateLimit.js');
+    const target = { ...issue, number: 181, id: 7081 };
+    const configuredName = ` ${repository.full_name.toUpperCase()} `;
+    const setScope = async (value: unknown) => {
+        await setPersistedConfig(db, 'repos_to_monitor', value);
+        await loadReposFromConfig();
+    };
+    const useMonitoredScope = () => setScope([{ name: configuredName, enabled: true }]);
+    t.after(() => setScope([{ name: repository.full_name, enabled: true }]));
+    await useMonitoredScope();
+    assert.deepEqual(getRepos(), [configuredName]);
+    assert.equal(isMonitoredRepository(repository.full_name), true);
+    await initializeWebhookHandler({
+        redisClient: redis, repositoryFilter: monitoredRepositoryFilter,
+        issueProcessor: (detected, cid) => processDetectedIssue(detected, cid, redis),
+        commentProcessor: async () => {}, commentDeletedHandler: async () => {}, commentEditedHandler: async () => {},
+    });
+    const fail = t.mock.method(github, 'request', async () => { throw new GitHubRateLimitError(now); });
+    const deliver = (targetIssue = target) => processWebhookEvent({ repository, action: 'labeled', label, sender: targetIssue.user, issue: targetIssue },
+        'issues', 'direct', { directDeliveryId: `fixture-scope-${targetIssue.number}` });
+    await deliver();
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 1);
+    fail.mock.restore();
+    const paginate = t.mock.method(github, 'paginate', async () => assert.fail('Direct recovery enumerated repository issues'));
+    let pauseDuringRead = false;
+    const read = t.mock.method(github, 'request', async (route: string, args: { owner: string; repo: string; issue_number: number }) => {
+        assert.deepEqual([args.owner, args.repo, args.issue_number], ['example', 'widgets', target.number]);
+        if (!route.endsWith('/timeline')) return { data: target };
+        if (pauseDuringRead) await setScope({ unreadable: true });
+        return { headers: {}, data: [{ id: 136, created_at: target.updated_at, label, event: 'labeled', actor: target.user }] };
+    });
+
+    for (const unavailable of [{ unreadable: true }, [{ name: configuredName, enabled: false }]]) {
+        await setScope(unavailable);
+        assert.equal(isMonitoredRepository(repository.full_name), false);
+        await deliver({ ...target, number: target.number + 1, id: target.id + 1 });
+        await recoverSkippedIssues(redis, true);
+        assert.equal(read.mock.callCount(), 0);
+        assert.equal(enqueue.mock.callCount(), 0);
+        assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 1);
+        now += 60_000;
+        await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+    }
+
+    await useMonitoredScope();
+    pauseDuringRead = true;
+    await recoverSkippedIssues(redis, true);
+    assert.equal(read.mock.callCount(), 2);
+    assert.equal(enqueue.mock.callCount(), 0);
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 1);
+
+    now += 60_000;
+    await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+    await useMonitoredScope();
+    pauseDuringRead = false;
+    await recoverSkippedIssues(redis, true);
+    await recoverSkippedIssues(redis, true);
+    assert.equal(read.mock.callCount(), 4);
+    assert.equal(enqueue.mock.callCount(), 1);
+    assert.equal((await readAgentIntakeSkips(redis, 'issue')).length, 0);
+    assert.equal(paginate.mock.callCount(), 0);
 });

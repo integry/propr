@@ -27,7 +27,18 @@ describe('Compute usage in the run summary', () => {
     const chip = screen.getByTestId('compute-usage-chip');
     expect(chip).toHaveTextContent('4m 12s · 18s queued · $0.0042');
     expect(chip.getAttribute('title')).toContain('CPU: not measured');
-    expect(chip.getAttribute('title')).toContain('Compute cost: $0.0042 (from the rate table)');
+    expect(chip).toHaveTextContent('$0.0042 (rate table)');
+    expect(chip.getAttribute('title')).toContain('Compute cost: $0.0042 (rate table).');
+    expect(chip.getAttribute('title')).toContain("not the provider's invoice");
+  });
+
+  it('names a provider price or a runner rate as the source, and the runner', () => {
+    render(<ConsumptionGroup computeUsage={{ ...measured, runtime: 'fly-machines', runner: 'fly-big', costUsd: 0.12, costSource: 'runner_rate' }} />);
+    const chip = screen.getByTestId('compute-usage-chip');
+    expect(chip).toHaveTextContent('$0.12 (runner rate)');
+    expect(chip.getAttribute('title')).toContain('Runner: fly-big');
+    render(<ConsumptionGroup computeUsage={{ ...measured, costUsd: 0.05, costSource: 'provider_price' }} />);
+    expect(screen.getAllByTestId('compute-usage-chip')[1]).toHaveTextContent('$0.05 (provider price)');
   });
 
   it('renders nothing for a run no runtime measured', () => {

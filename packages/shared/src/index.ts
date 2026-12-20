@@ -407,6 +407,7 @@ export {
   AGENT_LOGIN_DESCRIPTORS,
   LOGINABLE_AGENT_TYPES,
   MANAGED_AGENT_CREDENTIALS_PREFIX,
+  OPENCODE_LOGIN_COMPACT_ENV,
   buildAgentLoginCommand,
   getAgentLoginDescriptor,
   getPiLoginProviders,
@@ -660,6 +661,8 @@ export * from './proprRuntimePaths.js';
 // Agents: definition/run contract and the UTC cron evaluator shared by the
 // API, MCP, CLI, UI, worker and scheduler.
 export * from './agentRuntimeCapabilities.js';
+export * from './agentRunners.js';
+export * from './remoteRunners.js';
 export * from './agentExecutionCapabilities.js';
 export * from './automationDefinitions.js';
 export * from './automationTemplates.js';
@@ -684,6 +687,8 @@ export * from './commands.js';
 export * from './plugins.js';
 export * from './pluginInstallations.js';
 export * from './pluginSdk.js';
+export * from './pluginRunnerProviders.js';
+export * from './runnerStatus.js';
 export * from './pluginDeliveries.js';
 export * from './pluginContract.js';
 
@@ -734,6 +739,13 @@ export {
   parseAutoResolveMergeConflictsMaxAttempts,
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
+
+// The agent run Docker renderer and the `propr runner` protocol, shared by core and the CLI.
+export * from './agentRunDocker.js';
+export * from './tarArchive.js';
+export * from './computeUsageParsers.js';
+export * from './runnerProtocol.js';
+export * from './runnerTransport.js';
 export * from './proprChannel.js';
 
 export type { GitHubTokenScope, RecordedGitHubTokenScope } from './gitHubTokenScope.js';

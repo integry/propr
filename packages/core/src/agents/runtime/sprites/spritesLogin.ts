@@ -3,7 +3,7 @@ import logger from '../../../utils/logger.js';
 import {
     assertRemoteLoginPath, parseRemoteFileReply, REMOTE_FILE_READ_SCRIPT, REMOTE_LOGIN_COLUMNS, REMOTE_LOGIN_HOME, REMOTE_LOGIN_ROWS,
     REMOTE_FILE_WRITE_SCRIPT, REMOTE_LOGIN_SLOT_WAIT_MS, remoteLoginEnvironment, remoteLoginFiles, sizeOpenCodeLoginPty,
-    RemoteLoginCapacityError, type RemoteLoginProcess, type RemoteLoginRequest,
+    RemoteLoginCapacityError, RemoteLoginCleanupError, type RemoteLoginProcess, type RemoteLoginRequest,
 } from '../remoteLogin.js';
 import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesProvisioning.js';
 
@@ -11,7 +11,7 @@ import { SpritePoolCapacityError, type Slot, type SpritePool } from './spritesPr
 const SPRITE_LOGIN_PATH = `${REMOTE_LOGIN_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin`;
 const SU_EXEC = '/usr/local/bin/su-exec';
 
-type LoginPool = Pick<SpritePool, 'acquire' | 'discard'>;
+type LoginPool = Pick<SpritePool, 'acquire' | 'discard'> & Partial<Pick<SpritePool, 'recheckLoginRemoval'>>;
 
 /**
  * Runs the provider login CLI with a TTY on the dedicated temporary Sprite.
@@ -40,13 +40,16 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
     let closed: Promise<void> | undefined;
     const close = () => closed ??= pool.discard(sprite).catch(error => {
         logger.warn({ sprite: sprite.name, err: error }, 'Could not delete the Sprite used for an agent login');
+        throw new RemoteLoginCleanupError(() => pool.recheckLoginRemoval?.(sprite) ?? pool.discard(sprite));
     });
     try {
+        request.signal.throwIfAborted();
         if (directories.length > 0) {
             await sprite.execFile('sudo', ['-n', SU_EXEC, 'node', 'mkdir', '-p', '-m', '700', ...directories], { cwd: REMOTE_LOGIN_HOME, timeout: 30_000 });
         }
         // Written by the agent user, so the command owns its copies; the Sprite is deleted with them.
         for (const file of files) {
+            request.signal.throwIfAborted();
             if (slot.version === 2) {
                 // Keep credentials and inputs larger than the 8 KiB argument limit off the command line.
                 const script = 'umask 077; mkdir -p "$(dirname "$1")" && cat > "$1" && chmod "$2" "$1"';
@@ -58,6 +61,7 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
             await sprite.execFile('sudo', ['-n', SU_EXEC, 'node', '/bin/sh', '-c', REMOTE_FILE_WRITE_SCRIPT, 'sh',
                 file.path, file.content.toString('base64'), file.mode], { cwd: REMOTE_LOGIN_HOME, timeout: 30_000 });
         }
+        request.signal.throwIfAborted();
         const environment = remoteLoginEnvironment(request, SPRITE_LOGIN_PATH);
         // The exec size parameters alone can leave the child PTY at zero columns.
         const args = request.agentType === 'opencode' ? sizeOpenCodeLoginPty(request.command) : request.command;

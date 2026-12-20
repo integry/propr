@@ -2,8 +2,8 @@
   "manifestVersion": 1,
   "id": "webhooks",
   "name": "Outbound webhooks",
-  "description": "Sends ProPR events (pull requests opened, reviews scored, Ultrafix runs ended, pull requests merged or closed, task progress, epic queue blocked or completed) as signed JSON to any HTTPS endpoint. The generic integration for services without a plugin of their own.",
-  "version": "1.0.0",
+  "description": "Sends ProPR events (pull requests opened, reviews scored, Ultrafix runs ended, pull requests merged or closed, task progress, epic queue blocked or completed, runners connected, disconnected, at their limit or failing to provision) as signed JSON to any HTTPS endpoint. The generic integration for services without a plugin of their own.",
+  "version": "1.1.0",
   "category": "other",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/webhooks",
   "icon": "icon.svg",
@@ -60,10 +60,14 @@
             "task.failed",
             "task.cancelled",
             "epic_queue.blocked",
-            "epic_queue.completed"
+            "epic_queue.completed",
+            "runner.connected",
+            "runner.disconnected",
+            "runner.at_limit",
+            "runner.provision_failed"
           ]
         },
-        "maxItems": 12,
+        "maxItems": 16,
         "default": [
           "pull_request.opened",
           "pull_request.review_scored",
@@ -76,7 +80,10 @@
           "task.failed",
           "task.cancelled",
           "epic_queue.blocked",
-          "epic_queue.completed"
+          "epic_queue.completed",
+          "runner.disconnected",
+          "runner.at_limit",
+          "runner.provision_failed"
         ],
         "label": "Target 1 events",
         "help": "The events sent to target 1. Unselected events are not sent."
@@ -88,7 +95,7 @@
         },
         "maxItems": 256,
         "label": "Target 1 repositories",
-        "help": "Only events of these repositories (owner/repo) are sent to target 1. Leave empty for every repository the plugin is enabled for."
+        "help": "Only events of these repositories (owner/repo) are sent to target 1. Leave empty for every repository the plugin is enabled for. Runner events concern the whole instance and are sent whatever this list holds."
       },
       "target2Url": {
         "type": "string",
@@ -113,10 +120,14 @@
             "task.failed",
             "task.cancelled",
             "epic_queue.blocked",
-            "epic_queue.completed"
+            "epic_queue.completed",
+            "runner.connected",
+            "runner.disconnected",
+            "runner.at_limit",
+            "runner.provision_failed"
           ]
         },
-        "maxItems": 12,
+        "maxItems": 16,
         "default": [
           "pull_request.opened",
           "pull_request.review_scored",
@@ -129,7 +140,10 @@
           "task.failed",
           "task.cancelled",
           "epic_queue.blocked",
-          "epic_queue.completed"
+          "epic_queue.completed",
+          "runner.disconnected",
+          "runner.at_limit",
+          "runner.provision_failed"
         ],
         "label": "Target 2 events",
         "help": "The events sent to target 2. Unselected events are not sent."
@@ -141,7 +155,7 @@
         },
         "maxItems": 256,
         "label": "Target 2 repositories",
-        "help": "Only events of these repositories (owner/repo) are sent to target 2. Leave empty for every repository the plugin is enabled for."
+        "help": "Only events of these repositories (owner/repo) are sent to target 2. Leave empty for every repository the plugin is enabled for. Runner events concern the whole instance and are sent whatever this list holds."
       },
       "target3Url": {
         "type": "string",
@@ -166,10 +180,14 @@
             "task.failed",
             "task.cancelled",
             "epic_queue.blocked",
-            "epic_queue.completed"
+            "epic_queue.completed",
+            "runner.connected",
+            "runner.disconnected",
+            "runner.at_limit",
+            "runner.provision_failed"
           ]
         },
-        "maxItems": 12,
+        "maxItems": 16,
         "default": [
           "pull_request.opened",
           "pull_request.review_scored",
@@ -182,7 +200,10 @@
           "task.failed",
           "task.cancelled",
           "epic_queue.blocked",
-          "epic_queue.completed"
+          "epic_queue.completed",
+          "runner.disconnected",
+          "runner.at_limit",
+          "runner.provision_failed"
         ],
         "label": "Target 3 events",
         "help": "The events sent to target 3. Unselected events are not sent."
@@ -194,7 +215,7 @@
         },
         "maxItems": 256,
         "label": "Target 3 repositories",
-        "help": "Only events of these repositories (owner/repo) are sent to target 3. Leave empty for every repository the plugin is enabled for."
+        "help": "Only events of these repositories (owner/repo) are sent to target 3. Leave empty for every repository the plugin is enabled for. Runner events concern the whole instance and are sent whatever this list holds."
       }
     },
     "required": [
@@ -254,6 +275,22 @@
       },
       {
         "on": "epic_queue.completed",
+        "handler": "deliver"
+      },
+      {
+        "on": "runner.connected",
+        "handler": "deliver"
+      },
+      {
+        "on": "runner.disconnected",
+        "handler": "deliver"
+      },
+      {
+        "on": "runner.at_limit",
+        "handler": "deliver"
+      },
+      {
+        "on": "runner.provision_failed",
         "handler": "deliver"
       }
     ]
