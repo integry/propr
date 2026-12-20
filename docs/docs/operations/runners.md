@@ -138,8 +138,11 @@ placement event (`agent.runner`) names the runner and, when the run spilled,
 the runner it waited on and for how long ("spilled from `gpu-box` after 1m 30s").
 
 Select a run in the task timeline and open **Run details** to inspect what that
-run recorded: its runner, placement, container name, agent CLI version, image
-digest, setup and connection events, and measured usage. Setup durations are
-only shown when both ends of a step were recorded on the same runner and
-container. The disclosure omits missing measurements and does not infer a
-provider machine ID or teardown outcome from the timeline text.
+run recorded: its runner, placement, container name, setup and connection
+events, and measured usage. **Observed runner** is used when the history does
+not identify a configured runner for that attempt. The **Configured agent
+CLI** and **Configured agent image digest** reflect the recorded agent settings
+or defaults, not necessarily what the runner executed. Setup durations are only
+shown when both ends of a step were recorded on the same runner and container.
+The disclosure omits missing measurements and does not infer a provider machine
+ID or teardown outcome from the timeline text.

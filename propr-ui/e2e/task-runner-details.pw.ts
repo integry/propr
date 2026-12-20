@@ -24,7 +24,19 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
     await route.fulfill({ json: {
       history: [
         { state: 'PENDING', timestamp: at(0) },
-        { state: 'PROCESSING', timestamp: at(1), metadata: { event: 'agent.runner', agentRunner: { runner: alias, run: name } } },
+        ...(old || width === 1440 ? [
+          { state: 'PROCESSING', timestamp: at(1), metadata: { event: 'agent.runner', agentRunner: { runner: alias, run: name } } },
+        ] : []),
+        ...(!old && width === 390 ? [{
+          state: 'PROCESSING', timestamp: at(1), metadata: {
+            event: 'agent.runner.startup', remoteRunner: { runner: alias, run: name, status: 'completed', step: 'machine', detail: 'do-not-display-provider-machine' },
+          },
+        }] : []),
+        ...(!old ? [{
+          state: 'PROCESSING', timestamp: at(1), metadata: {
+            event: 'agent.runtime', agentRuntime: { agentAlias: 'codex', agentType: 'codex', cliVersion: '1.2.3', image: 'configured-registry.example/image@sha256:' + 'a'.repeat(64) },
+          },
+        }] : []),
         step(2, 'started'), step(5, old ? 'failed' : 'completed'),
         ...(running ? [step(6, 'started', 'clone')] : []),
         ...(old || running ? [] : [step(6, 'started', 'clone'), step(9, 'completed', 'clone'), {
@@ -48,7 +60,16 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
   await toggle.press('Enter');
   await expect(disclosure.getByText('current-container-only')).toBeVisible();
   await expect(toggle).toBeFocused();
-  await expect(disclosure.getByText('latest-runner', { exact: true })).toBeVisible();
+  await expect(disclosure.getByText('Configured agent CLI', { exact: true })).toBeVisible();
+  await expect(disclosure.getByText('Configured agent image digest', { exact: true })).toBeVisible();
+  if (width === 320) {
+    await expect(disclosure.getByText('Observed runner', { exact: true })).toBeVisible();
+    await expect(disclosure.getByText('internal-machine-ref', { exact: true })).toBeVisible();
+    await expect(disclosure.getByText('latest-runner', { exact: true })).toHaveCount(0);
+  } else {
+    await expect(disclosure.getByText('latest-runner', { exact: true })).toBeVisible();
+    await expect(disclosure.getByText('internal-machine-ref', { exact: true })).toHaveCount(0);
+  }
   await expect(disclosure.getByRole('list', { name: 'Runner setup' })).toContainText('Clone repository');
   if (width === 390) {
     await expect(disclosure.getByRole('list', { name: 'Runner setup' }).getByText('Started', { exact: true })).toBeVisible();
@@ -57,7 +78,7 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
     await expect(disclosure.getByRole('list', { name: 'Runner connection' })).toContainText('1s');
     await expect(disclosure.getByText('Provisioning time')).toBeVisible();
   }
-  await expect(disclosure).not.toContainText(/internal-machine-ref|do-not-display-diagnostic-secret/);
+  await expect(disclosure).not.toContainText(/do-not-display-diagnostic-secret|do-not-display-provider-machine|configured-registry/);
   expect(await disclosure.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
   if (process.env.PROPR_RUN_DETAIL_PREVIEWS) await disclosure.screenshot({ path: `${process.env.PROPR_RUN_DETAIL_PREVIEWS}/selected-run-details-${width}.png`, animations: 'disabled' });
 

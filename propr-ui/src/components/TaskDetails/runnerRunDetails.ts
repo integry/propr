@@ -25,6 +25,8 @@ export interface RunnerAttemptDetails {
 type PhaseStart = { row: RunnerMoment; time: number | undefined };
 interface AttemptBuilder extends RunnerAttemptDetails { waiting: Map<string, PhaseStart> }
 
+const isRemoteEvent = (event: unknown) =>
+  event === 'agent.runner.startup' || event === 'agent.runner.connection' || event === 'agent.runner.emulation';
 const hasKey = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
 const fact = (label: string, value: string, code = false): RunnerFact => ({ label, value, code });
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -76,7 +78,7 @@ function addConnection(attempt: AttemptBuilder, remote: Remote, at?: string) {
 
 function recordAttempt(attempts: Map<string, AttemptBuilder>, item: HistoryItem) {
   const { event, remoteRunner } = item.metadata ?? {};
-  if (!remoteRunner || (event !== 'agent.runner.startup' && event !== 'agent.runner.connection' && event !== 'agent.runner.emulation')) return;
+  if (!remoteRunner || !isRemoteEvent(event)) return;
   const name = identifier(remoteRunner.run);
   const lookup = name ?? '';
   const attempt: AttemptBuilder = attempts.get(lookup) ?? { name, setup: [], connection: [], waiting: new Map() };
@@ -113,17 +115,16 @@ function runtimeFacts(history: HistoryItem[]): RunnerFact[] {
   const image = typeof runtime.image === 'string' ? /(?:^|@)(sha256:[a-f0-9]{64})$/i.exec(runtime.image)?.[1] : undefined;
   const agent = identifier(runtime.agentAlias);
   return [
-    ...(cli ? [fact('Agent CLI', agent ? `${agent} · ${cli}` : cli, true)] : []),
-    ...(image ? [fact('Agent image digest', image, true)] : []),
+    ...(cli ? [fact('Configured agent CLI', agent ? `${agent} · ${cli}` : cli, true)] : []),
+    ...(image ? [fact('Configured agent image digest', image, true)] : []),
   ];
 }
 
-function placementFacts(placement?: AgentRunnerPlacement, runner?: string): RunnerFact[] {
+function placementFacts(placement?: AgentRunnerPlacement): RunnerFact[] {
   const spill = identifier(placement?.spilled?.from);
   const spillMs = placement?.spilled?.afterMs;
   const skipped = Array.isArray(placement?.skipped) ? [...new Set(placement.skipped.flatMap(entry => identifier(entry?.runner) ?? []))] : [];
   return [
-    ...(runner ? [fact('Runner', runner, true)] : []),
     ...(spill ? [fact('Spill from', number(spillMs) ? `${spill} after ${formatSpillDelay(spillMs)}` : spill)] : []),
     ...(skipped.length ? [fact('Skipped runners', skipped.join(', '))] : []),
   ];
@@ -142,16 +143,45 @@ function observedRunnerRuntime(usage?: ComputeUsage): string | undefined {
   return kind && isBetaAgentRuntime(kind) ? runtimeLabel(kind) : undefined;
 }
 
+function providerRunner(history: HistoryItem[], run?: string): string | undefined {
+  if (!run) return undefined;
+  const parents = new Set<string>();
+  for (const { metadata } of history) {
+    const remote = metadata?.remoteRunner;
+    if (metadata?.event !== 'agent.runner.startup' || remote?.step !== 'machine' || remote.run !== run) continue;
+    if (remote.status !== 'started' && remote.status !== 'completed' && remote.status !== 'failed') continue;
+    const parent = identifier(remote.runner);
+    if (parent) parents.add(parent);
+  }
+  // The provider emits 'machine' under the configured parent ID, whereas
+  // later connection/setup records use the enrolled machine runner ID.
+  return parents.size === 1 ? parents.values().next().value : undefined;
+}
+
+function recordedRunner(history: HistoryItem[], usage?: ComputeUsage) {
+  const placed = latest(history, item => item.metadata?.event === 'agent.runner' && identifier(item.metadata.agentRunner?.runner) !== undefined);
+  const remote = latest(history, item => isRemoteEvent(item.metadata?.event) && identifier(item.metadata?.remoteRunner?.runner) !== undefined);
+  const remoteName = identifier(remote?.metadata?.remoteRunner?.run);
+  const placementName = identifier(placed?.metadata?.agentRunner?.run);
+  const laterAttempt = placed && remote && placementName && remoteName && placementName !== remoteName
+    && history.lastIndexOf(remote) > history.lastIndexOf(placed);
+  const placement = laterAttempt ? undefined : placed?.metadata?.agentRunner;
+  const configured = identifier(placement?.runner) ?? providerRunner(history, remoteName);
+  const observed = identifier(remote?.metadata?.remoteRunner?.runner) ?? (usage?.runner !== usage?.runtime ? identifier(usage?.runner) : undefined);
+  const runner = configured ? fact('Runner', configured, true) : observed ? fact('Observed runner', observed, true) : undefined;
+  return { placement, placementName, runner };
+}
+
 /** Project only recorded evidence from the selected task-run history. */
 export function runnerRunDetails(history: HistoryItem[]) {
   const usage = pickComputeUsage(history);
-  const placement = latest(history, item => item.metadata?.event === 'agent.runner' && identifier(item.metadata.agentRunner?.runner) !== undefined)?.metadata?.agentRunner;
-  const remote = latest(history, item => /^agent\.runner\.(startup|connection|emulation)$/.test(item.metadata?.event ?? '') && identifier(item.metadata?.remoteRunner?.runner) !== undefined);
-  const runner = identifier(placement?.runner) ?? identifier(usage?.runner) ?? identifier(remote?.metadata?.remoteRunner?.runner);
-  const attempts = runAttempts(history, identifier(placement?.run));
+  const { placement, placementName, runner } = recordedRunner(history, usage);
+  const attempts = runAttempts(history, placementName);
   const runtime = observedRunnerRuntime(usage);
-  if (!placement && !attempts.length && !remote && !runtime && (!usage?.runner || usage.runner === usage.runtime)) return null;
-  const facts = [...placementFacts(placement, runner), ...runtimeFacts(history)];
-  if (!runner && runtime) facts.unshift(fact('Execution runtime', runtime));
+  if (!runner && !attempts.length && !runtime) return null;
+  const facts = [
+    ...(runner ? [runner] : runtime ? [fact('Execution runtime', runtime)] : []),
+    ...placementFacts(placement), ...runtimeFacts(history),
+  ];
   return { facts, usage: usageFacts(usage), attempts };
 }

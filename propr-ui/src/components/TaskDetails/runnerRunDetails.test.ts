@@ -20,8 +20,8 @@ describe('selected runner details', () => {
         cpuSeconds: null, peakMemoryBytes: 1024, avgMemoryBytes: null, costUsd: 0.123, costSource: 'provider_price' } }),
     ])!;
     expect(detail.facts).toEqual(expect.arrayContaining([
-      { label: 'Runner', value: 'gpu', code: true }, { label: 'Agent image digest', value: digest, code: true },
-      { label: 'Agent CLI', value: 'codex · 1.2.3', code: true }, { label: 'Spill from', value: 'local after 1s', code: false },
+      { label: 'Runner', value: 'gpu', code: true }, { label: 'Configured agent image digest', value: digest, code: true },
+      { label: 'Configured agent CLI', value: 'codex · 1.2.3', code: true }, { label: 'Spill from', value: 'local after 1s', code: false },
     ]));
     expect(detail.usage.map(fact => [fact.label, fact.value])).toEqual([
       ['Run wall time', '6s'], ['Queue time', '0s'], ['Provisioning time', '3s'], ['Peak memory', '1.0 KiB'], ['Estimated compute cost', '$0.12 (provider price)'],
@@ -42,6 +42,36 @@ describe('selected runner details', () => {
     expect(two.setup).toMatchObject([{ status: 'Completed' }]);
     expect(two.setup[0].durationMs).toBeUndefined();
     expect(unnamed.setup.map(row => [row.status, row.durationMs])).toEqual([['Started', undefined], ['Failed', undefined]]);
+  });
+
+  it('uses the same-attempt configured provider runner when explicit placement and usage are absent', () => {
+    const detail = runnerRunDetails([
+      step(1, 'started', 'old', 'fly-previous', 'machine'),
+      step(2, 'started', 'current', 'fly-staging', 'machine'),
+      entry(3, { event: 'agent.runner.startup', remoteRunner: {
+        step: 'machine', status: 'completed', run: 'current', runner: 'fly-staging', detail: 'opaque-provider-machine-only',
+      } }),
+      step(4, 'started', 'current', 'pm-current'),
+    ])!;
+    expect(detail.facts).toEqual([{ label: 'Runner', value: 'fly-staging', code: true }]);
+    expect(JSON.stringify(detail)).not.toMatch(/opaque-provider-machine-only|pm-current|fly-previous/);
+  });
+
+  it('labels observations without borrowing identity from another named attempt', () => {
+    const detail = runnerRunDetails([
+      entry(0, { event: 'agent.runner', agentRunner: { runner: 'fly-previous', run: 'old', spilled: { from: 'old-runner', afterMs: 1000 } } }),
+      step(1, 'completed', 'old', 'fly-previous', 'machine'),
+      step(2, 'started', 'current', 'pm-current'),
+    ])!;
+    expect(detail.facts).toEqual([{ label: 'Observed runner', value: 'pm-current', code: true }]);
+  });
+
+  it('does not resolve a provider identity from ambiguous or unnamed attempt metadata', () => {
+    const detail = runnerRunDetails([
+      step(1, 'started', 'current', 'fly-first', 'machine'), step(2, 'started', 'current', 'fly-other', 'machine'),
+      step(3, 'completed', undefined, 'fly-unnamed', 'machine'), step(4, 'started', 'current', 'pm-current'),
+    ])!;
+    expect(detail.facts).toEqual([{ label: 'Observed runner', value: 'pm-current', code: true }]);
   });
 
   it('derives outages only from valid recorded times and does not treat emulation as a host snapshot', () => {
