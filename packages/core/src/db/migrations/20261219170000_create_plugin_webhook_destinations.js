@@ -16,5 +16,10 @@ export async function up(knex) {
 }
 
 export async function down(knex) {
+  // The migration transaction keeps this check and drop together. Do not lose
+  // customer configuration or leave its write-only credentials inaccessible.
+  if (await knex('plugin_webhook_destinations').first('destination_id')) {
+    throw new Error('Cannot roll back while named webhook destinations are configured. Preserve the current database and use the supported snapshot rollback procedure.');
+  }
   await knex.schema.dropTable('plugin_webhook_destinations');
 }

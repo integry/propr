@@ -273,12 +273,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
         const observe = declared.type === 'token' && deps.observeCredential ? (generation: string) => { binding = { connection, generation }; } : undefined;
         const secret = deps.connectionSecret ? await deps.connectionSecret(pluginId, connection)
           : await defaultConnectionSecret({ database: deps.database, environment, allowDisabled, observe }, pluginId, connection, installation);
-        if (!secret) {
-          // Removing an endpoint also removes its secret. Treat that as a
-          // skipped delivery, not a bad secret for a destination still active.
-          await authorizeOutbound?.();
-          throw new PluginSdkError('connection_unavailable', `Connection ${connection} is not set`);
-        }
+        if (!secret) throw new PluginSdkError('connection_unavailable', `Connection ${connection} is not set`);
         // A secret URL is redacted whole and by its path and query, which carry its credential.
         // Basic credentials are redacted whole and by their secret part (the API token) too.
         credentials.push(...(credentialUse === 'url' ? secretUrlCredentials(secret) : credentialUse === 'basic' ? basicCredentials(secret) : [secret]));
@@ -289,6 +284,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
       outboundHosts: destination ? [pluginHttpsUrlHost(destination.url) ?? ''] : outboundHosts,
       credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
       authorize: authorizeOutbound ?? (credential ? authorize.request : undefined),
+      recheckAuthorizationOnPreparationFailure: Boolean(authorizeOutbound),
       onDecision: ({ host, allowed, reason }) => {
         if (authorizeOutbound && reason === 'not_found') { write('debug', `Skipped webhook endpoint at ${host} because it no longer selects the event`); return; }
         write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) });
