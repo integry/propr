@@ -3,6 +3,7 @@ import React, { useMemo } from 'react';
 import type { RunRevealHistory } from './RunTimeline';
 import TaskStatusTable from './TaskStatusTable';
 import RunTimeline from './RunTimeline';
+import { RunnerRunDetails } from './RunnerRunDetails';
 import ExecutionRail from './ExecutionRail';
 import LiveFileChips from './LiveFileChips';
 import ReviewScoreHistory from './ReviewScoreHistory';
@@ -162,15 +163,18 @@ const LeftPaneBody: React.FC<LeftPaneBodyProps> = ({
   const outcome = pr ? pullRequestOutcome(pr.prNumber, prHistory, runs) : null;
   const reviewScores = pr && { prNumber: pr.prNumber, history: prHistory };
   const runNotes = (
-    <RunNotes
-      history={history}
-      taskInfo={taskInfo}
-      currentStatus={currentStatus}
-      prInfo={prInfo}
-      consumedReviewCommentIds={consumedReviewCommentIds}
-      // On the timeline the scores are a milestone on its trunk instead, after every run.
-      pullRequest={timeline ? null : reviewScores}
-    />
+    <>
+      <RunnerRunDetails key={taskId} history={history} />
+      <RunNotes
+        history={history}
+        taskInfo={taskInfo}
+        currentStatus={currentStatus}
+        prInfo={prInfo}
+        consumedReviewCommentIds={consumedReviewCommentIds}
+        // On the timeline the scores are a milestone on its trunk instead, after every run.
+        pullRequest={timeline ? null : reviewScores}
+      />
+    </>
   );
   // An earlier run's files are named as that run's, so they never read as the live run's.
   const inspectedRun = timeline && runs[runs.length - 1].task.id !== taskId

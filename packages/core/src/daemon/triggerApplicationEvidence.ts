@@ -25,6 +25,8 @@ export interface TriggerEvidence {
     appliedLabel?: string;
     /** ID of the latest still-applied timeline event; absent if unknown. */
     activeApplicationId?: string;
+    /** null: a same-second label transition makes the webhook occurrence ambiguous. */
+    appliedAt?: string | null;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     orderingUnverified?: boolean;
@@ -70,9 +72,12 @@ export function hasStaleTriggerLabels(labels: string[], trigger: string, trigger
 }
 
 interface TimelineScan {
+    checkApplicationTime: boolean;
     actor: TriggerActor | null;
     appliedLabel?: string;
     activeApplicationId?: string;
+    appliedAt?: string | null;
+    application?: { page: number; index: number; name: string };
     laterTriggerChanges: Set<string>;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
@@ -90,9 +95,35 @@ function recordTrigger(scan: TimelineScan, name: string, event: TimelineEvent): 
     }
 }
 
+/** A direct webhook cannot distinguish multiple changes to the same label in one second.
+ * Cross adjacent pages only inside the existing recent scan window (plus page 1
+ * when adjacent). An empty page, unknown timestamp or gap cannot prove uniqueness. */
+async function uniqueApplicationTime(
+    application: NonNullable<TimelineScan['application']>, firstRecentPage: number,
+    readPage: (page: number) => Promise<TimelineEvent[]>,
+): Promise<string | null | undefined> {
+    const { page: appliedPage, index, name } = application;
+    const at = (await readPage(appliedPage))[index].created_at;
+    const second = Math.floor(Date.parse(at ?? '') / 1000);
+    if (!Number.isFinite(second)) return undefined;
+    for (let page = appliedPage; page >= 1; page--) {
+        if (page > 1 && page < firstRecentPage) return undefined;
+        const events = await readPage(page);
+        if (!events.length) return undefined;
+        for (let i = (page === appliedPage ? index : events.length) - 1; i >= 0; i--) {
+            const event = events[i];
+            const earlierSecond = Math.floor(Date.parse(event.created_at ?? '') / 1000);
+            if (!Number.isFinite(earlierSecond) || earlierSecond > second) return undefined;
+            if (earlierSecond < second) return at;
+            if ((event.event === 'labeled' || event.event === 'unlabeled') && event.label?.name.toLowerCase() === name) return null;
+        }
+    }
+    return at;
+}
+
 // Walks one page backwards. Returns true once the application and the latest
 // event of every currently applied marker are known.
-function scanTimelineEvents(events: TimelineEvent[], targetLabels: string[], staleMarkers: string[], scan: TimelineScan): boolean {
+function scanTimelineEvents({ events, page }: { events: TimelineEvent[]; page: number }, targetLabels: string[], staleMarkers: string[], scan: TimelineScan): boolean {
     for (let i = events.length - 1; i >= 0; i--) {
         const ev = events[i];
         if ((ev.event !== 'labeled' && ev.event !== 'unlabeled') || !ev.label?.name) continue;
@@ -112,6 +143,7 @@ function scanTimelineEvents(events: TimelineEvent[], targetLabels: string[], sta
             scan.staleMarkedAt ??= ev.created_at;
         } else if (targetLabels.includes(name)) {
             recordTrigger(scan, name, ev);
+            if (scan.checkApplicationTime && scan.activeApplicationId) scan.application = { page, index: i, name };
             // An unidentifiable recent application still supersedes an older
             // application of this trigger. Keep the legacy actor lookup
             // separate from the durable permission to admit this event.
@@ -127,7 +159,7 @@ function evidenceFromScan(scan: TimelineScan, orderingUnverified: boolean): Trig
     return {
         actor: scan.actor,
         ...(scan.appliedLabel ? { appliedLabel: scan.appliedLabel } : {}),
-        ...(scan.activeApplicationId && !orderingUnverified ? { activeApplicationId: scan.activeApplicationId } : {}),
+        ...(scan.activeApplicationId && !orderingUnverified ? { activeApplicationId: scan.activeApplicationId, ...(scan.appliedAt !== undefined ? { appliedAt: scan.appliedAt } : {}) } : {}),
         staleSinceApplied: scan.staleSinceApplied,
         ...(scan.staleMarkedAt ? { staleMarkedAt: scan.staleMarkedAt } : {}),
         ...(scan.actor && orderingUnverified ? { orderingUnverified: true } : {}),
@@ -166,11 +198,13 @@ export async function readTriggerApplicationEvidence(opts: {
     staleMarkers: string[];
     /** Stale markers the current issue has applied; each must be visibly ordered before the application. */
     appliedMarkers?: string[];
+    checkApplicationTime?: boolean;
 }): Promise<TriggerEvidence> {
     const { octokit, owner, repo, issueNumber } = opts;
     const targetLabels = opts.targetLabels.map(l => l.toLowerCase());
     const staleMarkers = opts.staleMarkers.map(l => l.toLowerCase());
     const scan: TimelineScan = {
+        checkApplicationTime: opts.checkApplicationTime === true,
         actor: null,
         laterTriggerChanges: new Set(),
         staleSinceApplied: false,
@@ -180,31 +214,41 @@ export async function readTriggerApplicationEvidence(opts: {
     const firstPage = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}/timeline', {
         owner, repo, issue_number: issueNumber, per_page: LABEL_APPLIER_TIMELINE_PAGE_SIZE, page: 1
     });
-    const lastPage = lastPageFromLinkHeader(firstPage.headers.link) ?? 1;
-    if (lastPage === 1) {
-        scanTimelineEvents(firstPage.data as TimelineEvent[], targetLabels, staleMarkers, scan);
-        return evidenceFromScan(scan, false);
-    }
-
-    const firstRecentPage = Math.max(2, lastPage - labelApplierTimelineMaxPages() + 1);
-    for (let page = lastPage; page >= firstRecentPage; page--) {
+    const linkedLastPage = lastPageFromLinkHeader(firstPage.headers.link);
+    const lastPage = linkedLastPage ?? 1;
+    const pageBudget = labelApplierTimelineMaxPages();
+    const firstRecentPage = Math.max(2, lastPage - (opts.checkApplicationTime ? Math.min(pageBudget, LABEL_APPLIER_TIMELINE_MAX_PAGES_DEFAULT) : pageBudget) + 1);
+    const pages = new Map<number, TimelineEvent[]>([[1, firstPage.data as TimelineEvent[]]]);
+    const readPage = async (page: number): Promise<TimelineEvent[]> => {
+        const cached = pages.get(page);
+        if (cached) return cached;
         const response = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}/timeline', {
-            owner, repo, issue_number: issueNumber, per_page: LABEL_APPLIER_TIMELINE_PAGE_SIZE, page
+            owner, repo, issue_number: issueNumber, per_page: LABEL_APPLIER_TIMELINE_PAGE_SIZE, page,
         });
-        if (scanTimelineEvents(response.data as TimelineEvent[], targetLabels, staleMarkers, scan)) return evidenceFromScan(scan, false);
+        const events = response.data as TimelineEvent[];
+        if (opts.checkApplicationTime) pages.set(page, events);
+        return events;
+    };
+    let missingTimelinePage = linkedLastPage === null && !!firstPage.headers.link?.includes('rel="next"');
+    const finish = async (orderingUnverified: boolean): Promise<TriggerEvidence> => {
+        if (scan.application && !orderingUnverified && !missingTimelinePage) {
+            scan.appliedAt = await uniqueApplicationTime(scan.application, firstRecentPage, readPage);
+        }
+        return evidenceFromScan(scan, orderingUnverified);
+    };
+    for (let page = lastPage; page >= firstRecentPage; page--) {
+        const events = await readPage(page);
+        if (!events.length) missingTimelinePage = true;
+        if (scanTimelineEvents({ events, page }, targetLabels, staleMarkers, scan)) return finish(false);
     }
-    // The recent-page window starts at page 2, but page 1 is already in hand —
-    // search it too so a label event near the start of a short multi-page
-    // timeline (e.g. 2–5 pages) is still found. When pages between 1 and the
-    // window were skipped, a stale marker may lie in that gap, so an
-    // application found on page 1 cannot establish ordering after it, and a
-    // marker event found on page 1 may have been superseded inside the gap.
+    // Page 1 is already in hand. A missing middle page prevents using an
+    // application found there to establish current intent or marker ordering.
     const gap = firstRecentPage > 2;
     const foundInWindow = scan.actor !== null;
     const pendingBeforeGap = scan.pendingMarkers.size;
-    scanTimelineEvents(firstPage.data as TimelineEvent[], targetLabels, staleMarkers, scan);
+    scanTimelineEvents({ events: await readPage(1), page: 1 }, targetLabels, staleMarkers, scan);
     if (gap && pendingBeforeGap > 0) scan.appliedMarkerUnseen = true;
-    return evidenceFromScan(scan, gap && !foundInWindow);
+    return finish(gap && !foundInWindow);
 }
 
 type IssueRef = { owner: string; repo: string; issueNumber: number };

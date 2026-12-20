@@ -421,7 +421,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         routingUrl: process.env.PROPR_ROUTING_URL,
     });
     if (EVENT_INTAKE_MODE !== 'polling') {
-        producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
+        producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS, includeDirect: EVENT_INTAKE_MODE === 'direct_webhook' }));
     }
     producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
 

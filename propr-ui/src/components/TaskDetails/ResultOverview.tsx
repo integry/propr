@@ -1,5 +1,7 @@
 import React from 'react';
 import { RunStateLabel } from './TaskHeader';
+import { isTerminalRunStatus } from './useFollowupHandoff';
+import CopySummaryMarkdown from './CopySummaryMarkdown';
 
 interface ResultOverviewProps {
   extractedSummary?: string | null;
@@ -22,6 +24,9 @@ const ResultOverview: React.FC<ResultOverviewProps> = ({ extractedSummary, rende
       {extractedSummary && (
         <div data-testid="task-summary" className="prose prose-sm mt-2 max-w-[90ch] break-words text-slate-700">
           {renderMarkdown(extractedSummary)}
+          {!state.isActive && isTerminalRunStatus(state.status) && !!extractedSummary.trim() && (
+            <CopySummaryMarkdown key={String(run?.number ?? 0) + ':' + extractedSummary} markdown={extractedSummary} />
+          )}
         </div>
       )}
       {warning}

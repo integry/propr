@@ -54,6 +54,12 @@ export interface AgentStatusResponse {
     accountProvider?: string;
     /** Internal, non-enumerable provenance, never copy or expose credentials or paths. */
     accountScope?: string;
+    /** Internal receipt for a fresh measurement committed by this operator probe. */
+    operatorRefreshVerified?: true;
+    /** Quota was withheld because the probe's active login could not be tied to this account. */
+    identityUnverified?: true;
+    /** Internal: Claude preflight rotated the selected input before measurement. */
+    credentialProbeAdvanced?: true;
     accountState?: AgentTankAccountState;
     usage: Record<string, unknown>;
     metadata?: Record<string, unknown>;

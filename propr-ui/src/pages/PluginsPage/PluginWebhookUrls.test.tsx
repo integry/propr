@@ -58,6 +58,10 @@ describe('Plugin webhook URLs', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   it('shows the URL of each webhook in the Connect step, with its verification scheme, Copy and the rejected count', async () => {
+    // Hold the 2 s "Copied" reset so a slow runner cannot revert the label before it is asserted.
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, ms?: number, ...args: unknown[]) =>
+      (ms === 2000 ? realSetTimeout(() => undefined, 0) : realSetTimeout(handler, ms, ...args))) as typeof setTimeout);
     await open();
     const events = await screen.findByRole('textbox', { name: 'URL of webhook events' });
     expect(getPluginWebhooks).toHaveBeenCalledWith('example-pack');
@@ -80,6 +84,7 @@ describe('Plugin webhook URLs', () => {
     expect(writeText).toHaveBeenCalledWith(`https://propr.example.com/api/plugins/${OLD_KEY}/hooks/slack`);
     await act(async () => { settle(); });
     expect(within(region()).getByText('Copied')).toBeInTheDocument();
+    expect(within(region()).getByRole('status')).toHaveTextContent('Webhook URL copied.');
   });
 
   it.each(['denied', 'unavailable'])('selects the URL for manual copy when the clipboard is %s', async mode => {

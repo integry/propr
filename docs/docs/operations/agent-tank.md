@@ -68,7 +68,9 @@ Enable it with:
 propr tank bundled
 ```
 
-Bundled mode reports the providers it can see. A provider Agent Tank does not support is left out, and so is an agent whose credential directory does not exist **on the Docker host** — the host daemon is what resolves the mount, so a directory that is simply not visible inside the ProPR backend container still counts. An enabled agent whose credential directory is only temporarily unreadable is not measured by that probe, but it keeps its last measurement on display, marked stale with the reason; its row goes away only when the agent is disabled, deleted or replaced by another account of the same provider.
+Bundled usage tracking needs to verify the same subscription login the probe uses. If a custom Docker mount is visible only to the daemon, or the probe's login file is unreadable, the row shows **Account unverified** and withholds previous numbers. Coding runs and sign-in still work independently. For a containerized ProPR backend, use the standard same-path bind mounts or a ProPR-managed login to make the actual store visible to both the backend and the probe. An unrelated task API key cannot verify a subscription login. Bundled Docker refreshes also verify the exact login input inside the probe before using its private copy. If the Docker host's bind changed behind the backend's mount, a refresh withholds the earlier reading instead of attributing the new login's quota to it.
+
+A confirmed account switch clears previous numbers and history from the account's views. A failed quota probe can keep a marked stale reading for the same verified login, but does not advance its measurement time. An external Agent Tank daemon manages its own logins; ProPR can ask it to refresh, but a cached response is not a confirmation that this request completed.
 
 #### Bundled Mode Without Docker (Sprites, Fly Machines)
 

@@ -96,8 +96,9 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 const credentialRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-tank-test-'));
 process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
 const { db } = await import('../packages/core/src/db/connection.js');
-const { up } = await import('./helpers/accountUsageSnapshots.js');
+const { persistedUsageAgents, up } = await import('./helpers/accountUsageSnapshots.js');
 await up(db);
+await (await import('../packages/core/src/db/migrations/20251217000000_add_system_configs.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
@@ -111,12 +112,13 @@ fs.mkdirSync(secondaryClaudeHome);
 let configuredAgents: AgentConfig[] = [];
 let registryInitialized = false;
 
+const loadUsageAgents = await persistedUsageAgents(db, () => configuredAgents);
 const realConfigPaths = await import('../packages/core/src/config/agentConfigPaths.js');
 
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: '' }),
-        loadAgents: async (): Promise<AgentConfig[]> => configuredAgents,
+        loadAgents: loadUsageAgents,
         // The real, pure resolvers: the usage/health launch must bind the same
         // host store as login and task execution.
         resolveConfigPath: realConfigPaths.resolveConfigPath,
@@ -174,6 +176,13 @@ const SAMPLE_OUTPUT = JSON.stringify({
 
 beforeEach(async () => {
     await db('account_usage_snapshots').del();
+    for (const [dir, login] of [[claudeHome, 'primary'], [secondaryClaudeHome, 'secondary']]) {
+        fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-' + login } }));
+    }
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), '{"fixture":"codex"}');
+    fs.mkdirSync(path.join(claudeHome, 'antigravity-cli'), { recursive: true });
+    fs.writeFileSync(path.join(claudeHome, 'antigravity-cli', 'antigravity-oauth-token'), 'fixture-anti-gravity');
+
     resetClaudeOAuthRefreshState();
     dockerRuns = [];
     dockerStdin = [];
@@ -272,6 +281,7 @@ test('mixed bundled usage probes Grok independently and keeps both quota windows
     setCredentialRecoveryIssueStore(null);
     t.after(() => setCredentialRecoveryIssueStore(undefined));
     const grokHome = fs.mkdtempSync(path.join(credentialRoot, 'grok-'));
+    fs.writeFileSync(path.join(grokHome, 'auth.json'), '{"fixture":"grok"}');
     const grok = agent({ alias: 'grok-work', type: 'grok', configPath: grokHome });
     configuredAgents = [agent({ alias: 'codex-work', type: 'codex', configPath: codexHome }), grok];
     const lastUpdated = new Date().toISOString();
@@ -415,7 +425,10 @@ test('mixed OpenCode usage keeps all three cycles scoped to each mounted data st
     const hostData = path.join(credentialRoot, 'host-data');
     const managedRoot = path.join(credentialRoot, 'managed-accounts');
     const managedData = path.join(managedRoot, 'work/.local/share/opencode');
-    for (const dir of [hostData, managedData]) fs.mkdirSync(dir, { recursive: true });
+    for (const dir of [hostData, managedData]) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'auth.json'), '{"fixture":"opencode"}');
+    }
     const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
     const previousData = process.env.HOST_OPENCODE_DATA_DIR;
     process.env.PROPR_MANAGED_CREDENTIALS_DIR = managedRoot;
@@ -1141,7 +1154,7 @@ for (const provider of ['claude', 'codex', 'antigravity'] as const) {
             t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
             const key = provider === 'antigravity' ? 'agy' : provider;
             const alias = `${provider}-primary`;
-            configuredAgents = [agent({ type: provider, alias })];
+            configuredAgents = [agent({ type: provider, alias, configPath: provider === 'codex' ? codexHome : claudeHome })];
             const output = (percent: number) => JSON.stringify({
                 [key]: { name: key, usage: { session: { percent } }, lastUpdated: new Date().toISOString() },
             });
@@ -1312,19 +1325,104 @@ test('two Claude accounts never spend or clear each other’s Retry-After', asyn
     assert.equal(dockerRuns.length, 6);
 });
 
-test('a direct 429 also defers a same-account ledger read until the operator retries', async () => {
+test('a previous legacy Claude cooldown cannot impersonate the current credential-scoped ledger', async () => {
     const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
     const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
-    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
-    configuredAgents = [one];
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'old-fixture-token' } });
     dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42)];
     await probeBundledUsageAccount(one);
-    const blocked = await readAccountUsageForAlias('one', { force: true });
-    assert.equal(blocked?.failure, 'rate_limit');
-    assert.ok((blocked?.retryAt ?? 0) > Date.now() + 500_000);
-    assert.equal(dockerRuns.length, 1);
-    assert.equal((await readAccountUsageForAlias('one', { force: true, operator: true }))?.state, 'fresh');
+    configuredAgents = [{ ...one, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'current-fixture-token' } }];
+    const resumed = await readAccountUsageForAlias('one', { force: true });
+    assert.equal(resumed?.state, 'fresh');
+    assert.equal(resumed?.sample?.windows[0].used_percent, 42);
     assert.equal(dockerRuns.length, 2);
+    assert.equal(dockerRuns[1].some(arg => arg.includes('current-fixture-token')), false);
+    assert.equal(dockerStdin[0], undefined);
+    assert.match(dockerStdin[1] ?? '', /"kind":"configured"/);
+    assert.equal(dockerStdin[1]?.includes('current-fixture-token'), false);
+});
+
+test('the production Docker probe reports a fixed identity mismatch without any quota or proof metadata', async () => {
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const alias = 'work-codex';
+    configuredAgents = [agent({ alias, type: 'codex', configPath: codexHome })];
+    dockerResult = { ...dockerResult, exitCode: 78, stdout: '', stderr: 'PROPR_AGENT_TANK_IDENTITY_UNVERIFIED' };
+    const reading = await readAccountUsageForAlias(alias, { force: true });
+    assert.equal(reading?.identityUnverified, true);
+    assert.equal(reading?.sample, undefined);
+    assert.equal(dockerRuns.length, 1);
+    assert.ok(dockerRuns[0].includes('--interactive'));
+    assert.match(dockerStdin[0] ?? '', /"kind":"file","digest":"[0-9a-f]{64}"/);
+    assert.equal(dockerRuns[0].some(arg => /[0-9a-f]{64}/.test(arg)), false);
+});
+
+test('a real same-login access-token refresh re-proves once and completes the original operator quota request', async t => {
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { tokenRequests } = expireClaudeCredentials(t, () => new Response(JSON.stringify({
+        access_token: 'fixture-rotated-access', refresh_token: 'refresh-1', expires_in: 3600,
+    }), { status: 200 }));
+    const current = agent({ alias: 'oauth-file', configPath: claudeHome });
+    configuredAgents = [current];
+    dockerResult = quotaOutput(18);
+    const fresh = await readAccountUsageForAlias(current.alias, { force: true, operator: true });
+    assert.equal(fresh?.operatorRefreshVerified, true);
+    assert.equal(fresh?.sample?.windows[0].used_percent, 18);
+    assert.equal(tokenRequests(), 1);
+    assert.equal(dockerRuns.length, 1, 'only the newly pinned file can reach the quota probe');
+});
+
+test('provider rotation of both Claude tokens completes Refresh without splitting the chart', async t => {
+    const { readAccountUsageForAlias, readAccountUsageForDisplay } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { readAgentTankUsageHistory } = await import('../packages/core/src/services/agentTankHistoryService.js');
+    const alias = 'rotating-claude', current = agent({ alias, configPath: claudeHome });
+    configuredAgents = [current];
+    fs.writeFileSync(path.join(claudeHome, '.credentials.json'), JSON.stringify({
+        claudeAiOauth: { accessToken: 'fixture-A', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const history = async () => (await readAgentTankUsageHistory({
+        since: Date.now() - 3_600_000, until: Date.now() + 1000, agents: [alias],
+    })).agents[0]?.series[0]?.points.map(point => point.percent);
+    const waitHistory = async (expected: number[]) => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+            if (JSON.stringify(await history()) === JSON.stringify(expected)) return;
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.deepEqual(await history(), expected);
+    };
+    dockerResult = quotaOutput(39);
+    const previous = await readAccountUsageForAlias(alias, { force: true, operator: true });
+    assert.equal(previous?.sample?.windows[0].used_percent, 39);
+    await waitHistory([39]);
+    const { tokenRequests } = expireClaudeCredentials(t, () => Response.json({
+        access_token: 'fixture-B', refresh_token: 'refresh-2', expires_in: 3600,
+    }));
+    dockerResult = quotaOutput(18);
+    const visible = await readAccountUsageForDisplay({ mode: 'bundled', enabled: true, url: '' }, true);
+    assert.equal(visible?.[alias].operatorRefreshVerified, true);
+    assert.equal(visible?.[alias].windows?.[0].used_percent, 18);
+    await waitHistory([39, 18]);
+    assert.equal(tokenRequests(), 1);
+    assert.equal(dockerRuns.length, 2, 'one measurement per click, not per refresh token');
+    assert.equal((await readAccountUsageForAlias(alias, { refresh: false }))?.account.scope, previous?.account.scope);
+
+    const persisted = await db('system_configs').whereLike('key', '%:claude-renewal').first('key', 'value');
+    assert.ok(persisted);
+    await db('system_configs').where({ key: persisted.key }).update({
+        value: JSON.stringify({ ...JSON.parse(persisted.value), canonical: 'not-a-fingerprint' }),
+    });
+    const isolated = await readAccountUsageForAlias(alias, { refresh: false });
+    assert.notEqual(isolated?.account.scope, previous?.account.scope);
+    assert.equal(isolated?.sample, undefined);
+    await db('system_configs').where({ key: persisted.key }).update({ value: persisted.value });
+
+    // Replacing a login outside the trusted refresh must not carry the old chart.
+    fs.writeFileSync(path.join(claudeHome, '.credentials.json'), JSON.stringify({
+        claudeAiOauth: { accessToken: 'fixture-C', refreshToken: 'unrelated', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const changed = await readAccountUsageForAlias(alias, { refresh: false });
+    assert.notEqual(changed?.account.scope, previous?.account.scope);
+    assert.equal(changed?.sample, undefined);
+    assert.equal(await history(), undefined);
 });
 
 test('scoped Claude status preserves a safe failure reason, last measurement and provider deadline', async () => {

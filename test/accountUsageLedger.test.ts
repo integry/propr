@@ -175,3 +175,75 @@ test('failure classification migration preserves existing samples and round-trip
   assert.equal(await db.schema.hasColumn('account_usage_snapshots', 'failure_kind'), false);
   assert.equal((await ledger.read(account)).sample?.windows[0].used_percent, 17);
 });
+
+test('only the operator’s own fresh fenced probe carries a refresh receipt', async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  await up(db);
+  t.after(() => db.destroy());
+  const now = Date.now();
+  const ledger = new AccountUsageLedger(db, () => now);
+  const started = gate(), release = gate();
+  const background = ledger.refresh(account, async () => {
+    started.open();
+    await release.wait;
+    return sample(now - 1000, 41);
+  });
+  await started.wait;
+  const ownerRead = gate();
+  let extraProbes = 0;
+  const onQuery = ({ sql }: { sql: string }) => {
+    if (sql.startsWith('select * from `account_usage_snapshots`')) ownerRead.open();
+  };
+  db.on('query', onQuery);
+  const joined = ledger.refresh(account, async () => {
+    extraProbes++;
+    return sample(now, 60);
+  }, { operator: true, force: true });
+  await ownerRead.wait;
+  db.removeListener('query', onQuery);
+  release.open();
+  assert.equal((await background).operatorRefreshVerified, undefined);
+  const unrelated = await joined;
+  assert.equal(extraProbes, 0);
+  assert.equal(unrelated.sample?.windows[0].used_percent, 41);
+  assert.equal(unrelated.operatorRefreshVerified, undefined);
+
+  const observed = await ledger.refresh(account, async () => sample(now, 24), { operator: true, force: true });
+  assert.equal(observed.operatorRefreshVerified, true);
+  assert.equal(observed.sample?.windows[0].used_percent, 24);
+  assert.equal((await ledger.read(account)).operatorRefreshVerified, undefined);
+
+  const stale = await ledger.refresh(sibling, async () => sample(now - 60 * 60_000, 99), { operator: true, force: true });
+  assert.equal(stale.state, 'stale');
+  assert.equal(stale.operatorRefreshVerified, undefined);
+});
+
+test('a Docker identity mismatch stays withheld through retries and clears only on a valid committed sample', async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  await up(db);
+  t.after(() => db.destroy());
+  let now = Date.now();
+  const ledger = new AccountUsageLedger(db, () => now);
+  const retry = { force: true, operator: true };
+  await ledger.refresh(account, async () => sample(now, 83), retry);
+  now++;
+  assert.equal((await ledger.refresh(account, async () => 'identity_unverified', retry)).identityUnverified, true);
+  assert.equal((await ledger.read(account)).sample, undefined);
+  for (const failed of [
+    async () => undefined,
+    async () => ({ failure: 'timeout' as const }),
+    async () => 'discarded' as const,
+    async () => ({ ...sample(now, 99), windows: [] }),
+    async () => { throw new Error('fixture interrupted'); },
+  ]) {
+    now += 60_000;
+    const retained = await ledger.refresh(account, failed, retry);
+    assert.equal(retained.identityUnverified, true);
+    assert.equal(retained.sample, undefined);
+  }
+  now += 60_000;
+  const recovered = await ledger.refresh(account, async () => sample(now, 7), retry);
+  assert.equal(recovered.identityUnverified, undefined);
+  assert.equal(recovered.state, 'fresh');
+  assert.equal(recovered.sample?.windows[0].used_percent, 7);
+});

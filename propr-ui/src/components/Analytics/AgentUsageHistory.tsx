@@ -19,6 +19,7 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { getAgentTankHistory, type AgentTankHistoryResponse } from '../../api/revertApi';
+import { useAgentUsageAccountRevision } from '../../hooks/useAgentUsageAccountRevision';
 import { useLiveResource } from '../../hooks/useLiveResource';
 import { getProviderDisplayName } from '../agentTankMetrics';
 import { PeriodButton, SectionHeading } from '../Dashboard/sectionPrimitives';
@@ -59,6 +60,7 @@ type SettledRead = Extract<ReadState, { status: 'hidden' | 'ready' }>;
  * so the chart and its latest values move forward instead of freezing at mount.
  */
 function useUsageHistoryRead(range: UsageRange): ReadState {
+  const revision = useAgentUsageAccountRevision();
   const { data, error, loading } = useLiveResource<SettledRead>({
     read: async signal => {
       const until = Date.now();
@@ -71,7 +73,7 @@ function useUsageHistoryRead(range: UsageRange): ReadState {
         throw failure;
       }
     },
-    scopeKey: range,
+    scopeKey: `${range}:${revision}`,
     interest: { usage: true },
   });
   // A failed refresh keeps the last good answer on screen.

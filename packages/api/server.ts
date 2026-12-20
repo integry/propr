@@ -751,7 +751,7 @@ function setupWebhookRoute(): void {
         webhookSecret: process.env.GH_WEBHOOK_SECRET,
         redis: redisClient,
         processor: async (payload, event, cid, deliveryId) => {
-          await processWebhookEvent(payload, event as WebhookEventType, cid, deliveryId);
+          await processWebhookEvent(payload, event as WebhookEventType, cid, { directDeliveryId: deliveryId });
         },
         correlationId,
         mergedPRTaskCanceller: {

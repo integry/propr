@@ -563,7 +563,7 @@ export type {
 
 export {
     getRepos,
-    isMonitoredRepository, monitoredRepositoryFilter, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
+    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,
@@ -584,13 +584,14 @@ export {
     loadAllConfigs,
     reloadConfigs
 } from './daemon/configLoader.js';
-export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
+export { processDetectedIssue, fetchIssuesForRepo, fetchDeferredDirectIssue } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
 export { DotCheckoutStore, type DotCheckoutPin } from './agents/dot/DotCheckoutStore.js';
 export { DotCheckoutTreePolicyError, makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
 export { DOT_CHECKOUT_TEXT_LIMITS, listDotCheckoutTextFiles, readDotCheckoutTextFile } from './agents/dot/dotCheckoutText.js';
+export { DOT_IMPLEMENTATION_START_ACK_MS } from './agents/dot/dotLeaseTiming.js';
 export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
@@ -992,7 +993,8 @@ export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
     agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
-    type AgentIntakeBlocker, type AgentIntakeReadiness,
+    readDueDeferredIssueLabels, settleDeferredIssueLabel,
+    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip,
 } from './intake/agentIntakeReadiness.js';
 
 export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
@@ -1009,3 +1011,7 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
+
+export { noteUsageCredentialChange, usageAccountConfigurationChanged } from './services/accountUsageCredentialIdentity.js';
+export { changedUsageResults, withheldUsageRow } from './services/accountUsageReadGuard.js';
+export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';

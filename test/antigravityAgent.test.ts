@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.js';
-import { antigravityModelIdsMatch, toAntigravityCliModelId } from '../packages/core/src/agents/impl/antigravityModelIds.js';
+import { antigravityCliModelArgs, antigravityModelIdsMatch, toAntigravityCliModelId } from '../packages/core/src/agents/impl/antigravityModelIds.js';
+import { resolveAntigravityModelIdentity } from '../packages/core/src/agents/impl/utils/antigravityModelIdentity.js';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
@@ -226,6 +227,65 @@ describe('toAntigravityCliModelId', () => {
         assert.ok(!antigravityModelIdsMatch('gemini-4-carbon-high', 'Gemini 4 Argon (High)'));
         assert.equal(toAntigravityCliModelId('antigravity-gemini-4-carbon', 'xhigh'), 'gemini-4-carbon-high');
         assert.equal(toAntigravityCliModelId('antigravity-gemini-4-carbon', 'auto'), 'gemini-4-carbon-medium');
+    });
+
+    test('passes the selected Gemini Helium effort to the CLI and matches the reported variant', () => {
+        assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-helium', 'high'), ['--model', 'gemini-helium', '--effort', 'high']);
+        assert.deepEqual(antigravityCliModelArgs('antigravity:antigravity-gemini-helium'), ['--model', 'gemini-helium', '--effort', 'high']);
+        for (const effort of ['low', 'medium', 'high', 'xhigh'] as const) {
+            assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-helium', effort), ['--model', 'gemini-helium', '--effort', effort]);
+            const expected = `gemini-helium-${effort}`;
+            assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', effort), expected);
+            assert.equal(toAntigravityCliModelId(`antigravity:antigravity-gemini-helium`, effort), expected);
+            assert.ok(antigravityModelIdsMatch(expected, expected));
+        }
+        // Antigravity documents effort-qualified IDs and labels.
+        assert.ok(antigravityModelIdsMatch('antigravity-gemini-helium', 'gemini-helium'));
+        assert.ok(antigravityModelIdsMatch('gemini-helium-high', 'Gemini Helium (High)'));
+        assert.ok(!antigravityModelIdsMatch('antigravity-gemini-helium', 'Gemini 4 Hydrogen (High)'));
+        assert.ok(antigravityModelIdsMatch('gemini-helium-xhigh', 'Gemini Helium (XHigh)'));
+        assert.ok(!antigravityModelIdsMatch('gemini-helium-xhigh', 'Gemini Helium (High)'));
+        assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', 'max'), 'gemini-helium-xhigh');
+        assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', 'auto'), 'gemini-helium-high');
+    });
+
+    test('identifies Gemini element models by the 1.6.1 account names with or without the "4"', () => {
+        // The 1.6.1 binary names them "Gemini 4 Neon (High)"; the signed-in model list says "Gemini Neon (High)".
+        const cases = [
+            ['gemini-4-hydrogen-xhigh', 'Hydrogen', 'XHigh'],
+            ['gemini-4-neon-high', 'Neon', 'High'],
+            ['gemini-4-carbon-medium', 'Carbon', 'Medium'],
+            ['gemini-helium-low', 'Helium', 'Low'],
+        ] as const;
+        for (const [cliId, element, level] of cases) {
+            for (const reported of [`Gemini 4 ${element} (${level})`, `Gemini ${element} (${level})`]) {
+                assert.ok(antigravityModelIdsMatch(cliId, reported), `${cliId} should match ${reported}`);
+                assert.ok(antigravityModelIdsMatch(`antigravity-${cliId.replace(/-[a-z]+$/, '')}`, reported), `catalog ID should match ${reported}`);
+            }
+            // The effort still has to agree.
+            assert.ok(!antigravityModelIdsMatch(cliId, `Gemini ${element} (${level === 'Low' ? 'High' : 'Low'})`));
+        }
+        assert.ok(!antigravityModelIdsMatch('gemini-4-neon-high', 'Gemini Hydrogen (High)'));
+        assert.ok(!antigravityModelIdsMatch('gemini-helium-high', 'Gemini Carbon (High)'));
+        // Flash models keep their version number and gain no alternate spelling.
+        assert.ok(!antigravityModelIdsMatch('antigravity-gemini-3.6-flash', 'Gemini Flash (Medium)'));
+    });
+
+    test('does not credit a Hydrogen run for an unversioned Argon report', () => {
+        const hydrogen = 'antigravity-gemini-4-hydrogen';
+        const savedArgon = 'antigravity-gemini-4-argon';
+        for (const effort of ['Low', 'Medium', 'High']) {
+            const reported = `Gemini Argon (${effort})`;
+            for (const cliModel of ['gemini-4-hydrogen', `gemini-4-hydrogen-${effort.toLowerCase()}`]) {
+                const result = resolveAntigravityModelIdentity(reported, hydrogen, true, cliModel);
+                assert.match(result.error ?? '', /but .* was requested/);
+                assert.equal(result.modelUsed, reported);
+            }
+        }
+        // A saved Argon selection still routes to Hydrogen, which the provider must actually report.
+        const cliModel = toAntigravityCliModelId(savedArgon, 'high');
+        assert.equal(cliModel, 'gemini-4-hydrogen-high');
+        assert.deepEqual(resolveAntigravityModelIdentity('Gemini Hydrogen (High)', savedArgon, true, cliModel), { modelUsed: hydrogen });
     });
 
     test('selects the closest supported effort going down for GPT-OSS', () => {

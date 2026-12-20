@@ -7,7 +7,7 @@ project context.
 > **Scope:** This file documents ProPR-specific integration behavior — how
 > ProPR installs, configures, and invokes the Vibe CLI. It is **not**
 > authoritative upstream documentation. Settings and config paths below were
-> observed against `mistral-vibe==3.2.4` (the version pinned in
+> observed against `mistral-vibe==3.2.7` (the version pinned in
 > `Dockerfile.agent`) and may differ in other releases. Always verify against
 > your installed version with `vibe --help`.
 
@@ -21,7 +21,7 @@ project context.
 Install from PyPI with uv:
 
 ```bash
-uv tool install --python 3.12 mistral-vibe==3.2.4
+uv tool install --python 3.12 mistral-vibe==3.2.7
 ```
 
 ## Get started
@@ -69,7 +69,7 @@ export MISTRAL_API_KEY=your-api-key-here
 
 ## Models
 
-ProPR still requests Mistral Medium 3.5 by default. Vibe 3.2.4 uses it only if the account catalog includes it. Otherwise Vibe warns and falls back to Mistral Large 4.
+ProPR still requests Mistral Medium 3.5 by default. Vibe 3.2.7 uses it only if the account catalog includes it. Otherwise Vibe warns and falls back to Mistral Large 4.
 ProPR supplies presets for Mistral-hosted GLM 5.4 and GLM 5.3.
 
 | Model ID | Name | Context Window |
@@ -154,7 +154,7 @@ docker run -e PROPR_AGENT_TYPE=vibe -v ~/.vibe:/home/node/.vibe propr/agent:late
 
 ## Research and runtime verification (2026-12-16)
 
-- ProPR pins [Mistral Vibe 3.2.4](https://pypi.org/project/mistral-vibe/3.2.4/). The image installs `tomli-w` explicitly so the extension entrypoint can edit the runtime configuration.
+- ProPR pins [Mistral Vibe 3.2.7](https://pypi.org/project/mistral-vibe/3.2.7/). The image installs `tomli-w` explicitly so the extension entrypoint can edit the runtime configuration.
 - Mistral lists [GLM 5.4](https://docs.mistral.ai/models/zai-glm-5-4) and [GLM 5.3](https://docs.mistral.ai/models/zai-glm-5-3) as generally available with 1M context. It [deprecated GLM 5.2](https://docs.mistral.ai/models/zai-glm-5-2) on September 29, 2026 and recommends GLM 5.3 as its replacement. ProPR follows that recommendation for saved selections and historical labels.
 - ProPR supplies the selected GLM preset through Vibe's nested `VIBE_MODELS__<model-id>` environment setting and selects it with `VIBE_ACTIVE_MODEL`. Vibe merges it with the existing configuration. Execution and read-only analysis use the same mechanism; host configuration is not modified.
 - Task execution consumes Vibe's JSON Lines stream. Analysis uses its JSON history array.

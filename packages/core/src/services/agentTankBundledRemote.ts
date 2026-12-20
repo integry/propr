@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import type { AgentConfig } from '../agents/types.js';
 import { isIdleShutdownPending } from '../idle/idleShutdownListener.js';
 import logger from '../utils/logger.js';
+import { quotaRefreshPin } from './accountUsageClaudeRenewal.js';
 import { ensureFreshClaudeCredentials, type ClaudeOAuthRefreshStatus } from './agentTankClaudeOAuthRefresh.js';
 import { noteClaudeProbeRefresh, stageClaudeProbeLogin, type ClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
 import type { MeasurementProblem } from './agentTankBundledSnapshot.js';
@@ -109,6 +110,8 @@ export function resetRemoteBundledProbes(): void {
 async function refreshClaudeInStore(source: BundledRemoteSource): Promise<boolean> {
     const status = await ensureFreshClaudeCredentials(source.hostPath);
     await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
+    // The exact-account caller rebinds and retries before starting a remote probe.
+    if (status === 'refreshed' && quotaRefreshPin(source.hostPath)) return false;
     if (PROBEABLE_CLAUDE_STATUSES.has(status)) return true;
     logger.debug({ agentAlias: source.entry.alias, status },
         'Skipping Claude in the remote Agent Tank probe: credentials are not known to be usable');

@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { DotAgentQueue, loadMonitoredReposRaw, readDotWorkerConfig } from '@propr/core';
+import { DotAgentQueue, DOT_IMPLEMENTATION_START_ACK_MS, loadMonitoredReposRaw, readDotWorkerConfig } from '@propr/core';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import {
@@ -53,7 +53,7 @@ const result = z.object({
 }).strict();
 const leaseFields = { repository, id: z.string().min(1).max(255), lease: z.string().regex(/^[a-f0-9]{64}$/) };
 type Worker = ReturnType<typeof readDotWorkerConfig>[number];
-type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'> & Partial<Pick<DotAgentQueue, 'claimFrom' | 'supportsScheduledReviews' | 'supportsPreviewImages'>>;
+type Queue = Pick<DotAgentQueue, 'claim' | 'heartbeat' | 'progress' | 'complete'> & Partial<Pick<DotAgentQueue, 'claimFrom' | 'supportsScheduledReviews' | 'supportsPreviewImages' | 'supportsImplementationStartAck'>>;
 type AuthorizedWork<T> = (queue: Queue, eligible: readonly string[]) => Promise<T>;
 type Observation<T> = { kind: 'claim' | 'heartbeat'; accepted: (result: T) => boolean };
 type WorkerAccess = <T>(repo: string | undefined, action: AuthorizedWork<T>, observe?: Observation<T>) => Promise<T>;
@@ -100,13 +100,15 @@ export function buildDotWorkerServer(
 class WorkerRepositoryDenied extends Error {}
 
 async function workerCapabilities(queue: Queue) {
-  const [scheduledReviews, previewImages] = await Promise.all([
+  const [scheduledReviews, previewImages, startAck] = await Promise.all([
     queue.supportsScheduledReviews?.().catch(() => false),
     queue.supportsPreviewImages?.().catch(() => false),
+    queue.supportsImplementationStartAck?.().catch(() => false),
   ]);
-  if (!scheduledReviews && !previewImages) return {};
+  if (!scheduledReviews && !previewImages && !startAck) return {};
   return { capabilities: {
     ...(scheduledReviews && { reviewOnlyClaim: true, reviewClaimWindowMs: DOT_REVIEW_CLAIM_WINDOW_MS }),
+    ...(startAck && { implementationStartAck: true, implementationStartAckMs: DOT_IMPLEMENTATION_START_ACK_MS }),
     ...(previewImages && { previewImage: true, previewPngMaxBytes: DOT_PREVIEW_PNG_MAX_BYTES }),
   } };
 }
@@ -127,7 +129,7 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
   }, () => invoke(undefined, async queue => ({
     ...await workerCapabilities(queue),
-    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. For execute only, if an assignment marks previewImageAllowed and completion advertises previewImage, a successful text patch may include one optional non-sensitive screenshot as previewImage.pngBase64. Never put media in the patch or summary. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication. ' + DOT_REVIEW_STRATEGY_HELP + ' ' + EXECUTE_VALIDATION,
+    instructions: 'Only act when the operator explicitly starts this worker. For start propr loop, prefer a verified host-saved MCP watch for the confirmed instance and repository; find and reuse one existing watch instead of duplicating it. A supported personal Dot watch uses a 30-minute cadence; never assume host support. Verify and report what was saved and whether it has run. Start with read-only connectivity checks. Scheduled review claims require operator authorization, advertised capabilities.reviewOnlyClaim and a verified capabilities.reviewClaimWindowMs longer than cadence plus margin (at least 10 minutes for a 30-minute cadence). check propr and check propr tasks run once on the already configured repository without changing the watch. Use reviewsOnly:true with the exact repository and both capability flags false only when the server confirms review-only selection before claiming. Otherwise check connectivity only and say the queue was not checked. Do not broaden repository scope. Otherwise offer a bounded foreground check and say what is active. Status separates saved watch, actual connectivity, active foreground, and ProPR Last checked for work (successful OAuth claim only, including empty); never claim to check status. Stop pauses or cancels the confirmed saved watch and stops new foreground claims; an authorized in-flight assignment may finish only while executing with its live lease. For the baseline foreground loop, call claim_dot_work with {"includePlanning": false, "includeMergeConflicts": false}. Omitted OAuth flags default to true; set a flag to true only after verifying that workflow’s exact inputs, any needed checkout or snapshot, and its result. These flags do not exclude execute. Omit repository only for a loop authorized across the grant; supply it for a repository-specific loop. Claim at most one assignment and only with a free execution slot. If implementationStartAck is advertised and the claim schema supports ackImplementationStart, set it for implementation-capable loops. For startRequired:true, when actually starting send inspecting progress with the exact repository, id and lease before its short lease expires; then heartbeat immediately. Do not acknowledge mere receipt or start more work than you can execute. A missed acknowledgment returns the assignment to the queue within its existing task deadline. Use its exact repository, id and lease for bounded progress, heartbeat, checkout and completion. Prefer your already-authorized direct checkout only when you can verify the exact assigned baseSha. If it is unavailable, use list_dot_checkout_files and read_dot_checkout_file for an execute assignment’s pinned UTF-8 checkout, with its repository, id, lease and baseSha. These reads do not test or modify a workspace. Read only the assigned context and stop on lost authorization or lease. To invalidate authorization, revoke this worker in ProPR Connected apps. For execute only, if an assignment marks previewImageAllowed and completion advertises previewImage, a successful text patch may include one optional non-sensitive screenshot as previewImage.pngBase64. Never put media in the patch or summary. Never push, merge, open a pull request, deploy, or copy secrets. ProPR owns all Git publication. ' + DOT_REVIEW_STRATEGY_HELP + ' ' + EXECUTE_VALIDATION,
   })));
   server.registerTool('claim_dot_work', {
     description: oauth
@@ -136,28 +138,30 @@ function workerTools(holder: string, oauth: boolean, access: WorkerAccess) {
     inputSchema: z.object({
       repository: oauth ? repository.optional() : repository, includePlanning: z.boolean().optional(), includeMergeConflicts: z.boolean().optional(),
       reviewsOnly: z.boolean().optional().describe('Select only assignments created by the exact-head PR reviewer, before leasing work.'),
+      ackImplementationStart: z.boolean().optional()
+        .describe('Opt in only if you report inspecting progress when actually starting an implementation marked startRequired.'),
       includeImplementationValidation: z.boolean().optional().describe('Negotiate a claim-bound validation record for pinned execute patches only. Does not select additional work.'),
       includeReviewStrategy: z.boolean().optional().describe(DOT_REVIEW_STRATEGY_HELP),
       includeSubagentDefaults: z.boolean().optional().describe('Set only if this client handles advisory subagent model and reasoning preferences. The root assignment model is unchanged.'),
     }).strict(),
-  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults, includeReviewStrategy, includeImplementationValidation, reviewsOnly }) => invoke(repo, async (queue, eligible) => {
+  }, ({ repository: repo, includePlanning, includeMergeConflicts, includeSubagentDefaults, includeReviewStrategy, includeImplementationValidation, reviewsOnly, ackImplementationStart }) => invoke(repo, async (queue, eligible) => {
     const plan = includePlanning ?? (oauth || undefined);
     const merge = includeMergeConflicts ?? (oauth || undefined);
-    const lanes = reviewsOnly ? { reviewsOnly } : includeImplementationValidation
-      ? { includePlanning: plan, includeMergeConflicts: merge, includeImplementationValidation } : plan;
+    const lanes = reviewsOnly ? { reviewsOnly } : includeImplementationValidation || ackImplementationStart
+      ? { includePlanning: plan, includeMergeConflicts: merge, includeImplementationValidation, ackImplementationStart } : plan;
     const assignment = repo
       ? await queue.claim(repo, holder, lanes, merge)
       : await queue.claimFrom!(eligible, holder, lanes, merge);
     return { assignment: assignmentForWorker(assignment, includeSubagentDefaults, includeReviewStrategy) };
   }, { kind: 'claim', accepted: () => true })); // an eligible empty claim is real poll evidence
   server.registerTool('heartbeat_dot_work', {
-    description: 'Renew a live assignment lease. Null means the lease is lost; stop work and do not submit results.',
+    description: 'Renew a live assignment lease. For startRequired work, first report inspecting when starting. Null means no renewal; stop if the lease is lost.',
     inputSchema: z.object(leaseFields).strict(),
   }, ({ repository: repo, id, lease }) => invoke(repo, async queue => ({
     leaseExpiresAt: await queue.heartbeat(repo, holder, id, lease),
   }), { kind: 'heartbeat', accepted: result => result.leaseExpiresAt !== null && result.leaseExpiresAt > Date.now() }));
   server.registerTool('report_dot_work_progress', {
-    description: 'Record a brief factual report of actions or checks, not private reasoning or credentials.',
+    description: 'Record factual progress. For startRequired work, the first inspecting report confirms actual start and activates the normal lease. No private reasoning or credentials.',
     inputSchema: z.object({ ...leaseFields, progress }).strict(),
   }, ({ repository: repo, id, lease, progress: report }) => invoke(repo, async queue => ({
     accepted: await queue.progress(repo, holder, id, lease, report),

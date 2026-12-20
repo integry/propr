@@ -18,8 +18,9 @@ const codes: Readonly<Record<GrokFailure, readonly string[]>> = {
 
 const patterns: ReadonlyArray<readonly [GrokFailure, RegExp]> = [
     ['auth', /^(?:401 unauthorized|authentication (?:failed|required)|session (?:has )?expired)[.!]?$/i],
-    // Grok 2.0.21 emits this same hint for missing credentials and provider transport failure.
-    ['verification', /^Not signed in\. To authenticate without a browser, set XAI_API_KEY$/],
+    // Grok emits this same hint for missing or rejected credentials and for provider
+    // transport failure: 2.0.21 on one line, 2.0.25 as the first line of a longer hint.
+    ['verification', /^Not signed in\. To authenticate without a browser, (?:set XAI_API_KEY|run:)$/],
     ['quota', /^(?:429 too many requests|(?:rate limit|quota) exceeded|usage limit reached)[.!]?$/i],
     ['model', /^(?:(?:unknown|invalid|unsupported) model(?:[: ]+['"]?grok-[\w.-]+['"]?)?|model ['"]?grok-[\w.-]+['"]? (?:not found|is (?:unavailable|not available)))[.!]?$/i],
     ['config', /^(?:(?:invalid|failed to (?:load|parse|read)) (?:grok )?config(?:uration)?|unexpected argument ['"](?:--output-format|--permission-mode|--model|-m|--single|-p)['"] found|a value is required for ['"](?:--single <PROMPT>|-p)['"] but none was supplied)[.!]?$/i],
@@ -28,6 +29,11 @@ const patterns: ReadonlyArray<readonly [GrokFailure, RegExp]> = [
 export function grokFailureMessage(kind: GrokFailure): string {
     return failureMessages[kind];
 }
+
+// Grok 2.0.25's complete multi-line hint in a native error envelope. Only this
+// exact text is recognised, so provider-supplied multi-line text never matches.
+const GROK_NOT_SIGNED_IN_HINT = 'Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n\n'
+    + 'Alternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.';
 
 function failureCode(value: unknown): GrokFailure | undefined {
     if (typeof value !== 'string' && typeof value !== 'number') return undefined;
@@ -43,7 +49,8 @@ function failureLine(value: unknown): GrokFailure | undefined {
 }
 
 function failureRecord(record: Record<string, unknown>): GrokFailure | undefined {
-    return failureCode(record.code) ?? failureCode(record.status) ?? failureCode(record.statusCode) ?? failureLine(record.message);
+    return failureCode(record.code) ?? failureCode(record.status) ?? failureCode(record.statusCode)
+        ?? (record.message === GROK_NOT_SIGNED_IN_HINT ? 'verification' : failureLine(record.message));
 }
 
 /** Match a known native error category, never include the provider payload in the result. */
