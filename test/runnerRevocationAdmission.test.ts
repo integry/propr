@@ -10,10 +10,11 @@ import { after, before, test } from 'node:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Redis } from 'ioredis';
 import {
-    agentAdmissionKeys, prepareAdmittedAgent, type AdmissionConfig, type AdmissionDocker,
+    admitAgentExecution, agentAdmissionKeys, prepareAdmittedAgent, type AdmissionRunnerHooks, type AdmissionConfig, type AdmissionDocker,
 } from '../packages/core/src/agents/agentRunAdmission.js';
 import { countRevokedRunnerHolders, fenceAgentRunnerHolders, releaseRevokedRunnerHolders } from '../packages/core/src/agents/agentRunAdmissionRunnerFence.js';
 import { agentAdmissionRunnersKey } from '../packages/core/src/agents/agentRunAdmissionLedger.js';
@@ -146,6 +147,67 @@ test("an operator's release frees a revoked machine's quarantined slots, nested 
     assert.equal(await releaseRevokedRunnerHolders('nobody', { client: redis!, config, wake: async () => {} }), 0);
     assert.equal(await countRevokedRunnerHolders('laptop-machine', { client: redis!, config }), 0);
     assert.deepEqual((await holders(config.instance)).map(holder => holder.token).sort(), ['live', 'other']);
+});
+
+// Unlike the record-shape test above, neither the runner row nor the holder is seeded.
+// The production service fences a real admission, and the next admission must actually start.
+test('admin confirmation lets a waiting healthy runner take the last slot after a busy machine is revoked', integration(), async t => {
+    const { RemoteRunnerService } = await import('../packages/core/src/runners/remoteRunnerService.js');
+    const { admin, environment, openRunnerFixture, runnerKeys } = await import('../packages/api/test/runnerTestHelpers.js');
+    const { database } = await openRunnerFixture(Date.now);
+    t.after(() => database.destroy());
+    const config: AdmissionConfig = { instance: instance('last-slot'), limit: 1 };
+    const ledger = { client: redis!, config };
+    const service = new RemoteRunnerService({
+        database, environment,
+        fenceHolders: id => fenceAgentRunnerHolders(id, { ...ledger, enrolled: true }),
+        releaseHolders: id => releaseRevokedRunnerHolders(id, ledger),
+    });
+    const enrolled = 'portable';
+    const { enrolment } = await service.createRunner(admin, { name: 'Portable', id: enrolled });
+    await service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey });
+    const hooks = (machine: string): AdmissionRunnerHooks => ({
+        identity: async () => `remote:${machine}`, assertEmpty: async () => {},
+        remove: async () => { throw new Error('Unconfirmed remote removal'); },
+    });
+    const occupying = await admitAgentExecution({ ...ledger, runner: { id: 'preferred' }, hooks: hooks(enrolled), ownRemoval: 'caller' });
+    assert.ok(occupying);
+    t.after(() => occupying.abandon());
+    // A real, harmless local process represents execution on the disconnected machine.
+    // The operator must stop it before confirming, independently of the holder's renewal.
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { env: {}, stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    t.after(async () => { child.kill(); await exited; });
+    await once(child, 'spawn');
+    await occupying.attach(String(child.pid));
+    const { fencedHolders, runner } = await service.revokeRunner(admin, enrolled);
+    assert.equal(runner.state, 'revoked');
+    assert.equal(fencedHolders, 1);
+    // Loss of contact is not confirmation of teardown.
+    occupying.abandon();
+    const waiting: string[] = [];
+    const stop = new AbortController();
+    const next = admitAgentExecution({ ...ledger, runner: { id: 'healthy' }, hooks: hooks('server'), ownRemoval: 'caller',
+        runners: async () => undefined, pollMs: 10, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(15_000)]), onWaiting: reason => waiting.push(reason) });
+    void next.catch(() => undefined);
+    t.after(async () => { stop.abort(); const hold = await next.catch(() => null); await hold?.finish(true); });
+    await until(() => waiting.length > 0);
+    assert.deepEqual((await holders(config.instance)).map(h => [h.runner, h.state]), [['preferred', 'recovering']]);
+
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    child.kill();
+    await exited;
+    // The operator has now confirmed the old execution is gone on the machine.
+    assert.equal((await service.releaseRevokedRunnerRuns(admin, enrolled)).releasedHolders, 1);
+    const admitted = await next;
+    assert.ok(admitted);
+    await admitted.attach('next-run');
+    await admitted.confirmHeld();
+    assert.deepEqual((await holders(config.instance)).map(h => [h.runner, h.state, h.id]), [['healthy', 'running', 'next-run']]);
+    assert.equal((await service.releaseRevokedRunnerRuns(admin, enrolled)).releasedHolders, 0);
+    await admitted.finish(true);
+    assert.deepEqual(await holders(config.instance), []);
 });
 
 test('releasing is a no-op when agent-run admission is not configured', async () => {
