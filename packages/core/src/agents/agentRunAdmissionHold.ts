@@ -1,3 +1,5 @@
+import logger from '../utils/logger.js';
+
 /** One admitted physical execution on a runner: a holder in the ledger until `finish()`. */
 export interface AgentExecutionHold {
     readonly token: string;
@@ -33,6 +35,11 @@ export interface AgentExecutionHold {
      * capacity is reused. Idempotent; a no-op after `finish()`.
      */
     abandon(): void;
+}
+
+/** Diagnostics must never interfere with admission release or recovery. */
+export function observeHolderRelease(runner: string, onReleased?: () => void): void {
+    try { onReleased?.(); } catch { logger.warn({ runner }, 'Admission release observer failed'); }
 }
 
 /** A placed holder handed to one launch: the first `take()` returns it, later ones nothing. */

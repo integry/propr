@@ -370,7 +370,7 @@ async function runProviderAgent(
             return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun({ runtime, resolved, mode, options: hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options }, launchHooks), listed.length > 1));
         } finally {
             // The run settled (and was released): confirm its execution gone before its capacity is reused.
-            if (hold) await settleDispatchedRun(runtime, hold, spec.name, options.taskId);
+            if (hold) await settleDispatchedRun(runtime, hold, { run: spec.name, taskId: options.taskId });
         }
     }
     // Several capable runners: placement and slot taking in one atomic acquire.
@@ -393,7 +393,7 @@ async function runProviderAgent(
             : { ...options, placedAdmission: placedAgentAdmission(hold) };
         return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun({ runtime, resolved, mode, options: launchOptions }, launchHooks), true));
     } finally {
-        if (dispatched) await settleDispatchedRun(runtime, hold, spec.name, options.taskId);
+        if (dispatched) await settleDispatchedRun(runtime, hold, { run: spec.name, taskId: options.taskId });
         // Docker finishes the holder with its container; this releases one no container ever took.
         else await hold.finish().catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
     }

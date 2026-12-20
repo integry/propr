@@ -6,8 +6,8 @@ import { recordRemoteRunTimeline, type RemoteRunTimelineRecorder } from './remot
 
 /** Removal and release are distinct: a lease expiry or a nested run can leave the holder charged. */
 export async function settleDispatchedRun(
-    runtime: { kind: string; admission?: AgentRuntimeAdmission }, hold: AgentExecutionHold, run: string, taskId?: string,
-    record: RemoteRunTimelineRecorder = recordRemoteRunTimeline,
+    runtime: { kind: string; admission?: AgentRuntimeAdmission }, hold: AgentExecutionHold,
+    { run, taskId, record = recordRemoteRunTimeline }: { run: string; taskId?: string; record?: RemoteRunTimelineRecorder },
 ): Promise<void> {
     const handle = hold.handle;
     let outcome: 'confirmed' | 'lease_elapsed' | 'unconfirmed' = 'unconfirmed';

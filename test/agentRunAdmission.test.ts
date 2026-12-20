@@ -639,10 +639,10 @@ test('remote teardown reports release only for a holder the ledger actually rele
                 if (outcome === 'unconfirmed') throw new Error('ordinary disconnect');
                 if (outcome === 'lease_elapsed') return 'lease_elapsed';
             },
-        } }, hold, 'attempt-two', 'task-id', async (task, reason, entry) => {
+        } }, hold, { run: 'attempt-two', taskId: 'task-id', record: async (task, reason, entry) => {
             assert.equal(task, 'task-id'); assert.ok(!reason.includes(handle));
             entries.push(entry);
-        });
+        } });
         assert.deepEqual(entries, [{ event: 'agent.runner.teardown', runner: 'my-runner', run: 'attempt-two', outcome,
             ...(outcome === 'confirmed' && { slotReleased: true }) }]);
         assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), expectedHolders);
@@ -706,11 +706,11 @@ test('provider teardown records a ledger release even if the machine only report
         } }).wait();
         assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), 1);
         const entries: unknown[] = [];
-        await settleDispatchedRun(runtime, hold, spec.name, 'task-id', async (task, reason, entry) => {
+        await settleDispatchedRun(runtime, hold, { run: spec.name, taskId: 'task-id', record: async (task, reason, entry) => {
             assert.equal(task, 'task-id');
             assert.equal(reason, released ? 'Runner lease elapsed; removal not confirmed; admission holder released' : 'Runner execution removal not confirmed');
             entries.push(entry);
-        });
+        } });
         assert.deepEqual(calls, ['pm-fixture']);
         assert.deepEqual(entries, [{ event: 'agent.runner.teardown', runner: runner.id, run: spec.name, outcome, ...(released && { slotReleased: true }) }]);
         assert.equal(await redis.hlen(agentAdmissionKeys(config.instance)[0]), released ? 0 : 1);
@@ -743,7 +743,7 @@ test('a nested runner teardown records child release even if draining parent cle
     await settleDispatchedRun({ kind: 'remote', admission: {
         boundary: 'dispatch', ...hooks, removeExecution: hooks.remove,
         confirmExecutionGone: async id => { assert.equal(id, 'child-private-handle'); },
-    } }, child, 'child-attempt', 'task-id', async (_task, _reason, entry) => { events.push(entry); });
+    } }, child, { run: 'child-attempt', taskId: 'task-id', record: async (_task, _reason, entry) => { events.push(entry); } });
 
     assert.deepEqual(removalAttempts, ['parent-private-handle']);
     assert.equal(await redis.hexists(key, child.token), 0);

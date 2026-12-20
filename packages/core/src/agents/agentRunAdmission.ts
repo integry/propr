@@ -10,7 +10,7 @@ import { ADMISSION_SCRIPT as SCRIPT } from './agentRunAdmissionScript.js';
 import { admissionConfigurationIdentity } from './agentRunAdmissionConfigState.js';
 import { agentAdmissionDetailsKey, agentAdmissionKeys, agentAdmissionMetrics, agentAdmissionRunnerUsageKey, agentAdmissionRunnersKey } from './agentRunAdmissionLedger.js';
 import { admissionDetailWriter, admissionWaitTracker, type AgentAdmissionWaitReason } from './agentRunAdmissionWait.js';
-import type { AgentExecutionHold } from './agentRunAdmissionHold.js';
+import { observeHolderRelease, type AgentExecutionHold } from './agentRunAdmissionHold.js';
 import { acquireReply, admissionCandidates, eligibleAdmissionCandidates, readCandidateIdentities, type AdmissionCandidate } from './agentRunAdmissionCandidates.js';
 import { admissionRunnerLimit, type AdmissionRunnerRef } from './agentRunAdmissionRunnerLimit.js';
 import {
@@ -317,9 +317,7 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         const released = Boolean(reply);
         // This holder is already gone after the first positive reply. Writing its
         // details or completing a draining parent can fail independently.
-        if (released && onReleased) {
-            try { onReleased(); } catch { logger.warn({ runner: runnerRef.id }, 'Admission release observer failed'); }
-        }
+        if (released) observeHolderRelease(runnerRef.id, onReleased);
         if (released) await writeDetail(owner);
         while (Array.isArray(reply)) {
             const [, parentToken, parentId, parentAlias, parentRunner] = reply as [number, string, string, string, string];
