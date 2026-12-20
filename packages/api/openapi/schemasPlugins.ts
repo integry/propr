@@ -93,6 +93,8 @@ const pluginViewShape = {
   needsApproval: z.boolean().describe('The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant.'),
   pendingPermissions: z.array(permission),
   pendingAcknowledgements: z.array(z.object({ server: z.string(), package: z.string(), version: z.string(), secretEnv: z.array(z.string()) })),
+  chatWebhookDestinations: z.object({ destinations: z.array(z.object({ id: z.string(), name: z.string() })), limit: z.number() })
+    .optional().describe('Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned.'),
   outboundWebhookEndpoints: PluginOutboundWebhookEndpoints.optional().describe('Configured outbound endpoints; signing secrets are never returned.'),
   enableBlockers: z.array(z.string()).describe('Why enabling is refused right now; empty when it can be enabled.'),
   contributions: PluginContributions.optional(),
@@ -114,6 +116,9 @@ export const PluginDetailResponse = component('PluginDetailResponse', z.object({
   audit: z.array(z.object({ action: z.enum(PLUGIN_AUDIT_ACTIONS), actor: z.string(), at: z.number(), detail: z.object({}).loose() })).describe('The newest 50 management actions, newest first.'),
 }) }));
 export const PluginResponse = component('PluginResponse', z.object({ plugin: PluginView }));
+export const PluginChatDestinationCreateRequest = component('PluginChatDestinationCreateRequest', z.strictObject({
+  name: z.string().min(1).max(64), url: z.string().max(4096).describe('Write-only HTTPS webhook URL on the provider’s documented hosts and path; never returned.'),
+}));
 const outboundEndpointFields = {
   url: z.string().max(500),
   events: z.array(z.string()),

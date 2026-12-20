@@ -3,7 +3,7 @@ import { afterOAuthRefresh, closeOAuthTab, navigateOAuthTab, openOAuthTab, safeA
 import { getExtensionLibrary } from '../../api/extensionProfilesApi';
 import {
   approvePlugin, disconnectPluginOAuth, getPlugin, installPlugin, setPluginCommandWrite, setPluginConnection, setPluginEnabled, setPluginRepositories, setPluginSettings,
-  removePluginOutboundEndpoint, savePluginOutboundEndpoint, setPluginSharedCommandOwner, startPluginOAuth, uninstallPlugin, type PluginView,
+  addPluginChatDestination, removePluginChatDestination, removePluginOutboundEndpoint, savePluginOutboundEndpoint, setPluginSharedCommandOwner, startPluginOAuth, uninstallPlugin, type PluginView,
 } from '../../api/pluginsApi';
 
 /** The sign-in result page posts on this channel when the API shares the page's origin. */
@@ -12,8 +12,8 @@ const OAUTH_CHANNEL = 'propr-extension-oauth';
 const UNKNOWN_REDIRECT = 'unknown';
 
 /** Where a refusal is shown: settings and connection refusals go next to their fields, uninstall refusals in its confirmation. */
-type Area = 'general' | 'settings' | 'uninstall' | 'connection' | 'endpoint';
-const NO_ERRORS: Record<Area, string> = { general: '', settings: '', uninstall: '', connection: '', endpoint: '' };
+type Area = 'general' | 'settings' | 'uninstall' | 'connection' | 'endpoint' | 'chatDestination';
+const NO_ERRORS: Record<Area, string> = { general: '', settings: '', uninstall: '', connection: '', endpoint: '', chatDestination: '' };
 const message = (error: unknown) => (error instanceof Error ? error.message : 'Plugin operation unavailable.');
 
 /** The redirect URI of the extension OAuth sign-in, read only when the plugin has an OAuth connection. */
@@ -159,6 +159,11 @@ export function usePluginDetail(id: string) {
     /** The refusal of the latest secret save or clear, with the connection it was for. */
     secretError: errors.connection && secretTarget ? { name: secretTarget, message: errors.connection } : null,
     setSettings: (settings: Parameters<typeof setPluginSettings>[1]) => run(() => setPluginSettings(id, settings), 'Settings saved.', 'settings'),
+    clearChatDestinationError: () => setErrors(values => ({ ...values, chatDestination: '' })),
+    addChatDestination: (payload: Parameters<typeof addPluginChatDestination>[1]) =>
+      run(() => addPluginChatDestination(id, payload), 'Webhook destination added.', 'chatDestination'),
+    removeChatDestination: (destinationId: string) =>
+      run(() => removePluginChatDestination(id, destinationId), 'Webhook destination removed.', 'chatDestination'),
     clearOutboundError: () => setErrors(values => ({ ...values, endpoint: '' })),
     saveOutboundEndpoint: (endpointId: string | null, data: Parameters<typeof savePluginOutboundEndpoint>[2]) =>
       run(() => savePluginOutboundEndpoint(id, endpointId, data), endpointId ? 'Endpoint saved.' : 'Endpoint added.', 'endpoint'),

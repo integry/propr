@@ -773,3 +773,4 @@ export {
 } from './dotSubagentDefaults.js';
 
 export * from './pluginWebhookDestinations.js';
+export * from './pluginChatWebhookDestinations.js';

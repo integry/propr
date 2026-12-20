@@ -1,3 +1,5 @@
+import { ChatWebhookDestinations, type ChatWebhookActions } from './ChatWebhookDestinations';
+import { chatWebhookConnections, chatWebhookMode } from './pluginChatWebhookUi';
 import { useState } from 'react';
 import { pluginTokenProblem, type PluginSecretUrl, type PluginTokenAuthorization } from '@propr/shared';
 import type { PluginConnectionView, PluginView } from '../../api/pluginsApi';
@@ -171,18 +173,22 @@ function ConnectionRow({ connection, declared, help, helpUrl, actions, locked, w
 }
 
 /** Connect: one row per connection with its state and the action its type needs, then the URL of each webhook the plugin receives. */
-export function PluginConnections({ step, view, actions }: { step: PluginStepDisplay; view: PluginView; actions: PluginConnectionActions }) {
+export function PluginConnections({ step, view, actions, chatActions }: {
+  step: PluginStepDisplay; view: PluginView; actions: PluginConnectionActions; chatActions?: ChatWebhookActions;
+}) {
   const installed = Boolean(view.installation);
   const declared = view.manifest?.connections ?? [];
   // Optional connections left unset do not keep the step to do.
   const needed = neededConnections(view);
+  const connections = chatWebhookConnections(view);
+  const list = chatWebhookMode(view) ? view.chatWebhookDestinations : undefined;
   return (
     <PluginStep step={step}>
       {!installed && <p className="text-slate-500">Install the plugin first.</p>}
-      {installed && view.connections.length === 0 && <p>This plugin needs no connections.</p>}
-      {installed && view.connections.length > 0 && (
+      {installed && connections.length === 0 && <p>This plugin needs no connections.</p>}
+      {installed && connections.length > 0 && (
         <ul aria-label="Connections" className="space-y-3">
-          {view.connections.map(connection => {
+          {connections.map(connection => {
             const manifest = declared.find(c => c.name === connection.name);
             return (
               <ConnectionRow key={connection.name} connection={connection} declared={manifest} help={manifest?.help} helpUrl={safeHttpsUrl(manifest?.helpUrl)}
@@ -191,6 +197,10 @@ export function PluginConnections({ step, view, actions }: { step: PluginStepDis
           })}
         </ul>
       )}
+      {list && view.id === 'slack' && !connections.some(connection => connection.name === 'default-webhook' && connection.state === 'connected') && (
+        <p className="text-xs text-slate-600">Without a default webhook, unlisted repositories and instance-wide runner events won’t be posted.</p>
+      )}
+      {list && chatActions && <ChatWebhookDestinations key={view.installation?.installedAt} list={list} actions={chatActions} mappings={view.installation?.settings.repositoryDestinations} />}
       {installed && view.connections.some(c => c.type === 'oauth' && c.state !== 'connected') && (
         <p className="text-xs text-slate-600">After signing in with the provider, return here to check the saved connection status.</p>
       )}

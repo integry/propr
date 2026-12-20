@@ -162,7 +162,7 @@
           "type": "string"
         },
         "label": "Repository destinations",
-        "help": "Incoming-webhook mode: send a repository (owner/repo) somewhere other than the default webhook: webhook-2, webhook-3, webhook-4, or none to post nothing for it. Repositories not listed use the default webhook URL. In app mode only none is used: it posts nothing for the repository."
+        "help": "Choose a named webhook for a repository (owner/repo), or choose None to post nothing for that repository. Repositories not listed use the default webhook. In app mode, only None applies; channel routing still uses Repository channels."
       },
       "repositoryChannels": {
         "type": "object",

@@ -1823,6 +1823,12 @@ export interface PluginActivityResponse {
   deliveries: PluginDelivery[];
 }
 
+export interface PluginChatDestinationCreateRequest {
+  name: string;
+  /** Write-only HTTPS webhook URL on the provider’s documented hosts and path; never returned. */
+  url: string;
+}
+
 export interface PluginCommandWriteRequest {
   /** Allow this command to use write access. */
   allowed: boolean;
@@ -2049,6 +2055,14 @@ export interface PluginDetailResponse {
       version: string;
       secretEnv: string[];
     }[];
+    /** Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned. */
+    chatWebhookDestinations?: {
+      destinations: {
+        id: string;
+        name: string;
+      }[];
+      limit: number;
+    };
     /** Configured outbound endpoints; signing secrets are never returned. */
     outboundWebhookEndpoints?: {
       endpoints: {
@@ -2417,6 +2431,14 @@ export interface PluginView {
     version: string;
     secretEnv: string[];
   }[];
+  /** Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned. */
+  chatWebhookDestinations?: {
+    destinations: {
+      id: string;
+      name: string;
+    }[];
+    limit: number;
+  };
   /** Configured outbound endpoints; signing secrets are never returned. */
   outboundWebhookEndpoints?: {
     endpoints: {
