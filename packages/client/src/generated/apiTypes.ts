@@ -2967,6 +2967,8 @@ export interface RunnerStatus {
     effective: number | null;
   };
   running: number;
+  /** Admission time of the oldest slot this revoked runner definition still holds; null if unknown. */
+  oldestHeldSince?: string | null;
   waiting: number;
   waitReasons: {
     globalLimit: number;
@@ -2997,6 +2999,8 @@ export interface RunnerStatus {
     publicKeyFingerprint: string | null;
     enrolmentTokenExpiresAt: string | null;
     enrolledAt: string | null;
+    /** When the enrolled machine was revoked; not a heartbeat or slot acquisition time. */
+    revokedAt?: string | null;
     labels: string[];
   } | null;
   provider: {

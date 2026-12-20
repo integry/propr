@@ -152,6 +152,17 @@ async function capture(run: () => Promise<number>) {
 
 const deps = () => ({ client, now: () => NOW });
 
+test("runner list explains held capacity after revocation without calling it a live run", () => {
+  const enrolment = { ...remote.enrolment!, state: "revoked" as const, revokedAt: "2026-12-13T10:00:00.000Z" };
+  const entry = { ...remote, connection: "revoked" as const, enrolment, oldestHeldSince: "2026-12-13T09:30:00.000Z" };
+  const output = formatRunnerTable([entry], NOW).join("\n");
+  assert.match(output, /2 held/);
+  assert.match(output, /Oldest slot acquired 2h 30m ago/);
+  assert.match(output, /Revoked 2h ago \(2026-12-13T10:00:00.000Z\). The machine cannot reconnect to confirm cleanup/);
+  assert.match(formatRunnerTable([{ ...entry, enrolment: { ...enrolment, revokedAt: undefined } }], NOW).join("\n"), /Revoked: time unknown/);
+  assert.doesNotMatch(formatRunnerTable([{ ...entry, running: 0 }, remote], NOW).join("\n"), /held|cannot reconnect/i);
+});
+
 test("the operator subcommands join run, join, status and install without clashing", () => {
   const command = addRunnerAdminCommands(createRunnerCommand());
   const names = command.commands.map(sub => sub.name());

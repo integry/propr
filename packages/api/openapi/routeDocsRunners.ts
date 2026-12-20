@@ -119,6 +119,7 @@ const RunnerStatus = component('RunnerStatus', z.object({
     inferred: count.nullable(), inferredSource: z.string().nullable(), operator: z.number().int().positive().nullable(), effective: count.nullable(),
   }),
   running: count,
+  oldestHeldSince: isoDateTime.nullable().optional().describe('Admission time of the oldest slot this revoked runner definition still holds; null if unknown.'),
   waiting: count,
   waitReasons: z.object({ globalLimit: count, agentCeiling: count, runnerLimit: count, recovering: count, starting: count }),
   rate: RunnerRate.nullable(),
@@ -130,7 +131,8 @@ const RunnerStatus = component('RunnerStatus', z.object({
   }).nullable(),
   enrolment: z.object({
     runnerId: z.string(), name: z.string(), state: z.enum(['pending', 'active', 'revoked']), publicKeyFingerprint: z.string().nullable(),
-    enrolmentTokenExpiresAt: isoDateTime.nullable(), enrolledAt: isoDateTime.nullable(), labels: z.array(z.string()),
+    enrolmentTokenExpiresAt: isoDateTime.nullable(), enrolledAt: isoDateTime.nullable(),
+    revokedAt: isoDateTime.nullable().optional().describe('When the enrolled machine was revoked; not a heartbeat or slot acquisition time.'), labels: z.array(z.string()),
   }).nullable(),
   provider: z.object({
     plugin: z.string(), provider: z.string(), mode: z.enum(['host', 'ephemeral']).nullable(), maxMachines: count, minWarm: count, runsPerMachine: count,
