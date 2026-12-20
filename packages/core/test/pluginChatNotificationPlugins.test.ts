@@ -413,28 +413,35 @@ for (const change of ['different named route', 'Default', 'Slack app mode', 'mut
   assert.equal(invocations.length, change === 'unchanged' ? 2 : 1, 'a superseded route must not reach the handler, including Slack app');
   assert.deepEqual(s.sent.map(request => request.url), change === 'unchanged' ? [SLACK_URL_2, SLACK_URL_2] : [SLACK_URL_2]);
   if (change === 'different named route') {
+    assert.equal((await activity()).health.consecutiveFailures, 1, 'reassignment did not erase the rate limit');
     await fixture.append('acme/api', 13);
     await drain(worker);
     assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2, fixture.alternate], 'a new event uses current routing');
+    assert.equal((await activity()).health.consecutiveFailures, 0, 'a successful transport clears the streak');
   }
 });
 
 test('removing a mapped destination skips events without pausing healthy unrelated routing', { timeout: 10000 }, async t => {
   const fixture = await namedDispatcherFixture(t);
   const { s, initialId, dispatcher, activity, append } = fixture;
-  await s.database('plugin_dispatch').where({ plugin_id: 'slack' }).update({ consecutive_failures: 9, degraded_at: 1 });
+  const priorHealth = { consecutive_failures: 9, degraded_at: 1, last_error: 'Earlier real failures', last_error_at: 2 };
+  await s.database('plugin_dispatch').where({ plugin_id: 'slack' }).update(priorHealth);
   await changeChatWebhookDestination(s.store, '1', 'slack', { type: 'remove', id: initialId });
   await append('acme/api', 14);
   const worker = dispatcher();
   await drain(worker);
   const before = await activity();
   assert.equal(before.deliveries[0].status, 'skipped');
-  assert.equal(before.health.state, 'healthy');
+  assert.equal(before.health.state, 'degraded');
+  assert.deepEqual(await s.database('plugin_dispatch').where({ plugin_id: 'slack' }).first(Object.keys(priorHealth)), priorHealth, 'deletion is neutral to existing health');
   assert.equal(s.sent.length, 0);
   assert.deepEqual((await s.store.get('1', 'slack')).installation?.settings.repositoryDestinations, { 'acme/api': initialId });
   await append('acme/other', 15);
   await drain(worker);
   assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL]);
+  const after = await activity();
+  assert.equal(after.health.state, 'healthy');
+  assert.equal(after.health.consecutiveFailures, 0);
 });
 
 test('a lost dispatcher leaves its named route bound before the first transport, including across migration down/up', { timeout: 10000 }, async t => {

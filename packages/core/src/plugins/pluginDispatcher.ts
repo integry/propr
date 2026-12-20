@@ -453,7 +453,8 @@ export class PluginDispatcher {
         status, manual: false, finished_at: now, duration_ms: run.durationMs, timed_out: run.timedOut, error: clipError(run.error), logs: storedLogs(run.logs),
         next_attempt_at: nextAttemptAt,
       });
-      Object.assign(health, await this.recordHealth(trx, state, run, now));
+      if (status === 'skipped') health.paused = state.paused_at !== null; // No transport: preserve health and respect a concurrent pause.
+      else Object.assign(health, await this.recordHealth(trx, state, run, now));
     });
     if (health.notice) await this.sendNotices(pluginId);
     if (health.paused) throw new Stopped();
