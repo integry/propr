@@ -46,12 +46,12 @@ export function getRepos(): string[] {
     return monitoredRepos;
 }
 
-const normalizeRepositoryName = (repository: string): string => repository.trim().toLowerCase();
+export const normalizeMonitoredRepositoryName = (repository: string): string => repository.trim().toLowerCase();
 
 export function isMonitoredRepository(repository: string, repos: readonly string[] = monitoredRepos): boolean {
-    const normalizedRepository = normalizeRepositoryName(repository);
+    const normalizedRepository = normalizeMonitoredRepositoryName(repository);
     return normalizedRepository.length > 0
-        && repos.some(configured => normalizeRepositoryName(configured) === normalizedRepository);
+        && repos.some(configured => normalizeMonitoredRepositoryName(configured) === normalizedRepository);
 }
 
 /**
@@ -61,7 +61,7 @@ export function isMonitoredRepository(repository: string, repos: readonly string
  */
 export const monitoredRepositoryFilter: RepositoryFilter = Object.assign(
     (repository: string) => isMonitoredRepository(repository),
-    { monitoredRepositories: () => monitoredRepos.map(normalizeRepositoryName).filter(name => name.length > 0) },
+    { monitoredRepositories: () => monitoredRepos.map(normalizeMonitoredRepositoryName).filter(name => name.length > 0) },
 );
 
 /**

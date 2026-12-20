@@ -67,6 +67,8 @@ function verifiedReceipt(evidence: TriggerEvidence): string {
 
 function verifyLabelApplication(issue: DetectedIssue, evidence: TriggerEvidence) {
     const timelineEvent = verifiedReceipt(evidence);
+    // The label may have been replaced between the recovery scan and reservation.
+    if (issue.recoveredTriggerEventId && (timelineEvent !== issue.recoveredTriggerEventId || evidence.appliedAt !== issue.triggerAppliedAt)) return noWork('intent_not_current');
     const actor = evidence.actor;
     if (!actor || !isAuthorizedIssueTriggerActor(actor.login)) return noWork('user_not_allowed');
     if (evidence.staleSinceApplied) {
@@ -111,6 +113,7 @@ export async function admitDurableDetectedIssue(
     // authorized sender's original delivery can arrive after cancellation.
     const evidence = await readTriggerApplicationEvidence({
         ...target, octokit, targetLabels: [trigger], staleMarkers: markers, appliedMarkers: markers,
+        checkApplicationTime: !!issue.recoveredTriggerEventId,
     });
     const application = verifyLabelApplication(issue, evidence);
     if ('status' in application) return application;
