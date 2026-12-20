@@ -73,8 +73,8 @@ describe('agent version management', () => {
         assert.strictEqual(AGENT_DEFAULTS.opencode.npmPackage, '@opencode/cli');
         assert.strictEqual(AGENT_CLI_PACKAGES.opencode, '@opencode/cli');
         assert.deepStrictEqual(AGENT_CLI_TAGS.opencode, ['latest', 'beta', 'dev']);
-        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.6.5');
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.6.5');
+        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.6.6');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.6.6');
         assert.strictEqual(AGENT_IMAGE_NAME, 'propr/agent');
         assert.strictEqual(DEFAULT_AGENT_DOCKER_IMAGES.opencode, 'propr/agent:latest');
     });
@@ -342,13 +342,13 @@ describe('agent version management', () => {
     test('returns OpenCode package tags and default version metadata', async () => {
         globalThis.fetch = (async () => new Response(JSON.stringify({
             name: '@opencode/cli',
-            'dist-tags': { latest: '2.6.5', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
+            'dist-tags': { latest: '2.6.6', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
             versions: {
-                '2.6.5': { name: '@opencode/cli', version: '2.6.5' },
+                '2.6.6': { name: '@opencode/cli', version: '2.6.6' },
                 '2.5.1': { name: '@opencode/cli', version: '2.5.1' }
             },
             time: {
-                '2.6.5': '2026-12-17T00:00:00.000Z',
+                '2.6.6': '2026-12-20T07:25:43.390Z',
                 '2.5.1': '2026-06-25T00:00:00.000Z'
             }
         }), {
@@ -360,9 +360,9 @@ describe('agent version management', () => {
 
         assert.strictEqual(metadata.agentType, 'opencode');
         assert.strictEqual(metadata.packageName, '@opencode/cli');
-        assert.strictEqual(metadata.defaultVersion, '2.6.5');
+        assert.strictEqual(metadata.defaultVersion, '2.6.6');
         assert.deepStrictEqual(metadata.availableTags, [
-            { tag: 'latest', version: '2.6.5' },
+            { tag: 'latest', version: '2.6.6' },
             { tag: 'beta', version: '0.0.0-beta-19507' },
             { tag: 'dev', version: '0.0.0-dev-1359' }
         ]);

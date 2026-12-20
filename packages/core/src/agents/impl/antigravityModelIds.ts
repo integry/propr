@@ -25,6 +25,15 @@ function antigravityDisplayModelId(model: { shortName: string }, level: ModelRea
     return `${model.shortName} (${label})`;
 }
 
+// The account's model list in Antigravity CLI 1.6.1 names the element models
+// without the generation ("Gemini Neon (High)"), while the names built into
+// the binary keep it ("Gemini 4 Neon (High)"). Reports may use either, so each
+// element model is recognized under both spellings; Gemini Flash keeps its version.
+function antigravityDisplayNames(model: { shortName: string }): string[] {
+    const element = /^Gemini (?:4 )?([A-Z][a-z]+)$/.exec(model.shortName)?.[1];
+    return element ? [`Gemini 4 ${element}`, `Gemini ${element}`] : [model.shortName];
+}
+
 type AntigravityCliSelection =
     | { custom: true; modelId: string }
     | { custom: false; model: ModelInfo; level: ModelReasoningLevel; levels: readonly ModelReasoningLevel[] };
@@ -125,7 +134,7 @@ export function antigravityReportedIdentity(reported: string): { model: string; 
             // Streams may report either the CLI ID or the display name.
             if ((base && reported === `${base}-${effort}`)
                 || reported === `${model.id.slice('antigravity-'.length)}-${effort}`
-                || reported === antigravityDisplayModelId(model, effort)) {
+                || antigravityDisplayNames(model).some(shortName => reported === antigravityDisplayModelId({ shortName }, effort))) {
                 return { model: model.id, effort };
             }
         }

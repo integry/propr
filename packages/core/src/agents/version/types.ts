@@ -46,7 +46,7 @@ export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     claude: '2.1.352',
     codex: '0.179.0',
     antigravity: '1.6.1',
-    opencode: '2.6.5',
+    opencode: '2.6.6',
     vibe: '3.2.7',
     grok: '2.0.25',
     dot: '',

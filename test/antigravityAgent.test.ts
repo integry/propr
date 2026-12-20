@@ -248,6 +248,28 @@ describe('toAntigravityCliModelId', () => {
         assert.equal(toAntigravityCliModelId('antigravity-gemini-helium', 'auto'), 'gemini-helium-high');
     });
 
+    test('identifies Gemini element models by the 1.6.1 account names with or without the "4"', () => {
+        // The 1.6.1 binary names them "Gemini 4 Neon (High)"; the signed-in model list says "Gemini Neon (High)".
+        const cases = [
+            ['gemini-4-hydrogen-xhigh', 'Hydrogen', 'XHigh'],
+            ['gemini-4-neon-high', 'Neon', 'High'],
+            ['gemini-4-carbon-medium', 'Carbon', 'Medium'],
+            ['gemini-helium-low', 'Helium', 'Low'],
+        ] as const;
+        for (const [cliId, element, level] of cases) {
+            for (const reported of [`Gemini 4 ${element} (${level})`, `Gemini ${element} (${level})`]) {
+                assert.ok(antigravityModelIdsMatch(cliId, reported), `${cliId} should match ${reported}`);
+                assert.ok(antigravityModelIdsMatch(`antigravity-${cliId.replace(/-[a-z]+$/, '')}`, reported), `catalog ID should match ${reported}`);
+            }
+            // The effort still has to agree.
+            assert.ok(!antigravityModelIdsMatch(cliId, `Gemini ${element} (${level === 'Low' ? 'High' : 'Low'})`));
+        }
+        assert.ok(!antigravityModelIdsMatch('gemini-4-neon-high', 'Gemini Hydrogen (High)'));
+        assert.ok(!antigravityModelIdsMatch('gemini-helium-high', 'Gemini Carbon (High)'));
+        // Flash models keep their version number and gain no alternate spelling.
+        assert.ok(!antigravityModelIdsMatch('antigravity-gemini-3.6-flash', 'Gemini Flash (Medium)'));
+    });
+
     test('selects the closest supported effort going down for GPT-OSS', () => {
         assert.equal(toAntigravityCliModelId('antigravity-gpt-oss-120b', 'high'), 'gpt-oss-120b-medium');
         assert.equal(toAntigravityCliModelId('antigravity-gemini-3.8-flash'), 'gemini-4-hydrogen-medium');

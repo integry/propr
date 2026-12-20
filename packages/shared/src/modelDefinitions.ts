@@ -141,7 +141,7 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 // OpenCode built-in free models. IDs are namespaced for ProPR and converted
 // back to OpenCode's provider/model syntax at CLI execution time.
 // These are available from `opencode models` without provider login.
-// The default CLI pin is 2.6.5; the live check is historical.
+// The default CLI pin is 2.6.6; the live check is historical.
 // `opencode models` and live runs used OpenCode CLI 1.19.6 (2026-11-17).
 // Also checked against the OpenCode Zen `/models` list on 2026-11-18
 // (11 free models; Inkling 2 Small Free is geo-blocked here and left out, and
@@ -285,7 +285,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: OPENCODE_MODELS.map(m => m.id),
     defaultAlias: 'opencode',
     npmPackage: '@opencode/cli',
-    defaultCliVersion: '2.6.5'
+    defaultCliVersion: '2.6.6'
   },
   vibe: {
     dockerImage: 'propr/agent:latest',
