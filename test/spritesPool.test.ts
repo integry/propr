@@ -271,6 +271,15 @@ for (const shared of [false, true]) {
     });
 }
 
+test('inventory retries do not expose an expired token in a raw provider error', async t => {
+    const { open, provider } = fixture();
+    const inventory = await open();
+    t.after(() => inventory.close());
+    await inventory.sweep();
+    provider.listAllSprites = async () => { throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { statusCode: 403 }); };
+    await assert.rejects(inventory.sweep(), error => error instanceof Error && error.message === 'Could not list Sprites with the configured token' && !error.cause);
+});
+
 test('different deployments in one provider organization and Redis database have separate inventories', async t => {
     const { redis, provider } = fixture();
     const first = await SpriteInventory.open(provider, { DATA_DIR: data, PROPR_INSTANCE_ID: 'one' }, redis);

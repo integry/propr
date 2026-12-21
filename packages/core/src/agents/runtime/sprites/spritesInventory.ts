@@ -186,6 +186,15 @@ function isDeploymentMarker(value: unknown): value is string {
     return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
 }
 
+async function listProviderSprites(provider: Provider, prefix: string) {
+    try { return await provider.listAllSprites(prefix); }
+    catch {
+        // Retry logging may report the message and stack. Do not retain an
+        // SDK response body or cause, including when a pool's token expires.
+        throw new Error('Could not list Sprites with the configured token');
+    }
+}
+
 async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env: NodeJS.ProcessEnv, key: string) {
     const digest = createHash('sha256').update(key).digest('hex').slice(0, 16);
     const file = path.join(env.DATA_DIR || path.join(process.cwd(), 'data'), 'sprites-deployment-' + digest);
@@ -202,7 +211,7 @@ async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env:
     if (!isDeploymentMarker(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
     // A worker without a durable marker must not claim an organization with an
     // unrecognized deployment. A concurrent heartbeat may still restore its marker.
-    const unknownPrefixes = randomInstall ? (await provider.listAllSprites('propr-'))
+    const unknownPrefixes = randomInstall ? (await listProviderSprites(provider, 'propr-'))
         .flatMap(sprite => sprite.name.match(/^propr-[0-9a-f]{16}-/) ?? []) : [];
     const hasUnknownSprites = unknownPrefixes.length > 0;
     // A stable marker may have in-flight creates even when the provider listing is empty.
@@ -257,7 +266,7 @@ export class SpriteInventory {
     get queueMinutes() { return this.config.queueMinutes; }
 
     async listTaskSprites() {
-        return (await this.provider.listAllSprites(this.prefix)).filter(sprite =>
+        return (await listProviderSprites(this.provider, this.prefix)).filter(sprite =>
             this.matches(sprite.name) && !sprite.name.startsWith(this.prefix + 'aux-'));
     }
 
@@ -336,7 +345,7 @@ export class SpriteInventory {
         if (typeof start === 'number') return { retryAt: start * 1000 };
         if (!Array.isArray(start)) return;
         const [generation, listedAt] = start as [string, number];
-        const listed = await this.provider.listAllSprites(this.prefix);
+        const listed = await listProviderSprites(this.provider, this.prefix);
         const present = new Set(listed.map(sprite => sprite.name).filter(name => this.matches(name)));
         const hasPrefix = listed.some(sprite => sprite.name.startsWith(this.prefix));
         const result = await this.redis.eval(publish, 2, key, this.runners, generation, listedAt, cap, hasPrefix ? 1 : 0, tokenCap, ...present);
