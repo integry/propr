@@ -472,3 +472,73 @@ test('worker pickup: withdrawn bot work makes no writes; a shared batch runs onl
     assert.ok(!agentRuns[0].prompt.includes('UNIQUE_WITHDRAWN_CI'));
     assert.ok(github.writes.every(w => !w.body.includes(ciId + '✓')));
 });
+
+describe('automatic CI retry when the collector is missing', () => {
+    const expectedHead = 'a'.repeat(40);
+    const scope = { owner: 'acme', repo: 'web', prNumber: 42 };
+    const route = { branchName: 'feature', llm: 'claude-opus-5-5' };
+
+    function report(id: number) {
+        const body = core.buildCiFailureFollowupComment({ ...scope, evidence: { kind: 'status', state: 'failure',
+            sha: expectedHead, source: 'status:lint', name: 'lint', url: '', fallbackExcerpt: 'test failure' } }, undefined);
+        const live = { ...addComment(id, BOT, body), user: { id: 9, login: BOT, type: 'Bot' },
+            issue_url: 'https://api.github.com/repos/acme/web/issues/42' };
+        const automaticCiReport = core.classifyAutomaticCiReport(scope, live, {
+            eventType: 'issue_comment', hasExplicitCommand: false, hasExplicitModel: false,
+        }, new Set([BOT]));
+        assert.ok(automaticCiReport);
+        return { live, queued: { id, author: BOT, type: 'issue', body, automaticCiReport } };
+    }
+
+    for (const scenario of ['obsolete', 'unverified', 'expired', 'moves-after-verification'] as const) {
+        test(`missing collector: ${scenario}`, async t => {
+            const job = Object.assign(originalJob(), { timestamp: scenario === 'expired' ? 1 : Date.now() });
+            job.data.automaticCiCooldown = { role: 'primary', generation: 'fixture', primaryJobId: job.id,
+                fallbackJobId: 'fixture-fallback', expectedHeadSha: expectedHead, route };
+            const reports = [report(101), report(102)];
+            job.data.comments = reports.map(entry => entry.queued);
+            redisValues.set('lock:pr:acme:web:42', 'lease-token');
+            const claim = t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'claim', async () => ({ status: 'missing' }));
+            const request = octokit.request;
+            let evidenceReads = 0, validationReads = 0;
+            t.mock.method(octokit, 'request', async (endpoint: string, params: Record<string, unknown>) => {
+                if (endpoint === 'GET /repos/{owner}/{repo}/issues/comments/{comment_id}') {
+                    return { data: reports.find(entry => entry.live.id === params.comment_id)!.live };
+                }
+                if (endpoint !== 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return request(endpoint, params);
+                if (params.mediaType) validationReads++;
+                else evidenceReads++;
+                if (scenario === 'unverified') throw new Error('fixture: GitHub unavailable');
+                const sha = scenario === 'moves-after-verification' && !params.mediaType ? expectedHead : 'c'.repeat(40);
+                return { data: { id: 8, number: 42, state: 'open', labels: github.pr.labels,
+                    base: { ref: 'main', sha: 'b'.repeat(40), repo: { id: 5, full_name: 'acme/web' } },
+                    head: { ref: 'feature', sha, repo: { id: 5 } } } };
+            });
+
+            if (scenario === 'unverified') {
+                const { DelayedError } = await import('bullmq');
+                await assert.rejects(run(job), DelayedError);
+                assert.equal(job.state, 'delayed');
+                assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+            } else {
+                const result = await run(job);
+                const expired = scenario === 'expired';
+                // Current inputs advance to the ordinary validation guard pinned to their original head.
+                const reason = { expired: 'automatic_ci_receipts_unavailable', obsolete: 'automatic_ci_reports_obsolete',
+                    'moves-after-verification': 'all_comments_deleted' }[scenario];
+                assert.deepEqual(result, { status: expired ? 'failed' : 'skipped', pullRequestNumber: 42, reason });
+                const { finalizeCompletedPRCommentTask } = await import('../src/jobs/prCommentTaskFinalizer.js');
+                await finalizeCompletedPRCommentTask(job.id, result, stateManager);
+                const task = await stateManager.getTaskState(job.id);
+                assert.equal(task?.state, expired ? TaskStates.FAILED : TaskStates.COMPLETED);
+                assert.equal(task?.history.some(entry => entry.state === TaskStates.FAILED), expired);
+            }
+            assert.equal(claim.mock.callCount(), 1);
+            assert.equal(evidenceReads, { expired: 0, obsolete: 1, unverified: 1, 'moves-after-verification': 3 }[scenario]);
+            assert.equal(validationReads, scenario === 'moves-after-verification' ? 1 : 0);
+            assert.equal(queued.size, 0);
+            assert.equal(agentRuns.length, 0);
+            assert.equal(github.writes.length, 0);
+        });
+    }
+});

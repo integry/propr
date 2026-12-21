@@ -874,6 +874,11 @@ async function processLockedPRCommentJob(
                         state.automaticCiRoute = batch.descriptor.route;
                         return;
                     }
+                    if (ordinaryComments.length && original?.comments.length === 0) {
+                        // Every queued original was checked and is obsolete. There is no work to recover.
+                        capacityRefused = true;
+                        return { status: 'skipped', reason: 'automatic_ci_reports_obsolete', pullRequestNumber };
+                    }
                     if (!original) {
                         capacityRefused = true;
                         await delayAutomaticCiJob(job, Date.now() + 60_000);
