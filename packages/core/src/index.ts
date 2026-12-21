@@ -1015,3 +1015,5 @@ export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } f
 export { noteUsageCredentialChange, usageAccountConfigurationChanged } from './services/accountUsageCredentialIdentity.js';
 export { changedUsageResults, withheldUsageRow } from './services/accountUsageReadGuard.js';
 export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';
+
+export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
