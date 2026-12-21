@@ -13,7 +13,7 @@ The canonical catalog lives in `packages/shared/src/modelDefinitions.ts`. The ta
 
 ## Update the model list
 
-Open **Coding agents** to see whether a newer model catalog is available and when it last changed. This check reads only a small manifest from the official `models.propr.dev` feed. An administrator with permission to manage agents can apply the advertised revision, then edit an agent and select its new models. Applying does not switch accounts, select a default, grant provider access, update a CLI, or rebuild the image. Without network access, ProPR keeps the last installed list (or the list shipped with ProPR).
+Open **Coding agents** to see whether a newer model catalog is available and when it last changed. This check reads only a small manifest from the official `https://catalog.propr.dev/models/v1/` feed. An administrator with permission to manage agents can apply the advertised revision, then edit an agent and select its new models. Applying does not switch accounts, select a default, grant provider access, update a CLI, or rebuild the image. Without network access, ProPR keeps the last installed list (or the list shipped with ProPR).
 
 When ProPR itself is upgraded, it keeps compatible models added by the applied feed and incorporates new bundled models and corrections. New shipped identities or retirements take precedence over an old feed. A feed that reuses a nickname (for example, `astra`) does not silently reroute a current account: the new model remains selectable by its exact ID and an unambiguous label. The displayed revision and last-change date identify the published feed that was applied; a note indicates when the effective list includes local compatibility adjustments.
 

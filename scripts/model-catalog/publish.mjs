@@ -1,6 +1,6 @@
 // Fixed-destination publication only. The build job has no production secret;
 // the deployment job executes no catalog code and installs no packages.
-import { firstParentCommits, historyLimit, inputs, manifestByteLimit } from './paths.mjs';
+import { modelFeedPrefix, firstParentCommits, historyLimit, inputs, manifestByteLimit } from './paths.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -9,11 +9,11 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const bucket = 'propr-model-catalog';
-const pointer = 'v1/manifest.json';
+const pointer = `${modelFeedPrefix}/manifest.json`;
 const maxBytes = 1024 * 1024;
 const hash = b => createHash('sha256').update(b).digest('hex');
 const isSha = value => /^[a-f0-9]{40}$/.test(value);
-const blobKey = revision => `v1/catalog-${revision}.json`;
+const blobKey = revision => `${modelFeedPrefix}/catalog-${revision}.json`;
 
 function manifest(bytes) {
   if (bytes.length > manifestByteLimit) throw Error('Oversized catalog manifest');

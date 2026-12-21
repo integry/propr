@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import { CATALOG_BYTE_LIMIT, catalogCanAdvance, catalogDigest, isCatalogRevision, ModelCatalogConflict, parseCatalogManifest, persistModelCatalog, refreshInstalledCatalog, type InstalledModelCatalog } from '@propr/core';
 import { CATALOG_MANIFEST_BYTE_LIMIT, type ModelCatalogManifest } from '@propr/shared';
 
-const origin = 'https://models.propr.dev/v1/';
+const origin = 'https://catalog.propr.dev/models/v1/';
 async function fetchBytes(path: string, max: number, transport: typeof fetch): Promise<Uint8Array> {
   const response = await transport(origin + path, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8_000) });
   if (!response.ok || response.redirected || !response.body || Number(response.headers.get('content-length')) > max) {

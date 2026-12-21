@@ -16,7 +16,7 @@ const sha = body => createHash('sha256').update(body).digest('hex');
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
 const when = day => `2026-12-${String(day).padStart(2, '0')}T12:00:00.000Z`;
-const ptr = 'v1/manifest.json';
+const ptr = 'models/v1/manifest.json';
 const temp = t => { const dir = mkdtempSync(join(tmpdir(), 'propr-model-feed-test-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
 test('end-to-end generation from committed models; deterministic bytes, minimums, legacy and real last change', t => {
@@ -34,7 +34,7 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   const generate = () => generateCatalog(repo, output);
   const initial = generate(); assert.equal(initial.changedAt, when(2));
   assert.deepEqual(initial.previousRevisions, []);
-  const read = ({revision}) => readFileSync(join(output,'v1',`catalog-${revision}.json`));
+  const read = ({revision}) => readFileSync(join(output,'models','v1',`catalog-${revision}.json`));
   const raw = read(initial);
   assert.equal(sha(raw), initial.revision);
   assert.equal(raw.at(-1), 10);
@@ -60,11 +60,11 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   assert.deepEqual(generate(), next);
   writeFileSync(file, src); commit(6, 'revert catalog');
   assert.deepEqual(generate(), { ...initial, changedAt: when(6), previousRevisions: [next.revision] });
-  const pointer = readFileSync(join(output,'v1','manifest.json'),'utf8');
+  const pointer = readFileSync(join(output,'models','v1','manifest.json'),'utf8');
   writeFileSync(file, src.replace("minAgentVersion: '0.169.0'", "minAgentVersion: 'not-semver'"));
   commit(7, 'invalid model metadata');
   assert.throws(generate, /invalid model catalog/);
-  assert.equal(readFileSync(join(output,'v1','manifest.json'),'utf8'), pointer);
+  assert.equal(readFileSync(join(output,'models','v1','manifest.json'),'utf8'), pointer);
   // Freeze the installed consumer's code and original registry, then build
   // a successor's real artifact from its updated, committed registry.
   const consumer = temp(t);
@@ -187,13 +187,13 @@ test('full main diff catches relevant files after 300 sorted entries; unrelated,
 
 function fixture(t) {
   const dir = temp(t), objects = new Map(), writes = [];
-  mkdirSync(join(dir,'v1'));
+  mkdirSync(join(dir,'models','v1'), { recursive: true });
   const artifact = (body, day, previousRevisions) => {
     const revision = sha(body);
     const m = { schemaVersion: 1, revision, changedAt: when(day), previousRevisions };
     writeFileSync(join(dir,ptr), JSON.stringify(m)+'\n');
-    writeFileSync(join(dir,'v1',`catalog-${revision}.json`),body);
-    return { key:`v1/catalog-${revision}.json`, ...m };
+    writeFileSync(join(dir,'models','v1',`catalog-${revision}.json`),body);
+    return { key:`models/v1/catalog-${revision}.json`, ...m };
   };
   const store = {
     get(k) { return objects.get(k) ?? null; },

@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 
-import { firstParentCommits, historyLimit, manifestByteLimit, sources, validationSources } from './paths.mjs';
+import { firstParentCommits, historyLimit, manifestByteLimit, modelFeedPrefix, sources, validationSources } from './paths.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const git = (cwd, ...args) => execFileSync('git', args, {
@@ -71,7 +71,7 @@ export function generateCatalog(cwd, out) {
   const manifest = { schemaVersion: 1, revision, changedAt, previousRevisions };
   const manifestBytes = JSON.stringify(manifest) + '\n';
   if (Buffer.byteLength(manifestBytes) > manifestByteLimit) throw Error('Oversized catalog manifest');
-  const path = join(out, 'v1');
+  const path = join(out, modelFeedPrefix);
   mkdirSync(path, { recursive: true });
   writeFileSync(join(path, `catalog-${revision}.json`), bytes);
   writeFileSync(join(path, 'manifest.json'), manifestBytes);

@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Wire limits mirrored in the shared application parser and covered by tests.
+export const modelFeedPrefix = 'models/v1';
 export const manifestByteLimit = 4096;
 export const historyLimit = 32;
 const shared = names => names.map(name => `packages/shared/src/${name}.ts`);

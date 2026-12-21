@@ -16,8 +16,8 @@ test('only agent managers can probe/apply; fixed endpoints, manifest-only check,
   const routes = createModelCatalogRoutes({
     load: async () => installed, transport: async (url, opts) => {
       const u = String(url); calls.push(u); assert.equal(opts?.redirect, 'error');
-      if (u === 'https://models.propr.dev/v1/manifest.json') return Response.json({ schemaVersion: 1, previousRevisions: mode === 'behind' ? [] : ['0'.repeat(64)], revision: mode === 'stale' ? '1'.repeat(64) : rev, changedAt: '2026-12-20T12:00:00Z' });
-      assert.equal(u, 'https://models.propr.dev/v1/catalog-' + rev + '.json');
+      if (u === 'https://catalog.propr.dev/models/v1/manifest.json') return Response.json({ schemaVersion: 1, previousRevisions: mode === 'behind' ? [] : ['0'.repeat(64)], revision: mode === 'stale' ? '1'.repeat(64) : rev, changedAt: '2026-12-20T12:00:00Z' });
+      assert.equal(u, 'https://catalog.propr.dev/models/v1/catalog-' + rev + '.json');
       return new Response(mode === 'oversize' ? 'x'.repeat(CATALOG_BYTE_LIMIT + 1) : mode === 'corrupt' ? 'bad' : raw);
     }, persist: async (manifest, bytes) => { assert.equal(bytes, raw); writes++; return installed = { ...installed, revision: manifest.revision, changedAt: manifest.changedAt, source: 'downloaded' }; }
   });
@@ -31,7 +31,7 @@ test('only agent managers can probe/apply; fixed endpoints, manifest-only check,
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/config/agents/model-catalog`;
   const send = (body?: unknown, admin = true) => fetch(url + (body ? '/apply' : ''), { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...(admin ? { 'x-manager': '1' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
   assert.equal((await send(undefined, false)).status, 403); assert.equal((await send({ revision: rev }, false)).status, 403); assert.equal(calls.length, 0);
-  assert.equal((await (await send()).json()).check, 'available'); await send(); assert.deepEqual(calls, ['https://models.propr.dev/v1/manifest.json']); assert.equal(writes, 0);
+  assert.equal((await (await send()).json()).check, 'available'); await send(); assert.deepEqual(calls, ['https://catalog.propr.dev/models/v1/manifest.json']); assert.equal(writes, 0);
   assert.equal((await send({ revision: rev, url: 'https://example.test/' })).status, 400);
   mode = 'behind'; const callCount = calls.length;
   assert.equal((await send({ revision: rev })).status, 409);

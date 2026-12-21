@@ -1,7 +1,7 @@
 # Publishing the model catalog
 
 ProPR can obtain model metadata independently of an app or Docker release. The
-official feed has one origin, `https://models.propr.dev`. There is no token in
+official model feed lives at `https://catalog.propr.dev/models/v1/`. There is no token in
 ProPR installations and no instance credentials or user data in the feed.
 
 The reviewed main-branch registry in `packages/shared/src/modelDefinitions.ts`
@@ -25,14 +25,14 @@ From a clean checkout with Git history and the Node version from `.nvmrc`:
 ```sh
 node --test test/modelCatalogPublication.test.mjs
 node scripts/model-catalog/generate.mjs /tmp/propr-model-feed
-cat /tmp/propr-model-feed/v1/manifest.json
+cat /tmp/propr-model-feed/models/v1/manifest.json
 ```
 
 The generator reads **commits**, not working-tree edits. It emits:
 
-- `v1/catalog-<sha256>.json`: version 1 catalog, ordered per provider. The
+- `models/v1/catalog-<sha256>.json`: version 1 catalog, ordered per provider. The
   revision is the SHA-256 digest of exactly these UTF-8 bytes.
-- `v1/manifest.json`: `schemaVersion`, `revision`, `changedAt` (UTC) and
+- `models/v1/manifest.json`: `schemaVersion`, `revision`, `changedAt` (UTC) and
   `previousRevisions` (up to 32 distinct preceding catalog digests, newest to
   oldest on first-parent main). No-op changes, duplicate digests and the
   current digest are excluded. This order does not rely on commit timestamps.
@@ -50,8 +50,10 @@ Publishing defaults to **off**. Building/testing the PR does not create a bucket
 change DNS, use a paid service or release any part of ProPR. To opt in:
 
 1. Create a dedicated Cloudflare R2 bucket named `propr-model-catalog` and
-   connect `models.propr.dev` as its custom domain. The bucket will contain
-   only public catalog files. Do not mix it with private files or other sites.
+   connect `catalog.propr.dev` as its custom domain. This bucket is dedicated
+   to the public model feed. Do not mix it with private files or other sites.
+   If another catalog is added later, route its prefix separately and give it
+   its own bucket and publishing credentials; preserve the model URLs.
    Disable r2.dev public access. Don't configure a cache rule that overrides the
    manifest's `Cache-Control: no-store`. Keep immutable blobs at their stable URLs.
 2. Create an R2 S3 API token with **Object Read & Write scoped to this bucket
