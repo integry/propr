@@ -49,8 +49,8 @@ describe('AgentTankSidebar Grok rows', () => {
     expect(screen.getByRole('button', { name: /Grok/ })).toBeInTheDocument();
     const weekly = screen.getByText('Weekly');
     const monthly = screen.getByText('Monthly');
-    expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
-    expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
+    expect(weekly).not.toHaveAttribute('title');
+    expect(monthly).not.toHaveAttribute('title');
     expect(weekly.parentElement).toHaveTextContent('11%');
     expect(monthly.parentElement).toHaveTextContent('55%');
   });

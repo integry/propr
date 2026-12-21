@@ -9,7 +9,8 @@ import { fixture, now, user } from './dashboard-sections.fixture';
 const HOUR = 3_600_000;
 const PREVIEWS = '../.propr/previews';
 
-const usage = { enabled: true, agents: {
+const measuredAt = new Date(now).toISOString();
+const usage = { enabled: true, measuredAt: { claude: measuredAt, codex: measuredAt, antigravity: measuredAt }, agents: {
   claude: { name: 'claude', usage: { session: { percent: 34, resetsIn: '2h 10m' }, weeklyAll: { percent: 61, resetsIn: '3d 4h' }, weeklyFable: { percent: 44, resetsIn: '3d 4h' } } },
   codex: { name: 'codex', usage: { fiveHour: { percentUsed: 12, resetsIn: '1h 05m' }, weekly: { percentUsed: 47, resetsIn: '4d 2h' } } },
   antigravity: { name: 'antigravity', usage: { models: [
@@ -154,7 +155,23 @@ test('hovering a sidebar metric charts its last two periods', async ({ page }) =
   const overlay = page.getByRole('dialog', { name: 'Claude · Session usage history' });
   await expect(overlay).toBeVisible();
   await expect(overlay).toContainText('Last 10 hours');
+  await expect(overlay).toContainText(/Resetin 2h 10m/);
+  await expect(overlay.locator('time')).toHaveAttribute('datetime', new Date(now + 130 * 60_000).toISOString());
+  await expect(session.getByTestId('usage-window-marker')).toBeVisible();
+  await expect(session.locator('[title]:not([title=""])')).toHaveCount(0);
   await expect(overlay.getByTestId('usage-metric-history-chart').locator('.recharts-area')).toHaveCount(1);
+  const track = await session.getByTestId('usage-window-marker').evaluate(marker => {
+    const parent = marker.parentElement!;
+    return { position: (marker.getBoundingClientRect().x - parent.getBoundingClientRect().x) / parent.clientWidth,
+      fill: parent.firstElementChild!.getBoundingClientRect().width / parent.clientWidth };
+  });
+  expect(track.position).toBeCloseTo(1 - 130 / 300, 1);
+  expect(track.fill).toBeCloseTo(0.34, 1);
+  const x = await overlay.locator('.recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value').first().boundingBox();
+  const y = await overlay.locator('.recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value').filter({ hasText: /^0%$/ }).boundingBox();
+  expect(x).not.toBeNull();
+  expect(y).not.toBeNull();
+  expect(x!.y - (y!.y + y!.height)).toBeGreaterThanOrEqual(1);
   const query = requests.find(url => url.searchParams.get('metric') === 'session')!;
   expect(Number(query.searchParams.get('until')) - Number(query.searchParams.get('since'))).toBe(10 * HOUR);
 
@@ -185,6 +202,9 @@ test('tapping a weekly metric in the mobile usage sheet charts two weeks', async
   const overlay = page.getByRole('dialog', { name: /Antigravity · Gemini 4 Argon Weekly Limit usage history/ });
   await expect(overlay).toBeVisible();
   await expect(overlay).toContainText('Last 14 days');
+  await expect(overlay).toContainText('in 3d 16h 30m');
+  await expect(overlay.locator('time')).toHaveAttribute('datetime', new Date(now + 88.5 * HOUR).toISOString());
+  await expect(argon.getByTestId('usage-window-marker')).toBeVisible();
   const query = requests.find(url => url.searchParams.get('metric') === 'model:Gemini 4 Argon Weekly Limit')!;
   expect(Number(query.searchParams.get('until')) - Number(query.searchParams.get('since'))).toBe(14 * 24 * HOUR);
   await expect(overlay.getByRole('button', { name: 'Close usage history' })).toBeVisible();
@@ -200,8 +220,9 @@ test('tapping a weekly metric in the mobile usage sheet charts two weeks', async
 });
 
 test('canonical quotas fit the sidebar and a narrow mobile usage sheet without clipping', async ({ page }) => {
-  const quota = (type: string, label: string, model: string | null, remaining_percent: number) => ({
-    type, label, model, remaining_percent, used_percent: null, resets_at: null, resets_in_seconds: null,
+  const resetAt = new Date(now + 2 * HOUR).toISOString();
+  const quota = (type: string, label: string, model: string | null, remaining_percent: number, resets_at: string | null = null) => ({
+    type, label, model, remaining_percent, used_percent: null, resets_at, resets_in_seconds: null,
   });
   const agents = {
     claude: { name: 'claude', usage: null, windows: [
@@ -213,7 +234,7 @@ test('canonical quotas fit the sidebar and a narrow mobile usage sheet without c
     antigravity: { name: 'antigravity', usage: null, windows: [
       quota('weekly', 'Gemini · Weekly Limit Remaining', 'Gemini', 1.39),
       quota('five_hour', 'Gemini · Five Hour Limit Remaining', 'Gemini', 99.67),
-      quota('weekly', 'Claude and GPT · Weekly Limit Remaining', 'Claude and GPT', 89.02),
+      quota('weekly', 'Claude and GPT · Weekly Limit Remaining', 'Claude and GPT', 89.02, resetAt),
       quota('five_hour', 'Claude and GPT · Five Hour Limit Remaining', 'Claude and GPT', 100),
     ] },
   };
@@ -245,5 +266,14 @@ test('canonical quotas fit the sidebar and a narrow mobile usage sheet without c
       .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
       .map(el => el.textContent));
     expect(clipped).toEqual([]);
+    const sharedPool = panel.getByRole('button', { name: 'Claude and GPT · Weekly Limit 10.98% used' });
+    await expect(sharedPool.locator('[title]:not([title=""])')).toHaveCount(0);
+    await sharedPool.click();
+    const details = page.getByRole('dialog', { name: 'Antigravity · Claude and GPT · Weekly Limit usage history' });
+    await expect(details).toBeVisible();
+    await expect(details).toContainText('in 2h');
+    await expect(details.locator('time')).toHaveAttribute('datetime', resetAt);
+    await details.getByRole('button', { name: 'Close usage history' }).click();
+    await expect(details).toBeHidden();
   }
 });

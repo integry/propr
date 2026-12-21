@@ -4,8 +4,6 @@ import { getAgentTankUsage, AgentTankUsageResponse, AgentUsageData } from '../ap
 import { ProviderLogo } from './ui/ProviderLogo';
 import {
   getAllMetrics,
-  getPrimaryMetric,
-  getMetricTooltip,
   accountDisplayName,
   accountStatusLabel,
   getProviderRank,
@@ -15,6 +13,7 @@ import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/si
 import { useAgentUsageAccountRevision } from '../hooks/useAgentUsageAccountRevision';
 import { useLiveResource } from '../hooks/useLiveResource';
 import { useManualUsageRefresh } from './agentTankManualRefresh';
+import { usageReset, type UsageReset } from './usageHistory/usageReset';
 import { UsageMetricHistoryTrigger } from './usageHistory/UsageMetricHistoryOverlay';
 import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory';
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
@@ -66,15 +65,14 @@ function defaultExpansion(agents: AgentUsageData[], expandAll: boolean): Set<str
     : new Set();
 }
 
-const MetricRow: React.FC<{ metric: UsageMetric }> = ({ metric }) => (
+const MetricRow: React.FC<{ metric: UsageMetric; reset: UsageReset }> = ({ metric, reset }) => (
   <div className="flex min-h-5 min-w-0 items-center gap-1.5 touch:min-h-11">
     <span
       className="min-w-0 flex-1 text-[11px] leading-snug text-slate-600 [overflow-wrap:anywhere]"
-      title={getMetricTooltip(metric)}
     >
       {metric.displayLabel ?? metric.label}
     </span>
-    <UsageGauge percent={metric.percent} />
+    <UsageGauge percent={metric.percent} elapsedPercent={reset.elapsedPercent} />
   </div>
 );
 
@@ -92,6 +90,10 @@ const RowQuotaError: React.FC<{ expanded: boolean; detail?: string }> = ({ expan
 
 interface AgentRowProps {
   agent: AgentUsageData;
+  now: number;
+  measuredAt?: string;
+  /** A failed refresh retained this sample; do not present its reset as current. */
+  usageReadFailed?: boolean;
   expanded: boolean;
   onToggle: () => void;
   // Compact sidebar rows stay collapsed: no chevron and no toggle, so a click
@@ -147,11 +149,18 @@ function usageTreeRows(metrics: UsageMetric[]) {
   return children;
 }
 
-export const AgentRow: React.FC<AgentRowProps> = ({
-  agent, expanded, onToggle, collapsible = true, staleTitle: stale, staleFailure,
-}) => {
+function observedMetrics(agent: AgentUsageData, staleTitle?: string, lastReadFailed?: boolean): UsageMetric[] {
   const metrics = getAllMetrics(agent);
-  const primaryMetric = getPrimaryMetric(agent);
+  const lastKnown = staleTitle || lastReadFailed || agent.accountState === 'stale' || agent.accountState === 'error';
+  return lastKnown ? metrics.map(metric => ({ ...metric, stale: true })) : metrics;
+}
+
+export const AgentRow: React.FC<AgentRowProps> = ({
+  agent, now, measuredAt, usageReadFailed, expanded, onToggle, collapsible = true, staleTitle: stale, staleFailure,
+}) => {
+  const metrics = observedMetrics(agent, stale, usageReadFailed);
+  const primaryMetric = metrics[0];
+  const resetFor = (metric: UsageMetric) => usageReset(metric, agent.lastUpdated ?? measuredAt, now);
   const quotaErrorDetail = rowQuotaErrorDetail(agent, stale, staleFailure);
   // Only metrics or a distinct error explanation make this an accordion
   // parent. A provider with just a status label is a leaf.
@@ -186,6 +195,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({
         <AgentRowStatus
           agent={agent}
           primaryMetric={primaryMetric}
+          elapsedPercent={primaryMetric && resetFor(primaryMetric).elapsedPercent}
           expanded={expanded}
           fullWidth={fullTrack}
           quotaErrorDetail={quotaErrorDetail}
@@ -207,28 +217,31 @@ export const AgentRow: React.FC<AgentRowProps> = ({
           tree-view text-under-text alignment. */}
       {expanded && metrics.length > 0 && !quotaErrorDetail && (
         <div className="ml-[7px] mt-0.5 min-w-0">
-          {children.map((child, idx) => (
-            <div key={idx} className={`relative min-w-0 ${child.metric?.group ? 'pl-[41px]' : 'pl-[33px]'}`}>
-              <span
-                aria-hidden="true"
-                className={`absolute left-0 top-0 w-px bg-gray-200 ${
-                  idx === children.length - 1 ? 'h-1/2' : 'bottom-0'
-                }`}
-              />
-              {child.metric ? (
-                // Hovering or tapping a metric opens its last two periods of history.
-                <UsageMetricHistoryTrigger agent={agent.name} metric={child.metric}>
-                  <MetricRow metric={child.metric} />
-                </UsageMetricHistoryTrigger>
-              ) : (
-                <div className="flex min-h-5 min-w-0 items-center">
-                  <span className="min-w-0 text-[11px] font-medium text-slate-700 [overflow-wrap:anywhere]" title={child.group}>
-                    {child.group}
-                  </span>
-                </div>
-              )}
-            </div>
-          ))}
+          {children.map((child, idx) => {
+            const reset = child.metric && resetFor(child.metric);
+            return (
+              <div key={idx} className={`relative min-w-0 ${child.metric?.group ? 'pl-[41px]' : 'pl-[33px]'}`}>
+                <span
+                  aria-hidden="true"
+                  className={`absolute left-0 top-0 w-px bg-gray-200 ${
+                    idx === children.length - 1 ? 'h-1/2' : 'bottom-0'
+                  }`}
+                />
+                {child.metric && reset ? (
+                  // Hovering or tapping a metric opens its last two periods of history.
+                  <UsageMetricHistoryTrigger agent={agent.name} metric={child.metric} reset={reset}>
+                    <MetricRow metric={child.metric} reset={reset} />
+                  </UsageMetricHistoryTrigger>
+                ) : (
+                  <div className="flex min-h-5 min-w-0 items-center">
+                    <span className="min-w-0 text-[11px] font-medium text-slate-700 [overflow-wrap:anywhere]" title={child.group}>
+                      {child.group}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -360,6 +373,9 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
     <AgentRow
       key={agent.name}
       agent={agent}
+      now={now}
+      measuredAt={usage?.measuredAt?.[agent.name]}
+      usageReadFailed={Boolean(usageError)}
       expanded={expandedAgents.has(agent.name)}
       onToggle={() => toggleAgent(agent.name)}
       staleTitle={freshness.rowTitle(agent.name)}
@@ -387,6 +403,9 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
             <AgentRow
               key={agent.name}
               agent={agent}
+              now={now}
+              measuredAt={usage?.measuredAt?.[agent.name]}
+              usageReadFailed={Boolean(usageError)}
               expanded={false}
               onToggle={() => undefined}
               collapsible={false}
