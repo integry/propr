@@ -465,7 +465,9 @@ export class SpriteInventory {
             }
         } catch (error) {
             if (spriteGone(error)) return deleted;
-            throw error;
+            // Do not leak SDK response bodies. Errors outside this provider
+            // boundary (such as lease loss) retain their actual type/reason.
+            throw new Error('Could not confirm Sprite deletion');
         }
         throw new Error('Sprite still exists after deletion');
     }

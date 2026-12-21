@@ -137,7 +137,9 @@ export class SpritePool {
             if (this.inventory || !spriteGone(error)) {
                 await this.inventory?.finish(sprite.name, 'abandon');
                 logger.error({ sprite: sprite.name }, 'Could not delete Sprite');
-                // SDK errors can include untrusted provider response bodies.
+                // The shared inventory sanitizes the SDK at the provider boundary.
+                // Keep its actionable local errors (e.g. lost lease) intact.
+                if (this.inventory) throw error;
                 throw new Error('Could not confirm Sprite deletion');
             }
         }

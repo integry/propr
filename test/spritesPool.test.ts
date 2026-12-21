@@ -260,6 +260,17 @@ test('an acknowledged delete that leaves the machine visible keeps its cap slot'
     assert.equal((await status()).awaitingCleanup, 0);
 });
 
+for (const shared of [false, true]) {
+    test(`deleting with a revoked token hides opaque SDK response text (shared pool: ${shared})`, async t => {
+        const { open, provider } = fixture();
+        const pool = new SpritePool(provider, shared ? await open() : undefined);
+        t.after(() => pool.close());
+        const slot = await pool.acquire(new AbortController().signal);
+        provider.deleteSprite = async () => { throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { statusCode: 403 }); };
+        await assert.rejects(pool.discard(slot.sprite), error => error instanceof Error && error.message === 'Could not confirm Sprite deletion' && !error.cause);
+    });
+}
+
 test('different deployments in one provider organization and Redis database have separate inventories', async t => {
     const { redis, provider } = fixture();
     const first = await SpriteInventory.open(provider, { DATA_DIR: data, PROPR_INSTANCE_ID: 'one' }, redis);
