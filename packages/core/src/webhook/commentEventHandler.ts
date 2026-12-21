@@ -24,7 +24,7 @@ import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
 import { ultrafixInstructionSource, ultrafixInstructionCount, ultrafixInstructionText, prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
-import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
+import { catalogModel } from '../config/modelCatalogView.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { hasAutoCiPrLabel } from './autoCiPrLabel.js';
@@ -77,7 +77,7 @@ function loadUltrafixDeps(): UltrafixDeps {
 }
 
 async function isKnownOrConfiguredModel(model: string): Promise<boolean> {
-    if (MODEL_INFO_MAP[model]) {
+    if (catalogModel(model)) {
         return true;
     }
 

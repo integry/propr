@@ -127,6 +127,7 @@ test('CLI runtime client reaches the registered PATCH using just agent managemen
     next();
   });
   registerRouteEntries(app, createAgentConfigRouteEntries({
+    getModelCatalog: () => assert.fail(), applyModelCatalog: () => assert.fail(),
     ...h.routes, getSyntheticAgents: () => assert.fail('unrelated read'),
     postSyntheticAgents: () => assert.fail('unrelated write'),
     getDotWakeEmail: () => assert.fail('unrelated read'),

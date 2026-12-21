@@ -1,3 +1,4 @@
+import { hasInstalledModelCatalog } from './modelCatalogStore.js';
 import {
     agentTankModeFromLegacyEnabled,
     normalizeAgentTankMode,
@@ -145,11 +146,12 @@ export async function saveAgents(agents: AgentConfig[]): Promise<boolean> {
 
 export async function migrateAgentConfigs(): Promise<boolean> {
     try {
+        const preserveUnlisted = await hasInstalledModelCatalog();
         const agents = await getConfigStrict<AgentConfig[]>('agents', []);
         let migrated = false;
 
         for (const agent of agents) {
-            migrated = migrateAgentConfig(agent) || migrated;
+            migrated = migrateAgentConfig(agent, preserveUnlisted) || migrated;
         }
 
         const bundleImage = generateAgentBundleImageTag(getAgentCliVersionMatrix(agents), computeContentHash());
