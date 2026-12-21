@@ -230,10 +230,17 @@ The owner and instances with no conclusive receipt use the usual PR label,
 head and failure checks. This neither forwards events nor withdraws work
 already queued.
 
+Automatic conflict resolution also skips a proven peer-owned PR before
+reserving a Redis attempt or queueing a job. This covers pull-request events,
+base-branch pushes and the repair sweep. If the check is reached after an
+auto-merge branch update reports a conflict, the peer also suppresses the
+waiting comment. This does not change the earlier auto-merge branch-update
+request, manual commands or clean-branch updates.
+
 There is no automatic minting, registration, distribution, lease or transfer
-protocol in this increment. Existing queued work, other CI-triggered work, branch and
-conflict sweeps, status updates, direct API submissions and delivery policy are
-not governed by this check. Do not treat this as safe shared-repository mode;
+protocol in this increment. Existing queued work, other CI-triggered work,
+clean-branch sweeps, status updates, direct API submissions and delivery
+policy are not governed by these additions. Do not treat this as safe shared-repository mode;
 without an independently verified setup, keep repository lists disjoint.
 
 ### Rollout boundary
