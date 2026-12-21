@@ -10,6 +10,15 @@ const step = (seconds: number, status: string, run?: string, runner = 'pm-machin
 const digest = `sha256:${'a'.repeat(64)}`;
 
 describe('selected runner details', () => {
+  it('shows only a matched slot receipt on the original attempt, not a released slot or provider deletion', () => {
+    const slot = (run: string, reapedAt?: string) => entry(1, { event: 'agent.runner.startup',
+      remoteRunner: { step: 'slot', status: 'completed', run, runner: 'remote', reapedAt } });
+    const { attempts } = runnerRunDetails([slot('old', at(15)), entry(3, { event: 'agent.runner.teardown',
+      remoteRunner: { run: 'old', runner: 'remote', outcome: 'unconfirmed' } }), slot('new'), slot('bad', 'not-a-date')])!;
+    expect(attempts.map(a => a.teardown)).toEqual([[{ label: 'Removal not confirmed', at: at(3) },
+      { label: 'Runner reported lease cleanup', at: at(15) }], undefined, undefined]);
+  });
+
   it('prefers the configured placement and shows recorded, finite usage and immutable identifiers only', () => {
     const detail = runnerRunDetails([
       entry(0, { event: 'agent.runtime', agentRuntime: { agentAlias: 'codex', agentType: 'codex', cliVersion: '1.2.3', image: `https://private.example/path@${digest}` } }),

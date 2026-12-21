@@ -49,6 +49,8 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
           },
         }] : []),
         step(2, 'started'), step(5, old ? 'failed' : 'completed'),
+        ...(old ? [{ state: 'CLAUDE_EXECUTION', timestamp: at(6), metadata: { event: 'agent.runner.startup',
+          remoteRunner: { runner: 'internal-machine-ref', run: name, status: 'completed', step: 'slot', reapedAt: at(22) } } }] : []),
         ...(running ? [step(6, 'started', 'clone')] : []),
         ...(old || running ? [] : [step(6, 'started', 'clone'), step(9, 'completed', 'clone'), {
           state: 'CLAUDE_EXECUTION', timestamp: at(11), reason: 'Runner reconnected', metadata: {
@@ -89,6 +91,7 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
   }
   await expect(disclosure.getByRole('list', { name: 'Runner setup' })).toContainText('Clone repository');
   const teardown = disclosure.getByRole('list', { name: 'Runner teardown' });
+  await expect(disclosure.getByText('Runner reported lease cleanup')).toHaveCount(0);
   if (width === 390) await expect(teardown).toHaveCount(0);
   else if (width === 320) await expect(teardown).toContainText('Lease elapsed; removal not confirmed; admission holder released');
   else await expect(teardown).toContainText('Execution confirmed gone; admission holder released');
@@ -112,6 +115,9 @@ for (const width of [320, 390, 1440]) test(`opens keyboard-accessible, selected-
   await expect(disclosure.getByRole('list', { name: 'Runner setup' })).toContainText('Failed');
   await expect(teardown).toContainText('Lease elapsed; removal not confirmed');
   await expect(teardown).not.toContainText('holder released');
+  const cleanup = teardown.getByRole('listitem').filter({ hasText: 'Runner reported lease cleanup' });
+  await expect(cleanup).toBeVisible();
+  await expect(cleanup.locator('time')).toHaveAttribute('datetime', at(22));
   await expect(disclosure.getByText('Measured usage')).toHaveCount(0);
   await expect(disclosure.getByRole('list', { name: 'Runner connection' })).toHaveCount(0);
 });
