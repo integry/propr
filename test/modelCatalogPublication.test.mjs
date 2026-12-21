@@ -7,7 +7,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
-import { buildRequired, manifestByteLimit, historyLimit, sources, validationSources } from '../scripts/model-catalog/paths.mjs';
+import { buildRequired, firstParentCommits, manifestByteLimit, historyLimit, sources, validationSources } from '../scripts/model-catalog/paths.mjs';
 import { generateCatalog } from '../scripts/model-catalog/generate.mjs';
 import { publishCatalog, r2Store } from '../scripts/model-catalog/publish.mjs';
 
@@ -97,6 +97,47 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   assert.equal(accepted.agents.codex.find(row=>row.shortAlias==='astra').id,'gpt-6.4-astra');
   assert.equal(accepted.agents.codex.find(row=>row.id==='gpt-6.3-astra').shortAlias,'gpt63-astra');
   assert.equal(accepted.agents.dot[0].id,'dot-gpt-6.4-astra');
+});
+
+test('real PR merge history yields only object IDs and records the main-side catalog change', t => {
+  const repo = temp(t), output = temp(t);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding:'utf8', stdio:'pipe' }).trim();
+  const staged = (day, ...args) => execFileSync('git', args, { cwd: repo, stdio:'pipe',
+    env: { ...process.env,GIT_AUTHOR_DATE:when(day),GIT_COMMITTER_DATE:when(day) } });
+  const merge = (day, branch) => staged(day, 'merge','--no-ff','-m','synthetic PR merge',branch);
+  const commit = day => { git('add','.'); staged(day,'commit','-m',`fixture ${day}`); return git('rev-parse','HEAD'); };
+  git('init','-b','main');
+  git('config','user.name','Fixture'); git('config','user.email','fixture@example.invalid');
+  git('config','commit.gpgsign','false');
+  git('config','log.decorate','full');
+  git('config','format.pretty','fuller');
+  writeFileSync(join(repo,'README.md'),'seed'); commit(1);
+  git('checkout','-b','introduce-catalog');
+  for(const file of [...sources,...validationSources]) { mkdirSync(dirname(join(repo,file)),{ recursive: true }); cpSync(join(root,file),join(repo,file)); }
+  const topic = commit(2); git('checkout','main'); merge(3,'introduce-catalog');
+  const introduced = git('rev-parse','HEAD');
+  const installed = generateCatalog(repo,output);
+  assert.equal(installed.changedAt,when(3));
+  assert.deepEqual(installed.previousRevisions,[]);
+  assert.deepEqual(firstParentCommits(git,'HEAD',sources),[introduced]);
+  assert.notEqual(introduced,topic);
+
+  git('checkout','-b','catalog-update');
+  const f = join(repo,sources[2]);
+  writeFileSync(f,readFileSync(f,'utf8').replace("name: 'GPT-6.3 Astra'","name: 'GPT-6.3 Astra New'"));
+  commit(4); git('checkout','main'); merge(5,'catalog-update');
+  const changed = git('rev-parse','HEAD');
+  const update = generateCatalog(repo,output);
+  assert.notEqual(update.revision,installed.revision);
+  assert.equal(update.changedAt,when(5));
+  assert.deepEqual(update.previousRevisions,[installed.revision]);
+
+  git('checkout','-b','unrelated-update');
+  writeFileSync(join(repo,'README.md'),'different'); commit(6);
+  git('checkout','main'); merge(7,'unrelated-update');
+  assert.deepEqual(generateCatalog(repo,output),update);
+  assert.deepEqual(firstParentCommits(git,'HEAD',sources),[changed,introduced]);
+  assert.deepEqual(firstParentCommits(git,'HEAD',sources,1),[changed]);
 });
 
 test('first-parent revision proof is bounded and retains newest unique digests', t => {

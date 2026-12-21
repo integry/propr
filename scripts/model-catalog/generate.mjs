@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 
-import { historyLimit, manifestByteLimit, sources, validationSources } from './paths.mjs';
+import { firstParentCommits, historyLimit, manifestByteLimit, sources, validationSources } from './paths.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const git = (cwd, ...args) => execFileSync('git', args, {
@@ -26,7 +26,7 @@ function projectedAt(cwd, revision, validate = false) {
   try {
     writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
     for (const path of validate ? [...sources, ...validationSources] : sources) {
-      const code = git(cwd, 'show', `${revision}:${path}`);
+      const code = git(cwd, 'cat-file', 'blob', `${revision}:${path}`);
       writeFileSync(join(dir, path.split('/').at(-1).replace(/\.ts$/, '.js')), stripTypeScriptTypes(code));
     }
     const module = pathToFileURL(join(dir, 'modelCatalogFeed.js')).href;
@@ -44,8 +44,7 @@ function projectedAt(cwd, revision, validate = false) {
 }
 
 export function generateCatalog(cwd, out) {
-  const commits = git(cwd, 'log', '--first-parent', '--diff-merges=first-parent', '--format=%H', 'HEAD', '--', ...sources)
-    .trim().split('\n').filter(Boolean);
+  const commits = firstParentCommits((...args) => git(cwd, ...args), 'HEAD', sources);
   if (!commits.length) throw Error('No catalog commits');
   const bytes = projectedAt(cwd, 'HEAD', true);
   if (!bytes) throw Error('No catalog defined at HEAD');
@@ -68,7 +67,7 @@ export function generateCatalog(cwd, out) {
     && !git(cwd, 'rev-list', '--parents', '-1', changed).trim().includes(' ')) {
     throw Error('Fetch full Git history to determine the last model change');
   }
-  const changedAt = new Date(git(cwd, 'show', '-s', '--format=%cI', changed).trim()).toISOString();
+  const changedAt = new Date(git(cwd, 'show', '--no-patch', '--no-show-signature', '--no-notes', '--no-decorate', '--format=%cI', changed).trim()).toISOString();
   const manifest = { schemaVersion: 1, revision, changedAt, previousRevisions };
   const manifestBytes = JSON.stringify(manifest) + '\n';
   if (Buffer.byteLength(manifestBytes) > manifestByteLimit) throw Error('Oversized catalog manifest');

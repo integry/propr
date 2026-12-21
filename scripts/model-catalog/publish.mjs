@@ -1,6 +1,6 @@
 // Fixed-destination publication only. The build job has no production secret;
 // the deployment job executes no catalog code and installs no packages.
-import { historyLimit, inputs, manifestByteLimit } from './paths.mjs';
+import { firstParentCommits, historyLimit, inputs, manifestByteLimit } from './paths.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -138,7 +138,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     return execFileSync('git', args, { encoding: 'utf8', timeout: 30000, env }).trim();
   };
   if (git('rev-parse', 'HEAD') !== e.GITHUB_SHA) throw Error('Checkout differs from run commit');
-  const last = ref => git('log', '--diff-merges=first-parent', '--first-parent', '-1', '--format=%H', ref, '--', ...inputs);
+  const last = ref => {
+    const [commit] = firstParentCommits(git, ref, inputs, 1);
+    if (!commit) throw Error('No catalog inputs in Git history');
+    return commit;
+  };
   const candidate = last('HEAD');
   const isCurrent = () => {
     git('fetch', '--quiet', '--no-tags', 'https://github.com/integry/propr.git', 'refs/heads/main');

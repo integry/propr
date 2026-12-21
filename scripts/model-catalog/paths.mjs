@@ -13,6 +13,17 @@ export const sources = shared(['modelCatalogFeed', 'modelCatalogLifecycle', 'mod
 export const validationSources = shared(['modelCatalogValidation']);
 export const inputs = [...sources, ...validationSources, 'scripts/model-catalog', '.github/workflows/model-catalog.yml'];
 
+// Use revision plumbing, not log: --diff-merges=first-parent can add patch
+// text to "git log --format=%H" when a workflow builds a synthetic PR merge.
+export function firstParentCommits(git, ref, paths, limit) {
+  const max = limit === undefined ? [] : [`--max-count=${limit}`];
+  const commits = git('rev-list', '--first-parent', ...max, ref, '--', ...paths).trim().split('\n').filter(Boolean);
+  if (commits.some(commit => !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(commit))) {
+    throw Error('Invalid object ID in catalog history');
+  }
+  return commits;
+}
+
 export function buildRequired({ cwd, event, before, head }) {
   if (event !== 'push') return true; // manual dispatch and path-filtered PR checks
   if (!/^[a-f0-9]{40}$/.test(head ?? '')) throw Error('Invalid run commit');
