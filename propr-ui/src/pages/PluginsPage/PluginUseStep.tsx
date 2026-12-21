@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { slackMentionsOnly, slackSetupWarnings } from './pluginUi';
 import { Link } from 'react-router-dom';
 import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
 import { PluginStep, type PluginStepDisplay } from './PluginBits';
@@ -49,7 +50,7 @@ function RunnerUse({ view, runners }: { view: PluginView; runners: PluginRunners
 }
 
 /** Commands, webhooks, ProPR events and automation templates: what starts the plugin's work. */
-function TriggeredUses({ manifest, onShowWebhooks }: { manifest: PluginManifestView; onShowWebhooks: () => void }) {
+function TriggeredUses({ manifest, onShowWebhooks, mentionsOnly }: { manifest: PluginManifestView; mentionsOnly: boolean; onShowWebhooks: () => void }) {
   const { commands, webhooks, subscriptions, automationTemplates } = manifest.contributes;
   return (
     <>
@@ -70,7 +71,7 @@ function TriggeredUses({ manifest, onShowWebhooks }: { manifest: PluginManifestV
           <button type="button" className={buttonClass} onClick={onShowWebhooks}>Show webhook URLs</button>
         </Part>
       )}
-      {subscriptions.length > 0 && (
+      {subscriptions.length > 0 && !mentionsOnly && (
         <Part title="ProPR events">
           <p className="[overflow-wrap:anywhere]">It reacts to {subscriptions.join(', ')} on its own.</p>
         </Part>
@@ -97,12 +98,14 @@ export function PluginUseStep({ step, view, runners, onShowWebhooks }: {
   const { manifest } = view;
   const enabled = Boolean(view.installation?.enabled);
   if (!manifest) return null;
+  if (enabled && slackSetupWarnings(view).length) return <PluginStep step={step}><p>Complete Slack setup first.</p></PluginStep>;
   const { skills, commands, webhooks, subscriptions, automationTemplates } = manifest.contributes;
   const runnerTypes = manifest.contributes.runnerProviders?.length ?? 0;
   const servers = mcpServersOf(manifest).length;
   const nothing = !runnerTypes && !servers && !skills.length && !commands.length && !webhooks.length && !subscriptions.length && !automationTemplates.length;
   return (
     <PluginStep step={step}>
+      {slackMentionsOnly(view) && <p>Receives Slack mentions. ProPR event notifications are off.</p>}
       {!enabled && <p className="text-amber-800">Turn the plugin on first (step 4). Then:</p>}
       {runnerTypes > 0 && (enabled ? <RunnerUse view={view} runners={runners} /> : (
         <Part title="Run agents on it" testId="plugin-use-runners">
@@ -115,7 +118,7 @@ export function PluginUseStep({ step, view, runners, onShowWebhooks }: {
             <Link to={EXTENSION_LIBRARY_PATH} className={linkClass}>Skills &amp; MCP servers</Link>.</p>
         </Part>
       )}
-      <TriggeredUses manifest={manifest} onShowWebhooks={onShowWebhooks} />
+      <TriggeredUses manifest={manifest} onShowWebhooks={onShowWebhooks} mentionsOnly={slackMentionsOnly(view)} />
       {nothing && <p>It adds nothing to use yet.</p>}
     </PluginStep>
   );

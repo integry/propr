@@ -41,11 +41,12 @@ function slackTransport() {
   return { transport, requests };
 }
 
-async function setup(t: TestContext) {
-  const f = await pluginHandlerFixture(t, { pluginId: 'slack', official: true, repositories: null });
+async function setup(t: TestContext, mentionsOnly = false) {
+  const f = await pluginHandlerFixture(t, { pluginId: 'slack', official: true, repositories: null, enabled: false });
   await f.store.setConnection('1', 'slack', 'signing-secret', EVENTS.signingSecret);
   await f.store.setConnection('1', 'slack', 'bot-token', BOT_TOKEN);
-  await f.store.updateSettings('1', 'slack', { mode: 'app', repositoryChannels: { 'owner/allowed': 'C0APICHAN' }, allowedUsers: ['U0ALLOWED'], triggerLabel: 'AI' });
+  await f.store.updateSettings('1', 'slack', { mode: mentionsOnly ? 'incoming-webhook' : 'app', events: mentionsOnly ? [] : ['pull_request.opened', 'pull_request.merged'], repositoryChannels: { 'owner/allowed': 'C0APICHAN' }, allowedUsers: ['U0ALLOWED'], triggerLabel: 'AI' });
+  await f.store.setEnabled('1', 'slack', true);
   const slack = slackTransport();
   const clock = { now: EVENTS.receivedAt };
   const handlers = (id: string) => loadPluginHandlers(id, { includeDevelopment: false });
@@ -75,8 +76,8 @@ test('the Slack manifest\'s slack-v0 verification accepts the signed fixtures an
   }
 });
 
-test('the receiver answers the URL verification challenge, refuses unsigned or stale requests, and a verified mention creates one issue and replies in its thread', async t => {
-  const s = await setup(t);
+test('the receiver answers the URL verification challenge, refuses unsigned or stale requests, and a verified mention creates one issue and replies in its thread with outbound delivery off', async t => {
+  const s = await setup(t, true);
   const challenge = EVENTS.requests.urlVerification;
   assert.deepEqual(await s.send(challenge.body, headers(challenge)), { status: 200, contentType: 'text/plain', body: '3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P' });
   const forged = await s.send(challenge.body, headers(challenge, { 'x-slack-signature': `v0=${'0'.repeat(64)}` }));

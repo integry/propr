@@ -21,6 +21,7 @@ import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
+import { slackSetupBlockers } from './slackSetupReadiness.js';
 import { chatWebhookView } from './chatWebhookDestinations.js';
 import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
 import { PLUGIN_WEBHOOK_DESTINATION_TABLE } from './pluginWebhookDestinations.js';
@@ -139,7 +140,9 @@ export class PluginStore {
   private async view(pluginId: string, { manifest, row, secrets }: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
     const raw = pluginView(pluginId, manifest, row, secrets);
     if (!manifest) return raw;
-    const view = { ...raw, ...await outboundWebhookView(this.database, manifest, row, secrets), ...await chatWebhookView(this.database, manifest, row) };
+    const { setupBlockers = [], ...chat } = await chatWebhookView(this.database, manifest, row, secrets);
+    const view = { ...raw, ...await outboundWebhookView(this.database, manifest, row, secrets), ...chat };
+    view.enableBlockers.push(...setupBlockers);
     // A disabled plugin whose command another enabled plugin has cannot be enabled: say so before the attempt.
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;
     const snapshot = library ?? (await this.library.head()).snapshot;
@@ -378,7 +381,7 @@ export class PluginStore {
       if (enabled) {
         const outbound = pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && loaded.manifest
           ? await outboundWebhookEndpoints(trx, loaded.manifest, row, loaded.secrets) : undefined;
-        const blockers = [...enableBlockers(loaded.manifest, installationRecord(row), loaded.secrets, outbound), ...await this.commandConflicts(pluginId, loaded.manifest, trx)];
+        const blockers = [...enableBlockers(loaded.manifest, installationRecord(row), loaded.secrets, outbound), ...await slackSetupBlockers(trx, loaded.manifest, row, loaded.secrets), ...await this.commandConflicts(pluginId, loaded.manifest, trx)];
         if (blockers.length) throw new PluginError(409, `The plugin cannot be enabled: ${blockers.join('; ')}`);
       }
       await trx('plugin_installations').where({ plugin_id: pluginId }).update({ enabled, ...this.touched(actor, loaded) });

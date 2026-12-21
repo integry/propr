@@ -104,7 +104,79 @@ test('Discord and Teams need their default webhook URL to be enabled and while e
     await assert.rejects(s.store.setConnection('1', id, 'default-webhook', null), refused(409, /required while the plugin is enabled/), id);
   }
   // Slack is not marked: in app mode it posts with the bot token and needs no webhook URL.
-  assert.deepEqual((await s.store.install('1', 'slack')).enableBlockers, []);
+  assert.match((await s.store.install('1', 'slack')).enableBlockers.join(' '), /Default webhook URL/);
+});
+
+test('Slack requires a usable route before enabling, with no webhook secret or traffic exposed', async t => {
+  const s = await setup(t);
+  const added = await s.store.install('1', 'slack');
+  assert.match(added.enableBlockers.join(' '), /Default webhook URL/);
+  await s.store.updateSettings('1', 'slack', { events: ['pull_request.merged'] });
+  const audit = await s.database('plugin_audit').count({ n: '*' }).first();
+  await assert.rejects(s.store.setEnabled('1', 'slack', true), refused(409, /Default webhook URL/));
+  assert.deepEqual(await s.database('plugin_audit').count({ n: '*' }).first(), audit);
+  const next = await changeChatWebhookDestination(s.store, '1', 'slack', { type: 'create', input: { name: 'Release notes', url: SLACK_URL_2 } });
+  const [named] = next.chatWebhookDestinations!.destinations;
+  assert.match(next.enableBlockers.join(' '), /Repository destinations/);
+  await s.store.setRepositories('1', 'slack', ['Acme/routed']);
+  assert.match((await s.store.updateSettings('1', 'slack', { events: ['pull_request.merged'], repositoryDestinations: { 'acme/other': named.id } })).enableBlockers.join(' '), /included repository/);
+  const firstMappingWins = await s.store.updateSettings('1', 'slack', { events: ['pull_request.merged'],
+    repositoryDestinations: { 'Acme/routed': 'none', 'acme/routed': named.id } });
+  assert.match(firstMappingWins.enableBlockers.join(' '), /included repository/);
+  const valid = await s.store.updateSettings('1', 'slack', { events: ['pull_request.merged'], repositoryDestinations: { 'aCME/routed': named.id } });
+  assert.deepEqual(valid.enableBlockers, []);
+  const enabled = await s.store.setEnabled('1', 'slack', true);
+  assert.equal(enabled.installation?.enabled, true);
+  assert.equal(JSON.stringify(enabled).includes('otherpart'), false, 'the webhook secret is never part of the view');
+  assert.equal(s.sent.length, 0, 'Enable checks only saved configuration');
+  const response = await runPluginHandler('slack', 'notify', merged(6, 'acme/routed'), s.options);
+  assert.equal(response.outcome, 'succeeded', response.error ?? '');
+  assert.deepEqual(s.sent.map(request => request.url), [SLACK_URL_2]);
+
+  await s.store.setEnabled('1', 'slack', false);
+  await s.store.setConnection('1', 'slack', 'webhook-2', SLACK_URL);
+  const legacy = await s.store.updateSettings('1', 'slack', { events: ['pull_request.merged'], repositoryDestinations: { 'acme/routed': 'webhook-2' } });
+  assert.deepEqual(legacy.enableBlockers, []);
+  const runnersOnly = await s.store.updateSettings('1', 'slack', { events: ['runner.at_limit'], repositoryDestinations: { 'acme/routed': named.id } });
+  assert.match(runnersOnly.enableBlockers.join(' '), /runner events/);
+  await s.store.setConnection('1', 'slack', 'default-webhook', SLACK_URL);
+  assert.deepEqual((await s.store.setEnabled('1', 'slack', true)).enableBlockers, []);
+});
+
+test('Slack app outbound and signed-mention-only setups are independent of the webhook and each other', async t => {
+  const s = await setup(t);
+  await s.store.install('1', 'slack');
+  const bot = 'xoxb-12345-12345-test-only-token';
+  const channelMap = { 'acme/routed': 'C0123CHANNEL' };
+  const enabled = (value: boolean) => s.store.setEnabled('1', 'slack', value);
+  const configure = (settings: Record<string, unknown>) => s.store.updateSettings('1', 'slack', settings);
+
+  await configure({ mode: 'app', events: ['pull_request.merged'], repositoryChannels: channelMap });
+  await assert.rejects(enabled(true), refused(409, /Bot token/));
+  await s.store.setConnection('1', 'slack', 'bot-token', bot);
+  await configure({ mode: 'app', events: ['pull_request.merged'], repositoryChannels: { 'acme/routed': 'not-channel' } });
+  await assert.rejects(enabled(true), refused(409, /valid Default channel/));
+  await configure({ mode: 'app', events: ['pull_request.merged'], repositoryChannels: channelMap });
+  assert.equal((await enabled(true)).installation?.enabled, true, 'outbound app mode needs neither webhook URL nor signing secret');
+  await enabled(false);
+
+  await configure({ mode: 'incoming-webhook', events: [], repositoryChannels: channelMap, allowedUsers: ['U123USER'] });
+  await assert.rejects(enabled(true), refused(409, /Signing secret/));
+  await s.store.setConnection('1', 'slack', 'signing-secret', 'fixture-signing-secret');
+  await s.store.setRepositories('1', 'slack', ['acme/routed']);
+  await configure({ mode: 'incoming-webhook', events: [], repositoryChannels: { ...channelMap, 'acme/other': 'c0123channel' }, allowedUsers: ['U123USER'] });
+  await assert.rejects(enabled(true), refused(409, /exactly one included repository/));
+  await configure({ mode: 'incoming-webhook', events: [], repositoryChannels: channelMap, allowedUsers: ['oops'] });
+  await assert.rejects(enabled(true), refused(409, /Slack user or user group/));
+  await configure({ mode: 'app', events: [], repositoryChannels: channelMap, allowedUserGroup: 'S123ALLOWED' });
+  assert.equal((await enabled(true)).installation?.enabled, true, 'mentions-only is also ready in app mode');
+  await enabled(false);
+  await configure({ mode: 'incoming-webhook', events: [], repositoryChannels: channelMap, allowedUsers: ['U123USER'] });
+  assert.equal((await enabled(true)).installation?.enabled, true, 'mentions-only works without any webhook URL');
+  const output = await runPluginHandler('slack', 'notify', merged(9, 'acme/routed'), s.options);
+  assert.equal(output.outcome, 'succeeded', output.error ?? '');
+  assert.equal((output.result as { skipped: string })?.skipped, 'not_selected');
+  assert.equal(s.sent.length, 0);
 });
 
 test('the real ctx.http posts to the stored URL without a credential header, and the handler never sees the URL', async t => {
@@ -345,7 +417,7 @@ test('a preparation error cannot reschedule a webhook after an operator repoints
   assert.equal(ordinaryRefusal.outcome, 'failed');
   assert.notEqual(ordinaryRefusal.permanent, true, 'unchanged routes still keep the ordinary retry');
   const missed = await runPluginHandler('slack', 'notify', merged(7, 'acme/routed'), { ...s.options, lookup: async () => {
-    await s.store.updateSettings('1', 'slack', { repositoryDestinations: { 'acme/routed': 'webhook-2' } });
+    await s.store.updateSettings('1', 'slack', { events: ['pull_request.merged'], repositoryDestinations: { 'acme/routed': 'webhook-2' } });
     throw new Error('ordinary fixture lookup failure while destination was being prepared');
   } });
   assert.deepEqual(missed.result, { event: 'pull_request.merged', kind: 'pull_request.merged', destination: destination.id, skipped: 'destination_changed' });
