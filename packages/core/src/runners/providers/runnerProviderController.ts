@@ -57,12 +57,9 @@ import { freeRoom, hasCurrentSettings, isCurrentMachine } from './runnerProvider
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
+    TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRemoval, providerRetryDelayMs, resolveProviderTargets, type ProviderRemoval, type ProviderRunnerTargets,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type RunnerProviderCall, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
-
-/** Only the provider's observation of absence, not the controller's local destroyed state. */
-type ProviderRemoval = 'provider_confirmed' | void;
 
 interface Waiter { runner: string; signal?: AbortSignal }
 
@@ -170,9 +167,8 @@ export class RunnerProviderController {
         const provisioningId = await this.store.releaseClaim(claimId);
         if (!provisioningId) return;
         const machine = await this.store.get(provisioningId);
-        let removed: ProviderRemoval = undefined;
-        if (machine?.mode === 'ephemeral') removed = await this.destroy(machine, 'run_ended');
-        else if (machine?.state === 'ready') await this.store.transition(provisioningId, ['ready'], { idle_since: this.now() });
+        const removed = machine?.mode === 'ephemeral' ? await this.destroy(machine, 'run_ended') : undefined;
+        if (machine?.mode !== 'ephemeral' && machine?.state === 'ready') await this.store.transition(provisioningId, ['ready'], { idle_since: this.now() });
         this.kick();
         return removed;
     }
@@ -494,8 +490,7 @@ export class RunnerProviderController {
                 kind: 'runner_destroy', provider: provider.id, provisioningId: machine.provisioningId, machineId: machine.machineId, settings: machine.settings, attempt,
             });
             if (run.outcome !== 'succeeded') { error = run.error ?? 'destroy failed'; credential = run.credentialRefusal; }
-            else if (machine.machineId && run.result && typeof run.result === 'object' && !Array.isArray(run.result)
-                && run.result.removedMachineId === machine.machineId && run.result.provisioningId === machine.provisioningId) removed = 'provider_confirmed';
+            else removed = providerRemoval(machine, run.result);
         }
         if (error === null) {
             if (await this.store.transition(machine.provisioningId, ['destroying'], { state: 'destroyed', slot: null, instance_slot: null, destroyed_at: now, destroy_attempts: attempt, next_attempt_at: null })) {
