@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import { postCiFailureFollowups, type CiFailureEvidence } from '../packages/core/src/webhook/ciFailureFollowup.js';
 import { setupCiPrOwnership } from './fixtures/ciPrOwnership.js';
+import { setupPrOriginReceipt } from './fixtures/prOriginReceipt.js';
 
 setupCiPrOwnership();
 after(closeConnection);
@@ -19,26 +16,7 @@ const checks: CiFailureEvidence[] = ['build', 'unit'].map(name => ({
 }));
 
 test('only the owner publishes a CI report when both peers observe the same labeled PR', async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'propr-ci-origin-'));
-    const snapshot = join(dir, 'registry.json');
-    const previousPath = process.env.PROPR_PR_ORIGIN_REGISTRY_FILE;
-    const previousId = process.env.PROPR_INSTANCE_ID;
-    t.after(async () => {
-        if (previousPath === undefined) delete process.env.PROPR_PR_ORIGIN_REGISTRY_FILE;
-        else process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = previousPath;
-        if (previousId === undefined) delete process.env.PROPR_INSTANCE_ID;
-        else process.env.PROPR_INSTANCE_ID = previousId;
-        await rm(dir, { recursive: true, force: true });
-    });
-    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-    const payload = JSON.stringify(['propr-pr-origin-v1', 'github.com', '377', 42, 'instance-b']);
-    await writeFile(snapshot, JSON.stringify({
-        version: 1,
-        issuers: [{ id: 'instance-b', publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'), repositories: ['377'] }],
-        origins: [{ host: 'github.com', repositoryId: '377', pullRequestNumber: 42, issuer: 'instance-b',
-            signature: sign(null, Buffer.from(payload), privateKey).toString('base64url') }],
-    }), { mode: 0o600 });
-    process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = snapshot;
+    await setupPrOriginReceipt(t);
 
     async function run(local: string, prNumber = 42, baseRepo = repo, recovery = false, labeled = true) {
         process.env.PROPR_INSTANCE_ID = local;

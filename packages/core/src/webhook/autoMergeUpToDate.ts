@@ -65,6 +65,8 @@ export interface UpToDateTarget {
     prNumber: number;
     headSha: string;
     baseRef: string;
+    /** True only when the authenticated PR is assigned to another instance by the opt-in origin registry. */
+    isForeignBranchUpdate?: () => Promise<boolean>;
     log?: Log;
 }
 
@@ -356,6 +358,13 @@ export async function ensureUpToDateBeforeMerge(
         await leaveTurn(redis, target);
         await redis.del(k.marker);
         return 'up_to_date';
+    }
+
+    // Only the behind-branch update path consumes this opt-in receipt. Unknown
+    // ownership keeps existing behavior; GitHub writes and update turns belong to the owner.
+    if (await target.isForeignBranchUpdate?.()) {
+        (target.log ?? logger).debug({ owner, repo, prNumber, reason: 'foreign_pr_origin' }, 'Skipping peer-owned PR branch update');
+        return 'waiting';
     }
 
     const marker = await readMarker(redis, k.marker);

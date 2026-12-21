@@ -232,10 +232,12 @@ already queued.
 
 Automatic conflict resolution also skips a proven peer-owned PR before
 reserving a Redis attempt or queueing a job. This covers pull-request events,
-base-branch pushes and the repair sweep. If the check is reached after an
-auto-merge branch update reports a conflict, the peer also suppresses the
-waiting comment. This does not change the earlier auto-merge branch-update
-request, manual commands or clean-branch updates.
+base-branch pushes and the repair sweep. For `auto_merge.require_up_to_date`,
+if a comparison shows the head is behind, a peer with a verified foreign
+receipt does not claim an update turn or request a branch update. If ownership
+is discovered only after an update reports a conflict, the peer also suppresses
+the waiting comment. This does not change merges of already-current heads,
+manual commands or the separate clean-branch sweep.
 
 There is no automatic minting, registration, distribution, lease or transfer
 protocol in this increment. Existing queued work, other CI-triggered work,

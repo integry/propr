@@ -1,5 +1,6 @@
 import { epicSquashCommitFields, mergeCommitTitleFields } from '@propr/shared';
 import logger from '../utils/logger.js';
+import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 import { findPlanIssueByRepoAndPR, updatePlanIssueByPR, PlanIssueStatus } from '../config/planIssueManager.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
 import {
@@ -211,8 +212,11 @@ async function mergeEvaluatedHead(
         // GitHub refuses the merge if the head moved after the evaluation.
         merged = await performMergeAndPostActions(ctx, mergeMethod, headSha, stillOwned);
     };
-    if (decision.upToDate) await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log }, decision.upToDate, merge);
-    else await merge();
+    if (decision.upToDate) {
+        const isForeignBranchUpdate = async () => prInfo.originRepository !== undefined
+            && (await readPrOriginRegistry())?.(prInfo.originRepository, prNumber) === 'foreign';
+        await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log, isForeignBranchUpdate }, decision.upToDate, merge);
+    } else await merge();
     if (merged) await recordCheckMergeDecision(ctx, { arm: true, reason: decision.reason, ...(decision.method ? { method: decision.method } : {}) }, 'merged', baseRef);
     return merged ? 'resolved' : 'inconclusive';
 }
