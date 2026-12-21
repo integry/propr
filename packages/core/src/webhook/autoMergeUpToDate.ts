@@ -312,6 +312,9 @@ async function handleUpdateFailure(
         } catch (queueError) {
             log.warn({ owner: target.owner, repo: target.repo, prNumber: target.prNumber, error: (queueError as Error).message }, 'Failed to queue conflict resolution for a behind PR');
         }
+        // The resolver already logged the verified peer ownership. Do not turn
+        // that skip into a local waiting decision or GitHub comment.
+        if (resolution.reason === 'foreign_pr_origin') return 'waiting';
         const detail = resolution.queued
             ? 'automatic merge-conflict resolution was queued'
             : `automatic merge-conflict resolution did not start${resolution.reason ? ` (${resolution.reason})` : ''}`;

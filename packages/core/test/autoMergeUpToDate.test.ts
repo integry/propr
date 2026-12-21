@@ -253,6 +253,18 @@ test('a conflicting update uses the opt-in conflict resolution when it is enable
     assert.equal(github.comments.length, 0);
 });
 
+test('a peer-owned conflict fallback does not post, record a decision or merge', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1, updateError: { status: 422, message: 'merge conflict between base and head' } } });
+    const queueConflictResolution = mock.fn(async () => ({ queued: false, reason: 'foreign_pr_origin' }));
+    const merge = mock.fn(async () => {});
+    assert.equal(await mergeWhenUpToDate(target(7), settings, merge, deps(github, { queueConflictResolution })), 'waiting');
+    assert.equal(queueConflictResolution.mock.callCount(), 1);
+    assert.equal(merge.mock.callCount(), 0);
+    assert.deepEqual(github.comments, []);
+    assert.deepEqual(decisions, []);
+    assert.equal([...redis.values.keys()].some(key => /:(turn|merging):/.test(key)), false);
+});
+
 test('a conflicting update without conflict resolution comments why auto-merge is waiting, once', async () => {
     const github = fakeGitHub({ 7: { behindBy: 1, updateError: { status: 422, message: 'merge conflict between base and head' } } });
     for (let i = 0; i < 2; i++) {
