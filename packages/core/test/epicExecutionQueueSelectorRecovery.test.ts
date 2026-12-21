@@ -44,7 +44,9 @@ await mock.module('../src/daemon/configLoader.js', { namedExports: { getPrimaryP
 await mock.module('../src/agents/AgentRegistry.js', { namedExports: { AgentRegistry: { getInstance: () => ({
   ensureInitialized: async () => {}, getAgentByAlias: () => undefined, getAllAgents: () => [],
 }) } } });
-await mock.module('../src/config/modelDefinitions.js', { namedExports: { MODEL_INFO_MAP: { model: { githubLabel: 'llm-model' } } } });
+await mock.module('../src/config/modelCatalogView.js', { namedExports: {
+  catalogModel: (name: string) => name === 'model' ? { githubLabel: 'llm-model' } : undefined,
+} });
 await mock.module('../src/agents/impl/openCodeUtils.js', { namedExports: { toProprOpenCodeModelId: (model: string) => model } });
 await mock.module('../src/config/planIssueDefaults.js', { namedExports: {
   resolvePlanIssueDefaultSelection: async () => ({ agent_alias: 'agent', model_name: 'model' }),
