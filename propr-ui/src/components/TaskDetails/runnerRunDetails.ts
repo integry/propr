@@ -80,6 +80,10 @@ function addConnection(attempt: AttemptBuilder, remote: Remote, at?: string) {
 function addTeardown(attempt: AttemptBuilder, remote: Remote, at?: string): boolean {
   // Match the exact attempt. Never use free-text reasons, handles or unrecognized outcomes.
   if (!attempt.name) return false;
+  if (remote.outcome === 'provider_machine_removed') {
+    (attempt.teardown ??= []).push({ label: 'Provider confirmed the ephemeral machine is gone', at });
+    return true;
+  }
   const removal = remote.outcome === 'confirmed' ? 'Execution confirmed gone'
     : remote.outcome === 'lease_elapsed' ? 'Lease elapsed; removal not confirmed'
     : remote.outcome === 'unconfirmed' ? 'Removal not confirmed' : undefined;

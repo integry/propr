@@ -221,7 +221,14 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
                 return result;
             } finally {
                 clearInterval(renew);
-                await controller.release(acquired.claimId).catch(error => logger.warn({ runner: runner.id, error: (error as Error).message }, '[runner-providers] Could not release the run\'s machine claim'));
+                const removed = await controller.release(acquired.claimId).catch(error => {
+                    logger.warn({ runner: runner.id, error: (error as Error).message }, '[runner-providers] Could not release the run\'s machine claim');
+                });
+                if (removed && options.taskId && !options.costCapExempt) {
+                    await timeline(options.taskId, 'Provider confirmed the ephemeral machine is gone', {
+                        event: 'agent.runner.teardown', runner: runner.id, run: spec.name, outcome: 'provider_machine_removed',
+                    }).catch(() => {});
+                }
             }
         })().finally(() => {
             settled = true;

@@ -121,12 +121,13 @@ describe('selected runner details', () => {
       teardown(3, 'first', 'confirmed'), teardown(4, 'second', 'lease_elapsed', true),
       teardown(5, 'third', 'unconfirmed'), teardown(6, 'fourth', 'confirmed', true),
       teardown(7, 'ignored', 'vendor_error_secret', true), teardown(8, undefined, 'confirmed', true),
-      teardown(9, 'fifth', 'lease_elapsed'),
+      teardown(9, 'fifth', 'lease_elapsed'), teardown(10, 'second', 'provider_machine_removed'),
     ])!;
     expect(detail.facts).toEqual([{ label: 'Observed runner', value: 'pm-two', code: true }]);
     expect(detail.attempts.map(({ name, teardown }) => [name, teardown])).toEqual([
       ['first', [{ label: 'Execution confirmed gone', at: at(3) }]],
-      ['second', [{ label: 'Lease elapsed; removal not confirmed; admission holder released', at: at(4) }]],
+      ['second', [{ label: 'Lease elapsed; removal not confirmed; admission holder released', at: at(4) },
+        { label: 'Provider confirmed the ephemeral machine is gone', at: at(10) }]],
       ['third', [{ label: 'Removal not confirmed', at: at(5) }]],
       ['fourth', [{ label: 'Execution confirmed gone; admission holder released', at: at(6) }]],
       ['fifth', [{ label: 'Lease elapsed; removal not confirmed', at: at(9) }]],

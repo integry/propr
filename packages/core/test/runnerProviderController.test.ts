@@ -280,6 +280,46 @@ test('an ephemeral machine runs one run and is destroyed when it ends', async t 
   assert.equal(h.fake.machines.size, 0);
 });
 
+test('ephemeral task teardown records a matched provider receipt, never just a released claim', async t => {
+  const { PassThrough } = await import('node:stream');
+  const { ProviderRunnerRuntime } = await import('../src/runners/providers/runnerProviderRuntime.js');
+  const { AgentRunSpecBuilder, agentRunNetwork } = await import('../src/agents/runtime/agentRunSpec.js');
+  const { RemoteRunnerRuntime } = await import('../src/agents/runtime/remoteRunnerRuntime.js');
+  for (const receipt of ['matched', 'accepted', 'other-machine', 'other-provisioning'] as const) {
+    await t.test(receipt, async sub => {
+      const h = await harness(sub, { mode: 'ephemeral' });
+      const destroy = h.fake.handlers.destroy;
+      h.fake.handlers.destroy = async (input, ctx) => {
+        assert.ok(input.kind === 'runner_destroy' && input.machineId);
+        await destroy(input, ctx);
+        if (receipt === 'accepted') return;
+        return { removedMachineId: receipt === 'other-machine' ? 'other' : input.machineId,
+          provisioningId: receipt === 'other-provisioning' ? 'other' : input.provisioningId };
+      };
+      const events: unknown[] = [];
+      const runtime = new ProviderRunnerRuntime(h.definitions[0], {
+        controller: async () => h.controller, provider: () => undefined,
+        timeline: async (task, _reason, event) => { if (event.event === 'agent.runner.teardown') events.push({ task, ...event }); },
+        machineRuntime: () => ({
+          kind: 'remote', capabilities: RemoteRunnerRuntime.capabilities,
+          start: spec => ({ spec, stdout: new PassThrough().end(), stderr: new PassThrough().end(),
+            wait: async () => ({ stdout: '', stderr: '', exitCode: 0, messageTimestamps: new Map<string, string>() }),
+            stop: async () => {}, inspect: async () => ({ liveness: 'stopped', name: spec.name, diagnostics: [] }), isAlive: async () => false }),
+        }),
+      });
+      const spec = new AgentRunSpecBuilder({ agentType: 'codex', image: 'agent:test', name: 'attempt-a', stdin: true,
+        network: agentRunNetwork('bridge'), workspace: { hostPath: '/tmp/work', containerPath: '/work', readOnly: false },
+      }).workspaceMount().command('codex', 'exec').build();
+      const completed = runtime.start(spec, { taskId: 'original-task' }).wait();
+      await until(() => h.fake.machines.size === 1, 'fake machine provision');
+      await h.join();
+      await completed;
+      assert.deepEqual(events, receipt === 'matched' ? [{ task: 'original-task', event: 'agent.runner.teardown',
+        runner: 'cloud', run: 'attempt-a', outcome: 'provider_machine_removed' }] : []);
+    });
+  }
+});
+
 test('an ephemeral machine whose run stopped waiting before it joined is destroyed once idle', async t => {
   const h = await harness(t, { mode: 'ephemeral' });
   const aborts = new AbortController();
