@@ -3,6 +3,8 @@ import type { useModelCatalog } from './useModelCatalog';
 
 const button = 'touch-hit shrink-0 rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline focus-visible:outline-teal-700 disabled:opacity-50';
 
+const catalogDateLabel = (value: string) => formatDateTime(value) || 'Unknown';
+
 export function ModelCatalogPanel({ catalog }: { catalog: ReturnType<typeof useModelCatalog> }) {
   const { status, busy, error, notice } = catalog;
   const update = status?.check === 'available' && status.available;
@@ -16,7 +18,7 @@ export function ModelCatalogPanel({ catalog }: { catalog: ReturnType<typeof useM
           : error ? 'Could not confirm catalog status.' : notice || (update ? 'Update the list, then choose models in Edit agent.'
           : status?.check === 'current' ? 'Model list is up to date.' : 'Update check unavailable. Your installed models are unchanged.')}</p>
         {status?.installed.reconciledWithBundled && <p className="mt-1 text-slate-600">Includes compatibility adjustments for this ProPR version.</p>}
-        {date && <p className="mt-1 text-slate-600">Last catalog change: <time dateTime={date}>{formatDateTime(date) || 'Unknown'}</time></p>}
+        {date && <p className="mt-1 text-slate-600">Last catalog change: <time dateTime={date}>{catalogDateLabel(date)}</time></p>}
       </div>
       <div className="flex flex-wrap gap-2">
         {update && !error && <button className={button} type="button" disabled={!!busy} onClick={() => void catalog.apply()}>Update model list</button>}
