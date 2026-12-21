@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { db } from '../db/connection.js';
+import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 import { loadCleanBranchUpdateSettings, type CleanBranchUpdateMode } from '../config/cleanBranchUpdateSettings.js';
 import { loadPrLabel } from '../config/configManager.js';
 import logger from '../utils/logger.js';
@@ -28,6 +29,7 @@ interface Candidate {
 
 const QUERY = `query CleanBranchUpdates($owner: String!, $repo: String!, $after: String) {
   repository(owner: $owner, name: $repo) {
+    databaseId url
     pullRequests(states: OPEN, first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes { number state isDraft mergeable mergeStateStatus headRepository { nameWithOwner }
@@ -216,7 +218,7 @@ export async function updateCleanCandidate(requestedRepository: string, pr: Cand
     return outcome;
 }
 
-export async function sweepCleanBranchUpdates(repositories: readonly string[], redis: MergeConflictRedis) {
+export async function sweepCleanBranchUpdates(repositories: readonly string[], redis: MergeConflictRedis, deps = defaults) {
     const resolveMode = await loadCleanBranchUpdateSettings();
     for (const repository of new Set(repositories)) {
         const mode = resolveMode(repository);
@@ -225,15 +227,20 @@ export async function sweepCleanBranchUpdates(repositories: readonly string[], r
         try {
             const client = await getAuthenticatedOctokit();
             const cursorKey = `clean-branch-update:cursor:${repository.toLowerCase()}`;
-            const result = await client.graphql<{ repository: { pullRequests: {
+            const result = await client.graphql<{ repository: { databaseId: number | null; url: string; pullRequests: {
                 nodes: Candidate[]; pageInfo: { hasNextPage: boolean; endCursor: string };
             } } }>(QUERY, { owner, repo, after: await redis.get(cursorKey) || null });
             const page = result.repository.pullRequests;
+            // Bind the receipt to the authenticated base repository, not a head name or PR label.
+            const baseRepository = { id: result.repository.databaseId, html_url: result.repository.url };
+            const origins = page.nodes.length ? await readPrOriginRegistry() : undefined;
             const label = await loadPrLabel();
             for (const pr of page.nodes) {
                 const fields = { repository, prNumber: pr.number, headSha: pr.headRefOid, baseSha: pr.baseRefOid, mode };
                 try {
-                    const outcome = await updateCleanCandidate(repository, pr, mode, label, client, redis);
+                    const outcome = origins?.(baseRepository, pr.number) === 'foreign'
+                        ? 'foreign_pr_origin'
+                        : await updateCleanCandidate(repository, pr, mode, label, client, redis, deps);
                     logger[outcome === 'updated' || outcome === 'forbidden' ? 'info' : 'debug']({ ...fields, outcome }, 'Clean branch update');
                 } catch (err) {
                     logger.warn({ ...fields, err }, 'Clean branch update failed');
