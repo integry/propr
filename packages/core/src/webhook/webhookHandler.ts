@@ -1,5 +1,5 @@
 import { cleanupClosedPullRequestBranch } from '../git/repoManager.js';
-import type { AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
+import { retainPausedConnectIssueLabel, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
 import { processIssueUpdate } from './issueUpdates.js';
 import { handlePausedIssueTrigger, recoverDirectTriggerFailure, resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
@@ -21,7 +21,7 @@ import type { ConnectIssueLabelBinding } from '../daemon/connectIssueLedgerRecei
 import type { IssuesEvent, IssueCommentEvent, PullRequestReviewCommentEvent, PullRequestEvent, CheckRunEvent } from '@octokit/webhooks-types';
 import { getRepositoryFullName, getClosedSameRepoPullRequestHead, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
     isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent } from './webhookPayloadGuards.js';
-import { admitVerifiedIssue, webhookDeliveryContext, type WebhookDelivery } from './verifiedConnectIssue.js';
+import { admitVerifiedIssue, retainPausedConnectObservation, webhookDeliveryContext, type WebhookDelivery } from './verifiedConnectIssue.js';
 import { buildDeliveryInterest, type DeliveryInterest } from '../intake/routingDeliveryInterest.js';
 import type { Redis } from 'ioredis';
 import { ACCEPTED_NO_SEAT_DISPOSITION, ROUTING_HUB_PROTOCOL_VERSION, normalizeDisposition, type DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
@@ -72,6 +72,8 @@ export interface DetectedIssue {
     recoveredTriggerEventId?: string;
     /** Authenticated and revalidated Connect offer, never derived from an arbitrary webhook body. */
     connectLabelReceipt?: ConnectIssueLabelBinding;
+    /** Recovery from a paused Connect original, without transferring its billing. */
+    requiresDurableIssueDispatch?: boolean;
     // A possible renewed trigger, not proof: durable admission must verify
     // the timeline orders its active application after every stale marker.
     triggerReapplied?: boolean;
@@ -136,6 +138,9 @@ export async function initializeWebhookHandler(options: WebhookHandlerOptions): 
 export const admitVerifiedConnectIssue = (issue: DetectedIssue, correlationId: string) =>
     admitVerifiedIssue(issue, correlationId, { repositoryFilter, readIntakeBlocker, processDetectedIssue });
 
+const getWebhookRedis = () => webhookRedisClient ?? getUltrafixStateRedis();
+export const retainConnectIssueIfPaused = (binding: ConnectIssueLabelBinding) => retainPausedConnectObservation(binding, { repositoryFilter, readIntakeBlocker, redis: getWebhookRedis });
+
 /** The relay delivery-interest declaration matching the handler as currently registered. */
 export function getWebhookDeliveryInterest(): DeliveryInterest {
     return buildDeliveryInterest({
@@ -149,11 +154,9 @@ async function handleIssuesEvent(
     correlationId: string,
     { deliveryId, blocker, connectLabelReceipt }: { deliveryId?: string; blocker?: AgentIntakeBlocker; connectLabelReceipt?: ConnectIssueLabelBinding },
 ): Promise<DeliveryDisposition> {
-    if (blocker && connectLabelReceipt) return { status: 'blocked', reason: blocker };
-    if (blocker && payload.action !== 'edited') return handlePausedIssueTrigger(payload, blocker, () => webhookRedisClient ?? getUltrafixStateRedis());
-    if (!processDetectedIssue) {
-        throw new Error('Issue processor not initialized');
-    }
+    if (blocker && connectLabelReceipt) return retainPausedConnectIssueLabel(getWebhookRedis(), connectLabelReceipt, blocker);
+    if (blocker && payload.action !== 'edited') return handlePausedIssueTrigger(payload, blocker, getWebhookRedis);
+    if (!processDetectedIssue) throw new Error('Issue processor not initialized');
 
     if (isIssuesLabeledEvent(payload) && payload.issue.state !== 'closed') {
         const [owner, repo] = payload.repository.full_name.split('/');

@@ -994,7 +994,7 @@ export {
     agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     readDueDeferredIssueLabels, settleDeferredIssueLabel,
-    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip,
+    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip, type DeferredIssueLabelSource,
 } from './intake/agentIntakeReadiness.js';
 
 export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';

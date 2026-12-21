@@ -2,6 +2,7 @@ import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import { withConnectLabelPreAdmissionRead } from './connectIssueLedgerReceipt.js';
+import * as githubAuth from '../auth/githubAuth.js';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
@@ -18,7 +19,7 @@ import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
 import { excludeLabelsFor, hasStaleTriggerLabels, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
 import { resolveLabelApplierCached } from './labelApplierCache.js';
 import { pollingTriggerEvidence, waitingForRetry, hasLiveIssueJob, pollReceipt } from './pollingTriggerEvidence.js';
-import { skipAgentIntake, type AgentIntakeBlocker, type DeferredIssueLabel } from '../intake/agentIntakeReadiness.js';
+import { retainPausedConnectIssueLabel, skipAgentIntake, type AgentIntakeBlocker, type DeferredIssueLabel } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { EpicTrackingIssueLookupError, isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
 import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
@@ -108,6 +109,17 @@ function checkEpicTrackingForAdmission(issue: DetectedIssue, repository: string,
         }));
 }
 
+async function retainPausedDetection(
+    issue: DetectedIssue, redis: Redis, readBlocker: () => Promise<AgentIntakeBlocker | null>,
+): Promise<DeliveryDisposition | undefined> {
+    const blocker = await readBlocker();
+    if (!blocker) return;
+    if (issue.connectLabelReceipt) return issue.recoveredTriggerEventId ? { status: 'blocked', reason: blocker }
+        : retainPausedConnectIssueLabel(redis, issue.connectLabelReceipt, blocker);
+    if (issue.recoveredTriggerEventId) return { status: 'ignored', reason: blocker };
+    return skipAgentIntake(redis, { repository: `${issue.repoOwner}/${issue.repoName}`, number: issue.number, kind: 'issue' }, blocker);
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -143,22 +155,21 @@ export async function processDetectedIssue(
         return { status: 'ignored', reason: 'epic_tracking_issue' };
     }
 
-    const blocker = await readBlocker?.();
-    if (blocker) {
-        // Retry this exact observation; a generic readiness skip would lose its proof.
-        if (issue.connectLabelReceipt) return { status: 'blocked', reason: blocker };
-        if (issue.recoveredTriggerEventId) return { status: 'ignored', reason: blocker };
-        return skipAgentIntake(redisClient, { repository: repoFullName, number: issue.number, kind: 'issue' }, blocker);
-    }
+    const checkPause = readBlocker && (() => retainPausedDetection(issue, redisClient, readBlocker));
+    const paused = await checkPause?.();
+    if (paused) return paused;
 
     const mode = await readIssueDispatchMode(db);
     if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
-    if (issue.connectLabelReceipt && mode !== 'durable') {
+    const connect = !!(issue.connectLabelReceipt || issue.requiresDurableIssueDispatch);
+    if (connect && mode !== 'durable') {
         // The socket might have negotiated before an operator switched dispatch modes.
-        throw new Error('Connect issue label retry requires durable issue dispatch');
+        throw new Error('Connect issue label recovery requires durable issue dispatch');
     }
     if (mode === 'durable') {
-        return admitDurableDetectedIssue(db, redisClient, issue, { trigger: triggeringLabel, triggers: primaryProcessingLabels });
+        return admitDurableDetectedIssue(db, redisClient, issue, {
+            trigger: triggeringLabel, triggers: primaryProcessingLabels, beforeReserve: connect ? checkPause : undefined,
+        });
     }
 
     return processLegacyDetectedIssue(issue, correlationId, redisClient, { primaryProcessingLabels, triggeringLabel });
@@ -441,9 +452,27 @@ async function evaluateIssueLabelEvidence(issue: GitHubIssue, origin: {
     return { detected: detectedPollIssue(issue, { ...origin, labels }, evidence) };
 }
 
-/** An exact direct-delivery observation is never a reason to search a repo's
- * issue listings. Reuse polling eligibility on the one currently authorized issue. */
+/** Recover exact observations only, never inspect arbitrary issues in the repo. */
 export async function fetchDeferredDirectIssue(
+    octokit: PaginatedOctokitInstance, repository: string, receipt: DeferredIssueLabel, correlationId: string,
+): Promise<DetectedIssue | 'retry' | 'discard'> {
+    if (receipt.reason !== 'connect_intake_paused') return fetchDeferredIssueApplication(octokit, repository, receipt, correlationId);
+    if (githubAuth.githubInstallationAuthMode !== 'relay' || receipt.installationId !== process.env.GH_INSTALLATION_ID
+        || await readIssueDispatchMode(db) !== 'durable') return 'retry';
+    const [owner, repo] = repository.split('/');
+    if (!owner || !repo || !getPrimaryProcessingLabels().includes(receipt.trigger)) return 'discard';
+    const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
+    if (data.id !== receipt.repositoryId || data.full_name.toLowerCase() !== repository) return 'discard';
+    const issue = await fetchDeferredIssueApplication(octokit, repository, receipt, correlationId);
+    return typeof issue === 'object' ? { ...issue, requiresDurableIssueDispatch: true } : issue;
+}
+
+function matchesDeferredIssue(issue: GitHubIssue, receipt: DeferredIssueLabel): boolean {
+    return issue.id === receipt.issueId && issue.number === receipt.number && issue.state === 'open' && !issue.pull_request
+        && issueLabelNames(issue).includes(receipt.trigger);
+}
+
+async function fetchDeferredIssueApplication(
     octokit: PaginatedOctokitInstance, repository: string, receipt: DeferredIssueLabel, correlationId: string,
 ): Promise<DetectedIssue | 'retry' | 'discard'> {
     const [owner, repo] = repository.split('/');
@@ -451,9 +480,9 @@ export async function fetchDeferredDirectIssue(
     if (!owner || !repo || !primaryProcessingLabels.includes(receipt.trigger)) return 'discard';
     const response = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: receipt.number });
     const issue = response.data as GitHubIssue;
-    if (issue.id !== receipt.issueId || issue.number !== receipt.number || issue.state !== 'open' || issue.pull_request
-        || !issueLabelNames(issue).includes(receipt.trigger)) return 'discard';
+    if (!matchesDeferredIssue(issue, receipt)) return 'discard';
     const durable = await readIssueDispatchMode(db) === 'durable';
+    if (!durable && receipt.reason === 'connect_intake_paused') return 'retry';
     if (!hasEligibleIssueLabels(issue, primaryProcessingLabels, durable)) return 'discard';
     const { detected, superseded } = await evaluateIssueLabelEvidence(issue, {
         octokit, owner, repo, durable, eventIntake: true, fresh: true, primaryProcessingLabels, log: logger.withCorrelation(correlationId),

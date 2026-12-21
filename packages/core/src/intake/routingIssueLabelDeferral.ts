@@ -5,7 +5,7 @@ import { ConnectIssueLabelPreAdmissionCooldown, readConnectIssueLabelReceipt, su
 import { isMonitoredRepository } from '../daemon/configLoader.js';
 import { fetchDeferredDirectIssue } from '../daemon/issueDetection.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
-import { admitVerifiedConnectIssue, type DetectedIssue } from '../webhook/webhookHandler.js';
+import { admitVerifiedConnectIssue, retainConnectIssueIfPaused, type DetectedIssue } from '../webhook/webhookHandler.js';
 import type { DeferredIssueLabel } from './agentIntakeReadiness.js';
 import type { DeliveryDisposition, RoutingDelivery } from './routingWebSocketProtocol.js';
 
@@ -69,12 +69,13 @@ interface Dependencies {
     client: typeof getAuthenticatedOctokit;
     readIssue: typeof fetchDeferredDirectIssue;
     admit: (issue: DetectedIssue, correlationId: string) => Promise<DeliveryDisposition>;
+    retainIfPaused?: typeof retainConnectIssueIfPaused;
     now: () => number;
 }
 
 const defaults: Dependencies = {
     prior: readConnectIssueLabelReceipt, supported: supportsConnectIssueLabelReceipt, monitored: isMonitoredRepository, authorized: isAuthorizedIssueTriggerActor, triggers: loadPrimaryProcessingLabels,
-    client: getAuthenticatedOctokit, readIssue: fetchDeferredDirectIssue, admit: admitVerifiedConnectIssue, now: Date.now,
+    client: getAuthenticatedOctokit, readIssue: fetchDeferredDirectIssue, admit: admitVerifiedConnectIssue, retainIfPaused: retainConnectIssueIfPaused, now: Date.now,
 };
 
 /** No generic dispatcher failure is retryable: only the specifically marked pre-reservation
@@ -112,6 +113,10 @@ export function createIssueLabelOfferHandler(deps = defaults): IssueLabelOfferHa
         if (!(await deps.triggers()).includes(receipt.trigger)) return offer.attempt === 0 ? { live: true } : ignored('no_processing_label');
         if (!deps.authorized(actor)) return ignored('user_not_allowed');
 
+        if (offer.attempt === 0) {
+            const retained = await deps.retainIfPaused?.(binding);
+            if (retained) return { disposition: await deps.prior(binding) ?? retained };
+        }
         return verifyOffer(offer, deps, original);
     };
 }

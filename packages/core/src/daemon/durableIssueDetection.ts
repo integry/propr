@@ -110,7 +110,7 @@ async function verifiedAdmissionTrigger(issue: DetectedIssue, redis: Pick<Redis,
     const { repoOwner, repoName, number } = issue;
     const target = { owner: repoOwner, repo: repoName, issueNumber: number };
     const octokit = await getAuthenticatedOctokit();
-    const current = await readCurrentIssueLabels(target, octokit, binding?.issueId);
+    const current = await readCurrentIssueLabels(target, octokit, binding?.issueId ?? (issue.requiresDurableIssueDispatch ? issue.id : undefined));
     if (!current.open || !current.labels.includes(trigger)) return noWork('intent_not_current');
     const exclusions = excludeLabelsFor(triggers);
     const markers = current.labels.filter(label => exclusions.includes(label));
@@ -134,6 +134,15 @@ async function verifiedAdmissionTrigger(issue: DetectedIssue, redis: Pick<Redis,
     return { ...application, octokit, exclusions, markers, current, data };
 }
 
+async function preReservationRefusal(
+    plan: Awaited<ReturnType<typeof prepareDurableManualPlan>> | undefined,
+    checkPause?: () => Promise<DeliveryDisposition | undefined>,
+): Promise<DeliveryDisposition | undefined> {
+    if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
+    // A worker can become unavailable during timeline/submission lookups.
+    return checkPause?.();
+}
+
 /** The ordinary label path. Mutations of GitHub labels, plans, plugin
  * intents, or submissions belong to an accepted dispatch (never this
  * producer). Paths with their own reservation are not adopted here. */
@@ -141,7 +150,9 @@ export async function admitDurableDetectedIssue(
     database: Knex,
     redis: Pick<Redis, 'get'>,
     issue: DetectedIssue,
-    { trigger, triggers }: { trigger: string; triggers: string[] },
+    { trigger, triggers, beforeReserve }: {
+        trigger: string; triggers: string[]; beforeReserve?: () => Promise<DeliveryDisposition | undefined>;
+    },
 ): Promise<DeliveryDisposition> {
     const binding = validatedConnectBinding(issue, trigger);
     const acknowledged = binding && await readConnectIssueLabelReceipt(binding, database);
@@ -163,7 +174,8 @@ export async function admitDurableDetectedIssue(
 
     const plan = !submission && !BOT_LOGIN_PATTERN.test(actor.login)
         ? await prepareDurableManualPlan(database, { repository: `${repoOwner}/${repoName}`.toLowerCase(), issueNumber: number, labels: current.labels }) : undefined;
-    if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
+    const refusal = await preReservationRefusal(plan, beforeReserve);
+    if (refusal) return refusal;
     try {
         const admitted = await reserveIssueIngress(ledger, {
             issueId: issue.id, observedGeneration, ...retry, ...plan,

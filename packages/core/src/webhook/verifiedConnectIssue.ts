@@ -1,3 +1,5 @@
+import type { Redis } from 'ioredis';
+import { retainPausedConnectIssueLabel } from '../intake/agentIntakeReadiness.js';
 import { normalizeDisposition, type DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import type { DetectedIssue, IssueProcessor, RepositoryFilter, WebhookHandlerOptions } from './webhookHandler.js';
 
@@ -26,4 +28,16 @@ export async function admitVerifiedIssue(issue: DetectedIssue, correlationId: st
     if (blocker) return { status: 'blocked', reason: blocker };
     if (!handler.processDetectedIssue) throw new Error('Issue processor not initialized');
     return normalizeDisposition(await handler.processDetectedIssue(issue, correlationId));
+}
+
+/** Only called for an authenticated live offer. Preserve a pause even if
+ * GitHub cannot be read yet. The receipt alone never authorizes admission. */
+export async function retainPausedConnectObservation(
+    binding: ConnectIssueLabelBinding,
+    { repositoryFilter, readIntakeBlocker, redis }: Pick<Handler, 'repositoryFilter' | 'readIntakeBlocker'> & { redis: () => Redis },
+): Promise<DeliveryDisposition | undefined> {
+    const blocker = await readIntakeBlocker?.();
+    if (!blocker) return;
+    if (repositoryFilter && !await repositoryFilter(binding.repository)) return { status: 'ignored', reason: 'repository_not_monitored' };
+    return retainPausedConnectIssueLabel(redis(), binding, blocker);
 }
