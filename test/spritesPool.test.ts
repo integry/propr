@@ -19,7 +19,7 @@ function fixture() {
     const redis = new Redis({ port: port++ });
     const provider = new FakeSpriteOrganization();
     const dir = mkdtempSync(path.join(data, 'install-'));
-    const start = (env = {}) => SpriteInventory.open(provider, { PROPR_SPRITES_MAX: '1', DATA_DIR: dir, ...env }, redis);
+    const start = (env = {}, view = provider, rotating = false) => SpriteInventory.open(view, { PROPR_SPRITES_MAX: '1', DATA_DIR: dir, ...env }, redis, rotating);
     const open = async () => {
         const inventory = await start();
         await inventory.sweep();
@@ -190,6 +190,21 @@ for (const recovers of [true, false]) {
         assert.equal(sprite.events.includes('wipe'), recovers);
     });
 }
+
+test('a same-organization replacement token cannot expire a live lease on a Sprite hidden from its provider view', async t => {
+    const { start, provider, status } = fixture();
+    const owner = await start({}, provider, true);
+    await owner.sweep();
+    const name = owner.prefix + randomUUID();
+    assert.ok(await owner.reserve(name)); await provider.createSprite(name); assert.ok(await owner.phase(name, 'inUse'));
+    const restrictedView = new FakeSpriteOrganization();
+    const replacement = await start({}, restrictedView, true);
+    t.after(async () => { await owner.finish(name, 'gone'); await Promise.all([replacement.close(), owner.close()]); });
+    await replacement.sweep();
+    assert.equal((await status()).inUse, 1);
+    assert.equal(await replacement.reserve(owner.prefix + randomUUID()), false);
+    assert.equal(owner.signal(name).aborted, false);
+});
 
 test('confirmed external deletion frees an idle reservation even while its owner is alive', async t => {
     const { open, provider, status } = fixture();

@@ -208,7 +208,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 // Embedded clients can supply an already managed Sprite (including the live smoke test).
                 const inventory = sdk.listAllSprites && sdk.getSprite
                     ? await SpriteInventory.open({ listAllSprites: sdk.listAllSprites.bind(sdk), getSprite: sdk.getSprite.bind(sdk),
-                        deleteSprite: sdk.deleteSprite.bind(sdk) }, this.environment, this.poolRedis)
+                        deleteSprite: sdk.deleteSprite.bind(sdk) }, this.environment, this.poolRedis, Boolean(this.credentials))
                     : undefined;
                 if (this.pools.get(token) === pool) this.inventories.set(token, inventory);
                 return new SpritePool(sdk, inventory, this.loadPackages);

@@ -1,12 +1,12 @@
 import type { Knex } from 'knex';
 import type { Request, Response } from 'express';
 import type { SpriteCredentialStore } from '@propr/core';
-import { spritesToken, instanceSpritesPrefix, type InstanceSpritesDeps } from '../services/instanceSprites.js';
+import { createInstanceSprites, spritesToken, instanceSpritesPrefix, type InstanceSpritesDeps } from '../services/instanceSprites.js';
 
 class InputError extends Error { constructor(readonly status: number, message: string) { super(message); } }
 
 type Probe = { organizationName?: string; running?: number; runningLimit?: number };
-export interface SpriteTokenDeps extends Pick<InstanceSpritesDeps, 'env' | 'redis'> {
+export interface SpriteTokenDeps extends Pick<InstanceSpritesDeps, 'env' | 'redis' | 'createProvider'> {
   credentials?: () => Promise<SpriteCredentialStore>;
   probeToken?: (token: string, prefix?: string) => Promise<Probe>;
 }
@@ -34,6 +34,22 @@ async function checkedToken(deps: SpriteTokenDeps, prefix: string | undefined, v
   if (!reply.organizationName || !/^[a-zA-Z0-9._-]{1,100}$/.test(reply.organizationName) || reply.organizationName.includes(value)) throw new InputError(409, 'Sprites did not identify the organization. No token was changed.');
   return { org: reply.organizationName, free: Number.isSafeInteger(reply.running) && Number.isSafeInteger(reply.runningLimit) ? Math.max(0, reply.runningLimit! - reply.running!) : undefined };
 }
+async function checkInventory(deps: SpriteTokenDeps, before: string | undefined, after: string | undefined, prefix?: string) {
+  if (!before || before === after) return;
+  if (!prefix) throw new InputError(409, 'Wait for the worker to initialize its Sprite name prefix before replacing the token.');
+  const sprites = createInstanceSprites(deps);
+  try {
+    const previous = await sprites.list(before), next = after ? await sprites.list(after) : undefined;
+    if (previous?.prefix !== prefix || (after && next?.prefix !== prefix)) throw new Error('Unstable prefix');
+    const visible = new Set(next?.sprites.map(sprite => sprite.name));
+    if (previous.sprites.some(sprite => !visible.has(sprite.name))) throw new InputError(409, after
+      ? 'The replacement cannot see every existing Sprite in this pool. Use the same name scope as the original token.'
+      : 'Drain jobs and remove the instance’s Sprites before clearing its only token.');
+  } catch (error) {
+    if (error instanceof InputError) throw error;
+    throw new InputError(503, 'Could not verify access to existing Sprites. The active token has not changed.');
+  }
+}
 function parseToken(body: unknown): string | null {
   const input = body as { token?: unknown } | null;
   const token = typeof input?.token === 'string' ? input.token.trim() : input?.token;
@@ -60,6 +76,7 @@ export function spriteCredentialRoute(deps: SpriteTokenDeps) {
       const next = effective ? await checkedToken(deps, prefix, effective) : undefined;
       const previousOrg = before.organization ?? (before.token && (await checkedToken(deps, prefix, before.token)).org);
       if (next && previousOrg && next.org !== previousOrg) throw new InputError(409, 'Use a token for the same Sprites organization. Moving the pool to another account requires a separate drain.');
+      await checkInventory(deps, before.token, effective, prefix);
       await store.save(before, { token, organization: next?.org ?? previousOrg ?? '', actor: String(user.id) }, checkAuthority);
       res.json({ source: token ? 'settings' : effective ? 'environment' : 'none', ...(next && { organization: next.org, free: next.free }) });
     } catch (error) {

@@ -139,6 +139,8 @@ const removeRunner = `if redis.call('HDEL', KEYS[1], ARGV[1]) == 1 then
     end
     redis.call('HDEL', KEYS[3], 'create:' .. ARGV[1])`;
 const missing = `local phase = redis.call('HGET', KEYS[1], ARGV[1])
+local owner = redis.call('GET', KEYS[2])
+if ARGV[2] ~= '' and owner and owner ~= ARGV[2] then return 0 end
 if phase == 'idle' or phase == 'inUse' then
     ${removeRunner}
     redis.call('DEL', KEYS[2])
@@ -233,7 +235,7 @@ export class SpriteInventory {
     private constructor(
         private readonly redis: SpritePoolRedis,
         private readonly provider: Provider,
-        private readonly config: { key: string; prefix: string; marker: string; queueMinutes: number; orphanAgeMs: number; cap: number; tokenCap: number },
+        private readonly config: { key: string; prefix: string; marker: string; queueMinutes: number; orphanAgeMs: number; cap: number; tokenCap: number; rotatingCredentials: boolean },
         private disconnect?: () => void,
     ) {}
 
@@ -259,7 +261,7 @@ export class SpriteInventory {
             this.matches(sprite.name) && !sprite.name.startsWith(this.prefix + 'aux-'));
     }
 
-    static async open(provider: Provider, env: NodeJS.ProcessEnv, store?: SpritePoolRedis) {
+    static async open(provider: Provider, env: NodeJS.ProcessEnv, store?: SpritePoolRedis, rotatingCredentials = false) {
         const { poolSize: cap, tokenCap } = spriteCapacityConfig(env);
         const queueMinutes = positive(env.PROPR_SPRITES_QUEUE_TIMEOUT, 10, 'PROPR_SPRITES_QUEUE_TIMEOUT');
         const age = positive(env.PROPR_SPRITES_ORPHAN_AGE, 30, 'PROPR_SPRITES_ORPHAN_AGE') * 60_000;
@@ -275,7 +277,7 @@ export class SpriteInventory {
             // Stable across worker restarts and token rotation, unique even for two installs in one Fly org.
             const key = spritePoolKey(env.PROPR_INSTANCE_ID);
             const marker = await deploymentMarker(redis, provider, env, key);
-            const config = { key, cap, tokenCap, marker, queueMinutes, prefix: `propr-${marker}-`, orphanAgeMs: age };
+            const config = { key, cap, tokenCap, marker, queueMinutes, rotatingCredentials, prefix: `propr-${marker}-`, orphanAgeMs: age };
             const inventory = new SpriteInventory(redis, provider, config, () => owned?.disconnect());
             await redis.hset(key, 'cap', cap, 'tokenCap', tokenCap);
             void inventory.sweep().catch(err => logger.warn({ err }, 'Sprite pool startup sweep failed'));
@@ -487,7 +489,10 @@ export class SpriteInventory {
             if (phase === 'inUse' || phase === 'idle') {
                 try { await this.provider.getSprite(name); }
                 catch (error) {
-                    if (spriteGone(error)) await this.redis.eval(missing, 3, this.runners, this.lease(name), this.config.key, name);
+                    // A replacement token with narrower visibility may see another
+                    // worker's live Sprite as missing. Only its owning inventory can
+                    // remove that lease before expiry. Check ownership atomically.
+                    if (spriteGone(error)) await this.redis.eval(missing, 3, this.runners, this.lease(name), this.config.key, name, this.config.rotatingCredentials ? this.owner : '');
                 }
             } else await this.inspect(name, listing.listedAt);
         }

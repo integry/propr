@@ -31,10 +31,11 @@ test('Settings → SQLite → independent API and worker: same-account rotation 
   const listed: string[] = [], checked: string[] = [];
   const routes = createInstanceSpritesRoutes({ redis: { get: async () => null, set: async () => {} }, env,
     versions: { loadSpriteVersion: async () => 1, saveSpriteVersion: async () => true },
-    credentials: async () => apiStore, createProvider: token => ({ listAllSprites: async () => { listed.push(token); return []; }, deleteSprite: async () => {} }),
+    credentials: async () => apiStore, readBusy: async () => 0, createProvider: token => ({ listAllSprites: async prefix => { listed.push(token); return token === 'too-narrow' ? [] : [{ name: prefix + 'existing' }]; }, deleteSprite: async () => {} }),
     probeToken: async token => { checked.push(token);
       if (token === 'invalid' || token === 'denied') throw Object.assign(new Error('never echo ' + A), { statusCode: token === 'invalid' ? 401 : 403 });
       if (token === 'offline') throw new Error('never echo ' + B);
+      if (token === 'demote-while-checking') await writer('instance_members').where({ github_user_id: '1' }).update({ role: 'member' });
       return { organizationName: token === 'other-account' ? 'wrong-account' : 'acme', running: 1, runningLimit: 3 }; },
   });
   const call = async (handler: typeof routes.getSprites, token?: string | null, id = 1) => {
@@ -78,10 +79,13 @@ test('Settings → SQLite → independent API and worker: same-account rotation 
   } finally { await envRun.stop(); await envRun.release?.(); await originalWorker.close(); }
   const afterSave = await workerStore().then(s => s.current());
   assert.equal(afterSave.token, A);
-  for (const [invalid, code] of [['invalid', 400], ['denied', 400], ['offline', 503], ['other-account', 409]] as const) {
+  for (const [invalid, code] of [['invalid', 400], ['denied', 400], ['offline', 503], ['other-account', 409], ['too-narrow', 409]] as const) {
     assert.equal((await call(routes.updateToken, invalid)).code, code);
     assert.equal((await (await workerStore()).current()).token, A);
   }
+  assert.equal((await call(routes.updateToken, 'demote-while-checking')).code, 403);
+  assert.equal((await (await workerStore()).current()).token, A);
+  await writer('instance_members').where({ github_user_id: '1' }).update({ role: 'admin' });
   assert.equal((await call(routes.getSprites)).json.tokenSource, 'settings');
   assert.equal(listed.at(-1), A);
 
@@ -94,7 +98,9 @@ test('Settings → SQLite → independent API and worker: same-account rotation 
     assert.ok(client);
     return lookup(client);
   };
-  const runtime = new SpritesRuntime(sdk, env, undefined, { loadPackages: async () => [], credentials: workerStore });
+  const workerEnv = { ...env, SPRITES_TOKEN: undefined };
+  const withoutEnvToken = async () => new SpriteCredentialStore(reader, workerEnv);
+  const runtime = new SpritesRuntime(sdk, workerEnv, undefined, { loadPackages: async () => [], credentials: withoutEnvToken });
   let handle = '';
   const run = runtime.start(spec, { executionAdmission: { runner: 'sprites', signal: new AbortController().signal,
     attach: async key => { handle = key; }, confirmHeld: async () => {} } });
@@ -109,9 +115,13 @@ test('Settings → SQLite → independent API and worker: same-account rotation 
     const newRun = runtime.start(spec);
     assert.equal((await newRun.wait()).exitCode, 0); await newRun.release?.();
     assert.equal(second.created.length, 1);
+    await assert.rejects((await workerStore()).recover(handle, async token => {
+      assert.equal(token, A);
+      throw new Error('Provider refused synthetic secret ' + A);
+    }), error => error instanceof Error && /could not confirm/i.test(error.message) && !error.message.includes(A));
     const used: string[] = [];
     // A replacement worker has no cached clients or run handles.
-    const recovery = new SpritesRuntime(async token => { used.push(token); return sdk(token); }, env, undefined, { loadPackages: async () => [], credentials: workerStore });
+    const recovery = new SpritesRuntime(async token => { used.push(token); return sdk(token); }, workerEnv, undefined, { loadPackages: async () => [], credentials: withoutEnvToken });
     await recovery.admission.removeExecution(handle);
     await recovery.admission.confirmExecutionGone(handle);
     assert.deepEqual(used, [A]); assert.equal((await waiting).exitCode, 137);
