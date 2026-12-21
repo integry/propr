@@ -278,6 +278,12 @@ test('inventory retries do not expose an expired token in a raw provider error',
     await inventory.sweep();
     provider.listAllSprites = async () => { throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { statusCode: 403 }); };
     await assert.rejects(inventory.sweep(), error => error instanceof Error && error.message === 'Could not list Sprites with the configured token' && !error.cause);
+    for (const name of ['AbortError', 'TimeoutError']) {
+        let attempts = 0;
+        provider.listAllSprites = async () => { attempts++; throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { name }); };
+        await assert.rejects(inventory.sweep(), error => error instanceof Error && error.name === name && !error.message.includes('opaque') && !error.cause);
+        assert.equal(attempts, 1, 'aborted or timed-out provider calls must not retry');
+    }
 });
 
 test('different deployments in one provider organization and Redis database have separate inventories', async t => {

@@ -188,10 +188,12 @@ function isDeploymentMarker(value: unknown): value is string {
 
 async function listProviderSprites(provider: Provider, prefix: string) {
     try { return await provider.listAllSprites(prefix); }
-    catch {
+    catch (error) {
         // Retry logging may report the message and stack. Do not retain an
         // SDK response body or cause, including when a pool's token expires.
-        throw new Error('Could not list Sprites with the configured token');
+        const safe = new Error('Could not list Sprites with the configured token');
+        if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) safe.name = error.name;
+        throw safe;
     }
 }
 
