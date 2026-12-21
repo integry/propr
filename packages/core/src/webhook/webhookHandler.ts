@@ -17,9 +17,11 @@ import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation }
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
 import { handleAutoMergePolicyPullRequestEvent } from '../services/autoMergeGate.js';
 import { classifyPullRequestStatusEdit, signalPullRequestStatusFromWebhook } from './pullRequestStatusWebhook.js';
+import type { ConnectIssueLabelBinding } from '../daemon/connectIssueLedgerReceipt.js';
 import type { IssuesEvent, IssueCommentEvent, PullRequestReviewCommentEvent, PullRequestEvent, CheckRunEvent } from '@octokit/webhooks-types';
 import { getRepositoryFullName, getClosedSameRepoPullRequestHead, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
     isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent } from './webhookPayloadGuards.js';
+import { admitVerifiedIssue, webhookDeliveryContext, type WebhookDelivery } from './verifiedConnectIssue.js';
 import { buildDeliveryInterest, type DeliveryInterest } from '../intake/routingDeliveryInterest.js';
 import type { Redis } from 'ioredis';
 import { ACCEPTED_NO_SEAT_DISPOSITION, ROUTING_HUB_PROTOCOL_VERSION, normalizeDisposition, type DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
@@ -68,6 +70,8 @@ export interface DetectedIssue {
     triggerAppliedAt?: string | null;
     /** Exact active event observed while matching a deferred direct webhook. */
     recoveredTriggerEventId?: string;
+    /** Authenticated and revalidated Connect offer, never derived from an arbitrary webhook body. */
+    connectLabelReceipt?: ConnectIssueLabelBinding;
     // A possible renewed trigger, not proof: durable admission must verify
     // the timeline orders its active application after every stale marker.
     triggerReapplied?: boolean;
@@ -129,6 +133,9 @@ export async function initializeWebhookHandler(options: WebhookHandlerOptions): 
     logger.info('Webhook handler initialized');
 }
 
+export const admitVerifiedConnectIssue = (issue: DetectedIssue, correlationId: string) =>
+    admitVerifiedIssue(issue, correlationId, { repositoryFilter, readIntakeBlocker, processDetectedIssue });
+
 /** The relay delivery-interest declaration matching the handler as currently registered. */
 export function getWebhookDeliveryInterest(): DeliveryInterest {
     return buildDeliveryInterest({
@@ -140,9 +147,9 @@ export function getWebhookDeliveryInterest(): DeliveryInterest {
 async function handleIssuesEvent(
     payload: IssuesEvent,
     correlationId: string,
-    deliveryId?: string,
-    blocker?: AgentIntakeBlocker,
+    { deliveryId, blocker, connectLabelReceipt }: { deliveryId?: string; blocker?: AgentIntakeBlocker; connectLabelReceipt?: ConnectIssueLabelBinding },
 ): Promise<DeliveryDisposition> {
+    if (blocker && connectLabelReceipt) return { status: 'blocked', reason: blocker };
     if (blocker && payload.action !== 'edited') return handlePausedIssueTrigger(payload, blocker, () => webhookRedisClient ?? getUltrafixStateRedis());
     if (!processDetectedIssue) {
         throw new Error('Issue processor not initialized');
@@ -151,7 +158,7 @@ async function handleIssuesEvent(
     if (isIssuesLabeledEvent(payload) && payload.issue.state !== 'closed') {
         const [owner, repo] = payload.repository.full_name.split('/');
 
-        const resolved = await resolveIssueTriggerLabels(payload, owner, repo);
+        const resolved = await resolveIssueTriggerLabels(payload, owner, repo, connectLabelReceipt);
         if ('status' in resolved) return resolved;
         const { labels, triggerReapplied, renewedTrigger } = resolved;
         const issue: DetectedIssue = {
@@ -171,6 +178,7 @@ async function handleIssuesEvent(
             triggeredBy: payload.sender?.login,
             ...(payload.sender?.id === undefined ? {} : { triggeredById: String(payload.sender.id) }),
             source: 'webhook',
+            ...(connectLabelReceipt ? { connectLabelReceipt } : {}),
             ...(triggerReapplied ? { triggerReapplied: true } : {}),
             ...(renewedTrigger ? { renewedTrigger } : {})
         };
@@ -315,14 +323,14 @@ async function processStandardWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    { blocker, deliveryId, direct }: { blocker?: AgentIntakeBlocker; deliveryId?: string; direct?: boolean } = {},
+    { blocker, deliveryId, direct, connectLabelReceipt }: { blocker?: AgentIntakeBlocker; deliveryId?: string; direct?: boolean; connectLabelReceipt?: ConnectIssueLabelBinding } = {},
 ): Promise<DeliveryDisposition> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     assertWebhookHandlerInitialized(correlatedLogger);
 
     switch (eventType) {
         case 'issues':
-            if (isIssuesEvent(payload)) return handleIssuesEvent(payload, correlationId, deliveryId, blocker).catch(error =>
+            if (isIssuesEvent(payload)) return handleIssuesEvent(payload, correlationId, { deliveryId, blocker, connectLabelReceipt }).catch(error =>
                 recoverDirectTriggerFailure(payload, error, direct ? webhookRedisClient : null));
             break;
         case 'issue_comment':
@@ -431,12 +439,11 @@ export async function processWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    delivery?: string | { directDeliveryId: string },
+    delivery?: WebhookDelivery,
 ): Promise<DeliveryDisposition> {
     // Mark the transport on the call, not in shared initialization: the API and
     // daemon may register handlers in the same process, in either order.
-    const direct = typeof delivery === 'object';
-    const deliveryId = direct ? delivery.directDeliveryId : delivery;
+    const { direct, deliveryId, connectLabelReceipt } = webhookDeliveryContext(delivery);
     const correlatedLogger = logger.withCorrelation(correlationId);
 
     const repository = getRepositoryFullName(payload);
@@ -460,7 +467,7 @@ export async function processWebhookEvent(
     // Keep trigger recovery and PR comment withdrawal, without other GitHub transitions.
     if (blocker) {
         if (eventType === 'issues' || eventType === 'issue_comment' || eventType === 'pull_request_review_comment') {
-            return processStandardWebhookEvent(payload, eventType, correlationId, { blocker, deliveryId, direct });
+            return processStandardWebhookEvent(payload, eventType, correlationId, { blocker, deliveryId, direct, connectLabelReceipt });
         }
         return { status: 'ignored', reason: blocker };
     }
@@ -501,5 +508,5 @@ export async function processWebhookEvent(
     startConflictDetection(payload, eventType, correlationId, correlatedLogger);
 
     // 8. Standard Local Processing; 9. then a plan issue refines only while a PR comment left follow-up work
-    return await processStandardWebhookEvent(payload, eventType, correlationId, { deliveryId, direct }).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
+    return await processStandardWebhookEvent(payload, eventType, correlationId, { deliveryId, direct, connectLabelReceipt }).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
 }

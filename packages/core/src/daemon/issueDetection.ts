@@ -1,5 +1,7 @@
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
+import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
+import { withConnectLabelPreAdmissionRead } from './connectIssueLedgerReceipt.js';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
@@ -18,7 +20,7 @@ import { resolveLabelApplierCached } from './labelApplierCache.js';
 import { pollingTriggerEvidence, waitingForRetry, hasLiveIssueJob, pollReceipt } from './pollingTriggerEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker, type DeferredIssueLabel } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
-import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
+import { EpicTrackingIssueLookupError, isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
 import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
 
 export type { DetectedIssue };
@@ -95,6 +97,17 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
 /** Deletes the issue's dedupe window only while it still holds this delivery's correlation ID. */
 const RELEASE_OWNED_DEDUPE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
+function checkEpicTrackingForAdmission(issue: DetectedIssue, repository: string, log: Logger) {
+    return withConnectLabelPreAdmissionRead(issue.connectLabelReceipt, () =>
+        isEpicTrackingIssue(repository, issue.number, { log }).catch((error: unknown) => {
+            // This specific wrapper can only be thrown when the pending epic's GET failed,
+            // before a tracking issue was recovered or any dispatch was accepted.
+            if (issue.connectLabelReceipt && error instanceof EpicTrackingIssueLookupError
+                && error.cause instanceof GitHubRateLimitError) throw error.cause;
+            throw error;
+        }));
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -125,7 +138,7 @@ export async function processDetectedIssue(
 
     // An epic's tracking issue is never work, even when someone labels it. An undecidable lookup
     // throws before the dedupe window, so the delivery is redelivered / repolled, not discarded.
-    if (await isEpicTrackingIssue(repoFullName, issue.number, { log: correlatedLogger })) {
+    if (await checkEpicTrackingForAdmission(issue, repoFullName, correlatedLogger)) {
         correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName }, 'Issue is an epic tracking issue, skipping');
         return { status: 'ignored', reason: 'epic_tracking_issue' };
     }
@@ -133,12 +146,17 @@ export async function processDetectedIssue(
     const blocker = await readBlocker?.();
     if (blocker) {
         // Retry this exact observation; a generic readiness skip would lose its proof.
+        if (issue.connectLabelReceipt) return { status: 'blocked', reason: blocker };
         if (issue.recoveredTriggerEventId) return { status: 'ignored', reason: blocker };
         return skipAgentIntake(redisClient, { repository: repoFullName, number: issue.number, kind: 'issue' }, blocker);
     }
 
     const mode = await readIssueDispatchMode(db);
     if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
+    if (issue.connectLabelReceipt && mode !== 'durable') {
+        // The socket might have negotiated before an operator switched dispatch modes.
+        throw new Error('Connect issue label retry requires durable issue dispatch');
+    }
     if (mode === 'durable') {
         return admitDurableDetectedIssue(db, redisClient, issue, { trigger: triggeringLabel, triggers: primaryProcessingLabels });
     }

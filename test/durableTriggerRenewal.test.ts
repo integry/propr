@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ let labels: string[];
 let events: ReturnType<typeof event>[];
 let pages: number;
 let number = 0;
+let beforeGitHubRead: ((route: string) => void) | undefined;
 const removed: string[] = [];
 const issue = () => ({
     id: 1000 + number, number, title: 'Renew me', body: 'Original request', state: 'open', html_url: 'https://github.com/acme/widgets/issues/' + number,
@@ -24,6 +26,8 @@ const issue = () => ({
 const github = {
     paginate: async () => [issue()],
     async request(route: string, input: { page: number; name: string }) {
+        beforeGitHubRead?.(route);
+        if (route === 'GET /repos/{owner}/{repo}') return { data: { id: 33, full_name: 'acme/widgets' } };
         if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: issue() };
         if (route.endsWith('/permission')) return { data: { permission: 'write' } };
         if (route.endsWith('/timeline')) {
@@ -40,6 +44,7 @@ const github = {
 };
 const auth = mock.module(new URL('./auth/githubAuth.js', import.meta.resolve('@propr/core')), { namedExports: {
     getAuthenticatedOctokit: async () => github,
+    githubInstallationAuthMode: 'relay',
     validateGithubIntakePrerequisites: () => undefined,
     getGitHubInstallationToken: async () => 'no-real-token',
 } });
@@ -72,6 +77,7 @@ const poll = () => core.fetchIssuesForRepo(github as never, 'acme/widgets', 'pol
 const attempts = () => db('issue_dispatch_attempts').where({ issue: core.githubDispatchIdentity(issue().id) }).orderBy('generation');
 beforeEach(async () => {
     number++;
+    beforeGitHubRead = undefined;
     paused = false;
     await db('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
     labels = ['AI', 'AI-done'];
@@ -328,3 +334,82 @@ test('F29: updates before a reserved comment command projects its label are jour
     assert.deepEqual(updates.map(item => item.kind), ['comment', 'body']);
     assert.equal(updates[0].commentId, 3);
 });
+
+/** A fresh service (empty in-memory dedupe) for every send; only the real
+ * test database survives. Drop an outbound ACK after observing its contents. */
+async function connectLabelRoundTrip(delivery: Record<string, unknown>, attempt: number, sequence: number, loseAck = false) {
+    const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
+    let socket!: Socket;
+    class Socket extends EventEmitter {
+        readyState = 1;
+        constructor() { super(); socket = this; }
+        send(text: string) {
+            const frame = JSON.parse(text);
+            if (frame.type === 'hello') { assert.ok(frame.capabilities.includes('issue_label_deferral.v1')); return; }
+            resolve(frame);
+            if (loseAck && frame.type === 'ack') throw new Error('test connection lost during ACK');
+        }
+        close() { this.readyState = 3; }
+        terminate() { this.close(); }
+        ping() {}
+    }
+    const service = new core.RoutingWebSocketIntakeService({
+        routingUrl: 'wss://routing.invalid', relayToken: 'offline-only', installationId: 17, webSocketFactory: Socket,
+    });
+    try {
+        await service.start();
+        socket.emit('open');
+        socket.emit('message', JSON.stringify({ type: 'event', issueLabelDeferral: { version: 1, attempt }, sequence, delivery }));
+        return await Promise.race([promise, new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('no reply to synthetic delivery')), 3_000).unref())]);
+    } finally { await service.stop(); }
+}
+
+function connectLabelDelivery() {
+    return { deliveryId: 'original-' + number, eventType: 'issues', repositoryName: 'acme/widgets', installationId: 17,
+        payload: { mode: 'inline', rawPayload: JSON.stringify({ action: 'labeled', label: { name: 'AI' }, sender: alice,
+            repository: { id: 33, full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } },
+            installation: { id: 17 }, issue: issue() }) } };
+}
+
+async function beginConnectCooldown() {
+    labels = ['AI'];
+    events = [event(1100 + number, 'AI', alice, issue().updated_at)];
+    const original = connectLabelDelivery();
+    const routes: string[] = [];
+    const retryAt = Date.now() + 20_000;
+    beforeGitHubRead = route => {
+        routes.push(route);
+        if (route.endsWith('/timeline')) throw new core.GitHubRateLimitError(retryAt, undefined, '17');
+    };
+    assert.deepEqual(await connectLabelRoundTrip(original, 0, 37), {
+        type: 'issue_label_deferral.v1', deliveryId: original.deliveryId, sequence: 37, retryAtMs: retryAt,
+    });
+    assert.ok(routes.includes('GET /repos/{owner}/{repo}'));
+    assert.ok(routes.some(route => route.endsWith('/timeline')));
+    assert.equal((await attempts()).length, 0);
+    beforeGitHubRead = undefined;
+    return original;
+}
+
+test('negotiated original hits cooldown at final live timeline; lost accepted ACK survives restart and later withdrawal', async () => {
+    const original = await beginConnectCooldown();
+    const accepted = { type: 'ack', deliveryId: original.deliveryId, status: 'accepted', billing: { seatConsumed: true } };
+    assert.deepEqual(await connectLabelRoundTrip(original, 1, 52, true), { ...accepted, sequence: 52 });
+    assert.equal((await attempts()).length, 1);
+    labels = [];
+    beforeGitHubRead = () => assert.fail('an already committed receipt must not read GitHub');
+    assert.deepEqual(await connectLabelRoundTrip(original, 1, 60), { ...accepted, sequence: 60 });
+    assert.equal((await attempts()).length, 1);
+});
+
+for (const state of ['withdrawn', 'reapplied'] as const) {
+    test(`restarted Connect client does not admit an original application that was ${state} before retry`, async () => {
+        const original = await beginConnectCooldown();
+        if (state === 'withdrawn') labels = [];
+        else events = [event(1400 + number, 'AI', alice, '2026-11-01T00:01:00Z')];
+        assert.deepEqual(await connectLabelRoundTrip(original, 1, 52),
+            { type: 'ack', deliveryId: original.deliveryId, sequence: 52, status: 'ignored', reason: 'intent_not_current' });
+        assert.equal((await attempts()).length, 0);
+    });
+}

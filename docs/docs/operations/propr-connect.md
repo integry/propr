@@ -100,7 +100,13 @@ The acknowledgement may also carry a machine-readable `reason` (such as `unsuppo
 
 A delivery is redelivered only when no acknowledgement is sent at all (for example, a transient failure while pulling the payload or processing the event). All three statuses are terminal — once acknowledged, ProPR Connect records the result in the delivery history and does not redeliver. This lets admins see, for example, `ignored: user_not_allowed` instead of wondering why a forwarded delivery produced no work.
 
-This contract keeps policy local, adds no preflight latency or new request path, and avoids exposing a queryable whitelist surface.
+Policy stays local: Connect does not query an instance's whitelist.
+
+### Issue labels during a GitHub cooldown
+
+With relay GitHub API authentication (explicit or inferred), durable issue admission and an explicit `GH_INSTALLATION_ID`, a daemon advertises `issue_label_deferral.v1`. A compatible hub can offer an eligible live issue-label delivery. Before running that delivery, ProPR checks the repository's immutable identity with the installation's GitHub client. If that read hits the installation's cooldown, ProPR sends the deadline rather than a terminal acknowledgement. Connect, not the daemon, owns the durable retry. Older hubs and daemons, and installations that use their own GitHub App for API access alongside Connect, keep their ordinary delivery behavior; a missing acknowledgement alone is not a request for a cooldown retry.
+
+On an offered retry, ProPR checks the current repository, issue, label application and actor before admitting work. A withdrawn or replaced label does not start a job. Ambiguous evidence is not permission to run. The database migration adds a receipt for the original delivery in the same transaction as its issue reservation. The same delivery can acknowledge an existing reservation without starting or billing another job, including after the daemon restarts. Up to three retry attempts are supported. A failure after work might have been admitted is not converted into a new cooldown request. This mechanism covers eligible issue labels, not arbitrary event replay or publication of completed runs.
 
 ### Delivery Interest
 
