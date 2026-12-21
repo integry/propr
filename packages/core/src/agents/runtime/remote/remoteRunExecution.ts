@@ -24,6 +24,7 @@ import { executeWithAgentRunNetworkRestriction } from '../../../network/agentRun
 import { remoteEgressReporter } from '../../../network/egressExecution.js';
 import logger from '../../../utils/logger.js';
 import { LiveOutputLog } from '../../impl/utils/liveOutputLog.js';
+import { claudeConnectorBlockConfigured } from '../claudeConnectorDiagnostic.js';
 import { ComputeUsageAccumulator } from '../computeUsageSampler.js';
 import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from '../dockerRuntime.js';
 import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
@@ -297,6 +298,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
 
     const startPipeline = (prepared: ReturnType<typeof prepareRemoteRun>) => startRunPipeline(runOptions, {
         markerArgs: prepared.markerArgs, diagnosticArgs: prepared.markerArgs, attempt: ownership?.attemptGeneration, secrets: prepared.secrets,
+        claudeConnectorBlock: claudeConnectorBlockConfigured(spec,
+            prepared.spec.env.some(variable => variable.name === 'ENABLE_CLAUDEAI_MCP_SERVERS' && variable.value === 'false')),
         command: kind, stopForWatchdog: () => requestStop(),
         stopForCostCap: message => { costMessage = message; requestStop(); },
         invokeExecutionCallback: cb => {
