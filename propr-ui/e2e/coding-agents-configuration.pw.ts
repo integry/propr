@@ -11,7 +11,7 @@ const agents = (['claude', 'codex', 'vibe', 'antigravity', 'opencode'] as const)
   dockerImage: 'propr/agent:test',
   configPath: AGENT_DEFAULTS[type].configPath,
   supportedModels: AGENT_MODELS[type].map(model => model.id),
-  defaultModel: type === 'claude' ? 'claude-opus-5-5' : type === 'codex' ? 'gpt-6.1-sol' : AGENT_MODELS[type][0].id,
+  defaultModel: type === 'claude' ? 'claude-opus-5-6' : type === 'codex' ? 'gpt-6.1-sol' : AGENT_MODELS[type][0].id,
 }));
 
 async function openConfiguration(page: Page, mobile = false) {
@@ -273,8 +273,8 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await expect(configuration.getByText('Ready', { exact: true })).toHaveCount(4);
     await expectHeaderRails(configuration);
     const claudeCard = agentCard(configuration, 'claude');
-    const opusAlias = claudeCard.getByRole('button', { name: 'Copy opus55', exact: true });
-    await expect(opusAlias).toHaveAttribute('title', 'Claude Opus 5.5 — Click to copy opus55');
+    const opusAlias = claudeCard.getByRole('button', { name: 'Copy opus56', exact: true });
+    await expect(opusAlias).toHaveAttribute('title', 'Claude Opus 5.6 — Click to copy opus56');
     const modelRow = opusAlias.locator('xpath=../..');
     await expect(modelRow.getByRole('button', { name: /^Copy / })).toHaveCount(1);
     await expect(modelRow).toHaveCSS('grid-template-rows', /^\d+(?:\.\d+)?px$/);
@@ -286,8 +286,8 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     expect(await readClipboard(page, sentinel)).toBe(sentinel);
     await opusAlias.click();
     await expect(opusAlias).toHaveText('Copied');
-    expect(await readClipboard(page)).toBe('opus55');
-    await expect(opusAlias).toHaveText('opus55');
+    expect(await readClipboard(page)).toBe('opus56');
+    await expect(opusAlias).toHaveText('opus56');
 
     expect(await configuration.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
     await capture(page, configuration, `coding-agents-${name}`);

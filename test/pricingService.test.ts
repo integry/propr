@@ -88,6 +88,26 @@ describe('provider API pricing', () => {
     assert.ok(Math.abs(cost - 41.5840275) < 1e-10);
   });
 
+  test('uses the published Claude Opus 5.6 and Sonnet 5.6 rates, including prompt cache prices', async () => {
+    const opus = getOfficialModelPricing('anthropic/claude-opus-5.6');
+    const sonnet = getOfficialModelPricing('anthropic/claude-sonnet-5.6');
+
+    assert.deepStrictEqual(opus, {
+      prompt: 4 / 1_000_000,
+      completion: 20 / 1_000_000,
+      cacheCreation: 5 / 1_000_000,
+      cacheRead: 0.2 / 1_000_000,
+    });
+    assert.deepStrictEqual(sonnet, {
+      prompt: 2 / 1_000_000,
+      completion: 10 / 1_000_000,
+      cacheCreation: 2.5 / 1_000_000,
+      cacheRead: 0.1 / 1_000_000,
+    });
+    assert.strictEqual(await getModelPricing('anthropic/claude-opus-5.6'), opus);
+    assert.strictEqual(await getModelPricing('anthropic/claude-sonnet-5.6'), sonnet);
+  });
+
   test('uses the published Claude Opus 5.5 rates, including prompt cache prices', async () => {
     const pricing = getOfficialModelPricing('anthropic/claude-opus-5.5');
 
@@ -118,7 +138,7 @@ describe('provider API pricing', () => {
       prompt: 2 / 1_000_000,
       completion: 10 / 1_000_000,
       cacheCreation: 2.5 / 1_000_000,
-      cacheRead: 0.2 / 1_000_000,
+      cacheRead: 0.1 / 1_000_000,
     });
     assert.strictEqual(
       await getModelPricing('anthropic/claude-sonnet-5.5'),

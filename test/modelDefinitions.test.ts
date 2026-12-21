@@ -64,9 +64,23 @@ test('current GPT-6 Codex models are in the catalog with runtime requirements', 
     }
 });
 
-test('Claude Opus 5.5 leads the Claude catalog as the default Claude model', () => {
-    assert.strictEqual(CLAUDE_MODELS[0]?.id, 'claude-opus-5-5');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultModels[0], 'claude-opus-5-5');
+test('Claude Opus 5.6 leads the Claude catalog as the default Claude model', () => {
+    assert.strictEqual(CLAUDE_MODELS[0]?.id, 'claude-opus-5-6');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultModels[0], 'claude-opus-5-6');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.githubLabel, 'llm-claude-opus56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.shortAlias, 'opus56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.openRouterId, 'anthropic/claude-opus-5.6');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.contextWindow, '1M');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.maxTokens, 1000000);
+    // Claude Code 2.1.354 (first to list 5.6) is not on npm `stable` yet, so the
+    // 5.6 models record the pinned CLI instead of a newer, non-stable release.
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.minAgentVersion, AGENT_DEFAULTS.claude.defaultCliVersion);
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.minAgentVersion, AGENT_DEFAULTS.claude.defaultCliVersion);
+});
+
+test('Claude Opus 5.5 stays selectable as a legacy model', () => {
+    const ids = CLAUDE_MODELS.map(model => model.id);
+    assert.ok(ids.indexOf('claude-opus-5-5') > ids.indexOf('claude-haiku-5-5'), 'folded after the current tier');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.githubLabel, 'llm-claude-opus55');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.shortAlias, 'opus55');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.openRouterId, 'anthropic/claude-opus-5.5');
@@ -137,8 +151,18 @@ test('Claude Opus 4.5 stays selectable until 2027-01-22, then runs on Opus 5.5',
     assert.strictEqual(currentClaudeModel('claude:Claude-Opus-4-5-20251101', on), 'claude-opus-5-5');
 });
 
-test('Claude Sonnet 5.5 is the current canonical Sonnet model', () => {
-    assert.ok(CLAUDE_MODELS.some(model => model.id === 'claude-sonnet-5-5'));
+test('Claude Sonnet 5.6 is the current canonical Sonnet model', () => {
+    assert.ok(CLAUDE_MODELS.some(model => model.id === 'claude-sonnet-5-6'));
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.githubLabel, 'llm-claude-sonnet56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.shortAlias, 'sonnet56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.openRouterId, 'anthropic/claude-sonnet-5.6');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.contextWindow, '1M');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.maxTokens, 1000000);
+});
+
+test('Claude Sonnet 5.5 stays selectable as a legacy model', () => {
+    const ids = CLAUDE_MODELS.map(model => model.id);
+    assert.ok(ids.indexOf('claude-sonnet-5-5') > ids.indexOf('claude-haiku-5-5'), 'folded after the current tier');
     assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-5']?.githubLabel, 'llm-claude-sonnet55');
     assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-5']?.shortAlias, 'sonnet55');
     assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-5']?.openRouterId, 'anthropic/claude-sonnet-5.5');

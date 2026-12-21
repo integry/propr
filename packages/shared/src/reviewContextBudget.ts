@@ -98,6 +98,9 @@ export const REVIEW_FALLBACK_CONTEXT_WINDOW = 200000;
 // other models run with the runtime's 200,000-token default unless the model
 // name carries the `[1m]` suffix. ProPR does not add that suffix, and
 // CLAUDE_CODE_DISABLE_1M_CONTEXT forces the 200,000-token window.
+// Opus 5.6 and Sonnet 5.6 are not in the pinned 2.1.352 catalog (they first
+// appear in 2.1.354), so reviews budget them at the 200,000-token default until
+// the pin moves to a release that lists them.
 const CLAUDE_CODE_NATIVE_1M_MODELS = new Set([
   'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
   'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5', 'claude-mythos-5-1',

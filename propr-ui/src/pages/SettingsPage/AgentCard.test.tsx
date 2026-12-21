@@ -22,8 +22,8 @@ const agent: AgentConfig = {
   enabled: true,
   dockerImage: 'propr/agent:test',
   configPath: '~/.claude',
-  supportedModels: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-6'],
-  defaultModel: 'claude-opus-5-5',
+  supportedModels: ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-4-6'],
+  defaultModel: 'claude-opus-5-6',
 };
 
 function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> = {}) {
@@ -267,20 +267,20 @@ describe('AgentCard', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     const callbacks = renderCard();
-    const chip = screen.getByRole('button', { name: 'Copy opus55' });
-    expect(chip).toHaveTextContent('opus55');
-    expect(chip).toHaveAttribute('title', expect.stringContaining('Claude Opus 5.5'));
-    expect(screen.queryByText('claude-opus-5-5')).not.toBeInTheDocument();
+    const chip = screen.getByRole('button', { name: 'Copy opus56' });
+    expect(chip).toHaveTextContent('opus56');
+    expect(chip).toHaveAttribute('title', expect.stringContaining('Claude Opus 5.6'));
+    expect(screen.queryByText('claude-opus-5-6')).not.toBeInTheDocument();
     expect(screen.queryByText('ID / Alias')).not.toBeInTheDocument();
     expect(screen.queryByText('Context')).not.toBeInTheDocument();
     expect(screen.getByText('Default')).toBeInTheDocument();
 
     fireEvent.click(chip);
     await waitFor(() => expect(chip).toHaveTextContent('Copied'));
-    expect(writeText).toHaveBeenCalledWith('opus55');
+    expect(writeText).toHaveBeenCalledWith('opus56');
     expect(callbacks.onSelectModel).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Select Claude Opus 5.5 from claude in Playground' }));
-    expect(callbacks.onSelectModel).toHaveBeenCalledWith(agent.id, 'claude-opus-5-5');
+    fireEvent.click(screen.getByRole('button', { name: 'Select Claude Opus 5.6 from claude in Playground' }));
+    expect(callbacks.onSelectModel).toHaveBeenCalledWith(agent.id, 'claude-opus-5-6');
   });
 
   it('humanizes a custom model without exposing its ID as a copy alias', () => {
@@ -295,7 +295,7 @@ describe('AgentCard', () => {
     expect(screen.getByText('(2 models)')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show 1 legacy model' }));
     fireEvent.click(screen.getByRole('button', { name: 'Collapse claude models' }));
-    expect(screen.queryByRole('button', { name: 'Copy opus55' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copy opus56' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Expand claude models' })).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(screen.getByRole('button', { name: 'Expand claude models' }));
     expect(screen.getByRole('button', { name: 'Copy opus46' })).toBeVisible();
@@ -304,12 +304,12 @@ describe('AgentCard', () => {
   it.each(['vibe', 'antigravity', 'opencode'] as const)('starts %s collapsed without disabling its toggle', type => {
     const callbacks = renderCard({ agent: { ...agent, type, alias: type } });
     expect(screen.getByRole('button', { name: `Expand ${type} models` })).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('button', { name: 'Copy opus55' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copy opus56' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('checkbox', { name: `Enable ${type}` }));
     expect(callbacks.onToggle).toHaveBeenCalledOnce();
     expect(screen.getByRole('button', { name: `Expand ${type} models` })).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(screen.getByRole('button', { name: `Expand ${type} models` }));
-    expect(screen.getByRole('button', { name: 'Copy opus55' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Copy opus56' })).toBeVisible();
   });
 
   it('keeps administrative actions in an overflow menu with keyboard navigation and dismissal', () => {

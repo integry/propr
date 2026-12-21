@@ -2,18 +2,33 @@ import { describe, expect, it } from 'vitest';
 import { buildAllModelOptions, buildContextAnalysisOptions, buildSelectableModels, buildPlanGenerationOptions, buildPrReviewOptions, buildSummarizationOptions } from './modelSelectionHelpers';
 
 describe('Claude model recommendations', () => {
-  it('recommends Sonnet 5.5 instead of legacy Sonnet releases', () => {
+  it('recommends Sonnet 5.6 instead of legacy Sonnet releases', () => {
     const agents = [{
       alias: 'claude',
       enabled: true,
-      supportedModels: ['claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-4-6'],
+      supportedModels: ['claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-sonnet-4-6'],
     }];
 
     for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
-      expect(options.find(option => option.value === 'claude:claude-sonnet-5-5')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'claude:claude-sonnet-5-6')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'claude:claude-sonnet-5-5')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'claude:claude-sonnet-5')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'claude:claude-sonnet-4-6')?.isRecommended).toBe(false);
-      expect(options[0]?.value).toBe('claude:claude-sonnet-5-5');
+      expect(options[0]?.value).toBe('claude:claude-sonnet-5-6');
+    }
+  });
+
+  it('recommends Opus 5.6 instead of the legacy Opus 5.5 for planning and review', () => {
+    const agents = [{
+      alias: 'claude',
+      enabled: true,
+      supportedModels: ['claude-opus-5-5', 'claude-opus-5-6'],
+    }];
+
+    for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
+      expect(options.find(option => option.value === 'claude:claude-opus-5-6')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'claude:claude-opus-5-5')?.isRecommended).toBe(false);
+      expect(options[0]?.value).toBe('claude:claude-opus-5-6');
     }
   });
 

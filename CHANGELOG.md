@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Claude model catalog
+  (`llm-claude-opus56`, `llm-claude-sonnet56`, 1M context). Opus 5.6 is now the
+  default Claude model and the target of the plain `opus` alias; Sonnet 5.6 is
+  the target of `sonnet`. Both keep the 5.5 prices ($4 / $20 and $2 / $10 per
+  MTok). Claude Opus 5.5 and Claude Sonnet 5.5 move to legacy and stay
+  selectable through `llm-claude-opus55`, `llm-claude-sonnet55` and their
+  explicit aliases. Claude agents still defaulting to Opus 5.5 (or Opus 5) are
+  migrated to Opus 5.6 on startup. The Claude Code pin stays at 2.1.352 until
+  2.1.354, the first release that lists the 5.6 models, reaches npm `stable`.
+  Antigravity, OpenCode and Pi keep their 5.5 entries.
 - **Runners: agent runs on other machines.** A machine with Docker joins an
   instance with `propr runner join <url> --token <token> --no-connect && propr runner install`
   (a systemd unit on Linux, a launchd user agent on macOS). It dials out, so it

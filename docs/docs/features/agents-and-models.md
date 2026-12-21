@@ -199,14 +199,16 @@ See [PR Slash Commands](./pr-commands.md) for full command syntax.
 
 ## Claude Code Models
 
-Claude Opus 5.5 is the default Claude model and the target of the plain `opus` alias. Claude Fable 5.2, Claude Sonnet 5.5, and Claude Haiku 5.5 are the targets of the plain `fable`, `sonnet`, and `haiku` aliases, so labels such as `llm-claude-fable` and `llm-claude-haiku` also select them. Claude Fable 5.1 is now a legacy model: it stays available through `llm-claude-fable51` and its explicit aliases.
+Claude Opus 5.6 is the default Claude model and the target of the plain `opus` alias. Claude Fable 5.2, Claude Sonnet 5.6, and Claude Haiku 5.5 are the targets of the plain `fable`, `sonnet`, and `haiku` aliases, so labels such as `llm-claude-fable` and `llm-claude-haiku` also select them. Claude Opus 5.5, Claude Sonnet 5.5, and Claude Fable 5.1 are now legacy models: they stay available through `llm-claude-opus55`, `llm-claude-sonnet55`, `llm-claude-fable51` and their explicit aliases. Claude agents that still defaulted to Opus 5.5 (or Opus 5) move to Opus 5.6 on startup.
 
 | Model | Label | Context |
 |-------|-------|---------|
-| Claude Opus 5.5 | `llm-claude-opus55` | 1M |
+| Claude Opus 5.6 | `llm-claude-opus56` | 1M |
 | Claude Fable 5.2 | `llm-claude-fable52` | 1M |
-| Claude Sonnet 5.5 | `llm-claude-sonnet55` | 1M |
+| Claude Sonnet 5.6 | `llm-claude-sonnet56` | 1M |
 | Claude Haiku 5.5 | `llm-claude-haiku55` | 1M |
+| Claude Opus 5.5 | `llm-claude-opus55` | 1M |
+| Claude Sonnet 5.5 | `llm-claude-sonnet55` | 1M |
 | Claude Fable 5.1 | `llm-claude-fable51` | 1M |
 | Claude Fable 5 | `llm-claude-fable5` | 1M |
 | Claude Opus 5 | `llm-claude-opus5` | 1M |
@@ -218,7 +220,7 @@ Claude Opus 5.5 is the default Claude model and the target of the plain `opus` a
 | Claude Opus 4.5 (deprecated) | `llm-claude-opus45` | 200K |
 | Claude Haiku 4.5 | `llm-claude-haiku45` | 200K |
 
-Some models require a minimum agent CLI version (for example, Fable 5.2 requires Claude Code ≥ 2.1.321); ProPR records this in the catalog and the agent image is kept current. A model missing from a CLI's bundled model catalog is still added once that CLI runs it, with `minAgentVersion` set to the version verified to run it.
+Some models require a minimum agent CLI version (for example, Fable 5.2 requires Claude Code ≥ 2.1.321); ProPR records this in the catalog and the agent image is kept current. The 5.6 models are not in the bundled catalog of the pinned Claude Code 2.1.352 (they first appear in 2.1.354), so ProPR passes their explicit model IDs and budgets reviews on them at Claude Code's 200K default window until the pin moves. A model missing from a CLI's bundled model catalog is still added once that CLI runs it, with `minAgentVersion` set to the version verified to run it.
 
 Anthropic retired Claude Sonnet 4.5 on 2026-11-30, and it is no longer offered for new selections. Claude runs launched with a saved Sonnet 4.5 selection, alias or `llm-claude-sonnet45` label use Claude Sonnet 5.5.
 

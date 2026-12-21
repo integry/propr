@@ -172,6 +172,8 @@ describe('agent config migration', () => {
         assert.strictEqual(agent.cliVersionType, 'default');
         assert.strictEqual(agent.cliVersionResolved, AGENT_DEFAULT_VERSIONS.claude);
         assert.strictEqual(agent.dockerImage, 'propr/agent:latest');
+        assert.ok(agent.supportedModels.includes('claude-opus-5-6'));
+        assert.ok(agent.supportedModels.includes('claude-sonnet-5-6'));
         assert.ok(agent.supportedModels.includes('claude-opus-5-5'));
         assert.ok(agent.supportedModels.includes('claude-opus-5'));
         assert.ok(agent.supportedModels.includes('claude-sonnet-5-5'));
@@ -184,7 +186,7 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('claude-sonnet-4-6'));
     });
 
-    test('moves Claude agents defaulting to Opus 5 onto Opus 5.5', () => {
+    test('moves Claude agents defaulting to Opus 5 onto Opus 5.6', () => {
         const agent = createAgent({
             type: 'claude',
             supportedModels: ['claude-opus-5', 'claude-sonnet-5'],
@@ -192,8 +194,34 @@ describe('agent config migration', () => {
         });
 
         assert.strictEqual(migrateAgentConfig(agent), true);
-        assert.ok(agent.supportedModels.includes('claude-opus-5-5'));
-        assert.strictEqual(agent.defaultModel, 'claude-opus-5-5');
+        assert.ok(agent.supportedModels.includes('claude-opus-5-6'));
+        assert.strictEqual(agent.defaultModel, 'claude-opus-5-6');
+    });
+
+    test('moves Claude agents defaulting to the previous default Opus 5.5 onto Opus 5.6', () => {
+        const agent = createAgent({
+            type: 'claude',
+            supportedModels: ['claude-opus-5-5', 'claude-sonnet-5-5'],
+            defaultModel: 'claude-opus-5-5'
+        });
+
+        assert.strictEqual(migrateAgentConfig(agent), true);
+        assert.ok(agent.supportedModels.includes('claude-opus-5-6'));
+        assert.ok(agent.supportedModels.includes('claude-opus-5-5'), 'Opus 5.5 stays selectable');
+        assert.strictEqual(agent.defaultModel, 'claude-opus-5-6');
+    });
+
+    test('keeps a deliberate legacy Sonnet 5.5 Claude default model', () => {
+        const agent = createAgent({
+            type: 'claude',
+            supportedModels: ['claude-sonnet-5-5'],
+            defaultModel: 'claude-sonnet-5-5'
+        });
+
+        migrateAgentConfig(agent);
+
+        assert.ok(agent.supportedModels.includes('claude-sonnet-5-6'));
+        assert.strictEqual(agent.defaultModel, 'claude-sonnet-5-5');
     });
 
     test('keeps a deliberate non-Opus Claude default model', () => {
@@ -205,7 +233,7 @@ describe('agent config migration', () => {
 
         migrateAgentConfig(agent);
 
-        assert.ok(agent.supportedModels.includes('claude-opus-5-5'));
+        assert.ok(agent.supportedModels.includes('claude-opus-5-6'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-2'));
         // A saved legacy Fable 5.1 default is not moved to Fable 5.2
         assert.strictEqual(agent.defaultModel, 'claude-fable-5-1');

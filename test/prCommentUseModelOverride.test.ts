@@ -211,7 +211,7 @@ function configuredAgent(alias: string, type: string, model: string) {
         },
     };
 }
-const sonnet = 'claude-sonnet-5-5';
+const sonnet = 'claude-sonnet-5-6';
 const claude = configuredAgent('claude', 'claude', 'claude-opus-5-5');
 claude.config.supportedModels.push(sonnet);
 const agents = [

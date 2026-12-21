@@ -53,7 +53,7 @@ const AliasChip: React.FC<{ alias: string; modelId: string }> = ({ alias, modelI
 // and custom model IDs intentionally stay visible.
 const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
   claude: new Set([
-    'claude-fable-5-1', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8',
+    'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8',
     'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6',
     'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001',
   ]),

@@ -123,8 +123,11 @@ function updateCodexDefaults(agent: AgentConfig): boolean {
     return migrated;
 }
 
+/** Earlier default Claude models (canonical "opus" targets) that migrate to the current default. */
+const PREVIOUS_CLAUDE_DEFAULT_MODELS: ReadonlySet<string> = new Set(['claude-opus-5', 'claude-opus-5-5']);
+
 /**
- * Moves Claude agents still pinned to the previous canonical "opus" model onto
+ * Moves Claude agents still pinned to a previous canonical "opus" model onto
  * the current default Claude model. Deliberate picks in other tiers (Fable,
  * Sonnet, Haiku) are left untouched.
  */
@@ -133,7 +136,7 @@ function updateClaudeDefaults(agent: AgentConfig): boolean {
         return false;
     }
 
-    if (agent.defaultModel && agent.defaultModel !== 'claude-opus-5') {
+    if (agent.defaultModel && !PREVIOUS_CLAUDE_DEFAULT_MODELS.has(agent.defaultModel)) {
         return false;
     }
 
