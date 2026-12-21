@@ -1,0 +1,74 @@
+# Publishing the model catalog
+
+ProPR can obtain model metadata independently of an app or Docker release. The
+official feed has one origin, `https://models.propr.dev`. There is no token in
+ProPR installations and no instance credentials or user data in the feed.
+
+The reviewed main-branch registry in `packages/shared/src/modelDefinitions.ts`
+is the source of model IDs, labels, display names, token limits and known
+minimum CLI versions. Set a minimum only when there is evidence of the lower
+bound; the CLI version that first documented a model is not necessarily the
+oldest that supports it. Keep legacy selectable models in the registry and
+mark their lifecycle in `modelCatalogLifecycle.ts`. Retired compatibility-only
+IDs are not advertised. The registry does not publish endpoints, command
+templates, credentials, per-instance customizations, runtime defaults or images.
+
+## Build and inspect without deploying
+
+From a clean checkout with Git history and the Node version from `.nvmrc`:
+
+```sh
+node --test test/modelCatalogPublication.test.mjs
+node scripts/model-catalog/generate.mjs /tmp/propr-model-feed
+cat /tmp/propr-model-feed/v1/manifest.json
+```
+
+The generator reads **commits**, not working-tree edits. It emits:
+
+- `v1/catalog-<sha256>.json`: version 1 catalog, ordered per provider. The
+  revision is the SHA-256 digest of exactly these UTF-8 bytes.
+- `v1/manifest.json`: `schemaVersion`, `revision`, and `changedAt` (UTC).
+  The date is the first-parent main commit that introduced these exact catalog
+  contents. Comments, CLI pins, redeploys and other unrelated changes don't
+  advance it. The generator reconstructs the projection from the three local
+  catalog modules in a credential-free job; keep these source modules pure.
+
+## One-time hosting setup (operator only)
+
+Publishing defaults to **off**. Building/testing the PR does not create a bucket,
+change DNS, use a paid service or release any part of ProPR. To opt in:
+
+1. Create a dedicated Cloudflare R2 bucket named `propr-model-catalog` and
+   connect `models.propr.dev` as its custom domain. The bucket will contain
+   only public catalog files. Do not mix it with private files or other sites.
+   Disable r2.dev public access. Don't configure a cache rule that overrides the
+   manifest's `Cache-Control: no-store`. Keep immutable blobs at their stable URLs.
+2. Create an R2 S3 API token with **Object Read & Write scoped to this bucket
+   only**. Do not reuse a shared Cloudflare deploy key or grant DNS, Workers,
+   Pages, other buckets or account administration. The publisher does not issue
+   deletes, change locks/configuration, or overwrite existing catalog blobs.
+3. In the integry/propr repository, create the **model-catalog-production**
+   Actions environment, restrict deployments to the protected `main` branch
+   (no tags), and configure any required environment review. Put
+   `MODEL_CATALOG_R2_ACCESS_KEY_ID` and `MODEL_CATALOG_R2_SECRET_ACCESS_KEY`
+   in **environment secrets only**. Set `MODEL_CATALOG_ACCOUNT_ID` as an
+   environment variable. Finally set repository variable
+   `MODEL_CATALOG_PUBLISH_ENABLED=true`. This workflow cannot create those settings.
+4. Trigger **Model catalog** on **main** to initialize publishing, or wait for
+   the next merged catalog change. A successful build alone doesn't mean the
+   publish job ran. Verify the public manifest, download its corresponding blob,
+   and compare the raw file's SHA-256 to the manifest revision before advertising
+   the feed. Keep the bucket empty before first publication (no manual manifests).
+
+Production publication is a separate job on a fresh runner. It checks the
+trusted current main source again immediately before promotion. It writes the
+immutable blob first, then uses a conditional write on the manifest so concurrent
+or stale jobs cannot overwrite newer data. [R2 conditional
+writes](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)
+require an AWS CLI v2 supporting `s3api put-object --if-match/--if-none-match`.
+A timeout or conflicting promotion is an error, not permission to force a write.
+Dispatch again from current main after inspecting the run. To undo a mistaken
+catalog change, submit a normal correcting/reverting PR; do not rewrite blobs.
+Removing the opt-in variable stops future publications but leaves previously
+published data available. No deploy changes an installed agent image or model
+selection. This workflow does not release the app, website, Connect or Fly.

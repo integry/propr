@@ -1,0 +1,158 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { generateCatalog, sources, validationSources } from '../scripts/model-catalog/generate.mjs';
+import { publishCatalog, r2Store } from '../scripts/model-catalog/publish.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const sha = body => createHash('sha256').update(body).digest('hex');
+const A = 'a'.repeat(40);
+const B = 'b'.repeat(40);
+const when = day => `2026-12-${String(day).padStart(2, '0')}T12:00:00.000Z`;
+const ptr = 'v1/manifest.json';
+const temp = t => { const dir = mkdtempSync(join(tmpdir(), 'propr-model-feed-test-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+
+test('end-to-end generation from committed models; deterministic bytes, minimums, legacy and real last change', t => {
+  const repo = temp(t), output = temp(t);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  git('init', '-b', 'main'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
+  function commit(day, msg) {
+    git('add', '.');
+    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', msg], { cwd: repo, stdio: 'pipe',
+      env: { ...process.env, GIT_AUTHOR_DATE: when(day), GIT_COMMITTER_DATE: when(day) } });
+  }
+  writeFileSync(join(repo,'README.md'),'seed'); commit(1, 'pre-feed');
+  for (const file of [...sources,...validationSources]) { mkdirSync(dirname(join(repo,file)),{ recursive: true }); cpSync(join(root,file),join(repo,file)); }
+  commit(2, 'introduce v1');
+  const generate = () => generateCatalog(repo, output);
+  const initial = generate(); assert.equal(initial.changedAt, when(2));
+  const read = ({revision}) => readFileSync(join(output,'v1',`catalog-${revision}.json`));
+  const raw = read(initial);
+  assert.equal(sha(raw), initial.revision);
+  assert.equal(raw.at(-1), 10);
+  const payload = JSON.parse(raw);
+  assert.equal(payload.schemaVersion, 1);
+  assert.deepEqual(Object.keys(payload.agents), ['antigravity','claude','codex','dot','grok','opencode','pi','vibe']);
+  assert.ok(payload.agents.codex.some(m => m.id === 'gpt-6.2-sol' && m.minAgentVersion === '0.169.0'));
+  assert.ok(payload.agents.vibe.some(m => m.id === 'zai-glm-5-3' && m.lifecycle === 'legacy'));
+  assert.ok(!payload.agents.antigravity.some(m => m.id === 'antigravity-gemini-3.8-flash'));
+  assert.ok(!raw.includes('configPath') && !raw.includes('dockerImage') && !raw.includes('npmPackage'));
+  appendFileSync(join(repo,sources[2]), '\n// Cosmetic catalog source edit\n'); commit(3, 'comment only');
+  writeFileSync(join(repo,'README.md'),'elsewhere'); commit(4,'unrelated');
+  assert.deepEqual(generate(), initial);
+  const file = join(repo,sources[2]), src = readFileSync(file,'utf8');
+  // Inject a realistic future version into the base catalog. No generator edit needed.
+  writeFileSync(file, src.replace('export const CLAUDE_MODELS: ModelInfo[] = [',
+    `export const CLAUDE_MODELS: ModelInfo[] = [
+  { id: 'claude-test-next', name:'Claude Test Next', shortName:'Test Next', shortAlias:'testnext', githubLabel:'llm-claude-testnext', contextWindow:'1M', maxTokens:1000000, openRouterId:'anthropic/claude-test-next', minAgentVersion:'1.2.3' },`));
+  commit(5, 'add model');
+  const next = generate(); assert.notEqual(next.revision, initial.revision); assert.equal(next.changedAt, when(5));
+  assert.equal(JSON.parse(read(next)).agents.claude[0].minAgentVersion, '1.2.3');
+  assert.deepEqual(generate(), next);
+  writeFileSync(file, src); commit(6, 'revert catalog');
+  assert.deepEqual(generate(), { ...initial, changedAt: when(6) });
+  const pointer = readFileSync(join(output,'v1','manifest.json'),'utf8');
+  writeFileSync(file, src.replace("minAgentVersion: '0.169.0'", "minAgentVersion: 'not-semver'"));
+  commit(7, 'invalid model metadata');
+  assert.throws(generate, /invalid model catalog/);
+  assert.equal(readFileSync(join(output,'v1','manifest.json'),'utf8'), pointer);
+});
+
+function fixture(t) {
+  const dir = temp(t), objects = new Map(), writes = [];
+  mkdirSync(join(dir,'v1'));
+  const artifact = (body, day) => {
+    const revision = sha(body);
+    const m = { schemaVersion: 1, revision, changedAt: when(day) };
+    writeFileSync(join(dir,ptr), JSON.stringify(m)+'\n');
+    writeFileSync(join(dir,'v1',`catalog-${revision}.json`),body);
+    return { key:`v1/catalog-${revision}.json`, ...m };
+  };
+  const store = {
+    get(k) { return objects.get(k) ?? null; },
+    put(k,b,opts) {
+      const current = objects.get(k);
+      if (opts.create ? current : !current || opts.etag !== current.etag) throw Error('Precondition failed');
+      writes.push(k); objects.set(k, { bytes: b, source:opts.source, etag:'"'+sha(b)+'"', cache:opts.cache });
+    },
+  };
+  const publish = (overrides = {}) => publishCatalog({ dir,store,isCurrent:() => true,source:A,
+    isAncestor:(old,now) => old === now || old === A && now === B, ...overrides });
+  return { dir, objects, writes, artifact, publish, store };
+}
+
+test('blob before pointer, correct cache policies, immutable history, no-op repeated publications', async t => {
+  const f = fixture(t), a = f.artifact('catalog A',1);
+  await f.publish(); assert.deepEqual(f.writes,[a.key,ptr]);
+  assert.match(f.objects.get(a.key).cache,/immutable/); assert.equal(f.objects.get(ptr).cache,'no-store');
+  assert.equal(await f.publish(),'Catalog already current'); assert.equal(f.writes.length,2);
+  f.objects.get(a.key).bytes = Buffer.from('damaged');
+  await assert.rejects(f.publish(),/Invalid existing catalog blob/);
+  f.objects.get(a.key).bytes = Buffer.from('catalog A');
+  const b = f.artifact('catalog B',2); await f.publish({source:B});
+  assert.deepEqual(f.writes,[a.key,ptr,b.key,ptr]); assert.equal(f.objects.get(a.key).bytes.toString(),'catalog A');
+  f.artifact('catalog A',1);
+  await assert.rejects(f.publish(),/not an ancestor/); assert.equal(JSON.parse(f.objects.get(ptr).bytes).revision,b.revision);
+});
+
+test('tampering, supersession, damaged blobs and racing manifest writes never promote an older candidate', async t => {
+  const f = fixture(t), a = f.artifact('a',1);
+  writeFileSync(join(f.dir,a.key),'unexpected');
+  await assert.rejects(f.publish(),/digest mismatch/); assert.equal(f.writes.length,0);
+  f.artifact('a',1);
+  assert.equal(await f.publish({isCurrent:() => false}),'Superseded by main'); assert.equal(f.writes.length,0);
+  let reads = 0;
+  assert.equal(await f.publish({isCurrent:() => ++reads === 1}),'Superseded by main');
+  assert.deepEqual(f.writes,[a.key]); assert.equal(f.objects.has(ptr),false);
+  f.objects.get(a.key).bytes = Buffer.from('wrong');
+  await assert.rejects(f.publish(),/Invalid existing catalog blob/); assert.equal(f.objects.has(ptr),false);
+  f.objects.get(a.key).bytes = Buffer.from('a');
+  await f.publish(); assert.deepEqual(f.writes,[a.key,ptr]);
+  f.artifact('b',2);
+  await assert.rejects(f.publish({source:B,store:{get:f.store.get,put(k,b,o){
+    if(k === ptr) f.objects.get(ptr).etag = '"concurrent"';
+    f.store.put(k,b,o);
+  }}}),/Precondition failed/);
+  assert.equal(JSON.parse(f.objects.get(ptr).bytes).revision,a.revision);
+});
+
+test('S3 adapter uses fixed bucket/host and conditional writes, distinguishes missing object from missing bucket', t => {
+  const dir = temp(t), calls=[];
+  const env = { MODEL_CATALOG_ACCOUNT_ID:'1'.repeat(32), AWS_ACCESS_KEY_ID:'fixture',AWS_SECRET_ACCESS_KEY:'fixture-secret' };
+  let fail = null;
+  const store = r2Store(dir, env, (cmd,args,opts) => {
+    calls.push({cmd,args});
+    assert.equal(cmd,'aws'); assert.ok(args.includes('propr-model-catalog')); assert.ok(!args.includes('fixture-secret'));
+    assert.equal(opts.env.AWS_EC2_METADATA_DISABLED,'true');
+    assert.ok(args.includes('https://'+'1'.repeat(32)+'.r2.cloudflarestorage.com'));
+    if (fail) { const e = Error(); e.stderr = `An error occurred (${fail}) when calling the GetObject operation: test`; throw e; }
+    if(args[1] === 'get-object') { writeFileSync(args.at(-1),'ok'); return '{"ETag":"\\"ab\\"","Metadata":{"source":"a"}}'; }
+    return '{}';
+  });
+  assert.equal(store.get(ptr,2048).bytes.toString(),'ok');
+  store.put(ptr,Buffer.from('x'),{create:true,source:A,cache:'no-store'});
+  assert.ok(calls.at(-1).args.includes('--if-none-match'));
+  store.put(ptr,Buffer.from('y'),{etag:'"ab"',source:B,cache:'no-store'});
+  assert.ok(calls.at(-1).args.includes('--if-match'));
+  assert.throws(() => store.put(ptr,Buffer.from('z'),{}),/Unconditional/);
+  fail='NoSuchBucket'; assert.throws(() => store.get(ptr,2048),/failed/);
+  fail='AccessDenied'; assert.throws(() => store.get(ptr,2048),/failed/);
+  fail='NoSuchKey'; assert.equal(store.get(ptr,2048),null);
+});
+
+test('workflow checks every model source, no production authority in build, opt-in protected main only', () => {
+  const yaml = readFileSync(join(root,'.github/workflows/model-catalog.yml'),'utf8');
+  const [build,publish] = yaml.split('\n  publish:\n');
+  for(const path of [...sources,...validationSources]) assert.equal(build.split(path).length,3);
+  assert.match(build,/contents: read/); assert.doesNotMatch(build,/secrets\.|contents: write|pull_request_target/);
+  assert.match(publish,/needs: build/); assert.match(publish,/environment: model-catalog-production/);
+  assert.match(publish,/github\.repository == 'integry\/propr'/); assert.match(publish,/github\.ref == 'refs\/heads\/main'/);
+  assert.match(publish,/MODEL_CATALOG_PUBLISH_ENABLED == 'true'/); assert.doesNotMatch(publish,/npm (ci|install)|wrangler|secrets: inherit/);
+  assert.match(publish,/cancel-in-progress: false/);
+  assert.ok(yaml.match(/uses: [^\s]+@[a-f0-9]{40}/g).length === yaml.match(/uses: /g).length);
+});
