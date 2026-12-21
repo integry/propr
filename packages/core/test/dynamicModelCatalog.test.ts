@@ -37,7 +37,7 @@ test('bundled feed round-trips; unrelated configuration, collisions and malforme
     assert.throws(() => parseModelCatalog(catalog)); assert.throws(() => parseCatalogManifest({...fixture().manifest, url:'https://example.test/'}));
 });
 test('applying only persists catalog metadata; cold workers resolve the same model, and older applies cannot roll it back', async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'propr-model-catalog-')), filename = join(dir,'test.sqlite');
+    const dir = await mkdtemp(join(tmpdir(), 'propr-model-catalog-')), filename = join(dir,'propr.test.sqlite');
     const storage = knex({ client:'better-sqlite3', connection:{filename}, useNullAsDefault:true });
     t.after(async () => { await storage.destroy(); await rm(dir,{recursive:true,force:true}); });
     await storage.schema.createTable('system_configs', table => {table.string('key').primary(); table.text('value'); table.timestamps();});
@@ -69,6 +69,6 @@ test('applying only persists catalog metadata; cold workers resolve the same mod
     await writeFile(worker,
         `const s=await import(${JSON.stringify(store)}),a=await import(${JSON.stringify(aliases)});await s.refreshInstalledCatalog();console.log(JSON.stringify([a.resolveModelAlias('codex-future99'),a.getModelName('${id}')]));await (await import(${JSON.stringify(connection)})).closeConnection();`);
     const {stdout} = await promisify(execFile)(process.execPath, ['--import','tsx',worker],
-        {env:{...process.env,DB_FILENAME:filename,NODE_ENV:'development'}});
+        {env:{...process.env,DB_FILENAME:filename,NODE_ENV:'test'}});
     assert.ok(stdout.includes(JSON.stringify([id,'Updated title'])), stdout);
 });
