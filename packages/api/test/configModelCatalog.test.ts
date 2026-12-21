@@ -16,7 +16,7 @@ test('only agent managers can probe/apply; fixed endpoints, manifest-only check,
   const routes = createModelCatalogRoutes({
     load: async () => installed, transport: async (url, opts) => {
       const u = String(url); calls.push(u); assert.equal(opts?.redirect, 'error');
-      if (u === 'https://models.propr.dev/v1/manifest.json') return Response.json({ schemaVersion: 1, revision: mode === 'stale' ? '1'.repeat(64) : rev, changedAt: '2026-12-20T12:00:00Z' });
+      if (u === 'https://models.propr.dev/v1/manifest.json') return Response.json({ schemaVersion: 1, previousRevisions: mode === 'behind' ? [] : ['0'.repeat(64)], revision: mode === 'stale' ? '1'.repeat(64) : rev, changedAt: '2026-12-20T12:00:00Z' });
       assert.equal(u, 'https://models.propr.dev/v1/catalog-' + rev + '.json');
       return new Response(mode === 'oversize' ? 'x'.repeat(CATALOG_BYTE_LIMIT + 1) : mode === 'corrupt' ? 'bad' : raw);
     }, persist: async (manifest, bytes) => { assert.equal(bytes, raw); writes++; return installed = { ...installed, revision: manifest.revision, changedAt: manifest.changedAt, source: 'downloaded' }; }
@@ -33,6 +33,10 @@ test('only agent managers can probe/apply; fixed endpoints, manifest-only check,
   assert.equal((await send(undefined, false)).status, 403); assert.equal((await send({ revision: rev }, false)).status, 403); assert.equal(calls.length, 0);
   assert.equal((await (await send()).json()).check, 'available'); await send(); assert.deepEqual(calls, ['https://models.propr.dev/v1/manifest.json']); assert.equal(writes, 0);
   assert.equal((await send({ revision: rev, url: 'https://example.test/' })).status, 400);
+  mode = 'behind'; const callCount = calls.length;
+  assert.equal((await send({ revision: rev })).status, 409);
+  assert.equal((await (await send()).json()).check, 'unavailable');
+  assert.equal(calls.length, callCount + 1); assert.equal(writes, 0); // No catalog body download.
   mode = 'stale'; assert.equal((await send({ revision: rev })).status, 409);
   for (const broken of ['oversize', 'corrupt']) { mode = broken; assert.equal((await send({ revision: rev })).status, 503); }
   assert.equal(writes, 0); mode = 'ok'; const result = await send({ revision: rev }); assert.equal(result.status, 200); assert.equal((await result.json()).check, 'current'); assert.equal(writes, 1);

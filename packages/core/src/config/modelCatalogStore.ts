@@ -13,7 +13,10 @@ export const catalogDigest = (bytes: Uint8Array | string): string => createHash(
 const bundled = bundledModelCatalog();
 const baseline = serializeModelCatalog(bundled);
 const bundledRevision = catalogDigest(baseline);
+// Internal only: JSON responses contain the installed source revision, not this per-process guard.
+const changedBundle = Symbol('changed bundled catalog revision');
 export interface InstalledModelCatalog {
+    [changedBundle]?: string;
     revision: string;
     changedAt: string | null;
     source: 'bundled' | 'downloaded';
@@ -28,6 +31,14 @@ let lastRead = 0;
 let loadedKey: string | null = null;
 let read: Promise<InstalledModelCatalog> | undefined;
 export class ModelCatalogConflict extends Error { }
+/** A differing digest or a newer-looking wall clock does not prove that web
+ * publication has caught up with a newly installed application. A continuously
+ * updated installation can advance transitively from its last applied digest. */
+export function catalogCanAdvance(installed: InstalledModelCatalog, manifest: ModelCatalogManifest): boolean {
+    const precedes = (revision: string) => manifest.revision === revision || !!manifest.previousRevisions?.includes(revision);
+    return precedes(installed.revision) && (!installed[changedBundle] || precedes(installed[changedBundle]))
+        && (!installed.changedAt || Date.parse(manifest.changedAt) >= Date.parse(installed.changedAt));
+}
 function unpack(value: StoredCatalog | null): InstalledModelCatalog {
     if (!value) return fallback;
     const manifest = parseCatalogManifest(value.manifest);
@@ -41,7 +52,7 @@ function unpack(value: StoredCatalog | null): InstalledModelCatalog {
     }
     const catalog = reconcileCatalogUpgrade(original, remote, bundled, value.pins);
     const combined = catalogDigest(serializeModelCatalog(catalog)) !== manifest.revision;
-    return { revision: manifest.revision, changedAt: manifest.changedAt, source: 'downloaded', agents: catalog.agents, ...(combined && { reconciledWithBundled: true }) };
+    return { revision: manifest.revision, changedAt: manifest.changedAt, source: 'downloaded', agents: catalog.agents, ...(value.base !== bundledRevision && manifest.revision !== bundledRevision && !manifest.previousRevisions?.includes(bundledRevision) && { [changedBundle]: bundledRevision }), ...(combined && { reconciledWithBundled: true }) };
 }
 function adopt(state: InstalledModelCatalog, token: string | null): void {
     loadedKey = token;
@@ -83,7 +94,7 @@ export async function persistModelCatalog(manifest: ModelCatalogManifest, raw: s
             catch { previous = active; corrupt = true; }
         }
         if (!corrupt && previous.revision === manifest.revision) return previous;
-        if ((expectedRevision !== undefined && expectedRevision !== previous.revision) || (previous.changedAt && Date.parse(previous.changedAt) > Date.parse(manifest.changedAt))) throw new ModelCatalogConflict('A newer catalog has already been applied.');
+        if ((expectedRevision !== undefined && expectedRevision !== previous.revision) || !catalogCanAdvance(previous, manifest)) throw new ModelCatalogConflict('The published catalog is not a verified successor of your installed catalog. Check again after publication or update ProPR.');
         row.pins = catalogPins(reconcileCatalogUpgrade(bundled, latest, bundled, catalogPins({ schemaVersion: 1, agents: previous.agents }, bundled)), bundled);
         const installed = unpack(row);
         await saveConfig(key, row, trx);

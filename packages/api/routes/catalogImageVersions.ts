@@ -33,7 +33,9 @@ export async function newlyIncompatibleModel(
 ): Promise<string | undefined> {
   for (const config of configs) {
     const saved = previous.find(p => p.id === config.id && p.type === config.type);
-    const added = config.supportedModels.filter(id => !saved?.supportedModels.includes(id)).map(getModel).filter(m => m?.minAgentVersion);
+    const selected = new Set(config.supportedModels.filter(id => !saved?.supportedModels.includes(id)));
+    if (config.defaultModel && config.defaultModel !== saved?.defaultModel) selected.add(config.defaultModel);
+    const added = Array.from(selected, getModel).filter(m => m?.minAgentVersion);
     if (!added.length) continue;
     const version = await versionFor(config, registry);
     if (!version) continue;

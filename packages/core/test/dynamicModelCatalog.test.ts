@@ -22,7 +22,7 @@ function fixture(name = 'Future 99') {
     const catalog = bundledModelCatalog();
     catalog.agents.codex.unshift({ ...catalog.agents.codex[0], id, name, shortName: name, shortAlias: alias, githubLabel: 'llm-codex-' + alias, openRouterId: 'openai/' + id });
     const raw = serializeModelCatalog(catalog);
-    return { raw, catalog, manifest: { schemaVersion: 1 as const, revision: catalogDigest(raw), changedAt: '2026-12-20T12:00:00Z' } };
+    return { raw, catalog, manifest: { schemaVersion: 1 as const, previousRevisions: [catalogDigest(serializeModelCatalog(bundledModelCatalog()))], revision: catalogDigest(raw), changedAt: '2026-12-20T12:00:00Z' } };
 }
 test('bundled feed round-trips; unrelated configuration, collisions and malformed metadata are rejected', () => {
     const base = bundledModelCatalog();
@@ -46,6 +46,9 @@ test('applying only persists catalog metadata; cold workers resolve the same mod
     const config = { id: 'c', alias: 'codex-alt', type: 'codex' as const, enabled: true, dockerImage: 'test-image', configPath: dir, defaultModel: 'gpt-5.5', supportedModels: ['gpt-5.5'] };
     await storage('system_configs').insert({ key: 'agents', value: JSON.stringify([config]) });
     const { manifest, raw } = fixture(); const oldDefault = resolveModelAlias('opus');
+    // Even a future-looking manifest must not replace a newer binary if its
+    // authoritative history does not contain this bundled digest.
+    await assert.rejects(() => persistModelCatalog({ ...manifest, changedAt: '2027-01-01T00:00:00Z', previousRevisions: [] }, raw, storage), ModelCatalogConflict);
     await persistModelCatalog(manifest, raw, storage);
     assert.deepEqual(JSON.parse((await storage('system_configs').where({ key: 'agents' }).first()).value), [config]);
     assert.equal(findMatchingModel(alias, config, true), null);
@@ -67,6 +70,7 @@ test('applying only persists catalog metadata; cold workers resolve the same mod
     old.shortAlias = 'gpt63-astra'; old.githubLabel = 'llm-codex-gpt63-astra'; old.lifecycle = 'legacy';
     newer.catalog.agents.codex.unshift(promoted); newer.catalog.agents.dot[0].name = 'Updated upstream Dot';
     newer.raw = serializeModelCatalog(newer.catalog); newer.manifest.revision = catalogDigest(newer.raw);
+    newer.manifest.previousRevisions = [manifest.revision]; // transitive when the original bundle has left the lookback
     const applied = await persistModelCatalog({ ...newer.manifest, changedAt: '2026-12-21T01:00:00Z' }, newer.raw, storage);
     assert.ok(applied.reconciledWithBundled); assert.notEqual(applied.agents.dot[0].name, 'Updated upstream Dot');
     assert.equal(resolveModelAlias('codex-astra'), old.id);
@@ -92,4 +96,17 @@ test('applying only persists catalog metadata; cold workers resolve the same mod
     const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', worker],
         { env: { ...process.env, DB_FILENAME: filename, NODE_ENV: 'test' } });
     assert.ok(stdout.includes(JSON.stringify([id, 'Updated title'])), stdout);
+    // Simulate an application upgrade which shipped a catalog ahead of the
+    // website. An older publication may follow the applied revision, but must
+    // also prove it follows the new binary before it can replace its models.
+    const key = 'installed_model_catalog_v1';
+    const value = JSON.parse((await storage('system_configs').where({ key }).first('value')).value);
+    const earlierBundle = bundledModelCatalog(); earlierBundle.agents.codex.pop();
+    value.baseline = serializeModelCatalog(earlierBundle); value.base = catalogDigest(value.baseline);
+    await storage('system_configs').where({ key }).update({ value: JSON.stringify(value) });
+    const successor = fixture('Post-upgrade'); successor.manifest.changedAt = '2026-12-22T00:00:00Z';
+    successor.manifest.previousRevisions = [applied.revision];
+    await assert.rejects(() => persistModelCatalog(successor.manifest, successor.raw, storage), ModelCatalogConflict);
+    successor.manifest.previousRevisions.push(catalogDigest(serializeModelCatalog(bundledModelCatalog())));
+    assert.equal((await persistModelCatalog(successor.manifest, successor.raw, storage)).revision, successor.manifest.revision);
 });

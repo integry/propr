@@ -17,6 +17,9 @@ test('minimum CLI uses the actual local execution image, never a saved pin, remo
   const deps = { getModel: () => m, versionFor: async () => '0.100.0' };
   assert.match((await newlyIncompatibleModel([selected], [agent], registry, deps))!, /requires codex CLI/);
   assert.equal(await newlyIncompatibleModel([selected], [selected], registry, deps), undefined);
+  const promoted = { ...selected, defaultModel: m.id };
+  assert.match((await newlyIncompatibleModel([promoted], [selected], registry, deps))!, /requires codex CLI/);
+  assert.equal(await newlyIncompatibleModel([promoted], [promoted], registry, deps), undefined);
   assert.equal(await newlyIncompatibleModel([selected], [agent], registry, { ...deps, versionFor: async () => undefined }), undefined);
   assert.equal(await newlyIncompatibleModel([selected], [agent], registry, { ...deps, versionFor: async () => m.minAgentVersion }), undefined);
 });

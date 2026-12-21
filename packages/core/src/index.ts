@@ -108,7 +108,7 @@ export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases
 export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, GROK_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
 export { CATALOG_BYTE_LIMIT, isCatalogRevision, parseCatalogManifest } from '@propr/shared';
 export { catalogModel } from './config/modelCatalogView.js';
-export { refreshInstalledCatalog, persistModelCatalog, ModelCatalogConflict, catalogDigest, type InstalledModelCatalog } from './config/modelCatalogStore.js';
+export { refreshInstalledCatalog, persistModelCatalog, catalogCanAdvance, ModelCatalogConflict, catalogDigest, type InstalledModelCatalog } from './config/modelCatalogStore.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';

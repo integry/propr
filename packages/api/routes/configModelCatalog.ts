@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
-import { CATALOG_BYTE_LIMIT, catalogDigest, isCatalogRevision, ModelCatalogConflict, parseCatalogManifest, persistModelCatalog, refreshInstalledCatalog, type InstalledModelCatalog } from '@propr/core';
-import type { ModelCatalogManifest } from '@propr/shared';
+import { CATALOG_BYTE_LIMIT, catalogCanAdvance, catalogDigest, isCatalogRevision, ModelCatalogConflict, parseCatalogManifest, persistModelCatalog, refreshInstalledCatalog, type InstalledModelCatalog } from '@propr/core';
+import { CATALOG_MANIFEST_BYTE_LIMIT, type ModelCatalogManifest } from '@propr/shared';
 
 const origin = 'https://models.propr.dev/v1/';
 async function fetchBytes(path: string, max: number, transport: typeof fetch): Promise<Uint8Array> {
@@ -29,15 +29,16 @@ export function createModelCatalogRoutes({
   function check(fresh = false): Promise<ModelCatalogManifest | null> {
     if (!checked || fresh || expires <= now()) {
       expires = now() + 10 * 60_000;
-      checked = fetchBytes('manifest.json', 4096, transport).then(v => parseCatalogManifest(JSON.parse(decode(v)))).catch(() => { expires = now() + 30_000; return null; });
+      checked = fetchBytes('manifest.json', CATALOG_MANIFEST_BYTE_LIMIT, transport).then(v => parseCatalogManifest(JSON.parse(decode(v)))).catch(() => { expires = now() + 30_000; return null; });
     }
     return checked;
   }
   function status(installed: InstalledModelCatalog, manifest: ModelCatalogManifest | null) {
-    const newer = manifest && manifest.revision !== installed.revision && (!installed.changedAt || Date.parse(manifest.changedAt) >= Date.parse(installed.changedAt));
+    const same = manifest?.revision === installed.revision;
+    const newer = manifest && !same && catalogCanAdvance(installed, manifest);
     return {
       installed: manifest && !installed.changedAt && manifest.revision === installed.revision ? { ...installed, changedAt: manifest.changedAt } : installed, available: newer ? { revision: manifest.revision, changedAt: manifest.changedAt } : null,
-      check: !manifest ? 'unavailable' : newer ? 'available' : 'current'
+      check: same ? 'current' : newer ? 'available' : 'unavailable'
     };
   }
   return {
@@ -53,6 +54,7 @@ export function createModelCatalogRoutes({
         const [before, manifest] = await Promise.all([load(), check(true)]);
         if (!manifest) throw new Error('No current manifest');
         if (manifest.revision !== req.body.revision) throw new ModelCatalogConflict('The available catalog changed. Check again.');
+        if (before.revision !== manifest.revision && !catalogCanAdvance(before, manifest)) throw new ModelCatalogConflict('The published catalog is not a verified successor. Check again after publication or update ProPR.');
         const bytes = await fetchBytes(`catalog-${manifest.revision}.json`, CATALOG_BYTE_LIMIT, transport);
         if (catalogDigest(bytes) !== manifest.revision) throw new Error('Invalid catalog digest');
         const installed = await persist(manifest, decode(bytes), before.revision);

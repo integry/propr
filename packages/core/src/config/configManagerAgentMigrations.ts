@@ -7,7 +7,6 @@ import { ANTIGRAVITY_MODEL_LABELS, getAntigravityCompatibilityRoute } from '../a
  */
 import {
     AGENT_DEFAULTS,
-
     OPENCODE_MODELS,
     OPENCODE_RETIRED_MODEL_ROUTES,
     currentPiModel,
