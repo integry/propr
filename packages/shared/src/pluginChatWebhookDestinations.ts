@@ -1,10 +1,12 @@
+import { PLUGIN_DESTINATION_LIMITS } from './pluginDestinationLimits.js';
 import type { PluginSettingValues } from './pluginInstallations.js';
 import { PLUGIN_WEBHOOK_DESTINATION_ID } from './pluginWebhookDestinations.js';
 
 export const CHAT_WEBHOOK_PLUGIN_IDS = ['slack', 'discord', 'teams'] as const;
 export const CHAT_WEBHOOK_DEFAULT = 'default-webhook';
 export const CHAT_WEBHOOK_RUNTIME_KEY = 'managedChatDestinations';
-export const CHAT_WEBHOOK_DESTINATION_LIMIT = 25;
+/** Default admission policy; not the maximum runtime collection size. */
+export const CHAT_WEBHOOK_DESTINATION_LIMIT = PLUGIN_DESTINATION_LIMITS.plugin_chat_destination_limit.default;
 export const CHAT_WEBHOOK_NAME_MAX = 64;
 
 export const isChatWebhookPlugin = (id: string) => CHAT_WEBHOOK_PLUGIN_IDS.some(pluginId => id === pluginId);
@@ -27,7 +29,7 @@ export function chatRepositoryMapping(settings: Readonly<PluginSettingValues>, r
 export function managedChatRuntime(settings: Readonly<PluginSettingValues>): ChatWebhookRuntime[] {
   const values = settings[CHAT_WEBHOOK_RUNTIME_KEY];
   if (!values || typeof values !== 'object' || Array.isArray(values)) return [];
-  return Object.entries(values).slice(0, CHAT_WEBHOOK_DESTINATION_LIMIT).flatMap(([id, encoded]) => {
+  return Object.entries(values).slice(0, PLUGIN_DESTINATION_LIMITS.plugin_chat_destination_limit.max).flatMap(([id, encoded]) => {
     if (!PLUGIN_WEBHOOK_DESTINATION_ID.test(id) || typeof encoded !== 'string' || !/^[0-9]{1,16}$/.test(encoded)) return [];
     const startSeq = Number(encoded);
     return Number.isSafeInteger(startSeq) ? [{ id, startSeq }] : [];

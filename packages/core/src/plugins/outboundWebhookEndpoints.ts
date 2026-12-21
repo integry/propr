@@ -1,13 +1,14 @@
 import type { Knex } from 'knex';
 import {
-  defaultPluginSettings, legacyWebhookEndpoint, legacyWebhookSlot, OUTBOUND_WEBHOOK_ENDPOINT_LIMIT, OUTBOUND_WEBHOOK_LEGACY_SLOTS,
+  defaultPluginSettings, legacyWebhookEndpoint, legacyWebhookSlot, OUTBOUND_WEBHOOK_LEGACY_SLOTS,
   OUTBOUND_WEBHOOK_PLUGIN_ID, outboundWebhookConnection, PLUGIN_REPOSITORY_LIMIT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_SECRET_PATTERN,
-  PLUGIN_WEBHOOK_DESTINATION_ID, pluginHttpsUrlHost, pluginHttpsUrlSettingProblem,
+  PLUGIN_WEBHOOK_DESTINATION_ID, validatePluginSettings, pluginHttpsUrlHost, pluginHttpsUrlSettingProblem,
   type OutboundWebhookEndpoint, type OutboundWebhookEndpointInput, type OutboundWebhookEndpointList, type PluginManifest,
   type PluginSettingValues, type PluginView,
 } from '@propr/shared';
 import { sealExtensionSecrets } from '../extensions/privateSecrets.js';
 import { pluginSecretIdentity } from './pluginCredentialGeneration.js';
+import { pluginDestinationLimit } from './pluginDestinationLimit.js';
 import { journalHead } from './pluginDeliveries.js';
 import { pluginPublicHostProblem } from './pluginSettingHosts.js';
 import { enableBlockers, installationRecord, PluginError, type PluginInstallationRow, type PluginSecretRow } from './pluginState.js';
@@ -43,13 +44,37 @@ export async function outboundWebhookEndpoints(db: Knex, manifest: PluginManifes
     const { id, url, events, repositories } = endpoint;
     return [{ id, url, events, repositories, hasSigningSecret: hasSecret(id) }];
   });
-  return { endpoints: [...legacy, ...extended], eventOptions: eventOptions(manifest), limit: OUTBOUND_WEBHOOK_ENDPOINT_LIMIT };
+  return { endpoints: [...legacy, ...extended], eventOptions: eventOptions(manifest), limit: await pluginDestinationLimit(db, 'plugin_outbound_endpoint_limit') };
 }
 
 export async function outboundWebhookView(db: Knex, manifest: PluginManifest, row: PluginInstallationRow | undefined, secrets: readonly PluginSecretRow[]): Promise<Partial<PluginView>> {
   if (manifest.id !== pluginId || !row) return {};
   const endpoints = await outboundWebhookEndpoints(db, manifest, row, secrets);
   return { outboundWebhookEndpoints: endpoints, enableBlockers: enableBlockers(manifest, installationRecord(row), secrets, endpoints) };
+}
+
+export async function vetLegacyEndpointSettings(store: PluginStore, manifest: PluginManifest, row: PluginInstallationRow | undefined, settings: unknown) {
+  if (!row || manifest.id !== pluginId) return;
+  const proposed = validatePluginSettings(manifest.settings, settings);
+  if (!proposed.ok) return;
+  const { secrets } = await store.load(pluginId, store.database);
+  await assertLegacyEndpointAdmission(store.database, { row, manifest, secrets }, { settings: proposed.settings });
+}
+
+// Older clients can still fill a numbered slot via ordinary settings or connection writes.
+export async function assertLegacyEndpointAdmission(db: Knex, loaded: { row: PluginInstallationRow; manifest: PluginManifest; secrets: PluginSecretRow[] },
+  change: { settings: PluginSettingValues } | { connection: string }) {
+  const { row, manifest, secrets } = loaded;
+  if (manifest.id !== pluginId) return;
+  const previous = installationRecord(row).settings;
+  const names = new Set(secrets.map(secret => secret.connection_name));
+  const hasSecret = (id: string) => names.has(outboundWebhookConnection(id));
+  const old = legacyViews(manifest, previous, hasSecret);
+  const next = legacyViews(manifest, 'settings' in change ? change.settings : previous,
+    id => hasSecret(id) || ('connection' in change && change.connection === outboundWebhookConnection(id)));
+  if (!next.some(endpoint => !old.some(other => other.id === endpoint.id))) return;
+  const list = await outboundWebhookEndpoints(db, manifest, row, secrets);
+  if (list.endpoints.length - old.length + next.length > list.limit) throw new PluginError(409, `Add up to ${list.limit} endpoints`);
 }
 
 type Action = { type: 'create'; input: unknown } | { type: 'edit'; endpointId: string; input: unknown } | { type: 'remove'; endpointId: string };
@@ -127,7 +152,9 @@ export async function changeOutboundWebhookEndpoint(store: PluginStore, actor: s
   const id = action.type === 'create' ? nextPluginWebhookDestinationId() : action.endpointId;
   if (!legacyWebhookSlot(id) && !PLUGIN_WEBHOOK_DESTINATION_ID.test(id)) throw new PluginError(404, 'Endpoint not found');
   const value = action.type === 'remove' ? null : parseInput(before.manifest, action.input, action.type === 'create');
-  const previous = (await outboundWebhookEndpoints(store.database, before.manifest, before.row, before.secrets)).endpoints.find(endpoint => endpoint.id === id);
+  const initial = await outboundWebhookEndpoints(store.database, before.manifest, before.row, before.secrets);
+  if (action.type === 'create' && initial.endpoints.length >= initial.limit) throw new PluginError(409, `Add up to ${initial.limit} endpoints`);
+  const previous = initial.endpoints.find(endpoint => endpoint.id === id);
   const checked = Boolean(value && value.url !== previous?.url);
   if (value && checked) {
     const problem = await pluginPublicHostProblem('Endpoint URL', pluginHttpsUrlHost(value.url)!, store.hostLookup);

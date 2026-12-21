@@ -22,7 +22,7 @@ const { listPluginActivity, retryPluginDelivery } = await import('../src/plugins
 const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
 const { down: rollbackDestinations } = await import('../src/db/migrations/20261219170000_create_plugin_webhook_destinations.js');
 const migrations = await Promise.all([
-  '20261013210000_extension_profiles', '20261013220000_extension_grant_network', '20261113000000_extension_library', '20261113120000_extension_oauth',
+  '20251217000000_add_system_configs', '20261013210000_extension_profiles', '20261013220000_extension_grant_network', '20261113000000_extension_library', '20261113120000_extension_oauth',
   '20261114000000_plugin_installations', '20261114180000_plugin_state', '20261112160000_create_repository_events', '20261114120000_add_task_repository_event_domain',
   '20261115000000_plugin_event_deliveries', '20261116000000_plugin_webhook_keys', '20261116120000_plugin_command_settings', '20261219170000_create_plugin_webhook_destinations',
 ].map(name => import(`../src/db/migrations/${name}.js`) as Promise<{ up: (database: unknown) => Promise<void> }>));
@@ -564,3 +564,51 @@ for (const scenario of ['withdrawn during lookup', 'selected during lookup', 'wi
     assert.deepEqual(s.sent.map(request => request.host).sort(), (afterHandoff ? [target, sibling] : [sibling]).sort());
   });
 }
+
+test('instance admission limits can grow and shrink without truncating delivery, authorizing empty legacy slots or discarding credentials', async t => {
+  const s = await setup(t);
+  const policy = async (limit: number) => {
+    await s.database('system_configs').insert({ key: 'settings', value: JSON.stringify({ plugin_outbound_endpoint_limit: limit }) }).onConflict('key').merge();
+  };
+  await s.store.install('1', ID);
+  await policy(10);
+  const add = (i: number) => changeOutboundWebhookEndpoint(s.store, '1', {
+    type: 'create', input: { url: 'https://hooks.public.example/' + i, signingSecret: SECRET, events: ['pull_request.merged'], repositories: [] },
+  });
+  for (let i = 0; i < 10; i++) await add(i);
+  const saved = await s.database('plugin_secrets').orderBy('connection_name').select('connection_name', 'sealed');
+  await policy(2);
+  const { outboundWebhookEndpoints: list } = await s.store.setEnabled('1', ID, true);
+  assert.equal(list?.limit, 2);
+  assert.equal(list?.endpoints.length, 10);
+  const before = s.lookups.length;
+  await assert.rejects(add(11), refused(409, /up to 2/));
+  assert.equal(s.lookups.length, before, 'at cap the create performs no DNS lookup');
+  await assert.rejects(s.store.updateSettings('1', ID, { target1Url: 'https://hooks.public.example/new' }), refused(409, /up to 2/));
+  await assert.rejects(s.store.setConnection('1', ID, 'target-1-secret', SECRET), refused(409, /up to 2/));
+  assert.deepEqual(await s.database('plugin_secrets').orderBy('connection_name').select('connection_name', 'sealed'), saved);
+
+  // Deterministic gate: the first eight mock transports occupy all lanes. An old eight-row
+  // parser loses the last two; unbounded dispatch sends them before a lane has finished.
+  const gate = Promise.withResolvers<void>();
+  let active = 0; let high = 0;
+  const paths: string[] = [];
+  const response = await runPluginHandler(ID, 'deliver', merged(120), { ...s.options,
+    transport: async request => {
+      active++; high = Math.max(high, active); paths.push(request.url.pathname);
+      if (paths.length === 8) setImmediate(gate.resolve);
+      await gate.promise;
+      active--; return { status: 204, headers: {}, body: Buffer.alloc(0) };
+    },
+  });
+  assert.equal(response.outcome, 'succeeded', response.error ?? '');
+  assert.equal(high, 8);
+  assert.deepEqual(paths.sort(), Array.from({ length: 10 }, (_, i) => '/' + i));
+  const first = list!.endpoints[0];
+  const edited = await changeOutboundWebhookEndpoint(s.store, '1', { type: 'edit', endpointId: first.id,
+    input: { url: first.url, events: [], repositories: [] } });
+  assert.equal(edited.outboundWebhookEndpoints?.endpoints.length, 10);
+  const removed = await changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: first.id });
+  assert.equal(removed.outboundWebhookEndpoints?.endpoints.length, 9);
+  await assert.rejects(add(11), refused(409, /up to 2/));
+});

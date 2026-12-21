@@ -143,14 +143,26 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
     if (checkpoint) { await saveProgress(ctx, key, progress); stored = true; }
   };
   if (pending.some(target => target.startSeq !== undefined)) {
-    // At most eight administered destinations. A slow endpoint must not block
-    // unattempted siblings; serialize receipt checkpoints as sends settle.
+    // More endpoints need not mean more simultaneous requests. Each lane picks
+    // the next ready target; checkpoint completions in settlement order.
     let receipts = Promise.resolve();
-    await Promise.all(pending.map(async target => {
-      const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
-      receipts = receipts.then(() => record(target, failure, true));
-      await receipts;
-    }));
+    let receiptFailure: { error: unknown } | undefined;
+    const lanes = 8;
+    // On retry, give the second wave first access to the time budget. A slow
+    // first wave must not permanently starve later endpoints.
+    const offset = pending.length > lanes && input.attempt % 2 === 0 ? lanes : 0;
+    const queue = [...pending.slice(offset), ...pending.slice(0, offset)].values();
+    const lane = async () => {
+      for (const target of queue) {
+        if (receiptFailure || ctx.signal.aborted) return;
+        const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+        receipts = receipts.then(() => record(target, failure, true)).catch((error: unknown) => { receiptFailure ??= { error }; });
+        await receipts;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(lanes, pending.length) }, lane));
+    ctx.signal.throwIfAborted();
+    if (receiptFailure) throw receiptFailure.error;
   } else {
     for (const [index, target] of pending.entries()) {
       const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));

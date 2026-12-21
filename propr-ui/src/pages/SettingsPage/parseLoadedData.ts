@@ -26,6 +26,8 @@ interface SettingsApiData {
   default_agent_alias?: string;
   github_user_whitelist?: string[];
   usage_tips_enabled?: boolean;
+  plugin_outbound_endpoint_limit?: number;
+  plugin_chat_destination_limit?: number;
   clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts?: boolean;
   followup_requires_assignment?: boolean;
@@ -188,6 +190,8 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     planner_context_model: settingsData.planner_context_model || '',
     planner_generation_model: settingsData.planner_generation_model || '',
     default_agent_alias: resolveDefaultAgentAlias(settingsData.default_agent_alias, enabledAgents),
+    plugin_outbound_endpoint_limit: settingsData.plugin_outbound_endpoint_limit,
+    plugin_chat_destination_limit: settingsData.plugin_chat_destination_limit,
     clean_branch_update_mode: settingsData.clean_branch_update_mode ?? 'off',
     auto_resolve_merge_conflicts: settingsData.auto_resolve_merge_conflicts ?? false,
     followup_requires_assignment: settingsData.followup_requires_assignment === true,

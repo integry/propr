@@ -337,3 +337,36 @@ test('the shared event selection matches event names and repositories without le
   assert.equal(repositorySelected(['acme/api'], INSTANCE_EVENT_STREAM), true);
   assert.deepEqual(webhookTargets({ target1Url: 'http://insecure.example/x', target2Url: 'https://ok.example/x' }).map(t => t.name), ['target-2']);
 });
+
+test('bounded lanes drain already-started receipts after a checkpoint fault, and retry resumes at remaining destinations', async () => {
+  const keys = Array.from({ length: 16 }, (_, i) => 'destination-' + i.toString(16).padStart(24, '0'));
+  const k = kit({});
+  const type = 'pull_request.merged';
+  const managedWebhookEndpoints = Object.fromEntries(keys.map(id => [id, JSON.stringify({
+    id, url: 'https://hooks.one.example/' + id, events: [type], repositories: [], startSeq: 0,
+  })]));
+  const firstWave = Promise.withResolvers<void>(); const release = Promise.withResolvers<void>();
+  let fault = true;
+  const calls: string[] = [];
+  const ctx = { ...k.ctx, settings: { ...k.ctx.settings, managedWebhookEndpoints },
+    http: () => async (url: string) => {
+      calls.push(new URL(url).pathname.slice(1));
+      if (calls.length === 8) firstWave.resolve();
+      await release.promise;
+      return { status: 204, ok: true, url, headers: {}, text: async () => '', json: async () => { throw new Error('Empty fixture response'); } };
+    },
+    state: { ...k.ctx.state, set: async (...args: Parameters<typeof k.ctx.state.set>) => {
+      if (fault) { fault = false; throw new Error('simulated checkpoint failure'); }
+      return k.ctx.state.set(...args);
+    } },
+  };
+  const input = event(type);
+  const started = deliver(input, ctx);
+  await firstWave.promise;
+  assert.deepEqual(calls, keys.slice(0, 8), 'no ninth send while eight are outstanding');
+  release.resolve();
+  await assert.rejects(started, /simulated checkpoint failure/);
+  assert.deepEqual(calls, keys.slice(0, 8), 'the remaining lanes did not start new sends after losing a checkpoint');
+  await deliver({ ...input, attempt: 2 }, ctx);
+  assert.deepEqual(calls, keys, 'seven settled writes persisted the complete first wave; no sends replayed');
+});

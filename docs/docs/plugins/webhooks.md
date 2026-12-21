@@ -25,7 +25,7 @@ interface: a manifest, one [handler](../features/plugins.md#handlers) and
 4. Choose the endpoint's **Events** and, optionally, **Repositories**. An
    empty repository list uses the plugin's repository scope. Instance-level
    runner events do not use the endpoint's repository filter.
-5. Save the endpoint. Add others separately, up to eight, then **Enable** the
+5. Save the endpoint. Add others separately, up to your instance’s admission limit, then **Enable** the
    plugin. At least one endpoint with a signing secret must be configured.
 
 Edit an endpoint to change its filters, fix its URL or replace its secret.
@@ -276,6 +276,6 @@ long as Activity offers **Retry**.
 
 ## Limits
 
-- Up to eight configured endpoints.
+- Eight endpoints by default. In **Settings → Integrations & MCP → Plugin destination limits**, set the outbound limit (1–16). Lowering it only prevents new additions; existing endpoints remain editable and keep receiving their selected events. At most eight sends start concurrently per delivery.
 - Each request body is at most 256 KiB. Envelopes are far smaller.
 - The event's repository must be inside the plugin's repository limit.

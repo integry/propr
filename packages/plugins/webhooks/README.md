@@ -6,7 +6,7 @@ the generic integration for services without a plugin of their own.
 - **Events:** pull request opened, review scored, Ultrafix ended, pull request
   merged or closed, task queued, started, completed, failed or cancelled, and
   epic queue blocked or completed.
-- **Endpoints:** up to eight. Each has a URL, the events it receives and an
+- **Endpoints:** eight by default; configurable in Settings → Integrations & MCP (1–16). Each has a URL, the events it receives and an
   optional repository filter.
 - **Signature:** every request carries `X-ProPR-Signature: sha256=<hex>`, the
   HMAC-SHA256 of `<X-ProPR-Timestamp>.<body>` keyed with the target's signing

@@ -221,6 +221,7 @@ test('plugin REST API and MCP read tools: administrators only, audited, secret-f
     'install', 'update_settings', 'set_repositories', 'set_connection', 'enable', 'start_oauth', 'start_oauth', 'complete_oauth', 'disconnect_oauth', 'set_oauth_client', 'clear_oauth_client', 'disable', 'enable', 'approve', 'uninstall',
   ]);
 
+  await (await import('../../core/src/db/migrations/20251217000000_add_system_configs.js')).up(database);
   // Same real JSON routes as the browser; endpoint DNS is mocked and no delivery is attempted.
   await (await import('../../core/src/db/migrations/20261219170000_create_plugin_webhook_destinations.js')).up(database);
   catalog.push(getOfficialPlugin('webhooks', { includeDevelopment: false })!.manifest);

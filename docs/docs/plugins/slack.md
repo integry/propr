@@ -51,6 +51,8 @@ plugin's handler: ProPR substitutes it when the request is sent and removes it
 from the response, logs and error messages. A URL is accepted only on
 `hooks.slack.com` and `hooks.slack-gov.com` (GovSlack), with a path under `/services/`. Clearing the connection stops the plugin posting there.
 
+The instance limit for additional named webhook destinations is 25 by default (1–64 under **Settings → Integrations & MCP → Plugin destination limits**). It is counted separately per chat plugin. Lowering it preserves saved URLs and existing repository routes; Default and legacy URLs do not consume named slots.
+
 ## Slack app mode
 
 With its own Slack app, a team gets one thread per pull request and can start
