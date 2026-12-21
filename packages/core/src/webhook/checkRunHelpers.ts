@@ -674,6 +674,8 @@ export interface PRAutoMergeInfo {
     ultrafixStateUnavailable?: boolean;
     isDraft: boolean;
     baseBranch: string;
+    /** Base repository from the authenticated REST response for this exact PR (not the head fork). */
+    originRepository?: { id: number; html_url: string };
     baseSha?: string;
     headBranch: string;
     mergeable: boolean | null;
@@ -910,6 +912,8 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
             isDraft,
             baseBranch,
             baseSha: prResponse.data.base.sha,
+            ...(prResponse.data.number === prNumber && prResponse.data.base.repo
+                ? { originRepository: { id: prResponse.data.base.repo.id, html_url: prResponse.data.base.repo.html_url } } : {}),
             headBranch,
             ...(headSha ? { headSha } : {}),
             mergeable,
