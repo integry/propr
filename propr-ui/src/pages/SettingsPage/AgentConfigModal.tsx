@@ -37,7 +37,8 @@ import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import {
   envVarsAfterTypeChange, getPiDiscoveryFormState, isPiModelReady, resolveDefaultModel, savedDefaultChoice, updatePiApiKey,
 } from './piAgentFieldsUtils';
-import { buildStandardSelectableModels } from './modelSelectionHelpers';
+import { buildStandardSelectableModels, incompatibleDraftModel } from './modelSelectionHelpers';
+import { useCatalogSelection, modelNeedsUpgrade } from './CatalogInventoryContext';
 import { runtimeFormState } from './agentEditorRuntime';
 import { useOpenCodeModelDiscovery } from './useOpenCodeModelDiscovery';
 
@@ -244,11 +245,12 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     }));
   };
 
+  const { catalogRows, effectiveVersion } = useCatalogSelection(agent, formData, runtime);
   const availableModelIds = getAvailableModelIds(agent, formData.type, discoveredOpenCodeModels);
   const handleSelectAllModels = () => {
     const allModels = buildStandardSelectableModels(
-      formData.type, availableModelIds, formData.supportedModels, formData.defaultModel,
-    ).map(model => model.id);
+      formData.type, availableModelIds, formData.supportedModels, formData.defaultModel, catalogRows,
+    ).filter(model => formData.supportedModels.includes(model.id) || !modelNeedsUpgrade(model, effectiveVersion)).map(model => model.id);
     setFormData(prev => ({ ...prev, supportedModels: allModels, defaultModel: resolveDefaultModel(prev, allModels, defaultModelContext) }));
   };
 
@@ -259,6 +261,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const validateForm = (): boolean => {
     const isPiSetup = pi && !modelsOnly && (agent?.type !== 'pi' || agent.supportedModels.length === 0);
     const newErrors = validateAgentFormData(formData, existingAliases, agent?.alias, isPiSetup);
+    const incompatible = incompatibleDraftModel(
+      buildStandardSelectableModels(formData.type, availableModelIds, formData.supportedModels, formData.defaultModel, catalogRows),
+      formData.supportedModels, formData.defaultModel, agent, model => modelNeedsUpgrade(model, effectiveVersion),
+    );
+    if (incompatible) newErrors.supportedModels = `${incompatible.name} needs CLI ${incompatible.minAgentVersion} or later. Remove this selection or update the agent image first.`;
     if (defaultModelError) newErrors.supportedModels = defaultModelError;
     if (formData.type !== 'dot' && !isEditing && credentialSetup === 'paste' && !pendingCredential?.value.trim()) {
       newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
@@ -293,7 +300,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     agentAlias: formData.alias,
     supportedModels: formData.supportedModels,
     defaultModel: formData.defaultModel,
-    availableModelIds,
+    availableModelIds, catalogRows, effectiveVersion,
     modelCustomLabels: formData.modelCustomLabels,
     modelReasoningLevels: formData.modelReasoningLevels,
     errors: modelErrors,

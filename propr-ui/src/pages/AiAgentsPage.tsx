@@ -24,6 +24,11 @@ import SyntheticPoolsSection from './SyntheticPoolsSection';
 import AiAgentsDesktopWorkspace from './AiAgentsDesktopWorkspace';
 import { PageHeading } from '../components/ui/PageHeading';
 
+import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
+import { useModelCatalog } from './SettingsPage/useModelCatalog';
+import { ModelCatalogPanel } from './SettingsPage/ModelCatalogPanel';
+import { CatalogInventoryContext } from './SettingsPage/CatalogInventoryContext';
+
 type ConfigurationLayout = 'mobile' | 'desktop';
 
 interface AddPoolRequest {
@@ -40,6 +45,9 @@ const AiAgentsPage: React.FC = () => {
   const [agentsError, setAgentsError] = useState<string | null>(null);
   const [agentsSuccess, setAgentsSuccess] = useState<string | null>(null);
   const [agentsWarning, setAgentsWarning] = useState<string | null>(null);
+  const user = useCurrentUser();
+  const catalogOwner = !isDemoMode && userHasPermission(user, 'instance.manage_agents') ? user?.id ?? null : null;
+  const catalog = useModelCatalog(catalogOwner);
   const cliVersions = useCliVersionStates();
   const { update: updateCliVersions } = cliVersions;
   const agentsReloadRequiredRef = useRef(false);
@@ -275,6 +283,7 @@ const AiAgentsPage: React.FC = () => {
         <button type="button" aria-pressed={configView === 'direct'} onClick={() => setConfigView('direct')} className={`touch-hit flex-1 rounded border border-transparent px-2 py-1.5 focus-visible:outline focus-visible:outline-teal-700 ${configView === 'direct' ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-white'}`}>Direct agents</button>
         <button type="button" aria-pressed={configView === 'synthetic'} onClick={() => setConfigView('synthetic')} className={`touch-hit flex-1 rounded border border-transparent px-2 py-1.5 focus-visible:outline focus-visible:outline-teal-700 ${configView === 'synthetic' ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-white'}`}>Synthetic Pools</button>
       </div>
+      {configView === 'direct' && catalogOwner && <ModelCatalogPanel catalog={catalog} />}
       {configView === 'direct' ? <AgentsList
         agents={agents}
         agentHealth={agentHealth}
@@ -412,11 +421,11 @@ const AiAgentsPage: React.FC = () => {
   );
 
   return (
-    <>
+    <CatalogInventoryContext.Provider value={{ agents: catalog.status?.installed.agents, stateFor: cliVersions.stateFor }}>
       {renderMobileLayout()}
       {renderDesktopLayout()}
       {directAgentEditor.dialogs}
-    </>
+    </CatalogInventoryContext.Provider>
   );
 };
 
