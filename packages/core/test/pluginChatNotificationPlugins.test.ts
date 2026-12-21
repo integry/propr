@@ -127,7 +127,7 @@ test('Slack requires a usable route before enabling, with no webhook secret or t
   assert.deepEqual(valid.enableBlockers, []);
   const enabled = await s.store.setEnabled('1', 'slack', true);
   assert.equal(enabled.installation?.enabled, true);
-  assert.ok(!JSON.stringify(enabled).includes(SLACK_URL_2));
+  assert.equal(JSON.stringify(enabled).includes('otherpart'), false, 'the webhook secret is never part of the view');
   assert.equal(s.sent.length, 0, 'Enable checks only saved configuration');
   const response = await runPluginHandler('slack', 'notify', merged(6, 'acme/routed'), s.options);
   assert.equal(response.outcome, 'succeeded', response.error ?? '');
