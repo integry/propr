@@ -20,10 +20,25 @@ interface PiModelDiscoveryProps {
 
 const MAX_VISIBLE_MODELS = 200;
 
+/**
+ * A saved/loaded catalog is inventory only. Credentials and the actual
+ * provider listing still come from this agent's discovery or a draft key.
+ */
+function catalogCredentialStates(result: PiModelDiscoveryResult | null, ids: readonly string[]) {
+  const states = new Map(result?.catalog?.map(entry => [entry.id, entry]));
+  const providers = new Set(result?.providers);
+  for (const id of ids) {
+    if (states.has(id)) continue;
+    const provider = piModelProvider(id);
+    if (provider) states.set(id, { id, provider, credentialed: providers.has(provider) });
+  }
+  return [...states.values()];
+}
+
 function getDiscoveryGroups(
   result: PiModelDiscoveryResult | null,
   query: string,
-  selector: Pick<ModelSelectorProps, 'supportedModels' | 'defaultModel'>,
+  selector: Pick<ModelSelectorProps, 'supportedModels' | 'defaultModel' | 'catalogRows'>,
   isReady: (id: string) => boolean,
   showUnconfirmedSelection: boolean,
 ) {
@@ -32,13 +47,14 @@ function getDiscoveryGroups(
   const unconfirmedIds: string[] = [];
   const discovered = result?.models ?? [];
   const discoveredIds = new Set(discovered.map(model => model.id));
-  const catalog = result?.catalog ?? PI_MODELS.flatMap(({ id }) => {
-    const provider = piModelProvider(id);
-    return provider ? [{ id, provider, credentialed: false }] : [];
-  });
+  const presetRows = selector.catalogRows ?? PI_MODELS;
+  const presetNames = new Map(presetRows.map(row => [row.id, row.name]));
+  const modelName = (id: string) => presetNames.get(id) ?? getModelDisplayName(id);
+  const extraPresets = selector.catalogRows || !result ? [...presetNames.keys()] : [];
+  const catalog = catalogCredentialStates(result, extraPresets);
   const newlyReady = catalog
     .filter(entry => !entry.credentialed && !discoveredIds.has(entry.id) && isReady(entry.id))
-    .map(entry => ({ ...entry, model: entry.id, name: getModelDisplayName(entry.id) }));
+    .map(entry => ({ ...entry, model: entry.id, name: modelName(entry.id) }));
   const matches = groupPiDiscoveredModels([...discovered, ...newlyReady], query).flatMap(group => group.models);
   const visible = new Map<string, { id: string; provider: string; model: string; name: string }>();
   const unavailable = new Set(catalog.filter(entry => !isReady(entry.id)).map(entry => entry.id));
@@ -60,7 +76,7 @@ function getDiscoveryGroups(
       continue;
     }
     unavailable.delete(id);
-    if (!visible.has(id)) visible.set(id, { id, provider, model: id, name: getModelDisplayName(id) });
+    if (!visible.has(id)) visible.set(id, { id, provider, model: id, name: modelName(id) });
   }
 
   const groups: ModelGroup[] = groupPiDiscoveredModels([...visible.values()], '')

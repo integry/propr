@@ -4,7 +4,7 @@ import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 
 export type ModelInventory = Partial<Record<AgentType, CatalogModel[]>>;
 export interface CatalogStatus {
-  installed: { revision: string; changedAt: string | null; source: 'bundled' | 'downloaded'; agents: ModelInventory };
+  installed: { revision: string; changedAt: string | null; source: 'bundled' | 'downloaded'; agents: ModelInventory; reconciledWithBundled?: boolean };
   available: { revision: string; changedAt: string } | null;
   check: 'current' | 'available' | 'unavailable';
 }

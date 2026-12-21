@@ -40,6 +40,12 @@ describe('Coding agents model catalog', () => {
     await screen.findByRole('button', { name: 'Update model list' });
     expect(readModelCatalog).toHaveBeenCalledTimes(2);
   });
+  it('identifies compatibility adjustments on a reconciled installed feed', async () => {
+    vi.mocked(readModelCatalog).mockResolvedValue({ ...updated, installed: { ...updated.installed, reconciledWithBundled: true } });
+    render(<View owner="admin" />);
+    await screen.findByText('Includes compatibility adjustments for this ProPR version.');
+    expect(screen.getByText(/Last catalog change:/).querySelector('time')).toHaveAttribute('datetime', updated.installed.changedAt!);
+  });
   it('distinguishes an unreachable feed from an up-to-date catalog', async () => {
     vi.mocked(readModelCatalog).mockResolvedValue({ ...initial, check: 'unavailable', available: null });
     render(<View owner="admin" />);

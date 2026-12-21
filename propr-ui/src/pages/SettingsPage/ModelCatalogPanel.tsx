@@ -18,6 +18,7 @@ export function ModelCatalogPanel({ catalog }: { catalog: ReturnType<typeof useM
         <p role="status" className="mt-1 break-words text-slate-600">{busy === 'apply' ? 'Updating model list…' : busy ? 'Checking for model updates…'
           : error ? 'Could not confirm catalog status.' : notice || (update ? 'Update the list, then choose models in Edit agent.'
           : status?.check === 'current' ? 'Model list is up to date.' : 'Update check unavailable. Your installed models are unchanged.')}</p>
+        {status?.installed.reconciledWithBundled && <p className="mt-1 text-slate-600">Includes compatibility adjustments for this ProPR version.</p>}
         {date && <p className="mt-1 text-slate-600">Last catalog change: <time dateTime={date}>{dateLabel(date)}</time></p>}
       </div>
       <div className="flex flex-wrap gap-2">
