@@ -7,7 +7,8 @@ import {
 import { sealExtensionSecrets } from '../extensions/privateSecrets.js';
 import { pluginSecretIdentity } from './pluginCredentialGeneration.js';
 import { journalHead } from './pluginDeliveries.js';
-import { installationRecord, PluginError, type PluginInstallationRow } from './pluginState.js';
+import { installationRecord, PluginError, type PluginInstallationRow, type PluginSecretRow } from './pluginState.js';
+import { slackSetupBlockers } from './slackSetupReadiness.js';
 import type { PluginStore } from './pluginStore.js';
 import {
   nextPluginWebhookDestinationId, PLUGIN_WEBHOOK_DESTINATION_TABLE, storedWebhookDestinations,
@@ -30,8 +31,10 @@ export async function chatWebhookDestinations(db: Knex, pluginId: string, instal
   return { destinations, limit: CHAT_WEBHOOK_DESTINATION_LIMIT };
 }
 
-export async function chatWebhookView(db: Knex, manifest: PluginManifest, row: PluginInstallationRow | undefined) {
-  return row && chatWebhookPolicy(manifest) ? { chatWebhookDestinations: await chatWebhookDestinations(db, manifest.id, Number(row.installed_at)) } : {};
+export async function chatWebhookView(db: Knex, manifest: PluginManifest, row: PluginInstallationRow | undefined, secrets: readonly PluginSecretRow[]) {
+  if (!row || !chatWebhookPolicy(manifest)) return {};
+  return { chatWebhookDestinations: await chatWebhookDestinations(db, manifest.id, Number(row.installed_at)),
+    setupBlockers: await slackSetupBlockers(db, manifest, row, secrets) };
 }
 
 export async function chatWebhookRuntime(db: Knex, pluginId: string, installedAt: number): Promise<ChatWebhookRuntime[]> {

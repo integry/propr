@@ -774,3 +774,4 @@ export {
 
 export * from './pluginWebhookDestinations.js';
 export * from './pluginChatWebhookDestinations.js';
+export * from './slackPluginSetup.js';

@@ -40,7 +40,10 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    for each repository that should use it.
 5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
    (such as `https://propr.example.com`) so messages link to the task.
-6. **Enable** the plugin.
+6. **Enable** the plugin. For named-only delivery, deselect runner events and
+   limit the plugin to repositories mapped to saved webhooks (or choose
+   **None** to mute a repository). Runner events always use Default, and an
+   unmapped repository with no Default can produce failed deliveries.
 
 ### The webhook URL is a secret
 
@@ -64,8 +67,9 @@ bot token and signing secret.
    its **Webhooks** section (`https://<your ProPR>/api/plugins/<key>/hooks/events`,
    see [inbound webhooks](../features/plugins.md#inbound-webhooks)).
 2. On [api.slack.com/apps](https://api.slack.com/apps) choose **Create New App**
-   › **From a manifest**, pick the workspace and paste the manifest, with
-   `request_url` set to that URL.
+   › **From a manifest**, pick the workspace and paste the manifest below.
+   Leave **Event Subscriptions** off for now; Slack verifies the URL only
+   after ProPR has the signing secret and the plugin is enabled.
 3. **Install to Workspace**, then copy the **Bot User OAuth Token** (`xoxb-…`)
    and the **Signing Secret** (**Basic Information** › **App Credentials**).
 4. In ProPR, under **Connections**, paste them into **Bot token (app mode)**
@@ -76,6 +80,15 @@ bot token and signing secret.
 6. In **Settings**, set **Delivery mode** to `app`, map repositories to channel
    IDs in **Repository channels**, optionally set a **Default channel**, list
    who may start tasks and check the **Trigger label**. Enable the plugin.
+7. In Slack, turn on **Event Subscriptions**, set **Request URL** to the
+   ProPR events URL, and subscribe to the `app_mention` bot event.
+
+To use only mentions and not send outbound updates, clear **Events to post**.
+Save the bot token and signing secret, map a channel to one included repository,
+and add allowed users or a user group. No incoming-webhook URL is needed.
+For outbound app delivery, a bot token and a channel route are enough; add the
+signing secret to receive signed mentions. Without a Default channel, deselect
+runner events and scope or mute repositories without a channel mapping.
 
 ```yaml
 _metadata:
@@ -95,10 +108,6 @@ oauth_config:
       - chat:write
       - usergroups:read
 settings:
-  event_subscriptions:
-    request_url: https://propr.example.com/api/plugins/<key>/hooks/events
-    bot_events:
-      - app_mention
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
