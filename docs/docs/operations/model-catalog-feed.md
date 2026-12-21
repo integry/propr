@@ -12,6 +12,11 @@ oldest that supports it. Keep legacy selectable models in the registry and
 mark their lifecycle in `modelCatalogLifecycle.ts`. Retired compatibility-only
 IDs are not advertised. The registry does not publish endpoints, command
 templates, credentials, per-instance customizations, runtime defaults or images.
+A new registry can move a canonical alias to a newer model without changing the
+feed format. An installed ProPR continues to interpret its saved selectors and
+worker capabilities using its own runtime; feed metadata never retargets them.
+Keep the v1 wire validator independent of changing model and retirement tables.
+Changes to the v1 provider set, field set or ID grammar require a new version.
 
 ## Build and inspect without deploying
 

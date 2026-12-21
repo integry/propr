@@ -7,8 +7,7 @@ import { fileURLToPath } from 'node:url';
 const shared = names => names.map(name => `packages/shared/src/${name}.ts`);
 export const sources = shared(['modelCatalogFeed', 'modelCatalogLifecycle', 'modelDefinitions']);
 // Policy/validation changes are rechecked but don't change model timestamps.
-export const validationSources = shared(['modelCatalogValidation', 'antigravityCompatibility', 'openCodeCompatibility',
-  'piCompatibility', 'claudeCompatibility', 'piModelDiscovery', 'reasoningLevels']);
+export const validationSources = shared(['modelCatalogValidation']);
 export const inputs = [...sources, ...validationSources, 'scripts/model-catalog', '.github/workflows/model-catalog.yml'];
 
 export function buildRequired({ cwd, event, before, head }) {
