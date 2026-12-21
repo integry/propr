@@ -40,9 +40,10 @@ function parseRow(type: AgentType, input: unknown): CatalogModel {
         || CLAUDE_RETAINED_MODELS.some(m => m.id === input.id || m.githubLabel === input.githubLabel))) invalid();
     const identity = reserved.find(m => m.id === input.id);
     // A feed is metadata, not a way to redefine saved selection identities.
-    if (identity && identity.githubLabel !== input.githubLabel) invalid();
+    if (identity && (identity.githubLabel !== input.githubLabel || identity.shortAlias !== input.shortAlias)) invalid();
     if (reserved.some(m => m.githubLabel === input.githubLabel && m.id !== input.id)) invalid();
-    if (!identity && (reservedAliases.has(input.shortAlias) || reserved.some(m => m.id === input.shortAlias || m.shortAlias === input.id))) invalid();
+    if (!identity && (reservedAliases.has(input.shortAlias) || reserved.some(m => m.id === input.shortAlias || m.shortAlias === input.id
+        || m.githubLabel.slice(4) === id || (m.githubLabel.startsWith(`llm-${type}-`) && m.shortAlias === input.shortAlias)))) invalid();
     return input as unknown as CatalogModel;
 }
 export function parseModelCatalog(input: unknown): ModelCatalog {
@@ -50,12 +51,20 @@ export function parseModelCatalog(input: unknown): ModelCatalog {
     const agents = {} as ModelCatalog['agents'];
     const ids = new Set<string>();
     const labels = new Set<string>();
+    const qualifiedOwners = new Map<string, string>();
     for (const type of AGENT_TYPES) {
         const rows = input.agents[type];
         if (!Array.isArray(rows) || !rows.length || rows.length > 512) invalid();
         agents[type] = rows.map(row => {
             const m = parseRow(type, row);
             if (ids.has(m.id) || labels.has(m.githubLabel)) invalid();
+            // Routing also accepts qualified aliases. Two new models cannot
+            // claim the same lookup key (even when neither one shipped yet).
+            for (const key of [m.id, m.githubLabel.slice(4), `${type}-${m.shortAlias}`]) {
+                const owner = qualifiedOwners.get(key);
+                if (owner !== undefined && owner !== m.id) invalid();
+                qualifiedOwners.set(key, m.id);
+            }
             ids.add(m.id); labels.add(m.githubLabel);
             return m;
         });
