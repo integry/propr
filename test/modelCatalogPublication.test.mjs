@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripTypeScriptTypes } from 'node:module';
 import { buildRequired, sources, validationSources } from '../scripts/model-catalog/paths.mjs';
 import { generateCatalog } from '../scripts/model-catalog/generate.mjs';
 import { publishCatalog, r2Store } from '../scripts/model-catalog/publish.mjs';
@@ -62,6 +63,34 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   commit(7, 'invalid model metadata');
   assert.throws(generate, /invalid model catalog/);
   assert.equal(readFileSync(join(output,'v1','manifest.json'),'utf8'), pointer);
+  // Freeze the installed consumer's code and original registry, then build
+  // a successor's real artifact from its updated, committed registry.
+  const consumer = temp(t);
+  writeFileSync(join(consumer,'package.json'),'{"type":"module"}');
+  for (const [name,text] of [['modelDefinitions',src],
+    ['modelCatalogValidation',readFileSync(join(root,validationSources[0]),'utf8')]]) {
+    writeFileSync(join(consumer,name+'.js'),stripTypeScriptTypes(text));
+  }
+  const oldAstra = src.split('\n').find(line => line.includes("id: 'gpt-6.3-astra'"));
+  assert.ok(oldAstra);
+  const successor = oldAstra.replaceAll('6.3','6.4').replace('0.177.0','0.201.0');
+  const historic = oldAstra.replace("shortAlias: 'astra'", "shortAlias: 'gpt63-astra'").replace('llm-codex-astra','llm-codex-gpt63-astra');
+  writeFileSync(file, src.replace(oldAstra, successor+'\n'+historic)
+    .replace("export const DOT_MODEL_ID = 'dot-gpt-6.3-astra'","export const DOT_MODEL_ID = 'dot-gpt-6.4-astra'"));
+  commit(8, 'new release moves the canonical alias and changes worker metadata');
+  const upgraded = generate();
+  assert.equal(upgraded.changedAt,when(8));
+  assert.notEqual(upgraded.revision,initial.revision);
+  const actual = read(upgraded);
+  const parser = pathToFileURL(join(consumer,'modelCatalogValidation.js')).href;
+  const accepted = JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',`
+    import { readFileSync } from 'node:fs';
+    import { parseModelCatalog } from ${JSON.stringify(parser)};
+    process.stdout.write(JSON.stringify(parseModelCatalog(JSON.parse(readFileSync(0,'utf8')))));
+  `],{input:actual, encoding:'utf8'}));
+  assert.equal(accepted.agents.codex.find(row=>row.shortAlias==='astra').id,'gpt-6.4-astra');
+  assert.equal(accepted.agents.codex.find(row=>row.id==='gpt-6.3-astra').shortAlias,'gpt63-astra');
+  assert.equal(accepted.agents.dot[0].id,'dot-gpt-6.4-astra');
 });
 
 test('full main diff catches relevant files after 300 sorted entries; unrelated, bootstrap and force handling', t => {
