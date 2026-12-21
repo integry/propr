@@ -1,6 +1,7 @@
 import type { Knex } from 'knex';
 import type { Request, Response } from 'express';
 import type { SpriteCredentialStore } from '@propr/core';
+import { spritePoolKey } from '@propr/shared';
 import { createInstanceSprites, spritesToken, instanceSpritesPrefix, type InstanceSpritesDeps } from '../services/instanceSprites.js';
 
 class InputError extends Error { constructor(readonly status: number, message: string) { super(message); } }
@@ -8,6 +9,7 @@ class InputError extends Error { constructor(readonly status: number, message: s
 type Probe = { organizationName?: string; running?: number; runningLimit?: number };
 export interface SpriteTokenDeps extends Pick<InstanceSpritesDeps, 'env' | 'redis' | 'createProvider'> {
   credentials?: () => Promise<SpriteCredentialStore>;
+  readTrackedSprites?: (key: string, prefix: string) => Promise<string[] | null>;
   probeToken?: (token: string, prefix?: string) => Promise<Probe>;
 }
 async function probe(token: string, prefix?: string): Promise<Probe> {
@@ -22,33 +24,96 @@ async function probe(token: string, prefix?: string): Promise<Probe> {
   const reply = await response.json() as { name?: string; running?: number; running_limit?: number };
   return { organizationName: reply.name, running: reply.running, runningLimit: reply.running_limit };
 }
-async function checkedToken(deps: SpriteTokenDeps, prefix: string | undefined, value: string) {
+function credentialRefused(error: unknown) {
+  const err = error as { statusCode?: number; status?: number } | null;
+  // The pinned SDK's list error may contain a raw response body. Read only the
+  // numeric status from its fixed prefix; do not log or forward the message.
+  const status = err?.statusCode ?? err?.status ??
+    (error instanceof Error ? Number(/^Failed to list sprites \(status (\d{3})\):/.exec(error.message)?.[1]) : undefined);
+  return status === 401 || status === 403;
+}
+async function checkedToken(deps: SpriteTokenDeps, prefix: string | undefined, value: string, previous = false) {
   let reply: Probe;
   try { reply = await (deps.probeToken ?? probe)(value, prefix); }
   catch (error) {
-    const status = (error as { statusCode?: number }).statusCode;
-    throw new InputError(status === 401 || status === 403 ? 400 : 503, status === 401 || status === 403
-      ? 'Sprites refused this token. Check its permissions and prefix; the saved token has not changed.'
-      : 'Could not verify the Sprites account. The saved token has not changed; retry when Sprites is reachable.');
+    if (credentialRefused(error)) throw previous
+      ? new InputError(409, 'Sprites refused the previous environment token and its organization is unknown. Restore a working token for that pool before changing it.')
+      : new InputError(400, 'Sprites refused the new or fallback token. Check its permissions and prefix; the saved token has not changed.');
+    throw new InputError(503, 'Could not verify the Sprites account. The saved token has not changed; retry when Sprites is reachable.');
   }
   if (!reply.organizationName || !/^[a-zA-Z0-9._-]{1,100}$/.test(reply.organizationName) || reply.organizationName.includes(value)) throw new InputError(409, 'Sprites did not identify the organization. No token was changed.');
   return { org: reply.organizationName, free: Number.isSafeInteger(reply.running) && Number.isSafeInteger(reply.runningLimit) ? Math.max(0, reply.runningLimit! - reply.running!) : undefined };
 }
-async function checkInventory(deps: SpriteTokenDeps, before: string | undefined, after: string | undefined, prefix?: string) {
-  if (!before || before === after) return;
-  if (!prefix) throw new InputError(409, 'Wait for the worker to initialize its Sprite name prefix before replacing the token.');
-  const sprites = createInstanceSprites(deps);
+type Credential = Awaited<ReturnType<SpriteCredentialStore['current']>>;
+type Inventory = Awaited<ReturnType<ReturnType<typeof createInstanceSprites>['list']>>;
+type List = ReturnType<typeof createInstanceSprites>['list'];
+
+async function previousInventory(list: List, token?: string): Promise<{ inventory?: Inventory; refused?: true }> {
+  if (!token) return {};
+  try { return { inventory: await list(token) }; }
+  catch (error) {
+    if (credentialRefused(error)) return { refused: true };
+    throw new InputError(503, 'Could not verify access with the previous Sprites token. Retry when Sprites is reachable.');
+  }
+}
+async function candidateInventory(list: List, token?: string): Promise<Inventory> {
+  if (!token) return undefined;
+  try { return await list(token); }
+  catch (error) {
+    if (credentialRefused(error)) throw new InputError(400, 'Sprites refused to list the pool with the new or fallback token. Check its name scope.');
+    throw new InputError(503, 'Could not verify pool access with the new or fallback Sprites token. Try again.');
+  }
+}
+async function checkTracked(deps: SpriteTokenDeps, before: Credential, prefix: string, options: { recovering: boolean; after?: string; visible: Set<string> }) {
+  const { recovering, after, visible } = options;
+  // When the old token cannot list, Redis can still name accounted Sprites.
+  // Read only: don't free a lease or treat a replacement's 404 as old-run cleanup.
+  let tracked: string[] | null;
   try {
-    const previous = await sprites.list(before), next = after ? await sprites.list(after) : undefined;
-    if (previous?.prefix !== prefix || (after && next?.prefix !== prefix)) throw new Error('Unstable prefix');
-    const visible = new Set(next?.sprites.map(sprite => sprite.name));
-    if (previous.sprites.some(sprite => !visible.has(sprite.name))) throw new InputError(409, after
+    if (!deps.readTrackedSprites) throw new Error('Pool inventory unavailable');
+    tracked = await deps.readTrackedSprites(spritePoolKey((deps.env ?? process.env).PROPR_INSTANCE_ID), prefix);
+  } catch { throw new InputError(503, 'Could not verify the tracked Sprite inventory. Wait for the worker to recover its pool, or restore its verified token.'); }
+  // An ordinary clear can prove the provider's pool empty even when it was
+  // never opened locally. Only that clear can vouch for a completely
+  // uninitialized ledger, and only for the same prefix and organization.
+  if (recovering && tracked === null && before.clearedPrefix !== prefix) {
+    throw new InputError(503, 'The previous Sprite pool inventory is unavailable. Restore its verified token before changing it.');
+  }
+  if (tracked?.some(name => !name.startsWith(prefix) || !visible.has(name))) throw new InputError(409, after
+    ? 'The new token cannot see every tracked Sprite. Use the same name scope as the previous token.'
+    : 'Drain jobs and remove the instance’s Sprites before clearing its only token.');
+}
+function verifyPrefixVisibility(prefix: string, old: Inventory, next: Inventory, after: string | undefined) {
+  if ((old && old.prefix !== prefix) || (after && next?.prefix !== prefix)) throw new InputError(503, 'The Sprite name prefix changed during verification. Try again.');
+  const visible = new Set(next?.sprites.map(sprite => sprite.name));
+  if (old?.sprites.some(sprite => !visible.has(sprite.name))) {
+    throw new InputError(409, after
       ? 'The replacement cannot see every existing Sprite in this pool. Use the same name scope as the original token.'
       : 'Drain jobs and remove the instance’s Sprites before clearing its only token.');
-  } catch (error) {
-    if (error instanceof InputError) throw error;
-    throw new InputError(503, 'Could not verify access to existing Sprites. The active token has not changed.');
   }
+  return visible;
+}
+async function checkInventory(deps: SpriteTokenDeps, before: Credential, after: string | undefined, prefix?: string) {
+  if (!before.fallbackChanged && (!before.token || before.token === after)) return;
+  if (!prefix) throw new InputError(409, 'Wait for the worker to initialize its Sprite name prefix before replacing the token.');
+  const { list } = createInstanceSprites(deps);
+  const previous = await previousInventory(list, before.token);
+  const recovering = Boolean(before.fallbackChanged ?? previous.refused);
+  if (recovering && (!after || !before.organization)) throw new InputError(409, 'Could not verify inventory with the previous Sprites token. Provide a working token for the same organization before clearing.');
+  const next = await candidateInventory(list, after);
+  const old = previous.inventory;
+  const visible = verifyPrefixVisibility(prefix, old, next, after);
+  if (recovering || !after) await checkTracked(deps, before, prefix, { recovering, after, visible });
+  return !after && old ? prefix : undefined;
+}
+async function priorOrganization(deps: SpriteTokenDeps, before: Credential, prefix: string | undefined, candidate: { token?: string; org?: string }) {
+  const { token: effective, org: next } = candidate;
+  if (before.organization) return before.organization;
+  if (!before.token || before.token === effective) return next;
+  return (await checkedToken(deps, prefix, before.token, true)).org;
+}
+function credentialSource(token: string | null, effective?: string) {
+  return token ? 'settings' : effective ? 'environment' : 'none';
 }
 function parseToken(body: unknown): string | null {
   const input = body as { token?: unknown } | null;
@@ -74,11 +139,12 @@ export function spriteCredentialRoute(deps: SpriteTokenDeps) {
       const prefix = await instanceSpritesPrefix(deps);
       const effective = token ?? spritesToken(deps.env ?? process.env);
       const next = effective ? await checkedToken(deps, prefix, effective) : undefined;
-      const previousOrg = before.organization ?? (before.token && (await checkedToken(deps, prefix, before.token)).org);
+      const previousOrg = await priorOrganization(deps, before, prefix, { token: effective, org: next?.org });
       if (next && previousOrg && next.org !== previousOrg) throw new InputError(409, 'Use a token for the same Sprites organization. Moving the pool to another account requires a separate drain.');
-      await checkInventory(deps, before.token, effective, prefix);
-      await store.save(before, { token, organization: next?.org ?? previousOrg ?? '', actor: String(user.id) }, checkAuthority);
-      res.json({ source: token ? 'settings' : effective ? 'environment' : 'none', ...(next && { organization: next.org, free: next.free }) });
+      if (token === null && before.source !== 'settings' && !before.fallbackChanged) throw new InputError(409, 'No saved Sprites token to clear or changed fallback to verify.');
+      const clearedPrefix = await checkInventory(deps, before, effective, prefix);
+      await store.save(before, { token, verifiedFallback: effective, organization: next?.org ?? previousOrg ?? '', actor: String(user.id), clearedPrefix }, checkAuthority);
+      res.json({ source: credentialSource(token, effective), ...(next && { organization: next.org, free: next.free }) });
     } catch (error) {
       sendCredentialError(res, error);
     }

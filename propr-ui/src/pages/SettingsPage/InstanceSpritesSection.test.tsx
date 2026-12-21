@@ -40,6 +40,30 @@ describe('agent runtime Sprites cleanup', () => {
     await waitFor(() => expect(api.saveSpriteToken).toHaveBeenCalledWith(null));
   });
 
+  it('verifies a changed environment fallback without asking for the token again', async () => {
+    vi.mocked(api.getInstanceSprites).mockResolvedValue({ configured: false, tokenSource: 'none', fallbackChanged: 'changed', prefix: null, count: 0, busy: 0, sprites: [] });
+    vi.mocked(api.saveSpriteToken).mockResolvedValue({ source: 'environment', organization: 'test-org' });
+    render(view());
+    const verify = await screen.findByRole('button', { name: 'Verify environment token' });
+    expect(screen.getByRole('alert')).toHaveTextContent(/environment token changed/i);
+    vi.mocked(api.getInstanceSprites).mockResolvedValue({ ...listed, tokenSource: 'environment' });
+    fireEvent.click(verify);
+    expect(await screen.findByText(/Environment token verified for new runs and logins/)).toBeInTheDocument();
+    expect(api.saveSpriteToken).toHaveBeenCalledWith(null);
+  });
+
+  it('still offers clear or replace when the provider refuses to list Sprites', async () => {
+    vi.mocked(api.getInstanceSprites).mockRejectedValue(new Error('Could not list Sprites with the configured Sprites token'));
+    vi.mocked(api.saveSpriteToken).mockResolvedValue({ source: 'environment' });
+    render(view());
+    const clear = await screen.findByRole('button', { name: 'Clear saved token' });
+    vi.mocked(api.getInstanceSprites).mockResolvedValue({ ...listed, tokenSource: 'environment' });
+    fireEvent.click(clear);
+    expect(await screen.findByText('Saved token cleared.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    expect(api.saveSpriteToken).toHaveBeenCalledWith(null);
+  });
+
   it('is listed under Maintenance for administrators who manage the runtime only', () => {
     expect(agentRuntimeSections(admin).map(section => [section.id, section.category])).toEqual([['agent-runtime', 'maintenance']]);
     expect(agentRuntimeSections({ ...admin, role: 'member' })).toEqual([]);

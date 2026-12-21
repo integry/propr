@@ -1409,6 +1409,8 @@ export interface InstanceSprites {
   /** A Sprites token is configured in Settings or in the environment. */
   configured: boolean;
   tokenSource?: "settings" | "environment" | "none";
+  /** A previously verified fallback changed or was removed. A new credential needs verification before use. */
+  fallbackChanged?: "changed" | "removed";
   /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
   prefix: string | null;
   count: number;
@@ -3164,7 +3166,7 @@ export interface SpriteCapacityRequest {
 }
 
 export interface SpriteTokenRequest {
-  /** A Sprites token, or null to clear the saved token. */
+  /** A Sprites token, or null to clear the saved token or verify a changed environment fallback. */
   token: string | null;
 }
 

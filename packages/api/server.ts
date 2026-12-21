@@ -163,6 +163,7 @@ import { readUpdateRunningWork } from './services/proprUpdate/runningWork.js';
 import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
 import { notifyAdministratorsOfFlyUpdate } from './services/proprUpdate/flyUpdateNotice.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
+import { readTrackedSprites } from './services/spritePoolStatus.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
 import { createRunnerRoutes } from './routes/runnerRoutes.js';
@@ -585,7 +586,11 @@ export function setupRoutes(): void {
     fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, devChannel }),
     runningWork: () => readUpdateRunningWork(redisClient),
   });
-  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient, credentials: async () => (await import('@propr/core')).instanceSpriteCredentials() });
+  const instanceSpritesRoutes = createInstanceSpritesRoutes({
+    redis: redisClient,
+    credentials: async () => (await import('@propr/core')).instanceSpriteCredentials(),
+    readTrackedSprites: (key, prefix) => readTrackedSprites(redisClient, key, prefix),
+  });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
   });

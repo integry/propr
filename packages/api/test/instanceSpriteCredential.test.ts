@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { Request, Response } from 'express';
 import knex from 'knex';
+import Redis from 'ioredis-mock';
+import { spritePoolKey } from '@propr/shared';
 import { SpriteCredentialStore } from '../../core/src/agents/runtime/sprites/spriteCredentials.js';
 import { checkRemoteRuntimeReadiness } from '../../core/src/agents/runtime/remoteRuntimeReadiness.js';
 import type { AgentConfig } from '../../core/src/agents/types.js';
@@ -13,6 +16,7 @@ import { AgentRunSpecBuilder, agentRunNetwork } from '../../core/src/agents/runt
 import { WORKSPACE_TRANSPORT_SCRIPT } from '../../core/src/git/workspaceTransportScript.js';
 import { FakeSprites } from '../../../test/helpers/fakeSprites.js';
 import { createInstanceSpritesRoutes } from '../routes/instanceSpritesRoutes.js';
+import { readTrackedSprites } from '../services/spritePoolStatus.js';
 
 const A = 'synthetic-sprites-secret-a', B = 'synthetic-sprites-secret-b', ENV = 'synthetic-fallback-token';
 test('Settings → SQLite → independent API and worker: same-account rotation and recovery use the right credentials', async t => {
@@ -146,6 +150,176 @@ test('Settings → SQLite → independent API and worker: same-account rotation 
     assert.doesNotMatch(JSON.stringify([...rows, ...audit]), /synthetic-(sprites|fallback)/);
     assert.deepEqual(audit.map(r => r.action), ['set_token', 'set_token', 'clear_token']);
   } finally { await run.stop(); await run.release?.(); await runtime.close(); }
+});
+
+
+test('Settings repairs a refused token or changed fallback without trusting a different org, pool or legacy credential', async t => {
+  const sqlite = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => sqlite.destroy());
+  const migration = await import('../../core/src/db/migrations/20261114000000_plugin_installations.js');
+  await migration.up(sqlite);
+  await sqlite.schema.createTable('extension_instance_identity', table => { table.integer('id').primary(); table.string('instance_id'); });
+  await sqlite('extension_instance_identity').insert({ id: 1, instance_id: 'test-recovery' });
+  await sqlite.schema.createTable('instance_members', table => { table.string('github_user_id').primary(); table.string('role'); table.string('source').defaultTo('local'); });
+  await sqlite('instance_members').insert({ github_user_id: '1', role: 'admin' });
+  const dir = mkdtempSync(path.join(tmpdir(), 'sprite-recovery-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const F = 'synthetic-fallback-new', WRONG = 'synthetic-fallback-wrong';
+  const env = { PROPR_INSTANCE_ID: 'test-recovery', DATA_DIR: dir, PROPR_CREDENTIAL_ENCRYPTION_KEY: 'synthetic-root', SPRITES_TOKEN: ENV as string | undefined };
+  const writer = new SpriteCredentialStore(sqlite, env);
+  const workerEnv = { ...env };
+  const worker = new SpriteCredentialStore(sqlite, workerEnv);
+  const refused = new Set([ENV]);
+  let outage: string | undefined, hidden: string | undefined, tracked: string[] = [], redisUnavailable = false;
+  const checks: string[] = [], lists: string[] = [];
+  const key = spritePoolKey(env.PROPR_INSTANCE_ID);
+  const marker = createHash('sha256').update(key).digest('hex').slice(0, 16);
+  const prefix = 'propr-' + marker + '-';
+  const redis = new Redis({ port: 9155 });
+  t.after(() => redis.disconnect());
+  await redis.set(key + ':deployment', marker);
+  const accountFor = async (names: string[]) => {
+    tracked = names;
+    await redis.del(key + ':runners');
+    await redis.hset(key, 'generation', 'synthetic-current', 'size', names.length);
+    for (const name of names) await redis.hset(key + ':runners', name, 'inUse');
+  };
+  await accountFor([]);
+  const evalRedis = { eval: (script: string, opts: { keys: string[]; arguments: string[] }) =>
+    redis.eval(script, opts.keys.length, ...opts.keys, ...opts.arguments) };
+  const unavailable = (token: string) => {
+    if (outage === token) throw new Error('upstream untrusted body with ' + token);
+    if (refused.has(token)) throw new Error('Failed to list sprites (status 403): untrusted body with ' + token);
+  };
+  const routes = createInstanceSpritesRoutes({
+    env, credentials: async () => writer, redis,
+    versions: { loadSpriteVersion: async () => 1, saveSpriteVersion: async () => true }, readBusy: async () => 0,
+    readTrackedSprites: async (actualKey, actualPrefix) => {
+      assert.equal(actualKey, key);
+      assert.equal(actualPrefix, prefix);
+      if (redisUnavailable) throw new Error('untrusted inventory error with ' + A);
+      return readTrackedSprites(evalRedis, actualKey, actualPrefix);
+    },
+    probeToken: async token => { checks.push(token); unavailable(token); return { organizationName: token === WRONG ? 'other-org' : 'right-org' }; },
+    createProvider: token => ({ listAllSprites: async actualPrefix => {
+      lists.push(token);
+      assert.equal(actualPrefix, prefix);
+      unavailable(token);
+      return token === hidden ? [] : tracked.map(name => ({ name }));
+    }, deleteSprite: async () => assert.fail('Credential recovery must not delete Sprites') }),
+  });
+  const call = async (handler: typeof routes.getSprites, token?: string | null, id = 1) => {
+    let code = 200, json: Record<string, unknown> = {};
+    const res = { status(value: number) { code = value; return this; }, json(value: Record<string, unknown>) { json = value; } } as unknown as Response;
+    await handler({ user: { id: String(id), username: 'operator-' + id }, body: { token } } as Request, res);
+    assert.doesNotMatch(JSON.stringify(json), /synthetic-(sprites|fallback)/);
+    return { code, json };
+  };
+  const update = (token: string | null, id?: number) => call(routes.updateToken, token, id);
+  const setEnv = (token: string | undefined) => { env.SPRITES_TOKEN = token; workerEnv.SPRITES_TOKEN = token; };
+  const currentToken = async () => (await worker.current()).token;
+
+  // A new token alone cannot establish the unknown previous environment account.
+  const unknown = await update(A);
+  assert.equal(unknown.code, 409);
+  assert.match(String(unknown.json.error), /previous environment token and its organization is unknown/);
+  refused.delete(ENV);
+  assert.equal((await update(A)).code, 200);
+  const identity = (await worker.current()).identity;
+  await worker.attach('test-run-a', A, new AbortController().signal, async handle => { assert.equal(handle, 'pinned/test-run-a'); });
+
+  refused.add(A);
+  await accountFor([prefix + 'held']);
+  assert.equal((await update(WRONG)).code, 409);
+  assert.equal((await update(A)).code, 400);
+  outage = B;
+  assert.equal((await update(B)).code, 503);
+  outage = A; // an outage (not explicit refusal) must not enable recovery mode
+  assert.equal((await update(B)).code, 503);
+  outage = undefined;
+  hidden = B;
+  assert.equal((await update(B)).code, 409);
+  hidden = undefined;
+  redisUnavailable = true;
+  assert.equal((await update(B)).code, 503);
+  redisUnavailable = false;
+  await redis.del(key + ':runners');
+  assert.equal((await update(B)).code, 503, 'lost inventory is not an empty pool');
+  await redis.del(key, key + ':deployment');
+  assert.equal((await update(B)).code, 503, 'a completely missing pool cannot be assumed empty with a dead token');
+  await redis.set(key + ':deployment', marker);
+  await accountFor(tracked);
+  await redis.hset(key, 'recoverAfter', 0);
+  assert.equal((await update(B)).code, 503, 'readiness must wait for inventory recovery, even past the recovery deadline');
+  await redis.hdel(key, 'recoverAfter');
+  await redis.hset(key, 'create:' + prefix + 'pending', 9999999999);
+  assert.equal((await update(B)).code, 409, 'an outstanding create name must be visible too');
+  await redis.hdel(key, 'create:' + prefix + 'pending');
+  assert.equal(await currentToken(), A);
+  assert.equal((await update(B)).code, 200);
+  assert.equal(await redis.hget(key + ':runners', tracked[0]), 'inUse');
+  assert.equal(await currentToken(), B);
+  assert.equal((await worker.current()).identity, identity);
+  await assert.rejects(worker.recover('pinned/test-run-a', async (token, raw) => {
+    assert.equal(token, A);
+    assert.equal(raw, 'test-run-a');
+    unavailable(token);
+  }), /original Sprite credential/);
+  let retried = false;
+  await assert.rejects(worker.recover('pinned/test-run-a', async token => { retried = true; unavailable(token); }), /original Sprite credential/);
+  assert.equal(retried, true, 'refusal must not produce a successful cleanup tombstone');
+
+  // Refused saved token can clear to a verified same-org fallback, not to
+  // an unverified empty pool or a provider/account mismatch.
+  refused.add(B);
+  setEnv(undefined);
+  assert.equal((await update(null)).code, 409);
+  setEnv(WRONG);
+  assert.equal((await update(null)).code, 409);
+  setEnv(ENV);
+  assert.equal((await update(null)).json.source, 'environment');
+  assert.equal(await currentToken(), ENV);
+
+  setEnv(undefined);
+  assert.equal((await call(routes.getSprites)).json.fallbackChanged, 'removed');
+  hidden = B;
+  refused.delete(B);
+  assert.equal((await update(B)).code, 409, 'removing the env does not bypass tracked inventory checks');
+  assert.equal((await update(null)).code, 409);
+  hidden = undefined;
+  assert.equal(await currentToken(), undefined);
+
+  // The old environment is no longer available. Reject before using the new
+  // env for either launches or legacy cleanup, even after repairing Settings.
+  setEnv(F);
+  assert.equal(await currentToken(), undefined);
+  const listBefore = lists.length;
+  assert.equal((await call(routes.getSprites)).json.fallbackChanged, 'changed');
+  assert.equal(lists.length, listBefore);
+  await assert.rejects(worker.recover('unprefixed-run', async () => assert.fail('Wrong environment credential')), /Original environment credential unavailable/);
+  const beforeUnauthorized = checks.length;
+  assert.equal((await update(null, 2)).code, 403);
+  assert.equal(checks.length, beforeUnauthorized);
+  assert.equal((await update(null)).json.source, 'environment');
+  assert.equal(await currentToken(), F);
+  assert.equal((await new SpriteCredentialStore(sqlite, workerEnv).current()).token, F);
+  await assert.rejects(worker.recover('unprefixed-run', async () => assert.fail('Wrong environment credential')), /Original environment credential unavailable/);
+
+  // Clear a healthy, drained settings-only pool, then add a first env token.
+  assert.equal((await update('synthetic-sprites-secret-c')).code, 200);
+  await accountFor([]);
+  await redis.del(key, key + ':deployment');
+  setEnv(undefined);
+  assert.equal((await update(null)).json.source, 'none', 'successful old-token listing proves empty before the first pool starts');
+  setEnv(WRONG);
+  assert.equal((await update(null)).code, 409);
+  assert.equal(await currentToken(), undefined);
+  setEnv(F);
+  assert.equal((await call(routes.getSprites)).json.fallbackChanged, 'changed');
+  assert.equal((await update(null)).json.source, 'environment');
+  assert.equal(await currentToken(), F);
+  assert.equal((await worker.current()).identity, identity);
+  assert.doesNotMatch(JSON.stringify(await sqlite('plugin_audit')), /synthetic-(sprites|fallback)/);
 });
 
 test('Sprites readiness never relays opaque tokens echoed in an SDK error', async () => {

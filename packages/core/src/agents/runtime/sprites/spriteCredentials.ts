@@ -8,7 +8,8 @@ import { spritesAdmissionIdentity } from './spritesAdmission.js';
 const owner = '$runtime:sprites';
 const pointer = 'active';
 type Fields = Record<string, string>;
-export type SpriteCredential = { token?: string; source: 'settings' | 'environment' | 'none'; identity?: string; revision: string; organization?: string };
+export type SpriteCredential = { token?: string; source: 'settings' | 'environment' | 'none'; identity?: string; revision: string; organization?: string; fallbackChanged?: 'changed' | 'removed' };
+type SpriteCredentialState = SpriteCredential & { environmentIdentity?: string; clearedPrefix?: string };
 export const environmentSpriteToken = (env: NodeJS.ProcessEnv) => env.PROPR_SPRITES_TOKEN?.trim() || env.SPRITES_TOKEN?.trim() || undefined;
 export const spriteEnvironmentCredential = (env: NodeJS.ProcessEnv): SpriteCredential => {
     const token = environmentSpriteToken(env);
@@ -34,27 +35,37 @@ export class SpriteCredentialStore {
         const row = { plugin_id: owner, connection_name: key, sealed, set_at: Date.now(), set_by: actor };
         await client('plugin_secrets').insert(row).onConflict(['plugin_id', 'connection_name']).merge();
     }
-    async current(client = this.db): Promise<SpriteCredential> {
+    // A changed fallback is not trusted by the runtime, but it does not prevent
+    // Settings from reading the durable organization and compare-and-save revision.
+    async current(client = this.db): Promise<SpriteCredentialState> {
+        const environment = spriteEnvironmentCredential(this.env);
+        const environmentIdentity = environment.identity;
         const value = await this.read(pointer, client);
-        if (!value) return spriteEnvironmentCredential(this.env);
+        if (!value) return { ...environment, environmentIdentity };
         if (!value.revision || !value.identity) throw new Error('Invalid Sprite credential state');
-        const token = value.token || environmentSpriteToken(this.env);
-        // Changing the environment to another account outside Settings requires a coordinated drain.
-        if (!value.token && token && spritesAdmissionIdentity(token) !== value.fallback) throw new Error('Sprites environment fallback changed; restore the original token before reconnecting');
-        return { token, source: value.token ? 'settings' : token ? 'environment' : 'none', revision: value.revision, identity: value.identity, organization: value.organization || undefined };
+        const fallbackChanged = !value.token && (environmentIdentity ?? '') !== (value.fallback ?? '')
+            ? environmentIdentity ? 'changed' : 'removed'
+            : undefined;
+        const token = value.token || (fallbackChanged ? undefined : environment.token);
+        return { token, source: value.token ? 'settings' : token ? 'environment' : 'none', revision: value.revision,
+            identity: value.identity, organization: value.organization || undefined, fallbackChanged, environmentIdentity, clearedPrefix: value.clearedPrefix || undefined };
     }
     async checkAuthority(check: (client: Knex) => Promise<void>) { await check(this.db); }
-    async save(before: SpriteCredential, change: { token: string | null; organization: string; actor: string }, check: (client: Knex) => Promise<void>): Promise<void> {
-        const { token, organization, actor } = change;
+    async save(before: SpriteCredentialState, change: { token: string | null; organization: string; actor: string; clearedPrefix?: string; verifiedFallback?: string }, check: (client: Knex) => Promise<void>): Promise<void> {
+        const { token, organization, actor, clearedPrefix, verifiedFallback } = change;
         await this.db.transaction(async trx => {
             await check(trx);
             const now = await this.current(trx);
-            if (now.revision !== before.revision || now.token !== before.token) throw new SpriteCredentialError(409, 'The token changed during verification. Refresh and retry.');
+            if (now.revision !== before.revision || now.environmentIdentity !== before.environmentIdentity || now.token !== before.token) throw new SpriteCredentialError(409, 'The token changed during verification. Refresh and retry.');
             const identity = now.identity || (token && spritesAdmissionIdentity(token));
             if (!identity) throw new SpriteCredentialError(409, 'No Sprites token to clear.');
-            const fallback = environmentSpriteToken(this.env);
-            await this.write(pointer, { token: token ?? '', organization, identity, revision: randomUUID(), fallback: fallback ? spritesAdmissionIdentity(fallback) : '' }, actor, trx);
-            await trx('plugin_audit').insert({ plugin_id: owner, action: token ? 'set_token' : 'clear_token', actor, at: Date.now(), detail: '{}' });
+            // Never stamp an environment value as trusted merely because a saved
+            // token was set. Clear verifies the exact fallback before promoting it.
+            const fallback = !token && verifiedFallback ? spritesAdmissionIdentity(verifiedFallback) : '';
+            if (!token && fallback !== (now.environmentIdentity ?? '')) throw new SpriteCredentialError(409, 'The environment token changed during verification. Refresh and retry.');
+            await this.write(pointer, { token: token ?? '', organization, identity, revision: randomUUID(), fallback, ...(clearedPrefix && { clearedPrefix }) }, actor, trx);
+            const action = token ? 'set_token' : before.fallbackChanged ? 'verify_environment' : 'clear_token';
+            await trx('plugin_audit').insert({ plugin_id: owner, action, actor, at: Date.now(), detail: '{}' });
         });
     }
     /** A separate sealed, per-execution copy lives only until the provider confirms removal.
@@ -74,8 +85,13 @@ export class SpriteCredentialStore {
     async recover(handle: string, remove: (token: string, raw: string) => Promise<void>): Promise<void> {
         if (!handle.startsWith('pinned/')) {
             const token = environmentSpriteToken(this.env);
-            if (!token) throw new Error('Original environment credential unavailable for legacy Sprite execution');
-            return remove(token, handle);
+            const state = await this.read(pointer);
+            // Before the first Settings write, legacy handles did not carry a
+            // credential. Once we have an identity, do not accept absence in a
+            // different environment credential as evidence of removal.
+            if (!token || (state && spritesAdmissionIdentity(token) !== state.identity)) throw new Error('Original environment credential unavailable for legacy Sprite execution');
+            try { return await remove(token, handle); }
+            catch { throw new Error('Could not confirm removal with the original Sprite credential. Keep it valid and retry cleanup.'); }
         }
         const raw = handle.slice(7);
         const key = this.runKey(raw);

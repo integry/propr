@@ -29,3 +29,32 @@ export async function readSpritePoolStatus(redis: Pick<RedisClientType, 'eval'>)
     for (let i = 0; i < fields.length; i += 2) inventory[fields[i]] = fields[i + 1];
     return spritePoolStatus(inventory);
 }
+
+// A missing runners hash alone does not distinguish an empty pool from lost
+// Redis state. Recovery with a different token may only rely on an intact
+// snapshot for this deployment, including names with outstanding create RPCs.
+const trackedSprites = `
+local meta, runners, marker = unpack(KEYS)
+if redis.call('EXISTS', meta, runners, marker) == 0 then return {'uninitialized'} end
+if redis.call('GET', marker) ~= ARGV[1]
+    or not redis.call('HGET', meta, 'generation')
+    or redis.call('HEXISTS', meta, 'recoverAfter') == 1
+    or redis.call('HEXISTS', meta, 'firstInstall') == 1
+    or tonumber(redis.call('HGET', meta, 'size')) ~= redis.call('HLEN', runners)
+then return false end
+local names = redis.call('HKEYS', runners)
+for _, field in ipairs(redis.call('HKEYS', meta)) do
+    if string.sub(field, 1, 7) == 'create:' then
+        table.insert(names, string.sub(field, 8))
+    elseif string.sub(field, 1, 6) == 'propr-' then
+        table.insert(names, field)
+    end
+end
+return names`;
+
+export async function readTrackedSprites(redis: Pick<RedisClientType, 'eval'>, key: string, prefix: string): Promise<string[] | null> {
+    const names = await redis.eval(trackedSprites, { keys: [key, key + ':runners', key + ':deployment'], arguments: [prefix.slice(6, -1)] });
+    if (Array.isArray(names) && names.length === 1 && names[0] === 'uninitialized') return null;
+    if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !name.startsWith(prefix))) throw new Error('Tracked Sprite inventory unavailable');
+    return names as string[];
+}

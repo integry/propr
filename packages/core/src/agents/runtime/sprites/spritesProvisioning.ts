@@ -136,8 +136,9 @@ export class SpritePool {
         } catch (error) {
             if (this.inventory || !spriteGone(error)) {
                 await this.inventory?.finish(sprite.name, 'abandon');
-                logger.error({ sprite: sprite.name, err: error }, 'Could not delete Sprite');
-                throw error;
+                logger.error({ sprite: sprite.name }, 'Could not delete Sprite');
+                // SDK errors can include untrusted provider response bodies.
+                throw new Error('Could not confirm Sprite deletion');
             }
         }
         await this.inventory?.finish(sprite.name, 'gone');
@@ -383,8 +384,8 @@ export class SpritePool {
         void release.then(() => this.releases.delete(release));
     }
 
-    private async replace(slot: Slot, step: string, error: unknown): Promise<void> {
-        logger.warn({ sprite: slot.sprite.name, run: slot.restricted?.run, step, error: error instanceof Error ? error.message : String(error) },
+    private async replace(slot: Slot, step: string): Promise<void> {
+        logger.warn({ sprite: slot.sprite.name, run: slot.restricted?.run, step },
             'Sprite release failed, discarding Sprite');
         await this.discard(slot.sprite);
         if (!this.closed) await this.replaceInBackground(slot.packages);
@@ -401,8 +402,8 @@ export class SpritePool {
                     restricted.recordDiagnostic(message);
                     throw new Error(message);
                 }
-            } catch (error) {
-                return this.replace(slot, 'check applied network policy', error);
+            } catch {
+                return this.replace(slot, 'check applied network policy');
             }
         }
         try {
@@ -441,8 +442,8 @@ export class SpritePool {
                     throw new Error('Sprite did not verify the cleared network policy');
                 }
             }
-        } catch (error) {
-            return this.replace(slot, step, error);
+        } catch {
+            return this.replace(slot, step);
         }
         await this.recycleClean({ sprite, version, lease: slot.lease, checkpoint, packagesDigest: slot.packagesDigest,
             packageServersDigest: slot.packageServersDigest, ...(slot.packages && { packages: slot.packages }), provisioningMs: 0, restoreMs });

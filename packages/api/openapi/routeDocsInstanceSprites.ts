@@ -21,6 +21,7 @@ const SpriteCapacity = component('SpriteCapacity', z.object({
 export const InstanceSprites = component('InstanceSprites', z.object({
   configured: z.boolean().describe('A Sprites token is configured in Settings or in the environment.'),
   tokenSource: z.enum(['settings', 'environment', 'none']).optional(),
+  fallbackChanged: z.enum(['changed', 'removed']).optional().describe('A previously verified fallback changed or was removed. A new credential needs verification before use.'),
   prefix: z.string().nullable().describe('Name prefix of this instance\'s Sprites; null until the agent pool has a marker.'),
   count: z.number().int(),
   busy: z.number().int().describe('Pool Sprites running an agent or being provisioned; these block removal.'),
@@ -56,7 +57,7 @@ export const INSTANCE_SPRITES_ROUTE_DOCS: Record<string, RouteDoc> = {
     operationId: 'updateSpriteCredential',
     summary: 'Set, replace or clear the private credential of the built-in Sprites runner',
     tags: ['Administration'],
-    requestBody: { schema: component('SpriteTokenRequest', z.object({ token: z.string().min(1).max(16384).nullable().describe('A Sprites token, or null to clear the saved token.') }).strict()) },
+    requestBody: { schema: component('SpriteTokenRequest', z.object({ token: z.string().min(1).max(16384).nullable().describe('A Sprites token, or null to clear the saved token or verify a changed environment fallback.') }).strict()) },
     responses: {
       200: { description: 'Credential source; the token is never returned.', schema: component('SpriteTokenStatus', z.object({ source: z.enum(['settings', 'environment', 'none']), organization: z.string().optional(), free: z.number().optional() })) },
       400: { description: 'Invalid input or credential refused by Sprites.' }, 403: { description: 'Instance administrator required.' },

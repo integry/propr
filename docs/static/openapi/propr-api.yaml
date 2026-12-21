@@ -17686,6 +17686,12 @@ components:
             - settings
             - environment
             - none
+        fallbackChanged:
+          description: A previously verified fallback changed or was removed. A new credential needs verification before use.
+          type: string
+          enum:
+            - changed
+            - removed
         prefix:
           description: Name prefix of this instance's Sprites; null until the agent pool has a marker.
           type:
@@ -22976,7 +22982,7 @@ components:
               minLength: 1
               maxLength: 16384
             - type: "null"
-          description: A Sprites token, or null to clear the saved token.
+          description: A Sprites token, or null to clear the saved token or verify a changed environment fallback.
       required:
         - token
       additionalProperties: false

@@ -15,6 +15,8 @@ const button = 'inline-flex items-center gap-2 rounded border px-3 py-2 text-xs 
 function headerState(sprites: InstanceSprites | null, error: string | null): { tone: SettingsStatusTone; label: string } {
   if (error && !sprites) return { tone: 'error', label: 'Unavailable' };
   if (!sprites) return { tone: 'pending', label: 'Loading…' };
+  if (sprites.fallbackChanged === 'changed') return { tone: 'warn', label: 'Verify environment token' };
+  if (sprites.fallbackChanged === 'removed') return { tone: 'warn', label: 'Environment token removed' };
   if (!sprites.configured) return { tone: 'pending', label: 'No Sprites token' };
   if (sprites.count === 0) return { tone: 'ok', label: 'No Sprites' };
   return { tone: sprites.busy > 0 ? 'warn' : 'ok', label: sprites.busy > 0 ? `${plural(sprites.count)} · ${sprites.busy} in use` : plural(sprites.count) };
@@ -32,6 +34,7 @@ export default function InstanceSpritesSection() {
 }
 
 function SpritesDetails({ sprites }: { sprites: InstanceSprites }) {
+  if (sprites.fallbackChanged) return null;
   if (!sprites.configured) {
     return (
       <div className="space-y-2 text-slate-600">
@@ -141,6 +144,10 @@ function SpriteVersionForm({ version, disabled, saving, onSave }: {
   );
 }
 
+function tokenFormState(sprites: InstanceSprites | null, error: string | null) {
+  return { source: sprites?.tokenSource, fallbackChanged: sprites?.fallbackChanged, listUnavailable: Boolean(error && !sprites) };
+}
+
 function InstanceSpritesControls() {
   const [sprites, setSprites] = useState<InstanceSprites | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -220,7 +227,7 @@ function InstanceSpritesControls() {
       status={<SettingsStatus tone={state.tone} role="status">{state.label}</SettingsStatus>}
     >
       <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="instance-sprites">
-        <SpriteTokenForm source={sprites?.tokenSource} reload={() => load(false)} />
+        <SpriteTokenForm {...tokenFormState(sprites, error)} reload={load} />
         {versionUnavailable
           ? <p role="alert" className="text-red-700">Could not read the Sprites version. Refresh to try again.</p>
           : version && <SpriteVersionForm key={`version-${version}`} version={version} disabled={busy} saving={savingVersion} onSave={saveVersion} />}

@@ -50,6 +50,7 @@ export interface InstanceSpritesRouteDeps extends InstanceSpritesDeps, SpriteTok
 export interface InstanceSpritesResponse {
   configured: boolean;
   tokenSource?: 'settings' | 'environment' | 'none';
+  fallbackChanged?: 'changed' | 'removed';
   prefix: string | null;
   count: number;
   busy: number;
@@ -71,7 +72,11 @@ export function createInstanceSpritesRoutes(deps: InstanceSpritesRouteDeps) {
 
   async function describe(credential: Awaited<ReturnType<typeof sprites.current>>): Promise<InstanceSpritesResponse> {
     const listed = await sprites.list(credential.token);
-    if (!listed) return { ...(deps.credentials && { tokenSource: credential.source }), configured: false, prefix: null, count: 0, busy: 0, sprites: [] };
+    if (!listed) return {
+      ...(deps.credentials && { tokenSource: credential.source }),
+      ...(credential.fallbackChanged && { fallbackChanged: credential.fallbackChanged }),
+      configured: false, prefix: null, count: 0, busy: 0, sprites: [],
+    };
     let busy = 0;
     if (listed.sprites.length) {
       try { busy = await readBusy(); }

@@ -65,7 +65,7 @@ export function createInstanceSprites(deps: InstanceSpritesDeps) {
   const env = () => deps.env ?? process.env;
   const provider = (token: string) => (deps.createProvider ?? defaultProvider)(token);
 
-  const current = async (): Promise<{ token?: string; source: 'settings' | 'environment' | 'none' }> => {
+  const current = async (): Promise<{ token?: string; source: 'settings' | 'environment' | 'none'; fallbackChanged?: 'changed' | 'removed' }> => {
     if (deps.credentials) return (await deps.credentials()).current();
     const token = spritesToken(env());
     return { token, source: token ? 'environment' : 'none' };

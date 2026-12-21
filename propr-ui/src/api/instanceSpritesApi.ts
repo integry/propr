@@ -4,6 +4,7 @@ import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 export interface InstanceSprites {
   configured: boolean;
   tokenSource?: 'settings' | 'environment' | 'none';
+  fallbackChanged?: 'changed' | 'removed';
   prefix: string | null;
   count: number;
   busy: number;

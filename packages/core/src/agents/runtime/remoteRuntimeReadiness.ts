@@ -100,7 +100,9 @@ async function spritesReadiness(config: AgentConfig, environment: NodeJS.Process
     try { credential = await readinessSpriteCredential(environment, deps.runnerId); }
     catch { return { runtime, ready: false, error: 'Could not read the Sprites credential store.' }; }
     const { token } = credential;
-    if (!token) return { runtime, ready: false, error: 'Connect a Sprites token in Settings, or set PROPR_SPRITES_TOKEN to run agents on Sprites.' };
+    if (!token) return { runtime, ready: false, error: credential.fallbackChanged
+        ? 'The environment token changed or was removed. Restore it, or use Settings → Maintenance → Agent runtime to verify a token for the same organization.'
+        : 'Connect a Sprites token in Settings, or set PROPR_SPRITES_TOKEN to run agents on Sprites.' };
     const list = deps.listSprites ?? (async (value: string) => {
         process.env.SPRITES_CLIENT_SIGNALS ??= '0';
         const { SpritesClient } = await import('@fly/sprites');
