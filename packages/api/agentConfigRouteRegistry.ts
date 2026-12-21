@@ -1,12 +1,14 @@
-import { requireManageAgents } from './permissionGuards.js';
+import { refuseDemoViewer, requireManageAgents } from './permissionGuards.js';
 import type { RouteEntry } from './routeRegistry.js';
 import type { createConfigRoutes } from './routes/configRoutes.js';
 
 type AgentConfigHandlers = Pick<ReturnType<typeof createConfigRoutes>,
-  'getAgents' | 'postAgents' | 'patchAgentRuntime' | 'getSyntheticAgents' | 'postSyntheticAgents'>;
+  'getAgents' | 'postAgents' | 'patchAgentRuntime' | 'getSyntheticAgents' | 'postSyntheticAgents' | 'getDotWakeEmail' | 'putDotWakeEmail'>;
 
 export function createAgentConfigRouteEntries(routes: AgentConfigHandlers): RouteEntry[] {
   return [
+    ['get', '/api/config/agents/dot/wake-email', requireManageAgents, refuseDemoViewer, routes.getDotWakeEmail],
+    ['put', '/api/config/agents/dot/wake-email', requireManageAgents, refuseDemoViewer, routes.putDotWakeEmail],
     ['get', '/api/config/agents', requireManageAgents, routes.getAgents],
     ['post', '/api/config/agents', requireManageAgents, routes.postAgents],
     ['patch', '/api/config/agents/:alias/runtime', requireManageAgents, routes.patchAgentRuntime],

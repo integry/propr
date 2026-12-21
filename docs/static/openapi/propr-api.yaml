@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 414
-    documented: 172
+    total: 416
+    documented: 174
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -4248,6 +4248,68 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_agents
       x-undocumented: true
+      x-legacy-error: true
+  /api/config/agents/dot/wake-email:
+    get:
+      operationId: getDotWakeEmail
+      summary: Read Dot email wake-up settings
+      description: Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DotWakeEmailSettings"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-legacy-error: true
+    put:
+      operationId: putDotWakeEmail
+      summary: Save Dot email wake-up settings
+      description: |-
+        Does not send an email or change polling or queued work.
+
+        Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DotWakeEmailUpdate"
+      responses:
+        "204":
+          description: Settings saved.
+        "400":
+          description: The settings are invalid or the SMTP relay is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
       x-legacy-error: true
   /api/config/agents/{alias}/runtime:
     patch:
@@ -15165,6 +15227,42 @@ components:
         - credentialGeneration
       additionalProperties: false
       description: Proof of a provisional pairing, used to activate or cancel it.
+    DotWakeEmailSettings:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        recipient:
+          type: string
+          description: A single Dot email address, or an empty string when disabled.
+        relayConfigured:
+          type: boolean
+          description: The server has relay settings; this is not a delivery check.
+        sender:
+          description: The configured sender address, without credentials.
+          type:
+            - string
+            - "null"
+      required:
+        - enabled
+        - recipient
+        - relayConfigured
+        - sender
+      additionalProperties: false
+      description: Private settings for administrators who manage agents.
+    DotWakeEmailUpdate:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        recipient:
+          type: string
+          description: A single Dot email address, or an empty string when disabled.
+      required:
+        - enabled
+        - recipient
+      additionalProperties: false
+      description: Change the optional Dot email wake-up preferences.
     EpicQueueActionError:
       type: object
       properties:

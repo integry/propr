@@ -4,6 +4,7 @@ import AgentHealthFeedback from './AgentHealthFeedback';
 import { AgentHealthAction, AgentHealthNotice } from './AgentHealthNotice';
 import { DotPendingWork } from './DotPendingWork';
 import { DotSetupGuide } from './DotSetupGuide';
+import { DotWakeEmail } from './DotWakeEmail';
 import { DotStatusRefresh } from './DotStatusRefresh';
 import type { AgentHealthState } from './useAgentHealth';
 
@@ -25,6 +26,7 @@ function DotCardHealth({ agent, health, onLogin, onRecheck, readOnly }: CardHeal
         <DotSetupGuide health={health} readOnly={readOnly} />
         {!readOnly && <DotPendingWork health={health} />}
         <DotStatusRefresh checking={health?.status === 'checking'} onRefresh={onRecheck} readOnly={readOnly} includesPendingWork={!readOnly} />
+        {!readOnly && <DotWakeEmail />}
       </div>
       {health?.status === 'error' && health.errorCode !== 'runtime_unavailable' &&
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} readOnly={readOnly} />}

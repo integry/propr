@@ -607,6 +607,24 @@ export interface DesktopPairingTicket {
   credentialGeneration: string;
 }
 
+/** Private settings for administrators who manage agents. */
+export interface DotWakeEmailSettings {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  /** The server has relay settings; this is not a delivery check. */
+  relayConfigured: boolean;
+  /** The configured sender address, without credentials. */
+  sender: string | null;
+}
+
+/** Change the optional Dot email wake-up preferences. */
+export interface DotWakeEmailUpdate {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+}
+
 /** A refused queue action. */
 export interface EpicQueueActionError {
   error: string;

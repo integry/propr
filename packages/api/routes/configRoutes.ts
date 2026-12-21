@@ -7,6 +7,7 @@ import * as configManager from '@propr/core';
 import { DEFAULT_INSTRUCTIONS, DEFAULT_ULTRAFIX_STALL_LIMIT, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
 import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore, loadPersistedSettingsRecord } from './configHelpers.js';
 import { createIndexingRoutes } from './configRoutesIndexing.js';
+import { createDotWakeEmailRoutes } from './configDotWakeEmail.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
 import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesAgents.js';
 import { createSyntheticAgentConfigRoutes } from './configRoutesSyntheticAgents.js';
@@ -406,6 +407,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     getPrLabel, postPrLabel, getAiPrimaryTag, postAiPrimaryTag, getPrimaryProcessingLabels, postPrimaryProcessingLabels,
     getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, patchAgentRuntime: agentsRoutes.patchAgentRuntime, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
     postSyntheticAgents: syntheticAgentRoutes.postSyntheticAgents,
+    ...createDotWakeEmailRoutes(),
     getSummarizationSettings,
     postSummarizationSettings: indexingRoutes.postSummarizationSettings, getRepositoriesIndexingStatus: indexingRoutes.getRepositoriesIndexingStatus,
     triggerIndexing: indexingRoutes.triggerIndexing, triggerReindexAll: indexingRoutes.triggerReindexAll, stopIndexing: indexingRoutes.stopIndexing,

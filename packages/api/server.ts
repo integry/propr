@@ -32,6 +32,7 @@ import { installPlanStartRunner } from './services/planStartRunner.js';
 import { getMcpOriginSync, isMcpEnabledSync, invalidateMcpConfigCache, resolveMcpConfig } from './mcp/configResolver.js';
 import { startConnectMcpRegistration, type ConnectRegistrationManager } from './mcp/connectRegistration.js';
 import { getConnectMcpState } from './mcp/tunnelMode.js';
+import { startDotWakeDispatcher } from '@propr/core';
 import { createServer, Server as HttpServer } from 'http';
 import cors from 'cors';
 import { apiSecurityHeaders, bodyParserErrorHandler, installApiFinalHandler } from './apiErrorBoundary.js';
@@ -1028,6 +1029,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
     await once(httpServer, 'listening');
     console.log(`Dashboard API server running at ${HOST}:${PORT}${demoMode ? '' : ' (with WebSocket support)'}`);
 
+    const dotWake = startDotWakeDispatcher(db, demoMode);
     const close = async (): Promise<void> => {
       stopIssueDispatchPublication?.();
       // Stop admissions and drain Fleet handlers before their dependencies close.
@@ -1046,6 +1048,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       if (!demoMode) {
         shutdownTasks.push(
           { name: 'plugin webhook deliveries', close: () => pluginWebhooks?.runner.stop() ?? Promise.resolve() },
+          { name: 'Dot queue wake', close: () => dotWake.close() },
           { name: 'notification background service', close: () => notificationBackground?.close() ?? Promise.resolve() },
           { name: 'visual-preview OAuth refresh scheduler', close: () => visualPreviewOAuthRefreshScheduler?.close() ?? Promise.resolve() },
           { name: 'config reload subscriber', close: () => configReloadSubscription?.close() ?? Promise.resolve() },
