@@ -21,7 +21,7 @@ const safeUpdateLabels = mock.fn(async (_context, labelsToRemove: string[], labe
 await mock.module('@propr/core', {
   namedExports: {
     getAuthenticatedOctokit: mock.fn(),
-    MODEL_INFO_MAP: { 'gpt-test': { githubLabel: 'llm-codex-gpt-test' } },
+    catalogModel: (id: string) => id === 'gpt-test' ? { githubLabel: 'llm-codex-gpt-test' } : undefined,
     safeRemoveLabel,
     safeAddLabel,
     safeUpdateLabels,
