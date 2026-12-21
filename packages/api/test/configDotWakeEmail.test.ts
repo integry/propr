@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import { closeConnection } from '@propr/core';
 import express from 'express';
 import { createAgentConfigRouteEntries } from '../agentConfigRouteRegistry.js';
 import { configureDemoMode, DEMO_VIEWER_PERMISSIONS, resetConfiguredDemoMode } from '../demoMode.js';
 import { registerRouteEntries } from '../routeRegistry.js';
 import { createDotWakeEmailRoutes } from '../routes/configDotWakeEmail.js';
+
+after(closeConnection);
 
 test('Dot wake settings remain private and the write route only saves preferences', async t => {
   const credential = 'TEST-RELAY-CREDENTIAL';
