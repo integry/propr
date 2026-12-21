@@ -6,6 +6,8 @@ import test from 'node:test';
 import type { Request, Response } from 'express';
 import knex from 'knex';
 import { SpriteCredentialStore } from '../../core/src/agents/runtime/sprites/spriteCredentials.js';
+import { checkRemoteRuntimeReadiness } from '../../core/src/agents/runtime/remoteRuntimeReadiness.js';
+import type { AgentConfig } from '../../core/src/agents/types.js';
 import { SpritesRuntime } from '../../core/src/agents/runtime/spritesRuntime.js';
 import { AgentRunSpecBuilder, agentRunNetwork } from '../../core/src/agents/runtime/agentRunSpec.js';
 import { WORKSPACE_TRANSPORT_SCRIPT } from '../../core/src/git/workspaceTransportScript.js';
@@ -144,4 +146,15 @@ test('Settings → SQLite → independent API and worker: same-account rotation 
     assert.doesNotMatch(JSON.stringify([...rows, ...audit]), /synthetic-(sprites|fallback)/);
     assert.deepEqual(audit.map(r => r.action), ['set_token', 'set_token', 'clear_token']);
   } finally { await run.stop(); await run.release?.(); await runtime.close(); }
+});
+
+test('Sprites readiness never relays opaque tokens echoed in an SDK error', async () => {
+  for (const status of [401, 403, 502]) {
+    const probe = await checkRemoteRuntimeReadiness({ type: 'pi' } as AgentConfig, 'sprites', { SPRITES_TOKEN: A }, {
+      listSprites: async token => { throw new Error(`Failed to list sprites (status ${status}): ${token}`); },
+    });
+    assert.equal(probe?.ready, false);
+    assert.doesNotMatch(probe?.error ?? '', /synthetic-sprites-secret/);
+    assert.match(probe?.error ?? '', status === 502 ? /retry/i : /refused the configured token/i);
+  }
 });

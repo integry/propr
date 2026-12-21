@@ -144,8 +144,8 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 await this.getPool(token);
                 const pooled = await this.inventories.get(token)?.capacity();
                 if (pooled) return pooled;
-            } catch (error) {
-                logger.debug({ error: String(error) }, 'Sprite pool unavailable; inferring the Sprites limit from the environment');
+            } catch {
+                logger.debug('Sprite pool unavailable; inferring the Sprites limit from the environment');
             }
         }
         const { poolSize } = spriteCapacityConfig(this.environment);

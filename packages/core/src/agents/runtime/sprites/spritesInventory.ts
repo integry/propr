@@ -280,7 +280,7 @@ export class SpriteInventory {
             const config = { key, cap, tokenCap, marker, queueMinutes, rotatingCredentials, prefix: `propr-${marker}-`, orphanAgeMs: age };
             const inventory = new SpriteInventory(redis, provider, config, () => owned?.disconnect());
             await redis.hset(key, 'cap', cap, 'tokenCap', tokenCap);
-            void inventory.sweep().catch(err => logger.warn({ err }, 'Sprite pool startup sweep failed'));
+            void inventory.sweep().catch(() => logger.warn('Sprite pool startup sweep failed'));
             return inventory;
         } catch (error) {
             owned?.disconnect();

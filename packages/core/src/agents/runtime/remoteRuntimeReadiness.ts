@@ -1,4 +1,4 @@
-import { instanceSpriteCredentials } from './sprites/spriteCredentials.js';
+import { instanceSpriteCredentials, spriteEnvironmentCredential } from './sprites/spriteCredentials.js';
 import type { AgentConfig } from '../types.js';
 import { PLUGIN_PROVIDER_AGENT_RUNTIME, type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
 import { RunnerProbeUnsupportedError } from '../../runners/runnerSessionFences.js';
@@ -70,6 +70,21 @@ function imageFailure(image: string, error: unknown): string {
     return `Could not resolve PROPR_FLY_IMAGE ${image}: ${reason}`;
 }
 
+async function readinessSpriteCredential(environment: NodeJS.ProcessEnv, runnerId?: string) {
+    return environment === process.env && (!runnerId || runnerId === SPRITES_AGENT_RUNTIME)
+        ? (await instanceSpriteCredentials()).current() : spriteEnvironmentCredential(environment);
+}
+function spriteProbeError(error: unknown, fromSettings: boolean, runnerId?: string): string {
+    // The pinned SDK can put the response body (including opaque credential
+    // values) in its message. Extract only its fixed numeric status prefix.
+    const status = statusOf(error) ?? (error instanceof Error ? Number(/^Failed to list sprites \(status (\d{3})\):/.exec(error.message)?.[1]) : undefined);
+    if (status !== 401 && status !== 403) return 'Could not verify access to the Sprites API. Check provider availability and retry.';
+    const next = fromSettings ? 'Replace it in Settings → Maintenance → Agent runtime.'
+        : runnerId && runnerId !== SPRITES_AGENT_RUNTIME ? 'Update this runner’s Sprites token.'
+            : 'Connect a token in Settings or update PROPR_SPRITES_TOKEN on the API and worker.';
+    return `The Sprites API refused the configured token (HTTP ${status}). ${next}`;
+}
+
 async function spritesReadiness(config: AgentConfig, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
     const runtime = SPRITES_AGENT_RUNTIME;
     if (!SPRITES_AGENT_TYPES.includes(config.type)) return { runtime, ready: false, error: `The Sprites runtime does not run ${config.type} agents.` };
@@ -81,12 +96,10 @@ async function spritesReadiness(config: AgentConfig, environment: NodeJS.Process
     } catch (error) {
         return { runtime, ready: false, error: `Could not resolve the Sprites CLI version: ${(error as Error).message}` };
     }
-    let token: string | undefined;
-    try {
-        token = environment === process.env && (!deps.runnerId || deps.runnerId === SPRITES_AGENT_RUNTIME)
-            ? (await (await instanceSpriteCredentials()).current()).token
-            : environment.PROPR_SPRITES_TOKEN?.trim() || environment.SPRITES_TOKEN?.trim();
-    } catch { return { runtime, ready: false, error: 'Could not read the Sprites credential store.' }; }
+    let credential;
+    try { credential = await readinessSpriteCredential(environment, deps.runnerId); }
+    catch { return { runtime, ready: false, error: 'Could not read the Sprites credential store.' }; }
+    const { token } = credential;
     if (!token) return { runtime, ready: false, error: 'Connect a Sprites token in Settings, or set PROPR_SPRITES_TOKEN to run agents on Sprites.' };
     const list = deps.listSprites ?? (async (value: string) => {
         process.env.SPRITES_CLIENT_SIGNALS ??= '0';
@@ -94,7 +107,7 @@ async function spritesReadiness(config: AgentConfig, environment: NodeJS.Process
         return new SpritesClient(value).listSprites({ maxResults: 1 });
     });
     try { await list(token); }
-    catch (error) { return { runtime, ready: false, error: tokenFailure('Sprites', 'PROPR_SPRITES_TOKEN', error) }; }
+    catch (error) { return { runtime, ready: false, error: spriteProbeError(error, credential.source === 'settings', deps.runnerId) }; }
     return { runtime, ready: true, detail: `Sprites, ${config.type} CLI ${version ?? 'pinned'}` };
 }
 
