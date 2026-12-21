@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { bundledModelCatalog } from '../src/modelCatalogFeed.js';
-import { parseCatalogRow, parseModelCatalog } from '../src/modelCatalogValidation.js';
+import { CATALOG_HISTORY_LIMIT, parseCatalogManifest, parseCatalogRow, parseModelCatalog } from '../src/modelCatalogValidation.js';
 
 test('exceptional Spark label requires only the exact v1 exception', () => {
     const spark = bundledModelCatalog().agents.codex.find(row => row.id === 'gpt-5.3-codex-spark')!;
@@ -46,4 +46,15 @@ test('two feed rows cannot claim one qualified lookup even with distinct IDs, la
     const duplicate = bundledModelCatalog();
     duplicate.agents.claude.push({ ...base });
     assert.throws(() => parseModelCatalog(duplicate), /invalid model catalog/);
+});
+
+test('v1 manifest accepts bounded release ancestry and legacy format, rejects duplicate or unsafe proofs', () => {
+    const m = { schemaVersion: 1, revision: 'a'.repeat(64), changedAt:'2026-12-21T20:30:09.000Z' };
+    assert.deepEqual(parseCatalogManifest(m), m);
+    const valid = { ...m, previousRevisions:['c'.repeat(64),'b'.repeat(64)] };
+    assert.deepEqual(parseCatalogManifest(valid), valid);
+    for(const invalid of [[m.revision], ['b'.repeat(64),'b'.repeat(64)], ['..'], null,
+        Array.from({ length:CATALOG_HISTORY_LIMIT+1 }, (_,i) => i.toString(16).padStart(64,'0'))]) {
+        assert.throws(() => parseCatalogManifest({ ...m, previousRevisions:invalid }), /invalid model catalog/);
+    }
 });

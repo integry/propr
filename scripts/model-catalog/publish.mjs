@@ -1,6 +1,6 @@
 // Fixed-destination publication only. The build job has no production secret;
 // the deployment job executes no catalog code and installs no packages.
-import { inputs } from './paths.mjs';
+import { historyLimit, inputs, manifestByteLimit } from './paths.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -16,12 +16,16 @@ const isSha = value => /^[a-f0-9]{40}$/.test(value);
 const blobKey = revision => `v1/catalog-${revision}.json`;
 
 function manifest(bytes) {
-  if (bytes.length > 2048) throw Error('Oversized catalog manifest');
+  if (bytes.length > manifestByteLimit) throw Error('Oversized catalog manifest');
   const data = JSON.parse(bytes);
-  if (!data || Object.keys(data).sort().join(',') !== 'changedAt,revision,schemaVersion' ||
+  if (!data || Object.keys(data).some(key => !['changedAt','revision','schemaVersion','previousRevisions'].includes(key)) ||
     data.schemaVersion !== 1 || typeof data.revision !== 'string' || !/^[a-f0-9]{64}$/.test(data.revision) ||
     typeof data.changedAt !== 'string' || !Number.isFinite(Date.parse(data.changedAt)) ||
     new Date(data.changedAt).toISOString() !== data.changedAt) throw Error('Invalid v1 manifest');
+  const history = data.previousRevisions;
+  if (history !== undefined && (!Array.isArray(history) || history.length > historyLimit
+    || history.some(revision => typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision) || revision === data.revision)
+    || new Set(history).size !== history.length)) throw Error('Invalid v1 manifest history');
   return data;
 }
 
@@ -33,20 +37,20 @@ function readBounded(path, max) {
 
 export async function publishCatalog({ dir, store, isCurrent, source, isAncestor }) {
   if (!isSha(source)) throw Error('Invalid source commit');
-  const bytes = readBounded(join(dir, pointer), 2048);
+  const bytes = readBounded(join(dir, pointer), manifestByteLimit);
   const next = manifest(bytes);
   const key = blobKey(next.revision);
   const body = readBounded(join(dir, key), maxBytes);
   if (hash(body) !== next.revision) throw Error('Catalog digest mismatch');
   if (!await isCurrent()) return 'Superseded by main';
-  const previous = await store.get(pointer, 2048);
+  const previous = await store.get(pointer, manifestByteLimit);
   let unchanged = false;
   if (previous) {
     const current = manifest(previous.bytes);
     if (!isSha(previous.source) || !await isAncestor(previous.source, source)) {
       throw Error('Published catalog source is not an ancestor; refusing promotion');
     }
-    unchanged = current.revision === next.revision && current.changedAt === next.changedAt;
+    unchanged = previous.bytes.equals(bytes);
     if (current.changedAt > next.changedAt) throw Error('Catalog last-change time would go backwards');
   }
   // Old immutable objects may exist after a failed promotion or a legitimate revert.
@@ -61,7 +65,7 @@ export async function publishCatalog({ dir, store, isCurrent, source, isAncestor
   await store.put(pointer, bytes, {
     ...(previous ? { etag: previous.etag } : { create: true }), source, cache: 'no-store',
   });
-  const result = await store.get(pointer, 2048);
+  const result = await store.get(pointer, manifestByteLimit);
   if (!result || !result.bytes.equals(bytes) || result.source !== source) throw Error('Manifest read-back mismatch');
   return `Published ${next.revision}`;
 }

@@ -10,6 +10,8 @@ export interface ModelCatalogManifest {
   schemaVersion: 1;
   revision: string;
   changedAt: string;
+  /** Up to 32 distinct preceding first-parent catalog digests, newest first. */
+  previousRevisions?: string[];
 }
 
 const agentTypes = [...AGENT_TYPES].sort();

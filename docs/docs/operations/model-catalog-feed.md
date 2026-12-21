@@ -32,7 +32,13 @@ The generator reads **commits**, not working-tree edits. It emits:
 
 - `v1/catalog-<sha256>.json`: version 1 catalog, ordered per provider. The
   revision is the SHA-256 digest of exactly these UTF-8 bytes.
-- `v1/manifest.json`: `schemaVersion`, `revision`, and `changedAt` (UTC).
+- `v1/manifest.json`: `schemaVersion`, `revision`, `changedAt` (UTC) and
+  `previousRevisions` (up to 32 distinct preceding catalog digests, newest to
+  oldest on first-parent main). No-op changes, duplicate digests and the
+  current digest are excluded. This order does not rely on commit timestamps.
+  An older installation outside this history, or a legacy manifest without
+  history, cannot prove a different feed is newer than its bundled models and
+  keeps its current catalog. No model selection or image changes on a check.
   The date is the first-parent main commit that introduced these exact catalog
   contents. Comments, CLI pins, redeploys and other unrelated changes don't
   advance it. The generator reconstructs the projection from the three local

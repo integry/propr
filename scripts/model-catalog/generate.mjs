@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 
-import { sources, validationSources } from './paths.mjs';
+import { historyLimit, manifestByteLimit, sources, validationSources } from './paths.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const git = (cwd, ...args) => execFileSync('git', args, {
@@ -51,10 +51,17 @@ export function generateCatalog(cwd, out) {
   if (!bytes) throw Error('No catalog defined at HEAD');
   const revision = sha256(bytes);
   let changed = commits[0];
+  const previousRevisions = [];
+  const seen = new Set([revision]);
   for (const commit of commits.slice(1)) {
     const earlier = projectedAt(cwd, commit);
-    if (earlier === null || sha256(earlier) !== revision) break;
-    changed = commit;
+    if (earlier === null) break;
+    const digest = sha256(earlier);
+    if (digest === revision && previousRevisions.length === 0) changed = commit;
+    if (seen.has(digest)) continue;
+    seen.add(digest);
+    previousRevisions.push(digest);
+    if (previousRevisions.length === historyLimit) break;
   }
   // An artificially shallow root cannot establish when that version was introduced.
   if (git(cwd, 'rev-parse', '--is-shallow-repository').trim() === 'true'
@@ -62,11 +69,13 @@ export function generateCatalog(cwd, out) {
     throw Error('Fetch full Git history to determine the last model change');
   }
   const changedAt = new Date(git(cwd, 'show', '-s', '--format=%cI', changed).trim()).toISOString();
-  const manifest = { schemaVersion: 1, revision, changedAt };
+  const manifest = { schemaVersion: 1, revision, changedAt, previousRevisions };
+  const manifestBytes = JSON.stringify(manifest) + '\n';
+  if (Buffer.byteLength(manifestBytes) > manifestByteLimit) throw Error('Oversized catalog manifest');
   const path = join(out, 'v1');
   mkdirSync(path, { recursive: true });
   writeFileSync(join(path, `catalog-${revision}.json`), bytes);
-  writeFileSync(join(path, 'manifest.json'), JSON.stringify(manifest) + '\n');
+  writeFileSync(join(path, 'manifest.json'), manifestBytes);
   return manifest;
 }
 

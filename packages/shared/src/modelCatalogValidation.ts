@@ -2,6 +2,8 @@ import { AGENT_TYPES, type AgentType } from './modelDefinitions.js';
 import type { CatalogModel, ModelCatalog, ModelCatalogManifest } from './modelCatalogFeed.js';
 
 export const CATALOG_BYTE_LIMIT = 1024 * 1024;
+export const CATALOG_MANIFEST_BYTE_LIMIT = 4096;
+export const CATALOG_HISTORY_LIMIT = 32;
 export const isCatalogRevision = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 const exact = (obj: Record<string, unknown>, keys: readonly string[]) => Object.keys(obj).every(k => keys.includes(k));
@@ -15,10 +17,15 @@ const providers: Record<AgentType, RegExp> = { claude: /^claude-[a-z0-9][a-z0-9.
 const irregularLabel = (type: AgentType, m: Record<string, unknown>) => type === 'codex'
     && m.id === 'gpt-5.3-codex-spark' && m.shortAlias === 'codex-spark' && m.githubLabel === 'llm-codex-spark';
 export function parseCatalogManifest(input: unknown): ModelCatalogManifest {
-    if (!plain(input) || !exact(input, ['schemaVersion','revision','changedAt']) || input.schemaVersion !== 1 || !isCatalogRevision(input.revision)
+    if (!plain(input) || !exact(input, ['schemaVersion','revision','changedAt','previousRevisions']) || input.schemaVersion !== 1 || !isCatalogRevision(input.revision)
         || typeof input.changedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(input.changedAt)
         || !Number.isFinite(Date.parse(input.changedAt))) invalid();
-    return { schemaVersion: 1, revision: input.revision, changedAt: input.changedAt };
+    const history = input.previousRevisions;
+    if (history !== undefined && (!Array.isArray(history) || history.length > CATALOG_HISTORY_LIMIT
+        || !Array.from(history).every(rev => isCatalogRevision(rev) && rev !== input.revision)
+        || new Set(history).size !== history.length)) invalid();
+    return { schemaVersion: 1, revision: input.revision, changedAt: input.changedAt,
+        ...(history === undefined ? {} : { previousRevisions: [...history] }) };
 }
 /** Release-independent validation of downloaded v1 data. The consumer must
  * reconcile selectors and compatibility routes against its installed runtime;

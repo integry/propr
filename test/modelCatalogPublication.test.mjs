@@ -7,7 +7,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
-import { buildRequired, sources, validationSources } from '../scripts/model-catalog/paths.mjs';
+import { buildRequired, manifestByteLimit, historyLimit, sources, validationSources } from '../scripts/model-catalog/paths.mjs';
 import { generateCatalog } from '../scripts/model-catalog/generate.mjs';
 import { publishCatalog, r2Store } from '../scripts/model-catalog/publish.mjs';
 
@@ -33,6 +33,7 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   commit(2, 'introduce v1');
   const generate = () => generateCatalog(repo, output);
   const initial = generate(); assert.equal(initial.changedAt, when(2));
+  assert.deepEqual(initial.previousRevisions, []);
   const read = ({revision}) => readFileSync(join(output,'v1',`catalog-${revision}.json`));
   const raw = read(initial);
   assert.equal(sha(raw), initial.revision);
@@ -54,10 +55,11 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   { id: 'claude-test-next', name:'Claude Test Next', shortName:'Test Next', shortAlias:'testnext', githubLabel:'llm-claude-testnext', contextWindow:'1M', maxTokens:1000000, openRouterId:'anthropic/claude-test-next', minAgentVersion:'1.2.3' },`));
   commit(5, 'add model');
   const next = generate(); assert.notEqual(next.revision, initial.revision); assert.equal(next.changedAt, when(5));
+  assert.deepEqual(next.previousRevisions, [initial.revision]);
   assert.equal(JSON.parse(read(next)).agents.claude[0].minAgentVersion, '1.2.3');
   assert.deepEqual(generate(), next);
   writeFileSync(file, src); commit(6, 'revert catalog');
-  assert.deepEqual(generate(), { ...initial, changedAt: when(6) });
+  assert.deepEqual(generate(), { ...initial, changedAt: when(6), previousRevisions: [next.revision] });
   const pointer = readFileSync(join(output,'v1','manifest.json'),'utf8');
   writeFileSync(file, src.replace("minAgentVersion: '0.169.0'", "minAgentVersion: 'not-semver'"));
   commit(7, 'invalid model metadata');
@@ -71,15 +73,19 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
     ['modelCatalogValidation',readFileSync(join(root,validationSources[0]),'utf8')]]) {
     writeFileSync(join(consumer,name+'.js'),stripTypeScriptTypes(text));
   }
+  // Keep the invalid negative-control revision out of the committed release
+  // lineage, and publish this successor in the *same second* as its parent.
+  git('reset','--hard','HEAD^');
   const oldAstra = src.split('\n').find(line => line.includes("id: 'gpt-6.3-astra'"));
   assert.ok(oldAstra);
   const successor = oldAstra.replaceAll('6.3','6.4').replace('0.177.0','0.201.0');
   const historic = oldAstra.replace("shortAlias: 'astra'", "shortAlias: 'gpt63-astra'").replace('llm-codex-astra','llm-codex-gpt63-astra');
   writeFileSync(file, src.replace(oldAstra, successor+'\n'+historic)
     .replace("export const DOT_MODEL_ID = 'dot-gpt-6.3-astra'","export const DOT_MODEL_ID = 'dot-gpt-6.4-astra'"));
-  commit(8, 'new release moves the canonical alias and changes worker metadata');
+  commit(6, 'same-second release moves the canonical alias and changes worker metadata');
   const upgraded = generate();
-  assert.equal(upgraded.changedAt,when(8));
+  assert.equal(upgraded.changedAt,when(6));
+  assert.deepEqual(upgraded.previousRevisions, [initial.revision, next.revision]);
   assert.notEqual(upgraded.revision,initial.revision);
   const actual = read(upgraded);
   const parser = pathToFileURL(join(consumer,'modelCatalogValidation.js')).href;
@@ -91,6 +97,31 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   assert.equal(accepted.agents.codex.find(row=>row.shortAlias==='astra').id,'gpt-6.4-astra');
   assert.equal(accepted.agents.codex.find(row=>row.id==='gpt-6.3-astra').shortAlias,'gpt63-astra');
   assert.equal(accepted.agents.dot[0].id,'dot-gpt-6.4-astra');
+});
+
+test('first-parent revision proof is bounded and retains newest unique digests', t => {
+  const repo = temp(t), output = temp(t);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+  git('init','-b','main');
+  for (const file of [...sources,...validationSources]) { mkdirSync(dirname(join(repo,file)),{ recursive: true }); cpSync(join(root,file),join(repo,file)); }
+  const def = join(repo,sources[2]);
+  const original = readFileSync(def,'utf8');
+  const commit = i => {
+    writeFileSync(def, original.replace("name: 'GPT-6.3 Astra'", `name: 'GPT-6.3 Astra ${i}'`));
+    git('add','.');
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','-m',`revision ${i}`);
+  };
+  const manifest = () => generateCatalog(repo,output);
+  commit(0); const oldest = manifest().revision;
+  commit(1); const cutoff = manifest().revision;
+  commit(2); const boundary = manifest().revision;
+  for(let i=3;i<=historyLimit+1;i++) commit(i);
+  commit(historyLimit+2); const end = manifest();
+  assert.equal(end.previousRevisions.length, historyLimit);
+  assert.equal(new Set(end.previousRevisions).size, historyLimit);
+  assert.equal(end.previousRevisions.at(-1), boundary);
+  for(const disallowed of [oldest,cutoff,end.revision]) assert.ok(!end.previousRevisions.includes(disallowed));
+  assert.ok(readFileSync(join(output,ptr)).length < manifestByteLimit);
 });
 
 test('full main diff catches relevant files after 300 sorted entries; unrelated, bootstrap and force handling', t => {
@@ -116,9 +147,9 @@ test('full main diff catches relevant files after 300 sorted entries; unrelated,
 function fixture(t) {
   const dir = temp(t), objects = new Map(), writes = [];
   mkdirSync(join(dir,'v1'));
-  const artifact = (body, day) => {
+  const artifact = (body, day, previousRevisions) => {
     const revision = sha(body);
-    const m = { schemaVersion: 1, revision, changedAt: when(day) };
+    const m = { schemaVersion: 1, revision, changedAt: when(day), previousRevisions };
     writeFileSync(join(dir,ptr), JSON.stringify(m)+'\n');
     writeFileSync(join(dir,'v1',`catalog-${revision}.json`),body);
     return { key:`v1/catalog-${revision}.json`, ...m };
@@ -148,6 +179,20 @@ test('blob before pointer, correct cache policies, immutable history, no-op repe
   assert.deepEqual(f.writes,[a.key,ptr,b.key,ptr]); assert.equal(f.objects.get(a.key).bytes.toString(),'catalog A');
   f.artifact('catalog A',1);
   await assert.rejects(f.publish(),/not an ancestor/); assert.equal(JSON.parse(f.objects.get(ptr).bytes).revision,b.revision);
+});
+
+test('old manifest can be upgraded with bounded ancestry without rewriting its immutable blob', async t => {
+  const f = fixture(t), a = f.artifact('catalog A',1);
+  await f.publish(); assert.deepEqual(f.writes,[a.key,ptr]);
+  f.artifact('catalog A',1,[sha('earlier')]);
+  await f.publish({source:B}); assert.deepEqual(f.writes,[a.key,ptr,ptr]);
+  assert.equal(await f.publish({source:B}),'Catalog already current');
+  assert.deepEqual(JSON.parse(f.objects.get(ptr).bytes).previousRevisions,[sha('earlier')]);
+  for(const invalid of [[a.revision], [sha('dupe'),sha('dupe')], ['not-a-sha'], Array.from({length:historyLimit+1},(_,i)=>sha(String(i)))]) {
+    f.artifact('catalog A',1,invalid);
+    await assert.rejects(f.publish({source:B}),/Invalid v1 manifest history/);
+  }
+  assert.deepEqual(f.writes,[a.key,ptr,ptr]);
 });
 
 test('tampering, supersession, damaged blobs and racing manifest writes never promote an older candidate', async t => {
