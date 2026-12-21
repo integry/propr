@@ -6,7 +6,7 @@ import InstanceSpritesSection from './InstanceSpritesSection';
 import * as api from '../../api/instanceSpritesApi';
 import { agentRuntimeSections } from './settingsDataSections';
 
-vi.mock('../../api/instanceSpritesApi', () => ({ getInstanceSprites: vi.fn(), removeInstanceSprites: vi.fn(), updateSpriteVersion: vi.fn(), updateSpriteCapacity: vi.fn() }));
+vi.mock('../../api/instanceSpritesApi', () => ({ getInstanceSprites: vi.fn(), saveSpriteToken: vi.fn(), removeInstanceSprites: vi.fn(), updateSpriteVersion: vi.fn(), updateSpriteCapacity: vi.fn() }));
 
 const PREFIX = 'propr-a21b1d274add47ba-';
 const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_runtime'] } as CurrentUser;
@@ -26,6 +26,20 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('agent runtime Sprites cleanup', () => {
+  it('saves a replacement from the settings form, clears the input, and reports the verified organization and slots', async () => {
+    vi.mocked(api.getInstanceSprites).mockResolvedValue({ ...listed, tokenSource: 'settings' });
+    vi.mocked(api.saveSpriteToken).mockResolvedValue({ source: 'settings', organization: 'test-org', free: 2 });
+    render(view());
+    const field = await screen.findByLabelText('Sprites access token');
+    fireEvent.change(field, { target: { value: 'synthetic-only' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Replace token' }));
+    expect(await screen.findByText(/test-org · 2 free Sprite slots/)).toBeInTheDocument();
+    expect(api.saveSpriteToken).toHaveBeenCalledWith('synthetic-only');
+    expect(field).toHaveValue('');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear saved token' }));
+    await waitFor(() => expect(api.saveSpriteToken).toHaveBeenCalledWith(null));
+  });
+
   it('is listed under Maintenance for administrators who manage the runtime only', () => {
     expect(agentRuntimeSections(admin).map(section => [section.id, section.category])).toEqual([['agent-runtime', 'maintenance']]);
     expect(agentRuntimeSections({ ...admin, role: 'member' })).toEqual([]);
@@ -38,13 +52,13 @@ describe('agent runtime Sprites cleanup', () => {
     expect(api.getInstanceSprites).not.toHaveBeenCalled();
   });
 
-  it('gives admins the runtime token remediation without offering a fake in-app connection', async () => {
+  it('offers admin token entry and keeps the optional environment setup guidance', async () => {
     vi.mocked(api.getInstanceSprites).mockResolvedValue({ configured: false, prefix: null, count: 0, busy: 0, sprites: [] });
     render(view());
     expect(await screen.findByText(/Fly can list a new secret before the app container receives it/)).toHaveTextContent('propr deploy fly');
     expect(screen.getByText(/On other hosts/)).toHaveTextContent('app and worker environment');
     expect(screen.getByRole('link', { name: 'Fly runtime token setup' })).toHaveAttribute('href', expect.stringContaining('#add-secrets-after-deployment'));
-    expect(screen.queryByRole('button', { name: /connect/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Connect token' })).toBeDisabled();
   });
 
   it('lists the instance Sprites and confirms with the count before removing them', async () => {

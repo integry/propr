@@ -1406,8 +1406,9 @@ export interface InstanceRepositoryInventory {
 
 /** The Sprites this instance created, from the Sprites organization of its token. */
 export interface InstanceSprites {
-  /** A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance. */
+  /** A Sprites token is configured in Settings or in the environment. */
   configured: boolean;
+  tokenSource?: "settings" | "environment" | "none";
   /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
   prefix: string | null;
   count: number;
@@ -3160,6 +3161,17 @@ export interface SpriteCapacity {
 /** New maximum number of task Sprites. */
 export interface SpriteCapacityRequest {
   poolSize: number;
+}
+
+export interface SpriteTokenRequest {
+  /** A Sprites token, or null to clear the saved token. */
+  token: string | null;
+}
+
+export interface SpriteTokenStatus {
+  source: "settings" | "environment" | "none";
+  organization?: string;
+  free?: number;
 }
 
 /** Protocol for new Sprite tasks and logins. Defaults to Sprites 1. */

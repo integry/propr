@@ -585,7 +585,7 @@ export function setupRoutes(): void {
     fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, devChannel }),
     runningWork: () => readUpdateRunningWork(redisClient),
   });
-  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
+  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient, credentials: async () => (await import('@propr/core')).instanceSpriteCredentials() });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
   });

@@ -17,6 +17,7 @@ import {
   REMOTE_LOGIN_HOME,
   SPRITES_AGENT_RUNTIME,
   SpritesRuntime,
+  instanceSpriteCredentials,
   type AgentConfig,
   type RemoteLoginProcess,
   type RemoteLoginRequest,
@@ -111,13 +112,13 @@ type RemoteLoginRuntime = SpritesRuntime | FlyMachinesRuntime;
 
 export interface RemoteLoginResolverOptions {
   /** Builds a runner's login runtime from the runner's own environment (tests substitute fakes). */
-  createRuntime?: (kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME, environment: NodeJS.ProcessEnv) => RemoteLoginRuntime;
+  createRuntime?: (kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME, environment: NodeJS.ProcessEnv, credentials?: typeof instanceSpriteCredentials) => RemoteLoginRuntime;
   /** The login on one of the agent's runners, when it lists one that can run it. */
   runnerLogin?: (agent: AgentConfig, environment: NodeJS.ProcessEnv) => RemoteLoginBackend | undefined;
 }
 
-const createRemoteLoginRuntime = (kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME, environment: NodeJS.ProcessEnv): RemoteLoginRuntime =>
-  kind === SPRITES_AGENT_RUNTIME ? new SpritesRuntime(undefined, environment) : new FlyMachinesRuntime(undefined, environment);
+const createRemoteLoginRuntime = (kind: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME, environment: NodeJS.ProcessEnv, credentials?: typeof instanceSpriteCredentials): RemoteLoginRuntime =>
+  kind === SPRITES_AGENT_RUNTIME ? new SpritesRuntime(undefined, environment, undefined, { credentials }) : new FlyMachinesRuntime(undefined, environment);
 
 const closeRemoteLoginRuntime = (runtime: RemoteLoginRuntime): Promise<void> =>
   Promise.resolve((runtime as { close?: () => Promise<void> }).close?.()).catch(() => undefined);
@@ -145,7 +146,7 @@ export function createDefaultRemoteLoginResolver(
     const cached = runtimes.get(runner.id);
     if (cached?.definitionKey === runner.definitionKey) return cached.runtime;
     if (cached) superseded.push(cached.runtime);
-    const runtime = createRuntime(kind, runner.environment);
+    const runtime = createRuntime(kind, runner.environment, runner.id === SPRITES_AGENT_RUNTIME ? instanceSpriteCredentials : undefined);
     runtimes.set(runner.id, { definitionKey: runner.definitionKey, runtime });
     return runtime;
   };

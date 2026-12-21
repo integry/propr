@@ -9,6 +9,7 @@ import { assertAgentRuntimeSupports, assertMcpGrantSupported, restrictedNetworkR
 export { assertAgentRuntimeSupports, assertMcpGrantSupported, restrictedNetworkRefusal, runtimeSupportsMcpReachableUrl, withAgentRunNetworkRequirement };
 import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from './dockerRuntime.js';
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
+import { instanceSpriteCredentials } from './sprites/spriteCredentials.js';
 import { SpritesRuntime } from './spritesRuntime.js';
 import { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerRuntimeFor } from './remoteRunnerRuntime.js';
 import { PLUGIN_PROVIDER_AGENT_RUNTIME, providerRunnerRefusal, providerRunnerRuntimeFor } from '../../runners/providers/runnerProviders.js';
@@ -45,7 +46,8 @@ const registrations = new Map<string, { factory: AgentRuntimeFactory; capabiliti
     [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner), remoteRuntimePackageSource(runner.id, FLY_MACHINES_AGENT_RUNTIME),
         { runner: { id: runner.id, operatorLimit: () => currentOperatorLimit(runner) } }), capabilities: FlyMachinesRuntime.capabilities }],
     [SPRITES_AGENT_RUNTIME, { factory: runner => new SpritesRuntime(undefined, agentRunnerEnvironment(runner), undefined,
-        Object.assign(remoteRuntimePackageSource(runner.id, SPRITES_AGENT_RUNTIME), { detectBase: detectSpritePackageBase })), capabilities: SpritesRuntime.capabilities }],
+        { loadPackages: Object.assign(remoteRuntimePackageSource(runner.id, SPRITES_AGENT_RUNTIME), { detectBase: detectSpritePackageBase }),
+            credentials: runner.id === SPRITES_AGENT_RUNTIME ? instanceSpriteCredentials : undefined }), capabilities: SpritesRuntime.capabilities }],
     // An enrolled `propr runner`: the definition's id names it, unless its settings name another.
     [REMOTE_AGENT_RUNTIME, { factory: runner => remoteRunnerRuntimeFor(runner, agentRunnerEnvironment(runner)), capabilities: RemoteRunnerRuntime.capabilities }],
     // A provider-backed runner: the parent of the runners its plugin's machines enrol (see `runners/providers`).

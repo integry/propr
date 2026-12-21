@@ -3,6 +3,7 @@ import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 /** `GET /api/admin/sprites`: the Sprites this instance created (`propr-<marker>-*`). */
 export interface InstanceSprites {
   configured: boolean;
+  tokenSource?: 'settings' | 'environment' | 'none';
   prefix: string | null;
   count: number;
   busy: number;
@@ -70,6 +71,14 @@ export async function updateSpriteVersion(version: 1 | 2): Promise<{ version: 1 
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ version }),
+  });
+  await handle(response);
+  return response.json();
+}
+
+export async function saveSpriteToken(token: string | null): Promise<{ source: 'settings' | 'environment' | 'none'; organization?: string; free?: number }> {
+  const response = await apiFetch(`${API_BASE_URL}/api/admin/sprites/token`, {
+    method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
   });
   await handle(response);
   return response.json();

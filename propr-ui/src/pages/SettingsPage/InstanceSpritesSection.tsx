@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import SpriteTokenForm from './SpriteTokenForm';
 import { Loader2 } from 'lucide-react';
 import { FLY_SETUP_DOCS } from '@propr/shared';
 import { getInstanceSprites, removeInstanceSprites, updateSpriteVersion, updateSpriteCapacity, type InstanceSprites, type SpriteCapacity } from '../../api/instanceSpritesApi';
@@ -35,7 +36,7 @@ function SpritesDetails({ sprites }: { sprites: InstanceSprites }) {
     return (
       <div className="space-y-2 text-slate-600">
         <p>No Sprites token is set on this instance, so there are no Sprites to list.</p>
-        <p>On Fly, set <code>SPRITES_TOKEN</code> as an app secret, then rerun <code>propr deploy fly</code> with the original options. Fly can list a new secret before the app container receives it. An image-only update or a restart is not enough.</p>
+        <p>To use an environment token on Fly, set <code>SPRITES_TOKEN</code> as an app secret, then rerun <code>propr deploy fly</code> with the original options. Fly can list a new secret before the app container receives it. An image-only update or a restart is not enough.</p>
         <p>On other hosts, set <code>SPRITES_TOKEN</code> in the ProPR app and worker environment, then restart those processes. You can also use <code>PROPR_SPRITES_TOKEN</code>.</p>
         <p><a className="font-medium text-teal-700 underline" href={FLY_SETUP_DOCS + '#add-secrets-after-deployment'}>Fly runtime token setup</a></p>
         <p>If an earlier token created Sprites, delete those named <code>propr-&lt;marker&gt;-*</code> in the Sprites dashboard.</p>
@@ -219,6 +220,7 @@ function InstanceSpritesControls() {
       status={<SettingsStatus tone={state.tone} role="status">{state.label}</SettingsStatus>}
     >
       <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="instance-sprites">
+        <SpriteTokenForm source={sprites?.tokenSource} reload={() => load(false)} />
         {versionUnavailable
           ? <p role="alert" className="text-red-700">Could not read the Sprites version. Refresh to try again.</p>
           : version && <SpriteVersionForm key={`version-${version}`} version={version} disabled={busy} saving={savingVersion} onSave={saveVersion} />}
