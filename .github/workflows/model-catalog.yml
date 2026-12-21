@@ -17,19 +17,6 @@ on:
       - '.github/workflows/model-catalog.yml'
   push:
     branches: [main]
-    paths:
-      - 'packages/shared/src/modelDefinitions.ts'
-      - 'packages/shared/src/modelCatalogLifecycle.ts'
-      - 'packages/shared/src/modelCatalogFeed.ts'
-      - 'packages/shared/src/modelCatalogValidation.ts'
-      - 'packages/shared/src/antigravityCompatibility.ts'
-      - 'packages/shared/src/openCodeCompatibility.ts'
-      - 'packages/shared/src/piCompatibility.ts'
-      - 'packages/shared/src/claudeCompatibility.ts'
-      - 'packages/shared/src/piModelDiscovery.ts'
-      - 'packages/shared/src/reasoningLevels.ts'
-      - 'scripts/model-catalog/**'
-      - '.github/workflows/model-catalog.yml'
   workflow_dispatch:
 
 permissions:
@@ -37,6 +24,8 @@ permissions:
 
 jobs:
   build:
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -44,14 +33,24 @@ jobs:
         with:
           fetch-depth: 0 # last substantive change, not the build timestamp
           persist-credentials: false
+      - name: Check complete main diff for catalog inputs
+        id: scope
+        env:
+          CATALOG_BEFORE: ${{ github.event.before }}
+        run: |
+          required="$(node scripts/model-catalog/paths.mjs)"
+          echo "required=$required" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.scope.outputs.required == 'true'
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - run: node --test test/modelCatalogPublication.test.mjs
-      - run: node scripts/model-catalog/generate.mjs "$RUNNER_TEMP/model-feed"
+      - if: steps.scope.outputs.required == 'true'
+        run: node --test test/modelCatalogPublication.test.mjs
+      - if: steps.scope.outputs.required == 'true'
+        run: node scripts/model-catalog/generate.mjs "$RUNNER_TEMP/model-feed"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: steps.scope.outputs.required == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           name: model-feed
           path: ${{ runner.temp }}/model-feed/
@@ -61,6 +60,7 @@ jobs:
   publish:
     needs: build
     if: >-
+      needs.build.outputs.required == 'true' &&
       github.repository == 'integry/propr' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       vars.MODEL_CATALOG_PUBLISH_ENABLED == 'true'

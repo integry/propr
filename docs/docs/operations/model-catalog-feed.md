@@ -60,7 +60,9 @@ change DNS, use a paid service or release any part of ProPR. To opt in:
    and compare the raw file's SHA-256 to the manifest revision before advertising
    the feed. Keep the bucket empty before first publication (no manual manifests).
 
-Production publication is a separate job on a fresh runner. It checks the
+Main uses git's full changed-file set, so a catalog edit in a large merge is
+not lost to GitHub's native changed-file limit. Unrelated commits skip both
+build and publication. Production publication is a separate job on a fresh runner. It checks the
 trusted current main source again immediately before promotion. It writes the
 immutable blob first, then uses a conditional write on the manifest so concurrent
 or stale jobs cannot overwrite newer data. [R2 conditional

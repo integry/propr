@@ -8,13 +8,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripTypeScriptTypes } from 'node:module';
 
-export const sources = ['modelCatalogFeed', 'modelCatalogLifecycle', 'modelDefinitions']
-  .map(name => `packages/shared/src/${name}.ts`);
-// The credential-free build and application run the same v1 parser. These
-// inputs do not change bytes, so they are not part of the last-change clock.
-export const validationSources = ['modelCatalogValidation', 'antigravityCompatibility', 'openCodeCompatibility',
-  'piCompatibility', 'claudeCompatibility', 'piModelDiscovery', 'reasoningLevels']
-  .map(name => `packages/shared/src/${name}.ts`);
+import { sources, validationSources } from './paths.mjs';
+
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const git = (cwd, ...args) => execFileSync('git', args, {
   cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,

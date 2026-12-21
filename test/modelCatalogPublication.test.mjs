@@ -6,7 +6,8 @@ import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, ap
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { generateCatalog, sources, validationSources } from '../scripts/model-catalog/generate.mjs';
+import { buildRequired, sources, validationSources } from '../scripts/model-catalog/paths.mjs';
+import { generateCatalog } from '../scripts/model-catalog/generate.mjs';
 import { publishCatalog, r2Store } from '../scripts/model-catalog/publish.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -61,6 +62,26 @@ test('end-to-end generation from committed models; deterministic bytes, minimums
   commit(7, 'invalid model metadata');
   assert.throws(generate, /invalid model catalog/);
   assert.equal(readFileSync(join(output,'v1','manifest.json'),'utf8'), pointer);
+});
+
+test('full main diff catches relevant files after 300 sorted entries; unrelated, bootstrap and force handling', t => {
+  const cwd = temp(t);
+  const git = (...args) => execFileSync('git', args, { cwd, encoding:'utf8', stdio:'pipe' }).trim();
+  git('init','-b','main');
+  const commit = () => {
+    git('add','.');
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','-m','batch');
+    return git('rev-parse','HEAD');
+  };
+  writeFileSync(join(cwd,'seed'),'A'); const first=commit();
+  writeFileSync(join(cwd,'elsewhere'),'B'); const second=commit();
+  const required=(before,head,event='push')=>buildRequired({cwd,before,head,event});
+  assert.equal(required(first,second),false);
+  for(let i=0;i<350;i++) writeFileSync(join(cwd,'aaa-'+i),'x');
+  const def=join(cwd,sources[2]); mkdirSync(dirname(def),{recursive:true}); writeFileSync(def,'v1');
+  const third=commit(); assert.equal(required(second,third),true);
+  assert.equal(required('0'.repeat(40),third),true); assert.equal(required(A,third),true);
+  assert.equal(required(undefined,third,'workflow_dispatch'),true);
 });
 
 function fixture(t) {
@@ -148,7 +169,9 @@ test('S3 adapter uses fixed bucket/host and conditional writes, distinguishes mi
 test('workflow checks every model source, no production authority in build, opt-in protected main only', () => {
   const yaml = readFileSync(join(root,'.github/workflows/model-catalog.yml'),'utf8');
   const [build,publish] = yaml.split('\n  publish:\n');
-  for(const path of [...sources,...validationSources]) assert.equal(build.split(path).length,3);
+  for(const path of [...sources,...validationSources]) assert.equal(build.split(path).length,2);
+  assert.doesNotMatch(build.slice(build.indexOf('  push:'),build.indexOf('  workflow_dispatch:')), /paths:/);
+  assert.match(publish,/needs.build.outputs.required == 'true'/);
   assert.match(build,/contents: read/); assert.doesNotMatch(build,/secrets\.|contents: write|pull_request_target/);
   assert.match(publish,/needs: build/); assert.match(publish,/environment: model-catalog-production/);
   assert.match(publish,/github\.repository == 'integry\/propr'/); assert.match(publish,/github\.ref == 'refs\/heads\/main'/);
