@@ -1575,6 +1575,7 @@ export interface ModelCatalogStatus {
     source: "bundled" | "downloaded";
     revision: string;
     changedAt: string | null;
+    reconciledWithBundled?: boolean;
     agents: {
       [key: string]: Array<{
         id: string;

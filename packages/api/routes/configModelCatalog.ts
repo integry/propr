@@ -11,7 +11,7 @@ async function fetchBytes(path: string, max: number, transport: typeof fetch): P
   const reader = response.body.getReader(), chunks: Uint8Array[] = [];
   let length = 0;
   try {
-    for (;;) {
+    for (; ;) {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.length;
@@ -35,8 +35,10 @@ export function createModelCatalogRoutes({
   }
   function status(installed: InstalledModelCatalog, manifest: ModelCatalogManifest | null) {
     const newer = manifest && manifest.revision !== installed.revision && (!installed.changedAt || Date.parse(manifest.changedAt) >= Date.parse(installed.changedAt));
-    return { installed: manifest && !installed.changedAt && manifest.revision === installed.revision ? { ...installed, changedAt: manifest.changedAt } : installed, available: newer ? { revision: manifest.revision, changedAt: manifest.changedAt } : null,
-      check: !manifest ? 'unavailable' : newer ? 'available' : 'current' };
+    return {
+      installed: manifest && !installed.changedAt && manifest.revision === installed.revision ? { ...installed, changedAt: manifest.changedAt } : installed, available: newer ? { revision: manifest.revision, changedAt: manifest.changedAt } : null,
+      check: !manifest ? 'unavailable' : newer ? 'available' : 'current'
+    };
   }
   return {
     getModelCatalog: async (_req: Request, res: Response): Promise<void> => {

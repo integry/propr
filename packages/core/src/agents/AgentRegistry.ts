@@ -114,7 +114,7 @@ export class AgentRegistry {
     }
 
     private async refreshRegistry(prepareImages: boolean): Promise<void> {
-        await refreshInstalledCatalog();
+        await refreshInstalledCatalog(true);
         logger.info('Refreshing agent registry...');
 
         try {

@@ -15,6 +15,10 @@ The canonical catalog lives in `packages/shared/src/modelDefinitions.ts`. The ta
 
 Open **Coding agents** to see whether a newer model catalog is available and when it last changed. This check reads only a small manifest from the official `models.propr.dev` feed. An administrator with permission to manage agents can apply the advertised revision, then edit an agent and select its new models. Applying does not switch accounts, select a default, grant provider access, update a CLI, or rebuild the image. Without network access, ProPR keeps the last installed list (or the list shipped with ProPR).
 
+When ProPR itself is upgraded, it keeps compatible models added by the applied feed and incorporates new bundled models and corrections. New shipped identities or retirements take precedence over an old feed. A feed that reuses a nickname (for example, `astra`) does not silently reroute a current account: the new model remains selectable by its exact ID and an unambiguous label. The displayed revision and last-change date identify the published feed that was applied; a note indicates when the effective list includes local compatibility adjustments.
+
+Version 1 updates model metadata only for the existing agent types. Adding or removing an agent type changes the feed schema. New executables, CLI capabilities and credential flows still require a ProPR update.
+
 A model may list a minimum CLI version. If your active local image is older, select a newer CLI in the existing agent settings and let its Docker image finish rebuilding before selecting the model. A saved version preference is not evidence that the image has changed. If the running version is unknown, or the agent uses a remote runner, verify the CLI there. The catalog does not replace signed-in model discovery or change Dot’s external-worker contract.
 
 ## What Routing Solves

@@ -1,4 +1,5 @@
-import { ALL_MODELS, DOT_MODEL_ID, MODEL_INFO_MAP, buildAgentModelLlmLabel } from '@propr/shared';
+import { catalogModelList } from './modelCatalogView.js';
+import { DOT_MODEL_ID, MODEL_INFO_MAP, buildAgentModelLlmLabel } from '@propr/shared';
 import type { AgentConfig } from '../agents/types.js';
 import type { LlmLabelResolution } from './modelAliases.js';
 
@@ -85,7 +86,7 @@ export async function resolveDotLabel(label: string, registry: DotLabelRegistry)
     if (lower === DOT_MODEL_ID || githubLabel === modelInfo.githubLabel) return canonical();
     // Preserve the usual meaning of other agents' exact model IDs and
     // catalog labels, even if a Dot account was given a conflicting alias.
-    if (ALL_MODELS.some(model => model.id.toLowerCase() === lower || model.githubLabel.toLowerCase() === githubLabel)) return undefined;
+    if (catalogModelList().some(model => model.id.toLowerCase() === lower || model.githubLabel.toLowerCase() === githubLabel)) return undefined;
 
     const exact = configs.filter(config => config.alias.toLowerCase() === (pin ? pin[1] : lower));
     if (exact.length > 1 && exact.some(config => config.type === 'dot')) return null;

@@ -8,7 +8,7 @@ const model = z.object({
   minAgentVersion: z.string().optional(), cliEffort: z.boolean().optional(),
 }).strict();
 const state = component('ModelCatalogStatus', z.object({
-  installed: z.object({ source: z.enum(['bundled','downloaded']), revision, changedAt: z.string().nullable(), agents: z.record(z.string(), z.array(model)) }),
+  installed: z.object({ source: z.enum(['bundled','downloaded']), revision, changedAt: z.string().nullable(), reconciledWithBundled: z.boolean().optional(), agents: z.record(z.string(), z.array(model)) }),
   available: z.object({ revision, changedAt: z.string() }).nullable(),
   check: z.enum(['current','available','unavailable']),
 }).strict(), 'Catalog available to coding-agent model selectors. No account selections are changed.');

@@ -18303,6 +18303,8 @@ components:
               type:
                 - string
                 - "null"
+            reconciledWithBundled:
+              type: boolean
             agents:
               type: object
               propertyNames:
