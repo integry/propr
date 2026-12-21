@@ -25,8 +25,8 @@ function DotCardHealth({ agent, health, onLogin, onRecheck, readOnly }: CardHeal
       <div className="mt-2 min-w-0 space-y-1">
         <DotSetupGuide health={health} readOnly={readOnly} />
         {!readOnly && <DotPendingWork health={health} />}
-        {!readOnly && <DotWakeEmail />}
         <DotStatusRefresh checking={health?.status === 'checking'} onRefresh={onRecheck} readOnly={readOnly} includesPendingWork={!readOnly} />
+        {!readOnly && <DotWakeEmail />}
       </div>
       {health?.status === 'error' && health.errorCode !== 'runtime_unavailable' &&
         <AgentHealthFeedback agent={agent} health={health} onLogin={onLogin} readOnly={readOnly} />}
