@@ -23,7 +23,17 @@ export function selectedPreviewTypes(settings: VisualPreviewSettings, requested?
 
 type Octokit = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
 interface Checked { sha: string; settings: VisualPreviewSettings; request: CaptureRequest }
-type Intent = Checked | { sha: string; unavailable: string };
+type PRBlock = 'closed' | 'head_changed';
+type BlockedIntent = { sha: string; prBlock: PRBlock };
+type Intent = Checked | { sha: string; unavailable: string } | BlockedIntent;
+const PR_BLOCK_NOTICE: Record<PRBlock, string> = {
+    closed: 'The pull request closed before the preview was published. No media was published. Reopen it and request a new preview if needed.',
+    head_changed: 'The pull request head changed before the preview was published. No media was published. Post a new `/preview` request for the current head.',
+};
+
+function isBlockedIntent(intent: Intent): intent is BlockedIntent {
+    return 'prBlock' in intent;
+}
 
 export function checkPreviewPolicy(sha: string, settings: VisualPreviewSettings, meta: {mediaType?: MediaType; instructions: string}): Intent {
     try {
@@ -42,25 +52,31 @@ function sourceOf(data: CommentJobData) {
     return { source, expected: data.commandMeta };
 }
 
-async function checkIntent(api: Octokit, data: CommentJobData): Promise<Intent | undefined> {
+const intentReaders = { loadMonitoredReposStrict, githubWritePermission };
+
+export async function checkPreviewIntent(api: Octokit, data: CommentJobData, readers = intentReaders): Promise<Intent | undefined> {
     const { repoOwner: owner, repoName: repo, pullRequestNumber: pull_number, commandCommentId } = data;
     const origin = sourceOf(data);
     const sha = data.previewHeadSha;
     if (!origin || !sha || !/^[0-9a-f]{40}$/.test(sha) || !commandCommentId) return;
-    const enabled = await loadMonitoredReposStrict();
+    const enabled = await readers.loadMonitoredReposStrict();
     const repository = owner + '/' + repo;
     const pull = (await api.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number })).data;
-    if (pull.state !== 'open' || pull.head.sha !== sha || pull.head.repo?.id !== pull.base.repo.id ||
-        pull.base.repo.full_name.toLowerCase() !== repository.toLowerCase() ||
+    if (pull.head.repo?.id !== pull.base.repo.id || pull.base.repo.full_name.toLowerCase() !== repository.toLowerCase() ||
         !enabled.some(r => r.enabled && r.name.toLowerCase() === repository.toLowerCase() && (!r.baseBranch || r.baseBranch === pull.base.ref))) return;
-    const meta = await currentCommand(api, { owner, repo, repository }, origin, { created: data.commandCommentCreatedAt, updated: data.commandCommentUpdatedAt, pullUrl: pull.url, issueUrl: pull.issue_url });
+    const meta = await currentCommand(api, { owner, repo, repository, canWrite: readers.githubWritePermission }, origin,
+        { created: data.commandCommentCreatedAt, updated: data.commandCommentUpdatedAt, pullUrl: pull.url, issueUrl: pull.issue_url });
+    // Only the original, still authorized request may receive a PR-state notice.
     if (!meta) return;
+    if (pull.state === 'closed') return { sha, prBlock: 'closed' };
+    if (pull.state !== 'open') return;
+    if (pull.head.sha !== sha) return { sha, prBlock: 'head_changed' };
     const settings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(repository),
         await prepareRepositoryWorkflow({ octokit: api, repoOwner: owner, repoName: repo, baseBranch: pull.base.sha }));
     return checkPreviewPolicy(sha, settings, meta);
 }
 
-async function currentCommand(api: Octokit, {owner, repo, repository}: {owner: string; repo: string; repository: string},
+async function currentCommand(api: Octokit, {owner, repo, repository, canWrite}: {owner: string; repo: string; repository: string; canWrite: typeof githubWritePermission},
     { source, expected }: NonNullable<ReturnType<typeof sourceOf>>, { created, updated, pullUrl, issueUrl }: { created?: string; updated?: string; pullUrl: string; issueUrl: string }) {
     const params = { owner, repo, comment_id: source.id };
     const comment = await readPreviewComment(async () => source.type === 'review'
@@ -71,7 +87,7 @@ async function currentCommand(api: Octokit, {owner, repo, repository}: {owner: s
     if (target !== ('pull_request_url' in comment ? pullUrl : issueUrl) ||
         !matchesPreviewRevision(comment, created, updated) || comment.user?.type !== 'User' ||
         comment.user.login.toLowerCase() !== source.author.toLowerCase() || comment.body !== (source.agentAdmissionParentProof ?? source.body) ||
-        !await githubWritePermission(repository, comment.user.login)) return;
+        !await canWrite(repository, comment.user.login)) return;
     const parsed = parseSlashCommand(comment.body);
     const meta = parsed && buildCommandMeta(parsed);
     if (!meta || meta.mode !== 'preview' || meta.error || meta.mediaType !== expected.mediaType || meta.instructions !== expected.instructions) return;
@@ -112,16 +128,33 @@ export async function headArchive(api: Pick<Octokit, 'request'>, owner: string, 
 }
 
 class PreviewPublicationWithdrawn extends Error {}
+class PreviewPullChanged extends Error {
+    constructor(readonly block: PRBlock) { super(); }
+}
+
+const previewCancelled = (): JobResult => ({ status: 'cancelled', reason: 'preview_request_changed' });
+
+async function notifyPRBlock(deps: StandalonePreviewDeps, block: PRBlock, id?: number): Promise<JobResult> {
+    // Revalidate the source and permission immediately before writing status.
+    // A real withdrawal supersedes the earlier PR-state change.
+    const latest = await deps.check();
+    if (latest) {
+        const reason = PR_BLOCK_NOTICE[isBlockedIntent(latest) ? latest.prBlock : block];
+        if (id === undefined) await deps.open(reason);
+        else await deps.failure(id, reason);
+    }
+    return previewCancelled();
+}
 
 function samePreviewRequest(previous: Checked, next?: Intent): next is Checked {
-    return Boolean(next && !('unavailable' in next) && next.sha === previous.sha
+    return Boolean(next && 'request' in next && next.sha === previous.sha
         && JSON.stringify(next.request) === JSON.stringify(previous.request)
         && next.settings.connectInlinePreview === previous.settings.connectInlinePreview);
 }
 
 export interface StandalonePreviewDeps {
     check(): Promise<Intent | undefined>;
-    open(): Promise<number>;
+    open(initialStatus?: string): Promise<number>;
     archive(sha: string): Promise<Buffer>;
     capture(image: string, archive: Buffer, request: CaptureRequest): Promise<Map<MediaType, Buffer>>;
     image(): string;
@@ -133,7 +166,8 @@ export interface StandalonePreviewDeps {
  * publisher to validate it and upload it under this repository's policy. */
 export async function executeStandalonePreview(deps: StandalonePreviewDeps): Promise<JobResult> {
     const checked = await deps.check();
-    if (!checked) return { status: 'cancelled', reason: 'preview_request_changed' };
+    if (!checked) return previewCancelled();
+    if (isBlockedIntent(checked)) return notifyPRBlock(deps, checked.prBlock);
     const id = await deps.open();
     if ('unavailable' in checked) {
         await deps.failure(id, checked.unavailable);
@@ -144,10 +178,11 @@ export async function executeStandalonePreview(deps: StandalonePreviewDeps): Pro
         const image = deps.image();
         const outputs = await deps.capture(image, await deps.archive(checked.sha), checked.request);
         const current = await deps.check();
-        if (!current) return { status: 'cancelled', reason: 'preview_request_changed' };
+        if (!current) return previewCancelled();
+        if (isBlockedIntent(current)) return notifyPRBlock(deps, current.prBlock, id);
         if (!samePreviewRequest(checked, current)) {
             await deps.failure(id, 'The preview settings changed. No media was published.');
-            return { status: 'cancelled', reason: 'preview_request_changed' };
+            return previewCancelled();
         }
         dir = await mkdtemp(join(tmpdir(), 'propr-preview-capture-'));
         await mkdir(join(dir, VISUAL_PREVIEW_DIRECTORY), { recursive: true, mode: 0o700 });
@@ -165,12 +200,17 @@ export async function executeStandalonePreview(deps: StandalonePreviewDeps): Pro
             // Never remove those blindly. On withdrawal publish no links; local
             // staging is always removed below and Connect retains its normal TTL.
             const final = await deps.check().catch(() => undefined);
+            if (final && isBlockedIntent(final)) throw new PreviewPullChanged(final.prBlock);
             if (!samePreviewRequest(current, final)) throw new PreviewPublicationWithdrawn();
         } });
         return { status: delivered ? 'completed' : 'failed', reason: delivered ? undefined : 'preview_publication_incomplete', previewHeadSha: current.sha };
     } catch (error) {
         // A failure is not authority to write after a user withdrew the request.
-        if (error instanceof PreviewPublicationWithdrawn || !await deps.check()) return { status: 'cancelled', reason: 'preview_request_changed' };
+        if (error instanceof PreviewPublicationWithdrawn) return previewCancelled();
+        if (error instanceof PreviewPullChanged) return notifyPRBlock(deps, error.block, id);
+        const current = await deps.check();
+        if (!current) return previewCancelled();
+        if (isBlockedIntent(current)) return notifyPRBlock(deps, current.prBlock, id);
         // Never echo arbitrary GitHub, provider, Docker or command output to a PR.
         const message = error instanceof Error ? error.message : '';
         const safe = SAFE_REASONS.has(message) ? message : 'Could not complete the capture or publish the requested media.';
@@ -195,28 +235,40 @@ const SAFE_REASONS = new Set([
     'The configured local preview image is unavailable.', 'Use a preview image without Docker VOLUME declarations.',
 ]);
 
+export async function checkUnwithdrawnPreview(readAbort: () => Promise<string | null>, check: () => Promise<Intent | undefined>): Promise<Intent | undefined> {
+    if (await readAbort()) return;
+    // An edit/delete may set the abort while live authorization checks are in flight.
+    const checked = await check();
+    return checked && !await readAbort() ? checked : undefined;
+}
+
 export async function processPullRequestPreviewJob(job: Job<CommentJobData>, readAbort: (taskId: string) => Promise<string | null>): Promise<JobResult> {
     const api = await getAuthenticatedOctokit();
     const data = job.data;
     const { repoOwner: owner, repoName: repo, pullRequestNumber: issue_number } = data;
     const taskId = String(job.id);
     const heading = '**Visual preview** · PR #' + issue_number + ' at `' + data.previewHeadSha + '`';
+    const writeStatus = async (comment_id: number, reason: string) => {
+        await api.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', { owner, repo, comment_id, body: heading + '\n\n' + reason });
+    };
     return executeStandalonePreview({
-        // Recheck the abort fence while the job is locked as well as at pickup.
-        check: async () => await readAbort(taskId) ? undefined : checkIntent(api, data),
-        open: async () => {
+        check: () => checkUnwithdrawnPreview(() => readAbort(taskId), () => checkPreviewIntent(api, data)),
+        open: async initialStatus => {
             const receipt = job.progress as { previewStartingComment?: number } | undefined;
-            if (receipt?.previewStartingComment) return receipt.previewStartingComment;
+            if (receipt?.previewStartingComment) {
+                if (initialStatus) await writeStatus(receipt.previewStartingComment, initialStatus);
+                return receipt.previewStartingComment;
+            }
+            const status = initialStatus ?? 'Requested. Media is published here only while the request, permissions and PR head remain current.';
             const created = await api.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments',
-                { owner, repo, issue_number, body: heading + '\n\nRequested. Media is published here only while the request, permissions and PR head remain current.' });
+                { owner, repo, issue_number, body: heading + '\n\n' + status });
             await job.updateProgress({ previewStartingComment: created.data.id });
             return created.data.id;
         },
         archive: sha => headArchive(api, owner, repo, sha),
         image: configuredPreviewImage,
         capture: captureInLocalDocker,
-        failure: async (comment_id, reason) => { await api.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
-            { owner, repo, comment_id, body: heading + '\n\n' + reason }); },
+        failure: writeStatus,
         publish: async (startingCommentId, worktreePath, changedFiles, current) => {
             const evidence = await collectVisualPreviewEvidence({ worktreePath, changedFiles, settings: { ...current.settings,
                 types: current.request.types, requestableTypes: current.request.types } });

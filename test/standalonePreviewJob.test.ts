@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
-import { db } from '@propr/core';
+import { db, type CommentJobData } from '@propr/core';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { checkPreviewPolicy, executeStandalonePreview, headArchive, matchesPreviewRevision, readPreviewComment, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
+import { checkPreviewIntent, checkPreviewPolicy, checkUnwithdrawnPreview, executeStandalonePreview, headArchive, matchesPreviewRevision, readPreviewComment, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
 import type { CaptureRequest } from '../src/jobs/previewSandbox.js';
 
 after(() => db.destroy());
@@ -141,4 +141,120 @@ test('withdrawal during upload suppresses the final comment edit and all fallbac
     }));
     assert.equal(result.status, 'cancelled'); assert.equal(uploads, 1); assert.equal(commentsPatched, 0); assert.equal(open, 1);
     await assert.rejects(() => stat(dir));
+});
+
+
+const stale = { sha, prBlock: 'head_changed' } as const;
+const closed = { sha, prBlock: 'closed' } as const;
+
+test('PR state notices require the still-authorized exact request in monitored scope', async () => {
+    const stamp = '2026-03-15T12:00:00Z';
+    const issueUrl = 'https://api.github.com/repos/integry/fixture/issues/8';
+    const body = '/preview';
+    const job = {
+        repoOwner: 'integry', repoName: 'fixture', pullRequestNumber: 8, previewHeadSha: sha, commandCommentId: 55,
+        commandCommentType: 'issue', commandCommentCreatedAt: stamp, commandCommentUpdatedAt: stamp,
+        commandMeta: { mode: 'preview', instructions: '' }, comments: [{ id: 55, author: 'writer', type: 'issue', body }],
+    } as CommentJobData;
+    for (const blocked of [stale, closed]) {
+        for (const variant of ['authorized', 'edited', 'deleted', 'revoked', 'different-pr', 'outside-scope', 'fork']) {
+            let permissionReads = 0;
+            const baseRepo = { id: 9, full_name: 'integry/fixture' };
+            const github = { request: async (route: string) => {
+                if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: {
+                    state: blocked.prBlock === 'closed' ? 'closed' : 'open', issue_url: issueUrl,
+                    base: { ref: 'main', repo: baseRepo }, head: { sha: '2'.repeat(40), repo: variant === 'fork' ? { id: 10 } : baseRepo },
+                } };
+                assert.equal(route, 'GET /repos/{owner}/{repo}/issues/comments/{comment_id}');
+                if (variant === 'deleted') throw Object.assign(new Error(), { status: 404 });
+                return { data: { created_at: stamp, updated_at: variant === 'edited' ? '2026-03-15T12:01:00Z' : stamp,
+                    issue_url: variant === 'different-pr' ? issueUrl.replace('/8', '/9') : issueUrl, user: { type: 'User', login: 'writer' }, body } };
+            } };
+            const result = await checkPreviewIntent(github as unknown as Parameters<typeof checkPreviewIntent>[0], job, {
+                loadMonitoredReposStrict: async () => [{ name: baseRepo.full_name, enabled: true, baseBranch: variant === 'outside-scope' ? 'release' : 'main' }],
+                githubWritePermission: async (repository, author) => {
+                    permissionReads++;
+                    assert.equal(repository, baseRepo.full_name); assert.equal(author, 'writer');
+                    return variant !== 'revoked';
+                },
+            });
+            assert.deepEqual(result, variant === 'authorized' ? blocked : undefined, variant);
+            assert.equal(permissionReads, ['authorized', 'revoked'].includes(variant) ? 1 : 0, variant);
+        }
+    }
+});
+
+test('abort before or during a live PR-state check suppresses an otherwise authorized notice', async () => {
+    for (const before of [true, false]) {
+        let aborted = before;
+        let reads = 0;
+        const result = await executeStandalonePreview(deps({
+            check: () => checkUnwithdrawnPreview(async () => aborted ? 'abort' : null, async () => { reads++; aborted = true; return stale; }),
+            open: async () => assert.fail(), failure: async () => assert.fail(), publish: async () => assert.fail(),
+        }));
+        assert.equal(result.status, 'cancelled');
+        assert.equal(reads, before ? 0 : 1);
+    }
+});
+
+test('already changed or closed PR receives one terminal notice and starts no capture', async () => {
+    for (const blocked of [stale, closed]) {
+        const statuses: (string | undefined)[] = [];
+        const result = await executeStandalonePreview(deps({ check: async () => blocked,
+            open: async status => { statuses.push(status); return 73; },
+            archive: async () => assert.fail(), capture: async () => assert.fail(), publish: async () => assert.fail(), failure: async () => assert.fail(),
+        }));
+        assert.equal(result.status, 'cancelled');
+        assert.equal(statuses.length, 1);
+        assert.match(statuses[0]!, blocked.prBlock === 'closed' ? /closed.*No media.*Reopen/ : /head changed.*No media.*current head/);
+    }
+});
+
+test('head move or closure during capture settles existing receipt even when capture fails', async () => {
+    for (const captureFails of [false, true]) {
+        let current: typeof checked | typeof stale | typeof closed = checked;
+        const notices: string[] = [];
+        const result = await executeStandalonePreview(deps({ check: async () => current,
+            capture: async () => { current = captureFails ? closed : stale; if (captureFails) throw new Error('test-secret'); return new Map(); },
+            publish: async () => assert.fail(), failure: async (id, message) => { assert.equal(id, 73); notices.push(message); },
+        }));
+        assert.equal(result.status, 'cancelled');
+        assert.equal(notices.length, 1);
+        assert.match(notices[0], captureFails ? /closed.*No media/ : /head changed.*No media/);
+        assert.doesNotMatch(notices[0], /test-secret/);
+    }
+});
+
+test('state change during real publisher flow never patches media; a later withdrawn source suppresses even the status', async () => {
+    for (const withdrawn of [false, true]) {
+        let reread = 0;
+        let staging = '';
+        let uploads = 0;
+        const notices: string[] = [];
+        const result = await executeStandalonePreview(deps({
+            check: async () => uploads === 0 ? checked : withdrawn && reread++ > 0 ? undefined : stale,
+            publish: async (id, path, files, { beforeCommentUpdate }) => {
+                staging = path;
+                const { publishPullRequestCommentVisualPreviews } = await import('../src/github/visualPreviewAttachments.js');
+                await publishPullRequestCommentVisualPreviews({
+                    owner: 'integry', repo: 'fixture', pullRequestNumber: 8, startingCommentId: id,
+                    worktreePath: path, taskId: 'stale-head-fixture', body: 'Preview', beforeCommentUpdate, reportDelivery: true,
+                    evidence: { assets: [{ type: 'image', title: 'Image', relativePath: files[0], absolutePath: join(path, files[0]) }], toolSuggestions: [] },
+                    authToken: 'test-only',
+                    uploadAsset: async () => { uploads++; return 'https://github.com/user-attachments/assets/fixture'; },
+                    storeOriginals: async () => [],
+                    octokit: { request: async <T>(endpoint: string) => {
+                        assert.ok(endpoint.startsWith('GET '), 'must not publish media to a changed head');
+                        return { data: { id: 8, visibility: 'private' } } as T;
+                    } },
+                });
+                return true;
+            },
+            failure: async (id, message) => { assert.equal(id, 73); notices.push(message); },
+        }));
+        assert.equal(result.status, 'cancelled'); assert.equal(uploads, 1);
+        assert.equal(notices.length, withdrawn ? 0 : 1);
+        if (!withdrawn) assert.match(notices[0], /head changed.*No media/);
+        await assert.rejects(() => stat(staging));
+    }
 });
