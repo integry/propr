@@ -1,3 +1,4 @@
+import { bodyForFieldValidation } from './validation.js';
 import { Request, Response } from 'express';
 import {
   findRelevantFiles,
@@ -17,7 +18,7 @@ export function createRelevanceRoutes() {
         return;
       }
 
-      const { repository, prompt } = req.body;
+      const { repository, prompt } = bodyForFieldValidation(req);
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'Repository is required' });

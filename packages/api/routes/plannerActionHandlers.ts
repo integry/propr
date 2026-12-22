@@ -1,6 +1,7 @@
 /**
  * Action handlers for planner routes (generate, refine, finalize, abort)
  */
+import { bodyForFieldValidation } from './validation.js';
 import { validatePlanItemGraph } from '@propr/shared';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
@@ -119,7 +120,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const body = req.body as GenerateRequestBody;
+    const body = bodyForFieldValidation(req) as GenerateRequestBody;
     const validationError = validateGenerateRequest(body);
     if (validationError) { res.status(400).json({ error: validationError }); return; }
     const { draftId = '', contextRepositories } = body;
@@ -206,11 +207,12 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId, plan: currentPlan, instruction, generationModel: requestedModel, expectedRevision } = req.body;
+    const body = bodyForFieldValidation(req);
+    const { draftId, plan: currentPlan, instruction, generationModel: requestedModel, expectedRevision } = body;
     if (!isValidExpectedRevision(expectedRevision)) {
       res.status(400).json({ error: 'expectedRevision must be a nonnegative integer' }); return;
     }
-    const inputCheck = validateRefineInput(req.body);
+    const inputCheck = validateRefineInput(body);
     if (!inputCheck.valid) { res.status(400).json({ error: inputCheck.error }); return; }
 
     const correlationId = generateCorrelationId();
@@ -344,7 +346,7 @@ export function createFinalizeHandler(db: Knex) {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = req.body;
+    const { draftId } = bodyForFieldValidation(req);
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     const correlationId = generateCorrelationId();

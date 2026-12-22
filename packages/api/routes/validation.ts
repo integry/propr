@@ -3,7 +3,20 @@
  * Provides consistent validation patterns across all route handlers.
  */
 
+import type { Request, Response } from 'express';
 import { isLegacyProviderTaskId, MAX_TASK_ID_LENGTH, TASK_ID_PATTERN } from '@propr/shared';
+
+/** Let field-level validators report their ordinary missing-field errors without mutating the request. */
+export function bodyForFieldValidation(req: Request): Request['body'] {
+  return req.body ?? {};
+}
+
+/** Reject a missing body rather than treating it as an explicit request with default options. */
+export function requireObjectBody(req: Request, res: Response): boolean {
+  if (req.body !== null && typeof req.body === 'object' && !Array.isArray(req.body)) return true;
+  res.status(400).json({ error: 'Request body must be a JSON object' });
+  return false;
+}
 
 /**
  * Validation result type for all validators.

@@ -1,3 +1,4 @@
+import { bodyForFieldValidation } from './validation.js';
 import type { Knex } from 'knex';
 import { Request, Response } from 'express';
 import { db, logger } from '@propr/core';
@@ -93,7 +94,7 @@ export function createUserRepoPreferencesRoutes() {
         return;
       }
 
-      const { preferences } = req.body;
+      const { preferences } = bodyForFieldValidation(req);
 
       if (!preferences || typeof preferences !== 'object') {
         res.status(400).json({ error: 'preferences object is required' });

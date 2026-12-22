@@ -1,3 +1,4 @@
+import { bodyForFieldValidation } from './validation.js';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { Redis } from 'ioredis';
@@ -152,7 +153,7 @@ export function createAbortGenerationHandler(db: Knex, dependencies: Partial<Pla
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = req.body;
+    const { draftId } = bodyForFieldValidation(req);
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {
@@ -205,7 +206,7 @@ export function createAbortRefinementHandler(db: Knex, dependencies: Partial<Pla
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = req.body;
+    const { draftId } = bodyForFieldValidation(req);
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {

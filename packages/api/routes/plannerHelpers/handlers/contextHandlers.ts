@@ -2,6 +2,7 @@
  * Context-related HTTP handlers.
  */
 
+import { bodyForFieldValidation } from '../../validation.js';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../../../requestTypes.js';
 import { Knex } from 'knex';
@@ -117,10 +118,11 @@ export function createPreviewContextHandler(deps: PreviewContextDeps) {
   const cloneRepository = deps.cloneRepository ?? ensureRepoCloned;
   const generatePreview = deps.generatePreview ?? generateContextPreview;
   return async function previewContext(req: Request, res: Response): Promise<void> {
-    const validation = deps.validateInput(req.body);
+    const body = bodyForFieldValidation(req);
+    const validation = deps.validateInput(body);
     if (!validation.valid) { res.status(400).json({ error: validation.error }); return; }
 
-    const { draftId, prompt, baseBranch, granularity, contextLevel, compress, files, contextRepositories, generationModel: requestGenerationModel, excludedFiles } = req.body;
+    const { draftId, prompt, baseBranch, granularity, contextLevel, compress, files, contextRepositories, generationModel: requestGenerationModel, excludedFiles } = body;
     const correlationId = generateCorrelationId();
     const previewRequestId = crypto.randomUUID();
     let preparationClaimed = false;
@@ -248,7 +250,7 @@ interface ContextStatsDeps {
 
 export function createGetContextStatsHandler(deps: ContextStatsDeps) {
   return async function getContextStats(req: Request, res: Response): Promise<void> {
-    const { draftId, level } = req.body;
+    const { draftId, level } = bodyForFieldValidation(req);
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {

@@ -1,3 +1,4 @@
+import { bodyForFieldValidation } from './validation.js';
 import { Router, Request, Response } from 'express';
 import { execFile } from 'child_process';
 import os from 'os';
@@ -313,7 +314,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
   // agent configuration, so authenticated members may use it.
   router.post('/chat', async (req: Request, res: Response): Promise<void> => {
     try {
-      const { queries, prompt, context } = req.body as AgentChatRequest;
+      const { queries, prompt, context } = bodyForFieldValidation(req) as AgentChatRequest;
 
       // Validate input
       if (!queries || !Array.isArray(queries) || queries.length === 0) {

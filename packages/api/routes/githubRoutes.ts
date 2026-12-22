@@ -1,3 +1,4 @@
+import { bodyForFieldValidation } from './validation.js';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { RedisClientType } from 'redis';
@@ -131,7 +132,7 @@ export function createGitHubRoutes(deps: GitHubRoutesDeps) {
 
   async function importTasks(req: Request, res: Response): Promise<void> {
     try {
-      const { taskDescription, repository } = req.body;
+      const { taskDescription, repository } = bodyForFieldValidation(req);
       if (!taskDescription || !repository) {
         res.status(400).json({ error: 'Both taskDescription and repository are required' });
         return;

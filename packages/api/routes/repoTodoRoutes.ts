@@ -1,3 +1,4 @@
+import { bodyForFieldValidation, requireObjectBody } from './validation.js';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import {
@@ -173,7 +174,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function createCategoryHandler(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, name, orderIndex } = req.body as CreateCategoryRequest;
+      const { repository, name, orderIndex } = bodyForFieldValidation(req) as CreateCategoryRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -217,7 +218,6 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
   async function updateCategoryHandler(req: FlatRequest, res: Response): Promise<void> {
     try {
       const { categoryId } = req.params;
-      const { name, orderIndex } = req.body as UpdateCategoryRequest;
 
       if (!categoryId) {
         res.status(400).json({ error: 'categoryId is required' });
@@ -226,6 +226,13 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
 
       if (!req.user?.id) {
         res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+
+      if (!requireObjectBody(req, res)) return;
+      const { name, orderIndex } = req.body as UpdateCategoryRequest;
+      if (name !== undefined && typeof name !== 'string') {
+        res.status(400).json({ error: 'name must be a string' });
         return;
       }
 
@@ -275,7 +282,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function reorderCategories(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, items } = req.body as BatchReorderRequest;
+      const { repository, items } = bodyForFieldValidation(req) as BatchReorderRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -375,7 +382,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function createTodoHandler(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, categoryId, content, orderIndex } = req.body as CreateTodoRequest;
+      const { repository, categoryId, content, orderIndex } = bodyForFieldValidation(req) as CreateTodoRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -420,7 +427,6 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
   async function updateTodoHandler(req: FlatRequest, res: Response): Promise<void> {
     try {
       const { todoId } = req.params;
-      const { categoryId, content, orderIndex, isCompleted } = req.body as UpdateTodoRequest;
 
       if (!todoId) {
         res.status(400).json({ error: 'todoId is required' });
@@ -431,6 +437,9 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
+
+      if (!requireObjectBody(req, res)) return;
+      const { categoryId, content, orderIndex, isCompleted } = req.body as UpdateTodoRequest;
 
       const todo = await updateTodo(todoId, req.user.id, {
         categoryId,
@@ -483,7 +492,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function reorderTodos(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, items } = req.body as BatchReorderRequest;
+      const { repository, items } = bodyForFieldValidation(req) as BatchReorderRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
