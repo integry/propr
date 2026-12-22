@@ -183,7 +183,7 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
         const timeline = this.deps.timeline ?? recordRemoteRunTimeline;
         const record = (status: 'started' | 'completed' | 'failed', reason: string, detail?: string) => {
             logger.info({ runner: runner.id, run: spec.name, taskId: options.taskId, step: MACHINE_STEP, status }, reason);
-            if (options.taskId && !options.costCapExempt) void timeline(options.taskId, reason, { event: 'agent.runner.startup', runner: runner.id, run: spec.name, step: MACHINE_STEP, status, ...(detail ? { detail } : {}) }).catch(() => {});
+            if (options.taskId && !options.costCapExempt) return timeline(options.taskId, reason, { event: 'agent.runner.startup', runner: runner.id, run: spec.name, step: MACHINE_STEP, status, ...(detail ? { detail } : {}) }).catch(() => {});
         };
         let inner: AgentRunHandle<ExecutionResult> | undefined;
         let settled = false;
@@ -192,16 +192,16 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
         const run = (async (): Promise<ExecutionResult> => {
             const controller = await this.deps.controller();
             stderr.write(`Starting a machine on runner ${runner.id}\n`);
-            record('started', `Starting a machine on runner ${runner.id}`);
+            void record('started', `Starting a machine on runner ${runner.id}`);
             let acquired: Awaited<ReturnType<RunnerProviderController['acquire']>>;
             try {
                 acquired = await controller.acquire(runner.id, { signal });
             } catch (error) {
-                record('failed', `Could not start a machine on runner ${runner.id}: ${(error as Error).message}`, (error as Error).message);
+                void record('failed', `Could not start a machine on runner ${runner.id}: ${(error as Error).message}`, (error as Error).message);
                 throw error;
             }
             const machineRunner = acquired.machine.runnerId!;
-            record('completed', `Machine ready on runner ${runner.id} after ${Math.round(acquired.waitedMs / 1000)} s (runner ${machineRunner})`, machineRunner);
+            const machineHistory = record('completed', `Machine ready on runner ${runner.id} after ${Math.round(acquired.waitedMs / 1000)} s (runner ${machineRunner})`, machineRunner);
             const renew = setInterval(() => { void controller.renew(acquired.claimId).catch(() => {}); }, this.deps.renewMs ?? 60_000);
             renew.unref?.();
             try {
@@ -224,10 +224,10 @@ export class ProviderRunnerRuntime implements AgentRuntime<AgentRunOptions, Exec
                 const removed = await controller.release(acquired.claimId).catch(error => {
                     logger.warn({ runner: runner.id, error: (error as Error).message }, '[runner-providers] Could not release the run\'s machine claim');
                 });
-                if (removed && options.taskId && !options.costCapExempt) {
-                    await timeline(options.taskId, 'Provider confirmed the ephemeral machine is gone', {
-                        event: 'agent.runner.teardown', runner: runner.id, run: spec.name, outcome: 'provider_machine_removed',
-                    }).catch(() => {});
+                if (removed) {
+                    const observedAt = new Date().toISOString();
+                    const history = await machineHistory;
+                    await history?.recordRemoval(observedAt).catch(() => {});
                 }
             }
         })().finally(() => {

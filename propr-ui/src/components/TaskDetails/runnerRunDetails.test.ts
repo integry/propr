@@ -19,6 +19,20 @@ describe('selected runner details', () => {
       { label: 'Runner reported lease cleanup', at: at(15) }], undefined, undefined]);
   });
 
+  it('shows a bound provider receipt on its named machine attempt without treating it as slot cleanup', () => {
+    const machine = (run: string | undefined, removedAt?: string, status = 'completed', phase = 'machine') => entry(1, {
+      event: 'agent.runner.startup', remoteRunner: { step: phase, status, run, runner: 'cloud', providerMachineRemovedAt: removedAt },
+    });
+    const { attempts } = runnerRunDetails([
+      machine('old', at(15)), machine('retry'), machine('invalid-timestamp', 'not-a-date'),
+      machine('failed-start', at(20), 'failed'), machine('remote-slot', at(20), 'completed', 'slot'), machine(undefined, at(20)),
+    ])!;
+    expect(attempts.map(({ name, teardown }) => [name, teardown])).toEqual([
+      ['old', [{ label: 'Provider confirmed the ephemeral machine is gone', at: at(15) }]],
+      ['retry', undefined], ['invalid-timestamp', undefined], ['failed-start', undefined], ['remote-slot', undefined], [undefined, undefined],
+    ]);
+  });
+
   it('prefers the configured placement and shows recorded, finite usage and immutable identifiers only', () => {
     const detail = runnerRunDetails([
       entry(0, { event: 'agent.runtime', agentRuntime: { agentAlias: 'codex', agentType: 'codex', cliVersion: '1.2.3', image: `https://private.example/path@${digest}` } }),
