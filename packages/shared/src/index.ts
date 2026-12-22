@@ -618,6 +618,7 @@ export {
   DEFAULT_AGENT_TANK_MODE,
   agentTankModeFromLegacyEnabled,
   agentTankWindowKey,
+  parseAgentTankResetCountdown,
   type AgentTankAccountState,
   type AgentTankUsageWindow,
   buildAgentTankSettingsRequest,
@@ -771,3 +772,8 @@ export {
     isDotSubagentModelId, normalizeDotSubagentDefaults,
     type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
 } from './dotSubagentDefaults.js';
+
+export * from './pluginDestinationLimits.js';
+export * from './pluginWebhookDestinations.js';
+export * from './pluginChatWebhookDestinations.js';
+export * from './slackPluginSetup.js';

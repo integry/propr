@@ -41,6 +41,7 @@ import { RemoteLoginCleanupError, type RemoteLoginProcess, type RemoteLoginReque
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import { unsupportedRemoteRunnerMount } from './remote/remoteRunLaunch.js';
 import { startRemoteRun, type RemoteExecutionRecord } from './remote/remoteRunExecution.js';
+import { recordRunnerReap } from './remote/runnerReapReceipt.js';
 import { recordRemoteRunTimeline, type RemoteRunTimelineRecorder } from './remote/remoteRunTimeline.js';
 import { RemoteRunnerConnection, RemoteRunnerProtocolError, RemoteRunnerTransportError } from './remote/runnerConnection.js';
 import {
@@ -75,6 +76,7 @@ export interface RemoteRunnerRuntimeOptions {
     /** Lease given to each run, and the grace window a run survives a lost connection (default 3 minutes). */
     graceMs?: number;
     timeline?: RemoteRunTimelineRecorder;
+    observeReap?: typeof recordRunnerReap;
     /** Margin on the existing ordinary disconnect estimate; never authorizes quarantine release. */
     leaseMarginMs?: number;
     reconnectDelayMs?: number;
@@ -262,7 +264,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             return openRunnerLoginChannel(this.runnerId, { directory: await sessionDirectory(environment), environment });
         });
         this.connection = new RemoteRunnerConnection({
-            runnerId: this.runnerId,
+            runnerId: this.runnerId, observeReap: options.observeReap ?? recordRunnerReap,
             channel: options.channel ?? (() => defaultRunnerChannel(this.runnerId, environment)),
             ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
             ...(options.maxReconnectDelayMs !== undefined ? { maxReconnectDelayMs: options.maxReconnectDelayMs } : {}),

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import {
-    RUNNER_PROTOCOL_VERSION, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_PROBE_PORT,
+    CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, RUNNER_PROTOCOL_VERSION, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_PROBE_PORT,
     createInProcessRunnerChannelPair, type InstanceSideChannel, type InstanceToRunnerMessage, type RemoteRunnerAgentImageStatus, type RunnerToInstanceMessage,
 } from '@propr/shared';
 import { ProprRunner, type ProprRunnerOptions } from '../packages/cli/src/runner/runner.ts';
@@ -17,7 +17,7 @@ import { eventually } from '../packages/cli/src/runner/testing/testInstance.ts';
 import { RemoteRunnerRuntime, REMOTE_AGENT_RUNTIME } from '../packages/core/src/agents/runtime/remoteRunnerRuntime.ts';
 import { RemoteRunnerConnection, RemoteRunnerTransportError } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
 import { ephemeralPackageInstall, REMOTE_RUN_PREPARATION_FAILURE_EXIT, REMOTE_RUN_STAGE } from '../packages/core/src/agents/runtime/remote/remoteRunLaunch.ts';
-import type { RemoteRunTimelineEvent } from '../packages/core/src/agents/runtime/remote/remoteRunTimeline.ts';
+import type { RemoteRunTimelineEvent, RemoteRunTimelineRecorder } from '../packages/core/src/agents/runtime/remote/remoteRunTimeline.ts';
 import { RUNNER_MCP_FORWARD_PORT } from '../packages/core/src/agents/runtime/remote/runnerMcpForwardConfig.ts';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
 import { planAgentRunMcpTransport } from '../packages/core/src/agents/runtime/agentRunMcpTransport.ts';
@@ -32,7 +32,7 @@ import { runWithActiveRunCostCap } from '../packages/core/src/budget/runCostGuar
 import { launchContext } from '../packages/core/src/extensions/extensionLaunchContext.ts';
 import type { AgentRunSpec } from '../packages/core/src/agents/runtime/types.ts';
 import { executeWithNetworkPolicy } from '../packages/core/src/network/egressExecution.ts';
-import { closeConnection } from '../packages/core/src/db/connection.ts';
+import { closeConnection, db, runMigrations } from '../packages/core/src/db/connection.ts';
 after(closeConnection);
 
 const IMAGE = `ghcr.io/integry/propr-agent@sha256:${'a'.repeat(64)}`;
@@ -60,8 +60,8 @@ interface Harness {
     drop(): void;
 }
 
-async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, leaseMarginMs = 0, environment = {}, ephemeral = false }: {
-    runner?: Partial<ProprRunnerOptions>; graceMs?: number; leaseMarginMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
+async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, leaseMarginMs = 0, environment = {}, ephemeral = false, observe }: {
+    observe?: RemoteRunTimelineRecorder; runner?: Partial<ProprRunnerOptions>; graceMs?: number; leaseMarginMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
 } = {}): Promise<Harness> {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-runtime-'));
     const simulator = new DockerSimulator();
@@ -82,7 +82,8 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
             runnerRevoked: async runnerId => { assert.equal(runnerId, 'laptop'); return h.revoked; },
             runnerId: 'laptop', graceMs, leaseMarginMs, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
             environment: { ...process.env, PROPR_INTERNAL_API_URL: 'http://127.0.0.1:4000', ...environment },
-            timeline: async (_taskId, _reason, entry) => { timeline.push(entry); },
+            observeReap: async () => {},
+            timeline: async (task, reason, entry, protocolRun) => { timeline.push(entry); await observe?.(task, reason, entry, protocolRun); },
             channel: async () => {
                 if (h.offline) throw new Error('runner offline');
                 const pair = createInProcessRunnerChannelPair();
@@ -167,6 +168,72 @@ test('the remote kind is registered and listed in the capability reports', async
     assert.equal(described.mcpRunnerForward, true);
     assert.equal(described.bindMounts, false);
     assert.deepEqual(described.extensions, { skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true });
+});
+
+test('Claude connector policy applies at the physical remote and ephemeral runner launches and records a minimized receipt', async t => {
+    await runMigrations();
+    const policyKey = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+    const candidateSettings = 'dummy-claude-connector-policy';
+    for (const ephemeral of [false, true]) {
+        await t.test(ephemeral ? 'ephemeral enrollment' : 'persistent enrollment', async child => {
+            const h = await harness(child, { ephemeral });
+            const taskId = `task-claude-connector-${ephemeral}`;
+            await db('tasks').insert({ task_id: taskId, repository: 'acme/widgets', task_type: 'automation' });
+            await db('task_history').insert({ task_id: taskId, state: 'claude_execution' });
+            child.after(() => db('tasks').where({ task_id: taskId }).delete());
+            const intendedMcp = '{"mcpServers":{"propr":{"url":"https://mcp.invalid/propr"},"docs":{"url":"https://mcp.invalid/docs"}}}';
+            const original = cloneSpec();
+            const spec = cloneSpec({
+                env: [...original.env, { name: policyKey, value: 'true', order: 2 }],
+                args: ['claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, '--print', '--mcp-config', intendedMcp, 'show options'],
+            });
+            h.simulator.program = (container, docker) => {
+                docker.emit(container.name, 'stdout', `{"type":"system","subtype":"init","session_id":"fixture-session","mcp_servers":[{"name":"${candidateSettings}"}]}\n`);
+                docker.exit(container.name, 0);
+            };
+            const handle = h.runtime.start(spec, { taskId, extraEnvVars: { [policyKey]: 'true' } });
+            const result = await handle.wait();
+            const container = containerOf(h.simulator);
+            try {
+                assert.equal(result.exitCode, 0);
+                assert.deepEqual(container.command.slice(-spec.args.length), spec.args, 'explicit instance/package MCP configuration and trusted CLI settings reach the agent');
+                const receipts = await db('task_history').where({ task_id: taskId }).whereNotNull('metadata').pluck('metadata');
+                assert.deepEqual({ policy: container.env[policyKey], receipts: receipts.map(raw => JSON.parse(raw)) },
+                    { policy: 'false', receipts: [{ event: 'agent.mcp_policy', accountConnectors: 'blocked' }] });
+            } finally { await handle.release!(); }
+        });
+    }
+});
+
+test('Claude connector policy leaves a non-Claude remote launch and its diagnostics untouched', async t => {
+    await runMigrations();
+    const h = await harness(t);
+    const taskId = 'task-codex-connector-isolation';
+    const policyKey = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+    await db('tasks').insert({ task_id: taskId, repository: 'acme/widgets', task_type: 'automation' });
+    await db('task_history').insert({ task_id: taskId, state: 'codex_execution' });
+    t.after(() => db('tasks').where({ task_id: taskId }).delete());
+    const spec = cloneSpec({
+        profile: { agentType: 'codex', image: IMAGE },
+        env: [{ name: policyKey, value: 'keep-this-non-claude-value', order: 0 }, { name: 'PROPR_PROVIDER', value: 'claude', order: 1 }],
+        entrypoint: '/home/node/codex-entrypoint.sh',
+        args: ['codex', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, 'inspect'],
+    });
+    h.simulator.program = (container, docker) => {
+        docker.emit(container.name, 'stdout', '{"type":"system","subtype":"init","session_id":"fixture-session"}\n');
+        docker.exit(container.name, 0);
+    };
+    const handle = h.runtime.start(spec, { taskId });
+    const result = await handle.wait();
+    try {
+        assert.equal(result.exitCode, 0);
+        const container = containerOf(h.simulator);
+        assert.equal(container.env[policyKey], 'keep-this-non-claude-value');
+        assert.equal(container.env.PROPR_PROVIDER, 'claude');
+        assert.deepEqual(container.command.slice(-spec.args.length), spec.args);
+        const receipts = await db('task_history').where({ task_id: taskId }).whereNotNull('metadata').pluck('metadata');
+        assert.deepEqual(receipts, []);
+    } finally { await handle.release!(); }
 });
 
 test('a run streams its output into the pipeline chunk by chunk, in order, and records the runner\'s compute samples', async t => {
@@ -609,6 +676,33 @@ test('restricted remote run enforces its socket allowlist, reports denials and c
     assert.deepEqual(report.deniedHosts, [{ host: `denied.example:${port}`, count: 1 }]);
 });
 
+test('pending admitted-run receipt diagnostics neither block synthetic runner start nor hold settlement', { timeout: 5000 }, async t => {
+    let attached: string | undefined, waiting: string | undefined, recorded: string | undefined;
+    let resumeHistory!: () => void;
+    const pendingHistory = new Promise<void>(resolve => { resumeHistory = resolve; });
+    const h = await harness(t, { observe: async (task, _reason, entry, protocolRun) => {
+        if (protocolRun) {
+            assert.equal(task, 'original-task');
+            assert.ok(entry.event === 'agent.runner.startup' && entry.step === 'slot' && entry.status === 'completed');
+            waiting = protocolRun;
+            void pendingHistory.then(() => { recorded = protocolRun; });
+        }
+    } });
+    t.after(resumeHistory);
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'original-task', executionAdmission: {
+        runner: 'laptop', signal: new AbortController().signal, confirmHeld: async () => {},
+        attach: async id => { attached = id; },
+    } });
+    assert.equal((await handle.wait()).exitCode, 0);
+    await handle.release!();
+    assert.equal(h.simulator.containers.size, 0);
+    assert.ok(waiting && waiting === attached && waiting === await runIdOf(handle), 'the delayed write is the original run binding');
+    assert.equal(recorded, undefined, 'settlement did not wait for history');
+    resumeHistory();
+    await eventually(() => recorded === waiting, 1000, 'pending history catches up');
+});
+
 test('a disconnect inside the grace window keeps the run going, shows the runner disconnected, and replays the missed output in order on reattach', async t => {
     const h = await harness(t);
     let emit!: (text: string) => void;
@@ -686,21 +780,39 @@ test('a run on a revoked runner fails as soon as the connection drops, without w
     assert.ok(Date.now() - droppedAt < 5_000, 'cleanup refusal does not hold the task open for the lease');
 });
 
-test('revocation during the ordinary cleanup grace does not infer a gone execution', async t => {
-    const h = await harness(t, { graceMs: 100, leaseMarginMs: 250 });
+test('revocation during the ordinary cleanup grace does not infer a gone execution', { timeout: 5000 }, async t => {
+    const graceMs = 100, leaseMarginMs = 250;
+    // This test checks the worker's grace and revocation gates. Do not let a
+    // short physical lease expire on the simulator while CI is busy starting it.
+    const runnerNow = Date.now();
+    const h = await harness(t, { graceMs, leaseMarginMs, runner: { now: () => runnerNow } });
+    const started = Promise.withResolvers<void>();
+    h.simulator.program = () => started.resolve();
     const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
-    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    await started.promise;
     const runId = await runIdOf(handle);
+    assert.equal((await h.runtime.connection.request({ op: 'inspect', runId })).running, true);
     h.offline = true;
     h.drop();
     await assert.rejects(handle.wait(), /grace window/);
-    let checked = false;
-    let revoked = false;
-    Object.defineProperty(h, 'revoked', { get() { checked = true; return revoked; } });
-    const result = assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), /offline/);
-    await eventually(() => checked, 5_000, 'the owner has decided it is an ordinary disconnect');
-    revoked = true;
-    await result;
+
+    // Advance the worker's cleanup clock only after it has seen a normal
+    // disconnect, so revocation arrives during (not before) the cleanup wait.
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    try {
+        const firstCheck = Promise.withResolvers<void>();
+        let checks = 0, revoked = false;
+        Object.defineProperty(h, 'revoked', { get() { if (++checks === 1) firstCheck.resolve(); return revoked; } });
+        const result = assert.rejects(h.runtime.admission.confirmExecutionGone!(runId), /offline/);
+        await firstCheck.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(checks, 1, 'cleanup is still waiting after the initial unrevoked check');
+        revoked = true;
+        t.mock.timers.tick(graceMs + leaseMarginMs);
+        await result;
+        assert.equal(checks, 2, 'the worker rechecks revocation rather than claiming removal');
+        assert.equal(containerOf(h.simulator)?.state, 'running');
+    } finally { t.mock.timers.reset(); }
 });
 
 test('a transport failure that says Unknown run is not physical removal evidence', async t => {

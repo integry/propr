@@ -593,8 +593,8 @@ Enabling is refused with HTTP 409 and the reasons (also listed as
   server's connection or a package server's secret variable; any `token` or
   `signing_secret` connection is required when the manifest marks it
   `required`, such as the default webhook URL of Discord and Microsoft Teams,
-  the first target's signing secret of Outbound webhooks, and the API tokens
-  and webhook secrets of Linear, Jira and Sentry), or
+  and the API tokens and webhook secrets of Linear, Jira and Sentry),
+- Outbound webhooks has no configured endpoint with a signing secret, or
 - a package server's secret acknowledgement is missing.
 
 While a plugin is enabled, its required settings and required connections

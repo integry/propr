@@ -26,6 +26,7 @@ export interface PluginDispatchRow {
 /** A `plugin_deliveries` row as stored. */
 export interface PluginDeliveryRow {
   id: number; plugin_id: string; delivery_id: string; kind: PluginDeliveryKind; repository: string; event_seq: number | string;
+  chat_destination_id?: string | null; // private, immutable named chat route; not part of deliveryView
   event_type: string | null; handler: string | null; status: PluginDeliveryStatus; attempt: number; manual: number | boolean; next_attempt_at: number | string | null;
   created_at: number | string; started_at: number | string | null; finished_at: number | string | null; duration_ms: number | null;
   timed_out: number | boolean; error: string | null; logs: string;

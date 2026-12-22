@@ -9,6 +9,7 @@ const SETUP = {
   probe: 'Check agent image', 'runtime-image': 'Prepare runtime image', reattach: 'Reattach to container',
 } as const;
 const STATES = { disconnected: 'Disconnected', reconnected: 'Reconnected', lost: 'Connection lost', revoked: 'Runner revoked' } as const;
+const PROVIDER_REMOVAL_LABEL = 'Provider confirmed the ephemeral machine is gone';
 const ARCHITECTURES = ['amd64', 'arm64', 'x86_64', 'aarch64', '386', 'arm'] as const;
 
 type Remote = NonNullable<NonNullable<HistoryItem['metadata']>['remoteRunner']>;
@@ -19,11 +20,12 @@ export interface RunnerAttemptDetails {
   name?: string;
   setup: RunnerMoment[];
   connection: RunnerMoment[];
+  teardown?: RunnerMoment[];
   emulatedArchitecture?: string;
 }
 
 type PhaseStart = { row: RunnerMoment; time: number | undefined };
-interface AttemptBuilder extends RunnerAttemptDetails { waiting: Map<string, PhaseStart> }
+interface AttemptBuilder extends RunnerAttemptDetails { waiting: Map<string, PhaseStart>; reap?: RunnerMoment; providerRemoval?: RunnerMoment }
 
 const isRemoteEvent = (event: unknown) =>
   event === 'agent.runner.startup' || event === 'agent.runner.connection' || event === 'agent.runner.emulation';
@@ -76,14 +78,50 @@ function addConnection(attempt: AttemptBuilder, remote: Remote, at?: string) {
   attempt.connection.push({ label: STATES[state as keyof typeof STATES], at, durationMs });
 }
 
+function addTeardown(attempt: AttemptBuilder, remote: Remote, at?: string): boolean {
+  // Match the exact attempt. Never use free-text reasons, handles or unrecognized outcomes.
+  if (!attempt.name) return false;
+  if (remote.outcome === 'provider_machine_removed') {
+    // Read older receipts that were stored as standalone timeline rows.
+    attempt.providerRemoval ??= { label: PROVIDER_REMOVAL_LABEL, at };
+    return true;
+  }
+  const removal = remote.outcome === 'confirmed' ? 'Execution confirmed gone'
+    : remote.outcome === 'lease_elapsed' ? 'Lease elapsed; removal not confirmed'
+    : remote.outcome === 'unconfirmed' ? 'Removal not confirmed' : undefined;
+  if (!removal) return false;
+  // A managed provider's holder can be released without a positive removal report.
+  const label = remote.slotReleased === true ? `${removal}; admission holder released` : removal;
+  (attempt.teardown ??= []).push({ label, at });
+  return true;
+}
+
+function addReap(attempt: AttemptBuilder, remote: Remote) {
+  if (attempt.name && remote.step === 'slot' && remote.status === 'completed' && timeOf(remote.reapedAt) !== undefined) {
+    attempt.reap = { label: 'Runner reported lease cleanup', at: remote.reapedAt };
+  }
+}
+
+function addProviderRemoval(attempt: AttemptBuilder, remote: Remote) {
+  const at = remote.providerMachineRemovedAt;
+  if (attempt.name && remote.step === 'machine' && remote.status === 'completed' && timeOf(at) !== undefined) {
+    attempt.providerRemoval = { label: PROVIDER_REMOVAL_LABEL, at };
+  }
+}
+
 function recordAttempt(attempts: Map<string, AttemptBuilder>, item: HistoryItem) {
   const { event, remoteRunner } = item.metadata ?? {};
-  if (!remoteRunner || !isRemoteEvent(event)) return;
+  if (!remoteRunner || (!isRemoteEvent(event) && event !== 'agent.runner.teardown')) return;
   const name = identifier(remoteRunner.run);
   const lookup = name ?? '';
   const attempt: AttemptBuilder = attempts.get(lookup) ?? { name, setup: [], connection: [], waiting: new Map() };
   const at = timeOf(item.timestamp) === undefined ? undefined : item.timestamp;
-  if (event === 'agent.runner.startup') addSetup(attempt, remoteRunner, at);
+  if (event === 'agent.runner.teardown' && !addTeardown(attempt, remoteRunner, at)) return;
+  if (event === 'agent.runner.startup') {
+    addSetup(attempt, remoteRunner, at);
+    addReap(attempt, remoteRunner);
+    addProviderRemoval(attempt, remoteRunner);
+  }
   if (event === 'agent.runner.connection') addConnection(attempt, remoteRunner, at);
   if (event === 'agent.runner.emulation' && ARCHITECTURES.some(architecture => architecture === remoteRunner.architecture)) {
     attempt.emulatedArchitecture = remoteRunner.architecture ?? undefined;
@@ -140,7 +178,10 @@ function runAttempts(history: HistoryItem[], placementName?: string): RunnerAtte
   const attempts = new Map<string, AttemptBuilder>();
   for (const item of history) recordAttempt(attempts, item);
   if (placementName && !attempts.has(placementName)) attempts.set(placementName, { name: placementName, setup: [], connection: [], waiting: new Map() });
-  return [...attempts.values()].map(({ name, setup, connection, emulatedArchitecture }) => ({ name, setup, connection, emulatedArchitecture }));
+  return [...attempts.values()].map(({ name, setup, connection, teardown, reap, providerRemoval, emulatedArchitecture }) => ({
+    name, setup, connection, teardown: providerRemoval || reap ? [...(teardown ?? []), ...(providerRemoval ? [providerRemoval] : []), ...(reap ? [reap] : [])] : teardown,
+    emulatedArchitecture,
+  }));
 }
 
 function observedRunnerRuntime(usage?: ComputeUsage): string | undefined {

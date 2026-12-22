@@ -1,5 +1,6 @@
 import { after, test, mock, describe } from 'node:test';
 import assert from 'node:assert';
+import { setupPrOriginReceipt } from './fixtures/prOriginReceipt.js';
 import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
 
 // Mock Octokit used by all helper functions
@@ -2910,7 +2911,7 @@ describe('auto_merge.require_up_to_date', () => {
     const upToDateDecision = { arm: true, reason: 'armed', upToDate: { maxBranchUpdatesPerHour: 3 } };
     /** An auto-merge PR whose checks passed; `behindBy` is how far its head is behind `main`. */
     function mockBehindPR(options: {
-        behindBy: number; mergeableState?: string; checks?: string; prNumber?: number; nativeArmed?: boolean; onMerge?: () => void;
+        behindBy: number; mergeableState?: string; checks?: string; prNumber?: number; baseRepoId?: number; nativeArmed?: boolean; onMerge?: () => void;
     }) {
         const { behindBy, mergeableState = 'behind', checks = 'success' } = options;
         mockOctokit.request.mock.mockImplementation(async (endpoint: string) => {
@@ -2923,7 +2924,9 @@ describe('auto_merge.require_up_to_date', () => {
             if (endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
                 return { data: {
                     state: 'open', labels: [{ name: 'auto-merge' }], draft: false, mergeable: true, mergeable_state: mergeableState, body: '',
-                    base: { ref: 'main' }, head: { ref: 'feature', sha: 'abc123sha', repo: { owner: { login: 'test-owner' } } },
+                    number: options.prNumber ?? 42,
+                    base: { ref: 'main', repo: { id: options.baseRepoId ?? 377, html_url: 'https://github.com/test-owner/test-repo' } },
+                    head: { ref: 'feature', sha: 'abc123sha', repo: { id: 377, html_url: 'https://github.com/other/fork', owner: { login: 'test-owner' } } },
                     ...(options.nativeArmed ? { auto_merge: { enabled_by: { login: 'propr-dev[bot]' } } } : {}),
                 } };
             }
@@ -2982,6 +2985,35 @@ describe('auto_merge.require_up_to_date', () => {
             assert.equal(updateCalls().length, 1);
             assert.equal(mergeCalls().length, 0);
         }
+    });
+
+    test('only the owner requests a behind-branch update for a PR with a verified origin', async t => {
+        await setupPrOriginReceipt(t);
+        const run = async (local: string, prNumber = 42, baseRepoId = 377) => {
+            resetMocks();
+            useUpToDatePolicy();
+            process.env.PROPR_INSTANCE_ID = local;
+            mockBehindPR({ behindBy: 2, prNumber, baseRepoId });
+            await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'origin-check');
+            return updateCalls().length;
+        };
+        assert.equal(await run('instance-a'), 0, 'foreign PR must not receive an update request');
+        assert.equal(mergeCalls().length, 0);
+        assert.equal(calls('POST /repos/{owner}/{repo}/issues/{issue_number}/comments').length, 0);
+        assert.deepEqual(recordedReasons(), []);
+        assert.equal([...redisValues.keys()].some(k => k.startsWith('auto-merge:up-to-date:')), false);
+        assert.equal([...redisSortedSets.values()].some(set => set.size > 0), false);
+        assert.equal(await run('instance-b'), 1, 'owner still updates');
+        assert.equal(await run('instance-a', 42, 378), 1, 'receipt for the head, not the base, is irrelevant');
+        assert.equal(await run('instance-a', 43), 1, 'mismatched PR identity is inconclusive');
+
+        // The narrow update guard is not a new veto on merging an already-current head.
+        resetMocks();
+        useUpToDatePolicy();
+        mockBehindPR({ behindBy: 0, mergeableState: 'clean' });
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'current-head');
+        assert.equal(mergeCalls().length, 1);
+        assert.equal(updateCalls().length, 0);
     });
 
     test('an up-to-date head merges while holding the repository merge ownership', async () => {

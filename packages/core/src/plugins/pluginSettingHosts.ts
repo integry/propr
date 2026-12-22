@@ -7,7 +7,7 @@ const LOOKUP_TIMEOUT_MS = 10_000;
 const defaultLookup: ExtensionLookup = host => dns.lookup(host, { all: true, verbatim: true });
 
 /** Why `host` is not a public endpoint (named after `key`, so the Plugins page shows it on the field), or null. */
-async function hostProblem(key: string, host: string, lookup: ExtensionLookup): Promise<string | null> {
+export async function pluginPublicHostProblem(key: string, host: string, lookup: ExtensionLookup = defaultLookup): Promise<string | null> {
   if (extensionReservedHostname(host)) return `${key} must point to a public address, not the local name ${host}`;
   let timer: NodeJS.Timeout | undefined;
   let addresses: Awaited<ReturnType<ExtensionLookup>>;
@@ -44,7 +44,7 @@ export async function pluginSettingHostProblems(
     const value = result.settings[key];
     const host = pluginHttpsUrlHost(value);
     if (!host || (Object.hasOwn(previous, key) && previous[key] === value)) return null;
-    return hostProblem(key, host, lookup);
+    return pluginPublicHostProblem(key, host, lookup);
   });
   return (await Promise.all(checks)).filter((problem): problem is string => problem !== null);
 }

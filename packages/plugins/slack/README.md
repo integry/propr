@@ -8,7 +8,7 @@ tool output or credentials.
 
 It works in two modes (setting **Delivery mode**):
 
-- **Incoming webhook** (`incoming-webhook`, the default): posts to up to four
+- **Incoming webhook** (`incoming-webhook`, the default): posts to saved
   incoming webhook URLs. Nothing comes back from Slack.
 - **Slack app** (`app`): with your own Slack app, posts with the bot token to
   the repository's channel, **one thread per pull request**. Mentioning the bot
@@ -34,12 +34,16 @@ The full reference (events, message format, threads, mentions, retries) is
 3. Under **Connections**, paste the URL into **Default webhook URL**. It must be
    on `hooks.slack.com` or `hooks.slack-gov.com`, under `/services/`. ProPR stores it sealed and never shows it again; the
    handler never sees it.
-4. Optionally add up to three more webhook URLs (**Webhook URL 2** to **4**) and,
-   in **Settings** › **Repository destinations**, map `owner/repo` to
-   `webhook-2`, `webhook-3`, `webhook-4` or `none`.
+4. Choose **Add webhook URL** to save an additional channel destination, then
+   select it under **Repository destinations** for an individual `owner/repo`.
+   **None** mutes the repository; unmapped repositories use Default. Removing a
+   named destination does not reroute repositories to Default.
 5. In **Settings**, keep or narrow **Events to post**, set a **Review threshold**
    from 1 to 10 (empty uses the review's goal, or 8) and the **ProPR address** for task links.
-6. **Enable** the plugin.
+6. **Enable** the plugin. For named-only delivery, deselect runner events and
+   limit the plugin to repositories mapped to saved webhooks (or mute them
+   with **None**). Runner events always use Default, and an unmapped
+   repository with no Default can produce failed deliveries.
 
 ## Setup: Slack app mode
 
@@ -48,14 +52,13 @@ The full reference (events, message format, threads, mentions, retries) is
    (`https://<your ProPR>/api/plugins/<key>/hooks/events`). Copy it.
 2. In Slack, open [api.slack.com/apps](https://api.slack.com/apps), choose
    **Create New App** › **From a manifest**, pick the workspace and paste the
-   manifest below, with `request_url` replaced by the URL from step 1.
+   manifest below. Leave **Event Subscriptions** off for now.
 3. **Install to Workspace**. Copy the **Bot User OAuth Token** (`xoxb-…`, under
    **OAuth & Permissions**) and the **Signing Secret** (under **Basic
    Information** › **App Credentials**).
 4. In ProPR, under **Connections**, paste them into **Bot token (app mode)** and
    **Signing secret (app mode)**. Both are stored sealed; the handler sees
-   neither. Slack's **Event Subscriptions** page should now show the request URL
-   as *Verified* (re-check it there if you pasted the URL before the secret).
+   neither.
 5. In Slack, invite the bot to each channel it posts to or listens in
    (`/invite @ProPR`).
 6. In **Settings**:
@@ -67,7 +70,14 @@ The full reference (events, message format, threads, mentions, retries) is
    - **Who may start tasks**: Slack member IDs (`U…`/`W…`) and/or a user group
      ID (`S…`). Nobody else can start tasks; they get a polite refusal.
    - **Trigger label**: ProPR's trigger label (`AI` by default).
-7. **Enable** the plugin.
+7. **Enable** the plugin. In Slack, turn on **Event Subscriptions**, set
+   **Request URL** to the ProPR events URL, and subscribe to `app_mention`.
+   Slack verifies the URL only once ProPR is enabled with the signing secret.
+
+For mentions only, clear **Events to post** and set the bot token, signing
+secret, one unambiguous included repository/channel map, and allowed users or a
+user group. No incoming-webhook URL is needed. For app notifications without a
+Default channel, deselect runner events and scope or mute unmapped repositories.
 
 ### Slack app manifest
 
@@ -89,10 +99,6 @@ oauth_config:
       - chat:write
       - usergroups:read
 settings:
-  event_subscriptions:
-    request_url: https://propr.example.com/api/plugins/<key>/hooks/events
-    bot_events:
-      - app_mention
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
@@ -178,8 +184,8 @@ Incoming webhook mode:
       one message with its outcome.
 - [ ] No message shows code, diffs, logs, prompt text, a pull request title or
       the webhook URL.
-- [ ] Add **Webhook URL 2** for another channel and map a repository to
-      `webhook-2`: its events arrive there only. Map it to `none`: nothing
+- [ ] Choose **Add webhook URL**, save another channel, and map a repository to
+      the new destination: its events arrive there only. Map it to `none`: nothing
       arrives for it.
 - [ ] Deselect every event and merge a pull request: nothing is posted.
 - [ ] Send a burst of events (merge several pull requests at once). If

@@ -198,3 +198,44 @@ Private GitHub attachments use ProPR's authenticated media endpoint, including t
 
 - [Repository workflow file](/docs/features/repository-workflow)
 - [Desktop application](/docs/operations/desktop-application)
+
+## Capture an existing PR without changing it
+
+On an open same-repository PR, a human with write access can comment:
+
+- `/preview`: capture the repository's configured default formats.
+- `/preview image Show the checkout confirmation at phone width`: request a PNG.
+- `/preview video Record the filter interaction`: request an MP4.
+
+The repository must have visual previews enabled. A base-branch workflow may restrict the available formats. Guidance can continue on following lines; it is input to the capture recipe, not shell code. ProPR captures the exact PR head accepted when the comment was queued, rechecks the head, comment and permissions before publication, and does not commit, push or deploy. Request a new preview if the head moved. Other kinds of preview, such as evidence attached during normal implementation, keep their existing behavior.
+
+### Provision a standalone capture worker
+
+Standalone capture is off unless an operator supplies a local Docker image **and** the repository supplies a capture recipe. It does not launch a coding agent, use Dot, run on a remote runner, or install dependencies over the network.
+
+1. Provision a trusted, credential-free Linux image on the worker's local Docker daemon. Include `/bin/sh`, Node, GNU tar and any offline build, browser, font or capture dependencies used by the recipe. For video, include FFmpeg with the `libx264` encoder. Do not bake credentials into ENV, files, browser profiles or dependencies; images declaring Docker volumes are rejected.
+2. On that worker set `PROPR_PREVIEW_CAPTURE_IMAGE` to the **local image ID**, not a tag (for example, get it with `docker image inspect --format '{{.Id}}' YOUR_IMAGE`). For a containerized worker, pass the variable into the worker service. The worker must have Docker CLI access to its local Unix socket. It never pulls an image or uses a remote Docker context.
+3. Add a POSIX shell recipe at `.propr/preview.sh`. It runs from the selected head’s source root. The recipe is responsible for actually capturing the application and interpreting any optional context it supports. It must not depend on network access, Git metadata or credentials. Start any fixture server on loopback **inside** the container; use synthetic data.
+
+| Input | Meaning |
+| --- | --- |
+| `PROPR_PREVIEW_TYPES` | Comma-separated requested formats: `image`, `video` or both. |
+| `PROPR_PREVIEW_HEAD_SHA` | Full commit SHA being captured. |
+| `PROPR_PREVIEW_INSTRUCTIONS` | Repository settings and workflow capture instructions. |
+| `PROPR_PREVIEW_CONTEXT` | Optional untrusted guidance from the comment; pass it as data, never evaluate it as shell code. |
+| `PROPR_PREVIEW_OUTPUT_DIR` | Write one regular `preview.png` (image) and/or `preview.mp4` (video), as requested. |
+
+For example, a project with an offline browser fixture could use:
+
+```sh
+set -eu
+# These are your project's capture scripts, not built-in ProPR commands.
+case ",${PROPR_PREVIEW_TYPES}," in
+  *,image,*) node scripts/capture-screen.mjs --context "$PROPR_PREVIEW_CONTEXT" --out "$PROPR_PREVIEW_OUTPUT_DIR/preview.png";;
+esac
+case ",${PROPR_PREVIEW_TYPES}," in
+  *,video,*) node scripts/capture-flow.mjs --context "$PROPR_PREVIEW_CONTEXT" --out "$PROPR_PREVIEW_OUTPUT_DIR/preview.mp4";;
+esac
+```
+
+The container runs as UID/GID 1000 with a read-only root, no host mounts, no external network, no Linux capabilities and no worker credentials. Source, working files and output share a 512 MiB temporary filesystem. Source archives are capped at 64 MiB compressed and 256 MiB expanded. Capture has a two-minute deadline, one CPU, 768 MiB RAM and a 128-process limit. The worker accepts at most one PNG (10 MiB) and one MP4 (32 MiB); normal per-repository publication, privacy and storage limits still apply. A missing requested format is a failure, not a successful combined preview. Results or the reason capture could not run appear on the PR.

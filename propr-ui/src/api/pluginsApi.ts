@@ -1,5 +1,5 @@
 import type { ProprApi } from '@propr/client';
-import { PLUGIN_API_BASE } from '@propr/shared';
+import { PLUGIN_API_BASE, type OutboundWebhookEndpointInput } from '@propr/shared';
 import { API_BASE_URL, apiFetch } from './apiClient';
 
 /**
@@ -19,7 +19,7 @@ export class PluginApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); this.name = 'PluginApiError'; }
 }
 
-async function request<T>(path: string, init?: { method: 'POST' | 'PUT'; body: unknown }): Promise<T> {
+async function request<T>(path: string, init?: { method: 'POST' | 'PUT' | 'DELETE'; body: unknown }): Promise<T> {
   const response = await apiFetch(`${API_BASE_URL}${PLUGIN_API_BASE}${path}`, {
     credentials: 'include', cache: 'no-store',
     ...(init ? { method: init.method, headers: { 'Content-Type': 'application/json', 'X-ProPR-Plugins': '1' }, body: JSON.stringify(init.body) } : {}),
@@ -63,6 +63,14 @@ export const setPluginConnection = (id: string, name: string, value: string | nu
 /** The uninstall must repeat the plugin id. */
 export const uninstallPlugin = (id: string): Plugin =>
   request(plugin(id, '/uninstall'), { method: 'POST', body: { confirm: id } satisfies ProprApi.PluginUninstallRequest });
+export const savePluginOutboundEndpoint = (id: string, endpointId: string | null, data: OutboundWebhookEndpointInput): Plugin =>
+  request(plugin(id, `/outbound-endpoints${endpointId ? segment(endpointId) : ''}`), { method: endpointId ? 'PUT' : 'POST', body: data });
+export const removePluginOutboundEndpoint = (id: string, endpointId: string): Plugin =>
+  request(plugin(id, `/outbound-endpoints${segment(endpointId)}`), { method: 'DELETE', body: {} });
+export const addPluginChatDestination = (id: string, value: ProprApi.PluginChatDestinationCreateRequest): Plugin =>
+  request(plugin(id, '/chat-destinations'), { method: 'POST', body: value });
+export const removePluginChatDestination = (id: string, destinationId: string): Plugin =>
+  request(plugin(id, `/chat-destinations${segment(destinationId)}`), { method: 'DELETE', body: {} });
 export const startPluginOAuth = (id: string, name: string) =>
   request<ProprApi.PluginOAuthStartResponse>(connection(id, name, '/oauth/start'), { method: 'POST', body: {} });
 export const disconnectPluginOAuth = (id: string, name: string): Plugin =>

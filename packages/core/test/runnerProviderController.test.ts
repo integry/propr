@@ -280,6 +280,80 @@ test('an ephemeral machine runs one run and is destroyed when it ends', async t 
   assert.equal(h.fake.machines.size, 0);
 });
 
+test('ephemeral task teardown enriches only its original attempt with a matched provider receipt', async t => {
+  const { PassThrough } = await import('node:stream');
+  const { ProviderRunnerRuntime } = await import('../src/runners/providers/runnerProviderRuntime.js');
+  const { AgentRunSpecBuilder, agentRunNetwork } = await import('../src/agents/runtime/agentRunSpec.js');
+  const { RemoteRunnerRuntime } = await import('../src/agents/runtime/remoteRunnerRuntime.js');
+  const { remoteRunTimelineRecorder } = await import('../src/agents/runtime/remote/remoteRunTimeline.js');
+  for (const receipt of ['matched', 'matched-after-cancellation', 'accepted', 'other-machine', 'other-provisioning'] as const) {
+    await t.test(receipt, async sub => {
+      const h = await harness(sub, { mode: 'ephemeral' });
+      await h.database.schema.createTable('task_history', t => {
+        t.increments('history_id'); t.string('task_id'); t.string('state'); t.string('timestamp'); t.text('reason'); t.text('metadata');
+      });
+      type Row = { history_id: number; task_id: string; state: string; timestamp: string; reason: string; metadata: string };
+      const rows = () => h.database<Row>('task_history').where({ task_id: 'original-task' }).orderBy('history_id');
+      const meta = (row: Row) => JSON.parse(row.metadata) as { remoteRunner?: { step?: string; status?: string; providerMachineRemovedAt?: string }; cancellationReason?: string };
+      let before: Row[] = [];
+      const destroy = h.fake.handlers.destroy;
+      h.fake.handlers.destroy = async (input, ctx) => {
+        assert.ok(input.kind === 'runner_destroy' && input.machineId);
+        await until(async () => (await rows()).some(row => meta(row).remoteRunner?.status === 'completed'), 'machine-ready history');
+        if (receipt === 'matched-after-cancellation') {
+          const original = (await rows()).find(row => meta(row).remoteRunner?.status === 'completed')!;
+          // A later matching-looking row must not receive the old attempt's receipt.
+          await h.database<Row>('task_history').insert({ task_id: original.task_id, state: original.state,
+            timestamp: original.timestamp, reason: 'Different attempt', metadata: original.metadata });
+          // Closing the issue commits canonical cancellation while the provider serves DELETE.
+          await h.database<Row>('task_history').insert({ task_id: original.task_id, state: 'cancelled', timestamp: new Date().toISOString(),
+            reason: 'Issue closed by owner', metadata: JSON.stringify({ cancellationReason: 'cancelled_issue_closed' }) });
+        }
+        before = await rows();
+        await destroy(input, ctx);
+        if (receipt === 'accepted') return;
+        return { removedMachineId: receipt === 'other-machine' ? 'other' : input.machineId,
+          provisioningId: receipt === 'other-provisioning' ? 'other' : input.provisioningId };
+      };
+      const runtime = new ProviderRunnerRuntime(h.definitions[0], {
+        controller: async () => h.controller, provider: () => undefined,
+        timeline: remoteRunTimelineRecorder(undefined, async () => h.database),
+        machineRuntime: () => ({
+          kind: 'remote', capabilities: RemoteRunnerRuntime.capabilities,
+          start: spec => ({ spec, stdout: new PassThrough().end(), stderr: new PassThrough().end(),
+            wait: async () => ({ stdout: '', stderr: '', exitCode: 0, messageTimestamps: new Map<string, string>() }),
+            stop: async () => {}, inspect: async () => ({ liveness: 'stopped', name: spec.name, diagnostics: [] }), isAlive: async () => false }),
+        }),
+      });
+      const spec = new AgentRunSpecBuilder({ agentType: 'codex', image: 'agent:test', name: 'attempt-a', stdin: true,
+        network: agentRunNetwork('bridge'), workspace: { hostPath: '/tmp/work', containerPath: '/work', readOnly: false },
+      }).workspaceMount().command('codex', 'exec').build();
+      const completed = runtime.start(spec, { taskId: 'original-task' }).wait();
+      await until(() => h.fake.machines.size === 1, 'fake machine provision');
+      await h.join();
+      await completed;
+      const after = await rows();
+      if (receipt === 'matched-after-cancellation') {
+        assert.equal(after.at(-1)?.reason, 'Issue closed by owner');
+        assert.equal(meta(after.at(-1)!).cancellationReason, 'cancelled_issue_closed');
+        assert.deepEqual(await h.database<Row>('task_history').where({ task_id: 'original-task' })
+          .orderBy('timestamp', 'desc').orderBy('history_id', 'desc').first(), before.at(-1));
+      }
+      if (!receipt.startsWith('matched')) {
+        assert.deepEqual(after, before, 'a successful destroy without a matching receipt does not prove removal');
+        return;
+      }
+      const original = before.find(row => meta(row).remoteRunner?.step === 'machine' && meta(row).remoteRunner?.status === 'completed')!;
+      const enriched = after.find(row => row.history_id === original.history_id)!;
+      const observedAt = meta(enriched).remoteRunner?.providerMachineRemovedAt;
+      assert.ok(observedAt && Number.isFinite(Date.parse(observedAt)), 'the original attempt carries the provider observation');
+      assert.deepEqual(after, before.map(row => row === original ? { ...row, metadata: JSON.stringify({ ...meta(row),
+        remoteRunner: { ...meta(row).remoteRunner, providerMachineRemovedAt: observedAt } }) } : row),
+      'only the exact original row metadata can change; no new lifecycle row');
+    });
+  }
+});
+
 test('an ephemeral machine whose run stopped waiting before it joined is destroyed once idle', async t => {
   const h = await harness(t, { mode: 'ephemeral' });
   const aborts = new AbortController();

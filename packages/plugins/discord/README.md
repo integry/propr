@@ -19,9 +19,10 @@ The full reference (events, message format, retries) is
 3. Under **Connections**, paste the URL into **Default webhook URL**. It must be
    on `discord.com`, `discordapp.com`, `ptb.discord.com` or `canary.discord.com`, under `/api/webhooks/` or `/api/v10/webhooks/`. ProPR stores it sealed and never shows it again; the
    handler never sees it.
-4. Optionally add up to three more webhook URLs (**Webhook URL 2** to **4**) and,
-   in **Settings** › **Repository destinations**, map `owner/repo` to
-   `webhook-2`, `webhook-3`, `webhook-4` or `none`.
+4. Choose **Add webhook URL** to save an additional channel destination, then
+   select it under **Repository destinations** for an individual `owner/repo`.
+   **None** mutes the repository; unmapped repositories use Default. Removing a
+   named destination does not reroute repositories to Default.
 5. In **Settings**, keep or narrow **Events to post**, set a **Review threshold**
    from 1 to 10 (empty uses the review's goal, or 8) and the **ProPR address** for task links.
 6. **Enable** the plugin.
@@ -30,7 +31,7 @@ The full reference (events, message format, retries) is
 
 | File | Purpose |
 | --- | --- |
-| `manifest.json` | Four webhook URL connections (`token` with `secretUrl`), the settings and the subscriptions. |
+| `manifest.json` | Default and legacy webhook URL connections (`token` with `secretUrl`), the settings and the subscriptions. |
 | `handlers.ts` | `notify`: posts one message per selected event to its destination. |
 | `format.ts` | The Discord message format and how its error answers read. |
 | `fixtures/messages.json` | Hand-written expected request bodies, one per event kind. |
@@ -61,8 +62,8 @@ CI cannot reach Discord. Run this against a test channel.
       one message with its outcome.
 - [ ] No message shows code, diffs, logs, prompt text, a pull request title or
       the webhook URL.
-- [ ] Add **Webhook URL 2** for another channel and map a repository to
-      `webhook-2`: its events arrive there only. Map it to `none`: nothing
+- [ ] Choose **Add webhook URL**, save another channel, and map a repository to
+      the new destination: its events arrive there only. Map it to `none`: nothing
       arrives for it.
 - [ ] Deselect every event and merge a pull request: nothing is posted.
 - [ ] Send a burst of events (merge several pull requests at once). If

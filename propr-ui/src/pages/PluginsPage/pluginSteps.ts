@@ -1,6 +1,7 @@
+import { SLACK_CONFIGURE_HINTS, SLACK_CONNECT_HINTS } from '@propr/shared';
 import type { PluginView } from '../../api/pluginsApi';
 import { missingRequiredSettings, settingsOf } from './pluginSettingsUi';
-import { commandTargets, formatWhen, mcpServersOf, neededConnections, usesRepositoryLimit } from './pluginUi';
+import { commandTargets, formatWhen, mcpServersOf, neededConnections, slackMentionsOnly, slackSetupWarnings, usesRepositoryLimit } from './pluginUi';
 import type { PluginRunners } from './usePluginRunners';
 
 export type PluginStepKey = 'install' | 'connect' | 'configure' | 'enable' | 'use';
@@ -32,6 +33,11 @@ function installStep(view: PluginView): PluginStepStatus {
 
 function connectStep(view: PluginView): PluginStepStatus {
   const installed = Boolean(view.installation);
+  if (view.outboundWebhookEndpoints) return {
+    key: 'connect', number: 2, title: 'Connect', done: installed, summary: 'Signing secrets are managed with each endpoint in Configure.',
+  };
+  const slackHint = view.id === 'slack' ? view.enableBlockers.find(reason => SLACK_CONNECT_HINTS.includes(reason)) : undefined;
+  if (slackHint) return { key: 'connect', number: 2, title: 'Connect', done: false, summary: slackHint };
   const needed = neededConnections(view);
   const missing = needed.filter(c => c.state !== 'connected');
   // A stored token the service refused afterwards is not done: setup has to replace it.
@@ -47,6 +53,14 @@ function connectStep(view: PluginView): PluginStepStatus {
 
 function configureStep(view: PluginView): PluginStepStatus {
   const { installation, manifest } = view;
+  if (view.outboundWebhookEndpoints) {
+    const { endpoints } = view.outboundWebhookEndpoints;
+    const ready = endpoints.filter(endpoint => endpoint.url && endpoint.hasSigningSecret).length;
+    return { key: 'configure', number: 3, title: 'Configure', done: ready > 0,
+      summary: ready > 0 ? plural(ready, 'signed endpoint ready.', 'signed endpoints ready.') : 'Add an endpoint with a signing secret.' };
+  }
+  const slackHint = view.id === 'slack' ? view.enableBlockers.find(reason => SLACK_CONFIGURE_HINTS.includes(reason)) : undefined;
+  if (slackHint) return { key: 'configure', number: 3, title: 'Configure', done: false, summary: slackHint };
   const missing = missingRequiredSettings(view);
   const done = Boolean(installation) && missing.length === 0;
   if (!installation) return { key: 'configure', number: 3, title: 'Configure', done, summary: 'Install the plugin first.' };
@@ -89,6 +103,7 @@ export function runnerUseSummary(runners: PluginRunners): { done: boolean; summa
 
 /** What the plugin does once it is on, in one line, for a plugin without a runner type. */
 function readySummary(view: PluginView): string {
+  if (slackMentionsOnly(view)) return 'Receives Slack mentions. ProPR event notifications are off.';
   const contributes = view.manifest?.contributes;
   if (!contributes) return 'Ready.';
   const parts: string[] = [];
@@ -104,6 +119,7 @@ function readySummary(view: PluginView): string {
 function inUseStep(view: PluginView, runners: PluginRunners): PluginStepStatus {
   const step = { key: 'use' as const, number: 5, title: 'Use it' };
   if (!view.installation?.enabled) return { ...step, done: false, summary: 'Turn the plugin on first.' };
+  if (slackSetupWarnings(view).length) return { ...step, done: false, summary: 'Complete Slack setup first.' };
   if (view.manifest?.contributes.runnerProviders?.length) return { ...step, ...runnerUseSummary(runners) };
   return { ...step, done: true, summary: readySummary(view) };
 }

@@ -244,6 +244,7 @@ interface PullRequestState {
     baseSha?: string;
     labels?: Array<{ name: string }>;
     headRepo?: { full_name: string } | null;
+    baseRepo?: { id: number; html_url: string };
 }
 
 function pullRequest(options: PullRequestState = {}) {
@@ -254,13 +255,16 @@ function pullRequest(options: PullRequestState = {}) {
         mergeable_state: options.mergeableState ?? (options.mergeable === null ? 'unknown' : 'dirty'),
         draft: options.draft ?? false,
         head: { ref: 'feature-branch', sha: options.headSha ?? 'head-sha-123', repo: options.headRepo === undefined ? { full_name: 'test-owner/test-repo' } : options.headRepo },
-        base: { ref: 'main', sha: options.baseSha ?? 'base-sha-456' },
+        base: { ref: 'main', sha: options.baseSha ?? 'base-sha-456', repo: options.baseRepo },
         labels: options.labels ?? [{ name: 'AI' }],
     };
 }
 
 /** Mock a GraphQL page or successive per-PR REST reads. */
-function routeGitHub(reads: Record<number, PullRequestState[]>, list: number[] = Object.keys(reads).map(Number)) {
+function routeGitHub(
+    reads: Record<number, PullRequestState[]>, list: number[] = Object.keys(reads).map(Number),
+    graphRepo?: { fullDatabaseId: string; url: string },
+) {
     const counters = new Map<number, number>();
     mockOctokit.graphql.mock.mockImplementation(async (_query: string, params: { after: string | null; first: number }) => {
         const start = Number(params.after ?? 0);
@@ -273,7 +277,7 @@ function routeGitHub(reads: Record<number, PullRequestState[]>, list: number[] =
                 headRepository: pr.head.repo, baseRefName: pr.base.ref, baseRefOid: pr.base.sha,
             };
         });
-        return { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: end < list.length, endCursor: String(end) } } } };
+        return { repository: { ...graphRepo, pullRequests: { nodes, pageInfo: { hasNextPage: end < list.length, endCursor: String(end) } } } };
     });
     mockOctokit.request.mock.mockImplementation(async (route: string, params: { pull_number?: number }) => {
         if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
@@ -334,6 +338,28 @@ describe('mergeConflictDetector - pull_request events', () => {
         assert.deepEqual({ outcome: result?.outcome, reason: result?.reason }, { outcome: 'skipped', reason: 'auto_resolve_disabled' });
         assert.equal(mockOctokit.request.mock.callCount(), 0);
         assert.deepEqual(skipReasons(), ['auto_resolve_disabled']);
+    });
+
+    test('only proven foreign ownership suppresses the conflict reservation and queue', async () => {
+        const baseRepo = { id: 713, html_url: 'https://github.com/current/repo-name' };
+        const policy = mock.fn(async () => (repository: unknown, number: unknown) => {
+            assert.deepEqual(repository, baseRepo);
+            return number === 42 ? 'foreign' as const : number === 43 ? 'self' as const : 'unknown' as const;
+        });
+        routeGitHub({ 42: [{ mergeable: null }, { baseRepo }], 43: [{ baseRepo }], 44: [{ baseRepo }] });
+        const redis = createMockRedis();
+        const event = (prNumber: number) => handlePullRequestConflictDetection(createMockPREvent({ prNumber }), redis, 'cid',
+            { ...deps, readPrOrigins: policy });
+        assert.equal((await event(42))?.reason, 'foreign_pr_origin');
+        assert.equal(redis.eval.mock.callCount(), 0, 'foreign PR consumes no attempt');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const quiet = mockLoggerInstance.debug.mock.calls.find(call =>
+            (call.arguments[0] as { reason?: string }).reason === 'foreign_pr_origin');
+        assert.ok(quiet, 'the skip is still explainable at debug level');
+        assert.equal((await event(43))?.outcome, 'queued');
+        assert.equal((await event(44))?.outcome, 'queued');
+        assert.equal(redis.eval.mock.callCount(), 2);
+        assert.equal(mockQueueAdd.mock.callCount(), 2);
     });
 
     test('a repository override enables the feature when the instance default is off', async () => {
@@ -557,9 +583,30 @@ describe('mergeConflictDetector - push events', () => {
         const [, data] = mockQueueAdd.mock.calls[0].arguments as [string, Record<string, unknown>];
         assert.equal(data.triggerSource, 'push');
         assert.equal(mockOctokit.graphql.mock.callCount(), 1);
+        assert.doesNotMatch(String(mockOctokit.graphql.mock.calls[0].arguments[0]), /\bfullDatabaseId\b/);
         assert.deepEqual(mockOctokit.graphql.mock.calls[0].arguments[1], {
             owner: 'test-owner', repo: 'test-repo', base: 'main', first: 30, after: null,
         });
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
+    });
+
+    test('push fan-out uses the authenticated base repository once per page and never adds REST reads', async () => {
+        const url = 'https://github.com/current/repo-name';
+        routeGitHub({ 42: [{}], 43: [{}] }, [42, 43], { fullDatabaseId: '4294967297', url });
+        const readPrOrigins = mock.fn(async () => (repository: unknown, number: unknown) => {
+            assert.deepEqual(repository, { id: 4_294_967_297, html_url: url });
+            return number === 42 ? 'foreign' as const : 'self' as const;
+        });
+        const redis = createMockRedis();
+        const results = await handlePushConflictDetection(createMockPushEvent(), redis, 'cid', { ...deps, readPrOrigins });
+        assert.deepEqual(results.map(result => [result.prNumber, result.outcome, result.reason]), [
+            [42, 'skipped', 'foreign_pr_origin'], [43, 'queued', undefined],
+        ]);
+        assert.equal(readPrOrigins.mock.callCount(), 1);
+        assert.equal(redis.eval.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.match(String(mockOctokit.graphql.mock.calls[0].arguments[0]), /\bfullDatabaseId url\b/);
+        assert.equal(mockOctokit.graphql.mock.callCount(), 1);
         assert.equal(mockOctokit.request.mock.callCount(), 0);
     });
 
@@ -630,6 +677,21 @@ describe('mergeConflictDetector - sweep', () => {
         const third = await sweep();
         assert.equal(third[0]?.prNumber, 1, 'the cursor wraps to the first page after the last');
         assert.deepEqual(cursors(), [null, '30', null]);
+    });
+
+    test('a sweep does not round an imprecise repository ID into another origin', async () => {
+        routeGitHub({ 42: [{}] }, [42], { fullDatabaseId: '9007199254740993', url: 'https://github.com/current/repo-name' });
+        const readPrOrigins = mock.fn(async () => (repository: unknown) => {
+            assert.equal(repository, undefined);
+            return 'unknown' as const;
+        });
+        const redis = createMockRedis();
+        const results = await sweepConflictedPullRequests({ repositories: ['test-owner/test-repo'], redisClient: redis,
+            deps: { ...deps, readPrOrigins } });
+        assert.equal(results[0]?.outcome, 'queued');
+        assert.equal(redis.eval.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
     });
 
     test('a cursor past the end wraps on the next sweep without a second request', async () => {

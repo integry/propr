@@ -10,6 +10,7 @@ import { listRepositoryEvents, subscribeRepositoryEventAppends } from '../servic
 import { officialPluginCatalog } from './pluginCatalog.js';
 import { effectivePluginPermissions, type PluginInstallationTarget } from './pluginContext.js';
 import { runPluginHandler, type RunPluginHandlerOptions } from './pluginHandlerRunner.js';
+import { claimPluginDeliveryAttempt, isSkippedNamedChatAttempt, skippedNamedChatAttempt } from './pluginDeliveryClaims.js';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
 import {
   attemptOutcome, clipError, journalHead, notifyAdministratorsOfDegradedPlugin, owedNoticesWith, pluginDeliveryId, pluginPauseAfterFailures, restartPluginDispatch, sendPendingDegradedNotices, storedLogs,
@@ -317,7 +318,7 @@ export class PluginDispatcher {
         if (row.status === 'succeeded' || row.status === 'failed' || row.status === 'skipped') continue;
         if (row.status !== 'running' && Number(row.next_attempt_at ?? 0) > this.now()) throw new Blocked();
         const status = await this.attempt(installation, row, event);
-        if (status !== 'succeeded' && status !== 'failed') throw new Blocked();
+        if (status !== 'succeeded' && status !== 'failed' && status !== 'skipped') throw new Blocked();
       }
       await this.fenced(installation, trx => trx('plugin_delivery_cursors').where({ plugin_id: pluginId, repository }).where('cursor_seq', '<', event.seq).update({ cursor_seq: event.seq }));
     }
@@ -426,25 +427,23 @@ export class PluginDispatcher {
     // The claim is fenced: only while this dispatcher still holds the lease of the installation and start it read,
     // the installation is still that one and enabled, and the record is unchanged. The lease is renewed in the same
     // write, so a worker suspended since `admit` (its lease taken over meanwhile) never starts the handler.
-    const marked = await this.fenced(installation, async trx => {
-      const enabled = await trx('plugin_installations').where({ plugin_id: pluginId, installed_at: installation.target.record.installedAt, enabled: true }).first('plugin_id');
-      if (!enabled) return 0;
-      const now = this.now();
-      await trx('plugin_dispatch').where({ plugin_id: pluginId, lease_owner: this.owner }).update({ lease_expires_at: now + (this.options.leaseMs ?? DEFAULT_LEASE_MS) });
-      return trx('plugin_deliveries').where({ id: row.id, status: row.status, attempt: row.attempt }).update({ status: 'running', attempt, started_at: now, finished_at: null });
-    });
-    if (marked !== 1) throw new Stopped();
+    const claimed = await this.fenced(installation, trx => claimPluginDeliveryAttempt(trx, {
+      target: installation.target, row, event, owner: this.owner, now: this.now(), leaseMs: this.options.leaseMs ?? DEFAULT_LEASE_MS,
+    }));
+    if (!claimed) throw new Stopped();
+    installation.target = claimed.target;
     installation.attempts++;
     let run: PluginHandlerRun;
     try {
-      run = await (this.options.run ?? runPluginHandler)(installation.target, row.handler!, { kind: 'event', event, deliveryId: row.delivery_id, attempt, ...(manual ? { manual: true } : {}) }, { ...this.options, database: this.database });
+      run = claimed.skip ? skippedNamedChatAttempt(claimed.skip, this.now()) : await (this.options.run ?? runPluginHandler)(installation.target, row.handler!, { kind: 'event', event, deliveryId: row.delivery_id, attempt, ...(manual ? { manual: true } : {}) }, { ...this.options, database: this.database });
     } catch (error) {
       // The runner never throws; a replacement that does still only fails this attempt.
       run = { outcome: 'failed', timedOut: false, durationMs: 0, error: error instanceof Error ? error.message : 'The handler failed', logs: [] };
     }
     const now = this.now();
     // A permanent failure is not retried; a handler's Retry-After replaces the scheduled wait (the attempt still counts).
-    const { status, nextAttemptAt } = attemptOutcome(run, attempt, { delays: this.delays, now, final: manual });
+    const { status, nextAttemptAt } = isSkippedNamedChatAttempt(installation.target, row, run)
+      ? { status: 'skipped' as const, nextAttemptAt: null } : attemptOutcome(run, attempt, { delays: this.delays, now, final: manual });
     const health: { notice: boolean; paused: boolean } = { notice: false, paused: false };
     await this.database.transaction(async trx => {
       // A dispatcher that lost the lease while the handler ran records nothing: the lease holder delivers it again, with the same id.
@@ -454,7 +453,8 @@ export class PluginDispatcher {
         status, manual: false, finished_at: now, duration_ms: run.durationMs, timed_out: run.timedOut, error: clipError(run.error), logs: storedLogs(run.logs),
         next_attempt_at: nextAttemptAt,
       });
-      Object.assign(health, await this.recordHealth(trx, state, run, now));
+      if (status === 'skipped') health.paused = state.paused_at !== null; // No transport: preserve health and respect a concurrent pause.
+      else Object.assign(health, await this.recordHealth(trx, state, run, now));
     });
     if (health.notice) await this.sendNotices(pluginId);
     if (health.paused) throw new Stopped();

@@ -76,6 +76,13 @@ const PluginContributions = z.object({
   skills: z.array(z.object({ name: z.string(), managed: z.object({ kind: z.literal('skill'), bundleId: z.string(), ...managedState }).nullable(), href: z.string() })),
   automationTemplates: z.array(z.object({ id: z.string(), catalogId: z.string().describe('The template id in the automation template catalog.'), available: z.boolean().describe('Listed in the catalog: the plugin is enabled.'), href: z.string() })),
 }).describe('The managed extension library items and automation templates the plugin contributes; items are null until the plugin is installed.');
+const PluginOutboundWebhookEndpoints = z.object({
+  endpoints: z.array(z.object({
+    id: z.string(), url: z.string(), events: z.array(z.string()), repositories: z.array(z.string()), hasSigningSecret: z.boolean(),
+  })),
+  eventOptions: z.array(z.string()),
+  limit: z.number(),
+});
 const pluginViewShape = {
   id: z.string(),
   available: z.boolean().describe('The plugin is in this ProPR version\'s registry.'),
@@ -86,6 +93,9 @@ const pluginViewShape = {
   needsApproval: z.boolean().describe('The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant.'),
   pendingPermissions: z.array(permission),
   pendingAcknowledgements: z.array(z.object({ server: z.string(), package: z.string(), version: z.string(), secretEnv: z.array(z.string()) })),
+  chatWebhookDestinations: z.object({ destinations: z.array(z.object({ id: z.string(), name: z.string() })), limit: z.number() })
+    .optional().describe('Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned.'),
+  outboundWebhookEndpoints: PluginOutboundWebhookEndpoints.optional().describe('Configured outbound endpoints; signing secrets are never returned.'),
   enableBlockers: z.array(z.string()).describe('Why enabling is refused right now; empty when it can be enabled.'),
   contributions: PluginContributions.optional(),
   commands: z.array(z.object({
@@ -106,6 +116,21 @@ export const PluginDetailResponse = component('PluginDetailResponse', z.object({
   audit: z.array(z.object({ action: z.enum(PLUGIN_AUDIT_ACTIONS), actor: z.string(), at: z.number(), detail: z.object({}).loose() })).describe('The newest 50 management actions, newest first.'),
 }) }));
 export const PluginResponse = component('PluginResponse', z.object({ plugin: PluginView }));
+export const PluginChatDestinationCreateRequest = component('PluginChatDestinationCreateRequest', z.strictObject({
+  name: z.string().min(1).max(64), url: z.string().max(4096).describe('Write-only HTTPS webhook URL on the provider’s documented hosts and path; never returned.'),
+}));
+const outboundEndpointFields = {
+  url: z.string().max(500),
+  events: z.array(z.string()),
+  repositories: z.array(z.string()).max(256),
+};
+const signingSecret = z.string().min(32).max(4096).describe('Write-only signing secret; never returned.');
+export const PluginOutboundEndpointCreateRequest = component('PluginOutboundEndpointCreateRequest', z.strictObject({
+  ...outboundEndpointFields, signingSecret,
+}));
+export const PluginOutboundEndpointEditRequest = component('PluginOutboundEndpointEditRequest', z.strictObject({
+  ...outboundEndpointFields, signingSecret: signingSecret.optional().describe('Omit to keep the current signing secret. Never returned.'),
+}));
 export const PluginAcknowledgementRequest = component('PluginAcknowledgementRequest', z.strictObject({
   acknowledgements: z.array(z.string()).optional().describe('Package servers whose secret variables the administrator confirms are readable by the agent CLI, its shell tools and repository setup scripts in the task container.'),
 }));

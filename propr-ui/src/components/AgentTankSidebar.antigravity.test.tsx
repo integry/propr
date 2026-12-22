@@ -4,7 +4,6 @@ import { getAgentTankUsage } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
 import AgentTankSidebar from './AgentTankSidebar';
 import { formatUsagePercent, getPrimaryMetric } from './agentTankMetrics';
-import { formatDateTime } from '../utils/dateFormat';
 
 vi.mock('../api/revertApi', () => ({
   getAgentTankUsage: vi.fn(),
@@ -82,7 +81,7 @@ describe('AgentTankSidebar Antigravity rows', () => {
     mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { work: agent } });
     await renderSidebar();
 
-    expect(screen.getByText('Weekly')).toHaveAttribute('title', `Claude and GPT · Weekly Limit · Resets at ${formatDateTime(resets)}`);
+    expect(screen.getByText('Weekly')).not.toHaveAttribute('title');
     expect(screen.getByRole('button', { name: 'Claude and GPT · Weekly Limit 10.98% used' })).toHaveTextContent('Weekly10.98%');
     expect(screen.getByText('Custom weekly quota')).toBeInTheDocument();
     expect(getPrimaryMetric(agent)).toMatchObject({
@@ -136,27 +135,27 @@ describe('AgentTankSidebar Antigravity rows', () => {
 
     expect(screen.getByText('Claude and GPT')).toBeInTheDocument();
     expect(screen.getByText('Claude Sonnet 9.1'))
-      .toHaveAttribute('title', 'Claude Sonnet 9.1');
+      .not.toHaveAttribute('title');
     expect(screen.queryByText('claude-sonnet-9-1-20990101')).not.toBeInTheDocument();
     expect(response.agents.antigravity.usage!.models!.at(-1)?.model)
       .toBe('claude-sonnet-9-1-20990101');
   });
 
-  it('keeps the full window name and reset countdown in the tooltip', async () => {
+  it('does not duplicate reset details in native tooltips', async () => {
     await renderSidebar();
 
     expect(screen.getAllByText('Weekly')[0])
-      .toHaveAttribute('title', 'Gemini · Weekly Limit · Resets in 136h 1m');
+      .not.toHaveAttribute('title');
     expect(screen.getAllByText('5h')[0])
-      .toHaveAttribute('title', 'Gemini · Five Hour Limit · Resets in 4h 37m');
+      .not.toHaveAttribute('title');
   });
 
-  it('keeps the full window name alone when Agent Tank reports no reset window', async () => {
+  it('does not add native tooltips to windows without reset data', async () => {
     await renderSidebar();
 
     expect(screen.getAllByText('Weekly')[1])
-      .toHaveAttribute('title', 'Claude and GPT · Weekly Limit');
+      .not.toHaveAttribute('title');
     expect(screen.getAllByText('5h')[1])
-      .toHaveAttribute('title', 'Claude and GPT · Five Hour Limit');
+      .not.toHaveAttribute('title');
   });
 });

@@ -15,6 +15,7 @@ import {
   TOKEN_OUTLIER_SETTING_NAMES,
 } from '@propr/shared';
 
+import { validatePluginDestinationLimits } from './pluginDestinationSettings.js';
 import { validateEpicCoverageSetting } from './epicReviewSettings.js';
 export { reviewContextBudgetSettingsResponse } from './epicReviewSettings.js';
 
@@ -249,6 +250,7 @@ async function normalizePrReviewContextSettings(settings: Record<string, unknown
       error: `pr_review_context_budget_percent must be one of ${REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS.join(', ')}`,
     });
   }
+  validatePluginDestinationLimits(settings);
   validateEpicCoverageSetting(settings);
   if ('pr_review_repository_access' in settings && !isValidReviewRepositoryAccess(settings.pr_review_repository_access)) {
     throw new ConfigRouteError(400, {

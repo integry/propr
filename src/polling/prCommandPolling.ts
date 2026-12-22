@@ -1,5 +1,5 @@
-import { prCommandAttemptName } from '@propr/shared';
-import { logger, processCommentEvent, type CommentEventConfig, type CommentPayload } from '@propr/core';
+import { parseCommandLine, prCommandAttemptName } from '@propr/shared';
+import { logger, processCommentEvent, type AgentIntakeBlocker, type CommentEventConfig, type CommentPayload } from '@propr/core';
 import type { Redis } from 'ioredis';
 
 /**
@@ -37,6 +37,7 @@ async function dispatchPolledCommand(
     // REST has the original author and the current body, but not who edited
     // it. Never authorize changed instructions as if their creator wrote them.
     if (comment.updated_at && comment.updated_at !== comment.created_at) return;
+    if (!comment.updated_at && parseCommandLine(comment.body)?.name === 'preview') return;
     const { owner, repo, correlationId } = context;
     const { config, onDeferred } = options;
     const review = comment.pull_request_review_id !== undefined;
@@ -47,15 +48,15 @@ async function dispatchPolledCommand(
         comment: { ...comment, body: comment.body ?? '', updated_at: comment.updated_at ?? comment.created_at },
         ...(review ? { pull_request: pr } : { issue: { number: pr.number, pull_request: {} } }),
     } as CommentPayload;
+    const readiness: { blocker?: AgentIntakeBlocker | null } = {};
     const result = await processCommentEvent(payload, review ? 'pull_request_review_comment' : 'issue_comment', correlationId, {
         ...config,
         readIntakeBlocker: async () => {
-            const blocker = await config.readIntakeBlocker?.();
-            if (blocker) onDeferred();
-            return blocker ?? null;
+            readiness.blocker = await config.readIntakeBlocker?.() ?? null;
+            return readiness.blocker;
         },
     });
-    if (result?.status === 'blocked') onDeferred();
+    if (result?.status === 'blocked' || (readiness.blocker && result?.reason === readiness.blocker)) onDeferred();
 }
 
 export function hasReceipt(commentsByTime: ListedComment[], comment: ListedComment, botUsername: string): boolean {

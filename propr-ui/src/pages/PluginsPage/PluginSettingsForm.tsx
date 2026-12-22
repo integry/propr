@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import type { PluginSettingValue } from '@propr/shared';
 import type { PluginView } from '../../api/pluginsApi';
+import { chatRoutingOptions } from './pluginChatWebhookUi';
 import { PluginSettingField } from './PluginSettingFields';
 import { primaryButtonClass } from './pluginUi';
 import { apiSettingErrors, clientSettingErrors, draftsOf, settingsOf, settingsPayload, type SettingDraft } from './pluginSettingsUi';
@@ -59,6 +60,7 @@ export function PluginSettingsForm({ view, busy, apiError, repositories, onSave 
     await onSave(settingsPayload(settings, drafts, saved));
   };
   const invalid = keys.some(key => errorOf(key));
+  const chatOptions = chatRoutingOptions(view);
   return (
     <form aria-label="Plugin settings" noValidate data-testid="plugin-settings-form" className="space-y-4" onSubmit={event => void submit(event)}>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
@@ -66,7 +68,7 @@ export function PluginSettingsForm({ view, busy, apiError, repositories, onSave 
         {keys.map(key => (
           <div key={key} data-testid="plugin-setting" data-setting={key}>
             <PluginSettingField name={key} setting={settings.properties[key]} draft={drafts[key]} required={settings.required.includes(key)}
-              error={errorOf(key)} disabled={busy} repositories={repositories} pluginId={view.id} onChange={draft => change(key, draft)} />
+              error={errorOf(key)} disabled={busy} repositories={repositories} pluginId={view.id} localOptions={key === 'repositoryDestinations' ? chatOptions : undefined} onChange={draft => change(key, draft)} />
           </div>
         ))}
       </fieldset>

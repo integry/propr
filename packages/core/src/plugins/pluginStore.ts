@@ -1,7 +1,7 @@
 import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  PLUGIN_CONNECTION_VALUE_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
+  OUTBOUND_WEBHOOK_PLUGIN_ID, PLUGIN_CONNECTION_VALUE_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
   type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
@@ -21,6 +21,10 @@ import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { deletePluginState } from './pluginStateStore.js';
 import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
+import { slackSetupBlockers } from './slackSetupReadiness.js';
+import { chatWebhookView } from './chatWebhookDestinations.js';
+import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
+import { PLUGIN_WEBHOOK_DESTINATION_TABLE } from './pluginWebhookDestinations.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
 import { pluginCommandConflicts } from './pluginCommands.js';
 import { deletePluginCommandSettings, pluginCommandSettingViews, setPluginCommandWrite, setPluginSharedCommandOwner } from './pluginCommandSettings.js';
@@ -134,8 +138,11 @@ export class PluginStore {
   }
   /** The state view with OAuth connection states and the managed items and templates the plugin contributes. */
   private async view(pluginId: string, { manifest, row, secrets }: Loaded, library?: Awaited<ReturnType<ExtensionLibraryStore['head']>>['snapshot'], templateIds?: Map<string, Map<string, string>>): Promise<PluginView> {
-    const view = pluginView(pluginId, manifest, row, secrets);
-    if (!manifest) return view;
+    const raw = pluginView(pluginId, manifest, row, secrets);
+    if (!manifest) return raw;
+    const { setupBlockers = [], ...chat } = await chatWebhookView(this.database, manifest, row, secrets);
+    const view = { ...raw, ...await outboundWebhookView(this.database, manifest, row, secrets), ...chat };
+    view.enableBlockers.push(...setupBlockers);
     // A disabled plugin whose command another enabled plugin has cannot be enabled: say so before the attempt.
     const base = row && !row.enabled ? { ...view, enableBlockers: [...view.enableBlockers, ...await this.commandConflicts(pluginId, manifest, this.database)] } : view;
     const snapshot = library ?? (await this.library.head()).snapshot;
@@ -228,6 +235,7 @@ export class PluginStore {
       const row = PluginStore.installed(loaded); const manifest = PluginStore.current(loaded);
       const result = validatePluginSettings(manifest.settings, settings);
       if (!result.ok) throw new PluginError(400, result.errors.join('; '));
+      await assertLegacyEndpointAdmission(trx, { row, manifest, secrets: loaded.secrets }, { settings: result.settings });
       const missing = missingRequiredPluginSettings(manifest.settings, result.settings);
       if (row.enabled && missing.length) throw new PluginError(409, `Required settings cannot be removed while the plugin is enabled: ${missing.join(', ')}`);
       const previous = installationRecord(row).settings;
@@ -248,6 +256,7 @@ export class PluginStore {
     if (!manifest?.outboundHostsFromSettings.length) return;
     await this.authorize(actor);
     const row = await this.database('plugin_installations').where({ plugin_id: pluginId }).first() as PluginInstallationRow | undefined;
+    await vetLegacyEndpointSettings(this, manifest, row, settings);
     const problems = await pluginSettingHostProblems(manifest, settings, row ? installationRecord(row).settings : {}, this.hostLookup);
     if (problems.length) throw new PluginError(400, problems.join('; '));
   }
@@ -294,6 +303,7 @@ export class PluginStore {
         await trx('plugin_installations').where({ plugin_id: pluginId }).update(this.touched(actor, loaded));
         return { action: 'clear_connection', detail: { connection: connection.name } };
       }
+      await assertLegacyEndpointAdmission(trx, { row, manifest, secrets: loaded.secrets }, { connection: connection.name });
       const sealed = sealExtensionSecrets({ value }, pluginSecretIdentity(await this.instanceId(trx), pluginId, connection.name), this.environment);
       await trx('plugin_secrets').insert({ plugin_id: pluginId, connection_name: connection.name, sealed, set_by: actor, set_at: this.now() })
         .onConflict(['plugin_id', 'connection_name']).merge();
@@ -369,7 +379,9 @@ export class PluginStore {
     return this.write(actor, id, async (trx, loaded, pluginId) => {
       const row = PluginStore.installed(loaded);
       if (enabled) {
-        const blockers = [...enableBlockers(loaded.manifest, installationRecord(row), loaded.secrets), ...await this.commandConflicts(pluginId, loaded.manifest, trx)];
+        const outbound = pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && loaded.manifest
+          ? await outboundWebhookEndpoints(trx, loaded.manifest, row, loaded.secrets) : undefined;
+        const blockers = [...enableBlockers(loaded.manifest, installationRecord(row), loaded.secrets, outbound), ...await slackSetupBlockers(trx, loaded.manifest, row, loaded.secrets), ...await this.commandConflicts(pluginId, loaded.manifest, trx)];
         if (blockers.length) throw new PluginError(409, `The plugin cannot be enabled: ${blockers.join('; ')}`);
       }
       await trx('plugin_installations').where({ plugin_id: pluginId }).update({ enabled, ...this.touched(actor, loaded) });
@@ -405,6 +417,7 @@ export class PluginStore {
       const machines = await liveProviderMachineCount(trx, pluginId);
       if (machines > 0) throw new PluginError(409, `The plugin still has ${machines} runner machine(s) up. Disable or remove the runners it provides and wait until their machines are destroyed (Runners page), then uninstall it`);
       await trx('plugin_secrets').where({ plugin_id: pluginId }).delete();
+      if (await trx.schema.hasTable(PLUGIN_WEBHOOK_DESTINATION_TABLE)) await trx(PLUGIN_WEBHOOK_DESTINATION_TABLE).where({ plugin_id: pluginId }).delete();
       // The installation row first: a concurrent ctx.state write holds it until it commits (so its row is deleted below) or finds it gone.
       await trx('plugin_installations').where({ plugin_id: pluginId }).delete();
       const state = await deletePluginState(trx, pluginId);

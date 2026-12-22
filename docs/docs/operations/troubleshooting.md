@@ -103,6 +103,24 @@ Likely causes:
 
 See [PR Automation And Fine-Tuning](../features/pr-followup.md) for the full pickup rules.
 
+## Two instances respond to the same PR comment
+
+**Symptom:** one instance applies a follow-up; another posts a failure for an
+unknown agent alias, or both start work on the same PR. Different issue trigger
+labels do not assign ownership of a PR comment. Keep the instances’ monitored
+repository lists separate unless you have another way to coordinate them.
+
+For GitHub.com, an optional [PR comment origin registry](https://github.com/integry/propr/blob/main/docs/multi-instance-claims.md#optional-pr-comment-origin-receipts)
+can tell a peer to ignore a conversation or inline review comment **without
+posting a reply**. Each instance needs its own stable `PROPR_INSTANCE_ID` and
+the same operator-provisioned origin evidence in `PROPR_PR_ORIGIN_REGISTRY_FILE`.
+Check that the owning instance receives the event itself: the peer does not
+forward the comment to it. With no verified owner, including a hand-written PR
+without a receipt, normal comment rules still apply.
+
+This safeguard is off by default. It does not generate receipts, cancel work
+already queued, route CI failures or transfer work when an instance goes offline.
+
 ## An Agent Run Failed
 
 **Symptom:** a task shows failed in the Web UI, or the issue carries a `<trigger>-failed-*` state label (for example `AI-failed-post-processing` — the suffix names the phase that failed).

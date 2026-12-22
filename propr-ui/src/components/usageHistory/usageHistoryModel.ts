@@ -129,37 +129,6 @@ export function twoPeriodWindow(cycle: string | null | undefined, now: number = 
   return { since: now - 2 * periodMs, until: now, periodMs };
 }
 
-/** Seconds in an Agent Tank countdown ("2h 14m", "3d 4h", "136h 1m", "45m"); null when unreadable. */
-export function parseResetCountdown(text: string | undefined): number | null {
-  if (!text) return null;
-  const units: Record<string, number> = { d: 86_400, h: 3_600, m: 60, s: 1 };
-  let seconds = 0;
-  let matched = false;
-  for (const match of text.matchAll(/(\d+(?:\.\d+)?)\s*([dhms])\b/gi)) {
-    seconds += Number(match[1]) * units[match[2].toLowerCase()];
-    matched = true;
-  }
-  return matched ? seconds : null;
-}
-
-/**
- * Where the current period began, from the live reset countdown when there is
- * one, otherwise one period before `until`.
- */
-export function currentPeriodStart(
-  window: { until: number; periodMs: number },
-  resetsIn?: string,
-  resetsAt?: string,
-): number {
-  const absolute = resetsAt ? Date.parse(resetsAt) : Number.NaN;
-  if (Number.isFinite(absolute) && absolute >= window.until && absolute - window.until <= window.periodMs) {
-    return absolute - window.periodMs;
-  }
-  const seconds = parseResetCountdown(resetsIn);
-  if (seconds === null || seconds * 1000 > window.periodMs) return window.until - window.periodMs;
-  return window.until + seconds * 1000 - window.periodMs;
-}
-
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**

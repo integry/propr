@@ -325,7 +325,8 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     // webhook endpoint); only the event source differs.
     const initSharedWebhookHandler = async (): Promise<void> => {
         await initializeWebhookHandler({
-            issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
+            issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient,
+                issue.connectLabelReceipt ? () => readAgentIntakeSkipBlocker(redisClient) : undefined),
             commentProcessor: processCommentEventWrapper,
             readIntakeBlocker: () => readAgentIntakeSkipBlocker(redisClient),
             commentDeletedHandler: handleCommentDeletedWrapper,

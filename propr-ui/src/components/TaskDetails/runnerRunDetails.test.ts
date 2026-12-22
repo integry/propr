@@ -10,6 +10,29 @@ const step = (seconds: number, status: string, run?: string, runner = 'pm-machin
 const digest = `sha256:${'a'.repeat(64)}`;
 
 describe('selected runner details', () => {
+  it('shows only a matched slot receipt on the original attempt, not a released slot or provider deletion', () => {
+    const slot = (run: string, reapedAt?: string) => entry(1, { event: 'agent.runner.startup',
+      remoteRunner: { step: 'slot', status: 'completed', run, runner: 'remote', reapedAt } });
+    const { attempts } = runnerRunDetails([slot('old', at(15)), entry(3, { event: 'agent.runner.teardown',
+      remoteRunner: { run: 'old', runner: 'remote', outcome: 'unconfirmed' } }), slot('new'), slot('bad', 'not-a-date')])!;
+    expect(attempts.map(a => a.teardown)).toEqual([[{ label: 'Removal not confirmed', at: at(3) },
+      { label: 'Runner reported lease cleanup', at: at(15) }], undefined, undefined]);
+  });
+
+  it('shows a bound provider receipt on its named machine attempt without treating it as slot cleanup', () => {
+    const machine = (run: string | undefined, removedAt?: string, status = 'completed', phase = 'machine') => entry(1, {
+      event: 'agent.runner.startup', remoteRunner: { step: phase, status, run, runner: 'cloud', providerMachineRemovedAt: removedAt },
+    });
+    const { attempts } = runnerRunDetails([
+      machine('old', at(15)), machine('retry'), machine('invalid-timestamp', 'not-a-date'),
+      machine('failed-start', at(20), 'failed'), machine('remote-slot', at(20), 'completed', 'slot'), machine(undefined, at(20)),
+    ])!;
+    expect(attempts.map(({ name, teardown }) => [name, teardown])).toEqual([
+      ['old', [{ label: 'Provider confirmed the ephemeral machine is gone', at: at(15) }]],
+      ['retry', undefined], ['invalid-timestamp', undefined], ['failed-start', undefined], ['remote-slot', undefined], [undefined, undefined],
+    ]);
+  });
+
   it('prefers the configured placement and shows recorded, finite usage and immutable identifiers only', () => {
     const detail = runnerRunDetails([
       entry(0, { event: 'agent.runtime', agentRuntime: { agentAlias: 'codex', agentType: 'codex', cliVersion: '1.2.3', image: `https://private.example/path@${digest}` } }),
@@ -101,6 +124,27 @@ describe('selected runner details', () => {
     expect(group.emulatedArchitecture).toBe('arm64');
     expect(group.connection.map(row => [row.label, row.at, row.durationMs])).toEqual([
       ['Disconnected', at(2), undefined], ['Reconnected', at(5), 3000], ['Runner revoked', at(6), undefined], ['Connection lost', undefined, undefined],
+    ]);
+  });
+
+  it('reports only observed holder release without turning a lease lapse into confirmed removal', () => {
+    const teardown = (seconds: number, run: string | undefined, outcome: string, slotReleased?: boolean) => entry(seconds,
+      { event: 'agent.runner.teardown', remoteRunner: { runner: 'configured-parent', run, outcome, slotReleased } });
+    const detail = runnerRunDetails([
+      step(1, 'started', 'first', 'pm-one'), step(2, 'started', 'second', 'pm-two'),
+      teardown(3, 'first', 'confirmed'), teardown(4, 'second', 'lease_elapsed', true),
+      teardown(5, 'third', 'unconfirmed'), teardown(6, 'fourth', 'confirmed', true),
+      teardown(7, 'ignored', 'vendor_error_secret', true), teardown(8, undefined, 'confirmed', true),
+      teardown(9, 'fifth', 'lease_elapsed'), teardown(10, 'second', 'provider_machine_removed'),
+    ])!;
+    expect(detail.facts).toEqual([{ label: 'Observed runner', value: 'pm-two', code: true }]);
+    expect(detail.attempts.map(({ name, teardown }) => [name, teardown])).toEqual([
+      ['first', [{ label: 'Execution confirmed gone', at: at(3) }]],
+      ['second', [{ label: 'Lease elapsed; removal not confirmed; admission holder released', at: at(4) },
+        { label: 'Provider confirmed the ephemeral machine is gone', at: at(10) }]],
+      ['third', [{ label: 'Removal not confirmed', at: at(5) }]],
+      ['fourth', [{ label: 'Execution confirmed gone; admission holder released', at: at(6) }]],
+      ['fifth', [{ label: 'Lease elapsed; removal not confirmed', at: at(9) }]],
     ]);
   });
 

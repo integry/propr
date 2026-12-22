@@ -6,6 +6,8 @@ export interface Settings {
   planner_generation_model: string;
   default_agent_alias: string;
   usage_tips_enabled?: boolean;
+  plugin_outbound_endpoint_limit?: number;
+  plugin_chat_destination_limit?: number;
   clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts: boolean;
   followup_requires_assignment: boolean;

@@ -607,6 +607,24 @@ export interface DesktopPairingTicket {
   credentialGeneration: string;
 }
 
+/** Private settings for administrators who manage agents. */
+export interface DotWakeEmailSettings {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  /** The server has relay settings; this is not a delivery check. */
+  relayConfigured: boolean;
+  /** The configured sender address, without credentials. */
+  sender: string | null;
+}
+
+/** Change the optional Dot email wake-up preferences. */
+export interface DotWakeEmailUpdate {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+}
+
 /** A refused queue action. */
 export interface EpicQueueActionError {
   error: string;
@@ -1823,6 +1841,12 @@ export interface PluginActivityResponse {
   deliveries: PluginDelivery[];
 }
 
+export interface PluginChatDestinationCreateRequest {
+  name: string;
+  /** Write-only HTTPS webhook URL on the provider’s documented hosts and path; never returned. */
+  url: string;
+}
+
 export interface PluginCommandWriteRequest {
   /** Allow this command to use write access. */
   allowed: boolean;
@@ -2049,6 +2073,26 @@ export interface PluginDetailResponse {
       version: string;
       secretEnv: string[];
     }[];
+    /** Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned. */
+    chatWebhookDestinations?: {
+      destinations: {
+        id: string;
+        name: string;
+      }[];
+      limit: number;
+    };
+    /** Configured outbound endpoints; signing secrets are never returned. */
+    outboundWebhookEndpoints?: {
+      endpoints: {
+        id: string;
+        url: string;
+        events: string[];
+        repositories: string[];
+        hasSigningSecret: boolean;
+      }[];
+      eventOptions: string[];
+      limit: number;
+    };
     /** Why enabling is refused right now; empty when it can be enabled. */
     enableBlockers: string[];
     /** The managed extension library items and automation templates the plugin contributes; items are null until the plugin is installed. */
@@ -2174,6 +2218,22 @@ export interface PluginOAuthStartResponse {
   authorizationUrl: string;
   /** The managed library server being signed in. */
   server: string;
+}
+
+export interface PluginOutboundEndpointCreateRequest {
+  url: string;
+  events: string[];
+  repositories: string[];
+  /** Write-only signing secret; never returned. */
+  signingSecret: string;
+}
+
+export interface PluginOutboundEndpointEditRequest {
+  url: string;
+  events: string[];
+  repositories: string[];
+  /** Omit to keep the current signing secret. Never returned. */
+  signingSecret?: string;
 }
 
 export interface PluginRepositoriesRequest {
@@ -2389,6 +2449,26 @@ export interface PluginView {
     version: string;
     secretEnv: string[];
   }[];
+  /** Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned. */
+  chatWebhookDestinations?: {
+    destinations: {
+      id: string;
+      name: string;
+    }[];
+    limit: number;
+  };
+  /** Configured outbound endpoints; signing secrets are never returned. */
+  outboundWebhookEndpoints?: {
+    endpoints: {
+      id: string;
+      url: string;
+      events: string[];
+      repositories: string[];
+      hasSigningSecret: boolean;
+    }[];
+    eventOptions: string[];
+    limit: number;
+  };
   /** Why enabling is refused right now; empty when it can be enabled. */
   enableBlockers: string[];
   /** The managed extension library items and automation templates the plugin contributes; items are null until the plugin is installed. */

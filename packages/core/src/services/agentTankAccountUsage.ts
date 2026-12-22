@@ -1,4 +1,4 @@
-import { agentTankWindowKey } from '@propr/shared';
+import { agentTankWindowKey, parseAgentTankResetCountdown } from '@propr/shared';
 import type { AgentStatusResponse, AgentTankUsageWindow } from './agentTankTypes.js';
 
 type Value = Record<string, unknown>;
@@ -22,10 +22,12 @@ function resetTime(absolute: unknown, seconds: unknown, capturedAt: Date): strin
 interface WindowInput {
   type: string; label: string; model: string | null; used: unknown; remaining: unknown;
   absolute: unknown; seconds: unknown; metricKey?: string;
+  displayResetInSeconds?: number; modelSessionCycleReported?: boolean;
 }
 
 function makeWindow(input: WindowInput, capturedAt: Date): AgentTankUsageWindow | undefined {
-  const { type, label, model, used, remaining, absolute, seconds, metricKey } = input;
+  const { type, label, model, used, remaining, absolute, seconds, metricKey,
+    displayResetInSeconds, modelSessionCycleReported } = input;
   const left = percent(remaining);
   const value = percent(used) ?? (left !== undefined ? 100 - left : undefined);
   if (!type || type === 'unknown' || value === undefined) return undefined;
@@ -34,6 +36,9 @@ function makeWindow(input: WindowInput, capturedAt: Date): AgentTankUsageWindow 
     // Relative offsets describe the original capture. Never rebase them when a snapshot is re-read.
     resets_in_seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds : null,
     ...(metricKey ? { metricKey } : {}),
+    ...(typeof displayResetInSeconds === 'number' && displayResetInSeconds >= 0
+      && Number.isFinite(displayResetInSeconds) ? { displayResetInSeconds } : {}),
+    ...(type === 'session' && model !== null && typeof modelSessionCycleReported === 'boolean' ? { modelSessionCycleReported } : {}),
   };
 }
 
@@ -57,7 +62,7 @@ function legacyWindows(usage: Value, capturedAt: Date): AgentTankUsageWindow[] {
       const label = typeof row.label === 'string' && row.label ? row.label : defaultLabel;
       const window = makeWindow({ type, label: scope ? `${scope} ${label}` : label, model,
         used: percent(row.percentUsed) ?? row.percent, remaining: row.percentLeft, absolute: row.resetsAt,
-        seconds: row.resetsInSeconds, metricKey: scope ? `${scope}:${key}` : key }, capturedAt);
+        seconds: row.resetsInSeconds, displayResetInSeconds: parseAgentTankResetCountdown(row.resetsIn), metricKey: scope ? `${scope}:${key}` : key }, capturedAt);
       if (window) windows.push(window);
     }
   }
@@ -69,11 +74,13 @@ function legacyWindows(usage: Value, capturedAt: Date): AgentTankUsageWindow[] {
   for (const value of Array.isArray(usage.models) ? usage.models : []) {
     const row = record(value);
     if (!row || typeof row.model !== 'string' || !row.model) continue;
-    const type = typeof row.cycle === 'string' ? (modelCycles[row.cycle] ?? row.cycle) : 'session';
+    const cycle = typeof row.cycle === 'string' ? row.cycle : undefined;
+    const type = cycle ? (modelCycles[cycle] ?? cycle) : 'session';
     const model = typeof row.group === 'string' && row.group ? row.group : row.model;
     const left = percent(row.usageLeft);
     const window = makeWindow({ type, label: row.model, model, used: left !== undefined ? 100 - left : row.percentUsed,
-      remaining: left, absolute: row.resetsAt, seconds: row.resetsInSeconds, metricKey: `model:${row.model}` }, capturedAt);
+      remaining: left, absolute: row.resetsAt, seconds: row.resetsInSeconds, displayResetInSeconds: parseAgentTankResetCountdown(row.resetsIn),
+      modelSessionCycleReported: Boolean(cycle), metricKey: `model:${row.model}` }, capturedAt);
     if (window) windows.push(window);
   }
   return windows;
@@ -96,7 +103,16 @@ function namedLegacyPool(raw: AgentTankUsageWindow, canonical: AgentTankUsageWin
 function canonicalWindow(input: AgentTankUsageWindow, capturedAt: Date) {
   if (!input || typeof input.type !== 'string' || (input.model !== null && typeof input.model !== 'string')) return;
   return makeWindow({ ...input, used: input.used_percent, remaining: input.remaining_percent,
-    absolute: input.resets_at, seconds: input.resets_in_seconds }, capturedAt);
+    absolute: input.resets_at, seconds: input.resets_in_seconds,
+    // Older persisted rows carry a legacy model key but no provenance.
+    modelSessionCycleReported: input.modelSessionCycleReported ?? !input.metricKey?.startsWith('model:'), }, capturedAt);
+}
+
+function mergeLegacyWindowMetadata(window: AgentTankUsageWindow, raw: AgentTankUsageWindow | undefined, provider: string): void {
+  window.metricKey ??= raw?.metricKey ?? agentTankWindowKey(provider, window);
+  window.resets_at ??= raw?.resets_at ?? null;
+  const displaySeconds = window.displayResetInSeconds ?? raw?.displayResetInSeconds;
+  if (displaySeconds !== undefined) window.displayResetInSeconds = displaySeconds;
 }
 
 /** Preserve every measured scope, deriving absolute reset instants only at capture time. */
@@ -116,8 +132,7 @@ export function normalizeUsageWindows(status: AgentStatusResponse, provider: str
     const matching = agy ? legacy.filter(row => !consumed.has(row) && namedLegacyPool(row, w)) : [];
     const raw = legacy.find(row => scope(row) === id) ?? (matching.length === 1 ? matching[0] : undefined);
     if (raw) consumed.add(raw);
-    w.metricKey ??= raw?.metricKey ?? agentTankWindowKey(provider, w);
-    w.resets_at ??= raw?.resets_at ?? null;
+    mergeLegacyWindowMetadata(w, raw, provider);
     normalized.push(w);
     covered.add(id);
   }

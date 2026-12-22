@@ -138,6 +138,21 @@ describe('config route follow-up helpers', () => {
         configWriteFailure = null;
     });
 
+    test('plugin admission policy validates all fields before committing settings or publishing an update', async () => {
+        let notifications = 0;
+        const configStore = { loadSettings: async () => currentSettings, handleSettingsSaveSideEffects: () => {} };
+        const save = (settings: Record<string, unknown>) => saveSettingsWithRollback({ settings, configStore,
+            database: createTestDatabase(), publishConfigUpdate: async () => { notifications++; } });
+        for (const invalid of [0, -1, 17, 1.5, '8', null, [], true]) {
+            assert.equal((await save({ plugin_outbound_endpoint_limit: invalid, plugin_chat_destination_limit: 64 })).status, 400);
+        }
+        assert.equal((await save({ plugin_chat_destination_limit: 65 })).status, 400);
+        assert.equal(notifications, 0);
+        const result = await save({ plugin_outbound_endpoint_limit: 16, plugin_chat_destination_limit: 64 });
+        assert.equal(result.status, 200);
+        assert.equal(notifications, 1);
+    });
+
     test('dashboard summary setting persists atomically and rejects non-booleans', async () => {
         const configStore = {
             loadSettings: async () => currentSettings,

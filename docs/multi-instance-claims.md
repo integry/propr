@@ -223,10 +223,29 @@ and `origins` arrays:
   leave ownership unknown. Revoking a key or removing a receipt restores the
   unknown path, not ownership by another peer.
 
+The automatic failed-CI reporter also checks the live PR's base repository and
+PR number before claiming a failure or posting/updating a report. A peer with
+a verified foreign receipt skips the report, including during recovery polling.
+The owner and instances with no conclusive receipt use the usual PR label,
+head and failure checks. This neither forwards events nor withdraws work
+already queued.
+
+Automatic conflict resolution also skips a proven peer-owned PR before
+reserving a Redis attempt or queueing a job. This covers pull-request events,
+base-branch pushes and the repair sweep. For `auto_merge.require_up_to_date`,
+if a comparison shows the head is behind, a peer with a verified foreign
+receipt does not claim an update turn or request a branch update. If ownership
+is discovered only after an update reports a conflict, the peer also suppresses
+the waiting comment. The separate scheduled clean-branch sweep checks the
+authenticated base repository and PR number before comparing commits, recording
+a dispatch, or requesting an update. A verified peer skips that PR and still
+advances its sweep cursor; unknown ownership preserves normal sweep behavior.
+This does not change merges of already-current heads or manual commands.
+
 There is no automatic minting, registration, distribution, lease or transfer
-protocol in this increment. Existing queued work, CI-triggered work, branch and
-conflict sweeps, status updates, direct API submissions and delivery policy are
-not governed by this check. Do not treat this as safe shared-repository mode;
+protocol in this increment. Existing queued work, other CI-triggered work,
+status updates, direct API submissions and delivery policy are not governed
+by these additions. Do not treat this as safe shared-repository mode;
 without an independently verified setup, keep repository lists disjoint.
 
 ### Rollout boundary

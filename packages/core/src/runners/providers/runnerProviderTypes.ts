@@ -50,6 +50,14 @@ export type ProviderPluginHealth = ProviderRunnerAvailability;
 /** Internal transport evidence from the exact authenticated request that failed. */
 export type RunnerProviderCall = PluginHandlerRun & { credentialRefusal?: PluginCredentialBinding; acceptedCredentials?: PluginCredentialBinding[]; outdatedSuccess?: boolean };
 
+/** Only the provider's observation of absence, not the controller's local destroyed state. */
+export type ProviderRemoval = 'provider_confirmed' | void;
+
+export function providerRemoval(machine: Pick<ProviderMachine, 'machineId' | 'provisioningId'>, result: PluginHandlerRun['result']): ProviderRemoval {
+    if (machine.machineId && result && typeof result === 'object' && !Array.isArray(result)
+        && result.removedMachineId === machine.machineId && result.provisioningId === machine.provisioningId) return 'provider_confirmed';
+}
+
 export interface EnrolledMachineRunner { state: 'pending' | 'active' | 'revoked' | 'missing'; connected: boolean }
 
 export interface RunnerProviderControllerDeps {

@@ -221,5 +221,47 @@ test('plugin REST API and MCP read tools: administrators only, audited, secret-f
     'install', 'update_settings', 'set_repositories', 'set_connection', 'enable', 'start_oauth', 'start_oauth', 'complete_oauth', 'disconnect_oauth', 'set_oauth_client', 'clear_oauth_client', 'disable', 'enable', 'approve', 'uninstall',
   ]);
 
+  await (await import('../../core/src/db/migrations/20251217000000_add_system_configs.js')).up(database);
+  // Same real JSON routes as the browser; endpoint DNS is mocked and no delivery is attempted.
+  await (await import('../../core/src/db/migrations/20261219170000_create_plugin_webhook_destinations.js')).up(database);
+  catalog.push(getOfficialPlugin('webhooks', { includeDevelopment: false })!.manifest);
+  store.hostLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const installedHooks = await call('POST', '/webhooks/install', {});
+  assert.deepEqual(installedHooks.body.plugin.outboundWebhookEndpoints.endpoints, []);
+  const input = { url: 'https://hooks.example.test/propr', events: ['pull_request.merged'], repositories: [] };
+  const endpointPath = '/webhooks/outbound-endpoints';
+  assert.equal((await call('POST', endpointPath, input)).status, 400);
+  const created = await call('POST', endpointPath, { ...input, signingSecret: SENTINEL.padEnd(40, 'x') });
+  assert.equal(created.status, 200);
+  assertConforms(schemas.PluginResponse, created.body, 'create outbound endpoint');
+  const endpointId = created.body.plugin.outboundWebhookEndpoints.endpoints[0].id;
+  assert.equal((await call('PUT', endpointPath + '/' + endpointId, { ...input, events: [] })).status, 200);
+  assert.equal((await call('PUT', '/webhooks/enabled', { enabled: true })).body.plugin.state, 'enabled');
+  assert.equal((await call('DELETE', endpointPath + '/' + endpointId, {})).status, 200);
+  assert.deepEqual((await call('GET', '/webhooks')).body.plugin.outboundWebhookEndpoints.endpoints, []);
+  assert.equal((await call('DELETE', endpointPath + '/' + endpointId, {})).status, 404);
+
+  catalog.push(getOfficialPlugin('slack', { includeDevelopment: false })!.manifest);
+  assert.equal((await call('POST', '/slack/install', {})).status, 200);
+  const chatPath = '/slack/chat-destinations';
+  const chatInput = { name: 'Release notes', url: `https://hooks.slack.com/services/TEST/ROUTED/${SENTINEL}` };
+  assert.equal((await call('POST', `/${ID}/chat-destinations`, chatInput)).status, 404);
+  assert.equal((await call('POST', chatPath, { ...chatInput, secretUrlHosts: ['example.test'] })).status, 400);
+  assert.equal((await call('POST', chatPath, { ...chatInput, url: `https://example.test/services/${SENTINEL}` })).status, 400);
+  const addedChat = await call('POST', chatPath, chatInput);
+  assert.equal(addedChat.status, 200);
+  assertConforms(schemas.PluginResponse, addedChat.body, 'create chat destination');
+  const [chat] = addedChat.body.plugin.chatWebhookDestinations.destinations;
+  assert.deepEqual(chat, { id: chat.id, name: chatInput.name });
+  const savedChat = await call('GET', '/slack');
+  assertConforms(schemas.PluginDetailResponse, savedChat.body, 'read chat destination');
+  assert.deepEqual(savedChat.body.plugin.chatWebhookDestinations.destinations, [chat]);
+  assert.equal((await call('DELETE', `${chatPath}/default-webhook`, {})).status, 404);
+  const removedChat = await call('DELETE', `${chatPath}/${chat.id}`, {});
+  assert.equal(removedChat.status, 200);
+  assertConforms(schemas.PluginResponse, removedChat.body, 'remove chat destination');
+  assert.deepEqual(removedChat.body.plugin.chatWebhookDestinations.destinations, []);
+  assert.equal((await call('DELETE', `${chatPath}/${chat.id}`, {})).status, 404);
+
   for (const text of bodies) assert.ok(!text.includes(SENTINEL), 'no response carries a connection secret');
 });

@@ -12,6 +12,7 @@
  */
 export const DEMO_UNAVAILABLE_READS: ReadonlySet<string> = new Set([
   '/api/config/agent-tank',
+  '/api/config/agents/dot/wake-email',
   '/api/config/agent-tank/status',
   '/api/config/agent-tank/history',
   '/api/config/agent-tank/detect',

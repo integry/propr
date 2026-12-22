@@ -2,7 +2,7 @@ import {
     COMMENT_BATCH_DELAY_MS, extractLlmFromLabels,
     generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
     hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, resolveModelAlias,
-    pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
+    pollPublishedIssueUpdates, triggerUltrafixCheckRunHook, wasRefused,
     type CollectAutomaticCiReport,
     type AgentIntakeBlocker, type CommentJobData, type PrOriginLookup, type UnprocessedComment,
 } from '@propr/core';
@@ -10,7 +10,7 @@ import type { Redis } from 'ioredis';
 import { preparePolledOrdinaryComment, type PRComment } from './prCommentIntake.js';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
-import { createPollingGate, createPollingCiFilter, polledProseTrigger } from './prCommentGate.js';
+import { createPollingGate, createPollingCiFilter, polledProseTrigger, createProsePauseCheck, recordPausedIntake } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
 import { commentPollPolicy, pollRepositoryCommentChanges, type CommentPollPR } from './repositoryCommentPolling.js';
@@ -244,13 +244,6 @@ function extractModelFromPRLabels(pr: PullRequest, modelLabelPattern: string, co
     return extractLlmFromLabels(pr.labels, modelLabelPattern, pr.number, correlatedLogger);
 }
 
-async function recordPausedIntake(config: PollingConfig, repository: string, number: number): Promise<boolean> {
-    const blocker = await config.readIntakeBlocker?.();
-    if (!blocker) return false;
-    await skipAgentIntake(config.redisClient, { repository, number, kind: 'pr' }, blocker);
-    return true;
-}
-
 async function collectUnprocessedComments(
     commentsByTime: PRComment[],
     pr: PullRequest,
@@ -269,6 +262,7 @@ async function collectUnprocessedComments(
     const labelLlm = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
     let selectedLlm: string | null = labelLlm;
     let retry = false;
+    const prosePause = createProsePauseCheck(config, `${owner}/${repo}`, pr.number);
     const onDeferred = () => { retry = true; };
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
 
@@ -305,9 +299,11 @@ async function collectUnprocessedComments(
             continue;
         }
 
-        if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) {
+        const pause = await prosePause();
+        if (pause) {
             retry = true;
-            break;
+            if (pause === 'stop') break;
+            continue;
         }
         if (!await mayFollowUp(comment)) continue;
 

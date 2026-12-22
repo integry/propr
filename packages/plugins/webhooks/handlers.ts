@@ -1,8 +1,8 @@
 import {
-  PLUGIN_DELIVERY_RETENTION_DAYS, PluginDeliveryError, PluginSdkError, definePluginHandler, parsePluginRetryAfter,
+  outboundWebhookEventSelected, OutboundWebhookEventUnselected, PLUGIN_DELIVERY_RETENTION_DAYS, PluginDeliveryError, PluginSdkError, definePluginHandler, parsePluginRetryAfter,
   type PluginContext, type PluginEventInput, type RepositoryEvent,
 } from '@propr/shared';
-import { eventName, matchingDestinations } from '../_shared/eventSelection.js';
+import { eventName } from '../_shared/eventSelection.js';
 import {
   WEBHOOK_ENVELOPE_VERSION, WEBHOOK_HEADERS, WEBHOOK_SIGNATURE_PREFIX, webhookDeliveryId, webhookEnvelope, webhookTargets, type Json, type WebhookTarget,
 } from './envelope.js';
@@ -32,9 +32,10 @@ const PERMANENT_SDK_CODES = new Set(['host_not_allowed', 'insecure_url', 'privat
 /** Statuses that may succeed later: timeouts, rate limits and server errors. Every other non-2xx status is permanent. */
 const transientStatus = (status: number) => status === 408 || status === 425 || status === 429 || status >= 500;
 
-const label = (target: WebhookTarget) => `${target.name.replace('target-', 'Target ')} (${target.host})`;
+const label = (target: WebhookTarget) => target.startSeq === undefined
+  ? `${target.name.replace('target-', 'Target ')} (${target.host})` : `Endpoint (${target.host})`;
 
-async function send(ctx: PluginContext, target: WebhookTarget, event: RepositoryEvent, id: string): Promise<SendFailure | null> {
+async function send(ctx: PluginContext, target: WebhookTarget, event: RepositoryEvent, id: string): Promise<SendFailure | 'skipped' | null> {
   const timestamp = String(Math.floor(Date.now() / 1000));
   const body = JSON.stringify(webhookEnvelope(event, id));
   let status: number; let retryAfter: string | undefined;
@@ -50,6 +51,7 @@ async function send(ctx: PluginContext, target: WebhookTarget, event: Repository
     });
     status = response.status; retryAfter = response.headers['retry-after'];
   } catch (error) {
+    if (error instanceof OutboundWebhookEventUnselected) return 'skipped';
     const sdk = error instanceof PluginSdkError ? error : null;
     const reason = sdk ? sdk.message : 'the request failed';
     if (sdk && PERMANENT_SDK_CODES.has(sdk.code)) return { message: `${label(target)} was not sent the delivery: ${reason}. Check the target's settings and signing secret`, permanent: true, retryAfterMs: null };
@@ -114,8 +116,8 @@ export interface WebhookDeliveryResult extends Json { event: string; delivered: 
  * The handler of every subscribed event: one POST to each target whose
  * selection takes the event. A retry sends only to the targets that did not
  * succeed yet. A rate limit or server error is retried (after the target's
- * `Retry-After` when it gave one); a refusal (another 4xx, or a target the
- * settings no longer allow) marks the delivery failed with its reason once
+ * `Retry-After` when it gave one); a target removed or deselected while
+ * waiting is skipped. A refusal (another 4xx) marks the delivery failed once
  * the other targets are done. An automatic retry does not ask a refusing
  * target again; a manual Retry (`input.manual`, after an administrator fixed
  * the target) does, and still skips the targets that have the event.
@@ -123,7 +125,7 @@ export interface WebhookDeliveryResult extends Json { event: string; delivered: 
 export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResult>(async (input, ctx) => {
   const { event } = input;
   const name = eventName(event);
-  const targets = matchingDestinations(webhookTargets(ctx.settings), event);
+  const targets = webhookTargets(ctx.settings).filter(target => outboundWebhookEventSelected(target, event));
   if (!targets.length) return { event: name, delivered: [] };
   const key = `${PROGRESS_PREFIX}${input.deliveryId}`;
   const now = Date.now();
@@ -133,14 +135,39 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
   const transient: SendFailure[] = [];
   const pending = targets.filter(t => !progress.sent.includes(t.name) && !Object.hasOwn(progress.refused, t.name));
   let stored = Boolean(saved);
-  for (const [index, target] of pending.entries()) {
-    const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+  const record = async (target: WebhookTarget, failure: SendFailure | 'skipped' | null, checkpoint: boolean) => {
+    if (failure === 'skipped') return;
     if (!failure) progress.sent.push(target.name);
     else if (failure.permanent) progress.refused[target.name] = failure.message;
-    else { transient.push(failure); continue; }
-    // Kept before the next send: the run may reach its time limit during a later target, and the
-    // next attempt must then skip this one. The last target's outcome is kept below.
-    if (index < pending.length - 1) { await saveProgress(ctx, key, progress); stored = true; }
+    else { transient.push(failure); return; }
+    if (checkpoint) { await saveProgress(ctx, key, progress); stored = true; }
+  };
+  if (pending.some(target => target.startSeq !== undefined)) {
+    // More endpoints need not mean more simultaneous requests. Each lane picks
+    // the next ready target; checkpoint completions in settlement order.
+    let receipts = Promise.resolve();
+    let receiptFailure: { error: unknown } | undefined;
+    const lanes = 8;
+    // On retry, give the second wave first access to the time budget. A slow
+    // first wave must not permanently starve later endpoints.
+    const offset = pending.length > lanes && input.attempt % 2 === 0 ? lanes : 0;
+    const queue = [...pending.slice(offset), ...pending.slice(0, offset)].values();
+    const lane = async () => {
+      for (const target of queue) {
+        if (receiptFailure || ctx.signal.aborted) return;
+        const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+        receipts = receipts.then(() => record(target, failure, true)).catch((error: unknown) => { receiptFailure ??= { error }; });
+        await receipts;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(lanes, pending.length) }, lane));
+    ctx.signal.throwIfAborted();
+    if (receiptFailure) throw receiptFailure.error;
+  } else {
+    for (const [index, target] of pending.entries()) {
+      const failure = await send(ctx, target, event, webhookDeliveryId(input.deliveryId, target));
+      await record(target, failure, index < pending.length - 1);
+    }
   }
   const delivered = targets.filter(t => progress.sent.includes(t.name)).map(t => t.name);
   const refused = targets.flatMap(t => (Object.hasOwn(progress.refused, t.name) ? [progress.refused[t.name]] : []));

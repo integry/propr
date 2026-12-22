@@ -45,6 +45,8 @@ export interface PluginHttpOptions {
    * it (the installation the credential belongs to was removed or replaced).
    */
   authorize?: () => Promise<void>;
+  /** Before classifying a preparation error, check whether a queued destination still wants the request. */
+  recheckAuthorizationOnPreparationFailure?: boolean;
   lookup?: ExtensionLookup;
   transport?: PluginHttpTransport;
   /** Every request decision (`allowed` false when refused), for the handler log. */
@@ -510,6 +512,18 @@ function bufferedResponse(url: string, response: PluginHttpTransportResponse, sp
 }
 
 /**
+ * Queued destinations can be withdrawn while preparing an HTTPS request.
+ * Respect an explicit current refusal without replacing a genuine failure of
+ * a still-authorized destination, or rechecking a request already handed off.
+ */
+async function preparationFailure(options: PluginHttpOptions, cause: unknown): Promise<unknown> {
+  if (!options.recheckAuthorizationOnPreparationFailure || !options.authorize || options.signal?.aborted) return cause;
+  try { await untilEnded(options.authorize(), options.signal); }
+  catch (error) { if (error instanceof PluginSdkError) return error; }
+  return cause;
+}
+
+/**
  * `ctx.http`: outbound HTTPS to the manifest's `outboundHosts` (and the hosts
  * of its `outboundHostsFromSettings` URLs) only, through
  * the extension endpoint policy (public addresses only, the checked address
@@ -539,6 +553,7 @@ export function createPluginHttp(options: PluginHttpOptions): PluginHttpFetch {
     // Only the hostname is ever logged: a refused URL may carry credentials or a query.
     const secretUrl = options.credentialUse === 'url';
     let host = '(invalid URL)';
+    let preparing = true;
     if (!secretUrl) try { host = new URL(String(value)).hostname || host; } catch { /* stays invalid */ }
     try {
       const url = await target(value);
@@ -553,6 +568,7 @@ export function createPluginHttp(options: PluginHttpOptions): PluginHttpFetch {
       const { address, family } = await untilEnded(resolvePublic(host, lookup), signal);
       const secret = await untilEnded(readCredential(), signal);
       if (!secretUrl) applyCredential(headers, body, secret, spec, options.credentialUse === 'raw' || options.credentialUse === 'basic' ? options.credentialUse : 'bearer');
+      preparing = false;
       if (options.authorize) await untilEnded(options.authorize(), signal);
       // The run may have ended during the lookups: nothing is sent for an ended handler.
       checkLive(signal);
@@ -562,7 +578,8 @@ export function createPluginHttp(options: PluginHttpOptions): PluginHttpFetch {
       // A secret URL is never handed back: the response names the placeholder the handler passed.
       return bufferedResponse(secretUrl ? PLUGIN_CONNECTION_URL : url.toString(), response, spellingsOf(secret));
     } catch (error) {
-      const refused = error instanceof PluginSdkError ? error : new PluginSdkError('http_failed', `Request to ${host} failed`);
+      const cause = preparing ? await preparationFailure(options, error) : error;
+      const refused = cause instanceof PluginSdkError ? cause : new PluginSdkError('http_failed', `Request to ${host} failed`);
       options.onDecision?.({ host, allowed: false, reason: refused.code });
       throw refused;
     }

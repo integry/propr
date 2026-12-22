@@ -65,6 +65,8 @@ export interface UpToDateTarget {
     prNumber: number;
     headSha: string;
     baseRef: string;
+    /** True only when the authenticated PR is assigned to another instance by the opt-in origin registry. */
+    isForeignBranchUpdate?: () => Promise<boolean>;
     log?: Log;
 }
 
@@ -312,6 +314,9 @@ async function handleUpdateFailure(
         } catch (queueError) {
             log.warn({ owner: target.owner, repo: target.repo, prNumber: target.prNumber, error: (queueError as Error).message }, 'Failed to queue conflict resolution for a behind PR');
         }
+        // The resolver already logged the verified peer ownership. Do not turn
+        // that skip into a local waiting decision or GitHub comment.
+        if (resolution.reason === 'foreign_pr_origin') return 'waiting';
         const detail = resolution.queued
             ? 'automatic merge-conflict resolution was queued'
             : `automatic merge-conflict resolution did not start${resolution.reason ? ` (${resolution.reason})` : ''}`;
@@ -353,6 +358,13 @@ export async function ensureUpToDateBeforeMerge(
         await leaveTurn(redis, target);
         await redis.del(k.marker);
         return 'up_to_date';
+    }
+
+    // Only the behind-branch update path consumes this opt-in receipt. Unknown
+    // ownership keeps existing behavior; GitHub writes and update turns belong to the owner.
+    if (await target.isForeignBranchUpdate?.()) {
+        (target.log ?? logger).debug({ owner, repo, prNumber, reason: 'foreign_pr_origin' }, 'Skipping peer-owned PR branch update');
+        return 'waiting';
     }
 
     const marker = await readMarker(redis, k.marker);
