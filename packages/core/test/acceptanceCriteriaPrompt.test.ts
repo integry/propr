@@ -25,6 +25,15 @@ test('without an Acceptance criteria heading the prompt is unchanged', () => {
     assert.ok(!generateClaudePrompt({ issueRef }).includes('ACCEPTANCE CRITERIA'));
 });
 
+test('an unfinished acceptance checklist is reported as unavailable, not absent', () => {
+    const notes = Array.from({ length: 205 }, (_, index) => `Migration note ${index + 1}.`);
+    const body = ['## Acceptance criteria', '- Confirm the final report.', ...notes].join('\n\n');
+    const prompt = generateClaudePrompt({ issueRef, issueDetails: { title: 'Migration', body } });
+    assert.match(prompt, /ACCEPTANCE CRITERIA \(checklist not fully parsed\)/);
+    assert.match(prompt, /Check the full issue for acceptance criteria/);
+    assert.doesNotMatch(prompt, /- AC1:/);
+});
+
 test('the digest renders the checklist before the risk tiers; criteria are code spans and evidence keeps only its own code spans', () => {
     const digest = buildReviewDigest([{ path: 'src/pad.ts', linesAdded: 3, linesRemoved: 0 }], null, {}, {
         criteria: [{ id: 'AC1', text: 'Values are padded' }, { id: 'AC2', text: 'Usage is `documented` @team' }, { id: 'AC3', text: 'No CLI' }],

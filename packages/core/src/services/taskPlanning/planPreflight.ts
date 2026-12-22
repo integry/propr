@@ -5,7 +5,7 @@
  *
  * Errors refuse the start unless the caller acknowledges them; warnings never do.
  */
-import { extractAcceptanceCriteria } from '@propr/shared';
+import { inspectAcceptanceCriteria } from '@propr/shared';
 
 export type PlanPreflightLevel = 'error' | 'warning';
 
@@ -92,9 +92,11 @@ function countFinding(selected: number, maxIssues: number): PlanPreflightFinding
 function bodyFindings(issueNumber: number, body: string): PlanPreflightFinding[] {
   const findings: PlanPreflightFinding[] = [];
   // The review reads criteria with this parser, so a body it finds nothing in is literally unreviewable.
-  if (extractAcceptanceCriteria(body).length === 0) {
-    findings.push(finding('MISSING_ACCEPTANCE_CRITERIA', issueNumber,
-      `#${issueNumber} has no acceptance criteria section the review can parse (an "Acceptance criteria" heading followed by a list).`));
+  const { criteria, incomplete } = inspectAcceptanceCriteria(body);
+  if (!criteria.length) {
+    findings.push(finding('MISSING_ACCEPTANCE_CRITERIA', issueNumber, incomplete
+      ? `#${issueNumber} exceeded the acceptance criteria parsing budget. Move a concise checklist near the start of the description so review can verify it.`
+      : `#${issueNumber} has no acceptance criteria section the review can parse (an "Acceptance criteria" heading followed by a list).`));
   }
   const length = body.trim().length;
   if (length < PLAN_PREFLIGHT_MIN_BODY_LENGTH) {

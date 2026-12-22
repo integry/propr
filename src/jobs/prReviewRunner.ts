@@ -93,6 +93,8 @@ export interface RunReviewsContext {
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     /** Linked issues some or all of whose criteria the total cap left out. */
     acceptanceCriteriaOmittedIssues?: readonly number[];
+    /** Linked issues whose criteria could not be fully parsed. */
+    acceptanceCriteriaUnparsedIssues?: readonly number[];
     commandInstructions?: string;
     /** Untrimmed diff; each reviewer selects the files that fit its own budget. */
     preparedDiff: PreparedPRDiff;
@@ -178,7 +180,8 @@ function reviewPromptOptions(ctx: RunReviewsContext, sinceReviewOptions: Partial
         pullRequestNumber: ctx.pullRequestNumber, combinedCommentBody: ctx.combinedCommentBody, commentHistory: ctx.commentHistory,
         originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria,
         ...(ctx.scopeExclusions && { scopeExclusions: ctx.scopeExclusions }),
-        acceptanceCriteriaOmittedIssues: ctx.acceptanceCriteriaOmittedIssues, repoOwner: ctx.repoOwner, repoName: ctx.repoName,
+        acceptanceCriteriaOmittedIssues: ctx.acceptanceCriteriaOmittedIssues, acceptanceCriteriaUnparsedIssues: ctx.acceptanceCriteriaUnparsedIssues,
+        repoOwner: ctx.repoOwner, repoName: ctx.repoName,
         instructions: ctx.commandInstructions, fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
         checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
         ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),

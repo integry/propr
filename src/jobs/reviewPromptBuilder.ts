@@ -53,6 +53,8 @@ export interface ReviewPromptOptions extends ChangesSinceReviewSectionInput {
     acceptanceCriteria?: readonly AcceptanceCriterion[];
     /** Linked issues some or all of whose criteria the total cap left out; named in the criteria section. */
     acceptanceCriteriaOmittedIssues?: readonly number[];
+    /** Linked issues whose criteria could not be fully parsed; do not infer absence. */
+    acceptanceCriteriaUnparsedIssues?: readonly number[];
     repoOwner: string;
     repoName: string;
     instructions?: string;
@@ -172,11 +174,16 @@ function omittedCriteriaNote(omittedIssues: readonly number[] | undefined): stri
     return `\n\nOnly the first ${MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA} criteria across the linked issues are listed; some or all criteria of ${issues} were left out. Judge those issues against the objective above.`;
 }
 
-function buildAcceptanceCriteriaSection(criteria: readonly AcceptanceCriterion[] | undefined, omittedIssues?: readonly number[]): string {
-    if (!criteria?.length) return '';
+function buildAcceptanceCriteriaSection(
+    criteria: readonly AcceptanceCriterion[] | undefined, omittedIssues?: readonly number[], unparsedIssues?: readonly number[],
+): string {
+    const incomplete = unparsedIssues?.length
+        ? `\n**ACCEPTANCE CRITERIA COVERAGE INCOMPLETE:**\nThe checklist could not be fully parsed for ${unparsedIssues.map(number => `#${number}`).join(', ')}. This does not mean those issues have no criteria. Verify against the full issue descriptions; if you cannot see or verify the full requirements, state that coverage is incomplete and do not claim readiness based on this checklist.\n`
+        : '';
+    if (!criteria?.length) return incomplete;
     // Several linked issues prefix each id with its issue number (`#12-AC1`).
     const source = criteria[0].id.startsWith('#') ? 'from the linked issues' : 'from the linked issue';
-    return `\n**ACCEPTANCE CRITERIA (${source}; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}${omittedCriteriaNote(omittedIssues)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n`;
+    return `\n**ACCEPTANCE CRITERIA (${source}; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}${omittedCriteriaNote(omittedIssues)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n${incomplete}`;
 }
 
 /** Findings declined by fix runs; rendered whenever the option is defined, with a notice once the budget emptied it. */
@@ -315,7 +322,8 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     const epicCarriedFindingsSection = epicReview && epicCarriedFindings
         ? `\n**UNRESOLVED FINDINGS FROM ISSUE REVIEWS (leads to verify against the current epic code, not requirements):**\nThese merged plan issues reached the epic branch below their review goal, with open blockers, or without a recorded review. Each finding is listed as id: title — location; category, from the latest review of the issue's pull request.\n${epicCarriedFindings}\n`
         : '';
-    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(options.acceptanceCriteria, options.acceptanceCriteriaOmittedIssues);
+    const acceptanceCriteriaSection = buildAcceptanceCriteriaSection(
+        options.acceptanceCriteria, options.acceptanceCriteriaOmittedIssues, options.acceptanceCriteriaUnparsedIssues);
     const declinedFindingsSection = buildDeclinedFindingsSection(options.declinedFindings);
     const addressedFindingsSection = buildAddressedFindingsSection(options.addressedFindings);
 

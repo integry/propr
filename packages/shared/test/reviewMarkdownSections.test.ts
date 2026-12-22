@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { evaluateAcceptanceCriteria, extractAcceptanceCriteria } from '../src/acceptanceCriteria.js';
+import { evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, inspectAcceptanceCriteria } from '../src/acceptanceCriteria.js';
 import { extractIssueScopeExclusions } from '../src/scopeExclusions.js';
 
 test('ATX opener and optional closing hashes delimit only actual scope sections', () => {
@@ -83,5 +83,10 @@ test('a report outside the parsing budget never passes a criterion based on its 
 test('a cutoff inside an acceptance section cannot expose a partial checklist', () => {
     const notes = Array.from({ length: 220 }, (_, index) => `Handover note ${index + 1}.`);
     const body = ['## Acceptance criteria', '- Compare report totals.', ...notes, '- Confirm delivery.'].join('\n\n');
-    assert.deepEqual(extractAcceptanceCriteria(body), []);
+    assert.deepEqual(inspectAcceptanceCriteria(body), { criteria: [], incomplete: true });
+    assert.deepEqual(extractLinkedIssuesAcceptanceCriteria([{ number: 2, body }]),
+        { criteria: [], omittedIssueNumbers: [], unparsedIssueNumbers: [2] });
+    assert.deepEqual(extractLinkedIssuesAcceptanceCriteria([{ number: 2, body }, { number: 7, body: '## Acceptance criteria\n- Send the report.' }]),
+        { criteria: [{ id: '#7-AC1', text: 'Send the report.' }], omittedIssueNumbers: [], unparsedIssueNumbers: [2] });
+    assert.deepEqual(inspectAcceptanceCriteria('Goal: send the report.'), { criteria: [], incomplete: false });
 });

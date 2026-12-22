@@ -229,34 +229,46 @@ function joinParts(parts: readonly string[]): string {
  * MAX_ACCEPTANCE_CRITERIA criteria of at most MAX_ACCEPTANCE_CRITERION_LENGTH
  * characters each.
  */
-export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
-    if (!body) return [];
+export function inspectAcceptanceCriteria(body: string | null | undefined): {
+    criteria: AcceptanceCriterion[];
+    incomplete: boolean;
+} {
+    if (!body) return { criteria: [], incomplete: false };
     const issue = body.slice(0, MAX_PARSED_LENGTH);
     const window = boundedAcceptanceMarkdown(issue.slice(acceptancePrefixEnd(issue)));
-    if (!window.source) return [];
-    const document = parse(window.source);
     const cut = window.cut || body.length > issue.length;
+    const unparsed = { criteria: [], incomplete: cut };
+    if (!window.source) return unparsed;
+    const document = parse(window.source);
     // With clipped input the last top-level block may be incomplete. A
     // top-level criterion section is usable only if its end is also visible.
     const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
     const heading = findAcceptanceHeading(tree);
-    if (!heading) return [];
+    if (!heading) return unparsed;
     const section = criteriaSection(heading.parent, heading.index);
-    if (cut && heading.parent === tree && !section.closed) return [];
+    if (cut && heading.parent === tree && !section.closed) return unparsed;
     const items = section.nodes.flatMap(node => (node.type === 'list' ? node.children : []));
-    return items
+    const criteria = items
         .map(item => joinParts(itemParts(document, item)))
         // GitHub renders `- [ ]` alone as an empty checkbox; micromark reads it as the text `[ ]`.
         .filter(text => !EMPTY_TASK.test(text))
         .filter(Boolean)
         .slice(0, MAX_ACCEPTANCE_CRITERIA)
         .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
+    return { criteria, incomplete: false };
+}
+
+/** For callers that only show evidence for known criteria, where absence is not a pass. */
+export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
+    return inspectAcceptanceCriteria(body).criteria;
 }
 
 export interface LinkedIssueAcceptanceCriteria {
     criteria: AcceptanceCriterion[];
     /** Issues, in link order, some or all of whose criteria the total cap left out. */
     omittedIssueNumbers: number[];
+    /** Issues for which the parser could not determine the complete first checklist. */
+    unparsedIssueNumbers?: number[];
 }
 
 /**
@@ -268,16 +280,19 @@ export interface LinkedIssueAcceptanceCriteria {
 export function extractLinkedIssuesAcceptanceCriteria(
     issues: ReadonlyArray<{ number: number; body: string | null | undefined }>,
 ): LinkedIssueAcceptanceCriteria {
-    if (issues.length === 1) return { criteria: extractAcceptanceCriteria(issues[0].body), omittedIssueNumbers: [] };
     const criteria: AcceptanceCriterion[] = [];
     const omittedIssueNumbers: number[] = [];
+    const unparsedIssueNumbers: number[] = [];
     for (const issue of issues) {
-        const own = extractAcceptanceCriteria(issue.body).map(criterion => ({ ...criterion, id: `#${issue.number}-${criterion.id}` }));
+        const { criteria: own, incomplete } = inspectAcceptanceCriteria(issue.body);
+        if (incomplete) unparsedIssueNumbers.push(issue.number);
         const room = MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA - criteria.length;
         if (own.length > room) omittedIssueNumbers.push(issue.number);
-        criteria.push(...own.slice(0, Math.max(room, 0)));
+        criteria.push(...own.slice(0, room).map(criterion => issues.length > 1
+            ? { ...criterion, id: `#${issue.number}-${criterion.id}` }
+            : criterion));
     }
-    return { criteria, omittedIssueNumbers };
+    return { criteria, omittedIssueNumbers, ...(unparsedIssueNumbers.length && { unparsedIssueNumbers }) };
 }
 
 /** `- AC1: text` lines for prompts; empty without criteria. */
