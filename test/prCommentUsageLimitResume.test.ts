@@ -79,7 +79,9 @@ const fakeQueue = {
     getJob: async (id: string) => queued.get(id),
     getJobs: async () => [],
 };
+const queueRedis = FakeRedis();
 await mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: {
+    getIssueQueueRedis: async () => queueRedis,
     GITHUB_ISSUE_QUEUE_NAME: 'test-issues', COMMENT_BATCH_DELAY_MS: 3000, INDEXING_QUEUE_NAME: 'test-indexing',
     getIssueQueue: async () => fakeQueue, getIndexingQueue: async () => fakeQueue,
     issueQueue: fakeQueue, indexingQueue: fakeQueue,

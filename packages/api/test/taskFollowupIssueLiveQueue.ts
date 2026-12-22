@@ -230,7 +230,7 @@ export function replyLosingQueue(queue: Queue, ran: boolean): Queue {
     };
     return transaction;
   } });
-  return new Proxy(queue, { get: (target, prop) => prop === 'client' ? target.client.then(losing) : bind(target, prop) });
+  return new Proxy(queue, { get: (target, prop) => prop === 'getBackend' ? () => ({ client: target.getBackend().client.then(losing) }) : bind(target, prop) });
 }
 
 /**
@@ -297,7 +297,7 @@ export async function withLiveQueue(body: (live: LiveQueue) => Promise<void>) {
     return typeof value === 'function' ? value.bind(target) : value;
   } });
   useLiveQueue(new Proxy(queue, { get: (target, prop) => {
-    if (prop === 'client') return Promise.resolve(routeRedis);
+    if (prop === 'getBackend') return () => ({ client: Promise.resolve(routeRedis) });
     if (prop === 'toKey') return (type: string) => target.toKey(type).slice(NAMESPACE.length);
     const value = Reflect.get(target, prop, target) as unknown;
     return typeof value === 'function' ? value.bind(target) : value;

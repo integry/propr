@@ -1,3 +1,4 @@
+import { deploymentQueueNames } from './queueCompatibility.js';
 import { repositoryStorageLifecycle, protectStorageQueue, isWorktreeDiskPressureError, worktreeDiskPressureLogFields } from '../storage/lifecycle.js';
 import { guardIssueQueueMode, readIssueDispatchMode } from './issueDispatchCutover.js';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
@@ -74,9 +75,8 @@ let _issueQueue: Queue<IssueJobData | CommentJobData | import('./taskQueue.types
 let _indexingQueue: Queue<IndexingJobData> | null = null;
 let isInitialized = false;
 
-export const GITHUB_ISSUE_QUEUE_NAME = process.env.GITHUB_ISSUE_QUEUE_NAME || 'github-issue-processor';
+export const { issue: GITHUB_ISSUE_QUEUE_NAME, indexing: INDEXING_QUEUE_NAME } = deploymentQueueNames();
 export const COMMENT_BATCH_DELAY_MS = parseInt(process.env.COMMENT_BATCH_DELAY_MS || '3000', 10);
-export const INDEXING_QUEUE_NAME = process.env.INDEXING_QUEUE_NAME || 'indexing-processor';
 
 /**
  * Initialize Redis connection and queues lazily.
@@ -155,6 +155,13 @@ async function ensureInitialized(): Promise<void> {
     logger.debug('Task queues initialized lazily');
 }
 
+/** Same native ioredis connection supplied to BullMQ; ProPR's claims and
+ * failure log use native commands outside BullMQ's portable Redis facade. */
+export async function getIssueQueueRedis(): Promise<Redis> {
+    await ensureInitialized();
+    return redisConnection!;
+}
+
 /**
  * Get the issue queue, initializing if needed.
  */
@@ -230,7 +237,7 @@ async function finalizeSubmissionIntakeAttempt(job: Job | undefined, err: Error)
     if (!job) return;
     try {
         const { finalizeSubmissionIntakeFailure, queueSubmissionIntakeEvidence } = await import('../services/taskSubmissionIntake.js');
-        const evidence = queueSubmissionIntakeEvidence(() => getIssueQueue());
+        const evidence = queueSubmissionIntakeEvidence(getIssueQueue, getIssueQueueRedis);
         const outcome = await finalizeSubmissionIntakeFailure(job as unknown as Parameters<typeof finalizeSubmissionIntakeFailure>[0], err, { job: jobId => evidence.job(jobId) });
         if (outcome === 'recorded') logger.warn({ jobId: job.id, errMessage: err.message }, 'Submission intake failed before any task; recorded it as retryable');
     } catch (error) {

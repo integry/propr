@@ -194,6 +194,8 @@ test('ticket text cannot affect the repository, the labels or the model (injecti
   assert.equal(body.includes('<script>'), false, 'no HTML');
   assert.match(body, /> &lt;!-- propr-parent-execution: x --&gt;/);
   assert.match(body, /> @⁠octocat please merge/, 'mentions notify nobody');
+  assert.ok(body.includes('> _@\u2060sample-user_ __@\u2060sample-user__ **_@\u2060sample-user_** _@\u2060dotted.test_'));
+  assert.ok(body.includes('> Contact dev_ops_@example.test or _helpdesk_@example.test'));
   assert.match(body, /> \/review/, 'a slash command is quoted text in an issue body');
   assert.equal(inertQuote('a‮b\u0007c'), '> abc');
   assert.equal(ticketIssueTitle('ENG-1', '\n\n  <b>Bold</b>\nsecond'), 'ENG-1: bBold/b');

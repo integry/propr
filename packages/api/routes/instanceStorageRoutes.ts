@@ -36,7 +36,11 @@ export function createDefaultStorageService(): InstanceStorageService {
       // a recovery/retry may still own their work, even if a terminal row looks idle.
       const queues = await Promise.all([getIssueQueue(), getIndexingQueue()]);
       for (const queue of queues) {
-        const counts = await queue.getJobCounts('active', 'wait', 'waiting-children', 'delayed', 'prioritized', 'paused', 'failed');
+        // A v5 physical paused list is not included in v6's count. Check it
+        // first: even if an operator resumes concurrently, its jobs cannot
+        // disappear between a wait count and a subsequent paused count.
+        if (await (await queue.getBackend().client).llen(queue.toKey('paused'))) return true;
+        const counts = await queue.getJobCounts('active', 'wait', 'waiting-children', 'delayed', 'prioritized', 'failed');
         if (Object.values(counts).some(count => count > 0)) return true;
       }
       const pending = await db('tasks as t').whereNotExists(function () {

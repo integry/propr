@@ -133,7 +133,7 @@ const mockAreAllChecksPassing = mock.fn(async () => ciStatus.allPassing);
 const mockGetCheckRunsStatusForRepo = mock.fn(async (_owner: string, _repo: string, _ref: string) => ciStatus);
 const mockGetCurrentPRHead = mock.fn(async () => prHead);
 
-const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
+const { isCodingAgentCapabilityBlocker, skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 const { checkCommentIgnore } = await import('../packages/core/src/utils/commentFilters.js');
 const mockPollPublishedIssueUpdates = mock.fn(async (_repo: { owner: string; repo: string }, _pr: number) => undefined);
 // Epic finalization has its own tests (test/epicPrFinalization.test.ts).
@@ -141,7 +141,7 @@ await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finaliz
 await mock.module('@propr/core', {
     namedExports: {
         processCommentEvent: async () => ({ status: 'accepted' }),
-        skipAgentIntake,
+        isCodingAgentCapabilityBlocker, skipAgentIntake,
         pollPublishedIssueUpdates: mockPollPublishedIssueUpdates,
         checkCommentIgnore,
         loadFollowupIgnoreKeywords: async () => [],

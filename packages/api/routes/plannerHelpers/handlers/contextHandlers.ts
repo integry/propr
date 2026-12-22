@@ -116,8 +116,10 @@ export function createPreviewContextHandler(deps: PreviewContextDeps) {
   const resolveRepoAuthToken = deps.resolveRepoAuthToken ?? getRepoAuthToken;
   const cloneRepository = deps.cloneRepository ?? ensureRepoCloned;
   const generatePreview = deps.generatePreview ?? generateContextPreview;
+  // Keep the field validator's object contract even when Express did not parse a body.
+  const validatePreviewRequest = (body: Record<string, unknown> | null | undefined) => deps.validateInput(body ?? {});
   return async function previewContext(req: Request, res: Response): Promise<void> {
-    const validation = deps.validateInput(req.body);
+    const validation = validatePreviewRequest(req.body);
     if (!validation.valid) { res.status(400).json({ error: validation.error }); return; }
 
     const { draftId, prompt, baseBranch, granularity, contextLevel, compress, files, contextRepositories, generationModel: requestGenerationModel, excludedFiles } = req.body;
@@ -248,7 +250,7 @@ interface ContextStatsDeps {
 
 export function createGetContextStatsHandler(deps: ContextStatsDeps) {
   return async function getContextStats(req: Request, res: Response): Promise<void> {
-    const { draftId, level } = req.body;
+    const { draftId, level } = req.body ?? {};
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {

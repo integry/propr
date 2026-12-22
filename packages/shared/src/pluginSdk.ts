@@ -323,6 +323,8 @@ export type PluginRunnerStatusResult = { state: PluginRunnerMachineState; detail
  * by `provisioningId`.
  */
 export interface PluginRunnerDestroyInput { kind: 'runner_destroy'; provider: string; provisioningId: string; machineId: string | null; settings: PluginRunnerSettings; attempt: number }
+/** Optional positive evidence from the provider, never merely an accepted delete request. */
+export type PluginRunnerDestroyReceipt = { removedMachineId: string; provisioningId: string };
 /**
  * Everything the provider has provisioned for this instance (`instance` is the
  * `propr-instance` tag): the machines whose tags carry it, with their

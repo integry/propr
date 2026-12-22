@@ -46,8 +46,8 @@ import {
   verifyGitHubRepositoryAccess,
 } from '../githubMetadataAuth.js';
 
-function validateGenerateRequest(body: GenerateRequestBody): string | undefined {
-  const { draftId, contextRepositories, excludedFiles } = body;
+function validateGenerateRequest(body: GenerateRequestBody | null | undefined): string | undefined {
+  const { draftId, contextRepositories, excludedFiles } = body ?? {};
   if (!draftId) return 'draftId is required';
 
   const repoValidation = validateContextRepositories(contextRepositories);
@@ -198,6 +198,13 @@ function isValidExpectedRevision(value: unknown): boolean {
   return value === undefined || (Number.isSafeInteger(value) && (value as number) >= 0);
 }
 
+function validateRefinementRequest(body: Record<string, unknown> | null | undefined): string | undefined {
+  if (!isValidExpectedRevision(body?.expectedRevision)) {
+    return 'expectedRevision must be a nonnegative integer';
+  }
+  return validateRefineInput(body ?? {}).error;
+}
+
 export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDeps = {}) {
   const resolveMetadataToken = deps.resolveMetadataToken ?? resolveGitHubMetadataToken;
   const verifyRepositoryAccess = deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess;
@@ -206,12 +213,9 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
+    const validationError = validateRefinementRequest(req.body);
+    if (validationError) { res.status(400).json({ error: validationError }); return; }
     const { draftId, plan: currentPlan, instruction, generationModel: requestedModel, expectedRevision } = req.body;
-    if (!isValidExpectedRevision(expectedRevision)) {
-      res.status(400).json({ error: 'expectedRevision must be a nonnegative integer' }); return;
-    }
-    const inputCheck = validateRefineInput(req.body);
-    if (!inputCheck.valid) { res.status(400).json({ error: inputCheck.error }); return; }
 
     const correlationId = generateCorrelationId();
     let refinementClaimed = false;
@@ -344,7 +348,7 @@ export function createFinalizeHandler(db: Knex) {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = req.body;
+    const { draftId } = req.body ?? {};
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     const correlationId = generateCorrelationId();

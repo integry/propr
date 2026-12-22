@@ -14,7 +14,16 @@
       "glob": "14.0.7",
       "minimatch": "11.0.10"
     },
-    "@electron/packager": "20.3.0",
+    "@electron/osx-sign@2.7.0": {
+      "plist": "$plist"
+    },
+    "@electron/packager": {
+      ".": "20.3.0",
+      "plist": "$plist"
+    },
+    "@electron/universal@3.0.6": {
+      "plist": "$plist"
+    },
     "@electron/rebuild": "4.2.0",
     "braces": "$braces",
     "bullmq": {
@@ -23,7 +32,7 @@
     "engine.io-client": {
       "ws": "^8.23.1"
     },
-    "hono": "4.13.18",
+    "hono": "4.13.27",
     "postcss-selector-parser": "7.1.6",
     "react": "19.2.7",
     "repomix": {
@@ -158,7 +167,7 @@
     "@propr/local-setup": "^0.9.4",
     "better-sqlite3": "13.0.3",
     "braces": "file:vendor/braces-3.0.4-depthguard.1.tgz",
-    "bullmq": "^5.81.3",
+    "bullmq": "^6.9.0",
     "cors": "^2.8.5",
     "dotenv": "^16.5.0",
     "execa": "^9.5.2",
@@ -198,6 +207,7 @@
     "eslint": "^9.39.1",
     "globals": "^16.3.0",
     "ioredis-mock": "^8.13.1",
+    "plist": "file:vendor/propr-desktop-plist-compat-1.0.0.tgz",
     "semver": "^7.8.6",
     "tsx": "^4.21.0",
     "turndown": "^7.2.2",

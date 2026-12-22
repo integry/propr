@@ -121,7 +121,7 @@ export function createTaskRoutes(deps: TaskRoutesDeps) {
         return;
       }
 
-      const bodyValidation = validateRevertRequestBody(req.body);
+      const bodyValidation = validateRevertRequestBody(req.body ?? {});
       if (!bodyValidation.valid) {
         res.status(400).json({ error: bodyValidation.error });
         return;

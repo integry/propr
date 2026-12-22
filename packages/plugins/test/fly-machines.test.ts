@@ -243,3 +243,67 @@ test('the connection check refuses a token Fly rejects and leaves a missing app 
   const unreachable = kit();
   assert.deepEqual(await handlers.checkConnection(checkInput(['propr-runners']), unreachable.ctx), { status: 'unverified', reason: 'propr-runners: Fly Machines could not be reached: http_failed' });
 });
+
+test('destroy reports removal only when Fly observed absence of the exact owned Machine', async () => {
+  const id = '3d8d9ea7f19248';
+  const machine = (fixture('machines-list') as Record<string, PluginJsonValue>[])[0];
+  const input = testRunnerDestroyInput({ machineId: id, settings: SETTINGS });
+  const expected = { removedMachineId: id, provisioningId: input.provisioningId };
+  const remove = async (json: PluginJsonValue, getStatus = 200, deleteStatus = 202, deleteJson: PluginJsonValue = null) => {
+    const { ctx, respond } = kit();
+    respond(`${MACHINES}/${id}`, (_url, init) => init.method === 'DELETE' ? { status: deleteStatus, json: deleteJson } : { status: getStatus, json });
+    return handlers.destroy(input, ctx);
+  };
+  assert.equal(await remove(null, 404), undefined);
+  assert.equal(await remove({ error: 'app not found' }, 404), undefined);
+  assert.equal(await remove({ error: 'machine not found' }, 404), undefined, 'no verified app/ownership on this call');
+  assert.deepEqual(await remove({ ...machine, state: 'destroyed' }), expected);
+  assert.deepEqual(await remove(machine, 200, 404, { error: 'machine not found' }), expected);
+  assert.equal(await remove(machine, 200, 404, { error: 'app not found' }), undefined);
+  assert.equal(await remove(machine, 200, 404), undefined);
+  assert.equal(await remove(machine), undefined, 'an accepted delete is not removal');
+  assert.equal(await remove({ ...machine, state: 'destroying' }), undefined);
+  assert.equal(await remove({ ...machine, state: 'destroyed', config: { metadata: {} } }), undefined);
+  await assert.rejects(remove({ ...machine, state: 'destroyed', id: 'other' }), /invalid Machine record/);
+  await assert.rejects(remove({}), /invalid Machine record/);
+  await assert.rejects(remove(null, 403), /HTTP 403/);
+});
+
+test('an accepted delete gets one bounded exact readback, never another delete', async () => {
+  const id = '3d8d9ea7f19248', url = `${MACHINES}/${id}`;
+  const machine = (fixture('machines-list') as Record<string, PluginJsonValue>[])[0];
+  const input = testRunnerDestroyInput({ machineId: id, settings: SETTINGS });
+  const expected = { removedMachineId: id, provisioningId: input.provisioningId };
+  for (const [reply, confirmed] of [
+    [{ status: 404, json: { error: 'machine not found' } }, true], [{ json: { ...machine, state: 'destroyed' } }, true],
+    [{ status: 404, json: { error: 'app not found' } }, false], [{ status: 404 }, false],
+    [{ json: { ...machine, state: 'destroyed', config: {} } }, false],
+    [{ json: { ...machine, state: 'destroyed', id: 'foreign' } }, false],
+    [{ json: { ...machine, state: 'destroying' } }, false],
+    [{ status: 403 }, false], [{ status: 503 }, false], [{ json: {} }, false],
+  ] as const) {
+    const { ctx, respond, requests } = kit();
+    let deleted = false;
+    respond(url, (_url, init) => {
+      if (init.method === 'DELETE') { deleted = true; return { status: 202 }; }
+      return deleted ? reply : { json: machine };
+    });
+    assert.deepEqual(await handlers.destroy(input, ctx), confirmed ? expected : undefined);
+    assert.deepEqual(requests.map(r => [r.init.method ?? 'GET', r.url]), [
+      ['GET', url], ['DELETE', url + '?force=true'], ['GET', url],
+    ]);
+  }
+});
+
+test('a stalled readback cannot make an accepted delete fail', { timeout: 5_000 }, async () => {
+  const id = '3d8d9ea7f19248', url = `${MACHINES}/${id}`;
+  const machine = (fixture('machines-list') as PluginJsonValue[])[0];
+  const { ctx, respond } = kit();
+  respond(url, { json: machine });
+  let calls = 0;
+  const receipt = await handlers.destroy(testRunnerDestroyInput({ machineId: id, settings: SETTINGS }), {
+    ...ctx, http: connection => (request, init) => ++calls === 3 ? new Promise(() => {}) : ctx.http(connection)(request, init),
+  });
+  assert.equal(calls, 3);
+  assert.equal(receipt, undefined);
+});
