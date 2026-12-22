@@ -11,49 +11,75 @@ import { publishPullRequestCommentVisualPreviews } from '../github/visualPreview
 import { prepareRepositoryWorkflow } from './repositoryWorkflow.js';
 import { captureInLocalDocker, configuredPreviewImage, fileName, type CaptureRequest, type MediaType } from './previewSandbox.js';
 
+class PreviewPolicyRefusal extends Error {}
+
 export function selectedPreviewTypes(settings: VisualPreviewSettings, requested?: MediaType): MediaType[] {
-    if (!settings.enabled) throw new Error('Visual previews are disabled for this repository or restricted by its workflow.');
+    if (!settings.enabled) throw new PreviewPolicyRefusal('Visual previews are disabled for this repository or restricted by its workflow.');
     const allowed = settings.requestableTypes ?? ['image', 'video'];
     const types = [...new Set(requested ? [requested] : settings.types)];
-    if (!types.length || types.some(type => !allowed.includes(type))) throw new Error('The requested preview format is not allowed by the repository workflow.');
+    if (!types.length || types.some(type => !allowed.includes(type))) throw new PreviewPolicyRefusal('The requested preview format is not allowed by the repository workflow.');
     return types;
 }
 
 type Octokit = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
 interface Checked { sha: string; settings: VisualPreviewSettings; request: CaptureRequest }
+type Intent = Checked | { sha: string; unavailable: string };
 
-async function checkIntent(api: Octokit, data: CommentJobData): Promise<Checked | undefined> {
-    const { repoOwner: owner, repoName: repo, pullRequestNumber: pull_number, commandCommentId, commandCommentType } = data;
+export function checkPreviewPolicy(sha: string, settings: VisualPreviewSettings, meta: {mediaType?: MediaType; instructions: string}): Intent {
+    try {
+        return { sha, settings, request: { sha, types: selectedPreviewTypes(settings, meta.mediaType),
+            instructions: settings.instructions ?? '', context: meta.instructions } };
+    } catch (error) {
+        if (error instanceof PreviewPolicyRefusal) return { sha, unavailable: error.message };
+        throw error;
+    }
+}
+
+function sourceOf(data: CommentJobData) {
     const source = data.comments?.[0];
+    if (!source || !data.commandCommentId || source.id !== data.commandCommentId || source.type !== data.commandCommentType ||
+        !data.commandCommentCreatedAt || data.commandMeta?.mode !== 'preview' || data.commandMeta.error) return;
+    return { source, expected: data.commandMeta };
+}
+
+async function checkIntent(api: Octokit, data: CommentJobData): Promise<Intent | undefined> {
+    const { repoOwner: owner, repoName: repo, pullRequestNumber: pull_number, commandCommentId } = data;
+    const origin = sourceOf(data);
     const sha = data.previewHeadSha;
-    if (!sha || !/^[0-9a-f]{40}$/.test(sha) || !source || source.id !== commandCommentId || !commandCommentId ||
-        source.type !== commandCommentType || !data.commandCommentCreatedAt || data.commandMeta?.mode !== 'preview') return;
+    if (!origin || !sha || !/^[0-9a-f]{40}$/.test(sha) || !commandCommentId) return;
     const enabled = await loadMonitoredReposStrict();
     const repository = owner + '/' + repo;
     const pull = (await api.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number })).data;
     if (pull.state !== 'open' || pull.head.sha !== sha || pull.head.repo?.id !== pull.base.repo.id ||
         pull.base.repo.full_name.toLowerCase() !== repository.toLowerCase() ||
         !enabled.some(r => r.enabled && r.name.toLowerCase() === repository.toLowerCase() && (!r.baseBranch || r.baseBranch === pull.base.ref))) return;
-    const params = { owner, repo, comment_id: commandCommentId };
-    const comment = commandCommentType === 'review'
+    const meta = await currentCommand(api, { owner, repo, repository }, origin, { created: data.commandCommentCreatedAt, pullUrl: pull.url, issueUrl: pull.issue_url });
+    if (!meta) return;
+    const settings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(repository),
+        await prepareRepositoryWorkflow({ octokit: api, repoOwner: owner, repoName: repo, baseBranch: pull.base.sha }));
+    return checkPreviewPolicy(sha, settings, meta);
+}
+
+async function currentCommand(api: Octokit, {owner, repo, repository}: {owner: string; repo: string; repository: string},
+    { source, expected }: NonNullable<ReturnType<typeof sourceOf>>, { created, pullUrl, issueUrl }: { created?: string; pullUrl: string; issueUrl: string }) {
+    const params = { owner, repo, comment_id: source.id };
+    const comment = source.type === 'review'
         ? (await api.request('GET /repos/{owner}/{repo}/pulls/comments/{comment_id}', params)).data
         : (await api.request('GET /repos/{owner}/{repo}/issues/comments/{comment_id}', params)).data;
     const target = 'pull_request_url' in comment ? comment.pull_request_url : comment.issue_url;
-    if (target !== ('pull_request_url' in comment ? pull.url : pull.issue_url) ||
-        comment.created_at !== data.commandCommentCreatedAt || comment.user?.type !== 'User' ||
+    if (target !== ('pull_request_url' in comment ? pullUrl : issueUrl) ||
+        comment.created_at !== created || comment.user?.type !== 'User' ||
         comment.user.login.toLowerCase() !== source.author.toLowerCase() || comment.body !== (source.agentAdmissionParentProof ?? source.body) ||
         !await githubWritePermission(repository, comment.user.login)) return;
     const parsed = parseSlashCommand(comment.body);
     const meta = parsed && buildCommandMeta(parsed);
-    if (!meta || meta.mode !== 'preview' || meta.error || data.commandMeta.error || meta.mediaType !== data.commandMeta.mediaType || meta.instructions !== data.commandMeta.instructions) return;
-    const settings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(repository),
-        await prepareRepositoryWorkflow({ octokit: api, repoOwner: owner, repoName: repo, baseBranch: pull.base.sha }));
-    return { sha, settings, request: { sha, types: selectedPreviewTypes(settings, meta.mediaType), instructions: settings.instructions ?? '', context: meta.instructions } };
+    if (!meta || meta.mode !== 'preview' || meta.error || meta.mediaType !== expected.mediaType || meta.instructions !== expected.instructions) return;
+    return meta;
 }
 
 /** Fetch an immutable archive with the worker's GitHub client. Never render in
  * the working clone or pass git, GitHub credentials or a host mount to the PR. */
-async function headArchive(api: Octokit, owner: string, repo: string, ref: string): Promise<Buffer> {
+export async function headArchive(api: Pick<Octokit, 'request'>, owner: string, repo: string, ref: string): Promise<Buffer> {
     const abort = new AbortController();
     try {
         const { data } = await api.request('GET /repos/{owner}/{repo}/tarball/{ref}', {
@@ -72,7 +98,7 @@ async function headArchive(api: Octokit, owner: string, repo: string, ref: strin
 }
 
 export interface StandalonePreviewDeps {
-    check(): Promise<Checked | undefined>;
+    check(): Promise<Intent | undefined>;
     open(): Promise<number>;
     archive(sha: string): Promise<Buffer>;
     capture(image: string, archive: Buffer, request: CaptureRequest): Promise<Map<MediaType, Buffer>>;
@@ -87,12 +113,16 @@ export async function executeStandalonePreview(deps: StandalonePreviewDeps): Pro
     const checked = await deps.check();
     if (!checked) return { status: 'cancelled', reason: 'preview_request_changed' };
     const id = await deps.open();
+    if ('unavailable' in checked) {
+        await deps.failure(id, checked.unavailable);
+        return { status: 'failed', reason: checked.unavailable };
+    }
     let dir: string | undefined;
     try {
         const image = deps.image();
         const outputs = await deps.capture(image, await deps.archive(checked.sha), checked.request);
         const current = await deps.check();
-        if (!current || current.sha !== checked.sha || JSON.stringify(current.request) !== JSON.stringify(checked.request)) {
+        if (!current || 'unavailable' in current || current.sha !== checked.sha || JSON.stringify(current.request) !== JSON.stringify(checked.request)) {
             await deps.failure(id, 'The PR head, request, permissions or preview settings changed. No media was published.');
             return { status: 'cancelled', reason: 'preview_request_changed' };
         }
@@ -129,6 +159,8 @@ const SAFE_REASONS = new Set([
     'The offline repository capture recipe failed.', 'Preview capture timed out.',
     'Local preview capture failed; check the provisioned image and Docker availability.',
     'The PR archive exceeds the 64 MiB offline capture limit.',
+    'The PR archive was invalid or exceeded the 256 MiB expanded capture limit.',
+    'The configured local preview image is unavailable.', 'Use a preview image without Docker VOLUME declarations.',
 ]);
 
 export async function processPullRequestPreviewJob(job: Job<CommentJobData>): Promise<JobResult> {

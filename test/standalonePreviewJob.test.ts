@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { after } from 'node:test';
+import { db } from '@propr/core';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { executeStandalonePreview, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
+import { checkPreviewPolicy, executeStandalonePreview, headArchive, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
 import type { CaptureRequest } from '../src/jobs/previewSandbox.js';
+
+after(() => db.destroy());
 
 const sha = '1'.repeat(40);
 const settings = { enabled: true, types: ['image', 'video'] as CaptureRequest['types'], instructions: 'default' };
@@ -59,3 +62,30 @@ test('on errors, redact provider and capture output, and remove staging', async 
     assert.equal(result.status, 'failed'); await assert.rejects(() => stat(dir));
 });
 
+
+test('authorized video request excluded by the base workflow gets one explanatory PR comment and never captures', async () => {
+    const policy = checkPreviewPolicy(sha, { enabled: true, types: ['image'], requestableTypes: ['image'] }, { mediaType: 'video', instructions: '' });
+    let opens = 0;
+    const notices: string[] = [];
+    const result = await executeStandalonePreview(deps({
+        check: async () => policy, open: async () => { opens++; return 73; },
+        archive: async () => assert.fail(), capture: async () => assert.fail(), publish: async () => assert.fail(),
+        failure: async (id, message) => { assert.equal(id, 73); notices.push(message); },
+    }));
+    assert.equal(result.status, 'failed'); assert.equal(opens, 1);
+    assert.deepEqual(notices, ['The requested preview format is not allowed by the repository workflow.']);
+});
+
+
+test('GitHub archive transport requests the pinned tarball and consumes a streamed fetch response', async () => {
+    const { Octokit } = await import('@octokit/core');
+    let url = '';
+    const api = new Octokit({ request: { fetch: async (target: string) => {
+        url = String(target);
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+            controller.enqueue(Uint8Array.from([31, 139])); controller.enqueue(Uint8Array.from([8])); controller.close();
+        } }), { headers: { 'content-type': 'application/x-gzip' } });
+    } } });
+    assert.deepEqual(await headArchive(api as unknown as Parameters<typeof headArchive>[0], 'integry', 'fixture', sha), Buffer.from([31, 139, 8]));
+    assert.equal(url, 'https://api.github.com/repos/integry/fixture/tarball/' + sha);
+});

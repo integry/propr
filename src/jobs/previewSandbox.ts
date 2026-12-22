@@ -43,11 +43,27 @@ for (const type of process.env.PROPR_PREVIEW_TYPES.split(',')) {
     fs.writeFileSync(1, bytes);
 }
 `;
+// Decompress only inside the container. A tiny gzip can expand enormously;
+// enforce a stream budget in addition to the writable tmpfs and runtime caps.
+const extract = `
+const { Transform, pipeline } = require('node:stream');
+let size = 0;
+const budget = new Transform({ transform(chunk, _, cb) {
+    size += chunk.length;
+    cb(size > 256 * 1024 * 1024 ? new Error('size') : null, chunk);
+} });
+pipeline(process.stdin, require('node:zlib').createGunzip(), budget,
+    require('node:fs').createWriteStream('/tmp/source.tar', {flags:'wx', mode:0o600}),
+    err => { if (err) process.exitCode = 47; });
+`;
+const extractCommand = "node -e '" + extract.replaceAll("'", "'\\''") + "'";
 // Neither repository settings nor user guidance ever become shell source.
 const script = `set -eu
 mkdir -p /tmp/project /tmp/output /tmp/home
 cd /tmp/project
-tar --no-same-owner --no-same-permissions -xzf - --strip-components=1
+${extractCommand}
+tar --no-same-owner --no-same-permissions -xf /tmp/source.tar --strip-components=1 || exit 47
+rm /tmp/source.tar
 [ -f .propr/preview.sh ] || exit 41
 case ",$PROPR_PREVIEW_TYPES," in *,video,*) ffmpeg -hide_banner -encoders 2>/dev/null | grep -qw libx264 || exit 42;; esac
 /bin/sh .propr/preview.sh </dev/null >/dev/null 2>&1 || exit 46
@@ -91,9 +107,15 @@ const failures: Record<number,string> = {
     44: 'The capture recipe did not produce the requested video (preview.mp4).',
     45: 'The captured media is not a regular file within the capture size limit.',
     46: 'The offline repository capture recipe failed.',
+    47: 'The PR archive was invalid or exceeded the 256 MiB expanded capture limit.',
 };
 
 export async function captureInLocalDocker(image: string, archive: Buffer, request: CaptureRequest): Promise<Map<MediaType,Buffer>> {
+    // Docker VOLUME declarations acquire writable, uncapped host-backed space
+    // even on --read-only containers. Only permit images without any.
+    const { stdout } = await promisify(execFile)('docker', [...socketArgs, 'image', 'inspect', '--format', '{{json .Config.Volumes}}', image],
+        { env: cliEnv, timeout: 10_000, maxBuffer: 4096 }).catch(() => { throw new Error('The configured local preview image is unavailable.'); });
+    if (!['null', '{}'].includes(stdout.trim())) throw new Error('Use a preview image without Docker VOLUME declarations.');
     const name = 'propr-preview-' + randomUUID();
     const max = request.types.reduce((n, t) => n + LIMIT[t] + 4, 0);
     const chunks: Buffer[] = [];
@@ -120,11 +142,14 @@ export async function captureInLocalDocker(image: string, archive: Buffer, reque
     } finally {
         // --rm takes care of normal exits. Killing the CLI alone does not
         // stop a timed-out container; also remove this job's unique name.
-        if (run.exitCode !== 0) {
-            try { await promisify(execFile)('docker', [...socketArgs, 'rm', '-f', name], { env: cliEnv, timeout: 15_000, maxBuffer: 4096 }); }
-            catch (err) {
-                if (!String((err as {stderr?:string}).stderr).includes('No such container')) throw new Error('Could not confirm cleanup of the local preview container.');
-            }
-        }
+        if (run.exitCode !== 0) await removeContainer(name);
+    }
+}
+
+
+async function removeContainer(name: string): Promise<void> {
+    try { await promisify(execFile)('docker', [...socketArgs, 'rm', '-f', name], { env: cliEnv, timeout: 15_000, maxBuffer: 4096 }); }
+    catch (err) {
+        if (!String((err as {stderr?:string}).stderr).includes('No such container')) throw new Error('Could not confirm cleanup of the local preview container.');
     }
 }

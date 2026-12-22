@@ -55,7 +55,7 @@ test('offline pinned Git archive renders in local Docker; branch stays untouched
             await writeFile(join(dir, '.propr/preview.sh'), 'exit 1\n');
             git('add', '.'); git('-c', 'user.name=fixture', '-c', 'user.email=fixture@localhost', 'commit', '-qm', 'two');
             const latest = git('rev-parse', 'HEAD').toString();
-            const input = git('archive', '--format=tar.gz', '--prefix=project/', sha);
+            const input = git('archive', '--format=tar.gz', '--prefix=integry-preview-fixture-' + sha.slice(0, 7) + '/', sha);
             const rendered = await captureInLocalDocker(image, input, { ...request, sha });
             assert.deepEqual(rendered.get('image'), png);
             assert.equal(git('rev-parse', 'HEAD').toString(), latest);
@@ -63,4 +63,3 @@ test('offline pinned Git archive renders in local Docker; branch stays untouched
             await assert.rejects(() => captureInLocalDocker(image, input, { ...request, sha, types: ['video'] }), /ffmpeg|recipe/);
         } finally { await rm(dir, { recursive: true, force: true }); }
     });
-

@@ -310,7 +310,10 @@ async function publishMedia(options: PublishPullRequestVisualPreviewOptions) {
   const publicEvidence = publicEvidenceForPublication(options.evidence, metadata, originalsByIndex);
   return {
     body: appendVisualPreviewSection(publicPreviewText(options.body, options.evidence), renderVisualPreviewSection(publicEvidence, { published: metadata })),
-    allAssetsDelivered: metadataInputs.every(asset => Boolean(asset.githubAttachmentUrl || asset.managedOriginal)),
+    allAssetsDelivered: metadata.assets.length === options.evidence.assets.length
+      && metadata.assets.every(asset => Boolean(asset.githubAttachmentUrl || asset.managedViewerUrl)),
+    originalOnlyLinks: metadata.assets.flatMap(asset => !asset.githubAttachmentUrl && !asset.connectInlineUrl && asset.managedViewerUrl
+      ? [`[Full-size original](${asset.managedViewerUrl})`] : []),
     inlineUrls: metadata.assets.flatMap(asset => asset.githubAttachmentUrl ?? asset.connectInlineUrl ?? []),
   };
 }
@@ -411,7 +414,7 @@ export async function publishPullRequestCommentVisualPreviews(
   if (options.evidence.assets.length === 0) {
     throw new Error('Cannot publish an attachment comment without preview assets');
   }
-  const { body, inlineUrls, allAssetsDelivered } = await publishMedia(options);
+  const { body, inlineUrls, originalOnlyLinks, allAssetsDelivered } = await publishMedia(options);
   const updatedStartingComment = await options.octokit.request<{ data: { html_url: string; body?: string } }>(
     'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
     {
@@ -423,6 +426,7 @@ export async function publishPullRequestCommentVisualPreviews(
   );
   assertUploadedBodyHasNoLocalPaths(updatedStartingComment.data.body, options.evidence);
   assertUploadedBodyContainsUrls(updatedStartingComment.data.body, inlineUrls);
+  if (options.reportDelivery) assertUploadedBodyContainsUrls(updatedStartingComment.data.body, originalOnlyLinks);
 
   return {
     ...(options.reportDelivery ? { allAssetsDelivered } : {}),
