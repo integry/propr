@@ -15235,6 +15235,35 @@ components:
         recipient:
           type: string
           description: A single Dot email address, or an empty string when disabled.
+        workers:
+          type: array
+          items:
+            type: object
+            properties:
+              enabled:
+                type: boolean
+              recipient:
+                type: string
+                description: A single Dot email address, or an empty string when disabled.
+              connectionId:
+                type: string
+                format: uuid
+                pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              generation:
+                type: string
+                format: uuid
+                pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              label:
+                type: string
+                maxLength: 80
+            required:
+              - enabled
+              - recipient
+              - connectionId
+              - generation
+              - label
+            additionalProperties: false
+          description: Currently eligible Dot worker connections; names and email addresses do not authorize a worker.
         relayConfigured:
           type: boolean
           description: The server has relay settings; this is not a delivery check.
@@ -15246,22 +15275,49 @@ components:
       required:
         - enabled
         - recipient
+        - workers
         - relayConfigured
         - sender
       additionalProperties: false
       description: Private settings for administrators who manage agents.
     DotWakeEmailUpdate:
-      type: object
-      properties:
-        enabled:
-          type: boolean
-        recipient:
-          type: string
-          description: A single Dot email address, or an empty string when disabled.
-      required:
-        - enabled
-        - recipient
-      additionalProperties: false
+      anyOf:
+        - type: object
+          properties:
+            enabled:
+              type: boolean
+            recipient:
+              type: string
+              description: A single Dot email address, or an empty string when disabled.
+          required:
+            - enabled
+            - recipient
+          additionalProperties: false
+        - type: object
+          properties:
+            enabled:
+              type: boolean
+            recipient:
+              type: string
+              description: A single Dot email address, or an empty string when disabled.
+            connectionId:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+            generation:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+            label:
+              type: string
+              maxLength: 80
+          required:
+            - enabled
+            - recipient
+            - connectionId
+            - generation
+            - label
+          additionalProperties: false
       description: Change the optional Dot email wake-up preferences.
     EpicQueueActionError:
       type: object

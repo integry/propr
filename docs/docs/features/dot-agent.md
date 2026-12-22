@@ -25,6 +25,10 @@ Each connection can compete for eligible work in the shared queue, but only the 
 
 ### Optional email wake
 
+Use the single address for an existing installation, or disable single-address wake and configure **Connected Dots**. Each connected Dot uses the same worker MCP endpoint. Match its connection ID from the worker instructions, give it an optional display name and enter that Dot’s own Dotmail address. Separate consents remain separate even with the same name or mailbox; reconnecting requires configuring the new connection. Configure each Dot to trust the authenticated sender as described below.
+
+For a new burst of eligible work, ProPR nudges at most one enabled connection, preferring the least recently notified mailbox. The notice contains no task details. It does not reserve anything: another authorized worker may poll first. Expired/revoked connections are excluded; if a connection changes just before sending, ProPR can omit the notice. Assignments remain available through normal polling, and enabling a new destination never replays old notices.
+
 Keep the scheduled check as a fallback. If Dotmail supports externally sent mail and sender-authenticated watches for your Dot, ProPR can nudge it when new Dot assignments enter the queue. An email **does not carry an assignment**, authorize a new repository, or change which tasks the worker may claim.
 
 1. **Configure a sender.** Supply the following secrets/settings privately to the **ProPR API process** and restart it. Use a dedicated SMTP identity at your existing provider, authorized to send from the exact mailbox in `DOT_WAKE_FROM`. Configure the provider's domain authentication (aligned DKIM/DMARC); do not put the owner's sign-in address in From unless it is genuinely the dedicated authorized sender. The UI confirms configuration is present, not that SMTP or Dotmail accepted a message.

@@ -1017,3 +1017,5 @@ export { changedUsageResults, withheldUsageRow } from './services/accountUsageRe
 export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';
 
 export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
+
+export { dotWorkerRepositoryPattern, monitoredDotWorkerRepositories } from './agents/dot/dotWorkerRepositories.js';
