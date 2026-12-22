@@ -59,6 +59,22 @@ test('partial issue windows skip bracketed headings that cannot render as the ac
   }
 });
 
+test('a multi-section rollout log can use the whole issue budget to find its final checklist', () => {
+  const regions = ['North', 'South', 'East', 'West'];
+  const steps = ['Import complete.', 'Totals match.', 'Owner notified.', 'Handoff signed.'];
+  const weeks = Array.from({ length: 52 }, (_, i) => [
+    `## Week ${i + 1}. Rollout notes`,
+    ...regions.flatMap(region => steps.map(step => `${region}: ${step}`)),
+  ].join('\n\n'));
+  const log = weeks.join('\n\n');
+  const body = log + '\n\n## Acceptance criteria\n- Retain the signed handoff.';
+  assert.ok(body.split('\n').length <= 2_000 && body.length <= 65_536);
+  assert.deepEqual(inspectAcceptanceCriteria(body), {
+    criteria: [{ id: 'AC1', text: 'Retain the signed handoff.' }], incomplete: false,
+  });
+  assert.deepEqual(inspectAcceptanceCriteria(log), { criteria: [], incomplete: false });
+});
+
 test('a section the first window ends in is parsed again from the boundary before its heading', () => {
   const notes = (count: number) => Array.from({ length: count }, (_, i) => `Note ${i + 1}.`).join('\n\n');
   const body = `# Migration — plan\n\n${notes(190)}\n\n## Acceptance criteria\n- Compare totals.\n\n${notes(30)}\n\n## Out of scope\n- X\n`;

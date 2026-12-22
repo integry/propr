@@ -35,7 +35,7 @@ const HEADING_MARKER = /#(?=[ \t]|$)|(?:^|[ \t>])(?:=+|-+)[ \t]*$/;
 function mayMarkAcceptanceHeading(text: string): boolean {
     if (!HEADING_MARKER.test(text)) return false;
     // Plain ATX headings cannot depend on inline formatting or definitions.
-    // Avoid spending one of the four windows on a known unrelated section.
+    // Avoid parsing a window for a known unrelated section.
     const opening = /^ {0,3}#{1,6}[ \t]+/.exec(text);
     if (!opening) return true;
     const label = text.slice(opening[0].length);
@@ -152,19 +152,20 @@ export const MAX_ACCEPTANCE_MARKDOWN_LINES = 400;
 export const MAX_ACCEPTANCE_MARKDOWN_LINE_CHARS = 4_096;
 
 /** Limit the input sent to the Markdown library, at complete physical lines only. */
-export function boundedAcceptanceMarkdown(markdown: string): { source: string; cut: boolean } {
+export function boundedAcceptanceMarkdown(markdown: string): { source: string; cut: boolean; lines: number } {
     const prefix = markdown.slice(0, MAX_ACCEPTANCE_MARKDOWN_CHARS + 1);
     const lineBreak = /\r\n|[\r\n]/g;
     let start = 0;
-    for (let count = 0; start < markdown.length; count++) {
+    let lines = 0;
+    for (; start < markdown.length; lines++) {
         const match = lineBreak.exec(prefix);
         const end = match?.index ?? prefix.length;
         const next = match ? lineBreak.lastIndex : markdown.length;
-        if (count >= MAX_ACCEPTANCE_MARKDOWN_LINES || end - start > MAX_ACCEPTANCE_MARKDOWN_LINE_CHARS
-            || next > MAX_ACCEPTANCE_MARKDOWN_CHARS) return { source: markdown.slice(0, start), cut: true };
+        if (lines >= MAX_ACCEPTANCE_MARKDOWN_LINES || end - start > MAX_ACCEPTANCE_MARKDOWN_LINE_CHARS
+            || next > MAX_ACCEPTANCE_MARKDOWN_CHARS) return { source: markdown.slice(0, start), cut: true, lines };
         start = next;
     }
-    return { source: markdown, cut: false };
+    return { source: markdown, cut: false, lines };
 }
 
 /**

@@ -49,8 +49,9 @@ export const MAX_ACCEPTANCE_EVIDENCE_LENGTH = 300;
  */
 const MAX_PARSED_LENGTH = 65_536;
 const MAX_PARSED_LINES = 2_000;
-/** The most bounded windows parsed while looking for the acceptance heading of one body. */
-const MAX_ACCEPTANCE_WINDOWS = 4;
+/** Charge the real input to each parser call, including overlap and the optional re-anchor.
+ * One pass covers disjoint windows; allow two more passes' worth for clipped block boundaries. */
+const ACCEPTANCE_SEARCH_PASSES = 3;
 /** The most block quotes and list items one line may open, as in `- > - > …`. */
 const MAX_LINE_CONTAINERS = 8;
 /** Sticky: read each successive marker at the cursor, never search ahead. */
@@ -252,8 +253,13 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
         return { criteria: sectionCriteria(document, nodes), incomplete: false };
     }
     const { boundaries, candidates, lineStarts } = scanMarkdownLines(issue);
+    let remainingChars = ACCEPTANCE_SEARCH_PASSES * issue.length;
+    let remainingLines = ACCEPTANCE_SEARCH_PASSES * Math.min(lineStarts.length, MAX_PARSED_LINES);
     const at = (start: number) => {
         const window = boundedAcceptanceMarkdown(issue.slice(start));
+        remainingChars -= window.source.length;
+        remainingLines -= window.lines;
+        if (remainingChars < 0 || remainingLines < 0) return null;
         const cut = window.cut || truncated;
         const document = parse(window.source);
         // With clipped input the last top-level block may be incomplete. A
@@ -265,24 +271,27 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
     // The offset in `issue` of 1-based `line` of a window starting at `start`.
     // Capping deep containers changes line lengths, not line numbers, so measure by line.
     const lineOffset = (start: number, line: number) => lineStarts[indexAtOrBefore(lineStarts, start) + line - 1] ?? issue.length;
+    const isOpen = (view: NonNullable<ReturnType<typeof at>>) => view.cut && view.heading?.parent === view.tree
+        && !criteriaSection(view.heading.parent, view.heading.index).closed;
+    // A section the window ends in may fit one parsed from the boundary just before its heading.
+    const fromCandidate = (offset: number) => {
+        const view = at(boundaries[indexAtOrBefore(boundaries, offset)]);
+        if (!view?.heading || !isOpen(view)) return view;
+        const line = view.heading.parent.children[view.heading.index].position?.start.line;
+        const anchor = line === undefined ? view.start : boundaries[indexAtOrBefore(boundaries, lineOffset(view.start, line))];
+        return anchor > view.start ? at(anchor) : view;
+    };
     // Parse a bounded window from the safe block boundary before the first
     // line that may mark a heading. A window without the heading moves on to
     // the next such line past its complete blocks, which hold none.
     let candidate = 0;
-    for (let attempt = 0; candidate < candidates.length && attempt < MAX_ACCEPTANCE_WINDOWS; attempt++) {
-        let view = at(boundaries[indexAtOrBefore(boundaries, candidates[candidate])]);
-        const isOpen = (found: NonNullable<typeof view.heading>) => view.cut && found.parent === view.tree
-            && !criteriaSection(found.parent, found.index).closed;
-        // A section the window ends in may fit one parsed from the boundary just before its heading.
-        if (view.heading && isOpen(view.heading)) {
-            const line = view.heading.parent.children[view.heading.index].position?.start.line;
-            const anchor = line === undefined ? view.start : boundaries[indexAtOrBefore(boundaries, lineOffset(view.start, line))];
-            if (anchor > view.start) view = at(anchor);
-        }
+    while (candidate < candidates.length) {
+        const view = fromCandidate(candidates[candidate]);
+        if (!view) break;
         const { heading, tree, cut, document, start } = view;
         if (heading) {
             if (!isAcceptanceHeading(heading.parent.children[heading.index] as Heading)) return { criteria: [], incomplete: true };
-            if (isOpen(heading)) return { criteria: [], incomplete: true };
+            if (isOpen(view)) return { criteria: [], incomplete: true };
             return { criteria: sectionCriteria(document, criteriaSection(heading.parent, heading.index).nodes), incomplete: false };
         }
         if (!cut) return { criteria: [], incomplete: false };
