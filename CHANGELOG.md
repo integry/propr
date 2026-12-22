@@ -89,6 +89,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled Antigravity CLI 1.6.2 (December 22 update).** The agent image
+  pins Antigravity CLI 1.6.2 (release `5702762789470208`, SHA-512 checked
+  against the official release manifest). Model labels, aliases and other
+  agent versions are unchanged. For ProPR's headless runs, print mode (`-p`)
+  no longer hangs, `--print-timeout` also bounds slash commands such as the
+  goal launch, `--model` is no longer overridden by a model in `--settings`,
+  an edit with no replacement text is rejected, and up to 16 tool calls run
+  in parallel. Gemini Helium is now built into the binary's model catalog.
+  From 1.6.2 a saved `allow` rule no longer overrides an `ask` rule for the
+  same target; the permissions ProPR writes for repository inspection have
+  no `ask` rules, so its runs cannot wait for an approval.
 - **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
   `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
   Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's

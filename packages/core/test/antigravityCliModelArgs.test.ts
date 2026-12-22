@@ -18,7 +18,7 @@ after(async () => {
 });
 
 // `agy --help` of the pinned CLI, recorded offline.
-const PINNED_VERSION = '1.6.1';
+const PINNED_VERSION = '1.6.2';
 const fixture = (name: string) => fs.readFileSync(new URL(`../../../test/fixtures/antigravity/agy-${PINNED_VERSION}-${name}`, import.meta.url), 'utf8');
 const help = fixture('help.txt');
 // The model IDs built into the pinned agy binary, recorded offline with
@@ -26,16 +26,15 @@ const help = fixture('help.txt');
 // is the CLI's own catalog, independent of ProPR's model-ID conversion.
 const modelIdsFixture = fixture('model-ids.txt');
 const cliModelIds = new Set(modelIdsFixture.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#')));
-test('pinned Antigravity catalog contains 58 distinct built-in model IDs', () => {
-    assert.equal(cliModelIds.size, 58);
+test('pinned Antigravity catalog contains 63 distinct built-in model IDs', () => {
+    assert.equal(cliModelIds.size, 63);
 });
 
 // Catalog models whose CLI ID the pinned binary does not list. The CLI has a
 // GPT-OSS 120B model (MODEL_OPENAI_GPT_OSS_120B_MEDIUM) but no built-in ID for
-// it, so only a signed-in `agy models` can confirm `gpt-oss-120b`. Helium is
-// documented independently: https://antigravity.google/docs/cli/headless/#select-a-model-effort-or-agent
-const NOT_IN_BUILT_IN_CATALOG = new Set(['gpt-oss-120b', 'gemini-helium']);
-const DOCUMENTED_HELIUM_IDS = new Set(['gemini-helium-low', 'gemini-helium-medium', 'gemini-helium-high', 'gemini-helium-xhigh']);
+// it, so only a signed-in `agy models` can confirm `gpt-oss-120b`. Since 1.6.2
+// the binary also lists Gemini Helium (`gemini-helium-<low|medium|high|xhigh>`).
+const NOT_IN_BUILT_IN_CATALOG = new Set(['gpt-oss-120b']);
 const helpFlags = new Set([...help.matchAll(/^\s+(--[a-z-]+)\s/gm)].map(match => match[1]));
 const effortLine = help.split('\n').find(line => /^\s+--effort\s/.test(line));
 const cliEfforts = new Set(effortLine?.match(/\(([a-z|]+)\)/)?.[1].split('|') ?? []);
@@ -61,9 +60,6 @@ function assertCliContract(args: readonly string[], context: string): { model?: 
 
 /** The pinned CLI's catalog must offer the selected model at the selected effort. */
 function assertInCliCatalog(model: string, effort: string | undefined, context: string): void {
-    if (model === 'gemini-helium') {
-        assert.ok(DOCUMENTED_HELIUM_IDS.has(`${model}-${effort}`), `${context}: no documented Helium ID for ${effort}`);
-    }
     if (NOT_IN_BUILT_IN_CATALOG.has(model)) {
         assert.equal(cliModelIds.has(model), false, `${context}: agy ${PINNED_VERSION} now lists ${model}; drop it from NOT_IN_BUILT_IN_CATALOG`);
         return;

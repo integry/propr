@@ -398,6 +398,22 @@ test('non-Claude scout configs deny native tools and expose only repository MCP 
     assert.ok(antigravityPermissions.permissions.deny.includes('read_file(*)'));
 });
 
+test('Antigravity scout permissions never pair an allow rule with an ask rule for the same target', () => {
+    // From Antigravity CLI 1.6.2 an allow rule no longer overrides an ask rule
+    // for the same target. The scout runs headless, where an ask cannot be
+    // answered, so ProPR writes no ask rules and allows only its MCP server.
+    const { permissions } = JSON.parse(buildAntigravityRepositoryScoutPermissions()) as {
+        permissions: { allow: string[]; deny: string[]; ask: string[] };
+    };
+    assert.deepEqual(permissions.ask, []);
+    for (const target of permissions.allow) {
+        assert.equal(permissions.ask.includes(target), false, `${target} is both allowed and asked`);
+        assert.equal(permissions.deny.includes(target), false, `${target} is both allowed and denied`);
+    }
+    // The allowed MCP namespace is not covered by any ask or deny wildcard either.
+    assert.equal([...permissions.ask, ...permissions.deny].some(rule => rule.startsWith('mcp(')), false);
+});
+
 test('OpenCode scout Docker args use the inline deny-first config and isolated repository mount', () => {
     const config: AgentConfig = {
         id: 'opencode-scout', type: 'opencode', alias: 'opencode-scout', enabled: true,
