@@ -11,6 +11,7 @@ import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { toString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
 import { trimHorizontal, trimTrailing } from './reviewMarkdownText.js';
+import { acceptancePrefixEnd, boundedAcceptanceMarkdown, isAcceptanceLabel } from './reviewMarkdownWindow.js';
 
 export interface AcceptanceCriterion {
     /** Stable id by position: AC1, AC2, ...; prefixed with the issue number (`#12-AC2`) when several issues contribute. */
@@ -115,8 +116,9 @@ function parsedSource(markdown: string): { source: string; cut: boolean } {
             cut = true;
             break;
         }
-        parsed += capContainers(source.slice(start, end));
-        parsed += newline < 0 ? '' : '\n';
+        const contentEnd = newline >= 0 && source[end - 1] === '\r' ? end - 1 : end;
+        parsed += capContainers(source.slice(start, contentEnd));
+        parsed += newline < 0 ? '' : source.slice(contentEnd, end + 1);
         start = end + 1;
     }
     return { source: parsed, cut };
@@ -167,8 +169,7 @@ function inlineSource(document: Document, node: Parent): string {
 
 /** `Acceptance criteria`, optionally emphasised and followed by a colon. */
 function isAcceptanceHeading(heading: Heading): boolean {
-    const plain = toString(heading).replace(/:\s*$/, '').trim().replace(/\s+/g, ' ');
-    return plain.toLowerCase() === 'acceptance criteria';
+    return isAcceptanceLabel(toString(heading));
 }
 
 /** The first "Acceptance criteria" heading in document order, at top level or in a list item, with the parent holding it. */
@@ -185,14 +186,14 @@ function findAcceptanceHeading(parent: Parent): { parent: Parent; index: number 
 }
 
 /** The nodes after the heading, up to the next heading of the same or a higher level among them. */
-function criteriaSection(parent: Parent, index: number): RootContent[] {
+function criteriaSection(parent: Parent, index: number): { nodes: RootContent[]; closed: boolean } {
     const level = (parent.children[index] as Heading).depth;
-    const section: RootContent[] = [];
+    const nodes: RootContent[] = [];
     for (const node of parent.children.slice(index + 1)) {
-        if (node.type === 'heading' && node.depth <= level) break;
-        section.push(node);
+        if (node.type === 'heading' && node.depth <= level) return { nodes, closed: true };
+        nodes.push(node);
     }
-    return section;
+    return { nodes, closed: false };
 }
 
 /** The text of an item's paragraphs and headings, including those of nested items, in order. */
@@ -230,10 +231,19 @@ function joinParts(parts: readonly string[]): string {
  */
 export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
     if (!body) return [];
-    const document = parse(body);
-    const heading = findAcceptanceHeading(document.tree);
+    const issue = body.slice(0, MAX_PARSED_LENGTH);
+    const window = boundedAcceptanceMarkdown(issue.slice(acceptancePrefixEnd(issue)));
+    if (!window.source) return [];
+    const document = parse(window.source);
+    const cut = window.cut || body.length > issue.length;
+    // With clipped input the last top-level block may be incomplete. A
+    // top-level criterion section is usable only if its end is also visible.
+    const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
+    const heading = findAcceptanceHeading(tree);
     if (!heading) return [];
-    const items = criteriaSection(heading.parent, heading.index).flatMap(node => (node.type === 'list' ? node.children : []));
+    const section = criteriaSection(heading.parent, heading.index);
+    if (cut && heading.parent === tree && !section.closed) return [];
+    const items = section.nodes.flatMap(node => (node.type === 'list' ? node.children : []));
     return items
         .map(item => joinParts(itemParts(document, item)))
         // GitHub renders `- [ ]` alone as an empty checkbox; micromark reads it as the text `[ ]`.
@@ -335,10 +345,15 @@ export function evaluateAcceptanceCriteria(
     const statements = new Map<string, { status: AcceptanceCriterionStatus; evidence: string }>();
     const known = new Set(criteria.map(criterion => criterion.id));
     if (agentReport && known.size) {
-        const document = parse(agentReport);
-        for (const line of statementLines(document, document.tree)) {
-            const statement = parseStatementLine(line);
-            if (statement && known.has(statement.id)) statements.set(statement.id, statement);
+        const window = boundedAcceptanceMarkdown(agentReport);
+        // An omitted later statement could change the result. Never award
+        // compliance from a prefix of a report we could not fully process.
+        if (!window.cut) {
+            const document = parse(window.source);
+            for (const line of statementLines(document, document.tree)) {
+                const statement = parseStatementLine(line);
+                if (statement && known.has(statement.id)) statements.set(statement.id, statement);
+            }
         }
     }
     return criteria.map(criterion => {

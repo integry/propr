@@ -38,3 +38,50 @@ test('a project brief with many ordinary paragraphs retains its closing sections
     assert.deepEqual(extractAcceptanceCriteria(body), [{ id: 'AC1', text: 'Verify the final report.' }]);
     assert.deepEqual(extractIssueScopeExclusions(body), [{ heading: 'Out of scope:', text: 'Renaming projects.' }]);
 });
+
+test('finds the acceptance and scope sections late in a full-length project issue', () => {
+    const paragraph = (number: number) => `Migration note ${number}: Move the quarterly report into the shared workspace. The team will confirm the totals before archiving the original report. Review notes and meeting dates will stay with the original project until handover is complete.`;
+    const background = Array.from({ length: 225 }, (_, index) => paragraph(index + 1)).join('\n\n');
+    const beforeAppendix = ['# Finance migration', background, '## Acceptance criteria', '- Compare report totals.', '## Out of scope',
+        '- Reorganizing archives.', '## Appendix'].join('\n\n') + '\n\n';
+    const appendix = Array.from({ length: 50 }, (_, index) => paragraph(index + 226)).join('\n\n');
+    const body = beforeAppendix + appendix.slice(0, 65_536 - beforeAppendix.length);
+    assert.equal(body.length, 65_536);
+    assert.deepEqual(extractAcceptanceCriteria(body), [{ id: 'AC1', text: 'Compare report totals.' }]);
+    assert.deepEqual(extractIssueScopeExclusions(body), [{ heading: 'Out of scope', text: '- Reorganizing archives.' }]);
+});
+
+test('acceptance pre-scan skips fenced examples and preserves ambiguous Markdown context', () => {
+    const common = ['# Migration', '', 'Review the totals before handover.', ''].join('\n');
+    const bodies = [
+        [common, '```md', '## Acceptance criteria', '- Example only.', '```', '## Acceptance criteria', '- Compare totals.'],
+        [common, '> ## Acceptance criteria', '> - Quoted note only.', '', '- List notes', '  ## Acceptance criteria', '  - Compare totals.'],
+        [common, '<!--', '## Acceptance criteria', '- Commented note only.', '-->', 'Acceptance criteria', '---', '- Compare totals.'],
+        [common, 'Acceptance', 'criteria', '===', '- Compare totals.'],
+    ];
+    for (const lines of bodies) {
+        assert.deepEqual(extractAcceptanceCriteria(lines.join('\n')), [{ id: 'AC1', text: 'Compare totals.' }]);
+    }
+});
+
+test('a report outside the parsing budget never passes a criterion based on its opening statement', () => {
+    const criteria = [{ id: 'AC1', text: 'Compare report totals.' }];
+    const opening = '- AC1: met — Totals compared.';
+    const closing = '- AC1: not met — Pending the final report.';
+    const note = 'Handover has moved to the next business day. The team will confirm the schedule in the weekly meeting.';
+    const normal = [opening, ...Array.from({ length: 10 }, () => note), closing].join('\n\n');
+    assert.deepEqual(evaluateAcceptanceCriteria(criteria, normal),
+        [{ ...criteria[0], status: 'not_met', evidence: 'Pending the final report.' }]);
+    const longReport = [opening, ...Array.from({ length: 160 }, () => note), closing].join('\n\n');
+    const manyLines = [opening, ...Array.from({ length: 220 }, (_, index) => `Note ${index + 1}.`), closing].join('\n\n');
+    const longLine = [opening, Array.from({ length: 45 }, () => note).join(' '), closing].join('\n\n');
+    for (const unfinished of [longReport, manyLines, longLine]) {
+        assert.deepEqual(evaluateAcceptanceCriteria(criteria, unfinished), [{ ...criteria[0], status: 'not_addressed' }]);
+    }
+});
+
+test('a cutoff inside an acceptance section cannot expose a partial checklist', () => {
+    const notes = Array.from({ length: 220 }, (_, index) => `Handover note ${index + 1}.`);
+    const body = ['## Acceptance criteria', '- Compare report totals.', ...notes, '- Confirm delivery.'].join('\n\n');
+    assert.deepEqual(extractAcceptanceCriteria(body), []);
+});
