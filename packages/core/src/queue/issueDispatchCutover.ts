@@ -3,8 +3,10 @@ import type { Queue } from 'bullmq';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 import { assertIssueDispatchSchema } from './issueDispatchSchema.js';
 
-const LIVE_STATES = ['active', 'paused', 'waiting', 'prioritized', 'delayed', 'waiting-children'] as const;
-export type ReadQueue = Pick<Queue, 'isPaused' | 'getJobs'>;
+const LIVE_STATES = ['active', 'waiting', 'prioritized', 'delayed', 'waiting-children'] as const;
+export type ReadQueue = Pick<Queue, 'isPaused' | 'getJobs' | 'toKey'> & {
+    getBackend(): { client: Promise<{ llen(key: string): Promise<number> }> };
+};
 
 interface LegacyIssueJob {
     jobId: string;
@@ -47,6 +49,11 @@ export async function inspectIssueDispatchCutover(
 
 /** Informational on an unfenced queue; never authorizes switching by itself. */
 export async function listLiveIssueDeliveries(queue: ReadQueue): Promise<DispatchCutoverInventory> {
+    // A standalone inspection can run before the v6 application startup gate.
+    // Never interpret an occupied legacy list (which v6 getJobs omits) as idle.
+    if (await (await queue.getBackend().client).llen(queue.toKey('paused'))) {
+        return { state: 'not_quiesced', reason: 'Legacy paused jobs remain; complete the BullMQ queue upgrade before cutover.' };
+    }
     const jobs = await queue.getJobs([...LIVE_STATES], 0, -1);
     const live: LegacyIssueJob[] = [];
     const uncorrelated: string[] = [];

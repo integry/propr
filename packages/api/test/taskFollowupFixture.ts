@@ -103,7 +103,7 @@ const add = mock.fn(async (...args: [string, CommentJobData, JobsOptions]) => {
   if (state.queueFails) throw new Error('connection lost');
 });
 const queue = {
-  add, client: Promise.resolve(redis), toKey: (type: string) => `bull:github-issue-processor:${type}`,
+  add, getBackend: () => ({ client: Promise.resolve(redis) }), toKey: (type: string) => `bull:github-issue-processor:${type}`,
   getJobs: async () => state.existingJobs, getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
 };
 // A real BullMQ queue, on a real Redis server, that replaces the simulated queue and Redis while set.
@@ -121,6 +121,7 @@ await mock.module('../../core/src/queue/taskQueue.js', {
       return typeof value === 'function' ? value.bind(target) : value;
     } }),
     getIssueQueue: async () => currentQueue(),
+    getIssueQueueRedis: async () => ((liveQueue ?? queue) as typeof queue).getBackend().client,
   },
 });
 export async function deliverWebhook(body: string, login = 'propr-dev[bot]', repo = 'propr') {

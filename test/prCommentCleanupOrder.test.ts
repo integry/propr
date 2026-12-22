@@ -19,7 +19,7 @@ await mock.module('@propr/core', {
             getWaiting: async () => waitingJobs,
             getDelayed: async () => delayedJobs,
             keys: { delayed: 'bull:issues:delayed' },
-            client: Promise.resolve({ zscore: async (_key: string, id: string) => id in delayedRunAt ? String(delayedRunAt[id] * 0x1000) : null }),
+            getBackend: () => ({ client: Promise.resolve({ zscore: async (_key: string, id: string) => id in delayedRunAt ? String(delayedRunAt[id] * 0x1000) : null }) }),
         },
         cleanupWorktree: async (_repo: string, _path: string, _branch: string, options: unknown) => { cleanupOptions.push(options); await new Promise(resolve => setTimeout(resolve, 5)); events.push('worktree-removed'); },
     },

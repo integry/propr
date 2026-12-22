@@ -386,6 +386,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             // issue's criteria (possibly a pending or skipped issue) are not merge criteria.
             acceptanceCriteria: epicPlan === undefined ? linkedIssueResult.acceptanceCriteria : undefined,
             acceptanceCriteriaOmittedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaOmittedIssues : undefined,
+            acceptanceCriteriaUnparsedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaUnparsedIssues : undefined,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,
             // Ultrafix reviews carry it too: their re-reviews are the main case.
