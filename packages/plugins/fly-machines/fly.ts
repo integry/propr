@@ -1,6 +1,6 @@
 import {
-  PluginDeliveryError,
-  type PluginConnectionCheckInput, type PluginConnectionCheckResult, type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
+  PluginDeliveryError, PLUGIN_HANDLER_TIMEOUT_MS,
+  type PluginConnectionCheckInput, type PluginConnectionCheckResult, type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerDestroyReceipt, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
   type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
 } from '@propr/shared';
 import { ProviderApiError, checkProviderToken, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
@@ -113,10 +113,17 @@ async function machinesWith(ctx: PluginContext, app: string, filter: Record<stri
     .filter((machine): machine is FlyMachine => machine !== null && Object.entries(filter).every(([key, value]) => machine.metadata[key] === value));
 }
 
-async function machineById(ctx: PluginContext, app: string, machineId: string): Promise<FlyMachine | null> {
-  if (!MACHINE_ID.test(machineId)) return null;
+// A 404 may instead mean that the token cannot see the app. Never promote
+// that (or an unclassified error body) into evidence that a machine is gone.
+const machineNotFound = (body: unknown): boolean => record(body)?.error === 'machine not found';
+
+async function machineById(ctx: PluginContext, app: string, machineId: string): Promise<{ machine: FlyMachine | null; absent: boolean }> {
+  if (!MACHINE_ID.test(machineId)) throw new PluginDeliveryError('Invalid Fly Machine id', { permanent: true });
   const { status, body } = await providerRequest<unknown>(ctx, service, `${appUrl(app)}/${machineId}`, {}, [404]);
-  return status === 404 ? null : asMachine(body);
+  if (status === 404) return { machine: null, absent: machineNotFound(body) };
+  const machine = asMachine(body);
+  if (!machine || machine.id !== machineId) throw new PluginDeliveryError('Fly returned an invalid Machine record');
+  return { machine, absent: false };
 }
 
 /** Start the one-off Machine (or find the one an earlier attempt started). Returns at once; the runner joins on its own. */
@@ -171,25 +178,54 @@ export async function provisionMachine(input: PluginRunnerProvisionInput, ctx: P
 
 export async function machineStatus(input: PluginRunnerStatusInput, ctx: PluginContext): Promise<PluginRunnerStatusResult> {
   const { app } = machineSettings(input.settings);
-  const machine = await machineById(ctx, app, input.machineId);
+  const { machine } = await machineById(ctx, app, input.machineId);
   if (!machine || !ownedBy(machine, input.provisioningId)) return { state: 'gone' };
   // A Machine whose main process exited before its runner joined (an image without the runner mode exits 64) says so.
   return { state: machineState(machine.state), detail: `Fly Machine ${machine.state}${machine.exitCode === null ? '' : ` (its process exited with code ${machine.exitCode})`}` };
 }
 
+// A diagnostic read must not turn a successful delete into a handler timeout. The
+// runtime aborts the ctx (including an outstanding HTTP request) when the handler returns.
+const REMOVAL_READBACK_MS = 1_000;
+async function removedAfterDelete(ctx: PluginContext, app: string, receipt: PluginRunnerDestroyReceipt, started: number): Promise<boolean> {
+  if (ctx.signal.aborted || performance.now() - started > PLUGIN_HANDLER_TIMEOUT_MS - 2 * REMOVAL_READBACK_MS) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      machineById(ctx, app, receipt.removedMachineId).then(({ machine, absent }) =>
+        absent || (machine?.state === 'destroyed' && ownedBy(machine, receipt.provisioningId))),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), REMOVAL_READBACK_MS); }),
+    ]);
+  } catch {
+    return false;
+  } finally { clearTimeout(timer); }
+}
+
 /** Destroy the Machine (force-stopping it); done when it is already gone. A Machine of another provisioning is never destroyed. */
-export async function destroyMachine(input: PluginRunnerDestroyInput, ctx: PluginContext): Promise<void> {
+export async function destroyMachine(input: PluginRunnerDestroyInput, ctx: PluginContext): Promise<PluginRunnerDestroyReceipt | void> {
   const { app } = machineSettings(input.settings);
-  const machines = input.machineId
-    ? [await machineById(ctx, app, input.machineId)].filter((machine): machine is FlyMachine => machine !== null)
-    : await machinesWith(ctx, app, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': input.provisioningId });
+  const started = performance.now();
+  const receipt = input.machineId ? { removedMachineId: input.machineId, provisioningId: input.provisioningId } : undefined;
+  let machines: FlyMachine[];
+  if (receipt) {
+    const { machine } = await machineById(ctx, app, receipt.removedMachineId);
+    if (!machine) return; // idempotent success, but ownership was not observed on this call
+    machines = [machine];
+  } else {
+    machines = await machinesWith(ctx, app, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': input.provisioningId });
+  }
   for (const machine of machines) {
     if (!ownedBy(machine, input.provisioningId)) {
       ctx.log.warn('Not destroying a Machine whose metadata names another provisioning', { machineId: machine.id });
       continue;
     }
-    if (machine.state === 'destroyed') continue;
-    await providerRequest(ctx, service, `${appUrl(app)}/${machine.id}?force=true`, { method: 'DELETE' }, [404]);
+    if (machine.state === 'destroyed') {
+      if (receipt) return receipt;
+      continue;
+    }
+    const { status, body } = await providerRequest(ctx, service, `${appUrl(app)}/${machine.id}?force=true`, { method: 'DELETE' }, [404]);
+    // A successful DELETE is an acknowledgement, not an observation of absence.
+    if (receipt && (status === 404 ? machineNotFound(body) : await removedAfterDelete(ctx, app, receipt, started))) return receipt;
   }
 }
 

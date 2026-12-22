@@ -1,7 +1,7 @@
 import {
   definePluginHandler,
   type PluginConnectionCheckInput, type PluginConnectionCheckResult,
-  type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput,
+  type PluginRunnerDestroyInput, type PluginRunnerDestroyReceipt, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput,
   type PluginRunnerProvisionResult, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
 } from '@propr/shared';
 import { checkDeployToken, destroyMachine, listMachines, machinePrice, machineStatus, provisionMachine } from './fly.js';
@@ -28,7 +28,7 @@ export const provision = definePluginHandler<PluginRunnerProvisionInput, PluginR
 
 export const status = definePluginHandler<PluginRunnerStatusInput, PluginRunnerStatusResult>((input, ctx) => machineStatus(input, ctx));
 
-export const destroy = definePluginHandler<PluginRunnerDestroyInput, void>((input, ctx) => destroyMachine(input, ctx));
+export const destroy = definePluginHandler<PluginRunnerDestroyInput, PluginRunnerDestroyReceipt | void>((input, ctx) => destroyMachine(input, ctx));
 
 export const list = definePluginHandler<PluginRunnerListInput, PluginRunnerListResult>((input, ctx) => listMachines(input, ctx));
 

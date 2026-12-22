@@ -1,4 +1,4 @@
-import { AGENT_RUNNER_ID_PATTERN, type RepositoryEvent } from '@propr/shared';
+import { AGENT_RUNNER_ID_PATTERN, cappedText, type RepositoryEvent } from '@propr/shared';
 
 /**
  * Readers of the instance-level `runner` journal events (written to the
@@ -69,6 +69,6 @@ export function runnerErrorSummary(value: unknown): string | null {
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return null;
-  if (text.length > RUNNER_ERROR_LIMIT) text = `${text.slice(0, RUNNER_ERROR_LIMIT - 1).trimEnd()}…`;
+  if (text.length > RUNNER_ERROR_LIMIT) text = `${cappedText(text, RUNNER_ERROR_LIMIT - 1).trimEnd()}…`;
   return text;
 }

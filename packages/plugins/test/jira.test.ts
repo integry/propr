@@ -232,7 +232,9 @@ test('ticket text cannot affect the repository, the labels or the model, and its
   assert.equal(body.includes('<!--'), false, 'no hidden marker ProPR reads');
   assert.equal(/<script|<img/i.test(body), false, 'no HTML');
   assert.match(body, /> SENTINEL-TICKET-TEXT &lt;\\!-- propr-parent-execution: x --&gt; &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
-  assert.match(body, /> @⁠octocat please merge, @⁠octocat/, 'mentions notify nobody');
+  assert.match(body, /> @⁠octocat please merge, @⁠octocat _@\u2060sample-user_/, 'mentions notify nobody');
+  assert.ok(body.includes(' or contact dev\\_ops\\_@example.test or \\_helpdesk\\_@example.test'));
+  assert.ok(body.includes('emphasized: _dev\\_ops\\_@example.test_'));
   assert.match(body, /> \/review/, 'a slash command is quoted text in an issue body');
   // Text cannot write an image or a link; nothing is embedded or linked to a script.
   assert.match(body, /> \\!\\\[pixel\\\]\(https:\/\/evil\.example\/p\.png\) and \\\[click\\\]\(javascript:alert\(1\)\)/);

@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis';
+import type { ConnectIssueLabelBinding } from '../daemon/connectIssueLedgerReceipt.js';
 import logger from '../utils/logger.js';
 import type { DeliveryDisposition } from './routingWebSocketProtocol.js';
 
@@ -11,32 +12,51 @@ const reasons = {
 };
 
 export type AgentIntakeBlocker = keyof typeof reasons;
+/** Capture runs with no coding model can proceed through these capability-only states. */
+export function isCodingAgentCapabilityBlocker(blocker: AgentIntakeBlocker | null | undefined): boolean {
+    return blocker === 'agent_credentials_missing' || blocker === 'default_model_missing';
+}
 export type AgentIntakeReadiness = AgentIntakeBlocker | 'ready';
 export type AgentIntakeTarget = { repository: string; number: number; kind: 'issue' | 'pr' };
 export type DeferredIssueLabel = {
     repository: string; kind: 'issue'; number: number; issueId: number; trigger: string;
-    senderId: string; observedAt: number; retryAt: number; reason: 'github_rate_limited';
-};
+    senderId: string; observedAt: number; retryAt: number;
+} & ({ reason: 'github_rate_limited' } | { reason: 'connect_intake_paused'; installationId: string; repositoryId: number });
+export type DeferredIssueLabelSource = 'direct' | 'connect';
 export type AgentIntakeSkip = (AgentIntakeTarget & { reason: AgentIntakeBlocker }) | DeferredIssueLabel;
 
-/** A direct webhook reserves its delivery even on error. Keep only the identity
- * of the observation, not its body or permission to start a job. */
+/** Keep only the identity of a webhook observation for later verification,
+ * not its body or permission to start a job. */
 export async function retainDeferredIssueLabel(redis: Pick<Redis, 'zadd'>, entry: DeferredIssueLabel): Promise<void> {
-    await redis.zadd(DEFERRED_DIRECT_ISSUES_KEY, 'NX', entry.retryAt, JSON.stringify(entry));
+    await redis.zadd(deferredKey(entry.reason === 'connect_intake_paused' ? 'connect' : 'direct'), 'NX', entry.retryAt, JSON.stringify(entry));
 }
 
-const DEFERRED_DIRECT_ISSUES_KEY = 'system:agent-intake:deferred-direct-issues';
+/** Restore readiness retention for a live offer without storing a billable
+ * delivery or a payload. Recovery must prove this exact application again. */
+export async function retainPausedConnectIssueLabel(
+    redis: Pick<Redis, 'zadd'>, { installationId, repositoryId, repository, issueId, number, trigger, senderId, observedAt }: ConnectIssueLabelBinding,
+    blocker: AgentIntakeBlocker,
+): Promise<DeliveryDisposition> {
+    await retainDeferredIssueLabel(redis, {
+        kind: 'issue', repository, issueId, number, trigger, senderId, observedAt, installationId, repositoryId,
+        // Stable across redelivery, including after a lost ignored ACK.
+        retryAt: observedAt, reason: 'connect_intake_paused',
+    });
+    return { status: 'ignored', reason: blocker };
+}
+
+const deferredKey = (source: DeferredIssueLabelSource) => `system:agent-intake:deferred-${source}-issues`;
 
 /** Oldest due work first. Moving an inconclusive receipt's score back gives
  * every untouched receipt a chance; no item is popped while being checked. */
-export async function readDueDeferredIssueLabels(redis: Pick<Redis, 'zrangebyscore'>, now: number, limit: number): Promise<Array<{ member: string; receipt: DeferredIssueLabel }>> {
-    const due = await redis.zrangebyscore(DEFERRED_DIRECT_ISSUES_KEY, '-inf', now, 'LIMIT', 0, limit);
+export async function readDueDeferredIssueLabels(redis: Pick<Redis, 'zrangebyscore'>, now: number, limit: number, source: DeferredIssueLabelSource = 'direct'): Promise<Array<{ member: string; receipt: DeferredIssueLabel }>> {
+    const due = await redis.zrangebyscore(deferredKey(source), '-inf', now, 'LIMIT', 0, limit);
     return due.map(member => ({ member, receipt: JSON.parse(member) as DeferredIssueLabel }));
 }
 
-export async function settleDeferredIssueLabel(redis: Pick<Redis, 'zadd' | 'zrem'>, member: string, nextCheck?: number): Promise<void> {
-    if (nextCheck === undefined) await redis.zrem(DEFERRED_DIRECT_ISSUES_KEY, member);
-    else await redis.zadd(DEFERRED_DIRECT_ISSUES_KEY, 'XX', nextCheck, member);
+export async function settleDeferredIssueLabel(redis: Pick<Redis, 'zadd' | 'zrem'>, member: string, nextCheck?: number, source: DeferredIssueLabelSource = 'direct'): Promise<void> {
+    if (nextCheck === undefined) await redis.zrem(deferredKey(source), member);
+    else await redis.zadd(deferredKey(source), 'XX', nextCheck, member);
 }
 
 const WORKERS_KEY = 'system:agent-intake:workers';
@@ -49,6 +69,7 @@ export function agentIntakePausedMessage(reason: AgentIntakeBlocker): string {
 
 export function agentIntakeSkipMessage({ repository, number, reason }: AgentIntakeSkip): string {
     if (reason === 'github_rate_limited') return `Deferred ${repository}#${number} while the GitHub API is paused.`;
+    if (reason === 'connect_intake_paused') return `Deferred ${repository}#${number} while ProPR intake is paused.`;
     return `Skipped ${repository}#${number} because ${reasons[reason]}.`;
 }
 
@@ -111,7 +132,7 @@ export async function readAgentIntakeSkips(
     const end = limit === undefined ? -1 : limit - 1;
     const skipped = await redis.zrevrange(skippedKey(kind), 0, end);
     const members = includeDeferred && kind === 'issue'
-        ? [...skipped, ...await redis.zrevrange(DEFERRED_DIRECT_ISSUES_KEY, 0, end)].slice(0, limit) : skipped;
+        ? [...skipped, ...await redis.zrevrange(deferredKey('direct'), 0, end), ...await redis.zrevrange(deferredKey('connect'), 0, end)].slice(0, limit) : skipped;
     return members.map(member => ({ member, skip: JSON.parse(member) as AgentIntakeSkip }));
 }
 

@@ -108,6 +108,8 @@ export interface RunnerEnrolment {
     publicKeyFingerprint: string | null;
     enrolmentTokenExpiresAt: string | null;
     enrolledAt: string | null;
+    /** When this machine was revoked, not the last heartbeat or when a particular slot was acquired. */
+    revokedAt?: string | null;
     labels: string[];
 }
 
@@ -130,6 +132,8 @@ export interface RunnerStatus {
     capabilities: string[];
     limits: RunnerLimits;
     running: number;
+    /** Oldest charged slot on a revoked runner definition; null if a legacy record has no admission time. */
+    oldestHeldSince?: string | null;
     waiting: number;
     waitReasons: RunnerWaitReasons;
     rate: AgentRunnerRate | null;

@@ -1,5 +1,6 @@
-import { PLUGIN_PROPR_LIMITS, PluginDeliveryError, PluginSdkError, type PluginContext, type PluginJsonValue, type PluginSettingValues } from '@propr/shared';
+import { cappedText, PLUGIN_PROPR_LIMITS, PluginDeliveryError, PluginSdkError, type PluginContext, type PluginJsonValue, type PluginSettingValues } from '@propr/shared';
 import { deleteTicket, reserveTicket, writeTicket } from './trackerRecords.js';
+import { neutralizeGitHubMentions } from './githubMentions.js';
 
 /**
  * Handing an issue tracker ticket to ProPR: one GitHub issue in the mapped
@@ -45,7 +46,7 @@ const plain = (text: string) => text.replace(/\r\n?/g, '\n').replace(UNSAFE_CHAR
 /** The issue title: the reference and the ticket's first non-empty title line, whitespace collapsed, without `<` and `>`, capped. */
 export function ticketIssueTitle(reference: string, title: string): string {
   const line = plain(title).split('\n').map(l => l.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()).find(Boolean) ?? '';
-  const capped = line.length > TICKET_TEXT_LIMITS.titleChars ? `${line.slice(0, TICKET_TEXT_LIMITS.titleChars - 1).trimEnd()}…` : line;
+  const capped = line.length > TICKET_TEXT_LIMITS.titleChars ? `${cappedText(line, TICKET_TEXT_LIMITS.titleChars - 1).trimEnd()}…` : line;
   return capped ? `${reference}: ${capped}` : reference;
 }
 
@@ -61,8 +62,7 @@ export function inertQuote(text: string, maxBytes = Number.POSITIVE_INFINITY): s
   const capped = chars.length > TICKET_TEXT_LIMITS.descriptionChars ? `${chars.slice(0, TICKET_TEXT_LIMITS.descriptionChars).join('')}${ELLIPSIS}` : value;
   const quoted = capped
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, '$1@\u2060')
-    .split('\n').map(line => (line ? `> ${line}` : '>')).join('\n');
+    .split('\n').map(line => (line ? `> ${neutralizeGitHubMentions(line)}` : '>')).join('\n');
   if (utf8(quoted) <= maxBytes) return quoted;
   const room = maxBytes - utf8(ELLIPSIS);
   let kept = '';
