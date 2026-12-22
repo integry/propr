@@ -1,4 +1,4 @@
-import { bodyForFieldValidation, requireObjectBody } from './validation.js';
+import { requireObjectBody } from './validation.js';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import {
@@ -174,7 +174,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function createCategoryHandler(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, name, orderIndex } = bodyForFieldValidation(req) as CreateCategoryRequest;
+      const { repository, name, orderIndex } = (req.body ?? {}) as CreateCategoryRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -282,7 +282,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function reorderCategories(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, items } = bodyForFieldValidation(req) as BatchReorderRequest;
+      const { repository, items } = (req.body ?? {}) as BatchReorderRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -382,7 +382,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function createTodoHandler(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, categoryId, content, orderIndex } = bodyForFieldValidation(req) as CreateTodoRequest;
+      const { repository, categoryId, content, orderIndex } = (req.body ?? {}) as CreateTodoRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -492,7 +492,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function reorderTodos(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, items } = bodyForFieldValidation(req) as BatchReorderRequest;
+      const { repository, items } = (req.body ?? {}) as BatchReorderRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });

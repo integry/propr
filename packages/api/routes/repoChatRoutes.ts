@@ -1,4 +1,3 @@
-import { bodyForFieldValidation } from './validation.js';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import {
@@ -75,7 +74,7 @@ export function createRepoChatRoutes() {
    */
   async function saveMessages(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, messages } = bodyForFieldValidation(req) as SaveMessagesRequest;
+      const { repository, messages } = (req.body ?? {}) as SaveMessagesRequest;
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
@@ -154,7 +153,7 @@ export function createRepoChatRoutes() {
     const correlationId = generateCorrelationId();
 
     try {
-      const { repository, branch, prompt, history = [], model: requestedModel, contextLevel } = bodyForFieldValidation(req) as RepoChatRequest;
+      const { repository, branch, prompt, history = [], model: requestedModel, contextLevel } = (req.body ?? {}) as RepoChatRequest;
 
       // Validate required fields
       if (!repository || typeof repository !== 'string') {

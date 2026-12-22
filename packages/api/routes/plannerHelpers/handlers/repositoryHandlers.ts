@@ -2,7 +2,6 @@
  * Repository-related HTTP handlers.
  */
 
-import { bodyForFieldValidation } from '../../validation.js';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../../../requestTypes.js';
 import { Octokit } from '@octokit/core';
@@ -137,7 +136,7 @@ export function createValidateContextRepositoryHandler(deps: MetadataDeps = {}) 
   const resolveMetadataToken = deps.resolveMetadataToken ?? resolveGitHubMetadataToken;
   const createMetadataOctokit = deps.createMetadataOctokit ?? ((accessToken: string) => new Octokit({ auth: accessToken }));
   return async function validateContextRepository(req: Request, res: Response): Promise<void> {
-    const { repository, branch } = bodyForFieldValidation(req);
+    const { repository, branch } = req.body ?? {};
 
     if (!repository || typeof repository !== 'string') {
       res.status(400).json({ valid: false, error: 'Repository is required (format: owner/repo)' });

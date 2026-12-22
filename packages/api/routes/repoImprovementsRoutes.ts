@@ -1,4 +1,3 @@
-import { bodyForFieldValidation } from './validation.js';
 import { Request, Response } from 'express';
 import { generateCorrelationId } from '@propr/core';
 import {
@@ -13,7 +12,7 @@ export function createRepoImprovementsRoutes() {
     const correlationId = generateCorrelationId();
 
     try {
-      const body = bodyForFieldValidation(req) as RepoImprovementsRequest;
+      const body = (req.body ?? {}) as RepoImprovementsRequest;
       const { repository, branch, categories, customPrompt, referenceRepoId } = body;
 
       // Validate request

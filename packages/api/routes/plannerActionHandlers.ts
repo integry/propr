@@ -1,7 +1,6 @@
 /**
  * Action handlers for planner routes (generate, refine, finalize, abort)
  */
-import { bodyForFieldValidation } from './validation.js';
 import { validatePlanItemGraph } from '@propr/shared';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
@@ -47,8 +46,8 @@ import {
   verifyGitHubRepositoryAccess,
 } from '../githubMetadataAuth.js';
 
-function validateGenerateRequest(body: GenerateRequestBody): string | undefined {
-  const { draftId, contextRepositories, excludedFiles } = body;
+function validateGenerateRequest(body: GenerateRequestBody | null | undefined): string | undefined {
+  const { draftId, contextRepositories, excludedFiles } = body ?? {};
   if (!draftId) return 'draftId is required';
 
   const repoValidation = validateContextRepositories(contextRepositories);
@@ -120,7 +119,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const body = bodyForFieldValidation(req) as GenerateRequestBody;
+    const body = req.body as GenerateRequestBody;
     const validationError = validateGenerateRequest(body);
     if (validationError) { res.status(400).json({ error: validationError }); return; }
     const { draftId = '', contextRepositories } = body;
@@ -199,6 +198,13 @@ function isValidExpectedRevision(value: unknown): boolean {
   return value === undefined || (Number.isSafeInteger(value) && (value as number) >= 0);
 }
 
+function validateRefinementRequest(body: Record<string, unknown> | null | undefined): string | undefined {
+  if (!isValidExpectedRevision(body?.expectedRevision)) {
+    return 'expectedRevision must be a nonnegative integer';
+  }
+  return validateRefineInput(body ?? {}).error;
+}
+
 export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDeps = {}) {
   const resolveMetadataToken = deps.resolveMetadataToken ?? resolveGitHubMetadataToken;
   const verifyRepositoryAccess = deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess;
@@ -207,13 +213,9 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const body = bodyForFieldValidation(req);
-    const { draftId, plan: currentPlan, instruction, generationModel: requestedModel, expectedRevision } = body;
-    if (!isValidExpectedRevision(expectedRevision)) {
-      res.status(400).json({ error: 'expectedRevision must be a nonnegative integer' }); return;
-    }
-    const inputCheck = validateRefineInput(body);
-    if (!inputCheck.valid) { res.status(400).json({ error: inputCheck.error }); return; }
+    const validationError = validateRefinementRequest(req.body);
+    if (validationError) { res.status(400).json({ error: validationError }); return; }
+    const { draftId, plan: currentPlan, instruction, generationModel: requestedModel, expectedRevision } = req.body;
 
     const correlationId = generateCorrelationId();
     let refinementClaimed = false;
@@ -346,7 +348,7 @@ export function createFinalizeHandler(db: Knex) {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = bodyForFieldValidation(req);
+    const { draftId } = req.body ?? {};
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     const correlationId = generateCorrelationId();

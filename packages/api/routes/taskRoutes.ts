@@ -4,7 +4,7 @@ import { Queue } from 'bullmq';
 import { getAuthenticatedOctokit, logger, syncTaskAssignees } from '@propr/core';
 import { ACTIVE_TASK_LIFECYCLE_STATES, parseTaskAssignmentFilter } from '@propr/shared';
 import { getTasksFromDb, type TaskQuery } from './taskHelpers.js';
-import { bodyForFieldValidation, validateTaskId, validateStringLength, validatePositiveInteger } from './validation.js';
+import { validateTaskId, validateStringLength, validatePositiveInteger } from './validation.js';
 import { repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
 import { validateRevertRequestBody, formatCommit, validateRevertPreviewParams, checkRevertAuthorization, checkRevertPreviewAuthorization, lookupPr, buildRevertJobData, verifyCommitBelongsToPr, resolveRepoAndCheckAccess } from './revertHelpers.js';
 import { createTaskFollowupRoutes, type TaskFollowupDeps } from './taskFollowupRoutes.js';
@@ -121,7 +121,7 @@ export function createTaskRoutes(deps: TaskRoutesDeps) {
         return;
       }
 
-      const bodyValidation = validateRevertRequestBody(bodyForFieldValidation(req));
+      const bodyValidation = validateRevertRequestBody(req.body ?? {});
       if (!bodyValidation.valid) {
         res.status(400).json({ error: bodyValidation.error });
         return;
