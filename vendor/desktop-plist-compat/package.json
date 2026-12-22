@@ -1,0 +1,13 @@
+{
+  "name": "@propr/desktop-plist-compat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ESM default import adapter for ProPR's pinned Electron packaging tools",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./index.js",
+  "files": ["index.js"],
+  "dependencies": {
+    "upstream-plist": "npm:plist@5.2.2"
+  }
+}
