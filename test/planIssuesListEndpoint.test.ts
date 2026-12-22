@@ -21,7 +21,9 @@ function FakeRedis() {
 }
 await mock.module('ioredis', { namedExports: { Redis: FakeRedis } });
 const fakeQueue = { getJobs: async () => [] };
+const queueRedis = FakeRedis();
 await mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: {
+  getIssueQueueRedis: async () => queueRedis,
   GITHUB_ISSUE_QUEUE_NAME: 'test-issues', COMMENT_BATCH_DELAY_MS: 3000, INDEXING_QUEUE_NAME: 'test-indexing',
   getIssueQueue: async () => fakeQueue, getIndexingQueue: async () => fakeQueue, issueQueue: fakeQueue, indexingQueue: fakeQueue,
   createWorker: async () => { throw new Error('not used'); }, shutdownQueue: async () => {},
