@@ -16,7 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MTok). Claude Opus 5.5 and Claude Sonnet 5.5 move to legacy and stay
   selectable through `llm-claude-opus55`, `llm-claude-sonnet55` and their
   explicit aliases. Claude agents still defaulting to Opus 5.5 (or Opus 5) are
-  migrated to Opus 5.6 on startup. The Claude Code pin stays at 2.1.352 until
+  migrated once when first offered 5.6. To stay on Opus 5.5, select it as the
+  agent default; later restarts preserve that choice. With Claude or Pi's
+  Anthropic provider, Opus 5.6 requires 30-day data retention unless Anthropic
+  confirms your organization qualifies for zero data retention (ZDR).
+  The Claude Code pin stays at 2.1.352 until
   2.1.354, the first release that lists the 5.6 models, reaches npm `stable`.
   Antigravity and OpenCode keep their 5.5 entries.
 - **Pi Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Pi catalog as

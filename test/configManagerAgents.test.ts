@@ -211,6 +211,40 @@ describe('agent config migration', () => {
         assert.strictEqual(agent.defaultModel, 'claude-opus-5-6');
     });
 
+    test('keeps an explicit Claude Opus 5.5 default after the one-time 5.6 offer', () => {
+        const previous = 'claude-opus-5-5';
+        const successor = 'claude-opus-5-6';
+        const agent = createAgent({ type: 'claude', supportedModels: [previous], defaultModel: previous,
+            offeredCatalogModels: [previous] });
+
+        assert.equal(migrateAgentConfig(agent), true);
+        assert.equal(agent.defaultModel, successor);
+        assert.ok(agent.offeredCatalogModels?.includes(successor));
+        // Exercise the Settings save payload and a fresh load, not only the migrated object.
+        const saved = buildAgentConfig({ ...agent, defaultModel: previous });
+        const reloaded: AgentConfig = JSON.parse(JSON.stringify(saved));
+        assert.equal(migrateAgentConfig(reloaded), false);
+        assert.equal(reloaded.defaultModel, previous);
+        assert.ok(reloaded.supportedModels.includes(successor));
+
+        const restricted = buildAgentConfig({ ...reloaded, supportedModels: [previous] });
+        assert.equal(migrateAgentConfig(restricted), false);
+        assert.deepEqual(restricted.supportedModels, [previous]);
+        assert.equal(restricted.defaultModel, previous);
+    });
+
+    test('preserves a Claude default chosen without catalog history', () => {
+        const previous = 'claude-opus-5-5';
+        for (const supportedModels of [[previous], [previous, 'claude-opus-5-6']]) {
+            const agent = createAgent({ type: 'claude', supportedModels, defaultModel: previous,
+                offeredCatalogModels: undefined });
+            migrateAgentConfig(agent);
+            assert.equal(agent.defaultModel, previous);
+            assert.deepEqual(agent.supportedModels, supportedModels);
+            assert.equal(migrateAgentConfig(agent), false);
+        }
+    });
+
     test('keeps a deliberate legacy Sonnet 5.5 Claude default model', () => {
         const agent = createAgent({
             type: 'claude',

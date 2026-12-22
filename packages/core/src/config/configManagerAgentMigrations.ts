@@ -131,8 +131,8 @@ const PREVIOUS_CLAUDE_DEFAULT_MODELS: ReadonlySet<string> = new Set(['claude-opu
  * the current default Claude model. Deliberate picks in other tiers (Fable,
  * Sonnet, Haiku) are left untouched.
  */
-function updateClaudeDefaults(agent: AgentConfig): boolean {
-    if (agent.type !== 'claude') {
+function updateClaudeDefaults(agent: AgentConfig, firstOffer: boolean): boolean {
+    if (!firstOffer) {
         return false;
     }
 
@@ -376,6 +376,12 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
     return true;
 }
 
+function isFirstClaudeDefaultOffer(agent: AgentConfig): boolean {
+    // Without offer history, baseline the saved selection rather than guessing it was an old default.
+    return agent.type === 'claude' && Array.isArray(agent.offeredCatalogModels)
+        && !agent.offeredCatalogModels.includes(AGENT_DEFAULTS.claude.defaultModels[0]);
+}
+
 function hasOfferedVibeSuccessor(agent: AgentConfig): boolean {
     return agent.type === 'vibe' &&
         Array.isArray(agent.offeredCatalogModels) &&
@@ -395,13 +401,14 @@ function migrateLocalAgentConfig(agent: AgentConfig): boolean {
     migrated = applyDefaultAgentFields(agent) || migrated;
     // Capture history before the catalog migrator records this release’s offers.
     const previouslyOfferedVibeSuccessor = hasOfferedVibeSuccessor(agent);
+    const firstClaudeDefaultOffer = isFirstClaudeDefaultOffer(agent);
     const currentDefaultModels = CURRENT_DEFAULT_MODELS[agent.type];
     if (agent.type !== 'opencode' && currentDefaultModels) {
         migrated = offerNewCatalogModels(agent, currentDefaultModels) || migrated;
     }
 
     migrated = updateCodexDefaults(agent) || migrated;
-    migrated = updateClaudeDefaults(agent) || migrated;
+    migrated = updateClaudeDefaults(agent, firstClaudeDefaultOffer) || migrated;
     migrated = updateDefaultCliVersion(agent) || migrated;
     migrated = updateAntigravityDefaults(agent) || migrated;
     migrated = normalizeOpenCodeModelIds(agent) || migrated;

@@ -201,7 +201,9 @@ See [PR Slash Commands](./pr-commands.md) for full command syntax.
 
 ## Claude Code Models
 
-Claude Opus 5.6 is the default Claude model and the target of the plain `opus` alias. Claude Fable 5.2, Claude Sonnet 5.6, and Claude Haiku 5.5 are the targets of the plain `fable`, `sonnet`, and `haiku` aliases, so labels such as `llm-claude-fable` and `llm-claude-haiku` also select them. Claude Opus 5.5, Claude Sonnet 5.5, and Claude Fable 5.1 are now legacy models: they stay available through `llm-claude-opus55`, `llm-claude-sonnet55`, `llm-claude-fable51` and their explicit aliases. Claude agents that still defaulted to Opus 5.5 (or Opus 5) move to Opus 5.6 on startup.
+Claude Opus 5.6 is the default Claude model and the target of the plain `opus` alias. Claude Fable 5.2, Claude Sonnet 5.6, and Claude Haiku 5.5 are the targets of the plain `fable`, `sonnet`, and `haiku` aliases, so labels such as `llm-claude-fable` and `llm-claude-haiku` also select them. Claude Opus 5.5, Claude Sonnet 5.5, and Claude Fable 5.1 are now legacy models: they stay available through `llm-claude-opus55`, `llm-claude-sonnet55`, `llm-claude-fable51` and their explicit aliases. When an existing Claude agent is first offered Opus 5.6, a previous Opus 5.5 (or Opus 5) default moves to 5.6. An agent without catalog history keeps its saved model selection. To stay on Opus 5.5, select it as the agent default; subsequent restarts preserve that choice.
+
+**Before using Opus 5.6:** For both Claude and Pi's Anthropic provider, [Anthropic requires 30-day data retention](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) unless it confirms your organization qualifies to use Opus 5.6 with zero data retention (ZDR). Using the explicit model ID does not change this requirement.
 
 | Model | Label | Context |
 |-------|-------|---------|
