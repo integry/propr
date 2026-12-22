@@ -3,7 +3,7 @@ import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import { ConnectIssueLabelPreAdmissionCooldown, readConnectIssueLabelReceipt, supportsConnectIssueLabelReceipt, type ConnectIssueLabelBinding } from '../daemon/connectIssueLedgerReceipt.js';
 import { isMonitoredRepository } from '../daemon/configLoader.js';
-import { fetchDeferredDirectIssue } from '../daemon/issueDetection.js';
+import { fetchDeferredIssueApplication } from '../daemon/issueDetection.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { admitVerifiedConnectIssue, retainConnectIssueIfPaused, type DetectedIssue } from '../webhook/webhookHandler.js';
 import type { DeferredIssueLabel } from './agentIntakeReadiness.js';
@@ -67,7 +67,7 @@ interface Dependencies {
     authorized: typeof isAuthorizedIssueTriggerActor;
     triggers: typeof loadPrimaryProcessingLabels;
     client: typeof getAuthenticatedOctokit;
-    readIssue: typeof fetchDeferredDirectIssue;
+    readIssue: typeof fetchDeferredIssueApplication;
     admit: (issue: DetectedIssue, correlationId: string) => Promise<DeliveryDisposition>;
     retainIfPaused?: typeof retainConnectIssueIfPaused;
     now: () => number;
@@ -75,7 +75,7 @@ interface Dependencies {
 
 const defaults: Dependencies = {
     prior: readConnectIssueLabelReceipt, supported: supportsConnectIssueLabelReceipt, monitored: isMonitoredRepository, authorized: isAuthorizedIssueTriggerActor, triggers: loadPrimaryProcessingLabels,
-    client: getAuthenticatedOctokit, readIssue: fetchDeferredDirectIssue, admit: admitVerifiedConnectIssue, retainIfPaused: retainConnectIssueIfPaused, now: Date.now,
+    client: getAuthenticatedOctokit, readIssue: fetchDeferredIssueApplication, admit: admitVerifiedConnectIssue, retainIfPaused: retainConnectIssueIfPaused, now: Date.now,
 };
 
 /** No generic dispatcher failure is retryable: only the specifically marked pre-reservation
@@ -124,7 +124,7 @@ export function createIssueLabelOfferHandler(deps = defaults): IssueLabelOfferHa
 async function verifyOffer(
     offer: Offer, deps: Dependencies, { receipt, binding }: NonNullable<ReturnType<typeof observation>>,
 ): Promise<IssueLabelOfferResult> {
-    let issue: Awaited<ReturnType<typeof fetchDeferredDirectIssue>>;
+    let issue: Awaited<ReturnType<typeof fetchDeferredIssueApplication>>;
     try {
         // First read is scoped to the configured installation and repo, before
         // any journal, label mutation or admission. A renamed/recreated repo
@@ -134,7 +134,7 @@ async function verifyOffer(
         const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
         if (data.id !== binding.repositoryId || data.full_name.toLowerCase() !== receipt.repository) return ignored('issue_label_repository_changed');
         if (offer.attempt === 0) return { live: true, binding };
-        issue = await deps.readIssue(octokit, receipt.repository, receipt, offer.correlationId);
+        issue = await deps.readIssue(octokit, receipt.repository, receipt, { correlationId: offer.correlationId, negotiatedRetry: true });
     } catch (error) {
         if (error instanceof GitHubRateLimitError && error.installationId === offer.installationId
             && Number.isSafeInteger(error.retryAt) && error.retryAt > deps.now()) {

@@ -373,17 +373,17 @@ async function connectLabelRoundTrip(delivery: Record<string, unknown>, attempt:
     } finally { await service.stop(); }
 }
 
-function connectLabelDelivery() {
+function connectLabelDelivery(trigger = 'AI') {
     return { deliveryId: 'original-' + number, eventType: 'issues', repositoryName: 'acme/widgets', installationId: 17,
-        payload: { mode: 'inline', rawPayload: JSON.stringify({ action: 'labeled', label: { name: 'AI' }, sender: alice,
+        payload: { mode: 'inline', rawPayload: JSON.stringify({ action: 'labeled', label: { name: trigger }, sender: alice,
             repository: { id: 33, full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } },
             installation: { id: 17 }, issue: issue() }) } };
 }
 
-async function beginConnectCooldown() {
-    labels = ['AI'];
-    events = [event(1100 + number, 'AI', alice, issue().updated_at)];
-    const original = connectLabelDelivery();
+async function beginConnectCooldown(trigger = 'AI') {
+    labels = [trigger];
+    events = [event(1100 + number, trigger, alice, issue().updated_at)];
+    const original = connectLabelDelivery(trigger);
     const routes: string[] = [];
     const retryAt = Date.now() + 20_000;
     beforeGitHubRead = route => {
@@ -410,6 +410,34 @@ test('negotiated original hits cooldown at final live timeline; lost accepted AC
     assert.deepEqual(await connectLabelRoundTrip(original, 1, 60), { ...accepted, sequence: 60 });
     assert.equal((await attempts()).length, 1);
 });
+
+for (const change of ['other withdrawn', 'other present', 'bound withdrawn', 'cancelled'] as const) {
+    test(`negotiated retry proves only the bound application after unrelated label activity: ${change}`, async () => {
+        // With both labels present, bind the lower-priority trigger so neither configuration
+        // order nor the newest application of another trigger can select the dispatch.
+        const bound = change === 'other present' ? 'build' : 'AI';
+        const other = bound === 'AI' ? 'build' : 'AI';
+        const original = await beginConnectCooldown(bound);
+        const t1 = '2026-11-01T00:01:00Z', t2 = '2026-11-01T00:02:00Z';
+        labels.push(other);
+        events.push(event(5200, other, alice, t1));
+        if (change === 'other withdrawn' || change === 'bound withdrawn') {
+            const withdrawn = change === 'other withdrawn' ? other : bound;
+            labels = labels.filter(label => label !== withdrawn);
+            events.push({ ...event(5201, withdrawn, alice, t2), event: 'unlabeled' });
+        } else if (change === 'cancelled') {
+            labels.push(other + '-cancelled');
+            events.push(event(5201, other + '-cancelled', bot, t2));
+        }
+        updatedAt = t2;
+        const accepted = change === 'other withdrawn' || change === 'other present';
+        const ack = { type: 'ack', deliveryId: original.deliveryId, sequence: 52 };
+        assert.deepEqual(await connectLabelRoundTrip(original, 1, 52), accepted
+            ? { ...ack, status: 'accepted', billing: { seatConsumed: true } }
+            : { ...ack, status: 'ignored', reason: 'intent_not_current' });
+        assert.deepEqual((await attempts()).map(attempt => attempt.request_key), accepted ? ['github-label:' + (1100 + number)] : []);
+    });
+}
 
 for (const state of ['withdrawn', 'reapplied'] as const) {
     test(`restarted Connect client does not admit an original application that was ${state} before retry`, async () => {
@@ -461,6 +489,36 @@ for (const stage of ['before-repository-read', 'webhook', 'admission', 'before-r
         await recoverSkippedIssues(redis);
         assert.deepEqual(await core.readDueDeferredIssueLabels(redis, Date.now(), 5, 'connect'), []);
         assert.deepEqual((await attempts()).map(attempt => attempt.request_key), ['github-label:' + (1600 + number)]);
+        assert.equal((await db('connect_issue_label_receipts').where({ delivery_id: original.deliveryId })).length, 0);
+    });
+}
+
+for (const otherWithdrawn of [true, false]) {
+    test(`Connect pause recovery proves the retained application when another trigger was ${otherWithdrawn ? 'withdrawn' : 'left present'}`, async () => {
+        await redis.flushall();
+        const bound = otherWithdrawn ? 'AI' : 'build', other = otherWithdrawn ? 'build' : 'AI';
+        labels = [bound];
+        updatedAt = new Date(Date.now() - 3_000).toISOString();
+        const originalAt = Date.parse(updatedAt);
+        events = [event(6800 + number, bound, alice, updatedAt)];
+        paused = true;
+        const original = connectLabelDelivery(bound);
+        assert.deepEqual(await connectLabelRoundTrip(original, 0, 100), {
+            type: 'ack', deliveryId: original.deliveryId, sequence: 100, status: 'ignored', reason: 'runtime_unavailable',
+        });
+        assert.equal((await core.readDueDeferredIssueLabels(redis, Date.now(), 5, 'connect')).length, 1);
+        assert.equal((await attempts()).length, 0);
+
+        events.push(event(5200, other, alice, new Date(originalAt + 1_000).toISOString()));
+        updatedAt = new Date(originalAt + 2_000).toISOString();
+        if (otherWithdrawn) events.push({ ...event(5201, other, alice, updatedAt), event: 'unlabeled' });
+        else labels.push(other);
+        paused = false;
+        await core.publishAgentIntakeReadiness(redis, 'synthetic-worker', 'ready');
+        await recoverSkippedIssues(redis);
+        await recoverSkippedIssues(redis);
+        assert.deepEqual((await attempts()).map(attempt => attempt.request_key), ['github-label:' + (6800 + number)]);
+        assert.deepEqual(await core.readDueDeferredIssueLabels(redis, Number.MAX_SAFE_INTEGER, 5, 'connect'), []);
         assert.equal((await db('connect_issue_label_receipts').where({ delivery_id: original.deliveryId })).length, 0);
     });
 }
