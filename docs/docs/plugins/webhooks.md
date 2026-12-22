@@ -18,39 +18,43 @@ interface: a manifest, one [handler](../features/plugins.md#handlers) and
 
 1. Open **Plugins**, choose **Outbound webhooks** and install it. It asks for one
    permission, `events.read`.
-2. In **Settings**, enter **Target 1 URL**, for example
-   `https://hooks.example.com/propr`. Targets 2 and 3 are optional.
-3. For each target, choose its **events** (all of them but `runner.connected`
-   by default) and, optionally, its **repositories** (`owner/repo`; empty
-   means every repository the plugin is enabled for).
-4. Under **Connections**, set **Target 1 signing secret**, and one for each
-   other target you use. Use a random value of at least 32 characters, for
-   example `openssl rand -hex 32`, and configure the same value on the
-   receiving endpoint. A target without a secret receives nothing. Target 1's
-   secret is required to enable the plugin.
-5. Optionally limit the plugin to some repositories, then **Enable** it.
+2. Under **Configure → Webhook endpoints**, select **Add endpoint** and enter
+   its public HTTPS URL, for example `https://hooks.example.com/propr`.
+3. Give this endpoint a signing secret of at least 32 characters and
+   configure the same value on the receiver. ProPR never shows the saved secret.
+4. Choose the endpoint's **Events** and, optionally, **Repositories**. An
+   empty repository list uses the plugin's repository scope. Instance-level
+   runner events do not use the endpoint's repository filter.
+5. Save the endpoint. Add others separately, up to your instance’s admission limit, then **Enable** the
+   plugin. At least one endpoint with a signing secret must be configured.
 
-Deliveries start with the next event. Earlier events are not replayed. Each
-delivery appears in the plugin's **Activity** list with its status, attempts and
-error.
+Edit an endpoint to change its filters, fix its URL or replace its secret.
+A blank replacement field leaves the saved secret unchanged. Queued work
+checks the endpoint's current event and repository filters just before sending.
+Removing an endpoint deletes its signing secret. Re-adding it creates a new
+identity and does not receive past events or retries. Existing numbered targets
+appear as configured endpoints with their original secrets and delivery
+identities intact.
+
+If you update services separately, finish updating the dispatcher before
+creating new endpoints; older dispatchers only know the original slots. Before
+rolling back to a build that predates named destinations, preserve the current
+database and use the deployment's supported snapshot rollback. A manual schema
+rollback refuses to drop saved destinations.
+
+Deliveries start with the next event after enabling the plugin or adding an
+endpoint. Earlier events are not replayed. Each delivery appears in
+**Activity** with its status, attempts and error.
 
 ### Allowed endpoints
 
-Target URLs are entered by an administrator, so the plugin's
-[outbound hosts](../features/plugins.md#outbound-http-and-secrets) are derived
-from them: its manifest declares
-`"outboundHostsFromSettings": ["target1Url", "target2Url", "target3Url"]` and
-`ctx.http` reaches only the hosts of the URLs saved there.
-
-- **When saving**, a target URL must be `https://`, on the default port, with a
-  host name (not an IP address), without a user name, password or `#fragment`,
-  and not a local name (`localhost`, `*.local`, `*.internal` and similar). The
-  host must also resolve to public addresses only. Plain HTTP, private,
-  loopback, link-local and reserved addresses are refused with a message on the
-  field.
-- **On every request**, the host must be one derived from the saved settings and
-  must still resolve to public addresses only. The checked address is the one
-  dialled, and redirects are not followed.
+- **When saving**, an endpoint URL must be `https://`, on the default port,
+  with a host name (not an IP address), no user name, password or `#fragment`,
+  and no local name. New and changed hosts must resolve to public addresses.
+  Store the signing secret separately rather than putting it in the URL.
+- **On every request**, ProPR checks the saved host and its current public
+  addresses. The checked address is the one dialled, and redirects are not
+  followed. A new endpoint's signing connection is limited to that exact URL.
 
 ## Events
 
@@ -257,10 +261,10 @@ has 10 seconds).
 | --- | --- |
 | `2xx` | Delivered. |
 | `429`, `408`, `425` or `5xx`, or the request fails or times out | Retried. With a `Retry-After` header (seconds or an HTTP date), the next attempt waits that long (at least 1 second, at most 6 hours). Without one, it waits 1 minute, 5 minutes, 30 minutes and 2 hours. After the fifth attempt the delivery is marked failed. |
-| Any other status (`3xx`, `4xx`), or the target is refused (its host is no longer allowed, or the signing secret is not set) | Marked failed at once, with a message such as `Target 1 (hooks.example.com) refused the delivery with HTTP 410; it is not retried`. |
+| Any other status (`3xx`, `4xx`), or the target is refused (its host is no longer allowed, or the signing secret is not set) | Marked failed at once, with a message such as `Endpoint (hooks.example.com) refused the delivery with HTTP 410; it is not retried`. |
 
 When an event goes to several targets and only some fail, a retry sends it only
-to the targets that do not have it yet, with the same delivery id. If one
+to eligible endpoints that do not have it yet, with the same delivery id. If one
 target refused the delivery for good, the delivery is marked failed with that
 target's message once the others have it; automatic retries do not ask that
 target again. **Retry** in Activity (after you fix the target) sends it again
@@ -272,6 +276,6 @@ long as Activity offers **Retry**.
 
 ## Limits
 
-- Three targets.
+- Eight endpoints by default. In **Settings → Integrations & MCP → Plugin destination limits**, set the outbound limit (1–16). Lowering it only prevents new additions; existing endpoints remain editable and keep receiving their selected events. At most eight sends start concurrently per delivery.
 - Each request body is at most 256 KiB. Envelopes are far smaller.
 - The event's repository must be inside the plugin's repository limit.

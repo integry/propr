@@ -185,6 +185,7 @@ export type UsageSource = (typeof USAGE_SOURCES)[number];
 export interface UsageUpdatePayload {
   eventType: typeof USAGE_UPDATE;
   source: UsageSource;
+  accountChanged?: true;
   occurredAt: string;
 }
 
@@ -279,6 +280,7 @@ export function isUsageUpdatePayload(value: unknown): value is UsageUpdatePayloa
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<UsageUpdatePayload>;
   return candidate.eventType === USAGE_UPDATE
+    && (candidate.accountChanged === undefined || candidate.accountChanged === true)
     && isMember(USAGE_SOURCES, candidate.source)
     && isActivityTimestamp(candidate.occurredAt);
 }

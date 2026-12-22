@@ -92,6 +92,30 @@ export interface AgentTankUsageWindow {
     resets_in_seconds: number | null;
     /** Stable key for the history series; part of ProPR’s normalized projection. */
     metricKey?: string;
+    /** A legacy text countdown, kept separate from scheduler reset evidence. */
+    displayResetInSeconds?: number;
+    /** Whether a model session cycle came from the provider, not a series-key fallback. */
+    modelSessionCycleReported?: boolean;
+}
+
+/**
+ * A legacy provider may expose only compact reset text. Read the entire
+ * duration (such as "3d 4h" or "1m5s"), not incidental numbers in error copy.
+ * The result is relative to the provider's original capture time.
+ */
+export function parseAgentTankResetCountdown(value: unknown): number | undefined {
+    if (typeof value !== 'string' || value.length > 64) return undefined;
+    const units: Record<string, number> = { d: 86400, h: 3600, m: 60, s: 1 };
+    const tokens = value.toLowerCase().trim().match(/\d+(?:\.\d+)?\s*[dhms]|\S/g);
+    if (!tokens) return undefined;
+    let seconds = 0;
+    for (const token of tokens) {
+        const unit = units[token.slice(-1)];
+        const count = Number.parseFloat(token);
+        if (!unit || !Number.isFinite(count)) return undefined;
+        seconds += count * unit;
+    }
+    return Number.isFinite(seconds) ? seconds : undefined;
 }
 
 export type AgentTankAccountState = 'fresh' | 'stale' | 'unknown' | 'error';

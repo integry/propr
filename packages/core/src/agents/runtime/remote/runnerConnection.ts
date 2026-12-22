@@ -73,6 +73,9 @@ export interface RemoteRunnerConnectionOptions {
     runnerId: string;
     /** Opens a new protocol channel to the runner (the transport layer's channel provider). */
     channel: () => Promise<InstanceSideChannel>;
+    /** Best-effort history receipt, even for a prior worker's run. Never gates protocol ACK,
+     * execution or capacity recovery on the diagnostics store being available. */
+    observeReap?: (runnerId: string, report: RunnerReapedRun) => Promise<void>;
     now?: () => number;
     /** How long the runner may take to say hello on a new channel. */
     handshakeTimeoutMs?: number;
@@ -153,7 +156,7 @@ export class RemoteRunnerConnection {
                 if (previous && previous !== channel && !previous.closed) previous.close('superseded');
                 this.hello = message;
                 // A welcome acknowledges the reaps its hello carried.
-                for (const report of message.reaped) this.reaped.set(report.runId, report);
+                for (const report of message.reaped) this.noteReap(report);
                 const since = this.disconnectedSince;
                 this.disconnectedSince = undefined;
                 this.reconnectAttempt = 0;
@@ -219,7 +222,7 @@ export class RemoteRunnerConnection {
                 return;
             }
             case 'run-reaped': {
-                this.reaped.set(message.report.runId, message.report);
+                this.noteReap(message.report);
                 channel.send({ type: 'reaped-ack', runId: message.report.runId, reapedAt: message.report.reapedAt });
                 this.runs.get(message.report.runId)?.onReaped?.(message.report);
                 return;
@@ -230,6 +233,13 @@ export class RemoteRunnerConnection {
             case 'hello':
                 return;
         }
+    }
+
+    private noteReap(report: RunnerReapedRun): void {
+        this.reaped.set(report.runId, report);
+        void this.options.observeReap?.(this.runnerId, report).catch(() => {
+            logger.warn({ runner: this.runnerId }, 'Could not record runner lease-reap evidence');
+        });
     }
 
     private lost(channel: InstanceSideChannel, reason: string): void {

@@ -25,7 +25,7 @@ export function withGitHubCaller<T>(caller: Caller, run: () => T, background = c
 }
 
 export class GitHubRateLimitError extends Error {
-    constructor(readonly retryAt: number, cause?: unknown) {
+    constructor(readonly retryAt: number, cause?: unknown, readonly installationId?: string) {
         super(`GitHub API work deferred until ${new Date(retryAt).toISOString()}`, { cause });
         this.name = 'GitHubRateLimitError';
     }
@@ -220,7 +220,7 @@ export function createGitHubRateMonitor(installationId: string | undefined, fetc
             const resource = /(?:^|\/)graphql$/.test(path) ? 'graphql' : 'core';
             await refresh();
             const blockedUntil = retryAt(resource, context.getStore()?.background ?? false);
-            if (blockedUntil > Date.now()) throw new GitHubRateLimitError(blockedUntil);
+            if (blockedUntil > Date.now()) throw new GitHubRateLimitError(blockedUntil, undefined, installationId);
             try {
                 const response = await request(options);
                 if (resource === 'graphql') {
@@ -234,7 +234,7 @@ export function createGitHubRateMonitor(installationId: string | undefined, fetc
                 if (!deferral) throw error;
                 const { deadline, exhausted } = deferral;
                 update(exhausted ? resource : 'secondary', { blockedUntil: deadline }, true);
-                throw new GitHubRateLimitError(deadline, error);
+                throw new GitHubRateLimitError(deadline, error, installationId);
             }
         });
     }

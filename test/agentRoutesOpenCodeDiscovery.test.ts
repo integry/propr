@@ -108,7 +108,8 @@ describe('GET /api/agents/opencode/models default credential path', () => {
         assert.equal(mountSource(dockerCalls[0], '/home/node/.local/share/opencode'), '/home/desktop-user/.local/share/opencode');
     });
 
-    test('an unmapped containerized default fails closed without mounting backend HOME', async () => {
+    test('an unmapped containerized default still reports the credential mapping when Docker is configured', async () => {
+        process.env.DOCKER_HOST = 'unix:///propr-unit-test-docker.sock';
         const res = await discover();
 
         assert.equal(res.statusCode, 502);
@@ -206,6 +207,17 @@ describe('GET /api/agents/opencode/models remote fallback', () => {
         assert.equal(res.statusCode, 409);
         assert.equal(remoteCalls.length, 0);
         assert.equal(dockerCalls.length, 0);
+    });
+
+    test('without a Docker endpoint, remote runtime or host mapping, explains both recovery paths', async () => {
+        const res = await discover();
+        assert.equal(res.statusCode, 409);
+        assert.equal(res.body?.code, 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE');
+        assert.match(String(res.body?.error), /Docker endpoint.*credential path/);
+        assert.match(String(res.body?.error), /configure Docker for a native database login/);
+        assert.match(String(res.body?.error), /Sprites or Fly Machines.*file-based login/);
+        assert.equal(dockerCalls.length, 0);
+        assert.equal(remoteCalls.length, 0);
     });
 
     test('without either runtime, gives a readable unavailable reason rather than native Docker output', async () => {

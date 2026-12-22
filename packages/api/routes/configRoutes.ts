@@ -7,6 +7,7 @@ import * as configManager from '@propr/core';
 import { DEFAULT_INSTRUCTIONS, DEFAULT_ULTRAFIX_STALL_LIMIT, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
 import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore, loadPersistedSettingsRecord } from './configHelpers.js';
 import { createIndexingRoutes } from './configRoutesIndexing.js';
+import { createDotWakeEmailRoutes } from './configDotWakeEmail.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
 import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesAgents.js';
 import { createSyntheticAgentConfigRoutes } from './configRoutesSyntheticAgents.js';
@@ -269,6 +270,9 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         pr_review_prompt: typeof settings.pr_review_prompt === 'string' ? settings.pr_review_prompt : '',
         pr_review_context_enabled: typeof settings.pr_review_context_enabled === 'boolean' ? settings.pr_review_context_enabled : true,
         pr_review_context_model: typeof settings.pr_review_context_model === 'string' ? settings.pr_review_context_model : '',
+        // Preserve the absence of an override; clients and admission use the same schema defaults.
+        ...(Object.hasOwn(settings, 'plugin_outbound_endpoint_limit') && { plugin_outbound_endpoint_limit: settings.plugin_outbound_endpoint_limit }),
+        ...(Object.hasOwn(settings, 'plugin_chat_destination_limit') && { plugin_chat_destination_limit: settings.plugin_chat_destination_limit }),
         ...reviewContextBudgetSettingsResponse(settings),
         auto_followup_score_threshold: autoFollowup.value,
         deprecated_settings: {
@@ -403,6 +407,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
     getPrLabel, postPrLabel, getAiPrimaryTag, postAiPrimaryTag, getPrimaryProcessingLabels, postPrimaryProcessingLabels,
     getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, patchAgentRuntime: agentsRoutes.patchAgentRuntime, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
     postSyntheticAgents: syntheticAgentRoutes.postSyntheticAgents,
+    ...createDotWakeEmailRoutes(),
     getSummarizationSettings,
     postSummarizationSettings: indexingRoutes.postSummarizationSettings, getRepositoriesIndexingStatus: indexingRoutes.getRepositoriesIndexingStatus,
     triggerIndexing: indexingRoutes.triggerIndexing, triggerReindexAll: indexingRoutes.triggerReindexAll, stopIndexing: indexingRoutes.stopIndexing,

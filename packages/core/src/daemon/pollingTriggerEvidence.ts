@@ -21,7 +21,7 @@ export function waitingForRetry(issue: DetectedIssue, trigger: string): boolean 
 export async function hasLiveIssueJob(queue: Awaited<ReturnType<typeof getIssueQueue>>, issue: DetectedIssue): Promise<boolean> {
     const scan = isScanObservation(issue);
     const jobs = scan
-        ? await queue.getJobs(['active', 'waiting', 'paused', 'prioritized', 'delayed', 'waiting-children'])
+        ? await queue.getJobs(['active', 'waiting', 'prioritized', 'delayed', 'waiting-children'])
         : [...await queue.getActive(), ...await queue.getWaiting()];
     return jobs.some(job => {
         if (job.name !== 'processGitHubIssue') return false;

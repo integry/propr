@@ -129,6 +129,8 @@ test('CLI runtime client reaches the registered PATCH using just agent managemen
   registerRouteEntries(app, createAgentConfigRouteEntries({
     ...h.routes, getSyntheticAgents: () => assert.fail('unrelated read'),
     postSyntheticAgents: () => assert.fail('unrelated write'),
+    getDotWakeEmail: () => assert.fail('unrelated read'),
+    putDotWakeEmail: () => assert.fail('unrelated write'),
   }));
   const server = app.listen(0, '127.0.0.1');
   t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));

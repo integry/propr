@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { AntigravityAgent, checkRemoteRuntimeReadiness, closeConnection, shutdownQueue, type AgentConfig, type AnalysisResult } from '@propr/core';
+import { AntigravityAgent, checkRemoteRuntimeReadiness, closeConnection, shutdownQueue, type Agent, type AgentCredentialCheckResult, type AgentConfig, type AnalysisResult } from '@propr/core';
 import { agentHealthModel, createAgentHealthCheck } from '../services/agentHealthCheck.js';
 
 const config: AgentConfig = {
@@ -13,6 +13,14 @@ const config: AgentConfig = {
 };
 
 after(async () => { await shutdownQueue(); await closeConnection(); });
+const ok: AnalysisResult = { success: true, response: 'OK', modelUsed: 'gpt-6-luna', executionTimeMs: 1 };
+const expired: AnalysisResult = { ...ok, success: false, response: '', error: 'Login expired' };
+const anthropic = 'pi-anthropic/claude-sonnet-5-5';
+const openrouter = 'pi-openrouter/mistralai/mistral-medium-3-5';
+
+function probe(analyze: Agent['analyze']) {
+  return createAgentHealthCheck({ loadAgents: async () => [config], createAgent: () => ({ analyze }) });
+}
 
 test('probes use configured lightweight models for each provider and respect custom configurations', () => {
   for (const [type, models, expected] of [
@@ -46,27 +54,22 @@ test('does not execute disabled, missing, or unconfigured agents', async () => {
 });
 
 test('shares concurrent probes and passes a bounded lightweight analysis without repository access', async () => {
-  let finish!: (result: AnalysisResult) => void;
+  const { promise, resolve: finish } = Promise.withResolvers<AnalysisResult>();
   let calls = 0;
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [config],
-    createAgent: () => ({ analyze: async (prompt, options) => {
-      calls++;
-      assert.match(prompt, /only OK/);
-      assert.equal(options?.model, 'gpt-6-luna');
-      assert.equal(options?.timeoutMs, 30_000);
-      assert.equal(options?.skipUsageTracking, true);
-      assert.equal(options?.readOnlyWorkspacePath, undefined);
-      assert.equal(options?.allowReadOnlyCommands, undefined);
-      return new Promise(resolve => { finish = resolve; });
-    } }),
+  const check = probe(async (prompt, options) => {
+    calls++;
+    assert.match(prompt, /only OK/);
+    assert.equal(options?.model, 'gpt-6-luna');
+    assert.equal(options?.timeoutMs, 30_000);
+    assert.equal(options?.skipUsageTracking, true);
+    assert.equal(options?.readOnlyWorkspacePath, undefined);
+    assert.equal(options?.allowReadOnlyCommands, undefined);
+    return promise;
   });
-  const one = check('codex');
-  const two = check('codex');
+  const concurrent = [check('codex'), check('codex')];
   await new Promise(resolve => setImmediate(resolve));
-  finish({ success: true, response: 'OK' });
-  assert.equal((await one)?.status, 'ready');
-  assert.equal((await two)?.status, 'ready');
+  finish(ok);
+  for (const result of await Promise.all(concurrent)) assert.equal(result?.status, 'ready');
   assert.equal(calls, 1);
 });
 
@@ -84,11 +87,10 @@ test('post-login refresh waits for the pending old-credential probe and analyzes
   const initial = check(config.id);
   await new Promise(resolve => setImmediate(resolve));
   credentials = 'logged-in';
-  const refresh = check(config.id, true);
-  const concurrentRefresh = check(config.id, true);
+  const refreshes = [check(config.id, true), check(config.id, true)];
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(credentialsUsed, ['expired']);
-  finishes[0]({ success: false, response: '', error: 'Login expired' });
+  finishes[0](expired);
   assert.equal((await initial)?.errorCode, 'auth_required');
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(credentialsUsed, ['expired', 'logged-in']);
@@ -96,34 +98,28 @@ test('post-login refresh waits for the pending old-credential probe and analyzes
   const sibling = check(config.id);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(finishes.length, 2);
-  finishes[1]({ success: true, response: 'OK' });
-  assert.equal((await refresh)?.status, 'ready');
-  assert.equal((await concurrentRefresh)?.status, 'ready');
-  assert.equal((await sibling)?.status, 'ready');
+  finishes[1](ok);
+  for (const result of await Promise.all([...refreshes, sibling])) assert.equal(result?.status, 'ready');
 });
 
 test('queued refresh reloads configuration after waiting, including disabled and deleted agents', async () => {
-  for (const update of ['edit', 'disable', 'delete'] as const) {
+  for (const [update, changes] of Object.entries({ edit: { configPath: '/updated/credentials' }, disable: { enabled: false }, delete: {} })) {
     let configured = [config];
-    let finish!: (result: AnalysisResult) => void;
+    const { promise, resolve: finish } = Promise.withResolvers<AnalysisResult>();
     const probedPaths: string[] = [];
     const check = createAgentHealthCheck({
       loadAgents: async () => configured,
       createAgent: agent => {
         probedPaths.push(agent.configPath);
-        return { analyze: async () => probedPaths.length === 1
-          ? new Promise(resolve => { finish = resolve; })
-          : { success: true, response: 'OK' } };
+        return { analyze: async () => probedPaths.length === 1 ? promise : ok };
       },
     });
     const initial = check(config.id);
     await new Promise(resolve => setImmediate(resolve));
     const refresh = check(config.id, true);
     await new Promise(resolve => setImmediate(resolve));
-    configured = update === 'delete' ? [] : [{ ...config,
-      ...(update === 'disable' ? { enabled: false } : { configPath: '/updated/credentials' }),
-    }];
-    finish({ success: false, response: '', error: 'Login expired' });
+    configured = update === 'delete' ? [] : [{ ...config, ...changes }];
+    finish(expired);
     await initial;
     const result = await refresh;
     assert.equal(result?.status, update === 'edit' ? 'ready' : update === 'disable' ? 'disabled' : undefined);
@@ -132,15 +128,11 @@ test('queued refresh reloads configuration after waiting, including disabled and
 });
 
 test('returns CLI and runtime errors, treats empty output as failure, and permits a fresh check', async () => {
-  const outcomes = [
-    async () => ({ success: false, response: '', error: 'Login expired' }),
-    async () => { throw new Error('Docker execution timed out'); },
-    async () => ({ success: true, response: '' }),
-    async () => ({ success: true, response: 'OK' }),
-  ];
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [config],
-    createAgent: () => ({ analyze: outcomes.shift()! }),
+  const outcomes = [expired, new Error('Docker execution timed out'), { ...ok, response: '' }, ok];
+  const check = probe(async () => {
+    const result = outcomes.shift()!;
+    if (result instanceof Error) throw result;
+    return result;
   });
   assert.equal((await check('codex'))?.error, 'Login expired');
   assert.match((await check('codex'))?.error ?? '', /timed out/);
@@ -150,10 +142,7 @@ test('returns CLI and runtime errors, treats empty output as failure, and permit
 
 test('redacts credentials from provider errors before returning them to the card', async () => {
   const token = 'test-only-token-12345678901234567890';
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [config],
-    createAgent: () => ({ analyze: async () => ({ success: false, response: '', error: `Request rejected: Bearer ${token}` }) }),
-  });
+  const check = probe(async () => ({ ...expired, error: `Request rejected: Bearer ${token}` }));
   const result = await check('codex');
   assert.equal(result?.status, 'error');
   assert.ok(!result?.error?.includes(token));
@@ -171,80 +160,61 @@ test('distinguishes authentication, quota, HTTP 429, and unrelated failures for 
     ['Antigravity authentication-related configuration found\nDocker execution timed out', 'unknown'],
     ['Docker execution timed out', 'unknown'],
   ] as const) {
-    const check = createAgentHealthCheck({
-      loadAgents: async () => [config],
-      createAgent: () => ({ analyze: async () => ({ success: false, response: '', error }) }),
-    });
+    const check = probe(async () => ({ ...expired, error }));
     assert.equal((await check(config.id))?.errorCode, expected, error);
   }
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [config],
-    createAgent: () => ({ analyze: async () => { throw Object.assign(new Error('Request failed'), { status: 429 }); } }),
-  });
+  const check = probe(async () => { throw Object.assign(new Error('Request failed'), { status: 429 }); });
   assert.equal((await check(config.id))?.errorCode, 'rate_limit');
 });
 
-test('Pi checks the default model provider without running a prompt', async () => {
-  const pi: AgentConfig = {
-    id: 'pi', type: 'pi', alias: 'pi', enabled: true, configPath: '~/.pi/agent', dockerImage: 'propr/agent:test',
-    supportedModels: ['pi-openrouter/mistralai/mistral-medium-3-5', 'pi-anthropic/claude-sonnet-5-5'], defaultModel: 'pi-openrouter/mistralai/mistral-medium-3-5',
-  };
-  const outcomes = [
-    { status: 'ready', provider: 'openrouter', authType: 'api_key' },
-    { status: 'not_ready', provider: 'openrouter', reason: 'credentials_not_configured', message: 'Pi has no credentials for openrouter.' },
-    { status: 'invalid', provider: 'openrouter', reason: 'invalid_state', message: 'Pi\'s openrouter credentials are invalid (invalid_state).' },
-    { status: 'not_ready', provider: 'openrouter', reason: 'provider_not_found', message: 'Pi does not know the provider "openrouter".' },
-  ] as const;
-  const checkedModels: string[] = [];
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [pi],
-    createAgent: () => ({
-      analyze: async () => { throw new Error('A credential check must not run a prompt'); },
-      checkCredentials: async (model: string) => { checkedModels.push(model); return outcomes[checkedModels.length - 1]; },
-    }),
+function piCheck(load: () => AgentConfig, checkCredentials: Agent['checkCredentials'], runtime?: 'sprites' | 'fly-machines') {
+  return createAgentHealthCheck({
+    loadAgents: async () => [load()],
+    remoteReadiness: runtime && (async () => ({ runtime, ready: true })),
+    createAgent: effective => {
+      if (runtime) assert.equal(effective.runtime, runtime);
+      return { analyze: async () => assert.fail('Unexpected prompt'), checkCredentials };
+    },
   });
-  // The response is what the route serializes: assert it after a JSON round trip.
+}
+
+test('Pi checks the default model provider without running a prompt', async () => {
+  const pi: AgentConfig = { ...config, id: 'pi', type: 'pi', alias: 'pi', configPath: '~/.pi/agent',
+    supportedModels: [openrouter, anthropic], defaultModel: openrouter };
+  let outcome: AgentCredentialCheckResult = { status: 'ready', provider: 'openrouter', authType: 'api_key' };
+  const checkedModels: string[] = [];
+  const check = piCheck(() => pi, async model => { checkedModels.push(model); return outcome; });
+  // Assert the serialized response the route sends.
   const response = async (fresh: boolean) => JSON.parse(JSON.stringify(await check('pi', fresh)));
   assert.deepEqual(await response(false), {
     agentId: 'pi', model: pi.defaultModel, status: 'ready', credentials: { status: 'ready', provider: 'openrouter' },
   });
-  const notReady = await response(true);
-  assert.equal(notReady.status, 'error', 'the generic health status is unchanged');
-  assert.equal(notReady.errorCode, 'auth_required');
-  assert.deepEqual(notReady.credentials, { status: 'not_ready', provider: 'openrouter', reason: 'credentials_not_configured' });
-  assert.match(notReady.error ?? '', /no credentials for openrouter/);
-  const invalid = await response(true);
-  assert.equal(invalid.status, 'error');
-  assert.equal(invalid.errorCode, 'auth_required');
-  assert.deepEqual(invalid.credentials, { status: 'invalid', provider: 'openrouter', reason: 'invalid_state' }, 'an unusable login is told apart from a missing one');
-  assert.match(invalid.error ?? '', /invalid/);
-  const unknownProvider = await response(true);
-  assert.equal(unknownProvider.errorCode, 'unknown', 'an unknown provider is not a login problem');
-  assert.deepEqual(unknownProvider.credentials, { status: 'not_ready', provider: 'openrouter', reason: 'provider_not_found' });
+  for (const [status, reason, code, message] of [
+    ['not_ready', 'credentials_not_configured', 'auth_required', 'Pi has no credentials for openrouter.'],
+    ['invalid', 'invalid_state', 'auth_required', "Pi's openrouter credentials are invalid (invalid_state)."],
+    ['not_ready', 'provider_not_found', 'unknown', 'Pi does not know the provider "openrouter".'],
+  ] as const) {
+    outcome = { status, provider: 'openrouter', reason, message };
+    const result = await response(true);
+    assert.equal(result.status, 'error');
+    assert.equal(result.errorCode, code);
+    assert.deepEqual(result.credentials, { status, provider: 'openrouter', reason });
+    assert.equal(result.error, message);
+  }
   assert.deepEqual(checkedModels, Array(4).fill(pi.defaultModel));
   assert.equal(agentHealthModel({ ...pi, defaultModel: undefined }), pi.supportedModels[0]);
   assert.equal(agentHealthModel({ ...pi, defaultModel: undefined, supportedModels: [] }), undefined);
 });
 
 test('Pi rechecks readiness when the default provider changes during the credential probe', async () => {
-  const anthropic = 'pi-anthropic/claude-sonnet-5-5';
-  const openrouter = 'pi-openrouter/mistralai/mistral-medium-3-5';
   let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', supportedModels: [anthropic, openrouter], defaultModel: anthropic };
   const checkedModels: string[] = [];
-  let finish!: () => void;
-  const check = createAgentHealthCheck({
-    loadAgents: async () => [pi],
-    createAgent: () => ({
-      analyze: async () => { throw new Error('A credential check must not run a prompt'); },
-      checkCredentials: async model => {
-        checkedModels.push(model);
-        if (model === anthropic) {
-          await new Promise<void>(resolve => { finish = resolve; });
-          return { status: 'ready', provider: 'anthropic' };
-        }
-        return { status: 'not_ready', provider: 'openrouter' };
-      },
-    }),
+  const { promise, resolve: finish } = Promise.withResolvers<void>();
+  const check = piCheck(() => pi, async model => {
+    checkedModels.push(model);
+    if (model !== anthropic) return { status: 'not_ready', provider: 'openrouter' };
+    await promise;
+    return { status: 'ready', provider: 'anthropic' };
   });
   const pending = check(pi.id);
   await new Promise(resolve => setImmediate(resolve));
@@ -264,52 +234,33 @@ test('remote Pi readiness reports credentials by provider and only an explicit r
   const astra = 'pi-openai-codex/gpt-6.2-astra';
   let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', configPath: dir, defaultModel: model, supportedModels: [model, astra] };
   const auth = path.join(dir, 'auth.json');
+  const credentials = (status: string, codex: string, reason?: string) => ({
+    status, provider: 'anthropic', ...(reason && { reason }), providerStatuses: { anthropic: status, 'openai-codex': codex },
+  });
   for (const runtime of ['sprites', 'fly-machines'] as const) {
     const checks: string[] = [];
-    const check = createAgentHealthCheck({
-      loadAgents: async () => [pi],
-      remoteReadiness: async () => ({ runtime, ready: true }),
-      createAgent: effective => {
-        assert.equal(effective.runtime, runtime);
-        return { analyze: async () => { throw new Error('Unexpected prompt'); },
-          checkCredentials: async model => {
-            checks.push(model);
-            return { status: 'ready', provider: 'anthropic', checkedProvider: 'anthropic' };
-          } };
-      },
-    });
+    const check = piCheck(() => pi, async model => {
+      checks.push(model);
+      return { status: 'ready', provider: 'anthropic', checkedProvider: 'anthropic' };
+    }, runtime);
     fs.rmSync(auth, { force: true });
     const missing = await check(pi.id);
     assert.match(missing?.error ?? '', /No login is stored/);
-    assert.deepEqual(missing?.credentials, {
-      status: 'not_ready', provider: 'anthropic', reason: 'credentials_not_configured',
-      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'not_ready' },
-    });
-    fs.writeFileSync(auth, JSON.stringify({
-      'openai-codex': { type: 'oauth', access: 'test-access', refresh: 'test-refresh', expires: Date.now() + 60_000, accountId: 'test-account' },
-    }));
+    assert.deepEqual(missing?.credentials, credentials('not_ready', 'not_ready', 'credentials_not_configured'));
+    const oauth = { type: 'oauth', access: 'test-access', refresh: 'test-refresh', expires: Date.now() + 60_000, accountId: 'test-account' };
+    fs.writeFileSync(auth, JSON.stringify({ 'openai-codex': oauth }));
     const other = await check(pi.id);
     assert.equal(other?.status, 'error');
     assert.match(other?.error ?? '', /Credentials are available for another Pi provider/);
-    assert.deepEqual(other?.credentials, {
-      status: 'not_ready', provider: 'anthropic', reason: 'different_provider_configured',
-      providerStatuses: { anthropic: 'not_ready', 'openai-codex': 'ready' },
-    });
-    for (const [content, status] of [
-      ['', 'not_ready'],
-      ['{"anthropic":{}}', 'invalid'],
-      ['{"anthropic":', 'invalid'],
-    ]) {
+    assert.deepEqual(other?.credentials, credentials('not_ready', 'ready', 'different_provider_configured'));
+    for (const [content, status] of [['', 'not_ready'], ['{"anthropic":{}}', 'invalid'], ['{"anthropic":', 'invalid']]) {
       fs.writeFileSync(auth, content);
       assert.equal((await check(pi.id))?.credentials?.status, status);
     }
     fs.writeFileSync(auth, '{"anthropic":{"type":"oauth","access":"a","refresh":"r"}}');
     const ready = await check(pi.id);
     assert.equal(ready?.status, 'ready');
-    assert.deepEqual(ready?.credentials, {
-      status: 'ready', provider: 'anthropic',
-      providerStatuses: { anthropic: 'ready', 'openai-codex': 'not_ready' },
-    });
+    assert.deepEqual(ready?.credentials, credentials('ready', 'not_ready'));
     pi = { ...pi, envVars: { ANTHROPIC_API_KEY: 'configured-key' } };
     fs.rmSync(auth);
     assert.equal((await check(pi.id))?.status, 'ready');
@@ -331,7 +282,7 @@ test('an unreadable login is not ready with its actionable reason, without a pro
     loadAgents: async () => [antigravity],
     createAgent: () => ({
       credentialProblem: () => problem,
-      analyze: async () => { analyses++; return { success: true, response: 'OK' }; },
+      analyze: async () => { analyses++; return ok; },
     }),
   });
   assert.deepEqual(await check('agy'), { agentId: 'agy', model: 'antigravity-gemini-4-hydrogen', status: 'error', errorCode: 'auth_required', error: reason });
@@ -354,7 +305,7 @@ test('an API-key Antigravity agent without an OAuth file token reaches the provi
       loadAgents: async () => [agentConfig],
       createAgent: resolved => {
         const real = new AntigravityAgent(resolved);
-        return { credentialProblem: () => real.credentialProblem(), analyze: async () => { analyses++; return { success: true, response: 'OK' }; } };
+        return { credentialProblem: () => real.credentialProblem(), analyze: async () => { analyses++; return ok; } };
       },
     });
     assert.equal((await checkWith(base)('agy'))?.errorCode, 'auth_required');
@@ -369,10 +320,8 @@ test('an API-key Antigravity agent without an OAuth file token reaches the provi
 });
 
 test('Coding Agents health reports an unmapped OpenCode configuration before checking Sprites', async () => {
-  const opencode: AgentConfig = {
-    ...config, id: 'existing-opencode', type: 'opencode', runtime: 'sprites', configPath: '~/.config/opencode',
-    defaultModel: 'opencode-big-pickle', supportedModels: ['opencode-big-pickle'],
-  };
+  const opencode: AgentConfig = { ...config, id: 'existing-opencode', type: 'opencode', runtime: 'sprites',
+    configPath: '~/.config/opencode', defaultModel: 'opencode-big-pickle', supportedModels: ['opencode-big-pickle'] };
   const rejectProbe = () => { throw new Error('Unexpected runtime/provider probe'); };
   const check = createAgentHealthCheck({
     loadAgents: async () => [opencode], createAgent: rejectProbe,
@@ -381,8 +330,7 @@ test('Coding Agents health reports an unmapped OpenCode configuration before che
     }, { listSprites: async () => rejectProbe() }),
   });
   const result = await check(opencode.id);
-  assert.equal(result?.status, 'error');
-  assert.equal(result?.errorCode, 'runtime_unavailable');
+  assert.partialDeepStrictEqual(result, { status: 'error', errorCode: 'runtime_unavailable' });
   assert.match(result?.error ?? '', /Sprites.*managed OpenCode login/);
   assert.doesNotMatch(result?.error ?? '', /HOST_OPENCODE/);
 });

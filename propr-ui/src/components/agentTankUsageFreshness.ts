@@ -95,10 +95,10 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
   };
 }
 
-/** The current time, re-read every minute while a row is stale so "as of 12m ago" keeps aging. */
+/** The current time, re-read every minute for reset countdowns, window markers and stale ages; no network request. */
 export function useMinuteClock(usage: AgentTankUsageResponse | null | undefined): number {
   const [now, setNow] = useState(() => Date.now());
-  const active = (usage?.stale?.length ?? 0) > 0;
+  const active = Boolean(usage?.enabled);
   const resetKey = usage;
   useEffect(() => {
     setNow(Date.now());

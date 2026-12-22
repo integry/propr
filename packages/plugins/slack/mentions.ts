@@ -1,11 +1,12 @@
 import {
-  PLUGIN_REPOSITORY_PATTERN, PluginDeliveryError, PluginSdkError,
+  cappedText, PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
   type PluginContext, type PluginJsonValue, type PluginSettingValues, type PluginWebhookInput, type PluginWebhookRequest, type PluginWebhookResponse,
 } from '@propr/shared';
 import { SlackApiError, deliveryFailure, permalink, postMessage, userGroupMembers } from './api.js';
 import { slackEscape } from './format.js';
 import { deleteMention, mentionExpired, readMention, writeMention } from './mentionRecords.js';
 import { findThread, rememberThread } from './threads.js';
+import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
 
 /**
  * Slack app mode, inbound: the Events API request URL is the plugin's
@@ -33,9 +34,6 @@ export const DEFAULT_TRIGGER_LABEL = 'AI';
 /** The longest request text taken into an issue, and the longest issue title. */
 export const MENTION_LIMITS = { textChars: 4_000, titleChars: 100 } as const;
 
-const CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
-const USER_ID = /^[UW][A-Z0-9]{2,30}$/;
-const USER_GROUP_ID = /^S[A-Z0-9]{2,30}$/;
 const MESSAGE_TS = /^\d{1,12}\.\d{1,9}$/;
 /** A label ProPR could use as a trigger: no commas, no control characters, at most 50 characters. */
 const LABEL = /^[^\s,\x00-\x1f\x7f][^,\x00-\x1f\x7f]{0,49}$/;
@@ -65,7 +63,7 @@ export function channelRepositories(settings: PluginSettingValues, channel: stri
 /** The Default channel setting, checked; null when unset or not a channel ID. */
 export function defaultChannel(settings: PluginSettingValues): string | null {
   const channel = text(settings[SLACK_APP_SETTINGS.defaultChannel]).toUpperCase();
-  return CHANNEL_ID.test(channel) ? channel : null;
+  return SLACK_CHANNEL_ID.test(channel) ? channel : null;
 }
 
 /** The channel app mode posts a repository's updates to: its Repository channels entry, else the Default channel; null for none. */
@@ -74,7 +72,7 @@ export function repositoryChannel(settings: PluginSettingValues, repository: str
   const name = repository.toLowerCase();
   const entry = map && typeof map === 'object' && !Array.isArray(map) ? Object.entries(map).find(([key]) => key.toLowerCase() === name)?.[1] : undefined;
   const channel = (typeof entry === 'string' && entry.trim() ? entry : text(settings[SLACK_APP_SETTINGS.defaultChannel])).trim().toUpperCase();
-  return CHANNEL_ID.test(channel) ? channel : null;
+  return SLACK_CHANNEL_ID.test(channel) ? channel : null;
 }
 
 /** The Trigger label setting, checked: an invalid one fails the delivery rather than create an issue nothing picks up. */
@@ -111,7 +109,7 @@ export function slackPlainText(raw: string, botUserId: string | null): string {
 /** The issue title: the first non-empty line, whitespace collapsed, without `<` and `>`, at most `MENTION_LIMITS.titleChars`. */
 export function issueTitle(plain: string): string {
   const line = plain.split('\n').map(l => l.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()).find(Boolean) ?? '';
-  return line.length > MENTION_LIMITS.titleChars ? `${line.slice(0, MENTION_LIMITS.titleChars - 1).trimEnd()}…` : line;
+  return line.length > MENTION_LIMITS.titleChars ? `${cappedText(line, MENTION_LIMITS.titleChars - 1).trimEnd()}…` : line;
 }
 
 /**
@@ -120,11 +118,10 @@ export function issueTitle(plain: string): string {
  * reads), and `@` mentions broken with a word joiner so nobody is notified.
  */
 export function quotedRequest(plain: string): string {
-  const capped = plain.length > MENTION_LIMITS.textChars ? `${plain.slice(0, MENTION_LIMITS.textChars)}…` : plain;
+  const capped = plain.length > MENTION_LIMITS.textChars ? `${cappedText(plain, MENTION_LIMITS.textChars)}…` : plain;
   return capped
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, '$1@⁠')
-    .split('\n').map(line => (line ? `> ${line}` : '>')).join('\n');
+    .split('\n').map(line => (line ? `> ${neutralizeGitHubMentions(line)}` : '>')).join('\n');
 }
 
 export function issueBody(plain: string, link: string | null): string {
@@ -154,7 +151,7 @@ async function allowed(ctx: PluginContext, user: string): Promise<boolean> {
   if (list(ctx.settings[SLACK_APP_SETTINGS.allowedUsers]).some(id => id.toUpperCase() === user)) return true;
   const group = text(ctx.settings[SLACK_APP_SETTINGS.allowedUserGroup]).toUpperCase();
   if (!group) return false;
-  if (!USER_GROUP_ID.test(group)) {
+  if (!SLACK_USER_GROUP_ID.test(group)) {
     ctx.log.warn('The allowed user group setting is not a Slack user group ID (S…); only the listed users may start tasks');
     return false;
   }
@@ -202,13 +199,13 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
 
   const authorizations = Array.isArray(envelope.authorizations) ? envelope.authorizations : [];
   const bot = (authorizations.find(a => a?.is_bot === true) ?? authorizations[0])?.user_id;
-  const botUserId = typeof bot === 'string' && USER_ID.test(bot) ? bot : null;
+  const botUserId = typeof bot === 'string' && SLACK_USER_ID.test(bot) ? bot : null;
   const user = typeof event.user === 'string' ? event.user.toUpperCase() : '';
   // A bot's message (this app's own included), an edit or any other subtype is never a request; nothing is replied.
-  if (event.bot_id !== undefined || event.subtype !== undefined || !USER_ID.test(user) || user === botUserId) return result('ignored', 'bot_message');
+  if (event.bot_id !== undefined || event.subtype !== undefined || !SLACK_USER_ID.test(user) || user === botUserId) return result('ignored', 'bot_message');
   const channel = typeof event.channel === 'string' ? event.channel.toUpperCase() : '';
   const ts = typeof event.ts === 'string' ? event.ts : '';
-  if (!CHANNEL_ID.test(channel) || !MESSAGE_TS.test(ts)) return result('ignored', 'not_a_message');
+  if (!SLACK_CHANNEL_ID.test(channel) || !MESSAGE_TS.test(ts)) return result('ignored', 'not_a_message');
   const threadTs = typeof event.thread_ts === 'string' && MESSAGE_TS.test(event.thread_ts) ? event.thread_ts : ts;
   const message = `${channel}:${ts}`;
   // Too old for a retry of a mention ProPR could have handled: its record may be gone, so it must not reach creation. Nothing is replied.

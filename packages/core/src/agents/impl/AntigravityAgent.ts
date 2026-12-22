@@ -9,6 +9,7 @@ import { resolveNativeGoalLaunch, runAgent } from '../runtime/registry.js';
 import { goalSessionCarryCommand, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
 import { ANTIGRAVITY_GOAL_STORE_CARRY, AntigravityGoalStoreError } from './utils/antigravityGoalStore.js';
 import { remoteAntigravityGoalLaunch } from './antigravityRemoteGoal.js';
+import { antigravityCliVersionGuard } from './antigravityCliVersionGuard.js';
 import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../runtime/types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
@@ -451,7 +452,7 @@ export class AntigravityAgent implements Agent {
 
     credentialProblem(): string | undefined { return inspectAntigravityCredentials(this.getHostConfigPath(), this.config.envVars).reason; }
 
-    private buildAntigravityShellCommand(repositoryInspection = false): string {
+    private buildAntigravityShellCommand(repositoryInspection = false, cliModel?: string): string {
         // With no prompt flag, agy detects non-TTY stdin and enters print mode.
         // This is required because repo-context prompts routinely exceed Linux's
         // 128 KiB per-argument limit (MAX_ARG_STRLEN). Passing `--print -` does
@@ -460,7 +461,7 @@ export class AntigravityAgent implements Agent {
         const safetyArgs = repositoryInspection
             ? '--sandbox --disable-slash-commands'
             : '--dangerously-skip-permissions';
-        return ['set -e', `exec agy ${safetyArgs} "$@"`].join('\n');
+        return ['set -e', ...antigravityCliVersionGuard(cliModel), `exec agy ${safetyArgs} "$@"`].join('\n');
     }
 
     private async resolveReasoningLevel(level: ModelReasoningLevel | undefined, model: string | undefined): Promise<ModelReasoningLevel> {
@@ -473,12 +474,13 @@ export class AntigravityAgent implements Agent {
     private buildRunSpec(params: AntigravityRunParams): AgentRunSpec {
         const { worktreePath, githubToken, modelName, issueNumber, environment, taskId, executionType, transcriptPath, readOnlyWorkspace = false, repositoryInspection = false, executionMode = 'task', resumeConversationId, nativeGoalLaunch = false, printTimeoutMs = this.timeoutMs } = params;
         const configPath = this.getHostConfigPath();
+        const cli = modelName ? resolveAntigravityCliModel(modelName, params.reasoningLevel) : undefined;
         const spec = buildAntigravityRunSpec({
             worktreePath, githubToken, gitMountArgs: params.gitMountArgs, modelName, issueNumber, environment,
             configEnvironment: this.config.envVars, taskId, executionType, transcriptPath,
             readOnlyWorkspace, repositoryInspection, executionMode, configPath,
             dockerImage: this.config.dockerImage, agentAlias: this.config.alias,
-            shellCommand: this.buildAntigravityShellCommand(repositoryInspection), toolPolicy: params.toolPolicy,
+            shellCommand: this.buildAntigravityShellCommand(repositoryInspection, cli?.model), toolPolicy: params.toolPolicy,
             remoteGoalSession: params.remoteGoalSession,
         });
         const cliArgs = spec.args;
@@ -498,12 +500,11 @@ export class AntigravityAgent implements Agent {
         // operator input and ProPR feedback, which slash commands or installed
         // skills must not consume instead of the conversation.
         if (executionMode === 'goal' && !nativeGoalLaunch) cliArgs.push('--disable-slash-commands');
-        if (modelName) {
+        if (cli) {
             // Convert ProPR's namespaced id (e.g. 'antigravity-gemini-3.8-flash')
             // to the CLI's base model, plus `--effort` only for models that
             // accept it. Every launch path (implementation, follow-up, goal,
             // review/analysis, context scout) builds its argv here.
-            const cli = resolveAntigravityCliModel(modelName, params.reasoningLevel);
             cliArgs.push(...formatAntigravityCliModelArgs(cli));
             logger.info({ issueNumber, requestedModel: cli.model, requestedEffort: cli.effort, omittedEffort: cli.omittedEffort, originalModel: modelName, agentAlias: this.config.alias }, cli.omittedEffort ? 'Model specified for Antigravity agent; it takes no --effort, so agy uses its default level' : 'Model specified for Antigravity agent');
         } else { logger.debug({ issueNumber, agentAlias: this.config.alias }, 'No model specified, Antigravity agent will use default'); }

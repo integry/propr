@@ -51,7 +51,9 @@ function FakeRedis() {
 await mock.module('ioredis', { namedExports: { Redis: FakeRedis } });
 
 const fakeQueue = { add: async () => { throw new Error('no replacement job is expected'); }, getJobs: async () => [], getJob: async () => undefined };
+const queueRedis = FakeRedis();
 await mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: {
+    getIssueQueueRedis: async () => queueRedis,
     GITHUB_ISSUE_QUEUE_NAME: 'test-issues', COMMENT_BATCH_DELAY_MS: 3000, INDEXING_QUEUE_NAME: 'test-indexing',
     getIssueQueue: async () => fakeQueue, getIndexingQueue: async () => fakeQueue,
     issueQueue: fakeQueue, indexingQueue: fakeQueue,

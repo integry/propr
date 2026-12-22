@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import Redis from 'ioredis-mock';
 import knex from 'knex';
+import { setupPrOriginReceipt } from '../../../test/fixtures/prOriginReceipt.js';
 
 const getClient = mock.fn<() => Promise<unknown>>();
 const readMarker = mock.fn<(key: string) => Promise<string | null>>();
@@ -67,12 +68,12 @@ interface FixtureOptions {
     resolveContinuation?: (repository: string, pr: Candidate) => Promise<boolean>;
 }
 
-function setup(options: FixtureOptions = {}) {
+function setup(options: FixtureOptions = {}, prNumber = 1) {
     const values = new Map<string, string>();
-    const processingLock = 'lock:pr:test:repo:1';
-    const marker = cleanMergeTreeKey('test/repo', 1, 'head');
+    const processingLock = `lock:pr:test:repo:${prNumber}`;
+    const marker = cleanMergeTreeKey('test/repo', prNumber, 'head');
     const fenceError = Error('fixture final Redis EVAL failed');
-    if (options.turn) values.set('turn', '1');
+    if (options.turn) values.set('turn', String(prNumber));
     if (options.activeLease) values.set(processingLock, 'follow-up');
     if (options.mergeLease) values.set('merging', 'another-merge');
     const writes: string[] = [];
@@ -86,7 +87,7 @@ function setup(options: FixtureOptions = {}) {
         assert.ok(values.get(processingLock));
         const attemptId = values.get(processingLock)!;
         assert.deepEqual(JSON.parse(values.get(marker)!), { base: 'base', tree: 'tree', attemptId }, 'proof precedes the request');
-        assert.deepEqual(dispatches.get(attemptId), { repository: 'test/repo', prNumber: 1, parent: 'head', base: 'base' });
+        assert.deepEqual(dispatches.get(attemptId), { repository: 'test/repo', prNumber, parent: 'head', base: 'base' });
         writes.push(params.expected_head_sha);
         if (options.status) throw Object.assign(Error(), { status: options.status });
         return { data: {} };
@@ -134,7 +135,7 @@ function setup(options: FixtureOptions = {}) {
         if (options.replaceLeaseWhileReading) values.set(processingLock, 'replacement');
         return { activeTasks: options.busy ? [{}] : [], queuedJobs: [] };
     }, getCheckRunsStatusForRepo: async () => ({ anyFailed: options.failed }), getUltrafixLoopState: async () => ({ active: options.active }) };
-    return { writes, values, processingLock, marker, dispatches, fenceError, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
+    return { writes, values, processingLock, marker, dispatches, fenceError, redis, client, deps, run: (pr: Candidate = candidate, mode: 'off' | 'all_open' | 'failing_or_active' = 'all_open') =>
         updateCleanCandidate('test/repo', pr, mode, 'propr', client as never, redis as never, deps as never) };
 }
 
@@ -412,6 +413,33 @@ test('actual auto-merge decision does not drop a failing review after repeated c
     assert.deepEqual(await evaluateAutoMergeEligibilityWithReason(context), { eligibility: 'eligible', reason: 'pr_label' });
     loadScores.mock.mockImplementation(async () => [{ head_sha: 'previous' }]);
     readDispatch.mock.mockImplementation(async () => false);
+});
+
+test('only the verified owner updates a clean branch when two instances sweep the same PR', async t => {
+    await setupPrOriginReceipt(t); // repository 377, PR 42, belongs to instance-b
+    readConfig.mock.mockImplementation(async key => key === 'repos_to_monitor' ? [{ name: 'test/repo', enabled: true }] : 'all_open');
+    async function sweep(local: string, prNumber = 42, repositoryId = 377) {
+        process.env.PROPR_INSTANCE_ID = local;
+        const fixture = setup({}, prNumber);
+        const request = mock.fn(fixture.client.request);
+        getClient.mock.mockImplementation(async () => ({ request, graphql: async (query: string) => {
+            assert.match(query, /repository\(owner: \$owner, name: \$repo\)\s*\{\s*databaseId\s+url\s+pullRequests/);
+            return { repository: { databaseId: repositoryId, url: 'https://github.com/test/repo', pullRequests: {
+                nodes: [{ ...candidate, number: prNumber }], pageInfo: { hasNextPage: false, endCursor: null },
+            } } };
+        } }));
+        await sweepCleanBranchUpdates(['test/repo'], fixture.redis as never, fixture.deps as never);
+        assert.ok(fixture.values.has('clean-branch-update:cursor:test/repo'), 'sweep completed and advanced');
+        return { ...fixture, request };
+    }
+    const foreign = await sweep('instance-a');
+    assert.equal(foreign.request.mock.callCount(), 0, 'peer neither compares nor updates');
+    assert.equal(foreign.dispatches.size, 0);
+    assert.deepEqual([...foreign.values.keys()], ['clean-branch-update:cursor:test/repo']);
+    for (const local of [await sweep('instance-b'), await sweep('instance-a', 43), await sweep('instance-a', 42, 378)]) {
+        assert.deepEqual(local.writes, ['head'], 'owner and PRs without an exact receipt retain normal behavior');
+        assert.equal(local.dispatches.size, 1);
+    }
 });
 
 test('the sweep reads only enabled repositories and advances the bounded page cursor', async () => {

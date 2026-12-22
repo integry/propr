@@ -11,10 +11,14 @@ import {
     resolveAutoResolveMergeConflicts,
     type EffectiveAutoResolveMergeConflicts,
 } from '../config/mergeConflictSettings.js';
+import { readPrOriginRegistry, type PrOriginLookup } from '../intake/prOriginRegistry.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
 import { getMergeConflictAttemptsKey, getMergeConflictIdempotencyKey } from '../utils/constants.js';
 import type { MergeConflictJobData } from '../queue/taskQueue.types.js';
 
+import { listFanoutPage } from './mergeConflictFanout.js';
+
+export { MAX_PULL_REQUESTS_PER_FANOUT, FANOUT_CURSOR_TTL_SECONDS } from './mergeConflictFanout.js';
 export { CONFLICT_PUSH_DEBOUNCE_MS, debounceConflictPush } from './mergeConflictPushDebounce.js';
 
 /**
@@ -29,6 +33,7 @@ export { CONFLICT_PUSH_DEBOUNCE_MS, debounceConflictPush } from './mergeConflict
  * - not_propr_pull_request: no pr_label, processing label, llm-* label or tasks row
  * - mergeability_unknown: GitHub still had not computed mergeability after polling
  * - not_conflicted: GitHub reports the PR as mergeable
+ * - foreign_pr_origin: trusted positive evidence places the PR on another instance
  * - already_queued: this exact head+base conflict state was already queued
  * - attempt_limit: too many automatic attempts for this PR in the last 24h
  */
@@ -41,6 +46,7 @@ export type ConflictSkipReason =
     | 'dot_merge_route_unavailable'
     | 'mergeability_unknown'
     | 'not_conflicted'
+    | 'foreign_pr_origin'
     | 'already_queued'
     | 'attempt_limit';
 
@@ -66,7 +72,7 @@ export interface ConflictPullRequest {
     mergeable_state?: string | null;
     labels?: unknown;
     head: { ref: string; sha: string; repo?: { full_name?: string } | null };
-    base: { ref: string; sha: string };
+    base: { ref: string; sha: string; repo?: unknown };
 }
 
 export interface MergeConflictRedis {
@@ -84,16 +90,12 @@ export const MERGEABILITY_POLL_DELAYS_MS: readonly number[] = [2000, 5000, 10000
 export const CONFLICT_DEDUP_TTL_SECONDS = 30 * 60;
 export const CONFLICT_ATTEMPT_WINDOW_SECONDS = 24 * 3600;
 export const MAX_CONFLICT_ATTEMPTS_PER_WINDOW = DEFAULT_AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS;
-/** Open PRs evaluated per base-branch push or sweep, per repository. */
-export const MAX_PULL_REQUESTS_PER_FANOUT = 30;
-/** How long a fan-out page cursor survives without being advanced. */
-export const FANOUT_CURSOR_TTL_SECONDS = 7 * 24 * 3600;
-
 export interface MergeConflictDetectionDeps {
     sleep?: (ms: number) => Promise<void>;
     pollDelaysMs?: readonly number[];
     /** Whether a ProPR task row exists for this repository + PR number. */
     hasTaskForPullRequest?: (repository: string, prNumber: number) => Promise<boolean>;
+    readPrOrigins?: () => Promise<PrOriginLookup | undefined>;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -210,6 +212,8 @@ function skip(
     const entry = { ...context, reason, outcome: 'skipped', ...details };
     if (reason === 'mergeability_unknown' || reason === 'attempt_limit') {
         log.warn(entry, `Merge conflict auto-resolve skipped: ${reason}`);
+    } else if (reason === 'foreign_pr_origin') {
+        log.debug(entry, `Merge conflict auto-resolve skipped: ${reason}`);
     } else {
         log.info(entry, `Merge conflict auto-resolve skipped: ${reason}`);
     }
@@ -263,6 +267,16 @@ async function releaseAttempt(redisClient: MergeConflictRedis, keys: { dedupKey:
     await redisClient.eval(RELEASE_CONFLICT_ATTEMPT_SCRIPT, 2, keys.dedupKey, keys.attemptsKey);
 }
 
+function openPullRequestRefusal(pr: ConflictPullRequest): ConflictSkipReason | undefined {
+    if (pr.state !== 'open') return 'pull_request_closed';
+    if (pr.draft) return 'draft_pull_request';
+}
+
+async function isForeignConflictOrigin(pr: ConflictPullRequest, expected: number, read = readPrOriginRegistry): Promise<boolean> {
+    const origin = await read();
+    return pr.number === expected && origin?.(pr.base.repo, expected) === 'foreign';
+}
+
 /**
  * Evaluates one PR and queues an automatic conflict resolution when it is
  * conflicted, ProPR-managed and the effective setting is on. The setting is
@@ -283,22 +297,26 @@ export async function maybeQueueConflictResolution(options: MaybeQueueConflictRe
     const read = () => fetchPullRequest(octokit, owner, repoName, prNumber);
     const first = options.pullRequest ?? await read();
 
-    if (first.state !== 'open') return skip(log, context, 'pull_request_closed');
-    if (first.draft) return skip(log, context, 'draft_pull_request');
+    const initialRefusal = openPullRequestRefusal(first);
+    if (initialRefusal) return skip(log, context, initialRefusal);
     if (!first.head.repo) return skip(log, context, 'fork_pull_request', { headRef: first.head.ref });
     if (!await isProprManagedPullRequest({ repository, prNumber, labels: first.labels }, deps)) {
         return skip(log, context, 'not_propr_pull_request', { labels: normalizeLabelNames(first.labels) });
     }
 
     const { pr, mergeability } = await pollMergeability(read, deps, first);
-    if (pr.state !== 'open') return skip(log, context, 'pull_request_closed');
-    // Polling may return a newer read; the PR can be converted to draft meanwhile.
-    if (pr.draft) return skip(log, context, 'draft_pull_request');
+    // Polling may return a newer read; the PR can close or become a draft meanwhile.
+    const currentRefusal = openPullRequestRefusal(pr);
+    if (currentRefusal) return skip(log, context, currentRefusal);
     if (mergeability === 'unknown') {
         return skip(log, context, 'mergeability_unknown', { mergeableState: pr.mergeable_state ?? null, headSha: pr.head.sha, baseSha: pr.base.sha });
     }
     if (mergeability === 'clean') {
         return skip(log, context, 'not_conflicted', { mergeableState: pr.mergeable_state ?? null });
+    }
+
+    if (await isForeignConflictOrigin(pr, prNumber, deps.readPrOrigins)) {
+        return skip(log, context, 'foreign_pr_origin');
     }
 
     const maxAttempts = options.maxAttemptsPerWindow ?? await loadAutoResolveMergeConflictsMaxAttempts();
@@ -352,39 +370,6 @@ export async function maybeQueueConflictResolution(options: MaybeQueueConflictRe
     return { outcome: 'queued', prNumber, repository, jobId };
 }
 
-interface FanoutPage {
-    repository: {
-        pullRequests: {
-            pageInfo: { hasNextPage: boolean; endCursor: string | null };
-            nodes: Array<{
-                number: number;
-                isDraft: boolean;
-                mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN';
-                labels: { nodes: Array<{ name: string }> };
-                headRefName: string;
-                headRefOid: string;
-                headRepository: { id: string } | null;
-                baseRefName: string;
-                baseRefOid: string;
-            }>;
-        };
-    } | null;
-}
-
-const FANOUT_QUERY = `query ConflictSweep($owner: String!, $repo: String!, $base: String, $first: Int!, $after: String) {
-    repository(owner: $owner, name: $repo) {
-        pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
-            pageInfo { hasNextPage endCursor }
-            nodes {
-                number isDraft mergeable
-                labels(first: 100) { nodes { name } }
-                headRefName headRefOid headRepository { id }
-                baseRefName baseRefOid
-            }
-        }
-    }
-}`;
-
 interface FanoutOptions {
     owner: string;
     repoName: string;
@@ -395,31 +380,6 @@ interface FanoutOptions {
     setting?: EffectiveAutoResolveMergeConflicts;
     maxAttemptsPerWindow?: number;
     deps?: MergeConflictDetectionDeps;
-}
-
-async function listFanoutPage(octokit: Octokit, options: FanoutOptions, log: ReturnType<typeof logger.withCorrelation>): Promise<ConflictPullRequest[]> {
-    const { owner, repoName, baseBranch, redisClient } = options;
-    const cursorKey = `merge-conflict-graphql-cursor:${owner.toLowerCase()}/${repoName.toLowerCase()}:${baseBranch ?? '*'}`;
-    const after = (await redisClient.get(cursorKey).catch(error => {
-        log.warn({ owner, repoName, baseBranch, error: (error as Error).message }, 'Could not read the merge conflict sweep cursor');
-        return null;
-    })) || null;
-    const result = await octokit.graphql<FanoutPage>(FANOUT_QUERY, {
-        owner, repo: repoName, base: baseBranch ?? null, first: MAX_PULL_REQUESTS_PER_FANOUT, after,
-    });
-    const page = result.repository?.pullRequests;
-    const next = page?.pageInfo.hasNextPage ? page.pageInfo.endCursor : '';
-    await redisClient.set(cursorKey, next ?? '', 'EX', FANOUT_CURSOR_TTL_SECONDS).catch(error => {
-        log.warn({ owner, repoName, baseBranch, error: (error as Error).message }, 'Could not save the merge conflict sweep cursor');
-    });
-    return (page?.nodes ?? []).filter(pr => pr && !pr.isDraft && pr.headRepository).map(pr => ({
-        number: pr.number,
-        state: 'open',
-        labels: pr.labels.nodes,
-        mergeable: pr.mergeable === 'UNKNOWN' ? null : pr.mergeable === 'MERGEABLE',
-        head: { ref: pr.headRefName, sha: pr.headRefOid, repo: {} },
-        base: { ref: pr.baseRefName, sha: pr.baseRefOid },
-    }));
 }
 
 /** Evaluate one bounded page. Unknown mergeability is revisited by a later sweep. */
@@ -435,14 +395,17 @@ export async function evaluateOpenPullRequests(options: FanoutOptions): Promise<
 
     const maxAttemptsPerWindow = options.maxAttemptsPerWindow ?? await loadAutoResolveMergeConflictsMaxAttempts();
     const octokit = await getAuthenticatedOctokit();
-    const candidates = await withGitHubCaller('merge_conflict_sweep', () => listFanoutPage(octokit, options, log), true);
+    // One registry snapshot per fan-out page; no extra GitHub call or schema fields
+    // for installations that have not opted into origin receipts.
+    const origin = await (deps?.readPrOrigins ?? readPrOriginRegistry)();
+    const candidates = await withGitHubCaller('merge_conflict_sweep', () => listFanoutPage(octokit, options, log, Boolean(origin)), true);
     log.info({ repository, baseBranch, trigger, prCount: candidates.length }, 'Merge conflict auto-resolve: evaluating open pull requests');
     const results: ConflictDetectionResult[] = [];
     for (const candidate of candidates) {
         try {
             results.push(await maybeQueueConflictResolution({
                 owner, repoName, prNumber: candidate.number, trigger, redisClient, correlationId,
-                setting, maxAttemptsPerWindow, octokit, deps: { ...deps, pollDelaysMs: [] }, pullRequest: candidate,
+                setting, maxAttemptsPerWindow, octokit, deps: { ...deps, pollDelaysMs: [], readPrOrigins: async () => origin }, pullRequest: candidate,
             }));
         } catch (error) {
             log.error({ repository, pullNumber: candidate.number, trigger, error: (error as Error).message }, 'Merge conflict auto-resolve: error evaluating pull request');

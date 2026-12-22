@@ -1,4 +1,4 @@
-import { neededPluginOAuthConnections, pluginConnectionNeeded, type PublicPluginMcpServer } from '@propr/shared';
+import { neededPluginOAuthConnections, pluginConnectionNeeded, SLACK_CONFIGURE_HINTS, SLACK_CONNECT_HINTS, type PublicPluginMcpServer } from '@propr/shared';
 import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
 import { formatDateTime } from '../../utils/dateFormat';
 
@@ -40,7 +40,14 @@ export function neededConnections(view: PluginView): PluginView['connections'] {
   const oauth = view.manifest ? neededPluginOAuthConnections(view.manifest.connections, mcpServersOf(view.manifest)) : [];
   return view.connections.filter(c => pluginConnectionNeeded(c, oauth));
 }
-const disconnected = (view: PluginView) => neededConnections(view).some(c => c.state !== 'connected');
+export const slackSetupWarnings = (view: PluginView) => view.id === 'slack'
+  ? view.enableBlockers.filter(reason => SLACK_CONNECT_HINTS.includes(reason) || SLACK_CONFIGURE_HINTS.includes(reason)) : [];
+export const slackMentionsOnly = (view: PluginView) => view.id === 'slack' &&
+  Array.isArray(view.installation?.settings.events) && view.installation.settings.events.length === 0;
+
+const disconnected = (view: PluginView) => view.outboundWebhookEndpoints
+  ? !view.outboundWebhookEndpoints.endpoints.some(endpoint => endpoint.url && endpoint.hasSigningSecret)
+  : neededConnections(view).some(c => c.state !== 'connected');
 
 /**
  * The one state badge of a plugin. An upgrade awaiting approval wins; an
@@ -51,7 +58,8 @@ export function pluginBadge(view: PluginView): PluginBadge {
   if (!view.installation) return 'not_installed';
   if (view.needsApproval) return 'needs_approval';
   if (!view.available) return 'degraded';
-  if (view.installation.enabled) return disconnected(view) ? 'degraded' : 'enabled';
+  if (view.installation.enabled) return disconnected(view) || slackSetupWarnings(view).length ? 'degraded' : 'enabled';
+  if (view.id === 'slack' && view.enableBlockers.some(reason => SLACK_CONNECT_HINTS.includes(reason))) return 'needs_connection';
   return disconnected(view) ? 'needs_connection' : 'off';
 }
 

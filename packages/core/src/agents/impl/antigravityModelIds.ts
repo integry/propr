@@ -25,6 +25,16 @@ function antigravityDisplayModelId(model: { shortName: string }, level: ModelRea
     return `${model.shortName} (${label})`;
 }
 
+// The account's model list in Antigravity CLI 1.6.1 names the element models
+// without the generation ("Gemini Neon (High)"), while the names built into
+// the binary keep it ("Gemini 4 Neon (High)"). Reports may use either, so each
+// of the four served elements accepts both spellings. Do not invent aliases for
+// retained models: an Argon report is not evidence that Hydrogen ran.
+function antigravityDisplayNames(model: { shortName: string }): string[] {
+    const element = /^Gemini (?:4 )?(Neon|Hydrogen|Carbon|Helium)$/.exec(model.shortName)?.[1];
+    return element ? [`Gemini 4 ${element}`, `Gemini ${element}`] : [model.shortName];
+}
+
 type AntigravityCliSelection =
     | { custom: true; modelId: string }
     | { custom: false; model: ModelInfo; level: ModelReasoningLevel; levels: readonly ModelReasoningLevel[] };
@@ -39,7 +49,8 @@ function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: Mode
 
     const levels = getReasoningLevelsForAgentType('antigravity', model.id);
     // Start at the requested effort and go down to the closest supported level.
-    const preferred = !reasoningLevel || reasoningLevel === 'auto' ? 'medium' : reasoningLevel;
+    const defaultLevel = model.id === 'antigravity-gemini-helium' ? 'high' : 'medium';
+    const preferred = !reasoningLevel || reasoningLevel === 'auto' ? defaultLevel : reasoningLevel;
     const preferredIndex = REASONING_LEVELS.indexOf(preferred);
     // Use the lowest supported effort when none is at or below the request (GPT-OSS).
     const level = [...levels].reverse().find(candidate =>
@@ -124,7 +135,7 @@ export function antigravityReportedIdentity(reported: string): { model: string; 
             // Streams may report either the CLI ID or the display name.
             if ((base && reported === `${base}-${effort}`)
                 || reported === `${model.id.slice('antigravity-'.length)}-${effort}`
-                || reported === antigravityDisplayModelId(model, effort)) {
+                || antigravityDisplayNames(model).some(shortName => reported === antigravityDisplayModelId({ shortName }, effort))) {
                 return { model: model.id, effort };
             }
         }

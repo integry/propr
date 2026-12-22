@@ -52,7 +52,7 @@ export function responseRecorder() {
 
 export const managers: AgentLoginSessionManager[] = [];
 
-export function managerWith(child: ChildProcessWithoutNullStreams, dockerCalls: string[][] = []) {
+export function managerWith(child: ChildProcessWithoutNullStreams, dockerCalls: string[][] = [], notifyUsageChange: () => Promise<void> = async () => {}) {
   const manager = new AgentLoginSessionManager({
     id: () => 'session-1',
     runDocker: async args => {
@@ -63,6 +63,7 @@ export function managerWith(child: ChildProcessWithoutNullStreams, dockerCalls: 
       dockerCalls.push(args);
       return child;
     },
+    notifyUsageChange,
     sessionTimeoutMs: 60_000,
     sessionRetentionMs: 60_000,
   });

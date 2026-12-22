@@ -1,3 +1,4 @@
+import { pluginHttpsUrlHost, type OutboundWebhookEndpointList } from '@propr/shared';
 import {
   missingRequiredPluginSettings, pluginPackageSecretServers, publicPluginManifest, requiredPluginConnections,
   type PluginConnectionStatus, type PluginInstallationRecord, type PluginManifest, type PluginPendingAcknowledgement, type PluginPermission,
@@ -83,12 +84,18 @@ export function connectionStatuses(manifest: PluginManifest, secrets: readonly P
 }
 
 /** Why the plugin cannot be enabled now. Pending permissions do not block: the plugin keeps its old grant. */
-export function enableBlockers(manifest: PluginManifest | null, record: PluginInstallationRecord, secrets: readonly PluginSecretRow[]): string[] {
+export function enableBlockers(manifest: PluginManifest | null, record: PluginInstallationRecord, secrets: readonly PluginSecretRow[], outbound?: OutboundWebhookEndpointList): string[] {
   if (!manifest) return ['The plugin is no longer in this ProPR version\'s registry'];
   const blockers: string[] = [];
-  for (const key of missingRequiredPluginSettings(manifest.settings, record.settings)) blockers.push(`Required setting ${manifest.settings.properties[key]?.label ?? key} (${key}) is missing`);
-  for (const status of connectionStatuses(manifest, secrets)) {
-    if (status.required && status.state !== 'connected') blockers.push(`Connection ${status.label} (${status.name}) is not set`);
+  if (outbound) {
+    if (!outbound.endpoints.some(endpoint => endpoint.hasSigningSecret && pluginHttpsUrlHost(endpoint.url))) {
+      blockers.push('Add an HTTPS endpoint with a signing secret before enabling Outbound webhooks');
+    }
+  } else {
+    for (const key of missingRequiredPluginSettings(manifest.settings, record.settings)) blockers.push(`Required setting ${manifest.settings.properties[key]?.label ?? key} (${key}) is missing`);
+    for (const status of connectionStatuses(manifest, secrets)) {
+      if (status.required && status.state !== 'connected') blockers.push(`Connection ${status.label} (${status.name}) is not set`);
+    }
   }
   for (const item of pendingAcknowledgements(manifest, record.acknowledgements)) blockers.push(`The secret variables of package server ${item.server} (${item.secretEnv.join(', ')}) need an administrator acknowledgement`);
   return blockers;

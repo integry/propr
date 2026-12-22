@@ -316,7 +316,7 @@ const AdminSettingsPage: React.FC = () => {
         />
       )
     },
-    ...settingsDataSections(),
+    ...settingsDataSections({ saved: settings, onSaved: (key, value) => setSettings(previous => ({ ...previous, [key]: value })) }),
     {
       id: 'mcp-server',
       category: 'integrations',

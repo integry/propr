@@ -1,3 +1,4 @@
+import { checkApiQueueLayouts } from '@propr/core';
 import { once } from 'node:events';
 import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
 import { checkScopedAgentToken } from './services/scopedTokenPreflight.js';
@@ -32,6 +33,7 @@ import { installPlanStartRunner } from './services/planStartRunner.js';
 import { getMcpOriginSync, isMcpEnabledSync, invalidateMcpConfigCache, resolveMcpConfig } from './mcp/configResolver.js';
 import { startConnectMcpRegistration, type ConnectRegistrationManager } from './mcp/connectRegistration.js';
 import { getConnectMcpState } from './mcp/tunnelMode.js';
+import { startDotWakeDispatcher } from '@propr/core';
 import { createServer, Server as HttpServer } from 'http';
 import cors from 'cors';
 import { apiSecurityHeaders, bodyParserErrorHandler, installApiFinalHandler } from './apiErrorBoundary.js';
@@ -413,12 +415,13 @@ export async function initRedis(): Promise<void> {
   redisClient.on('error', (err) => console.error('Redis Client Error', err));
   await redisClient.connect();
   
+  await checkApiQueueLayouts(getIoRedisClient());
   const queueName = process.env.GITHUB_ISSUE_QUEUE_NAME || 'github-issue-processor';
   taskQueue = protectStorageQueue(new Queue(queueName, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   }));
   runtimeBuildQueue = new Queue(AGENT_RUNTIME_BUILD_QUEUE_NAME, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   });
   await runtimeBuildQueue.setGlobalConcurrency(1);
   
@@ -600,7 +603,7 @@ export function setupRoutes(): void {
   storageSweep.unref();
   const agentVersionRoutes = createAgentVersionRoutes();
   const activeWorkRoutes = createActiveWorkRoutes({ db, taskQueue });
-  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue) } });
+  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue, getIoRedisClient) } });
   const goalRoutes = createGoalRoutes({ db, taskQueue, redisClient });
   const automationDefinitionRoutes = createAutomationDefinitionRoutes({ db, redisClient });
 
@@ -751,7 +754,7 @@ function setupWebhookRoute(): void {
         webhookSecret: process.env.GH_WEBHOOK_SECRET,
         redis: redisClient,
         processor: async (payload, event, cid, deliveryId) => {
-          await processWebhookEvent(payload, event as WebhookEventType, cid, deliveryId);
+          await processWebhookEvent(payload, event as WebhookEventType, cid, { directDeliveryId: deliveryId });
         },
         correlationId,
         mergedPRTaskCanceller: {
@@ -1028,6 +1031,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
     await once(httpServer, 'listening');
     console.log(`Dashboard API server running at ${HOST}:${PORT}${demoMode ? '' : ' (with WebSocket support)'}`);
 
+    const dotWake = startDotWakeDispatcher(db, demoMode);
     const close = async (): Promise<void> => {
       stopIssueDispatchPublication?.();
       // Stop admissions and drain Fleet handlers before their dependencies close.
@@ -1046,6 +1050,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       if (!demoMode) {
         shutdownTasks.push(
           { name: 'plugin webhook deliveries', close: () => pluginWebhooks?.runner.stop() ?? Promise.resolve() },
+          { name: 'Dot queue wake', close: () => dotWake.close() },
           { name: 'notification background service', close: () => notificationBackground?.close() ?? Promise.resolve() },
           { name: 'visual-preview OAuth refresh scheduler', close: () => visualPreviewOAuthRefreshScheduler?.close() ?? Promise.resolve() },
           { name: 'config reload subscriber', close: () => configReloadSubscription?.close() ?? Promise.resolve() },

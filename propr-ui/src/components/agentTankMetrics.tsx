@@ -1,7 +1,6 @@
 import React from 'react';
 import { agentTankWindowKey, type AgentTankUsageWindow } from '@propr/shared';
 import type { AgentUsageData } from '../api/revertApi';
-import { formatDateTime } from '../utils/dateFormat';
 import { getModelDisplayName } from '../utils/modelDisplay';
 import { stripRemainingSuffix } from '../utils/usageMetricLabels';
 
@@ -26,6 +25,7 @@ export function accountDisplayName(agent: AgentUsageData): string {
 }
 
 export function accountStatusLabel(agent: AgentUsageData): string | undefined {
+  if (agent.identityUnverified) return 'Account unverified';
   if (agent.accountState === 'unknown') return 'Not measured';
   if (agent.accountState === 'error' && !agent.windows?.length) return 'Unavailable';
   return undefined;
@@ -130,6 +130,7 @@ export interface UsageMetric {
   percent: number;
   resetsIn?: string;
   resetsAt?: string;
+  resetsInSeconds?: number;
   stale?: boolean;
   // Agent Tank history series key (`session`, `weeklyAll`, `fiveHour`,
   // `model:<quota>`), so the row can look up its own usage line.
@@ -137,6 +138,8 @@ export interface UsageMetric {
   // Quota cycle (`session`, `five_hour`, `weekly`, `daily`), which sets how
   // long one period of that line is.
   cycle?: string;
+  // A session series may have a default cycle for history but no reported duration.
+  cycleUnreported?: boolean;
 }
 
 // Antigravity reports its cycles under CLI names; history uses window types.
@@ -210,12 +213,14 @@ function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
       const percent = window.used_percent ?? (window.remaining_percent === null ? null : 100 - window.remaining_percent);
       if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) continue;
       const label = window.label || window.type;
-      const resetTime = formatDateTime(window.resets_at);
       metrics.push({
         label, ...windowPresentation(provider, window, label),
         percent, cycle: window.type, historyKey: agentTankWindowKey(provider, window),
         ...(agent.accountState === 'stale' || agent.accountState === 'error' ? { stale: true } : {}),
-        ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${stripRemainingSuffix(label)} · Resets at ${resetTime}` } : {}),
+        resetsAt: window.resets_at ?? undefined,
+        resetsInSeconds: window.resets_in_seconds ?? window.displayResetInSeconds,
+        cycleUnreported: window.type === 'session' && window.model !== null
+          && !(window.modelSessionCycleReported ?? !window.metricKey?.startsWith('model:')),
       });
     }
   }
@@ -233,6 +238,10 @@ export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
   return legacyMetrics(agent);
 }
 
+function resetFields(row: { resetsAt?: string; resetsIn?: string; resetsInSeconds?: number }) {
+  return { resetsAt: row.resetsAt, resetsIn: row.resetsIn, resetsInSeconds: row.resetsInSeconds };
+}
+
 function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
   const metrics: UsageMetric[] = [];
   if (!agent.usage) return metrics;
@@ -242,7 +251,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Session',
       percent: agent.usage.session.percent,
-      resetsIn: agent.usage.session.resetsIn,
+      ...resetFields(agent.usage.session),
       historyKey: 'session',
       cycle: 'session'
     });
@@ -251,7 +260,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Weekly',
       percent: agent.usage.weeklyAll.percent,
-      resetsIn: agent.usage.weeklyAll.resetsIn,
+      ...resetFields(agent.usage.weeklyAll),
       historyKey: 'weeklyAll',
       cycle: 'weekly'
     });
@@ -260,7 +269,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Sonnet',
       percent: agent.usage.weeklySonnet.percent,
-      resetsIn: agent.usage.weeklySonnet.resetsIn,
+      ...resetFields(agent.usage.weeklySonnet),
       historyKey: 'weeklySonnet',
       cycle: 'weekly'
     });
@@ -269,7 +278,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Fable',
       percent: agent.usage.weeklyFable.percent,
-      resetsIn: agent.usage.weeklyFable.resetsIn,
+      ...resetFields(agent.usage.weeklyFable),
       historyKey: 'weeklyFable',
       cycle: 'weekly'
     });
@@ -280,7 +289,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     for (const model of agent.usage.models) {
       const history = {
         historyKey: `model:${model.model}`,
-        cycle: (model.cycle && ANTIGRAVITY_CYCLES[model.cycle]) ?? 'session',
+        cycle: model.cycle ? (ANTIGRAVITY_CYCLES[model.cycle] ?? model.cycle) : undefined,
       };
       if (isAntigravity) {
         // Quota windows already carry product labels, not model IDs. Preserve
@@ -293,7 +302,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
             group: quotaWindow.group,
             title: quotaName,
             percent: model.percentUsed,
-            resetsIn: model.resetsIn,
+            ...resetFields(model),
             ...history
           });
           continue;
@@ -307,14 +316,14 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
           displayLabel: display,
           title: fullName,
           percent: model.percentUsed,
-          resetsIn: model.resetsIn,
+          ...resetFields(model),
           ...history
         });
       } else {
         metrics.push({
           label: stripRemainingSuffix(getModelDisplayName(model.model, { compactGemini: true })),
           percent: model.percentUsed,
-          resetsIn: model.resetsIn,
+          ...resetFields(model),
           ...history
         });
       }
@@ -326,7 +335,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Session',
       percent: agent.usage.fiveHour.percentUsed,
-      resetsIn: agent.usage.fiveHour.resetsIn,
+      ...resetFields(agent.usage.fiveHour),
       historyKey: 'fiveHour',
       cycle: 'five_hour'
     });
@@ -337,7 +346,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Weekly',
       percent: weeklyData.percentUsed ?? weeklyData.percent ?? 0,
-      resetsIn: weeklyData.resetsIn,
+      ...resetFields(weeklyData),
       historyKey: 'weekly',
       cycle: 'weekly'
     });
@@ -348,7 +357,7 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
     metrics.push({
       label: 'Monthly',
       percent: agent.usage.monthly.percentUsed,
-      resetsIn: agent.usage.monthly.resetsIn,
+      ...resetFields(agent.usage.monthly),
       historyKey: 'monthly',
       cycle: 'monthly'
     });
@@ -361,15 +370,4 @@ function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
 export function getPrimaryMetric(agent: AgentUsageData): UsageMetric | null {
   const metrics = getAllMetrics(agent);
   return metrics.length > 0 ? metrics[0] : null;
-}
-
-// Rows with an explicit tooltip (Antigravity, whose visible label is shortened)
-// must still report their reset countdown — the same "Resets in ..." suffix every
-// other provider's rows get — so the two are composed rather than one replacing
-// the other. Agent Tank omits the countdown for quotas it has no window for.
-export function getMetricTooltip(metric: UsageMetric): string {
-  const resets = metric.resetsIn ? `Resets in ${metric.resetsIn}` : null;
-  if (metric.title) return resets ? `${metric.title} · ${resets}` : metric.title;
-  const label = stripRemainingSuffix(metric.label);
-  return metric.displayLabel && resets ? `${label} · ${resets}` : resets ?? label;
 }

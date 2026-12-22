@@ -62,7 +62,7 @@ export function useTaskRunLogs({ taskId, taskInfo, history, runNumber, logsPath,
         <details className="rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700">
           <summary className="cursor-pointer font-medium">Diagnostics · MCP access</summary>
           <p className="mt-2 text-xs">Claude.ai account connectors: <strong>Blocked by launch policy</strong></p>
-          <p className="mt-1 text-xs text-slate-500">{connectorBlocks} confirmed {connectorBlocks === 1 ? 'Claude launch' : 'Claude launches'}. This does not inspect the account or block MCP servers configured separately by ProPR.</p>
+          <p className="mt-1 text-xs text-slate-500">{connectorBlocks} confirmed {connectorBlocks === 1 ? 'Claude launch' : 'Claude launches'}. This confirms ProPR supplied the block, not which connectors Claude exposed. It does not affect MCP servers configured separately by ProPR.</p>
         </details>
       )}
       <RunProgressDiagnostics events={progress} taskInfo={taskInfo} />

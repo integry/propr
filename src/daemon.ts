@@ -1,3 +1,4 @@
+import { assertCompatibleQueueLayout } from '@propr/core';
 import { readDotWorkerConfig } from '@propr/core';
 import 'dotenv/config';
 import { enablePullRequestStatusMaintenance } from './jobs/pullRequestStatusSignal.js';
@@ -157,6 +158,7 @@ export interface DaemonStartOptions {
 }
 
 async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDaemon> {
+    await assertCompatibleQueueLayout(redisClient);
     // No config, queue, or event intake may start against a partially migrated schema.
     await runMigrations();
 
@@ -322,7 +324,8 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     // webhook endpoint); only the event source differs.
     const initSharedWebhookHandler = async (): Promise<void> => {
         await initializeWebhookHandler({
-            issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
+            issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient,
+                issue.connectLabelReceipt ? () => readAgentIntakeSkipBlocker(redisClient) : undefined),
             commentProcessor: processCommentEventWrapper,
             readIntakeBlocker: () => readAgentIntakeSkipBlocker(redisClient),
             commentDeletedHandler: handleCommentDeletedWrapper,
@@ -421,7 +424,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         routingUrl: process.env.PROPR_ROUTING_URL,
     });
     if (EVENT_INTAKE_MODE !== 'polling') {
-        producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
+        producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS, includeDirect: EVENT_INTAKE_MODE === 'direct_webhook' }));
     }
     producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
 

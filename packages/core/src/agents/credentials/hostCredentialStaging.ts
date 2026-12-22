@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -306,8 +306,8 @@ export function stageAgentRunCredentials(
     const bundle = broker.materialize(requests, { definedEnv: definedVariables(spec, { ...process.env, ...options.launchEnvironment }) });
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     sweepStaleStaging(root);
-    const safeName = spec.name.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(-80);
-    const stagingDir = path.join(root, `${safeName}-${randomBytes(6).toString('hex')}`);
+    // The operator controls the root; run names are diagnostic labels, not filesystem identifiers.
+    const stagingDir = path.join(root, `run-${randomUUID()}`);
     fs.mkdirSync(stagingDir, { mode: 0o711 });
     let releaseLease: () => void = () => {};
     try {

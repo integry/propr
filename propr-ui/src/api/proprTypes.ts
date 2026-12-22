@@ -245,6 +245,8 @@ export interface SystemSettings {
   auto_followup_score_threshold?: number;
   deprecated_settings?: Record<string, string>;
   usage_tips_enabled?: boolean;
+  plugin_outbound_endpoint_limit?: number;
+  plugin_chat_destination_limit?: number;
   clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts?: boolean;
   /** Only users assigned to a task may start follow-up work on it. */

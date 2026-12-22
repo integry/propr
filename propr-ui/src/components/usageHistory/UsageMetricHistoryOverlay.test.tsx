@@ -1,12 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { notifyAgentUsageAccountChanged } from '../../api/agentUsageEvents';
 import { getAgentTankHistory, getAgentTankUsage, refreshAgentTank } from '../../api/revertApi';
 import type { AgentTankHistoryResponse, AgentTankUsageResponse } from '../../api/revertApi';
 import AgentTankSidebar from '../AgentTankSidebar';
 import { DemoModeContext } from '../../contexts/DemoModeContext';
 import { HOVER_OPEN_DELAY_MS, UsageMetricHistoryTrigger } from './UsageMetricHistoryOverlay';
 import { resetUsageMetricHistoryCache } from './useUsageMetricHistory';
-import { currentPeriodStart, parseResetCountdown } from './usageHistoryModel';
 
 vi.mock('../../api/revertApi', () => ({
   getAgentTankUsage: vi.fn(),
@@ -131,6 +131,87 @@ describe('sidebar usage history overlay', () => {
     expect(await screen.findByTestId('usage-metric-history-chart')).toBeInTheDocument();
   });
 
+  it('advances the shared reset clock without refetching usage or moving the quota fill', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      const now = Date.parse('2026-12-20T20:01:00Z');
+      vi.setSystemTime(now);
+      mockUsage.mockResolvedValue({
+        enabled: true, measuredAt: { team: new Date(now - 60_000).toISOString() },
+        agents: { team: { name: 'team', accountProvider: 'codex', usage: null, windows: [{
+          label: '5h limit', type: 'five_hour', model: null, used_percent: 9, remaining_percent: null,
+          resets_at: null, resets_in_seconds: 180,
+        }] } },
+      });
+      render(<AgentTankSidebar />);
+      const label = await screen.findByText('5h');
+      expect(label).not.toHaveAttribute('title');
+      const marker = screen.getByTestId('usage-window-marker');
+      const position = marker.style.left;
+      const reads = mockUsage.mock.calls.length;
+      fireEvent.keyDown(metricRow('5h'), { key: 'Enter' });
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveAccessibleName('Team · 5h limit usage history');
+      expect(dialog).toHaveTextContent('in 2m');
+      expect(dialog.querySelector('time')).toHaveAttribute('datetime', '2026-12-20T20:03:00.000Z');
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(dialog).toHaveTextContent('in 1m');
+      expect(marker.style.left).not.toBe(position);
+      expect(label.parentElement).toHaveTextContent('9%');
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(dialog).toHaveTextContent('Awaiting fresh reading');
+      expect(screen.queryByTestId('usage-window-marker')).toBeNull();
+      expect(mockUsage.mock.calls).toHaveLength(reads);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the previous percentage but suspends its reset marker after a failed usage re-read', async () => {
+    const resetAt = new Date(Date.now() + HOUR).toISOString();
+    const response: AgentTankUsageResponse = { enabled: true, agents: {
+      claude: { name: 'claude', usage: { session: { percent: 9, resetsAt: resetAt } } },
+    } };
+    mockUsage.mockResolvedValue(response);
+    render(<AgentTankSidebar />);
+    await screen.findByTestId('usage-window-marker');
+    fireEvent.click(metricRow('Session'));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Window elapsed');
+
+    mockUsage.mockRejectedValueOnce(new Error('Read failed'));
+    act(() => { usageListeners.forEach(listener => listener()); });
+    await waitFor(() => expect(dialog).toHaveTextContent('Awaiting fresh reading'));
+    expect(screen.queryByTestId('usage-window-marker')).toBeNull();
+    expect(dialog).toHaveTextContent('9%');
+    expect(dialog.querySelector('time')).toHaveAttribute('datetime', resetAt);
+
+    act(() => { usageListeners.forEach(listener => listener()); });
+    expect(await screen.findByTestId('usage-window-marker')).toBeInTheDocument();
+    expect(dialog).toHaveTextContent('Window elapsed');
+  });
+
+  it('shows known reset data without reading real history in demo mode', async () => {
+    const reset = new Date(Date.now() + HOUR).toISOString();
+    const metric = { label: 'Session', percent: 9, cycle: 'session', historyKey: 'session', resetsAt: reset };
+    render(<DemoModeContext.Provider value={{ isDemoMode: true, isLoading: false }}>
+      <UsageMetricHistoryTrigger agent="claude" metric={metric}><span>Session</span></UsageMetricHistoryTrigger>
+    </DemoModeContext.Provider>);
+    fireEvent.click(metricRow('Session'));
+    expect((await screen.findByRole('dialog')).querySelector('time')).toHaveAttribute('datetime', reset);
+    expect(mockHistory).not.toHaveBeenCalled();
+  });
+
+  it('retains the relative report without inventing a deadline when history is unavailable', async () => {
+    const metric = { label: 'Session', percent: 9, cycle: 'session', historyKey: 'session', resetsIn: '2h' };
+    render(<DemoModeContext.Provider value={{ isDemoMode: true, isLoading: false }}>
+      <UsageMetricHistoryTrigger agent="claude" metric={metric}><span>Session</span></UsageMetricHistoryTrigger>
+    </DemoModeContext.Provider>);
+    fireEvent.click(metricRow('Session'));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('2h at last reading · exact time unavailable');
+    expect(dialog.querySelector('time')).toBeNull();
+    expect(mockHistory).not.toHaveBeenCalled();
+  });
+
   it('does not open when the pointer passes over the row', async () => {
     render(<AgentTankSidebar />);
     await expandProvider(/^Claude/);
@@ -176,6 +257,26 @@ describe('sidebar usage history overlay', () => {
     await screen.findByRole('dialog');
     fireEvent.click(screen.getByRole('button', { name: 'Close usage history' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('does not reopen another account’s cached history', async () => {
+    const metric = { label: 'Session', percent: 9, historyKey: 'session', cycle: 'session' };
+    mockHistory.mockResolvedValueOnce(history('claude', 'session', [83, 84]));
+    let finish!: (value: AgentTankHistoryResponse) => void;
+    mockHistory.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<UsageMetricHistoryTrigger agent="claude" metric={metric}><span>Claude session</span></UsageMetricHistoryTrigger>);
+
+    const row = screen.getByText('Claude session').closest('[aria-haspopup="dialog"]') as HTMLElement;
+    fireEvent.click(row);
+    await screen.findByTestId('usage-metric-history-chart');
+    fireEvent.click(screen.getByRole('button', { name: 'Close usage history' }));
+
+    act(() => notifyAgentUsageAccountChanged());
+    fireEvent.click(row);
+    expect(screen.queryByTestId('usage-metric-history-chart')).not.toBeInTheDocument();
+    await waitFor(() => expect(mockHistory).toHaveBeenCalledTimes(2));
+    await act(async () => finish(history('claude', 'session', [11, 12])));
+    expect(await screen.findByTestId('usage-metric-history-chart')).toBeInTheDocument();
   });
 
   it('groups Gemini 4 Argon under its own pool and charts its weekly quota', async () => {
@@ -235,9 +336,9 @@ describe('sidebar usage history overlay', () => {
     expect(await screen.findByText(/not available/)).toBeInTheDocument();
 
     // The other, closed rows go inert at once rather than on their next render.
-    expect(screen.getByText('Weekly').closest('[aria-haspopup="dialog"]')).toBeNull();
+    expect(screen.getByText('Weekly').closest('[aria-haspopup="dialog"]')).toHaveAttribute('aria-description', 'Show usage details');
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(document.querySelector('[aria-haspopup="dialog"]')).toBeNull();
+    expect(document.querySelector('[aria-description="Show usage history"]')).toBeNull();
   });
 
   it('offers history again once Agent Tank is re-enabled', async () => {
@@ -297,26 +398,9 @@ describe('sidebar usage history overlay', () => {
     await expandProvider(/^Claude/);
 
     expect(screen.getByText('Session')).toBeInTheDocument();
-    expect(document.querySelector('[aria-haspopup="dialog"]')).toBeNull();
-    fireEvent.click(screen.getByText('Session'));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(document.querySelector('[aria-description="Show usage history"]')).toBeNull();
+    fireEvent.click(metricRow('Session'));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('2h 14m at last reading');
     expect(mockHistory).not.toHaveBeenCalled();
-  });
-});
-
-describe('usage history model', () => {
-  it('reads Agent Tank countdowns', () => {
-    expect(parseResetCountdown('2h 14m')).toBe(2 * 3600 + 14 * 60);
-    expect(parseResetCountdown('3d 4h')).toBe(3 * 86400 + 4 * 3600);
-    expect(parseResetCountdown('136h 1m')).toBe(136 * 3600 + 60);
-    expect(parseResetCountdown('soon')).toBeNull();
-  });
-
-  it('starts the current period one period before the next reset', () => {
-    const until = 100 * HOUR;
-    expect(currentPeriodStart({ until, periodMs: 5 * HOUR }, '2h')).toBe(until + 2 * HOUR - 5 * HOUR);
-    // No countdown, or one longer than a period, falls back to one period ago.
-    expect(currentPeriodStart({ until, periodMs: 5 * HOUR })).toBe(until - 5 * HOUR);
-    expect(currentPeriodStart({ until, periodMs: 5 * HOUR }, '9h')).toBe(until - 5 * HOUR);
   });
 });

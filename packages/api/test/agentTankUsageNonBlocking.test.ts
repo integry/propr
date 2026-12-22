@@ -82,12 +82,13 @@ await mock.module('@propr/core', {
   namedExports: {
     loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: '' }),
     // What `getAllStatuses` does in bundled mode without `refresh`.
-    getAgentTankStatuses: async () => runner.readBundledStatusesWithoutWaiting(),
-    readBundledStatusesWithoutWaiting: runner.readBundledStatusesWithoutWaiting,
-    refreshBundledStatuses: async (options?: { force?: boolean; operator?: boolean }) => {
+    getAgentTankStatuses: async (options?: { refresh?: boolean; cacheOnly?: boolean }) => {
+      if (options?.cacheOnly) return runner.getCachedBundledStatuses({ maxAgeMs: Number.MAX_SAFE_INTEGER });
+      if (!options?.refresh) return runner.readBundledStatusesWithoutWaiting();
       refreshCalls += 1;
-      return runner.refreshBundledStatuses(options);
+      return runner.refreshBundledStatuses({ force: true, operator: true });
     },
+    readBundledStatusesWithoutWaiting: runner.readBundledStatusesWithoutWaiting,
     getBundledUsageView: runner.getBundledUsageView,
     getBundledAgentTankProbeIssue: runner.getBundledAgentTankProbeIssue,
     bundledAgentTankAvailability: async () => ({ usable: true, agents: 1, transports: ['docker'] }),
@@ -215,7 +216,7 @@ test('a manual refresh still waits for the probe', async () => {
     dockerGate = undefined;
     const res = responseSpy();
     await routes.postAgentTankRefresh({} as never, res as never);
-    assert.deepEqual(res.body, { success: true });
+    assert.deepEqual(res.body, { success: false, error: 'no_new_usage' }, 'the legacy response omits measurement timestamps');
   } finally {
     dockerGate = undefined;
     runner.clearBundledAgentTankCache();

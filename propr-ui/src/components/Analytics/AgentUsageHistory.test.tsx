@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beginAgentUsageRead, observeAgentUsageScope } from '../../api/agentUsageEvents';
 import { getAgentTankHistory, type AgentTankHistoryResponse } from '../../api/revertApi';
 import AgentUsageHistory from './AgentUsageHistory';
 import { USAGE_SERIES_COLORS, usageSeriesStyle } from '../usageHistory/usageHistoryModel';
@@ -262,6 +263,33 @@ describe('AgentUsageHistory', () => {
     next.agents[1].series[0] = series('session', 'Current session', [10, 30, 17, 44]);
     answer(next);
     expect(await within(filters).findByRole('button', { name: /Claude · Session 44%/ })).toBeInTheDocument();
+  });
+
+  it('clears an open chart and rejects a delayed old read when the server detects a CLI login change', async () => {
+    act(() => observeAgentUsageScope(beginAgentUsageRead(), 'fixture-A'));
+    renderPane();
+    expect(await screen.findByRole('button', { name: /Claude · Session 17%/ })).toBeInTheDocument();
+
+    let oldSignal: AbortSignal | undefined;
+    let stale!: (value: AgentTankHistoryResponse) => void;
+    let fresh!: (value: AgentTankHistoryResponse) => void;
+    mockHistory.mockImplementationOnce(query => {
+      oldSignal = query.signal;
+      return new Promise(resolve => { stale = resolve; });
+    }).mockReturnValueOnce(new Promise(resolve => { fresh = resolve; }));
+    publishUsage();
+    await waitFor(() => expect(mockHistory).toHaveBeenCalledTimes(2));
+
+    act(() => observeAgentUsageScope(beginAgentUsageRead(), 'fixture-B'));
+    expect(screen.queryByRole('button', { name: /Claude · Session 17%/ })).not.toBeInTheDocument();
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => stale(response()));
+    expect(screen.queryByRole('button', { name: /Claude · Session 17%/ })).not.toBeInTheDocument();
+
+    const next = response();
+    next.agents[1].series[0] = series('session', 'Current session', [2, 8]);
+    await act(async () => fresh(next));
+    expect(await screen.findByRole('button', { name: /Claude · Session 8%/ })).toBeInTheDocument();
   });
 
   it('keeps the last good history when a refresh fails', async () => {

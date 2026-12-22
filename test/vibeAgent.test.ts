@@ -504,7 +504,7 @@ describe('VibeAgent Docker args', () => {
             assert.ok(args.includes('PROPR_AGENT_TYPE=vibe'));
             // Vibe 3.2 defaults to OIDC sign-in; ProPR keeps the stored API-key flow.
             assert.ok(args.includes('VIBE_CLI_OIDC_ENABLED=0'));
-            // Vibe 3.2.4's built-in web_search stays off by default.
+            // Vibe 3.2.7's built-in web_search stays off by default.
             assert.ok(args.includes('VIBE_DISABLED_TOOLS=["web_search"]'));
 
             const imageIndex = args.indexOf('propr/agent:bundle-test');
@@ -808,7 +808,7 @@ test('GLM selection supplies a Mistral preset for execution and read-only analys
 
 // Optional contract check against the actual pinned PyPI package (no API calls).
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeAgent.test.ts
-// Install mistral-vibe==3.2.4 in that venv first.
+// Install mistral-vibe==3.2.7 in that venv first.
 test('installed Vibe resolves Docker model overrides and preserves user models', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {
@@ -835,7 +835,7 @@ import asyncio, json
 from importlib.metadata import version
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.config.default_orchestrator import build_default_orchestrator
-assert version("mistral-vibe") == "3.2.4"
+assert version("mistral-vibe") == "3.2.7"
 init_harness_files_manager("user")
 async def main():
     config = (await build_default_orchestrator()).config

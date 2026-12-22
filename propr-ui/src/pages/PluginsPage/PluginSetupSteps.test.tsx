@@ -1,3 +1,6 @@
+import { SLACK_SETUP } from '@propr/shared';
+import { pluginBadge } from './pluginUi';
+import { pluginStepStatuses } from './pluginSteps';
 import { act, fireEvent, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlugin, getPluginWebhooks, setPluginConnection, setPluginEnabled, uninstallPlugin, type PluginView } from '../../api/pluginsApi';
@@ -267,4 +270,24 @@ describe('Plugin setup steps', () => {
     expect(toggle('Connect')).toHaveAttribute('aria-expanded', 'true');
     expect(await within(step('Connect')).findByRole('region', { name: 'Webhook URLs' })).toBeInTheDocument();
   });
+});
+
+it('does not advertise a broken Slack install as Set up and leaves it possible to disable', async () => {
+  const view = exampleAt('enabled');
+  const slack: PluginView = { ...view, id: 'slack', manifest: { ...view.manifest!, id: 'slack', name: 'Slack' },
+    enableBlockers: [SLACK_SETUP.token, SLACK_SETUP.channel] };
+  expect(pluginBadge(slack)).toBe('degraded');
+  await open(slack, /Slack/);
+  expect(screen.getByTestId('plugin-next-step')).not.toHaveTextContent('Set up.');
+  expect(screen.getByTestId('plugin-next-step')).toHaveTextContent(SLACK_SETUP.token);
+  fireEvent.click(toggle('Enable'));
+  expect(screen.getByText('Slack setup needs attention:')).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: /Turn the plugin on/ })).toBeEnabled();
+});
+
+it('describes a configured Slack mentions-only install without implying outbound notifications', () => {
+  const view = exampleAt('enabled');
+  const slack: PluginView = { ...view, id: 'slack', installation: { ...view.installation!, settings: { ...view.installation!.settings, events: [] } } };
+  const use = pluginStepStatuses(slack, { runners: [], error: '' }).find(step => step.key === 'use');
+  expect(use?.summary).toBe('Receives Slack mentions. ProPR event notifications are off.');
 });

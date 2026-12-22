@@ -77,7 +77,7 @@ describe('AgentTankSidebar Claude metrics', () => {
 
     const fable = screen.getByText('Fable');
     expect(fable).toBeInTheDocument();
-    expect(fable).toHaveAttribute('title', 'Resets in 3d 4h');
+    expect(fable).not.toHaveAttribute('title');
     // Fable follows Sonnet, directly after Claude's other weekly model quotas.
     const claudeMetrics = screen.getAllByText(/^(Session|Weekly|Sonnet|Fable)$/).map(node => node.textContent);
     expect(claudeMetrics.slice(0, 4)).toEqual(['Session', 'Weekly', 'Sonnet', 'Fable']);
@@ -95,7 +95,7 @@ describe('AgentTankSidebar Claude metrics', () => {
     await renderSidebar();
 
     expect(screen.getAllByText('Weekly')).toHaveLength(1);
-    expect(screen.getByText('Fable')).toHaveAttribute('title', fable.label);
+    expect(screen.getByText('Fable')).not.toHaveAttribute('title');
     expect(screen.getByRole('button', { name: 'Current week (Fable) 58% used' })).toHaveTextContent('Fable58%');
     expect(getAllMetrics(agent)[1]).toMatchObject({
       label: fable.label, cycle: 'weekly', historyKey: 'weeklyFable', percent: 58, group: undefined,
@@ -140,9 +140,9 @@ describe('AgentTankSidebar OpenCode Go rows', () => {
     const session = screen.getByText('Session');
     const weekly = screen.getByText('Weekly');
     const monthly = screen.getByText('Monthly');
-    expect(session).toHaveAttribute('title', 'Resets in 4h 12m');
-    expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
-    expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
+    expect(session).not.toHaveAttribute('title');
+    expect(weekly).not.toHaveAttribute('title');
+    expect(monthly).not.toHaveAttribute('title');
     expect(session.parentElement).toHaveTextContent('3%');
     expect(weekly.parentElement).toHaveTextContent('11%');
     expect(monthly.parentElement).toHaveTextContent('55%');

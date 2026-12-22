@@ -148,7 +148,7 @@ export type { MergeOutcome, MergeResult, MergeBaseIntoBranchOptions } from './gi
 export {
     issueQueue,
     indexingQueue,
-    getIssueQueue,
+    getIssueQueue, getIssueQueueRedis,
     getIndexingQueue,
     GITHUB_ISSUE_QUEUE_NAME,
     INDEXING_QUEUE_NAME,
@@ -563,7 +563,7 @@ export type {
 
 export {
     getRepos,
-    isMonitoredRepository, monitoredRepositoryFilter, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
+    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,
@@ -584,13 +584,14 @@ export {
     loadAllConfigs,
     reloadConfigs
 } from './daemon/configLoader.js';
-export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
+export { processDetectedIssue, fetchIssuesForRepo, fetchDeferredDirectIssue } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
 export { DotCheckoutStore, type DotCheckoutPin } from './agents/dot/DotCheckoutStore.js';
 export { DotCheckoutTreePolicyError, makeDotCheckoutTar } from './agents/dot/dotCheckoutArchive.js';
 export { DOT_CHECKOUT_TEXT_LIMITS, listDotCheckoutTextFiles, readDotCheckoutTextFile } from './agents/dot/dotCheckoutText.js';
+export { DOT_IMPLEMENTATION_START_ACK_MS } from './agents/dot/dotLeaseTiming.js';
 export { DotAgentQueue, type DotAgentWork, type DotAgentWorkState, type DotAgentProgress, type DotAgentResult } from './agents/dot/DotAgentQueue.js';
 export { readDotWorkerConfig, type DotWorkerConfig } from './agents/dot/dotWorkerConfig.js';
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
@@ -919,7 +920,7 @@ export { PluginWebhookRunner, type PluginWebhookRunnerOptions } from './plugins/
 export { PluginWebhookReceiver, type PluginWebhookReceiverOptions, type PluginWebhookReply } from './plugins/pluginWebhookReceiver.js';
 export { PLUGIN_WEBHOOK_ROUTE, pluginWebhookEndpoints, regeneratePluginWebhookKey, type PluginWebhookEndpoints } from './plugins/pluginWebhooks.js';
 export {
-    applicablePluginCommands, authorizeCommentPluginCommand, authorizePluginCommandWrite, candidatePluginCommandName, listPluginCommandHelp, matchPluginCommand, pluginCommandConflicts, pluginCommandExtensions, resolveCommentPluginCommand, resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer,
+    githubWritePermission, applicablePluginCommands, authorizeCommentPluginCommand, authorizePluginCommandWrite, candidatePluginCommandName, listPluginCommandHelp, matchPluginCommand, pluginCommandConflicts, pluginCommandExtensions, resolveCommentPluginCommand, resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer,
     pluginCommandWriteServers, sharedCommandChoiceMessage,
     type PluginCommandDelivery, type PluginCommandHelp, type PluginCommandRun, type PluginCommandResolution, type PluginCommandRequest, type PluginCommandResolver,
     type PluginCommandWriteGrant, type RepositoryWritePermission, type MatchedPluginCommand, type PendingPluginCommandWrite, type PluginCommandWriteAuthorizer,
@@ -990,9 +991,10 @@ export { RepositoryRepairRequiredError } from './git/objectRecovery.js';
 
 export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
-    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
+    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker, isCodingAgentCapabilityBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
-    type AgentIntakeBlocker, type AgentIntakeReadiness,
+    readDueDeferredIssueLabels, settleDeferredIssueLabel,
+    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip, type DeferredIssueLabelSource,
 } from './intake/agentIntakeReadiness.js';
 
 export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
@@ -1009,3 +1011,11 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export { captureDotMergeSnapshot, bindDotMergeCarrier, type DotMergeSnapshot } from './agents/dot/dotMergeSnapshot.js';
+
+export { noteUsageCredentialChange, usageAccountConfigurationChanged } from './services/accountUsageCredentialIdentity.js';
+export { changedUsageResults, withheldUsageRow } from './services/accountUsageReadGuard.js';
+export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';
+
+export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
+
+export { assertCompatibleQueueLayout, checkApiQueueLayouts, checkRuntimeQueueLayout } from './queue/queueCompatibility.js';

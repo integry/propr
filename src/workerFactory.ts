@@ -20,6 +20,7 @@ export type MainJobPreflight = (job: Job<MainJobData>, beforeWithdrawal?: Before
 export interface MainJobProcessors {
     processDurableIssueDispatch?: (job: Job<IssueDispatchEnvelope>, beforeProcess?: MainJobPreflight) => Promise<JobResult>;
     processGitHubIssueJob: (job: Job<IssueJobData>) => Promise<JobResult>;
+    processPullRequestPreviewJob?: (job: Job<CommentJobData>) => Promise<JobResult>;
     processPullRequestCommentJob: (job: Job<CommentJobData>) => Promise<JobResult>;
     processTaskImportJob: (job: Job<TaskImportJobData>) => Promise<JobResult>;
     processSystemTaskJob: (job: Job<SystemTaskJobData>) => Promise<JobResult>;
@@ -46,6 +47,9 @@ export function createMainJobProcessor(processors: MainJobProcessors, beforeProc
         switch (job.name) {
             case 'processGitHubIssue':
                 return processors.processGitHubIssueJob(job as Job<IssueJobData>);
+            case 'processPullRequestPreview':
+                if (!processors.processPullRequestPreviewJob) throw new Error('Standalone preview capture unavailable');
+                return processors.processPullRequestPreviewJob(job as Job<CommentJobData>);
             case 'processPullRequestComment':
                 return processors.processPullRequestCommentJob(job as Job<CommentJobData>);
             case 'processTaskImport':

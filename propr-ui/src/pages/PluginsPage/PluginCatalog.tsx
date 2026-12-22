@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PLUGIN_CATEGORIES } from '@propr/shared';
 import type { PluginView } from '../../api/pluginsApi';
-import { PluginBrandAttributions, PluginCategory, NotionIntegrationBadge, PluginMark, PluginProviderName, PluginStateBadge } from './PluginBits';
+import { PluginBrandAttributions, PluginCategory, PluginMark, PluginProviderName, PluginStateBadge } from './PluginBits';
 import { pluginPresentation } from './pluginPresentation';
 import { CATEGORY_LABELS, inputClass, pluginPath } from './pluginUi';
 
@@ -25,7 +25,6 @@ function PluginCard({ view }: { view: PluginView }) {
         <span id={descriptionId} className="mt-3 block text-sm leading-5 text-slate-600">
           {manifest ? pluginPresentation(manifest).summary : 'No longer in this ProPR version. It can only be disabled or uninstalled.'}
         </span>
-        {view.id === 'notion' && <span className="mt-2 block"><NotionIntegrationBadge /></span>}
       </Link>
     </li>
   );
@@ -58,7 +57,7 @@ export function PluginCatalog({ plugins }: { plugins: PluginView[] }) {
       <ul aria-label="Plugins" className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,23rem),1fr))] gap-4">
         {shown.map(view => <PluginCard key={view.id} view={view} />)}
       </ul>
-      <PluginBrandAttributions ids={shown.map(view => view.id)} />
+      <PluginBrandAttributions ids={shown.map(view => view.id)} disclosure />
     </div>
   );
 }

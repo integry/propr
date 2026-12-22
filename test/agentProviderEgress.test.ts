@@ -87,7 +87,7 @@ test('every agent CLI marked supported is covered by a provider transport case',
     assert.deepEqual([...new Set(CASES.map(entry => entry.agent))].sort(), supported);
 });
 
-// Grok 2.0.21 maps a rejected GET /v1/api-key to the same local error as a
+// Grok 2.0.21 and 2.0.25 map a rejected GET /v1/api-key to the same local error as a
 // missing key or TLS failure. Never treat "Not signed in" alone as evidence.
 // Keep the synthetic key on the CLI. After verifying its own proxy record,
 // independently check the same endpoint's challenge in a fresh restricted

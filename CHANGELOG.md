@@ -79,8 +79,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as completed when the plan lands. Labels and comments on it start no
   task. (#4073)
 
+- **Gemini Helium (Antigravity)**: Google's successor to Gemini 4 Hydrogen,
+  released 2026-12-18, is in the Antigravity catalog as
+  `antigravity-gemini-helium` (label `llm-antigravity-helium`, alias `helium`,
+  512K context). It requires Antigravity CLI 1.6.1 or later and passes the
+  selected Low, Medium, High (default), or Extra High effort to `agy`. Token
+  costs are estimates based on Google's standard global API rates, not
+  Antigravity plan charges. Gemini 4 Hydrogen stays the ProPR default. (#4374)
+
 ### Changed
 
+- **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
+  `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
+  Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's
+  feed). Model labels, aliases and legacy models are unchanged. Antigravity
+  1.6 no longer puts line numbers in front of `read_file` output, so task logs
+  show file contents without them. The 1.6.1 account model list drops the
+  "4" from Gemini element model names ("Gemini Neon (High)"), so runs that
+  report either spelling are matched to Hydrogen, Neon, Carbon or Helium.
+  From Claude Code 2.1.348, `claude -p` stops instead of resuming a goal
+  session started on a Claude subscription if the agent has since been
+  switched to a Console API key. (#4373)
 - **Bundled agent versions (December 15 update).** Claude Code 2.1.345 (npm
   `stable`) and Antigravity CLI 1.5.31. Model labels, aliases and legacy
   models are unchanged. Antigravity 1.5.31 runs a non-default model family at

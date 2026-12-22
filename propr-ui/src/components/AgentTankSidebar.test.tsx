@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UsageUpdatePayload } from '@propr/shared';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
-import { formatDateTime } from '../utils/dateFormat';
 import AgentTankSidebar, { EXPANDED_AGENTS_STORAGE_KEY } from './AgentTankSidebar';
 import { getPrimaryMetric } from './agentTankMetrics';
 import { USAGE_SHOWN_STORAGE_KEY } from './agentTankUsageShown';
@@ -115,7 +114,7 @@ describe('AgentTankSidebar Claude metrics', () => {
     expect(stale.parentElement).toHaveAttribute('data-stale', 'true');
     fireEvent.click(fresh);
     expect(screen.getByText('Pro model')).toBeInTheDocument();
-    expect(screen.getByText('Weekly quota')).toHaveAttribute('title', `Weekly quota · Resets at ${formatDateTime(row.windows[0].resets_at)}`);
+    expect(screen.getByText('Weekly quota')).not.toHaveAttribute('title');
     expect(screen.getAllByText('Not measured').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Unavailable').length).toBeGreaterThan(0);
   });
@@ -127,7 +126,7 @@ describe('AgentTankSidebar Claude metrics', () => {
 
     const fable = screen.getByText('Fable');
     expect(fable).toBeInTheDocument();
-    expect(fable).toHaveAttribute('title', 'Resets in 3d 4h');
+    expect(fable).not.toHaveAttribute('title');
     // Fable follows Sonnet, directly after Claude's other weekly model quotas.
     const claudeMetrics = screen.getAllByText(/^(Session|Weekly|Sonnet|Fable)$/).map(node => node.textContent);
     expect(claudeMetrics.slice(0, 4)).toEqual(['Session', 'Weekly', 'Sonnet', 'Fable']);

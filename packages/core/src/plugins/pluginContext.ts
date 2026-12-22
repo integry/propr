@@ -1,9 +1,9 @@
 import type { PluginCredentialBinding } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  PLUGIN_LOG_LIMITS, PluginSdkError, defaultPluginSettings, pluginOutboundHosts, validatePluginSettings,
+  CHAT_WEBHOOK_RUNTIME_KEY, type ChatWebhookRuntime, legacyWebhookEndpoint, OUTBOUND_WEBHOOK_LEGACY_SLOTS, OUTBOUND_WEBHOOK_RUNTIME_KEY, outboundWebhookConnection, pluginHttpsUrlHost, type WebhookEndpointRuntime, PLUGIN_LOG_LIMITS, PluginSdkError, defaultPluginSettings, pluginOutboundHosts, validatePluginSettings,
   type PluginContext, type PluginHttpFetch, type PluginInstallationRecord, type PluginJsonValue, type PluginLogLevel, type PluginLogLine,
-  type PluginAuditAction, type PluginLogger, type PluginManifest, type PluginPermission, type PluginSecretUrl,
+  type PluginAuditAction, type PluginLogger, type PluginManifest, type PluginPermission, type PluginSecretUrl, type RepositoryEvent,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
@@ -11,6 +11,8 @@ import { redactExtensionOutput } from '../extensions/extensionOutput.js';
 import { basicCredentials, createPluginHttp, scrubCredentialValues, secretUrlCredentials, type PluginHttpTransport } from './pluginHttp.js';
 import { githubPluginProprBackend } from './pluginProprBackend.js';
 import { pluginActor, scopedProprClient, type PluginProprBackend, type PluginProprCallOutcome, type PluginProprCallRecord, type PluginProprCallScope } from './pluginProprClient.js';
+import { chatWebhookPolicy, currentChatWebhookRoute } from './chatWebhookDestinations.js';
+import { authorizeOutboundWebhookEvent } from './pluginWebhookDestinations.js';
 import { pluginStateStore, requireInstallation, type PluginInstallationAuthority, type PluginStateWriteGuard } from './pluginStateStore.js';
 
 /** An installed plugin as a handler runs it: the current manifest and the installation record. */
@@ -18,6 +20,13 @@ export interface PluginInstallationTarget { pluginId: string; manifest: PluginMa
 
 export interface PluginContextDeps {
   database: Knex;
+  /** Trusted, non-secret destination projection for a built-in Outbound Webhooks event. */
+  outboundEndpoints?: readonly WebhookEndpointRuntime[];
+  /** The actual queued event for an official outbound delivery, not handler-supplied metadata. */
+  outboundWebhookEvent?: RepositoryEvent;
+  /** Stable IDs, cutoffs and repository of the official chat event; never provider URLs. */
+  chatDestinations?: readonly ChatWebhookRuntime[];
+  chatRepository?: string;
   /** Trusted delivery scope, if this invocation may be retried. */
   deliveryScope?: string;
   environment?: NodeJS.ProcessEnv;
@@ -182,6 +191,26 @@ async function defaultConnectionSecret({ database, environment, allowDisabled, o
   });
 }
 
+function handlerConnection(manifest: PluginManifest, name: string, signedEndpoint: boolean, chatPolicy?: PluginSecretUrl) {
+  if (signedEndpoint) return { type: 'signing_secret' as const };
+  if (chatPolicy) return { type: 'token' as const, secretUrl: chatPolicy, authorization: undefined };
+  return manifest.connections.find(connection => connection.name === name);
+}
+
+function chatRouteAuthorization(deps: PluginContextDeps, target: PluginInstallationTarget, settings: PluginContext['settings'], authorize: () => Promise<void>) {
+  return (chat?: ChatWebhookRuntime) => chat ? async () => {
+    await authorize();
+    if (!deps.chatRepository || !await currentChatWebhookRoute(deps.database, {
+      manifest: target.manifest, installedAt: target.record.installedAt, id: chat.id, repository: deps.chatRepository, settings,
+    })) {
+      throw new PluginSdkError('not_found', 'The selected webhook route or delivery settings changed');
+    }
+  } : undefined;
+}
+
+type AuthorizeRequest = () => Promise<void>;
+const deliveryAuthorization = (specific?: AuthorizeRequest, fallback?: AuthorizeRequest) => specific ?? fallback;
+
 /**
  * Build `ctx` for one handler invocation. Nothing in it holds a secret: a
  * connection's credential is read only when `ctx.http(connection)` sends a
@@ -237,16 +266,34 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   /** Refuses once this run's installation was uninstalled (or replaced by a reinstall), disabled or restricted, or the run ended. */
   const allowDisabled = deps.allowDisabled === true;
   const authorize = installationAuthorizer(deps.database, pluginId, manifest, installation, allowDisabled);
-  const settings = Object.freeze(structuredClone(handlerSettings(manifest, record)));
+  const outboundEndpoints = deps.outboundEndpoints ?? [];
+  const chatSecretPolicy = chatWebhookPolicy(manifest);
+  const chatDestinations = chatSecretPolicy ? deps.chatDestinations ?? [] : [];
+  const settings = Object.freeze(structuredClone({
+    ...handlerSettings(manifest, record),
+    ...(chatDestinations.length && { [CHAT_WEBHOOK_RUNTIME_KEY]: Object.fromEntries(chatDestinations.map(chat => [chat.id, String(chat.startSeq)])) }),
+    ...(outboundEndpoints.length && { [OUTBOUND_WEBHOOK_RUNTIME_KEY]: Object.fromEntries(outboundEndpoints.map(endpoint => [endpoint.id, JSON.stringify(endpoint)])) }),
+  }));
   // The manifest's hosts and those of the URL settings it names, as this run's settings have them.
   const outboundHosts = pluginOutboundHosts(manifest, settings);
+  const legacyEndpoints = deps.outboundWebhookEvent ? OUTBOUND_WEBHOOK_LEGACY_SLOTS.map(slot => legacyWebhookEndpoint(settings, slot)) : [];
+  const authorizeChat = chatRouteAuthorization(deps, target, settings, authorize.request);
   const http = (connection?: string): PluginHttpFetch => {
     let credential: (() => Promise<string>) | undefined;
     let credentialUse: 'bearer' | 'raw' | 'basic' | 'signature' | 'url' = 'bearer';
     let secretUrl: PluginSecretUrl | undefined;
     let binding: PluginCredentialBinding | undefined;
+    const destination = outboundEndpoints.find(endpoint => outboundWebhookConnection(endpoint.id) === connection);
+    const chat = chatDestinations.find(candidate => candidate.id === connection);
+    const authorizeNamedChat = authorizeChat(chat);
+    const outboundTarget = destination ?? legacyEndpoints.find(endpoint => outboundWebhookConnection(endpoint.id) === connection);
+    const outboundEvent = deps.outboundWebhookEvent;
+    const authorizeOutbound = outboundTarget && outboundEvent ? () => authorizeOutboundWebhookEvent(deps.database, {
+      pluginId, installation, endpoint: outboundTarget, event: outboundEvent,
+      legacySettings: current => handlerSettings(manifest, { ...record, settings: current }),
+    }) : undefined;
     if (connection !== undefined) {
-      const declared = manifest.connections.find(c => c.name === connection);
+      const declared = handlerConnection(manifest, connection, Boolean(destination), chat ? chatSecretPolicy : undefined);
       if (!declared) throw new PluginSdkError('connection_unavailable', `The plugin declares no connection ${String(connection).slice(0, 48)}`);
       if (declared.type === 'oauth') throw new PluginSdkError('connection_unavailable', `Connection ${connection} is oauth; ctx.http uses token and signing_secret connections only`);
       if (declared.type === 'signing_secret') credentialUse = 'signature';
@@ -263,13 +310,21 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
         return secret;
       };
     }
+    const authorizeManaged = deliveryAuthorization(authorizeOutbound, authorizeNamedChat);
     const fetch = createPluginHttp({
-      outboundHosts, credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
-      authorize: credential ? authorize.request : undefined,
-      onDecision: ({ host, allowed, reason }) => write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) }),
+      outboundHosts: destination ? [pluginHttpsUrlHost(destination.url) ?? ''] : outboundHosts,
+      credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
+      authorize: deliveryAuthorization(authorizeManaged, credential ? authorize.request : undefined),
+      recheckAuthorizationOnPreparationFailure: Boolean(authorizeManaged),
+      onDecision: ({ host, allowed, reason }) => {
+        if (authorizeOutbound && reason === 'not_found') { write('debug', `Skipped webhook endpoint at ${host} because it no longer selects the event`); return; }
+        if (authorizeNamedChat && reason === 'not_found') { write('debug', 'Skipped a chat webhook because its route or delivery settings changed'); return; }
+        write(allowed ? 'debug' : 'warn', allowed ? `ctx.http request to ${host}` : `ctx.http request to ${host} refused: ${reason}`, { host, ...(connection ? { connection } : {}) });
+      },
     });
-    if (!deps.observeCredential) return fetch;
+    if (!deps.observeCredential && !outboundTarget) return fetch;
     return async (url, init) => {
+      if (outboundTarget && url !== outboundTarget.url) throw new PluginSdkError('host_not_allowed', 'This connection belongs to another webhook endpoint');
       const response = await fetch(url, init);
       if (binding) deps.observeCredential?.(response, response.status, binding);
       return response;

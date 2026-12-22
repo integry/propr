@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -143,32 +143,41 @@ function traversableTemporaryRoot() {
   }
 }
 
-// Root-run CI keeps node, tsx and the checkout under a private home directory, so an
-// unprivileged child needs its own world-readable copy of the runtime and resolver.
-function unprivilegedRuntime(t: { after: (fn: () => void) => void }, root: string) {
-  const directory = mkdtempSync(join(root, 'propr-vapid-runtime-'));
+// The isolated process cannot depend on the checkout, tsx, or workspace symlinks.
+function isolatedRuntime(t: { after: (fn: () => void) => void }, root?: string) {
+  const directory = mkdtempSync(join(root ?? tmpdir(), 'propr-vapid-runtime-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   chmodSync(directory, 0o755);
-  const executable = join(directory, 'node');
-  try { linkSync(process.execPath, executable); } catch { copyFileSync(process.execPath, executable); }
-  chmodSync(executable, 0o755);
-  writeFileSync(join(directory, 'package.json'), '{"type":"module"}', { mode: 0o644 });
-  for (const name of ['instanceWebPushConfiguration', 'webPushConfiguration']) {
-    const source = readFileSync(join(SERVICES, `${name}.ts`), 'utf8');
-    writeFileSync(join(directory, `${name}.js`), stripTypeScriptTypes(source), { mode: 0o644 });
+  let executable = process.execPath;
+  if (root) {
+    // Root-run CI also keeps the Node binary under a private home.
+    executable = join(directory, 'node');
+    copyFileSync(process.execPath, executable);
+    chmodSync(executable, 0o755);
   }
-  return { directory, executable };
+  // Resolve the public MCP import to the real, dependency-free storage path helper.
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({
+    name: '@propr/core', type: 'module', exports: { './mcp': './instanceDataDirectory.js' },
+  }), { mode: 0o644 });
+  for (const [name, sourceFile] of [
+    ['instanceWebPushConfiguration', join(SERVICES, 'instanceWebPushConfiguration.ts')],
+    ['webPushConfiguration', join(SERVICES, 'webPushConfiguration.ts')],
+    ['instanceDataDirectory', join(SERVICES, '../../core/src/services/mcp/instanceDataDirectory.ts')],
+  ]) {
+    writeFileSync(join(directory, `${name}.js`), stripTypeScriptTypes(readFileSync(sourceFile, 'utf8')), { mode: 0o644 });
+  }
+  return { executable, directory, identity: root ? { uid: 65534, gid: 65534 } : {} };
 }
 
-function child(environment: NodeJS.ProcessEnv, unprivileged?: { uid: number; directory: string; executable: string }): Promise<string> {
+function child(environment: NodeJS.ProcessEnv, runtime?: ReturnType<typeof isolatedRuntime>): Promise<string> {
   return new Promise((resolve, reject) => {
-    const resolver = unprivileged ? './instanceWebPushConfiguration.js' : './packages/api/services/instanceWebPushConfiguration.ts';
+    const resolver = runtime ? './instanceWebPushConfiguration.js' : './packages/api/services/instanceWebPushConfiguration.ts';
     const script = `import { resolveInstanceWebPushConfiguration as resolve } from '${resolver}';
       const result = resolve(JSON.parse(process.argv[1]));
       process.stdout.write(JSON.stringify(result.configured ? { publicKey: result.publicKey } : result));`;
-    const args = [...(unprivileged ? [] : ['--import', 'tsx']), '--input-type=module', '-e', script, JSON.stringify(environment)];
-    const processChild = unprivileged
-      ? spawn(unprivileged.executable, args, { uid: unprivileged.uid, gid: unprivileged.uid, cwd: unprivileged.directory, stdio: ['ignore', 'pipe', 'pipe'] })
+    const args = [...(runtime ? [] : ['--import', 'tsx']), '--input-type=module', '-e', script, JSON.stringify(environment)];
+    const processChild = runtime
+      ? spawn(runtime.executable, args, { ...runtime.identity, cwd: runtime.directory, stdio: ['ignore', 'pipe', 'pipe'] })
       : spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     processChild.stdout.on('data', data => { output += data; });
@@ -192,10 +201,11 @@ test('unwritable mount fails safely; retry after permissions repair succeeds', a
   // and runtime must be reachable, so only the 0555 mount itself can deny the write.
   const root = process.getuid?.() === 0 ? traversableTemporaryRoot() : undefined;
   const { environment, directory } = fixture(t, root);
-  const unprivileged = root ? { uid: 65534, ...unprivilegedRuntime(t, root) } : undefined;
+  // Exercise the same staged module graph on non-root developer machines and in CI.
+  const runtime = isolatedRuntime(t, root);
   chmodSync(directory, 0o555);
   try {
-    assert.deepEqual(JSON.parse(await child(environment, unprivileged)),
+    assert.deepEqual(JSON.parse(await child(environment, runtime)),
       { configured: false, issue: 'storage_unavailable' });
   } finally { chmodSync(directory, 0o700); }
   assert.deepEqual(readdirSync(directory), []);

@@ -32,6 +32,7 @@ import {
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
 import { collectBundledAgents, configuredBundledAccounts, resolveAgentImage, type BundledCredentialSource } from './agentTankBundledSources.js';
+import { isUsageProofMismatch, verifiedCredentialBootstrap, type BundledUsageProof } from './agentTankBundledProof.js';
 import { buildCredentialMountArgs, missingBindSources } from './agentTankBundledMounts.js';
 
 export { missingBindSources };
@@ -88,6 +89,7 @@ const CONFIG_BOOTSTRAP = [
     'umask 077',
     'mkdir -p "$(dirname "$1")"',
     `printf %s "$${CONFIG_ENV_VAR}" > "$1"`,
+    'if [ "$#" -gt 1 ]; then node -e "$2" "$1"; fi',
     'exec node /home/node/agent-tank-runtime.mjs "$1" --run',
 ].join('; ');
 
@@ -185,7 +187,7 @@ export function getBundledAgentTankProbeIssue(): string | undefined {
 
 async function runDockerProbe(
     dockerSources: BundledCredentialSource[],
-    options: { operator?: boolean; lastSuccessAt?: number } = {},
+    options: { operator?: boolean; lastSuccessAt?: number; ledgerManaged?: boolean; proof?: BundledUsageProof } = {},
 ): Promise<MeasuredRun | undefined> {
     let sources = dockerSources;
     // An account left out below keeps its last measurement on display, stale
@@ -224,7 +226,7 @@ async function runDockerProbe(
             const auth = stageClaudeProbeAuth(claude, admitted.claudeAuth);
 
             const result = await executeDockerCommand('docker', [
-                'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/sh',
+                'run', '--rm', ...(options.proof ? ['--interactive'] : []), '--user', '0:0', '--entrypoint', '/bin/sh',
                 // No inbound/outbound needs beyond the provider APIs the CLIs call;
                 // we do not add --network none because `/usage` for some providers
                 // hits the provider API.
@@ -238,10 +240,12 @@ async function runDockerProbe(
                 // argument rather than interpolated, so the script itself stays a
                 // fixed string.
                 '-c', CONFIG_BOOTSTRAP, 'propr-agent-tank', CONTAINER_CONFIG_FILE,
+                ...(options.proof ? [verifiedCredentialBootstrap()] : []),
                 // A usage probe runs around agent calls, possibly inside a capped
                 // run, but spends nothing: a run stopped at its cap still reads usage.
             ], {
                 timeout: bundledProbeTimeoutMs(), costCapExempt: true,
+                ...(options.proof ? { stdinData: JSON.stringify(options.proof) } : {}),
                 ...(auth.token ? { extraEnvVars: { CLAUDE_CODE_OAUTH_TOKEN: auth.token } } : {}),
                 // Read-only credential mounts and ProPR's own probe, never repository or agent code.
                 networkPolicyExempt: 'Agent Tank usage probe runs only ProPR code and reads provider usage APIs',
@@ -249,7 +253,7 @@ async function runDockerProbe(
 
             if (result.exitCode === 0) {
                 const agents = parseBundledAgentTankOutput(result.stdout || '');
-                recordClaudeRateLimitCooldown(claude, agents.claude);
+                if (!options.ledgerManaged) recordClaudeRateLimitCooldown(claude, agents.claude);
                 await noteClaudeProbeMeasured(auth.login, agents.claude, Date.now());
                 return {
                     agents: { ...backedOffStatuses, ...agents },
@@ -259,6 +263,10 @@ async function runDockerProbe(
             }
 
             const stderr = result.stderr || '';
+            if (isUsageProofMismatch(options.proof, result.exitCode, stderr)) {
+                return { agents: Object.fromEntries(entries.map(({ provider }) =>
+                    [provider, { name: provider, usage: {}, identityUnverified: true }])), aliases, unmeasured };
+            }
             const missing = new Set(missingBindSources(stderr));
             const remaining = sources.filter(source => !missing.has(source.hostPath));
             if (remaining.length === sources.length) {
@@ -291,16 +299,19 @@ async function runDockerProbe(
 /** Probe only the explicitly selected account: provider-keyed Agent Tank never sees two
  * credential stores for the same provider in one run. The caller owns cross-process fencing. */
 export async function probeBundledUsageAccount(
-    agent: import('../agents/types.js').AgentConfig, operator = false, lastSuccessAt?: number,
+    agent: import('../agents/types.js').AgentConfig, operator = false, lastSuccessAt?: number, proof?: BundledUsageProof | null,
 ): Promise<AgentStatusResponse | undefined> {
     const sources = await collectBundledAgents([agent]), source = sources[0];
     if (!source || source.entry.alias !== agent.alias) return;
     const provider = source.entry.provider;
     if (bundledDockerAvailable()) {
-        const run = await runDockerProbe(sources, { operator, lastSuccessAt });
+        // A transport change between identity capture and this call is not a measurement.
+        if (proof === null) return;
+        const run = await runDockerProbe(sources, { operator, lastSuccessAt, ledgerManaged: !!proof, proof });
         if (run?.aliases[provider] !== agent.alias) return;
         return run.agents[provider];
     }
+    if (proof) return; // Scope was captured for Docker, not this remote copy.
     const run = await runRemoteBundledProbes(sources, { operator });
     for (const result of run.results) {
         if (result.aliases[provider] !== agent.alias) continue;

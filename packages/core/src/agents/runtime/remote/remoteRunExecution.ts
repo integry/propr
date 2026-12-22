@@ -24,6 +24,7 @@ import { executeWithAgentRunNetworkRestriction } from '../../../network/agentRun
 import { remoteEgressReporter } from '../../../network/egressExecution.js';
 import logger from '../../../utils/logger.js';
 import { LiveOutputLog } from '../../impl/utils/liveOutputLog.js';
+import { claudeConnectorBlockConfigured } from '../claudeConnectorDiagnostic.js';
 import { ComputeUsageAccumulator } from '../computeUsageSampler.js';
 import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from '../dockerRuntime.js';
 import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
@@ -117,7 +118,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const start = new RemoteRunStart();
     const reads = new Set<Promise<unknown>>();
     const dispatchedAt = Date.now();
-    let timelineChain = Promise.resolve();
+    let timelineChain: Promise<unknown> = Promise.resolve();
 
     const announce = (message: string, diagnostic = false) => {
         if (diagnostic) diagnostics.push(message);
@@ -131,7 +132,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const timeline = (reason: string, entry: RemoteRunTimelineEvent) => {
         if (!options.taskId || options.costCapExempt) return;
         const taskId = options.taskId;
-        timelineChain = timelineChain.then(() => context.timeline(taskId, reason, entry)).catch(() => {});
+        timelineChain = timelineChain.then(() => context.timeline(taskId, reason, entry,
+            entry.event === 'agent.runner.startup' && entry.step === 'slot' && entry.status === 'completed' ? runId : undefined)).catch(() => {});
     };
     const step = (name: string, status: 'started' | 'progress' | 'completed' | 'failed', detail?: string) => {
         const line = describeStartupStep(runnerId, name, status, detail);
@@ -296,6 +298,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
 
     const startPipeline = (prepared: ReturnType<typeof prepareRemoteRun>) => startRunPipeline(runOptions, {
         markerArgs: prepared.markerArgs, diagnosticArgs: prepared.markerArgs, attempt: ownership?.attemptGeneration, secrets: prepared.secrets,
+        claudeConnectorBlock: claudeConnectorBlockConfigured(spec,
+            prepared.spec.env.some(variable => variable.name === 'ENABLE_CLAUDEAI_MCP_SERVERS' && variable.value === 'false')),
         command: kind, stopForWatchdog: () => requestStop(),
         stopForCostCap: message => { costMessage = message; requestStop(); },
         invokeExecutionCallback: cb => {

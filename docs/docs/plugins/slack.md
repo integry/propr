@@ -35,11 +35,15 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    accepts only `https://hooks.slack.com/services/…` (or
    `https://hooks.slack-gov.com/services/…` for GovSlack), stores it sealed and
    never shows it again.
-4. Optionally add more webhooks (one per channel) as **Webhook URL 2** to **4**
-   and map repositories to them in **Repository destinations**.
+4. Under **Connections**, choose **Add webhook URL** to add another channel's
+   webhook. Give it a name, then select that name in **Repository destinations**
+   for each repository that should use it.
 5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
    (such as `https://propr.example.com`) so messages link to the task.
-6. **Enable** the plugin.
+6. **Enable** the plugin. For named-only delivery, deselect runner events and
+   limit the plugin to repositories mapped to saved webhooks (or choose
+   **None** to mute a repository). Runner events always use Default, and an
+   unmapped repository with no Default can produce failed deliveries.
 
 ### The webhook URL is a secret
 
@@ -49,6 +53,8 @@ It is stored as a [webhook URL connection](../features/plugins.md#webhook-url-co
 plugin's handler: ProPR substitutes it when the request is sent and removes it
 from the response, logs and error messages. A URL is accepted only on
 `hooks.slack.com` and `hooks.slack-gov.com` (GovSlack), with a path under `/services/`. Clearing the connection stops the plugin posting there.
+
+The instance limit for additional named webhook destinations is 25 by default (1–64 under **Settings → Integrations & MCP → Plugin destination limits**). It is counted separately per chat plugin. Lowering it preserves saved URLs and existing repository routes; Default and legacy URLs do not consume named slots.
 
 ## Slack app mode
 
@@ -63,8 +69,9 @@ bot token and signing secret.
    its **Webhooks** section (`https://<your ProPR>/api/plugins/<key>/hooks/events`,
    see [inbound webhooks](../features/plugins.md#inbound-webhooks)).
 2. On [api.slack.com/apps](https://api.slack.com/apps) choose **Create New App**
-   › **From a manifest**, pick the workspace and paste the manifest, with
-   `request_url` set to that URL.
+   › **From a manifest**, pick the workspace and paste the manifest below.
+   Leave **Event Subscriptions** off for now; Slack verifies the URL only
+   after ProPR has the signing secret and the plugin is enabled.
 3. **Install to Workspace**, then copy the **Bot User OAuth Token** (`xoxb-…`)
    and the **Signing Secret** (**Basic Information** › **App Credentials**).
 4. In ProPR, under **Connections**, paste them into **Bot token (app mode)**
@@ -75,6 +82,15 @@ bot token and signing secret.
 6. In **Settings**, set **Delivery mode** to `app`, map repositories to channel
    IDs in **Repository channels**, optionally set a **Default channel**, list
    who may start tasks and check the **Trigger label**. Enable the plugin.
+7. In Slack, turn on **Event Subscriptions**, set **Request URL** to the
+   ProPR events URL, and subscribe to the `app_mention` bot event.
+
+To use only mentions and not send outbound updates, clear **Events to post**.
+Save the bot token and signing secret, map a channel to one included repository,
+and add allowed users or a user group. No incoming-webhook URL is needed.
+For outbound app delivery, a bot token and a channel route are enough; add the
+signing secret to receive signed mentions. Without a Default channel, deselect
+runner events and scope or mute repositories without a channel mapping.
 
 ```yaml
 _metadata:
@@ -94,10 +110,6 @@ oauth_config:
       - chat:write
       - usergroups:read
 settings:
-  event_subscriptions:
-    request_url: https://propr.example.com/api/plugins/<key>/hooks/events
-    bot_events:
-      - app_mention
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
@@ -240,21 +252,19 @@ message, a log line or a result (`packages/plugins/test/chatNotifications.test.t
 
 ### Destinations
 
-Each plugin has four webhook URL connections: **Default webhook URL**
-(`default-webhook`) and **Webhook URL 2** to **4** (`webhook-2` to `webhook-4`).
-Every event goes to the default webhook unless **Repository destinations**
-names another one for its repository:
+Unlisted repositories use **Default webhook URL**. Under **Repository
+destinations**, choose a saved webhook by name for an individual repository, or
+choose **None** to mute it. Repository names are compared without letter case.
+Existing `webhook-2`, `webhook-3` and `webhook-4` mappings still work; there is no
+need to re-enter those URLs.
 
-| Repository (`owner/repo`) | Destination |
-| --- | --- |
-| `acme/web` | `webhook-2` |
-| `acme/sandbox` | `none` |
-
-Repository names are compared without letter case. `none` posts nothing for
-that repository. A destination that is not one of `default-webhook`,
-`webhook-2`, `webhook-3`, `webhook-4` or `none` fails the delivery with a
-message naming the repository. To limit the plugin to some repositories
-altogether, use the plugin's repository limit on the Plugins page.
+Named URLs are write-only. To move a repository to a different URL, add the
+new destination and update its mapping explicitly. Removing a destination
+leaves any old mapping unavailable: its events are not sent to the default
+webhook and do not count as delivery failures. A retry stays bound to its
+original named destination; it is skipped if the repository has since been
+reassigned or muted. Newly added destinations do not receive earlier events.
+To limit the plugin to some repositories altogether, use its repository limit.
 
 Runner events concern the whole ProPR instance, not a repository: they always
 go to the default webhook (in app mode, the **Default channel**, outside
@@ -332,7 +342,7 @@ expects an answer within three seconds
 | **Events to post** (`events`) | The events above; all but `runner.connected` by default. |
 | **Review threshold** (`reviewThreshold`) | 1 to 10. Leave empty to use the review's goal, or 8 for an ordinary review. |
 | **ProPR address** (`proprUrl`) | The address people open ProPR at. Messages link to the task when it is set. |
-| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → `webhook-2`, `webhook-3`, `webhook-4` or `none`. In app mode only `none` applies. |
+| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → a named webhook, Default or None. In app mode only `none` applies. |
 | **Delivery mode** (`mode`) | `incoming-webhook` (default) or `app`. |
 | **Repository channels (app mode)** (`repositoryChannels`) | `owner/repo` → Slack channel ID (`C0123ABCDEF`). Updates go there; mentions there create issues in that repository. |
 | **Default channel (app mode)** (`defaultChannel`) | Channel ID for repositories not listed. Mentions in it start nothing unless it is also mapped. |

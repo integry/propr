@@ -385,10 +385,11 @@ describe('MobileBottomNavigation', () => {
     const sheet = within(await screen.findByRole('dialog', { name: 'API & quota usage' }));
     expect(sheet.getByRole('button', { name: /Antigravity/ })).toHaveAttribute('aria-expanded', 'true');
     expect(sheet.getByText('Claude and GPT')).toBeInTheDocument();
-    expect(sheet.getByText('Weekly')).toHaveAttribute('title', 'Claude and GPT · Weekly Limit');
-    expect(sheet.getByText('Claude Sonnet 9.1')).toHaveAttribute('title', 'Claude Sonnet 9.1');
+    expect(sheet.getByRole('button', { name: /Weekly\s*12%/ })).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(sheet.getByRole('button', { name: /Claude Sonnet 9\.1\s*7%/ })).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(sheet.getByText('Weekly')).not.toHaveAttribute('title');
+    expect(sheet.getByText('Claude Sonnet 9.1')).not.toHaveAttribute('title');
     expect(sheet.queryByText('claude-sonnet-9-1-20990101')).not.toBeInTheDocument();
-    expect(sheet.queryByTitle('claude-sonnet-9-1-20990101')).not.toBeInTheDocument();
     expect(agent.usage.models[1].model).toBe('claude-sonnet-9-1-20990101');
   });
 

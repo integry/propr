@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import knex from 'knex';
+import { DotAgentQueue } from '../src/agents/dot/DotAgentQueue.js';
+import { dispatchDotWake, getDotWakeSettings, saveDotWakeSettings } from '../src/agents/dot/dotWakeEmail.js';
+import { up as work } from '../src/db/migrations/20261216000000_create_dot_agent_work.js';
+import { up as plan } from '../src/db/migrations/20261216010000_add_dot_plan_workspace.js';
+import { up as merge } from '../src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
+import { up as defaults } from '../src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
+import { up as reviews } from '../src/db/migrations/20261217233000_add_dot_review_claim_window.js';
+import { up, down } from '../src/db/migrations/20261221000000_add_dot_wake_email.js';
+
+const recipient = 'unit@dotmail.com';
+const relay = { DOT_WAKE_SMTP_HOST: 'mail.example.test', DOT_WAKE_FROM: 'notices@example.test',
+    DOT_WAKE_SMTP_USER: 'fixture', DOT_WAKE_SMTP_PASSWORD: 'fake-password' };
+async function fixture(t: TestContext) {
+    const dir = await mkdtemp(join(tmpdir(), 'propr-dotmail-'));
+    const config = { client: 'better-sqlite3', connection: { filename: join(dir, 'db.sqlite') }, useNullAsDefault: true };
+    const db = knex(config), peer = knex(config);
+    await peer.raw('PRAGMA busy_timeout = 10'); await db.raw('PRAGMA busy_timeout = 10');
+    t.after(async () => { await Promise.all([db.destroy(), peer.destroy()]); await rm(dir, { recursive: true, force: true }); });
+    for (const migration of [work, plan, merge, defaults, reviews, up]) await migration(db);
+    const now = 1_798_000_000_000, sent: string[] = [];
+    const queue = new DotAgentQueue(db, () => now);
+    const enqueue = (id: string, expiry = now + 3_600_000) => queue.enqueue({
+        id, repository: 'example/private', kind: 'execute', prompt: 'private and never emailed', model: 'dot', expiresAt: expiry,
+    });
+    const options = { now: () => now, relayFrom: () => relay.DOT_WAKE_FROM, send: async (target: string) => { sent.push(target); } };
+    const enable = () => saveDotWakeSettings(db, { enabled: true, recipient }, relay);
+    const count = async () => Number((await db('dot_wake_pending').count('* as n').first())?.n);
+    return { db, peer, now, queue, enqueue, enable, count, sent, options };
+}
+test('real queue: opt-in, no retroactive or duplicate notices; an external wake never claims an assignment', async t => {
+    const { db, enqueue, enable, sent, options, count, queue } = await fixture(t);
+    assert.deepEqual(await getDotWakeSettings(db, {}), { enabled: false, sender: null, recipient: '', relayConfigured: false });
+    await enqueue('before'); await enable(); assert.equal(await count(), 0);
+    await enqueue('before'); assert.equal(await count(), 0);
+    await enqueue('new'); await enqueue('new');
+    assert.equal(await count(), 1);
+    assert.equal(await dispatchDotWake(db, options), 'sent');
+    assert.deepEqual(sent, [recipient]); assert.equal(await count(), 0);
+    assert.equal((await queue.read('new'))?.state, 'pending');
+    assert.equal((await queue.read('new'))?.attempts, 0);
+    await enqueue('new'); assert.equal(await count(), 0);
+});
+test('two API connections send a single batch; the next burst survives cooldown; SMTP failure cannot lose work', async t => {
+    const { db, peer, enqueue, enable, now, options, sent, queue, count } = await fixture(t);
+    await enable(); await Promise.all(['one', 'two', 'three'].map(id => enqueue(id)));
+    assert.deepEqual((await Promise.all([dispatchDotWake(db, options), dispatchDotWake(peer, options)])).sort(), ['idle', 'sent']);
+    assert.deepEqual(sent, [recipient]);
+    await enqueue('next');
+    assert.equal(await dispatchDotWake(db, options), 'idle'); assert.equal(await count(), 1);
+    const later = { ...options, now: () => now + 300_000 };
+    assert.equal(await dispatchDotWake(peer, { ...later, send: async () => { throw new Error('simulated outage'); } }), 'failed');
+    assert.equal(await dispatchDotWake(db, later), 'idle');
+    assert.equal((await queue.read('next'))?.state, 'pending');
+    assert.ok(await queue.claim('example/private', 'registered-holder'));
+});
+test('already claimed, cancelled, expired or rolled-back work does not generate a message', async t => {
+    const { db, enable, enqueue, now, queue, options, sent, count } = await fixture(t);
+    await enable(); await enqueue('claim'); await queue.claim('example/private', 'holder');
+    await enqueue('cancel'); await queue.cancel('cancel'); assert.equal(await count(), 0);
+    await assert.rejects(db.transaction(async trx => {
+        await new DotAgentQueue(trx, () => now).enqueue({ id: 'rollback', repository: 'example/private', kind: 'analyze',
+            prompt: 'private', model: 'dot', expiresAt: now + 300_000 });
+        throw new Error('rolled back');
+    }), /rolled back/);
+    await enqueue('expire', now + 1);
+    assert.equal(await dispatchDotWake(db, { ...options, now: () => now + 1 }), 'idle');
+    assert.equal(await count(), 0); assert.deepEqual(sent, []);
+    assert.equal(await queue.read('rollback'), null);
+});
+test('fresh pinned review (awaiting) wakes; changing recipient, disabling and missing transport do not replay', async t => {
+    const { db, enable, enqueue, queue, options, sent, count } = await fixture(t);
+    await enable(); await queue.enqueue({ id: 'review', repository: 'example/private', kind: 'analyze', prompt: 'review',
+        model: 'dot', responseFormat: 'text', baseSha: 'a'.repeat(40), prNumber: 7, reviewResultTimeoutMs: 120_000 });
+    assert.equal(await count(), 1);
+    assert.equal(await dispatchDotWake(db, { ...options, relayFrom: () => null }), 'idle');
+    await saveDotWakeSettings(db, { enabled: true, recipient }, relay); assert.equal(await count(), 1);
+    await saveDotWakeSettings(db, { enabled: true, recipient: 'other@dotmail.com' }, relay); assert.equal(await count(), 0);
+    await enqueue('current'); await saveDotWakeSettings(db, { enabled: false, recipient: 'other@dotmail.com' }, {});
+    await enqueue('disabled'); assert.equal(await count(), 0);
+    await enable(); assert.equal(await dispatchDotWake(db, options), 'idle'); assert.deepEqual(sent, []);
+});
+test('reject invalid/private-setting inputs; apply and reverse migration without changing work', async t => {
+    const { db, enqueue, queue } = await fixture(t);
+    for (const input of [{ enabled: true, recipient: 'not@other.test' }, { enabled: true, recipient: '' },
+        { enabled: 'true', recipient }, { enabled: false, recipient, subject: 'caller-selected' }]) {
+        await assert.rejects(saveDotWakeSettings(db, input, relay), TypeError);
+    }
+    await assert.rejects(saveDotWakeSettings(db, { enabled: true, recipient }, {}), /relay/);
+    await enqueue('preserved'); await down(db); assert.equal((await queue.read('preserved'))?.state, 'pending');
+    await up(db); assert.equal((await getDotWakeSettings(db, relay)).enabled, false);
+});

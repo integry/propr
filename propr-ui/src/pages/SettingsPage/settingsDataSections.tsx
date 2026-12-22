@@ -1,3 +1,5 @@
+import type { ComponentProps } from 'react';
+import { PluginDestinationLimitsSection } from './PluginDestinationLimitsSection';
 import AgentExtensionsSection from './AgentExtensionsSection';
 import AgentRuntimePackagesSection from './AgentRuntimePackagesSection';
 import InstanceStorageSection from './InstanceStorageSection';
@@ -24,8 +26,13 @@ export function agentExtensionSections(): SettingsNavigationSection[] {
   ];
 }
 
-export function settingsDataSections(): SettingsNavigationSection[] {
+export function settingsDataSections(policy?: ComponentProps<typeof PluginDestinationLimitsSection>): SettingsNavigationSection[] {
   return [
+    ...(policy ? [{
+      id: 'plugin-destination-limits', category: 'integrations' as const,
+      searchText: 'Plugin destination limits outbound webhook endpoints Slack Discord Microsoft Teams named channels',
+      content: <PluginDestinationLimitsSection {...policy} />,
+    }] : []),
     {
       id: 'visual-preview-uploads',
       category: 'integrations',

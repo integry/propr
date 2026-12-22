@@ -1,3 +1,4 @@
+import { notifyAgentUsageAccountChanged } from '../../api/agentUsageEvents';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentConfig } from '../../api/proprApi';
 import {
@@ -115,8 +116,9 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
 
   const lastReportedSuccess = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (agent.type !== 'pi' || sessionStatus !== 'succeeded' || !sessionId || lastReportedSuccess.current === sessionId) return;
+    if (sessionStatus !== 'succeeded' || !sessionId || lastReportedSuccess.current === sessionId) return;
     lastReportedSuccess.current = sessionId;
+    if (agent.type !== 'pi') { notifyAgentUsageAccountChanged(); return; }
     const provider = session?.provider ?? loginOptions?.provider;
     if (provider) {
       try { localStorage.setItem(`pi-last-login:${agent.id}`, provider); } catch { /* Storage can be disabled. */ }

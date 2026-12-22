@@ -6,6 +6,7 @@ import { getAgentTankStatuses, getBundledAgentTankProbeIssue, getBundledUsageVie
 export interface AgentTankUsageResponse {
   enabled: boolean;
   mode?: string;
+  scopeRevision?: string;
   agents?: Record<string, AgentStatusResponse>;
   /** Bundled mode: agent -> when its entry was measured (ISO 8601). */
   measuredAt?: Record<string, string>;
@@ -94,7 +95,8 @@ async function accountUsageView(
     } catch { return false; }
   }
   for (const [alias, status] of Object.entries(agents)) {
-    if (mode === 'bundled' && status.accountProvider === 'claude' && status.accountState !== 'fresh' && await expired(alias)) {
+    if (mode === 'bundled' && status.accountProvider === 'claude' && !status.identityUnverified
+      && status.accountState !== 'fresh' && await expired(alias)) {
       const row: AgentTankAuthErrorRow = { name: alias, accountProvider: 'claude', accountState: 'error',
         usage: {}, error: CLAUDE_USAGE_LOGIN_EXPIRED, authError: 'expired' };
       agents[alias] = row;
@@ -105,7 +107,15 @@ async function accountUsageView(
     // the error state and original capture time; this is not a new reading.
     if (status.accountState === 'stale' || (status.accountState === 'error' && status.windows?.length)) stale.push(alias);
   }
-  return { enabled: true, mode, agents, measuredAt, ...(stale.length ? { stale } : {}) };
+  const scopeRevision = await configManager.accountUsageViewRevision?.(configManager.usageSnapshotAccountScopes(rows));
+  const changed = await configManager.changedUsageResults(Object.values(rows));
+  for (const alias of changed) {
+    agents[alias] = configManager.withheldUsageRow(rows[alias]);
+    delete measuredAt[alias];
+  }
+  const visibleStale = stale.filter(alias => !changed.has(alias));
+  return { enabled: true, mode, agents, measuredAt, ...(scopeRevision && !changed.size ? { scopeRevision } : {}),
+    ...(visibleStale.length ? { stale: visibleStale } : {}) };
 }
 
 /**
@@ -117,7 +127,7 @@ async function accountUsageView(
 export async function readAgentTankUsageResponse(
   options: { observe?: boolean; claudeLoginsExpired?: (alias?: string) => Promise<boolean> } = {},
 ): Promise<AgentTankUsageResponse> {
-  const settings = await configManager.loadAgentTankSettings();
+  const settings = await configManager.loadAgentTankSettings({ fresh: true });
   if (settings.mode === 'disabled') return { enabled: false };
   const agents = await getAgentTankStatuses();
   // Observe the exact normalized snapshot before returning it, for either

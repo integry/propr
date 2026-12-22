@@ -3,7 +3,9 @@ import type { PluginSetting } from '@propr/shared';
 import { buttonClass, inputClass } from './pluginUi';
 import type { CollectionDraft, RepositoryMapRow, SettingDraft } from './pluginSettingsUi';
 import { ChoiceOptions, SettingChoicesStatus } from './PluginSettingOptions';
-import { useSettingChoices } from './usePluginSettingChoices';
+import { CHAT_WEBHOOK_DEFAULT } from '@propr/shared';
+import { ChatRepositoryDestination } from './ChatRepositoryDestination';
+import { useSettingChoices, type SettingChoice } from './usePluginSettingChoices';
 
 export interface SettingFieldProps {
   name: string;
@@ -16,6 +18,8 @@ export interface SettingFieldProps {
   repositories: string[];
   /** The plugin whose settings these are: a setting with `optionsFrom` loads its choices from it. */
   pluginId?: string;
+  /** Local persisted destination options never require the service. */
+  localOptions?: SettingChoice[];
   onChange: (draft: SettingDraft) => void;
 }
 
@@ -136,7 +140,7 @@ function ChoiceListField({ setting, draft, required, error, disabled, onChange }
   );
 }
 
-function RepositoryMapField({ name, setting, draft, required, error, disabled, repositories, pluginId, onChange }: SettingFieldProps) {
+function RepositoryMapField({ name, setting, draft, required, error, disabled, repositories, pluginId, localOptions, onChange }: SettingFieldProps) {
   const ids = useFieldIds(error);
   const { choices, reload } = useSettingChoices(pluginId, name, setting.type === 'object' ? setting.optionsFrom : undefined);
   const options = choices?.state === 'loaded' ? choices.options : null;
@@ -157,7 +161,9 @@ function RepositoryMapField({ name, setting, draft, required, error, disabled, r
           <li key={index} className="flex flex-col gap-2 sm:flex-row sm:items-start">
             <input className={`${inputClass} mt-0 sm:flex-1 ${error ? invalidClass : ''}`} list={listId} value={row.repository} disabled={disabled}
               aria-label={`${setting.label}: repository ${index + 1}`} placeholder="owner/name" onChange={event => update(index, { repository: event.target.value })} />
-            {options ? (
+            {localOptions ? <ChatRepositoryDestination options={localOptions} rawValue={row.text} fallback={CHAT_WEBHOOK_DEFAULT}
+              label={`${setting.label}: value for repository ${index + 1}`} className={`${inputClass} mt-0 sm:flex-1 ${error ? invalidClass : ''}`}
+              disabled={disabled} onChange={text => update(index, { text })} /> : options ? (
               <select className={`${inputClass} mt-0 sm:flex-1 ${error ? invalidClass : ''}`} value={row.text} disabled={disabled}
                 aria-label={`${setting.label}: value for repository ${index + 1}`} onChange={event => update(index, { text: event.target.value })}>
                 <ChoiceOptions options={options} value={row.text} />

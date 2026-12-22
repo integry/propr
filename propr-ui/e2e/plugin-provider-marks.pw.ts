@@ -30,6 +30,12 @@ for (const width of [320, 390, 690, 1440]) {
     await page.goto('/plugins');
     const cards = page.getByTestId('plugin-card');
     await expect(cards).toHaveCount(providers.length);
+    const disclosure = page.locator('summary').filter({ hasText: 'Trademark notices' });
+    await expect(disclosure).toBeVisible();
+    await expect(page.getByText(/^Notion and the Notion logo/)).toBeHidden();
+    await disclosure.focus();
+    await disclosure.press('Enter');
+    await expect(disclosure).toBeFocused();
     for (const [index, [id, name, , notice]] of providers.entries()) {
       const card = cards.nth(index);
       const link = card.getByRole('link', { name: `${name}: open` });
@@ -39,30 +45,22 @@ for (const width of [320, 390, 690, 1440]) {
       await expect(link).toBeVisible();
       await expect(state).toHaveText('Not installed');
       await expect(category.locator('svg')).toHaveAttribute('aria-hidden', 'true');
-      let artwork = mark;
-      if (id === 'notion') {
-        artwork = card.getByRole('img', { name: 'Made for Notion' });
-        await expect(mark).toHaveCount(0);
-        await expect.poll(() => artwork.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(528);
-      } else if (id === 'webhooks') {
+      if (id === 'webhooks') {
         await expect(mark.locator('img')).toHaveCount(0);
       } else {
         await expect(mark).toHaveAttribute('data-brand', id);
         await expect.poll(() => mark.locator('img').evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
       }
-      if (notice) await expect(page.getByText(notice)).toHaveCount(1);
-      const [bounds, artBox, categoryBox, stateBox] = await Promise.all([card.boundingBox(), artwork.boundingBox(), category.boundingBox(), state.boundingBox()]);
+      if (notice) await expect(page.getByText(notice)).toBeVisible();
+      const [bounds, artBox, categoryBox, stateBox] = await Promise.all([card.boundingBox(), mark.boundingBox(), category.boundingBox(), state.boundingBox()]);
       for (const box of [artBox!, categoryBox!, stateBox!]) {
         expect(box.x).toBeGreaterThanOrEqual(bounds!.x);
         expect(box.x + box.width).toBeLessThanOrEqual(bounds!.x + bounds!.width + 1);
       }
-      if (id === 'notion') {
-        expect(artBox!.y).toBeGreaterThan(categoryBox!.y + categoryBox!.height);
-        expect(artBox!.width / artBox!.height).toBeCloseTo(528 / 240, 2);
-      } else {
-        expect(artBox!.x + artBox!.width).toBeLessThan(categoryBox!.x);
-      }
+      expect(artBox!.x + artBox!.width).toBeLessThan(categoryBox!.x);
     }
+    await disclosure.press('Enter');
+    await expect(page.getByText(/^Notion and the Notion logo/)).toBeHidden();
     expect(await page.locator('html').evaluate(el => el.scrollWidth)).toBeLessThanOrEqual(width);
     await capture(page, `plugin-provider-marks-${width}`);
     for (const [id, name, , notice] of providers) {
@@ -70,19 +68,15 @@ for (const width of [320, 390, 690, 1440]) {
       await target.click();
       await expect(page.getByRole('heading', { level: 1, name: new RegExp(name) })).toBeVisible();
       const mark = page.getByTestId('plugin-mark');
-      if (id === 'notion') {
-        await expect(mark).toHaveCount(0);
-        const badge = page.getByRole('img', { name: 'Made for Notion' });
-        await expect(badge).toHaveCount(1);
-        await expect.poll(() => badge.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(528);
-        await capture(page, `plugin-notion-mark-${width}`);
-      } else if (id !== 'webhooks') {
+      if (id !== 'webhooks') {
         await expect(mark).toHaveAttribute('data-brand', id);
         await expect.poll(() => mark.locator('img').evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+        if (id === 'notion') await capture(page, `plugin-notion-mark-${width}`);
       }
       for (const [, , , candidate] of providers) {
         if (candidate) await expect(page.getByText(candidate)).toHaveCount(candidate === notice ? 1 : 0);
       }
+      if (notice) await expect(page.getByText(notice)).toBeVisible();
       await page.getByRole('link', { name: 'All plugins' }).click();
     }
     await page.getByLabel('Search by name').fill('webhooks');

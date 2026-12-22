@@ -264,7 +264,7 @@ export async function loadRepositoryGitHubPrTemplateFallback(repository: string)
 
 async function loadManagedPreviewStorageStatus(): Promise<ManagedPreviewStorageStatus> {
     const queue = await getIssueQueue();
-    const client = createManagedPreviewStorageClient(async () => (await queue.client).get(ROUTING_STATUS_REDIS_KEY));
+    const client = createManagedPreviewStorageClient(async () => (await queue.getBackend().client).get(ROUTING_STATUS_REDIS_KEY));
     return client.getStatus();
 }
 

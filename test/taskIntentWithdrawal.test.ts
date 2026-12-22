@@ -95,7 +95,10 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { g
     return { data: tracker };
 } }) } });
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [] } });
+const normalizeFixtureRepository = (repository: string) => repository.trim().toLowerCase();
 await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
+    normalizeMonitoredRepositoryName: normalizeFixtureRepository,
+    isMonitoredRepository: (repository: string) => normalizeFixtureRepository(repository) === 'acme/widgets',
     getBotUsername: () => undefined,
     getFollowupKeywords: () => [],
     getUserWhitelist: () => [],

@@ -121,7 +121,7 @@ Adjust agent defaults and routing in the Web UI. Environment variables are mainl
 
 Use `ANTIGRAVITY_TIMEOUT_MS` for Antigravity runs and configure Antigravity model labels such as `llm-antigravity-hydrogen`, `llm-antigravity-neon`, and `llm-antigravity-opus55` in AI Agents.
 
-Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Carbon and Claude support low / medium / high, Hydrogen and Neon also support extra high, and GPT-OSS uses medium.
+Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Carbon and Claude support low / medium / high, and Hydrogen, Neon and Helium also support extra high, and GPT-OSS uses medium.
 
 ## Monitoring
 

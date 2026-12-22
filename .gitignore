@@ -18,6 +18,8 @@ coverage/
 *.swp
 *.swo
 *~
+*.orig
+*.rej
 .config_repo/
 data/
 
