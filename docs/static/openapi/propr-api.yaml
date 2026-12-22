@@ -22463,6 +22463,12 @@ components:
         running:
           type: integer
           minimum: 0
+        oldestHeldSince:
+          description: Admission time of the oldest slot this revoked runner definition still holds; null if unknown.
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
         waiting:
           type: integer
           minimum: 0
@@ -22584,6 +22590,12 @@ components:
                       format: date-time
                     - type: "null"
                 enrolledAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+                revokedAt:
+                  description: When the enrolled machine was revoked; not a heartbeat or slot acquisition time.
                   anyOf:
                     - type: string
                       format: date-time

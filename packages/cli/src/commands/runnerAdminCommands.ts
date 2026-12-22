@@ -104,7 +104,7 @@ export function formatRunnerRow(runner: RunnerStatus, now = Date.now()): string[
   return [
     runner.id, runner.kind, osArch(runner), runner.connection, lastSeen(runner, now),
     `${count(limits.inferred)}/${count(limits.operator)}/${count(limits.effective)}`,
-    String(runner.running), String(runner.waiting), rateCell(runner), packagesCell(runner), healthCell(runner),
+    runner.connection === "revoked" && runner.running > 0 ? `${runner.running} held` : String(runner.running), String(runner.waiting), rateCell(runner), packagesCell(runner), healthCell(runner),
   ];
 }
 
@@ -123,6 +123,11 @@ function pad(headers: string[], rows: string[][]): (row: string[]) => string {
   return row => row.map((cell, column) => cell.padEnd(widths[column])).join("  ").trimEnd();
 }
 
+function timeEvidence(label: string, value: string | null | undefined, now: number): string {
+  const at = Date.parse(value ?? "");
+  return Number.isFinite(at) ? `${label} ${formatDuration((now - at) / 1000)} ago (${value}).` : `${label}: time unknown.`;
+}
+
 /** The runner table, with each provider-backed runner's machines indented under its row. */
 export function formatRunnerTable(runners: RunnerStatus[], now = Date.now()): string[] {
   const rows = runners.map(runner => formatRunnerRow(runner, now));
@@ -131,6 +136,12 @@ export function formatRunnerTable(runners: RunnerStatus[], now = Date.now()): st
   runners.forEach((runner, index) => {
     lines.push(line(rows[index]));
     if (runner.enrolment && runner.enrolment.runnerId !== runner.id) lines.push(`    enrolled machine: ${runner.enrolment.runnerId}`);
+    if (runner.connection === "revoked" && runner.running > 0) {
+      const revoked = runner.enrolment?.revokedAt;
+      const held = runner.oldestHeldSince;
+      lines.push(`    ${timeEvidence("Revoked", revoked, now)} The machine cannot reconnect to confirm cleanup.`);
+      lines.push(`    ${timeEvidence("Oldest slot acquired", held, now)} Slot counts do not confirm a live run.`);
+    }
     if (runner.provider) {
       const { provider } = runner;
       const live = runner.machines.filter(machine => machine.state !== "destroyed").length;

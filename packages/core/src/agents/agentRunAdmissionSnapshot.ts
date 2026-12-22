@@ -118,6 +118,8 @@ export interface AgentAdmissionAgentReport {
 
 export interface AgentAdmissionRunnerReport {
     runner: string;
+    /** Operator status only: earliest admission for a slot charged on this definition; unknown if any charged record has no time. */
+    oldestHeldAt?: number | null;
     /** The runner's operator limit (its runner definition); null = limited by the global limit only. */
     limit: number | null;
     /** What the limit is compared with: holders executing on the runner, except nested executions charged under a parent on the same runner. */
@@ -169,7 +171,7 @@ export interface AgentRunAdmissionSnapshot {
     unavailable?: string;
 }
 
-interface HolderRecord { state: AgentAdmissionHolderState; deadline?: number; alias?: string; runner?: string; parent?: string; shared?: boolean; runnerShared?: boolean }
+interface HolderRecord { admitted?: number; state: AgentAdmissionHolderState; deadline?: number; alias?: string; runner?: string; parent?: string; shared?: boolean; runnerShared?: boolean }
 
 const emptyStates = (): AgentAdmissionStateCounts => ({ reserved: 0, running: 0, draining: 0, recovering: 0, total: 0 });
 const emptyWaiting = (): AgentAdmissionWaitingCounts => ({ total: 0, globalLimit: 0, agentCeiling: 0, runnerLimit: 0, recovering: 0, starting: 0 });
@@ -204,6 +206,8 @@ export interface AgentRunAdmissionSnapshotOptions {
     queuePrefix?: string;
     /** Operator limit per runner id; defaults to the runner definitions loaded in this process. */
     runnerLimits?: Readonly<Record<string, number>>;
+    /** Include aggregate slot age for the admin runner read model, not the general admission report. */
+    includeRunnerSlotAges?: boolean;
 }
 
 function loadedRunnerLimits(): Record<string, number> {
@@ -381,7 +385,16 @@ function globalSettings(config: AdmissionConfig, env: NodeJS.ProcessEnv) {
     };
 }
 
-async function admissionPart(client: Redis, config: AdmissionConfig, env: NodeJS.ProcessEnv, { prefix, runnerLimits }: { prefix?: string; runnerLimits: Readonly<Record<string, number>> }) {
+function recordHeldAge(entry: AgentAdmissionRunnerReport, record: HolderRecord, now: number): void {
+    if (record.runnerShared || entry.oldestHeldAt === null) return;
+    const at = record.admitted;
+    entry.oldestHeldAt = typeof at === 'number' && Number.isSafeInteger(at) && at >= 0 && at <= now
+        ? Math.min(at, entry.oldestHeldAt ?? at) : null;
+}
+
+async function admissionPart(client: Redis, config: AdmissionConfig, env: NodeJS.ProcessEnv, { prefix, runnerLimits, includeRunnerSlotAges }: {
+    prefix?: string; runnerLimits: Readonly<Record<string, number>>; includeRunnerSlotAges?: boolean;
+}) {
     const [holdersKey, configKey, waitingKey] = agentAdmissionKeys(config.instance);
     const [nowRaw, holdersFlat, waitingFlat, detailsFlat, storedConfig] = await client.eval(
         SNAPSHOT_SCRIPT, 4, holdersKey, waitingKey, agentAdmissionDetailsKey(config.instance), configKey,
@@ -390,7 +403,9 @@ async function admissionPart(client: Redis, config: AdmissionConfig, env: NodeJS
     const tally = new AdmissionTally(config.aliasLimits ?? {}, Number(nowRaw), details, runnerLimits);
     for (const [token, value] of pairs(holdersFlat)) {
         const record = parseJson<HolderRecord>(value);
-        if (record) tally.holder(token, record);
+        if (!record) continue;
+        tally.holder(token, record);
+        if (includeRunnerSlotAges && record.runner) recordHeldAge(tally.runner(record.runner), record, Number(nowRaw));
     }
     for (const token of (waitingFlat ?? []).map(String)) tally.waiter(token);
     const deferred = new Set<string>();
@@ -447,7 +462,7 @@ export async function readAgentRunAdmissionSnapshot(options: AgentRunAdmissionSn
         if (invalid !== undefined) return { ...base, ...slots, unavailable: invalid };
         if (!config) return { ...base, ...slots };
         try {
-            return { ...base, ...await admissionPart(client, config, env, { prefix: options.queuePrefix, runnerLimits: options.runnerLimits ?? loadedRunnerLimits() }), ...slots };
+            return { ...base, ...await admissionPart(client, config, env, { prefix: options.queuePrefix, runnerLimits: options.runnerLimits ?? loadedRunnerLimits(), includeRunnerSlotAges: options.includeRunnerSlotAges }), ...slots };
         } catch (error) {
             logger.warn({ error: (error as Error).message }, 'Agent admission snapshot unavailable');
             return { ...base, ...slots, unavailable: REDIS_UNAVAILABLE };
