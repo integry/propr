@@ -34,6 +34,7 @@ for (const shell of shells) {
     await installKeyboardViewport(page, layout);
     const requests = await fixture(page);
     await stubGoals(page);
+    await serveInter(page);
     await page.goto(shell.path);
     const dialog = page.getByRole('dialog', { name: shell.name });
     const prompt = dialog.getByLabel('Prompt', { exact: true });
@@ -41,6 +42,8 @@ for (const shell of shells) {
     const close = dialog.getByRole('button', { name: shell.close });
     const layer = page.locator('body > .app-modal-layer');
     await expect(prompt).toBeFocused();
+    // Compare keyboard geometry in the same font: a fallback-to-Inter swap can recenter the dialog.
+    await expect.poll(() => interStatus(page), { message: 'Inter loaded before measuring' }).toEqual(['loaded']);
     const before = (await close.boundingBox())!;
     const full = { height: layout.height, offsetTop: 0 };
     await expectShown([heading, close], full);
