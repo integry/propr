@@ -15,9 +15,19 @@ Use a client that supports remote MCP with browser sign-in. Enable MCP on your P
 
 If your client supports reusable skills, install the [ProPR Dot worker skill](https://github.com/integry/propr/tree/main/skills/propr-dot-worker) from the matching ProPR release using the client's skill installation process. Install the entire `skills/propr-dot-worker` folder, or add its `SKILL.md` as reusable instructions if that is how your client manages skills. This is a separate step from connecting the MCP server; neither step starts a loop. The live worker may also expose `get_dot_worker_instructions` for a short, read-only guide. That tool neither grants permission nor starts work. The skill is for the external worker client, not the ProPR Extension Library, which would attach instructions to ProPR tasks instead. A client without a compatible MCP OAuth connection or skill installation flow does not gain those capabilities from this guide.
 
+### Identify each connected Dot
+
+Use the **same worker endpoint** for every Dot, but authorize a **separate connection** for each. To match a Dot to its row in **Connected apps**, ask it to call `get_dot_worker_instructions` and return just its `workerConnectionId`. Compare that value to the row's **Worker connection ID**. This read does not check the queue. The ID is a reference, not a credential: knowing it cannot claim, renew or complete work.
+
+Each connection can compete for eligible work in the shared queue, but only the claimant can update its live lease. Refreshing a connection's OAuth token keeps its ID. Revoking a grant disables that connection without revoking other Dots; authorizing a replacement creates a new ID. If two Dots report the same ID, they are using the same authorization and ProPR cannot distinguish them. Connect each separately before assigning different wake mailboxes. A Dot's name or email address is not proof of its identity.
+
 <a id="email-wake" />
 
 ### Optional email wake
+
+Use the single address for an existing installation, or disable single-address wake and configure **Connected Dots**. Each connected Dot uses the same worker MCP endpoint. Match its connection ID from the worker instructions, give it an optional display name and enter that Dot’s own Dotmail address. Separate consents remain separate even with the same name or mailbox; reconnecting requires configuring the new connection. All workers use the **same authenticated SMTP sender**. A successful owner-originated mail verifies only that owner-to-Dot path; it does not prove that the relay's sender can wake a second Dot. Verify acceptance and sender authentication for each configured destination. If the sender isn't accepted for a Dot, leave its email wake off and use normal polling.
+
+For a new burst of eligible work, ProPR nudges at most one enabled connection, preferring the mailbox whose last send attempt is oldest. The notice contains no task details. It does not reserve anything: another authorized worker may poll first. Expired/revoked connections are excluded; if a connection changes just before sending, ProPR can omit the notice. Assignments remain available through normal polling, and enabling a new destination never replays old notices.
 
 Keep the scheduled check as a fallback. If Dotmail supports externally sent mail and sender-authenticated watches for your Dot, ProPR can nudge it when new Dot assignments enter the queue. An email **does not carry an assignment**, authorize a new repository, or change which tasks the worker may claim.
 

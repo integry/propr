@@ -6,9 +6,11 @@ const preferences = {
   enabled: z.boolean(),
   recipient: z.string().describe('A single Dot email address, or an empty string when disabled.'),
 };
-const update = component('DotWakeEmailUpdate', z.object(preferences).strict(), 'Change the optional Dot email wake-up preferences.');
+const worker = z.object({ ...preferences, connectionId: z.string().uuid(), generation: z.string().uuid(), label: z.string().max(80) }).strict();
+const update = component('DotWakeEmailUpdate', z.union([z.object(preferences).strict(), worker]), 'Change the optional Dot email wake-up preferences.');
 const settings = component('DotWakeEmailSettings', z.object({
   ...preferences,
+  workers: z.array(worker).describe('Currently eligible Dot worker connections; names and email addresses do not authorize a worker.'),
   relayConfigured: z.boolean().describe('The server has relay settings; this is not a delivery check.'),
   sender: z.string().nullable().describe('The configured sender address, without credentials.'),
 }).strict(), 'Private settings for administrators who manage agents.');

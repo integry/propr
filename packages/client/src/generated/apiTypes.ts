@@ -617,6 +617,15 @@ export interface DotWakeEmailSettings {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
+  /** Currently eligible Dot worker connections; names and email addresses do not authorize a worker. */
+  workers: {
+    enabled: boolean;
+    /** A single Dot email address, or an empty string when disabled. */
+    recipient: string;
+    connectionId: string;
+    generation: string;
+    label: string;
+  }[];
   /** The server has relay settings; this is not a delivery check. */
   relayConfigured: boolean;
   /** The configured sender address, without credentials. */
@@ -624,11 +633,18 @@ export interface DotWakeEmailSettings {
 }
 
 /** Change the optional Dot email wake-up preferences. */
-export interface DotWakeEmailUpdate {
+export type DotWakeEmailUpdate = {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
-}
+} | {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  connectionId: string;
+  generation: string;
+  label: string;
+};
 
 /** A refused queue action. */
 export interface EpicQueueActionError {

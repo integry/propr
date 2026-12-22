@@ -1022,4 +1022,5 @@ export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services
 
 export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
 
+export { dotWorkerRepositoryPattern, monitoredDotWorkerRepositories } from './agents/dot/dotWorkerRepositories.js';
 export { assertCompatibleQueueLayout, checkApiQueueLayouts, checkRuntimeQueueLayout } from './queue/queueCompatibility.js';
