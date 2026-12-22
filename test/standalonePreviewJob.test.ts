@@ -3,7 +3,7 @@ import test, { after } from 'node:test';
 import { db } from '@propr/core';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { checkPreviewPolicy, executeStandalonePreview, headArchive, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
+import { checkPreviewPolicy, executeStandalonePreview, headArchive, matchesPreviewRevision, readPreviewComment, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
 import type { CaptureRequest } from '../src/jobs/previewSandbox.js';
 
 after(() => db.destroy());
@@ -42,7 +42,7 @@ test('an edit or revoked access before capture or publication does not publish',
             check: async () => before || count++ > 0 ? undefined : checked,
             failure: async () => { notices++; }, publish: async () => assert.fail(),
         }));
-        assert.equal(result.status, 'cancelled'); assert.equal(notices, before ? 0 : 1);
+        assert.equal(result.status, 'cancelled'); assert.equal(notices, 0);
     }
 });
 test('missing requested media does not turn a partial result into success', async () => {
@@ -88,4 +88,25 @@ test('GitHub archive transport requests the pinned tarball and consumes a stream
     } } });
     assert.deepEqual(await headArchive(api as unknown as Parameters<typeof headArchive>[0], 'integry', 'fixture', sha), Buffer.from([31, 139, 8]));
     assert.equal(url, 'https://api.github.com/repos/integry/fixture/tarball/' + sha);
+});
+
+
+test('exact source revision prevents edit-then-restore from reusing a request; hidden/deleted comments cancel without retry', async () => {
+    const created = '2026-03-15T12:00:00Z';
+    const changed = '2026-03-15T12:01:00Z';
+    const restored = '2026-03-15T12:02:00Z';
+    assert.equal(matchesPreviewRevision({ created_at: created, updated_at: restored }, created, changed), false);
+    assert.equal(matchesPreviewRevision({ created_at: created, updated_at: changed }, created, changed), true);
+    assert.equal(matchesPreviewRevision({ created_at: created }, created, created), true);
+    assert.equal(matchesPreviewRevision({ created_at: created }, created, undefined), false);
+    assert.equal(await readPreviewComment(async () => { throw Object.assign(new Error(), { status: 404 }); }), undefined);
+    await assert.rejects(() => readPreviewComment(async () => { throw Object.assign(new Error('unavailable'), { status: 503 }); }), /unavailable/);
+});
+
+
+test('capture failure after withdrawal does not patch the PR', async () => {
+    let n = 0;
+    const result = await executeStandalonePreview(deps({ check: async () => n++ === 0 ? checked : undefined,
+        capture: async () => { throw new Error('ineligible'); }, publish: async () => assert.fail(), failure: async () => assert.fail() }));
+    assert.equal(result.status, 'cancelled');
 });

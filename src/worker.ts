@@ -379,7 +379,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         concurrency: workerConcurrency,
         workerFactory: createWorker,
         processors: {
-            processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob, processPullRequestPreviewJob,
+            processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob,
+            processPullRequestPreviewJob: job => processPullRequestPreviewJob(job, id => heartbeatRedis.get(`worker:abort:${id}`)),
             processTaskImportJob,
             processSystemTaskJob,
             processMergeConflictJob,
