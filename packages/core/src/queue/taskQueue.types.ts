@@ -230,6 +230,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     commandCommentId?: number;
     /** Creation time of the GitHub comment that established the queued command context. */
     commandCommentCreatedAt?: string;
+    /** Exact accepted GitHub revision timestamp, required for capture-only preview work. */
+    commandCommentUpdatedAt?: string;
     /** GitHub resource type of the comment that established the queued command context. */
     commandCommentType?: 'review' | 'issue';
     /** Ultrafix-specific settings when commandMode is 'ultrafix' */

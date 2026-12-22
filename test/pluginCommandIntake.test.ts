@@ -61,6 +61,7 @@ await mock.module('bullmq', {
                 getWaiting: mock.fn(async () => mockWaitingJobs),
                 getDelayed: mock.fn(async () => mockDelayedJobs),
                 getJob: mock.fn(async (id: string) => mockStoredJobs.get(id)),
+                getJobs: mock.fn(async () => [...mockStoredJobs].map(([id, job]) => ({ ...job, id, remove: async () => mockStoredJobs.delete(id) }))),
             };
         },
         QueueEvents: function QueueEvents() {
@@ -70,6 +71,7 @@ await mock.module('bullmq', {
             return { on: mock.fn(), close: mock.fn() };
         },
         Job: class {},
+        UnrecoverableError: class extends Error {},
     },
 });
 
@@ -189,7 +191,7 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
 });
 
 // Import module under test AFTER mocks
-const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
+const { handleCommentEdited, processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 const { processIssueCommentCommand } = await import('../packages/core/src/webhook/issueCommentCommands.js');
 const { resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer, setPluginCommandWriteGrantDiscarder } = await import('../packages/core/src/plugins/pluginCommands.js');
 const { setPluginCommandEnqueuer } = await import('../packages/core/src/plugins/pluginCommandDeliveries.js');
@@ -358,6 +360,8 @@ function createMockRedis() {
         lpush: mock.fn(async () => 1),
         ltrim: mock.fn(async () => 'OK'),
         rpush: mock.fn(async () => {}),
+        zadd: mock.fn(async () => 1),
+        zremrangebyrank: mock.fn(async () => 0),
         expire: mock.fn(async () => {}),
         _store: store,
     };
@@ -422,6 +426,69 @@ describe('capture-only pull request preview intake', () => {
         const altered = { ...prComment('/preview image changed text'), action: 'edited', sender: { ...inline.sender, login: 'other-editor' } } as IssueCommentEvent;
         assert.equal((await processCommentEvent(altered, 'issue_comment', 'preview-edit', ctx)).reason, 'preview_refused');
         assert.equal(queued().length, 1);
+    });
+    test('accepted authored edits retain their revision and credential-only warnings do not pause capture', async () => {
+        for (const blocker of ['agent_credentials_missing', 'default_model_missing', 'runtime_unavailable', 'worker_unavailable', 'worker_starting'] as const) {
+            github();
+            const ctx = { ...config(), readIntakeBlocker: async () => blocker };
+            const comment = prComment('/preview', 714);
+            const updated = '2026-12-22T00:01:00Z';
+            const event = { ...comment, action: 'edited', sender: comment.comment.user, comment: { ...comment.comment, updated_at: updated } } as IssueCommentEvent;
+            const before = queued().length;
+            const disposition = await processCommentEvent(event, 'issue_comment', 'preview-readiness', ctx);
+            if (blocker === 'agent_credentials_missing' || blocker === 'default_model_missing') {
+                assert.equal(disposition.status, 'accepted');
+                assert.equal(queued().length, before + 1);
+                assert.equal((queued().at(-1)?.data as { commandCommentUpdatedAt?: string }).commandCommentUpdatedAt, updated);
+            } else {
+                assert.equal(disposition.reason, blocker);
+                assert.equal(queued().length, before);
+            }
+            assert.equal((await processCommentEvent(prComment('/review'), 'issue_comment', 'ordinary-readiness', ctx)).reason, blocker);
+        }
+    });
+    test('webhook edits withdraw the earlier job and a paused runtime cannot replace it', async () => {
+        github();
+        let readiness: 'agent_credentials_missing' | 'runtime_unavailable' = 'agent_credentials_missing';
+        const ctx = { ...config(), processCommentEvent, readIntakeBlocker: async () => readiness };
+        const comment = prComment('/preview', 714);
+        const first = '2026-12-22T00:01:00Z', latest = '2026-12-22T00:02:00Z';
+        assert.equal((await processCommentEvent(comment, 'issue_comment', 'preview-webhook-create', ctx)).status, 'accepted');
+        const initial = queued()[0].options.jobId;
+        const edit = (updated_at: string) => ({ ...comment, action: 'edited', sender: comment.comment.user, comment: { ...comment.comment, updated_at } }) as IssueCommentEvent;
+        await handleCommentEdited(edit(first), 'issue_comment', 'preview-webhook-edit', ctx);
+        assert.equal(mockStoredJobs.has(initial), false);
+        assert.equal(queued().length, 2);
+        const revised = queued()[1].options.jobId;
+        assert.notEqual(initial, revised, 'identical restored text is still a new revision');
+        assert.equal(ctx.redisClient._store.has(`worker:abort:${initial}`), true);
+        assert.equal((queued()[1].data as { commandCommentUpdatedAt?: string }).commandCommentUpdatedAt, first);
+        readiness = 'runtime_unavailable';
+        await handleCommentEdited(edit(latest), 'issue_comment', 'preview-webhook-pause', ctx);
+        assert.equal(mockStoredJobs.has(revised), false);
+        assert.equal(queued().length, 2);
+    });
+    test('polling continues past model-blocked prose to an unedited preview with known revision, never an edited or unknown one', async () => {
+        github();
+        const { pollForPullRequestComments } = await import('../src/polling/prCommentPolling.js');
+        const ctx = { ...config(), readIntakeBlocker: async () => 'default_model_missing' as const, resolveReceiptAuthor: async () => 'propr[bot]' };
+        const first = '2026-12-21T23:00:00Z', latest = '2026-12-22T00:00:00Z';
+        ctx.redisClient._store.set('pr-command-polling:since:testowner/testrepo', String(Date.parse(first)));
+        const issueComments = [
+            { ...prComment('propr regular follow-up', 710).comment, created_at: first, updated_at: first },
+            { ...prComment('/preview image edited', 711).comment, created_at: first, updated_at: latest },
+            { ...prComment('/preview image unknown', 712).comment, created_at: first, updated_at: undefined },
+            { ...prComment('/preview image valid', 713).comment, created_at: latest, updated_at: latest },
+        ];
+        await pollForPullRequestComments({
+            paginate: async <T>(route: string) => (route.endsWith('/pulls') ? [{ number: 42, title: 'Preview branch', head: { ref: 'review-head' }, labels: [{ name: 'AI' }] }] :
+                route.includes('/issues/') ? issueComments : []) as T[],
+        }, 'TestOwner/TestRepo', 'preview-poll', ctx as never);
+        assert.equal(queued().length, 1);
+        assert.equal(queued()[0].name, 'processPullRequestPreview');
+        const data = queued()[0].data as { commandCommentId?: number; commandCommentUpdatedAt?: string };
+        assert.equal(data.commandCommentId, 713);
+        assert.equal(data.commandCommentUpdatedAt, latest);
     });
     test('invalid options, denied write, disabled policy, closed, fork and unverifiable head never dispatch', async () => {
         for (const [command, permission, enabled, repo, state, sha] of [

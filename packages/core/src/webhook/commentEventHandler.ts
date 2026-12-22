@@ -1,4 +1,4 @@
-import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
+import { isCodingAgentCapabilityBlocker, skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { parentScopeFromCommentJob, parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import { antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 /* eslint-disable max-lines */
@@ -276,7 +276,8 @@ export async function handleCommentEdited(payload: CommentPayload, eventType: Co
         'comment_edited', config.redisClient, correlatedLogger);
     // The edit withdraws the old request even during a pause. Admitting the
     // replacement requires readiness, including after the queue cleanup above.
-    if (await config.readIntakeBlocker?.()) return;
+    const blocker = await config.readIntakeBlocker?.();
+    if (blocker && !(parseSlashCommand(comment.body)?.command === 'preview' && isCodingAgentCapabilityBlocker(blocker))) return;
     await withGitHubCaller('edited_comment', () => config.processCommentEvent?.(payload, eventType, correlationId, config));
 }
 
@@ -333,6 +334,9 @@ async function handlePreviewCommand(opts: SlashCommandHandlerOptions, commandMet
     // Only GitHub knows who changed a comment; never attribute another editor's instructions to its author.
     if (payload.action === 'edited' && (!payload.sender?.login || payload.sender.login.toLowerCase() !== commentAuthor.toLowerCase())) {
         return { state: 'refused', message: 'Please post a new preview request as yourself.' };
+    }
+    if (!comment.updated_at || !Number.isFinite(Date.parse(comment.updated_at))) {
+        return { state: 'refused', message: 'A verifiable GitHub comment revision is required.' };
     }
     const result = await authorizePreviewCommand(eventContext, payload.comment?.user, commandMeta);
     if ('message' in result) return { state: 'refused', message: result.message };
@@ -1164,7 +1168,7 @@ async function explainUnsupportedCommand({ owner, repo, prNumber }: RepoContext,
 }
 
 async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'> & { parsedCommand: ReturnType<typeof parseSlashCommand>; isForeignOrigin: () => Promise<boolean> },
-    skipIfPaused: () => Promise<DeliveryDisposition | null>): Promise<DeliveryDisposition | null> {
+    skipIfPaused: (captureOnly?: boolean) => Promise<DeliveryDisposition | null>): Promise<DeliveryDisposition | null> {
     const { parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
     const { owner, repo, prNumber } = gateCheck.repoContext;
     const { redisClient } = config;
@@ -1180,7 +1184,7 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
     // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
     const receiptKey = commandName !== 'scope' ? key : undefined;
     if (parsedCommand) {
-        const skipped = await skipIfPaused();
+        const skipped = await skipIfPaused(parsedCommand.command === 'preview');
         if (skipped) return skipped;
         return rememberCommandDisposition(redisClient, receiptKey, await processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck }));
     }
@@ -1267,8 +1271,9 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return { status: 'ignored', reason: 'author_not_assigned' };
     }
 
-    const skipIfPaused = async (): Promise<DeliveryDisposition | null> => {
+    const skipIfPaused = async (captureOnly = false): Promise<DeliveryDisposition | null> => {
         const blocker = await config.readIntakeBlocker?.();
+        if (captureOnly && isCodingAgentCapabilityBlocker(blocker)) return null;
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
@@ -1539,7 +1544,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         } : {}),
         ...(llmOverride ? { llmOverride } : {}),
         ...(ultrafixMeta ? { ultrafixMeta } : {}),
-        ...(options.previewHeadSha ? { previewHeadSha: options.previewHeadSha } : {}),
+        ...(options.previewHeadSha ? { previewHeadSha: options.previewHeadSha, commandCommentUpdatedAt: comment.updated_at } : {}),
         ...options.startup,
         ...(pluginCommand ? { pluginCommand } : {}),
     };
