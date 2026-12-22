@@ -22,7 +22,7 @@ export {
     type UsageLimitError, type GenericErrorOptions
 } from './errorHandlers.js';
 import type { ClaudeCodeResponse, IssueJobData, IssuePublicationCheckpoint, WorkerStateManager, WorktreeInfo, CommitResult, RepoValidationResult, CompletionCommentParts, PushFailureRecord, ReviewConfig } from '@propr/core';
-import { PR_BODY_MAX_LENGTH, extractAcceptanceCriteria, rewriteWorkspaceLinks, stripStatusSlot, type PrBodyPiece } from '@propr/shared';
+import { PR_BODY_MAX_LENGTH, inspectAcceptanceCriteria, rewriteWorkspaceLinks, stripStatusSlot, type PrBodyPiece } from '@propr/shared';
 import { loadPullRequestTemplate, recordPullRequestTemplateError } from './pullRequestTemplate.js';
 import { readReviewDigestChanges, recordReviewDigest } from './reviewDigestLazy.js';
 import { taskPageUrl } from './taskPageUrl.js';
@@ -257,9 +257,10 @@ async function renderIssuePullRequest(
     const baseBranch = issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main';
 
     const links = { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, headSha: commitResult?.commitHash, workspacePath: worktreeInfo.worktreePath };
+    const acceptance = inspectAcceptanceCriteria(options.issueBody);
     const completion = await generateCompletionCommentParts(claudeResult, { number: issueRef.number, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName },
         { taskUrl: taskPageUrl(options.taskId), headSha: links.headSha, workspacePath: links.workspacePath, review: { changes: await readReviewDigestChanges(worktreeInfo.worktreePath, options.diffBase, commitResult !== null, correlatedLogger),
-            config: options.review, acceptanceCriteria: extractAcceptanceCriteria(options.issueBody) } });
+            config: options.review, acceptanceCriteria: acceptance.criteria, acceptanceCriteriaIncomplete: acceptance.incomplete } });
     await recordReviewDigest(options.taskId, completion.reviewDigest, correlatedLogger, options.stateManager);
     const visualPreviewSection = visualPreview && commitResult
         ? renderVisualPreviewSection({

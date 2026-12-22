@@ -17,7 +17,7 @@ export function createRelevanceRoutes() {
         return;
       }
 
-      const { repository, prompt } = req.body;
+      const { repository, prompt } = req.body ?? {};
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'Repository is required' });

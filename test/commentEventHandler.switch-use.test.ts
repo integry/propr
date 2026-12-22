@@ -63,9 +63,10 @@ await mock.module('bullmq', {
                 getDelayed: mock.fn(async () => mockDelayedJobs),
                 getJobs: mock.fn(async () => [...mockActiveJobs, ...mockWaitingJobs, ...mockDelayedJobs]),
                 keys: { delayed: mockDelayedKey },
-                client: Promise.resolve({
+                toKey: () => mockDelayedKey,
+                getBackend: () => ({ client: Promise.resolve({
                     zscore: async (key: string, id: string) => key === mockDelayedKey && id in mockDelayedRunAt ? String(mockDelayedRunAt[id] * 0x1000) : null,
-                }),
+                }) }),
             };
         },
         QueueEvents: function QueueEvents() {

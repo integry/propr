@@ -199,7 +199,7 @@ test('the queue evidence reads the job by ID and counts only the latest instance
       getJob: async (jobId: string) => jobs[jobId] ? { ...jobs[jobId], getState: async () => jobs[jobId].state } : undefined,
       client: Promise.resolve({ zrangebyscore: async (...args: unknown[]) => { calls.push(args); return log; } }),
     };
-    const store = queueSubmissionIntakeEvidence(() => queue);
+    const store = queueSubmissionIntakeEvidence(() => queue, () => queue.client);
     assert.deepEqual(await store.job(JOB_ID), { state: 'absent' });
     assert.deepEqual(await store.failures(row), { timestamp: created + 1, failures: 3, reason: ADMISSION });
     // A failure recorded as the instance's last marks it, however few attempts failed; an older instance's mark does not carry over.
@@ -360,7 +360,7 @@ test('the queue evidence finds an intake\'s failures past any number of unrelate
         return page;
       },
     };
-    const store = queueSubmissionIntakeEvidence(() => ({ getJob: async () => undefined, client }));
+    const store = queueSubmissionIntakeEvidence(() => ({ getJob: async () => undefined }), () => client);
     assert.deepEqual(await store.failures(row), { timestamp: created + 2 * FAILURE_LOG_PAGE, failures: 3, reason: ADMISSION });
     assert.deepEqual(pages, [0, FAILURE_LOG_PAGE, 2 * FAILURE_LOG_PAGE]);
     // And so a legacy submission waiting on that exhausted intake is settled.

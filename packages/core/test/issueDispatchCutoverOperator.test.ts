@@ -19,7 +19,7 @@ import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDis
 import { parseCutoverArgs } from '../../../scripts/issue-dispatch-cutover.js';
 
 const proof = { producersStopped: true, executionsReconciled: true };
-const empty = { isPaused: async () => true, getJobs: async () => [] };
+const empty = { toKey: (key: string) => key, getBackend: () => ({ client: Promise.resolve({ llen: async () => 0 }) }), isPaused: async () => true, getJobs: async () => [] };
 async function setup(t: TestContext, applied = dispatchMigrations.length) {
     const dir = await mkdtemp(join(tmpdir(), 'propr-cutover-operator-'));
     const filename = join(dir, 'test.sqlite');

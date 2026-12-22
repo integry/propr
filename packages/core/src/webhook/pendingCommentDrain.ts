@@ -30,11 +30,9 @@ type IssueQueue = Awaited<ReturnType<typeof getIssueQueue>>;
  * Undefined when the run time cannot be read.
  */
 async function delayedJobRunsAt(queue: IssueQueue, jobId: string | undefined): Promise<number | undefined> {
-    const delayedKey = (queue as { keys?: { delayed?: string } }).keys?.delayed;
-    const client = (queue as { client?: Promise<{ zscore: (key: string, member: string) => Promise<string | null> }> }).client;
-    if (!jobId || !delayedKey || !client) return undefined;
+    if (!jobId) return undefined;
     try {
-        const score = await (await client).zscore(delayedKey, jobId);
+        const score = await (await queue.getBackend().client).zscore(queue.toKey('delayed'), jobId);
         if (score === null || score === undefined) return undefined;
         const runsAt = Math.floor(Number(score) / 0x1000);
         return Number.isFinite(runsAt) ? runsAt : undefined;
