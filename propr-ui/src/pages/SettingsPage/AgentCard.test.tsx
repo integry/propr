@@ -91,6 +91,21 @@ describe('AgentCard', () => {
     expect(screen.getByRole('button', { name: /^Select Pi GPT-6\.2 Astra from pi/ })).toBeInTheDocument();
   });
 
+  it('folds the legacy Pi Claude Opus/Sonnet 5.5 presets below the 5.6 models', () => {
+    const opus56 = 'pi-anthropic/claude-opus-5-6';
+    const sonnet56 = 'pi-anthropic/claude-sonnet-5-6';
+    const supportedModels = [opus56, sonnet56, 'pi-anthropic/claude-opus-5-5', 'pi-anthropic/claude-sonnet-5-5'];
+    renderCard({ agent: { ...agent, type: 'pi', alias: 'pi', defaultModel: opus56, supportedModels } });
+    fireEvent.click(screen.getByRole('button', { name: 'Expand pi models' }));
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Opus 5\.6 from pi/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Sonnet 5\.6 from pi/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Select Pi Claude Opus 5\.5 from pi/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Select Pi Claude Sonnet 5\.5 from pi/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 legacy models' }));
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Opus 5\.5 from pi/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Sonnet 5\.5 from pi/ })).toBeInTheDocument();
+  });
+
   it.each(['not_ready', 'invalid'] as const)('leaves Pi models selectable when only the store reports %s', status => {
     const defaultModel = 'pi-openai-codex/gpt-6.3-astra';
     const customModel = 'pi-custom/local-model';

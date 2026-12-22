@@ -63,7 +63,7 @@ const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
     'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2', 'gpt-5-mini', 'gpt-5-nano',
   ]),
   vibe: new Set(['zai-glm-5-3']),
-  pi: new Set(['pi-openai-codex/gpt-6.2-astra']),
+  pi: new Set(['pi-anthropic/claude-opus-5-5', 'pi-anthropic/claude-sonnet-5-5', 'pi-openai-codex/gpt-6.2-astra']),
 };
 
 const isLegacyModel = (agentType: AgentType, modelId: string) =>

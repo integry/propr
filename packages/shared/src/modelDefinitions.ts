@@ -84,6 +84,9 @@ export const CODEX_MODELS: ModelInfo[] = [
   { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', shortName: 'GPT-6.2 Sol', shortAlias: 'gpt62-sol', githubLabel: 'llm-codex-gpt62-sol', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-sol', minAgentVersion: '0.169.0' },
   { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', shortName: 'GPT-6.1 Terra', shortAlias: 'gpt61-terra', githubLabel: 'llm-codex-gpt61-terra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.1-terra', minAgentVersion: '0.165.0' },
   { id: 'gpt-6-luna', name: 'GPT-6 Luna', shortName: 'GPT-6 Luna', shortAlias: 'gpt6-luna', githubLabel: 'llm-codex-gpt6-luna', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6-luna', minAgentVersion: '0.155.0' },
+  // Legacy Opus/Sonnet 5.5 (still served; superseded by the 5.6 models) stay selectable
+  { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
+  { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   // Superseded by GPT-6.3 Astra; a legacy entry that stays selectable
   { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'gpt62-astra', githubLabel: 'llm-codex-gpt62-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra', minAgentVersion: '0.169.0' },
   // Superseded by GPT-6.2 Astra and GPT-6.2 Sol; legacy entries that stay selectable
@@ -182,16 +185,20 @@ export const VIBE_MODELS: ModelInfo[] = [
 // Pi coding agent models. ProPR IDs are `pi-<provider>/<model>` and run as
 // `pi --model <provider>/<model>`; any provider/model Pi knows can be added to
 // an agent's supportedModels the same way. Defaults use providers on Pi's
-// egress allowlist, checked against the Pi 1.10.0 bundled catalog (2026-12-12).
+// egress allowlist, checked against the Pi 1.11.0 bundled catalog (2026-12-22).
 export const PI_MODELS: ModelInfo[] = [
-  { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
-  { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
+  // Claude Opus/Sonnet 5.6 first appear in the Pi 1.11.0 (pi-ai 1.11.0) `anthropic` catalog.
+  { id: 'pi-anthropic/claude-opus-5-6', name: 'Pi Claude Opus 5.6', shortName: 'Claude Opus 5.6', shortAlias: 'opus56', githubLabel: 'llm-pi-opus56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.6', minAgentVersion: '1.11.0' },
+  { id: 'pi-anthropic/claude-sonnet-5-6', name: 'Pi Claude Sonnet 5.6', shortName: 'Claude Sonnet 5.6', shortAlias: 'sonnet56', githubLabel: 'llm-pi-sonnet56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.6', minAgentVersion: '1.11.0' },
   // GPT-6.3 Astra rejects the `off` and `minimal` thinking levels; Pi runs send `low` instead (piModelIds.ts).
   { id: 'pi-openai-codex/gpt-6.3-astra', name: 'Pi GPT-6.3 Astra', shortName: 'GPT-6.3 Astra', shortAlias: 'astra', githubLabel: 'llm-pi-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.3-astra' },
   { id: 'pi-google/gemini-4-argon', name: 'Pi Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-pi-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon' },
   // Replaces Devstral 2, which Mistral retired; saved Devstral 2 IDs and the
   // `llm-pi-devstral2` label run on it (piCompatibility.ts).
   { id: 'pi-openrouter/mistralai/mistral-medium-3-5', name: 'Pi Mistral Medium 3.5 (OpenRouter)', shortName: 'Mistral Medium 3.5', shortAlias: 'mistral-medium35', githubLabel: 'llm-pi-mistral-medium35', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/mistral-medium-3-5' },
+  // Legacy Opus/Sonnet 5.5 (still served; superseded by the 5.6 models) stay selectable
+  { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
+  { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   // Superseded by GPT-6.3 Astra; a legacy entry that stays selectable
   { id: 'pi-openai-codex/gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'gpt62-astra', githubLabel: 'llm-pi-gpt62-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra' },
 ];
@@ -313,7 +320,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: PI_MODELS.map(m => m.id),
     defaultAlias: 'pi',
     npmPackage: '@earendil-works/pi-coding-agent',
-    defaultCliVersion: '1.10.0'
+    defaultCliVersion: '1.11.0'
   }
 };
 

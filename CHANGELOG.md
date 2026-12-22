@@ -18,7 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explicit aliases. Claude agents still defaulting to Opus 5.5 (or Opus 5) are
   migrated to Opus 5.6 on startup. The Claude Code pin stays at 2.1.352 until
   2.1.354, the first release that lists the 5.6 models, reaches npm `stable`.
-  Antigravity, OpenCode and Pi keep their 5.5 entries.
+  Antigravity and OpenCode keep their 5.5 entries.
+- **Pi Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Pi catalog as
+  `pi-anthropic/claude-opus-5-6` (`llm-pi-opus56`, `pi-opus56`) and
+  `pi-anthropic/claude-sonnet-5-6` (`llm-pi-sonnet56`, `pi-sonnet56`), 1M
+  context, for Pi 1.11.0 or later. Pi Claude Opus 5.5 and Sonnet 5.5 move to
+  legacy and stay selectable through `llm-pi-opus55` and `llm-pi-sonnet55`.
 - **Runners: agent runs on other machines.** A machine with Docker joins an
   instance with `propr runner join <url> --token <token> --no-connect && propr runner install`
   (a systemd unit on Linux, a launchd user agent on macOS). It dials out, so it
@@ -99,6 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled agent versions (December 22 update).** Pi 1.11.0, with ProPR's own
+  `@earendil-works/pi-ai` moved to 1.11.0 to match Pi. Pi 1.11.0 adds Claude
+  Opus 5.6 and Sonnet 5.6 to its `anthropic` provider. The CLI flags ProPR
+  passes and Pi's built-in login providers are unchanged. Claude Code stays
+  at 2.1.352 (npm `stable`) and Antigravity at 1.6.1.
 - **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
   `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
   Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's

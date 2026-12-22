@@ -1,11 +1,11 @@
 /**
  * Built-ins for the Pi version shipped by ProPR. Source:
- * @earendil-works/pi-coding-agent@1.10.0 dist/core/model-runtime.js (registry)
+ * @earendil-works/pi-coding-agent@1.11.0 dist/core/model-runtime.js (registry)
  * and dist/cli/auth-login.js (includes auth.oauth or auth.apiKey.login);
- * @earendil-works/pi-ai@1.10.0 dist/providers/all.js and its descriptors.
+ * @earendil-works/pi-ai@1.11.0 dist/providers/all.js and its descriptors.
  * This is not a live inventory of a worker's extensions or custom CLI.
  */
-export const PI_LOGIN_CATALOG_VERSION = '1.10.0';
+export const PI_LOGIN_CATALOG_VERSION = '1.11.0';
 export const PI_BUILT_IN_LOGIN_PROVIDERS = [
   ['amazon-bedrock', 'Amazon Bedrock', 'key'], ['ant-ling', 'Ant Ling', 'key'],
   ['anthropic', 'Anthropic', 'both'], ['azure', 'Azure', 'key'], ['baseten', 'Baseten', 'key'],

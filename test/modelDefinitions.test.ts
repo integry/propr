@@ -337,6 +337,45 @@ test('Pi GPT-6.3 Astra takes the llm-pi-astra label; Pi GPT-6.2 Astra stays as a
     assert.strictEqual(PI_MODELS.filter(model => model.githubLabel === 'llm-pi-astra').length, 1);
 });
 
+test('Pi Claude Opus/Sonnet 5.6 lead the Pi catalog; Pi Opus/Sonnet 5.5 stay as legacy presets', () => {
+    const expected = [
+        ['pi-anthropic/claude-opus-5-6', 'opus56', 'llm-pi-opus56', 'anthropic/claude-opus-5.6', 'Claude Opus 5.6'],
+        ['pi-anthropic/claude-sonnet-5-6', 'sonnet56', 'llm-pi-sonnet56', 'anthropic/claude-sonnet-5.6', 'Claude Sonnet 5.6'],
+    ] as const;
+    for (const [id, shortAlias, githubLabel, openRouterId, shortName] of expected) {
+        const info = MODEL_INFO_MAP[id];
+        assert.strictEqual(info?.shortAlias, shortAlias);
+        assert.strictEqual(info?.githubLabel, githubLabel);
+        assert.strictEqual(info?.openRouterId, openRouterId);
+        assert.strictEqual(info?.shortName, shortName);
+        assert.strictEqual(info?.contextWindow, '1M');
+        assert.strictEqual(info?.minAgentVersion, '1.11.0');
+    }
+    const ids = PI_MODELS.map(model => model.id);
+    assert.deepStrictEqual(ids.slice(0, 2), ['pi-anthropic/claude-opus-5-6', 'pi-anthropic/claude-sonnet-5-6']);
+    for (const [legacy, alias, label] of [
+        ['pi-anthropic/claude-opus-5-5', 'opus55', 'llm-pi-opus55'],
+        ['pi-anthropic/claude-sonnet-5-5', 'sonnet55', 'llm-pi-sonnet55'],
+    ] as const) {
+        assert.ok(AGENT_DEFAULTS.pi.defaultModels.includes(legacy), `${legacy} stays selectable`);
+        assert.ok(ids.indexOf(legacy) > ids.indexOf('pi-openrouter/mistralai/mistral-medium-3-5'), `${legacy} is in the legacy section`);
+        assert.strictEqual(MODEL_INFO_MAP[legacy]?.shortAlias, alias);
+        assert.strictEqual(MODEL_INFO_MAP[legacy]?.githubLabel, label);
+    }
+});
+
+test('Pi CLI defaults agree and support every catalog model', () => {
+    assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, '1.11.0');
+    assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, AGENT_DEFAULT_VERSIONS.pi);
+    for (const { id, minAgentVersion } of PI_MODELS) {
+        if (!minAgentVersion) continue;
+        assert.ok(
+            AGENT_DEFAULT_VERSIONS.pi.localeCompare(minAgentVersion, undefined, { numeric: true }) >= 0,
+            `Pi default ${AGENT_DEFAULT_VERSIONS.pi} must be >= ${minAgentVersion} for ${id}`
+        );
+    }
+});
+
 test('GPT-6.2 Sol supersedes GPT-6.1 Sol; GPT-6 Astra and GPT-6.1 Sol stay as legacy entries', () => {
     const ids = CODEX_MODELS.map(model => model.id);
     assert.strictEqual(ids[1], 'gpt-6.2-sol');

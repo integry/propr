@@ -108,7 +108,9 @@ Pi routes to many providers, so its model IDs name the provider: `pi-<provider>/
 
 Mistral retired Devstral 2 (`devstral-2512`) on 2026-07-31, and OpenRouter and Pi 1.9.0 and later no longer offer it. The Pi preset `pi-openrouter/mistralai/devstral-2512` is replaced by Mistral Medium 3.5 through OpenRouter (`pi-openrouter/mistralai/mistral-medium-3-5`, label `llm-pi-mistral-medium35`), the model Mistral names as its replacement. Saved Devstral 2 selections, the `llm-pi-devstral2` label and the `pi-devstral2` alias run on Mistral Medium 3.5, and on startup Pi agents replace the Devstral 2 preset with it, keeping its custom label and reasoning setting.
 
-The bundled Pi is 1.10.0. From 1.9.0 its `codemode.inlineBudget` defaults to 0 (was 3000) and the `codemode` tool description is about a third as long; this mainly changes runs with tools on.
+The bundled Pi is 1.11.0. From 1.9.0 its `codemode.inlineBudget` defaults to 0 (was 3000) and the `codemode` tool description is about a third as long; this mainly changes runs with tools on.
+
+Claude Opus 5.6 (`pi-anthropic/claude-opus-5-6`, label `llm-pi-opus56`, alias `pi-opus56`) and Claude Sonnet 5.6 (`pi-anthropic/claude-sonnet-5-6`, label `llm-pi-sonnet56`, alias `pi-sonnet56`) are the Pi Anthropic presets and need Pi 1.11.0 or later. Claude Opus 5.5 and Claude Sonnet 5.5 (`llm-pi-opus55`, `llm-pi-sonnet55`) stay selectable as legacy presets, folded under **Show legacy models** on the agent card, and saved selections of them keep running on them.
 
 GPT-6.3 Astra (`pi-openai-codex/gpt-6.3-astra`) is the Pi preset behind the `llm-pi-astra` label and the `pi-astra` alias. GPT-6.2 Astra (`pi-openai-codex/gpt-6.2-astra`) stays selectable as a legacy preset with the label `llm-pi-gpt62-astra`, and saved selections of it keep running on it. On startup, a Pi agent that has GPT-6.2 Astra selected is offered GPT-6.3 Astra once, next to it; its default model, custom labels and reasoning settings stay as they are. GPT-6.3 Astra rejects the `off` and `minimal` thinking levels, so ProPR runs it at `low` when a task, model setting, suffix or global default asks for either.
 

@@ -50,7 +50,7 @@ export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     vibe: '3.2.7',
     grok: '2.0.25',
     dot: '',
-    pi: '1.10.0'
+    pi: '1.11.0'
 };
 
 /** The single repository used for every managed agent execution. */

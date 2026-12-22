@@ -39,7 +39,7 @@ ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-30b9f46b8d3574f6b264ea4599d98e
 OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.6.6}"
 VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.2.7}"
 GROK_CLI_VERSION="${GROK_CLI_VERSION:-2.0.25}"
-PI_CLI_VERSION="${PI_CLI_VERSION:-1.10.0}"
+PI_CLI_VERSION="${PI_CLI_VERSION:-1.11.0}"
 # Keep this default identical to the ARG default in Dockerfile.agent: only the
 # Dockerfile literal participates in the agent bundle content hash, so a
 # mismatch here would ship a different Agent Tank build under an existing tag.
