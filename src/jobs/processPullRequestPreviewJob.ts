@@ -111,13 +111,21 @@ export async function headArchive(api: Pick<Octokit, 'request'>, owner: string, 
     } finally { abort.abort(); }
 }
 
+class PreviewPublicationWithdrawn extends Error {}
+
+function samePreviewRequest(previous: Checked, next?: Intent): next is Checked {
+    return Boolean(next && !('unavailable' in next) && next.sha === previous.sha
+        && JSON.stringify(next.request) === JSON.stringify(previous.request)
+        && next.settings.connectInlinePreview === previous.settings.connectInlinePreview);
+}
+
 export interface StandalonePreviewDeps {
     check(): Promise<Intent | undefined>;
     open(): Promise<number>;
     archive(sha: string): Promise<Buffer>;
     capture(image: string, archive: Buffer, request: CaptureRequest): Promise<Map<MediaType, Buffer>>;
     image(): string;
-    publish(id: number, directory: string, changedFiles: string[], checked: Checked): Promise<boolean>;
+    publish(id: number, directory: string, changedFiles: string[], checked: Checked & {beforeCommentUpdate: () => Promise<void>}): Promise<boolean>;
     failure(id: number, message: string): Promise<void>;
 }
 
@@ -137,7 +145,7 @@ export async function executeStandalonePreview(deps: StandalonePreviewDeps): Pro
         const outputs = await deps.capture(image, await deps.archive(checked.sha), checked.request);
         const current = await deps.check();
         if (!current) return { status: 'cancelled', reason: 'preview_request_changed' };
-        if ('unavailable' in current || current.sha !== checked.sha || JSON.stringify(current.request) !== JSON.stringify(checked.request)) {
+        if (!samePreviewRequest(checked, current)) {
             await deps.failure(id, 'The preview settings changed. No media was published.');
             return { status: 'cancelled', reason: 'preview_request_changed' };
         }
@@ -151,11 +159,18 @@ export async function executeStandalonePreview(deps: StandalonePreviewDeps): Pro
             await writeFile(join(dir, rel), bytes, { mode: 0o600, flag: 'wx' });
             files.push(rel);
         }
-        const delivered = await deps.publish(id, dir, files, current);
+        const delivered = await deps.publish(id, dir, files, { ...current, beforeCommentUpdate: async () => {
+            // Uploaded GitHub attachments are not transactionally deletable, and
+            // managed uploads may return an already referenced, idempotent asset.
+            // Never remove those blindly. On withdrawal publish no links; local
+            // staging is always removed below and Connect retains its normal TTL.
+            const final = await deps.check().catch(() => undefined);
+            if (!samePreviewRequest(current, final)) throw new PreviewPublicationWithdrawn();
+        } });
         return { status: delivered ? 'completed' : 'failed', reason: delivered ? undefined : 'preview_publication_incomplete', previewHeadSha: current.sha };
     } catch (error) {
         // A failure is not authority to write after a user withdrew the request.
-        if (!await deps.check()) return { status: 'cancelled', reason: 'preview_request_changed' };
+        if (error instanceof PreviewPublicationWithdrawn || !await deps.check()) return { status: 'cancelled', reason: 'preview_request_changed' };
         // Never echo arbitrary GitHub, provider, Docker or command output to a PR.
         const message = error instanceof Error ? error.message : '';
         const safe = SAFE_REASONS.has(message) ? message : 'Could not complete the capture or publish the requested media.';
@@ -208,7 +223,7 @@ export async function processPullRequestPreviewJob(job: Job<CommentJobData>, rea
             if (evidence.assets.length !== current.request.types.length) throw new Error('Evidence did not pass the repository publication policy.');
             const result = await publishPullRequestCommentVisualPreviews({ taskId, owner, repo, pullRequestNumber: issue_number,
                 octokit: api as unknown as Parameters<typeof publishPullRequestCommentVisualPreviews>[0]['octokit'],
-                evidence: { ...evidence, taskId }, worktreePath, body: heading, startingCommentId, reportDelivery: true });
+                evidence: { ...evidence, taskId }, worktreePath, body: heading, startingCommentId, reportDelivery: true, beforeCommentUpdate: current.beforeCommentUpdate });
             return result.allAssetsDelivered === true;
         },
     });

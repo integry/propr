@@ -110,3 +110,35 @@ test('capture failure after withdrawal does not patch the PR', async () => {
         capture: async () => { throw new Error('ineligible'); }, publish: async () => assert.fail(), failure: async () => assert.fail() }));
     assert.equal(result.status, 'cancelled');
 });
+
+
+test('withdrawal during upload suppresses the final comment edit and all fallback notices', async () => {
+    let sourceIsCurrent = true;
+    let open = 0;
+    let uploads = 0;
+    let commentsPatched = 0;
+    let dir = '';
+    const result = await executeStandalonePreview(deps({
+        check: async () => sourceIsCurrent ? checked : undefined, open: async () => ++open,
+        publish: async (id, path, files, { beforeCommentUpdate }) => {
+            dir = path;
+            const { publishPullRequestCommentVisualPreviews } = await import('../src/github/visualPreviewAttachments.js');
+            await publishPullRequestCommentVisualPreviews({
+                owner: 'integry', repo: 'fixture', pullRequestNumber: 8, startingCommentId: id,
+                worktreePath: path, taskId: 'upload-revision-fixture', body: 'Preview', beforeCommentUpdate, reportDelivery: true,
+                evidence: { assets: [{ type: 'image', title: 'Image', relativePath: files[0], absolutePath: join(path, files[0]) }], toolSuggestions: [] },
+                authToken: 'test-only',
+                uploadAsset: async () => { uploads++; sourceIsCurrent = false; return 'https://github.com/user-attachments/assets/fixture'; },
+                storeOriginals: async () => [],
+                octokit: { request: async <T>(endpoint: string) => {
+                    if (endpoint.startsWith('PATCH ')) commentsPatched++;
+                    return { data: { id: 8, visibility: 'private' } } as T;
+                } },
+            });
+            return true;
+        },
+        failure: async () => assert.fail('A withdrawn request cannot post a fallback notice'),
+    }));
+    assert.equal(result.status, 'cancelled'); assert.equal(uploads, 1); assert.equal(commentsPatched, 0); assert.equal(open, 1);
+    await assert.rejects(() => stat(dir));
+});

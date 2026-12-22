@@ -395,6 +395,9 @@ export async function publishPullRequestVisualPreviews(options: PublishPullReque
 
 export interface PublishPullRequestCommentVisualPreviewOptions extends BaseVisualPreviewPublicationOptions {
   reportDelivery?: boolean;
+  /** Standalone capture only: uploads can take minutes. Reauthorize immediately
+   * before exposing the resulting links on the PR, after all uploads settle. */
+  beforeCommentUpdate?: () => Promise<void>;
   pullRequestNumber: number;
   octokit: {
     request: <T = unknown>(endpoint: string, options: Record<string, unknown>) => Promise<T>;
@@ -415,6 +418,7 @@ export async function publishPullRequestCommentVisualPreviews(
     throw new Error('Cannot publish an attachment comment without preview assets');
   }
   const { body, inlineUrls, originalOnlyLinks, allAssetsDelivered } = await publishMedia(options);
+  await options.beforeCommentUpdate?.();
   const updatedStartingComment = await options.octokit.request<{ data: { html_url: string; body?: string } }>(
     'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
     {
