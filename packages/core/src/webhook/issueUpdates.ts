@@ -1,3 +1,4 @@
+import { parseCommandLine } from '@propr/shared';
 import { key, needsIssueRedirect, pollWatchKey, recordObservation, normalizeIssueText } from './issueUpdateRecord.js';
 export { normalizeIssueText, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import { createHash, randomUUID } from 'node:crypto';
@@ -308,6 +309,7 @@ function isHumanActor(update: IssueUpdate, actorType: string): boolean {
 
 async function rejectUnauthorizedUpdate(update: IssueUpdate, target: IssueUpdateTarget, context: { actorType: string; correlationId: string },
     deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'>): Promise<DeliveryDisposition | null> {
+    if (update.kind === 'comment' && parseCommandLine(update.text)?.name === 'preview') return { status: 'ignored', reason: 'preview_requires_pr' };
     const { actorType, correlationId } = context;
     const authorAllowed = deps.authorAllowed ?? ((actor, type, id) => !filterCommentByAuthor(actor, type, id).shouldFilter);
     if (!authorAllowed(update.actor, actorType, correlationId)) return { status: 'ignored', reason: 'filtered_author' };

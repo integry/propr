@@ -238,6 +238,27 @@ test('a disconnected runner reports its health; pending and revoked runners say 
     assert.ok(pending.enrolment?.enrolmentTokenExpiresAt);
 });
 
+test('revocation and oldest held slot are independently dated; neither is the last heartbeat', async () => {
+    const heldAt = NOW - 3 * 3600_000;
+    const h = await harness({ readAdmission: async () => ({ runners: [{
+        runner: 'alias', limit: 3, inUse: 2, oldestHeldAt: heldAt,
+        holders: { total: 2, recovering: 2, running: 0, reserved: 0, draining: 0 },
+        nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 },
+        waiting: { total: 0, globalLimit: 0, agentCeiling: 0, runnerLimit: 0, recovering: 0, starting: 0 },
+    }] }) }, [{ id: 'alias', kind: 'remote', settings: { PROPR_REMOTE_RUNNER_ID: 'machine' }, enabled: true }]);
+    const revokedAt = '2026-12-13T10:00:00.000Z';
+    await enrol(h.db, 'machine', { state: 'revoked', revoked_at: revokedAt });
+    await enrol(h.db, 'alias', { state: 'revoked', revoked_at: '2026-12-12T10:00:00.000Z' });
+    const read = () => h.service.get('alias');
+    assert.equal((await read())?.enrolment?.revokedAt, revokedAt);
+    assert.equal((await read())?.oldestHeldSince, new Date(heldAt).toISOString());
+    await h.db('runners').where({ id: 'machine' }).update({ state: 'active' });
+    assert.equal((await read())?.enrolment?.revokedAt, null);
+    assert.equal((await read())?.oldestHeldSince, undefined);
+    await h.db('runners').where({ id: 'machine' }).update({ state: 'revoked', revoked_at: null });
+    assert.equal((await read())?.enrolment?.revokedAt, null);
+});
+
 test('provider-backed runners list their machines with age and cost so far', async () => {
     const h = await harness({}, [{
         id: 'cloud', kind: 'plugin', enabled: true, rate: { perHourUsd: 0.5 },

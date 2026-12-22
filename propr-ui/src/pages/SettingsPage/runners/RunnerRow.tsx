@@ -314,6 +314,32 @@ function RunnerDetails({ runner, providerTypes, onChanged }: { runner: RunnerSta
   );
 }
 
+function RunnerCounts({ runner }: { runner: RunnerStatus }) {
+  const held = runner.connection === 'revoked' && runner.running > 0;
+  return (
+    <>
+      <span data-testid="runner-counts">
+        <span className={runner.running > 0 ? 'font-medium text-teal-700' : ''}>{formatCount(runner.running)} {held ? 'held' : 'running'}</span>
+        {' · '}
+        <span title={describeWaitReasons(runner.waitReasons)} className={runner.waiting > 0 ? 'font-medium text-amber-700' : ''} data-testid="runner-waiting">
+          {formatCount(runner.waiting)} waiting
+        </span>
+        {' / '}
+        <span className="font-mono" title={`Inferred ${formatLimit(runner.limits.inferred)}, operator ${formatLimit(runner.limits.operator)}`}>
+          limit {formatLimit(runner.limits.effective)}
+        </span>
+      </span>
+      {held && (
+        <span className="basis-full text-amber-800" data-testid="revoked-capacity">
+          {runner.enrolment?.revokedAt ? <RelativeTime value={runner.enrolment.revokedAt} prefix="Revoked" titlePrefix="Revoked" /> : 'Revocation time unknown'}.
+          {' '}The machine cannot reconnect to confirm cleanup.{' '}
+          {runner.oldestHeldSince ? <RelativeTime value={runner.oldestHeldSince} prefix="Oldest slot acquired" titlePrefix="Oldest slot acquired" /> : 'Slot age unknown'}.
+        </span>
+      )}
+    </>
+  );
+}
+
 /**
  * One runner as a two-line row: what it is and where it stands, then its
  * live counts, limit, rate and load. Expanding it opens its details and actions.
@@ -355,17 +381,7 @@ export function RunnerRow({ runner, providerTypes = [], expanded, onToggle, onCh
             </span>
           </div>
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-700">
-            <span data-testid="runner-counts">
-              <span className={runner.running > 0 ? 'font-medium text-teal-700' : ''}>{formatCount(runner.running)} running</span>
-              {' · '}
-              <span title={describeWaitReasons(runner.waitReasons)} className={runner.waiting > 0 ? 'font-medium text-amber-700' : ''} data-testid="runner-waiting">
-                {formatCount(runner.waiting)} waiting
-              </span>
-              {' / '}
-              <span className="font-mono" title={`Inferred ${formatLimit(runner.limits.inferred)}, operator ${formatLimit(runner.limits.operator)}`}>
-                limit {formatLimit(runner.limits.effective)}
-              </span>
-            </span>
+            <RunnerCounts runner={runner} />
             <span className="font-mono text-slate-600" title={describeRate(runner.rate)}>{formatRunnerRate(runner)}</span>
             {load && <span className="font-mono text-slate-600" data-testid="runner-load" title="Live load of its runs">{load}</span>}
             {runner.health !== 'ok' && <span className={`font-medium ${HEALTH_CLASSES[runner.health]}`} data-testid="runner-health">{HEALTH_LABELS[runner.health]}</span>}
