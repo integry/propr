@@ -25,6 +25,30 @@ test('matches the heading case-insensitively at any ATX or setext level', () => 
   assert.deepEqual(texts('## Acceptance criteria for later\n- no'), []);
 });
 
+test('bounded issue bodies use the rendered heading and document-wide link definitions', () => {
+  const criteria = [{ id: 'AC1', text: 'Send the checklist.' }];
+  for (const heading of ['## Acce**ptance** criteria', '## &#65;cceptance criteria', '## [Acceptance criteria][delivery]']) {
+    const body = `[delivery]: /docs/delivery\n\n${heading}\n- Send the checklist.`;
+    assert.deepEqual(inspectAcceptanceCriteria(body), { criteria, incomplete: false }, heading);
+  }
+  assert.deepEqual(inspectAcceptanceCriteria('## [Acceptance criteria][delivery]\n- Example.'), { criteria: [], incomplete: false });
+});
+
+test('partial issue windows respect formatted headings and uncertain reference labels', () => {
+  // Ordinary paragraphs before a handover section put it just beyond the line budget.
+  const background = Array.from({ length: 205 }, (_, i) => `Handover note ${i + 1}.`).join('\n\n');
+  const prefix = `[delivery]: /docs/delivery\n\n${background}\n\n`;
+  const list = '\n- Send the checklist.\n';
+  for (const heading of ['## Acce**ptance** criteria', '&#65;cceptance criteria\n===']) {
+    assert.deepEqual(inspectAcceptanceCriteria(prefix + heading + list), { criteria: [{ id: 'AC1', text: 'Send the checklist.' }], incomplete: false }, heading);
+  }
+  // An unresolved heading in the window could be the first checklist. Do not select the later one instead.
+  const linked = prefix + '## [Acceptance criteria][delivery]' + list;
+  for (const suffix of ['', '\n## Acceptance criteria\n- Later.']) {
+    assert.deepEqual(inspectAcceptanceCriteria(linked + suffix), { criteria: [], incomplete: true });
+  }
+});
+
 test('assigns stable ids in order and stops at the next heading of the same or a higher level', () => {
   const body = [
     '## Problem', '- not a criterion', '',

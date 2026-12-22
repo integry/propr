@@ -180,12 +180,12 @@ function isAcceptanceHeading(heading: Heading): boolean {
 }
 
 /** The first "Acceptance criteria" heading in document order, at top level or in a list item, with the parent holding it. */
-function findAcceptanceHeading(parent: Parent): { parent: Parent; index: number } | null {
+function findAcceptanceHeading(parent: Parent, matches = isAcceptanceHeading): { parent: Parent; index: number } | null {
     for (let index = 0; index < parent.children.length; index++) {
         const child = parent.children[index] as Nodes;
-        if (child.type === 'heading' && isAcceptanceHeading(child)) return { parent, index };
+        if (child.type === 'heading' && matches(child)) return { parent, index };
         if (child.type === 'list' || child.type === 'listItem') {
-            const found = findAcceptanceHeading(child);
+            const found = findAcceptanceHeading(child, matches);
             if (found) return found;
         }
     }
@@ -243,9 +243,17 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
     if (!body) return { criteria: [], incomplete: false };
     const issue = normalizeBareCarriageReturns(body.slice(0, MAX_PARSED_LENGTH));
     const truncated = body.length > issue.length;
+    // A complete document may define reference links anywhere. Let mdast resolve
+    // them and render inline formatting before deciding whether a heading matches.
+    if (!truncated && !boundedAcceptanceMarkdown(issue).cut) {
+        const document = parse(issue);
+        const heading = findAcceptanceHeading(document.tree);
+        const nodes = heading ? criteriaSection(heading.parent, heading.index).nodes : [];
+        return { criteria: sectionCriteria(document, nodes), incomplete: false };
+    }
     const { boundaries, candidates, lineStarts } = scanMarkdownLines(issue);
     // Parse a bounded window from the safe block boundary before the first
-    // line that may hold the label. A window without the heading moves on to
+    // line that may mark a heading. A window without the heading moves on to
     // the next such line past its complete blocks, which hold none.
     let candidate = 0;
     for (let attempt = 0; candidate < candidates.length && attempt < MAX_ACCEPTANCE_WINDOWS; attempt++) {
@@ -256,8 +264,15 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
         // With clipped input the last top-level block may be incomplete. A
         // top-level criterion section is usable only if its end is also visible.
         const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
-        const heading = findAcceptanceHeading(tree);
+        // Unresolved reference links remain bracketed in rendered text. Their
+        // definitions could be outside this window, so they cannot rule out an
+        // earlier acceptance heading, even when a later literal label matches.
+        const heading = findAcceptanceHeading(tree, node => {
+            const label = toString(node);
+            return isAcceptanceLabel(label) || label.includes('[');
+        });
         if (heading) {
+            if (!isAcceptanceHeading(heading.parent.children[heading.index] as Heading)) return { criteria: [], incomplete: true };
             const section = criteriaSection(heading.parent, heading.index);
             if (cut && heading.parent === tree && !section.closed) return { criteria: [], incomplete: true };
             return { criteria: sectionCriteria(document, section.nodes), incomplete: false };

@@ -27,14 +27,19 @@ export function isAcceptanceLabel(text: string): boolean {
 }
 
 /**
- * Whether a line may hold, or begin, an "Acceptance criteria" heading: its
- * words, ignoring heading, list, quote and emphasis markers, start with
- * "acceptance" (a setext heading's text may continue on the next line). Only
- * a hint where to parse: the Markdown parser decides what the line is.
+ * A possible ATX marker or setext underline, including inside list items.
+ * Inspect structure, not the source spelling of the rendered heading text.
+ * False positives only select a bounded window; mdast decides what is a heading.
  */
-function mayHoldAcceptanceLabel(text: string): boolean {
-    if (!/acceptance/i.test(text)) return false;
-    return text.replace(/[^\p{L}]+/gu, ' ').trim().toLowerCase().startsWith('acceptance');
+const HEADING_MARKER = /#(?=[ \t]|$)|(?:^|[ \t>])(?:=+|-+)[ \t]*$/;
+function mayMarkAcceptanceHeading(text: string): boolean {
+    if (!HEADING_MARKER.test(text)) return false;
+    // Plain ATX headings cannot depend on inline formatting or definitions.
+    // Avoid spending one of the four windows on a known unrelated section.
+    const opening = /^ {0,3}#{1,6}[ \t]+/.exec(text);
+    if (!opening) return true;
+    const label = text.slice(opening[0].length);
+    return !/^[a-zA-Z0-9: \t]+$/.test(label) || isAcceptanceLabel(label);
 }
 
 export interface MarkdownLineScan {
@@ -48,7 +53,7 @@ export interface MarkdownLineScan {
      * its own). Always starts with 0, the conservative fallback.
      */
     boundaries: number[];
-    /** Ascending offsets of lines that may hold an acceptance heading label. */
+    /** Ascending offsets of lines that may mark a heading. */
     candidates: number[];
     /** Ascending offsets of every line start, for line budgets. */
     lineStarts: number[];
@@ -67,7 +72,7 @@ export function scanMarkdownLines(source: string): MarkdownLineScan {
         const end = newline < 0 ? source.length : newline;
         const text = source.slice(start, source[end - 1] === '\r' ? end - 1 : end);
         lineStarts.push(start);
-        if (mayHoldAcceptanceLabel(text)) candidates.push(start);
+        if (mayMarkAcceptanceHeading(text)) candidates.push(start);
         const blank = BLANK_LINE.test(text);
         if (fence) {
             const closing = FENCE.exec(text);
