@@ -10,10 +10,11 @@ import {
   getModelName,
   getModelShortName,
   redactSecrets,
+  refreshInstalledCatalog,
   registerPiDiscoveredModels,
   resolveConfigPath,
 } from '@propr/core';
-import { MODEL_INFO_MAP, PI_MODELS, buildAgentModelLlmLabel, getPiLoginProviders, type PiDiscoveredModel } from '@propr/shared';
+import { buildAgentModelLlmLabel, getPiLoginProviders, type ModelInfo, type PiDiscoveredModel } from '@propr/shared';
 
 /** How long a discovery result serves before Pi is asked again. */
 export const PI_MODEL_DISCOVERY_TTL_MS = 5 * 60_000;
@@ -27,7 +28,7 @@ export interface PiDiscoveredModelEntry extends PiDiscoveredModel {
   contextWindowLabel: string;
   /** The GitHub label that routes to this model on this agent. */
   githubLabel: string;
-  /** Whether ProPR's static catalog lists the model. */
+  /** Whether ProPR's installed catalog lists the model. */
   inCatalog: boolean;
 }
 
@@ -64,6 +65,7 @@ type Discoverer = Pick<Agent, 'discoverModels'>;
 
 export interface PiModelDiscoveryDependencies {
   loadAgents: () => Promise<AgentConfig[]>;
+  loadCatalog?: () => Promise<readonly ModelInfo[]>;
   createAgent: (config: AgentConfig) => Discoverer;
   /** The selected runtime, including the worker's default when the agent has none. */
   resolveRuntime?: (config: AgentConfig) => Promise<string>;
@@ -101,9 +103,9 @@ export function piCredentialState(config: AgentConfig): string {
   return crypto.createHash('sha256').update(JSON.stringify({ configPath: config.configPath, configDir, files, env })).digest('hex');
 }
 
-function toEntry(model: PiDiscoveredModel, alias: string): PiDiscoveredModelEntry {
+function toEntry(model: PiDiscoveredModel, alias: string, models: ReadonlyMap<string, ModelInfo>): PiDiscoveredModelEntry {
   const info = buildPiDiscoveredModelInfo(model, { shortName: getModelShortName, name: getModelName });
-  const catalog = MODEL_INFO_MAP[info.id];
+  const catalog = models.get(info.id);
   return {
     ...model,
     id: info.id,
@@ -115,8 +117,8 @@ function toEntry(model: PiDiscoveredModel, alias: string): PiDiscoveredModelEntr
   };
 }
 
-function catalogStates(config: AgentConfig, providers: ReadonlySet<string>): PiCatalogModelCredentialState[] {
-  const ids = [...new Set([...PI_MODELS.map(model => model.id), ...config.supportedModels])];
+function catalogStates(config: AgentConfig, providers: ReadonlySet<string>, models: ReadonlyMap<string, ModelInfo>): PiCatalogModelCredentialState[] {
+  const ids = [...new Set([...models.keys(), ...config.supportedModels])];
   return ids.flatMap(id => {
     const provider = getPiLoginProviders([id])[0];
     return provider ? [{ id, provider, credentialed: providers.has(provider) }] : [];
@@ -129,15 +131,18 @@ interface PiDiscoveryRun {
   discoveredAt: number;
 }
 
-async function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number, cached: boolean): Promise<PiModelDiscoveryResult> {
-  const models = run.discovered.map(model => toEntry(model, config.alias));
+async function toResult(
+  config: AgentConfig, run: PiDiscoveryRun, catalog: ReadonlyMap<string, ModelInfo>,
+  { ttlMs, cached }: { ttlMs: number; cached: boolean },
+): Promise<PiModelDiscoveryResult> {
+  const models = run.discovered.map(model => toEntry(model, config.alias, catalog));
   const providers = [...new Set(models.map(model => model.provider))].sort();
   return {
     agentId: config.id,
     models,
     providers,
     providerEnvKeys: await getPiDiscoveryProviderEnvKeys(config, providers),
-    catalog: catalogStates(config, new Set(providers)),
+    catalog: catalogStates(config, new Set(providers), catalog),
     discoveredAt: new Date(run.discoveredAt).toISOString(),
     expiresAt: new Date(run.discoveredAt + ttlMs).toISOString(),
     cached,
@@ -153,12 +158,13 @@ async function toResult(config: AgentConfig, run: PiDiscoveryRun, ttlMs: number,
  */
 export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencies) {
   const now = dependencies.now ?? Date.now;
+  const loadCatalog = dependencies.loadCatalog ?? (async () => (await refreshInstalledCatalog()).agents.pi);
   const ttlMs = dependencies.ttlMs ?? PI_MODEL_DISCOVERY_TTL_MS;
   const credentialState = dependencies.credentialState ?? piCredentialState;
   const cache = new Map<string, { key: string; run: PiDiscoveryRun }>();
   const inFlight = new Map<string, Promise<PiDiscoveryRun>>();
 
-  async function run(config: AgentConfig, key: string): Promise<PiDiscoveryRun> {
+  async function run(config: AgentConfig, key: string, catalog: ReadonlyMap<string, ModelInfo>): Promise<PiDiscoveryRun> {
     let image = config.dockerImage;
     if (dependencies.resolveImage) {
       const resolved = await dependencies.resolveImage(config);
@@ -175,7 +181,7 @@ export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencie
     }
     registerPiDiscoveredModels(
       discovered.map(model => buildPiDiscoveredModelInfo(model, { shortName: getModelShortName, name: getModelName })),
-      id => Boolean(MODEL_INFO_MAP[id]),
+      id => catalog.has(id),
     );
     const result = { discovered, discoveredAt: now() };
     cache.set(config.id, { key, run: result });
@@ -191,15 +197,16 @@ export function createPiModelDiscovery(dependencies: PiModelDiscoveryDependencie
     const runtime = dependencies.resolveRuntime ? await dependencies.resolveRuntime(saved) : saved.runtime;
     const config = { ...saved, dockerImage: effectiveAgentBaseImage(agents), runtime };
     const key = `${config.id}:${config.dockerImage}:${config.runtime ?? ''}:${config.cliVersionResolved ?? config.cliVersion ?? ''}:${credentialState(config)}`;
+    const catalog = new Map((await loadCatalog()).map(model => [model.id, model]));
     const cached = cache.get(agentId);
-    if (!options.refresh && cached && cached.key === key && cached.run.discoveredAt + ttlMs > now()) return toResult(config, cached.run, ttlMs, true);
+    if (!options.refresh && cached && cached.key === key && cached.run.discoveredAt + ttlMs > now()) return toResult(config, cached.run, catalog, { ttlMs, cached: true });
     if (cached && cached.key !== key) cache.delete(agentId);
     // A shared run yields only Pi's listing; each caller derives labels from its own config.
     const pending = inFlight.get(key);
-    if (pending) return toResult(config, await pending, ttlMs, false);
-    const started = run(config, key).finally(() => inFlight.delete(key));
+    if (pending) return toResult(config, await pending, catalog, { ttlMs, cached: false });
+    const started = run(config, key, catalog).finally(() => inFlight.delete(key));
     inFlight.set(key, started);
-    return toResult(config, await started, ttlMs, false);
+    return toResult(config, await started, catalog, { ttlMs, cached: false });
   };
 }
 

@@ -42,6 +42,7 @@ export const NIGHTLY_CHECKS = Object.freeze([
   { id: 'native-packaging', label: 'Native packaging, install lifecycle, and checksum finalization', job: 'desktop-package' },
   { id: 'packaged-connect', label: 'Packaged Connect discovery', job: 'desktop-connect' },
   { id: 'native-electron', label: 'Native Electron units', job: 'native-electron' },
+  { id: 'credential-broker', label: 'Non-root credential broker suite', job: 'credential-broker' },
   { id: 'full-test-suite', label: 'Full test suite', job: 'full-tests', output: 'full_tests' },
   { id: 'live-e2e-configuration', label: 'Live E2E configuration', job: 'e2e-tests', output: 'e2e_config' },
   { id: 'live-e2e', label: 'Live E2E (plan generation and model tasks)', job: 'e2e-tests', output: 'e2e_tests' },

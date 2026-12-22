@@ -148,11 +148,11 @@ test('the policy is applied before upload and launch, cleared after restore, and
     const next = runtime.start(restricted());
     await next.wait();
     const warn = t.mock.method(logger, 'warn');
-    sprite.failPolicy = true;
+    sprite.updateNetworkPolicy = async () => { throw new Error('provider response echoed an opaque synthetic Sprites credential'); };
     await next.release!();
     assert.deepEqual(client.deleted, [sprite.name], 'a Sprite whose policy cannot be cleared is never reused');
     assert.equal(client.created.length, 2);
-    assert.deepEqual(warn.mock.calls.at(-1)?.arguments[0], { run: 'net', sprite: sprite.name, step: 'clear network policy', error: 'policy update failed' });
+    assert.deepEqual(warn.mock.calls.at(-1)?.arguments[0], { run: 'net', sprite: sprite.name, step: 'clear network policy', error: 'Could not clear network policy' });
 });
 
 test('release logs the verification step and replaces a Sprite when clear read-back omits the rules', async t => {

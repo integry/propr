@@ -6,11 +6,12 @@
  * stays focused on connection lifecycle and dispatch.
  */
 
-import { normalizeWorkEvidenceCommentIds, validateRoutingUrl as validateRoutingUrlPolicy } from '@propr/shared';
+import { type GithubAuthMode, normalizeWorkEvidenceCommentIds, validateRoutingUrl as validateRoutingUrlPolicy } from '@propr/shared';
 
 import { SUPPORTED_WEBHOOK_EVENTS, type WebhookEventType } from '../webhook/webhookHandler.js';
 import type { ConnectAccountStatus } from './routingConnectAccountStatus.js';
 import type { DeliveryInterestServiceOptions } from './routingDeliveryInterest.js';
+import type { IssueLabelOfferHandler } from './routingIssueLabelDeferral.js';
 import { parseWebhookPayload } from './webhookPayload.js';
 
 export { parseWebhookPayload } from './webhookPayload.js';
@@ -413,6 +414,7 @@ export function parseTokenExpiry(expiresAt: number | string | undefined): number
 
 /** A GitHub delivery descriptor carried inside an `event` frame. */
 export interface RoutingDelivery {
+    repositoryName?: string;
     /** Unique delivery id (also the GitHub `X-GitHub-Delivery`). */
     deliveryId?: string;
     /** GitHub event type, e.g. `issues`, `pull_request`, `check_run`. */
@@ -424,11 +426,13 @@ export interface RoutingDelivery {
     /** Installation access token to authenticate a payload pull. */
     installationToken?: string;
     /** Payload wrapper. `rawPayload` carries the inline GitHub webhook body. */
-    payload?: { rawPayload?: unknown } | null;
+    payload?: { mode?: string; rawPayload?: unknown } | null;
 }
 
 /** A frame received from the routing relay. */
 export interface RoutingFrame {
+    /** Presence marks an offered label, including retries. Never treat an unknown offer as live input. */
+    issueLabelDeferral?: unknown;
     type?: string;
     /** Monotonic sequence the relay expects echoed back in the ACK. */
     sequence?: number;
@@ -688,6 +692,11 @@ export async function resolveDeliveryPayload(opts: ResolveDeliveryPayloadOptions
 export type RoutingEventDispatch = (payload: unknown, eventType: WebhookEventType, correlationId: string, deliveryId?: string) => Promise<void | DeliveryDisposition>;
 
 export interface RoutingWebSocketIntakeServiceOptions extends DeliveryInterestServiceOptions {
+    /** Opt a custom dispatcher into verified issue-label deferral. */
+    issueLabelOfferHandler?: IssueLabelOfferHandler;
+    issueLabelDeferralSupported?: () => Promise<boolean>;
+    /** Authentication used by the GitHub API client; by default the configured mode. */
+    issueLabelAuthMode?: GithubAuthMode;
     /**
      * Routing relay origin (scheme + host, no path). Defaults to
      * `process.env.PROPR_ROUTING_URL`, then to the hosted relay

@@ -1,6 +1,6 @@
 import { antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 import { resolveModelAlias } from './modelAliases.js';
-import { MODEL_INFO_MAP } from './modelDefinitions.js';
+import { catalogModel } from './modelCatalogView.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 
@@ -19,13 +19,13 @@ export async function validatePrReviewModelValue(model: string): Promise<PrRevie
         return { valid: false, error: 'pr_review_model contains invalid characters' };
     }
 
+    const registry = AgentRegistry.getInstance();
+    await registry.ensureInitialized();
     const colonIdx = model.indexOf(':');
     if (colonIdx > 0 && colonIdx < model.length - 1) {
         const agentAlias = model.substring(0, colonIdx);
         const modelPart = model.substring(colonIdx + 1);
         const resolved = resolveModelAlias(modelPart);
-        const registry = AgentRegistry.getInstance();
-        await registry.ensureInitialized();
         const agent = registry.getAgentByAlias(agentAlias);
         if (!agent) {
             return { valid: false, error: `pr_review_model agent "${agentAlias}" is not a recognized agent alias` };
@@ -40,8 +40,6 @@ export async function validatePrReviewModelValue(model: string): Promise<PrRevie
         }
     } else {
         const resolved = resolveModelAlias(model);
-        const registry = AgentRegistry.getInstance();
-        await registry.ensureInitialized();
         const allAgents = registry.getAllAgents();
         const canRun = allAgents.some(a => {
             if (!a.config.enabled) return false;
@@ -49,7 +47,7 @@ export async function validatePrReviewModelValue(model: string): Promise<PrRevie
             return candidates.some(candidate => antigravitySupportedModel(a.config, candidate));
         });
         if (!canRun) {
-            if (!MODEL_INFO_MAP[resolved]) {
+            if (!catalogModel(resolved)) {
                 return { valid: false, error: `pr_review_model "${model}" does not resolve to a known configured model` };
             }
             return { valid: false, error: `pr_review_model "${model}": no enabled agent supports this model` };

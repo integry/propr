@@ -1,3 +1,4 @@
+import { catalogModels } from '../../config/modelCatalogView.js';
 import { ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, REASONING_LEVELS, getReasoningLevelsForAgentType, getAntigravityCompatibilityRoute, type ModelInfo, type ModelReasoningLevel } from '@propr/shared';
 
 // Retired identities stay recognizable in reports after their saved selections
@@ -39,7 +40,7 @@ type AntigravityCliSelection =
     | { custom: true; modelId: string }
     | { custom: false; model: ModelInfo; level: ModelReasoningLevel; levels: readonly ModelReasoningLevel[] };
 
-function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog: readonly ModelInfo[] = ANTIGRAVITY_MODELS): AntigravityCliSelection {
+function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog: readonly ModelInfo[] = catalogModels('antigravity')): AntigravityCliSelection {
     const route = getAntigravityCompatibilityRoute(modelName);
     const modelId = route?.model ?? modelName.replace(/^antigravity:/, '');
     reasoningLevel ??= route?.effort;
@@ -94,7 +95,7 @@ export interface AntigravityCliModel {
  * model's default level. So `--effort` is passed only when the catalog entry
  * declares `cliEffort`, and is never empty. `catalog` is for tests.
  */
-export function resolveAntigravityCliModel(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog: readonly ModelInfo[] = ANTIGRAVITY_MODELS): AntigravityCliModel {
+export function resolveAntigravityCliModel(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog: readonly ModelInfo[] = catalogModels('antigravity')): AntigravityCliModel {
     const selection = resolveAntigravityCliSelection(modelName, reasoningLevel, catalog);
     if (selection.custom) return selection.modelId ? { model: selection.modelId } : {};
     const model = antigravityCliModelBase(selection.model) ?? selection.model.shortName;
@@ -127,7 +128,7 @@ export function antigravityRequestedCliModel(modelName: string, reasoningLevel?:
 export function antigravityReportedIdentity(reported: string): { model: string; effort?: ModelReasoningLevel } {
     const route = getAntigravityCompatibilityRoute(reported);
     if (route) return { model: route.model, effort: route.effort };
-    for (const model of ANTIGRAVITY_RUNTIME_MODELS) {
+    for (const model of [...catalogModels('antigravity'), ...ANTIGRAVITY_RETAINED_MODELS]) {
         const base = antigravityCliModelBase(model);
         // Launches pass the base model (`--model gemini-3.8-flash --effort high`).
         if (reported === model.id || (base && reported === base)) return { model: model.id };

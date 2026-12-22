@@ -7,12 +7,12 @@ import { ANTIGRAVITY_MODEL_LABELS, getAntigravityCompatibilityRoute } from '../a
  */
 import {
     AGENT_DEFAULTS,
-    MODEL_INFO_MAP,
     OPENCODE_MODELS,
     OPENCODE_RETIRED_MODEL_ROUTES,
     currentPiModel,
     currentVibeModel
 } from '@propr/shared';
+import { catalogModel } from './modelCatalogView.js';
 import logger from '../utils/logger.js';
 import { AGENT_DEFAULT_VERSIONS } from '../agents/version/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
@@ -342,7 +342,7 @@ function replaceRetiredModels(agent: AgentConfig): boolean {
     return true;
 }
 
-function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccessor: boolean): boolean {
+function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccessor: boolean, preserveUnlisted: boolean): boolean {
     if (!agent.supportedModels) {
         return false;
     }
@@ -357,7 +357,7 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
     // removed hosted defaults, preserving user-defined models and their defaults.
     const isRetired = (model: string) => agent.type === 'vibe'
         ? RETIRED_VIBE_MODELS.has(model)
-        : !MODEL_INFO_MAP[model] && !(agent.type === 'antigravity' && Object.hasOwn(ANTIGRAVITY_MODEL_LABELS, model));
+        : !preserveUnlisted && !catalogModel(model) && !(agent.type === 'antigravity' && Object.hasOwn(ANTIGRAVITY_MODEL_LABELS, model));
     const validModels = agent.supportedModels.filter(m => !isRetired(m));
     const removedModels = agent.supportedModels.filter(isRetired);
     if (removedModels.length === 0) {
@@ -391,11 +391,11 @@ function hasOfferedVibeSuccessor(agent: AgentConfig): boolean {
 /**
  * Migrates agent configurations to include CLI version fields and new models.
  */
-export function migrateAgentConfig(agent: AgentConfig): boolean {
-    return agent.type !== 'dot' && migrateLocalAgentConfig(agent);
+export function migrateAgentConfig(agent: AgentConfig, preserveUnlisted = false): boolean {
+    return agent.type !== 'dot' && migrateLocalAgentConfig(agent, preserveUnlisted);
 }
 
-function migrateLocalAgentConfig(agent: AgentConfig): boolean {
+function migrateLocalAgentConfig(agent: AgentConfig, preserveUnlisted: boolean): boolean {
     let migrated = false;
     migrated = migrateCliVersion(agent) || migrated;
     migrated = applyDefaultAgentFields(agent) || migrated;
@@ -415,7 +415,7 @@ function migrateLocalAgentConfig(agent: AgentConfig): boolean {
     migrated = updateOpenCodeDefaultModels(agent) || migrated;
     migrated = replaceRetiredModels(agent) || migrated;
     migrated = offerPiSuccessorModels(agent) || migrated;
-    migrated = removeDeprecatedModels(agent, previouslyOfferedVibeSuccessor) || migrated;
+    migrated = removeDeprecatedModels(agent, previouslyOfferedVibeSuccessor, preserveUnlisted) || migrated;
     if (currentDefaultModels && agent.type !== 'opencode' && agent.defaultModel !== undefined &&
         !agent.supportedModels.includes(agent.defaultModel)) {
         agent.defaultModel = agent.supportedModels[0];

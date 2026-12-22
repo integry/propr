@@ -1,3 +1,4 @@
+import { checkApiQueueLayouts } from '@propr/core';
 import { once } from 'node:events';
 import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
 import { checkScopedAgentToken } from './services/scopedTokenPreflight.js';
@@ -163,6 +164,7 @@ import { readUpdateRunningWork } from './services/proprUpdate/runningWork.js';
 import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
 import { notifyAdministratorsOfFlyUpdate } from './services/proprUpdate/flyUpdateNotice.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
+import { readTrackedSprites } from './services/spritePoolStatus.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
 import { createRunnerRoutes } from './routes/runnerRoutes.js';
@@ -414,12 +416,13 @@ export async function initRedis(): Promise<void> {
   redisClient.on('error', (err) => console.error('Redis Client Error', err));
   await redisClient.connect();
   
+  await checkApiQueueLayouts(getIoRedisClient());
   const queueName = process.env.GITHUB_ISSUE_QUEUE_NAME || 'github-issue-processor';
   taskQueue = protectStorageQueue(new Queue(queueName, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   }));
   runtimeBuildQueue = new Queue(AGENT_RUNTIME_BUILD_QUEUE_NAME, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   });
   await runtimeBuildQueue.setGlobalConcurrency(1);
   
@@ -585,7 +588,11 @@ export function setupRoutes(): void {
     fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, devChannel }),
     runningWork: () => readUpdateRunningWork(redisClient),
   });
-  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
+  const instanceSpritesRoutes = createInstanceSpritesRoutes({
+    redis: redisClient,
+    credentials: async () => (await import('@propr/core')).instanceSpriteCredentials(),
+    readTrackedSprites: (key, prefix) => readTrackedSprites(redisClient, key, prefix),
+  });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
   });
@@ -601,7 +608,7 @@ export function setupRoutes(): void {
   storageSweep.unref();
   const agentVersionRoutes = createAgentVersionRoutes();
   const activeWorkRoutes = createActiveWorkRoutes({ db, taskQueue });
-  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue) } });
+  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue, getIoRedisClient) } });
   const goalRoutes = createGoalRoutes({ db, taskQueue, redisClient });
   const automationDefinitionRoutes = createAutomationDefinitionRoutes({ db, redisClient });
 

@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CurrentUser } from '../../api/proprTypes';
 import { AuthProvider } from '../../contexts/AuthContext';
@@ -67,4 +67,18 @@ describe('DotWakeEmail', () => {
     expect(await screen.findByRole('checkbox', { name: 'Enable email wake-up' })).toBeDisabled();
     expect(screen.getByText('No SMTP sender configured on the server.')).toBeInTheDocument();
   });
+  it('lets an admin configure separate connections even when both display names match', async () => {
+    const a = { connectionId: 'connection-one', generation: 'generation-a', label: 'My Dot', enabled: false, recipient: '' };
+    const b = { ...a, connectionId: 'connection-two', generation: 'generation-b' };
+    vi.mocked(getDotWakeEmail).mockResolvedValue({ ...settings, workers: [a, b] });
+    render(view()); open();
+    const row = within(await screen.findByRole('form', { name: 'Wake settings for connection connection-two' }));
+    fireEvent.change(row.getByLabelText('Wake email address'), { target: { value: 'two@dotmail.com' } });
+    fireEvent.click(row.getByLabelText('Enable wake for this Dot')); fireEvent.click(row.getByText('Save connection'));
+    expect(await row.findByRole('status')).toHaveTextContent('Connection saved.');
+    expect(putDotWakeEmail).toHaveBeenCalledWith({ ...b, enabled: true, recipient: 'two@dotmail.com' }, expect.any(AbortSignal));
+    expect(screen.getByLabelText('Enable email wake-up')).toBeDisabled();
+    expect(within(screen.getByRole('form', { name: 'Wake settings for connection connection-one' })).getByLabelText('Wake email address')).toHaveValue('');
+  });
+
 });

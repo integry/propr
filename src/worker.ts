@@ -1,3 +1,4 @@
+import { checkRuntimeQueueLayout } from '@propr/core';
 import { readDotWorkerConfig } from '@propr/core';
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
 import { closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob } from '@propr/core';
@@ -28,6 +29,7 @@ import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
 import { drainIssueDispatchTerminalReceipts, isVersionedIssueTask, processDurableIssueDispatch } from './jobs/durableIssueDispatchWorker.js';
 import { startDurableIssueDispatchMaintenance } from './jobs/durableIssueDispatchRecoveryLoop.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
+import { processPullRequestPreviewJob } from './jobs/processPullRequestPreviewJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
 import { processTaskImportJob } from './jobs/processTaskImportJob.js';
 import { processSystemTaskJob } from './jobs/processSystemTaskJob.js';
@@ -162,6 +164,7 @@ export interface StartedWorker {
 }
 
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
+    await checkRuntimeQueueLayout();
     // Opt-in (Fly legacy Docker): the API is already serving; only the worker
     // waits for a Docker daemon that is still booting.
     await waitForDockerApiAtStartup({ logger, signal: options.signal });
@@ -379,6 +382,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         workerFactory: createWorker,
         processors: {
             processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob,
+            processPullRequestPreviewJob: job => processPullRequestPreviewJob(job, id => heartbeatRedis.get(`worker:abort:${id}`)),
             processTaskImportJob,
             processSystemTaskJob,
             processMergeConflictJob,

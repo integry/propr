@@ -30,7 +30,7 @@ interface StorageDependencies {
 }
 
 function createVisualPreviewStorageClient() {
-  return createManagedPreviewStorageClient(async () => (await issueQueue.client).get(ROUTING_STATUS_REDIS_KEY));
+  return createManagedPreviewStorageClient(async () => (await issueQueue.getBackend().client).get(ROUTING_STATUS_REDIS_KEY));
 }
 
 /** Store originals even when GitHub publication is unavailable. */

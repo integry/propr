@@ -1,0 +1,86 @@
+name: Model catalog
+on:
+  pull_request:
+    paths:
+      - 'packages/shared/src/modelDefinitions.ts'
+      - 'packages/shared/src/modelCatalogLifecycle.ts'
+      - 'packages/shared/src/modelCatalogFeed.ts'
+      - 'packages/shared/src/modelCatalogValidation.ts'
+      - 'scripts/model-catalog/**'
+      - 'test/modelCatalogPublication.test.mjs'
+      - '.github/workflows/model-catalog.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # last substantive change, not the build timestamp
+          persist-credentials: false
+      - name: Check complete main diff for catalog inputs
+        id: scope
+        env:
+          CATALOG_BEFORE: ${{ github.event.before }}
+        run: |
+          required="$(node scripts/model-catalog/paths.mjs)"
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.scope.outputs.required == 'true'
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - if: steps.scope.outputs.required == 'true'
+        run: node --test test/modelCatalogPublication.test.mjs
+      - if: steps.scope.outputs.required == 'true'
+        run: node scripts/model-catalog/generate.mjs "$RUNNER_TEMP/model-feed"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: steps.scope.outputs.required == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: model-feed
+          path: ${{ runner.temp }}/model-feed/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: >-
+      needs.build.outputs.required == 'true' &&
+      github.repository == 'integry/propr' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.MODEL_CATALOG_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: model-catalog-production
+    concurrency:
+      group: model-catalog-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: model-feed
+          path: ${{ runner.temp }}/model-feed/
+      - name: Promote validated catalog
+        env:
+          MODEL_CATALOG_REPO_READ_TOKEN: ${{ github.token }}
+          MODEL_CATALOG_ACCOUNT_ID: ${{ vars.MODEL_CATALOG_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.MODEL_CATALOG_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MODEL_CATALOG_R2_SECRET_ACCESS_KEY }}
+        run: node scripts/model-catalog/publish.mjs "$RUNNER_TEMP/model-feed"

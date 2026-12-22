@@ -77,6 +77,8 @@ jobs:
           NODE_ENV: test
           # Redis was started above: its integration suites must run, not skip.
           PROPR_REQUIRE_REDIS_INTEGRATION: '1'
+          # This one unit runs in the blocking non-root job below (#3829).
+          PROPR_TEST_SUITE_RELOCATED_FILE: test/agentCredentialBroker.test.ts
         run: |
           echo "Running full test suite with Redis..."
           remaining=$(( PROPR_FULL_DEADLINE_SECONDS - $(date +%s) ))
@@ -127,8 +129,8 @@ jobs:
 
   e2e-tests:
     name: Run E2E Test Suite
-    needs: [full-tests]
-    if: ${{ success() && needs.full-tests.result == 'success' && needs.full-tests.outputs.full_tests == 'success' }}
+    needs: [full-tests, credential-broker]
+    if: ${{ success() && needs.full-tests.result == 'success' && needs.full-tests.outputs.full_tests == 'success' && needs.credential-broker.result == 'success' }}
     runs-on: [self-hosted, linux, x64, propr]
     timeout-minutes: 120
     permissions:
@@ -256,6 +258,48 @@ jobs:
         if: steps.e2e_config.outcome == 'failure' || steps.e2e_tests.outcome == 'failure'
         run: exit 1
 
+  credential-broker:
+    name: Nightly Credential Broker (non-root)
+    # The self-hosted checkout lives under /root. SQLite's WAL ownership
+    # bookkeeping there can change ctime even when ownership is already right
+    # (#3829). Run every assertion unchanged on an unprivileged hosted runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            propr-ui/package-lock.json
+            docs/package-lock.json
+            packages/shared/package-lock.json
+            packages/api/package-lock.json
+            packages/core/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Build workspace packages
+        run: npm run test:prepare
+
+      - name: Run the credential broker suite without root
+        env:
+          NODE_ENV: test
+        run: |
+          test "$(id -u)" -ne 0
+          node scripts/run-test-suite.mjs test/agentCredentialBroker.test.ts
+
   # Pull requests skip the desktop checks unless they touch the desktop app, so
   # the nightly run is where every change reaches them.
   native-electron:
@@ -326,7 +370,7 @@ jobs:
   # Actions artifact only: no release, tag, registry, feed or signing.
   desktop-nightly-download:
     name: Nightly desktop download
-    needs: [full-tests, e2e-tests, native-electron, desktop-package, desktop-connect]
+    needs: [full-tests, e2e-tests, credential-broker, native-electron, desktop-package, desktop-connect]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -418,7 +462,7 @@ jobs:
   # See scripts/nightly-health-issue.mjs.
   nightly-health:
     name: Nightly test health
-    needs: [full-tests, e2e-tests, native-electron, desktop-package, desktop-connect, desktop-nightly-download]
+    needs: [full-tests, e2e-tests, credential-broker, native-electron, desktop-package, desktop-connect, desktop-nightly-download]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -1,4 +1,4 @@
-import { extractAcceptanceCriteria, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS } from '@propr/shared';
+import { inspectAcceptanceCriteria, formatAcceptanceCriteriaList, REPOSITORY_RELATIVE_SUMMARY_PATHS } from '@propr/shared';
 import { buildVisualPreviewPrompt } from '../../services/visualPreviewService.js';
 import type { VisualPreviewSettings } from '../../config/configManager.js';
 
@@ -86,7 +86,10 @@ function buildCommentsSection(comments: IssueComment[] | undefined): string {
  * statement the agent ends with; empty when the body has no criteria.
  */
 export function buildAcceptanceCriteriaPromptSection(body: string | null | undefined): string {
-    const criteria = extractAcceptanceCriteria(body);
+    const { criteria, incomplete } = inspectAcceptanceCriteria(body);
+    if (incomplete) {
+        return '\n\n**ACCEPTANCE CRITERIA (checklist not fully parsed):**\nCheck the full issue for acceptance criteria. An unavailable checklist is not evidence that the issue has no criteria. Do not claim completion for any requirement you could not verify.';
+    }
     if (!criteria.length) return '';
     return `
 

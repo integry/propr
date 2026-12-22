@@ -2,7 +2,7 @@ import logger from '../../utils/logger.js';
 import { Agent } from '../../agents/types.js';
 import { loadFileSummaries, loadDirectorySummaries, FileSummaryRow, DirectorySummaryRow } from './contextBuilder.js';
 import { logSummarizationCall } from './summaryMinerMetrics.js';
-import { MODEL_INFO_MAP } from '../../config/modelDefinitions.js';
+import { catalogModel } from '../../config/modelCatalogView.js';
 import { persistLlmLog, createLlmLogFromAnalysis } from '../../utils/llmLogger.js';
 import { resolveContextAnalysisTimeoutMs } from './contextAnalysisConfig.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
@@ -69,7 +69,7 @@ function getMaxChunkTokens(modelId?: string): number {
   // Handle agent:model format (e.g., 'antigravity:antigravity-gemini-2.5-flash')
   const colonIdx = modelId.indexOf(':');
   const effectiveModelId = colonIdx >= 0 ? modelId.substring(colonIdx + 1) : modelId;
-  const modelInfo = MODEL_INFO_MAP[effectiveModelId];
+  const modelInfo = catalogModel(effectiveModelId);
 
   if (modelInfo?.maxTokens) {
     // Use 60% of the model's context window for chunks

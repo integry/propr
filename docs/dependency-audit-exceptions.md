@@ -71,3 +71,39 @@ adopt a reviewed upstream fix and regenerate the lockfile. Re-run both
 `npm run audit:runtime` and `npm run desktop:audit:packaging`, remove this
 exception when no longer needed, and verify context generation and file
 watching if their dependencies change. Do not automatically extend the deadline.
+
+## Desktop Electron packaging: plist (GHSA-rwwr-mcmf-whxp)
+
+Remediated **without an audit exception**. The official npm package `plist`
+5.2.2 contains the fix and exports named `parse` and `build`. ProPR’s locked
+`@electron/packager` 20.3.0, `@electron/osx-sign` 2.7.0 and
+`@electron/universal` 3.0.6 still default-import the old API. Simply
+overriding the version breaks Forge before it can build a package.
+
+Only these desktop build tools receive ProPR’s private Apache-2.0 adapter,
+whose entire API is a default object containing the **original** two functions.
+There is no vendored parser or install hook. The adapter imports the genuine
+MIT-licensed [plist](https://www.npmjs.com/package/plist) package under the
+npm alias `upstream-plist` to avoid importing itself. Its normal registry URL,
+package name `plist`, version and integrity are in the lockfile; it remains
+subject to npm audit. The adapter and parser are both dev-only. Normal
+`npm ci` and `npm ci --ignore-scripts` install the same code; unlike a
+local directory link, a lockfile-pinned tarball can also be validated in the
+sanitized signed-RPM Docker context.
+
+To reproduce the checked-in adapter tarball from the repository root:
+
+```sh
+npm pack ./vendor/desktop-plist-compat --ignore-scripts --pack-destination vendor
+node --test apps/desktop/scripts/electron-plist-compat.test.mjs
+```
+
+The test compares archived files byte-for-byte with both their readable source
+and the copies actually loaded from Electron, and checks the parser’s identity
+and normal metadata/entitlement behavior. Once **all three** upstream tools
+ship compatible releases, upgrade their pins, remove the adapter, scoped
+overrides, dev dependency and signed-RPM context entries, and regenerate the
+lockfile. Require both existing audits and the normal desktop packaging matrix.
+Track [Packager #1989](https://github.com/electron/packager/pull/1989),
+[Universal #250](https://github.com/electron/universal/pull/250) and
+[OSX Sign #476](https://github.com/electron/osx-sign/pull/476).

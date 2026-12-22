@@ -1,3 +1,4 @@
+import { refreshInstalledCatalog } from '../config/modelCatalogStore.js';
 import logger from '../utils/logger.js';
 import { Agent, AgentConfig } from './types.js';
 import { ClaudeAgent } from './impl/ClaudeAgent.js';
@@ -113,6 +114,7 @@ export class AgentRegistry {
     }
 
     private async refreshRegistry(prepareImages: boolean): Promise<void> {
+        await refreshInstalledCatalog(true);
         logger.info('Refreshing agent registry...');
 
         try {
@@ -310,6 +312,7 @@ export class AgentRegistry {
     }
 
     async ensureInitialized(): Promise<void> {
+        await refreshInstalledCatalog();
         if (!this.initialized) {
             if (this.imagePreparationOwner) {
                 await this.prepareImagesAndRefresh();

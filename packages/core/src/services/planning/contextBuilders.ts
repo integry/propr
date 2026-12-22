@@ -3,7 +3,7 @@
  */
 
 import { GRANULARITY_INSTRUCTIONS, PLANNER_SYSTEM_PROMPT } from '../../claude/prompts/plannerPrompts.js';
-import { MODEL_INFO_MAP } from '../../config/modelDefinitions.js';
+import { catalogModel } from '../../config/modelCatalogView.js';
 import type { Granularity, Base64Image, SmartFileSelection } from './planningTypes.js';
 
 interface BuildFullContextOptions {
@@ -141,7 +141,7 @@ export function getModelDisplayInfo(generationModel: string | undefined): { mode
   if (!generationModel) return {};
   const colonIdx = generationModel.indexOf(':');
   const effectiveModelId = colonIdx >= 0 ? generationModel.substring(colonIdx + 1) : generationModel;
-  const modelInfo = MODEL_INFO_MAP[effectiveModelId];
+  const modelInfo = catalogModel(effectiveModelId);
   if (!modelInfo) return {};
   return { modelName: modelInfo.name, modelMaxContextTokens: modelInfo.maxTokens };
 }

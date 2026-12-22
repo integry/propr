@@ -19,7 +19,7 @@
  *   verified lock files before the agent starts, as on Sprites and Fly Machines.
  */
 import path from 'node:path';
-import type { RunnerCollectedFile, RunnerRunSpec, RunnerUploadFile } from '@propr/shared';
+import { claudeCodeConnectorEnvironment, type RunnerCollectedFile, type RunnerRunSpec, type RunnerUploadFile } from '@propr/shared';
 import { CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED } from '../../../claude/docker/claudeConfigSeed.js';
 import { EXTENSION_SKILLS_ROOT, type ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
@@ -294,6 +294,10 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
     const storePath = (store: CredentialStoreBundle) => storePaths.get(store.id)!;
     const storeSecrets = stageCredentialStores(bundle, storePath, uploads);
     for (const [name, value] of Object.entries(bundle.secretEnv)) if (!env.has(name)) env.set(name, value);
+    // Runner protocol specs do not carry the worker's trusted provider type.
+    // Apply launch policy here, after inherited and credential environment,
+    // before the runner renders its provider-neutral Docker arguments.
+    for (const [name, value] of Object.entries(claudeCodeConnectorEnvironment(provider))) env.set(name, value);
     const returning = bundle.stores.filter(store => store.outputs.length);
 
     const packageServers = uploadExtension(extension, uploads);

@@ -7,7 +7,8 @@ import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { resolveDotLabel } from './dotModelLabelResolution.js';
 import { resolveHashedVibeLabel } from './hashedVibeLabel.js';
-import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
+import { catalogModel, catalogModelList } from './modelCatalogView.js';
+import { type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
     NoDefaultModelConfiguredError,
@@ -108,7 +109,7 @@ function resolveByGithubLabel(fullLabel: string, agents: { config: AgentConfig }
         const agent = findAgentByType('claude', agents);
         return { agentAlias: agent?.config.alias || 'claude', model: currentClaudeModel(retainedClaude) };
     }
-    for (const modelInfo of ALL_MODELS) {
+    for (const modelInfo of catalogModelList()) {
         if (modelInfo.githubLabel.toLowerCase() === fullLabel) {
             const agentType = getAgentTypeFromModel(modelInfo.id);
             const agent = findAgentByType(agentType, agents);
@@ -430,13 +431,13 @@ function isOpenCodeModelId(modelId: string): boolean {
 }
 
 function getReviewDisplayLabel(modelId: string): string {
-    const modelInfo = MODEL_INFO_MAP[modelId];
+    const modelInfo = catalogModel(modelId);
     if (modelInfo) return modelInfo.name;
 
     const routedOpenCodeModelName = getRoutedOpenCodeModelName(modelId);
     if (!routedOpenCodeModelName) return getModelShortName(modelId);
 
-    const routedModelInfo = ALL_MODELS.find(model => {
+    const routedModelInfo = catalogModelList().find(model => {
         const lowerModelId = model.id.toLowerCase();
         return isOpenCodeModelId(model.id) && lowerModelId.substring(lowerModelId.lastIndexOf('/') + 1) === routedOpenCodeModelName;
     });

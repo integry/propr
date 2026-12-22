@@ -12,7 +12,7 @@ export function createRepoImprovementsRoutes() {
     const correlationId = generateCorrelationId();
 
     try {
-      const body = req.body as RepoImprovementsRequest;
+      const body = (req.body ?? {}) as RepoImprovementsRequest;
       const { repository, branch, categories, customPrompt, referenceRepoId } = body;
 
       // Validate request

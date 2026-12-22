@@ -1,5 +1,5 @@
 import { currentOpenCodeModel, currentPiModel, getAntigravityCompatibilityRoute, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
-import { CODEX_MODELS } from './modelDefinitions.js';
+import { catalogModel, catalogModels } from './modelCatalogView.js';
 
 export type ContextLevel = number;
 
@@ -38,7 +38,7 @@ export const MODEL_LIMITS: Record<string, number> = {
 
 function shouldApplyCodexCliLimit(agentAlias: string, modelId: string): boolean {
   const normalizedModelId = modelId.toLowerCase();
-  return CODEX_MODELS.some(model => model.id.toLowerCase() === normalizedModelId) ||
+  return catalogModels('codex').some(model => model.id.toLowerCase() === normalizedModelId) ||
     (agentAlias === 'codex' && (normalizedModelId.startsWith('gpt-') || normalizedModelId.includes('codex')));
 }
 
@@ -53,7 +53,7 @@ export function getEffectiveTokenLimit(modelId: string | undefined, level: Conte
     agentAlias = colonIdx >= 0 ? modelId.substring(0, colonIdx).toLowerCase() : '';
     effectiveModelId = colonIdx >= 0 ? modelId.substring(colonIdx + 1) : modelId;
     effectiveModelId = getAntigravityCompatibilityRoute(effectiveModelId)?.model ?? currentPiModel(currentOpenCodeModel(effectiveModelId));
-    const modelInfo = getModelInfoWithAntigravityCompatibility(effectiveModelId);
+    const modelInfo = catalogModel(effectiveModelId) ?? getModelInfoWithAntigravityCompatibility(effectiveModelId);
 
     if (modelInfo?.maxTokens) {
       limit = modelInfo.maxTokens;
@@ -86,7 +86,7 @@ export function getModelHardLimit(modelId: string | undefined): number {
     agentAlias = colonIdx >= 0 ? modelId.substring(0, colonIdx).toLowerCase() : '';
     effectiveModelId = colonIdx >= 0 ? modelId.substring(colonIdx + 1) : modelId;
     effectiveModelId = getAntigravityCompatibilityRoute(effectiveModelId)?.model ?? currentPiModel(currentOpenCodeModel(effectiveModelId));
-    const modelInfo = getModelInfoWithAntigravityCompatibility(effectiveModelId);
+    const modelInfo = catalogModel(effectiveModelId) ?? getModelInfoWithAntigravityCompatibility(effectiveModelId);
 
     if (modelInfo?.maxTokens) {
       limit = modelInfo.maxTokens;

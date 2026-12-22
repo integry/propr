@@ -330,6 +330,11 @@ export interface AgentRuntimeUpdated {
   runtime: string | string[];
 }
 
+/** The exact advertised revision to apply. */
+export interface ApplyModelCatalog {
+  revision: string;
+}
+
 /** Users that can be assigned to issues and pull requests of a repository. */
 export interface AssignableUsers {
   users: AttributedUser[];
@@ -612,6 +617,15 @@ export interface DotWakeEmailSettings {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
+  /** Currently eligible Dot worker connections; names and email addresses do not authorize a worker. */
+  workers: {
+    enabled: boolean;
+    /** A single Dot email address, or an empty string when disabled. */
+    recipient: string;
+    connectionId: string;
+    generation: string;
+    label: string;
+  }[];
   /** The server has relay settings; this is not a delivery check. */
   relayConfigured: boolean;
   /** The configured sender address, without credentials. */
@@ -619,11 +633,18 @@ export interface DotWakeEmailSettings {
 }
 
 /** Change the optional Dot email wake-up preferences. */
-export interface DotWakeEmailUpdate {
+export type DotWakeEmailUpdate = {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
-}
+} | {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  connectionId: string;
+  generation: string;
+  label: string;
+};
 
 /** A refused queue action. */
 export interface EpicQueueActionError {
@@ -1406,8 +1427,11 @@ export interface InstanceRepositoryInventory {
 
 /** The Sprites this instance created, from the Sprites organization of its token. */
 export interface InstanceSprites {
-  /** A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance. */
+  /** A Sprites token is configured in Settings or in the environment. */
   configured: boolean;
+  tokenSource?: "settings" | "environment" | "none";
+  /** A previously verified fallback changed or was removed. A new credential needs verification before use. */
+  fallbackChanged?: "changed" | "removed";
   /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
   prefix: string | null;
   count: number;
@@ -1562,6 +1586,36 @@ export interface McpSetup {
     name: string;
     lastUsedAt?: string | null;
   }>;
+}
+
+/** Catalog available to coding-agent model selectors. No account selections are changed. */
+export interface ModelCatalogStatus {
+  installed: {
+    source: "bundled" | "downloaded";
+    revision: string;
+    changedAt: string | null;
+    reconciledWithBundled?: boolean;
+    agents: {
+      [key: string]: Array<{
+        id: string;
+        name: string;
+        shortName: string;
+        shortAlias: string;
+        githubLabel: string;
+        contextWindow: string;
+        maxTokens: number;
+        openRouterId: string;
+        lifecycle: "active" | "legacy";
+        minAgentVersion?: string;
+        cliEffort?: boolean;
+      }>;
+    };
+  };
+  available: {
+    revision: string;
+    changedAt: string;
+  } | null;
+  check: "current" | "available" | "unavailable";
 }
 
 export interface NotificationUnreadCount {
@@ -3047,6 +3101,8 @@ export interface RunnerStatus {
     effective: number | null;
   };
   running: number;
+  /** Admission time of the oldest slot this revoked runner definition still holds; null if unknown. */
+  oldestHeldSince?: string | null;
   waiting: number;
   waitReasons: {
     globalLimit: number;
@@ -3077,6 +3133,8 @@ export interface RunnerStatus {
     publicKeyFingerprint: string | null;
     enrolmentTokenExpiresAt: string | null;
     enrolledAt: string | null;
+    /** When the enrolled machine was revoked; not a heartbeat or slot acquisition time. */
+    revokedAt?: string | null;
     labels: string[];
   } | null;
   provider: {
@@ -3160,6 +3218,17 @@ export interface SpriteCapacity {
 /** New maximum number of task Sprites. */
 export interface SpriteCapacityRequest {
   poolSize: number;
+}
+
+export interface SpriteTokenRequest {
+  /** A Sprites token, or null to clear the saved token or verify a changed environment fallback. */
+  token: string | null;
+}
+
+export interface SpriteTokenStatus {
+  source: "settings" | "environment" | "none";
+  organization?: string;
+  free?: number;
 }
 
 /** Protocol for new Sprite tasks and logins. Defaults to Sprites 1. */

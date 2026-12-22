@@ -487,6 +487,15 @@ describe('buildReviewPrompt — acceptance criteria', () => {
         assert.ok(prompt.includes('- #1-AC1: x\n\nOnly the first 60 criteria across the linked issues are listed; some or all criteria of #4, #5 were left out.'));
     });
 
+    test('unparsed checklists are not confused with absent criteria, even when no ids are known', () => {
+        for (const acceptanceCriteria of [[], [{ id: '#7-AC1', text: 'Confirm the final report.' }]]) {
+            const prompt = buildReviewPrompt(baseOptions({ acceptanceCriteria, acceptanceCriteriaUnparsedIssues: [2] }));
+            assert.match(prompt, /ACCEPTANCE CRITERIA COVERAGE INCOMPLETE/);
+            assert.match(prompt, /checklist could not be fully parsed for #2/);
+            assert.match(prompt, /do not claim readiness based on this checklist/);
+        }
+    });
+
     test('budget trimming keeps the criteria', () => {
         const large = 'const value = callChangedApi();\n'.repeat(20_000);
         const result = buildReviewPromptWithinBudget(baseOptions({ acceptanceCriteria, prDiff: large, originalTaskSpec: large }), REVIEW_TOKEN_CEILING);

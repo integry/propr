@@ -210,11 +210,11 @@ function failureReport(excerpt?: string) {
 // The polling module sees @propr/core through this mock, wired to the same
 // gate source so both intake paths are exercised against one fake GitHub.
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
-const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
+const { isCodingAgentCapabilityBlocker, skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
         isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker,
-        skipAgentIntake,
+        isCodingAgentCapabilityBlocker, skipAgentIntake,
         pollPublishedIssueUpdates: async () => undefined,
         processCommentEvent,
         parentScopeFromCommentJob,

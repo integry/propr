@@ -11,6 +11,18 @@ ProPR runs coding work through configurable agents. Each agent is a CLI tool tha
 
 The canonical catalog lives in `packages/shared/src/modelDefinitions.ts`. The tables below reflect that file; if they ever disagree, the source file wins. Custom model IDs can also be added per agent in the Web UI (**AI Agents**) or with `propr agent add`.
 
+## Update the model list
+
+Open **Coding agents** to see whether a newer model catalog is available and when it last changed. This check reads only a small manifest from the official `https://catalog.propr.dev/models/v1/` feed. An administrator with permission to manage agents can apply the advertised revision, then edit an agent and select its new models. Applying does not switch accounts, select a default, grant provider access, update a CLI, or rebuild the image. Without network access, ProPR keeps the last installed list (or the list shipped with ProPR).
+
+When ProPR itself is upgraded, it keeps compatible models added by the applied feed and incorporates new bundled models and corrections. New shipped identities or retirements take precedence over an old feed. A feed that reuses a nickname (for example, `astra`) does not silently reroute a current account: the new model remains selectable by its exact ID and an unambiguous label. The displayed revision and last-change date identify the published feed that was applied; a note indicates when the effective list includes local compatibility adjustments.
+
+Availability is checked against the manifest’s last 32 distinct model-list revisions, not by comparing timestamps. A fresh binary will never offer a still-older published list. If the site has not caught up, check again after publication. If the installed list is outside that window or from a custom build, upgrade to a recent official ProPR build to reestablish a common revision. Ordinary ProPR commits and identical publications do not consume the lookback. An installation applying successive updates can advance from its last applied revision without having to upgrade the binary on each change.
+
+Version 1 updates model metadata only for the existing agent types. Adding or removing an agent type changes the feed schema. New executables, CLI capabilities and credential flows still require a ProPR update.
+
+A model may list a minimum CLI version. If your active local image is older, select a newer CLI in the existing agent settings and let its Docker image finish rebuilding before selecting the model. A saved version preference is not evidence that the image has changed. If the running version is unknown, or the agent uses a remote runner, verify the CLI there. The catalog does not replace signed-in model discovery or change Dot’s external-worker contract.
+
 ## What Routing Solves
 
 Different agents are better at different work, and most teams hold a mix of subscription access, API access, and provider-specific limits. ProPR treats the agent and model as routing decisions within a single workflow: the same issue intake, planning, PR creation, comment handling, and task history apply whichever agent runs the task.

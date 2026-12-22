@@ -12,6 +12,7 @@ import { IDLE_SHUTDOWN_ROUTE_DOCS } from './routeDocsIdleShutdown.js';
 import { PROPR_UPDATE_ROUTE_DOCS } from './routeDocsProprUpdate.js';
 import { INSTANCE_SPRITES_ROUTE_DOCS } from './routeDocsInstanceSprites.js';
 import { MCP_SETUP_ROUTE_DOCS } from './routeDocsMcpSetup.js';
+import { MODEL_CATALOG_ROUTE_DOCS } from './routeDocsModelCatalog.js';
 import { DOT_WAKE_EMAIL_ROUTE_DOCS } from './routeDocsDotWakeEmail.js';
 import { DOT_WORKER_ROUTE_DOCS } from './routeDocsDotWorker.js';
 import { RUNNER_ROUTE_DOCS } from './routeDocsRunners.js';
@@ -40,4 +41,5 @@ export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...RUNNER_ROUTE_DOCS,
   ...DOT_WORKER_ROUTE_DOCS,
   ...DOT_WAKE_EMAIL_ROUTE_DOCS,
+  ...MODEL_CATALOG_ROUTE_DOCS,
 };

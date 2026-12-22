@@ -18,14 +18,14 @@ after(async () => {
 });
 afterEach(() => setAgentRunnerDefinitions([]));
 
-type Built = { kind: string; environment: NodeJS.ProcessEnv; closed: boolean };
+type Built = { kind: string; environment: NodeJS.ProcessEnv; closed: boolean; usesInstanceCredential: boolean };
 
 /** A resolver whose runtimes record the environment they were built from instead of starting a login. */
 function fakeResolver(environment: NodeJS.ProcessEnv) {
   const built: Built[] = [];
   const resolver = createDefaultRemoteLoginResolver(environment, () => false, {
-    createRuntime: (kind, runnerEnvironment) => {
-      const entry: Built = { kind, environment: runnerEnvironment, closed: false };
+    createRuntime: (kind, runnerEnvironment, credentials) => {
+      const entry: Built = { kind, environment: runnerEnvironment, closed: false, usesInstanceCredential: Boolean(credentials) };
       built.push(entry);
       return {
         startLogin: async () => ({ location: `${kind}:${runnerEnvironment.PROPR_SPRITES_TOKEN ?? runnerEnvironment.PROPR_FLY_API_TOKEN}` }),
@@ -68,8 +68,9 @@ test('two runners of one kind get separate login runtimes, each with its own acc
   assert.equal((await b!.start(request)).location, 'sprites:token-b');
   assert.equal((await a!.start(request)).location, 'sprites:token-a');
   assert.equal(built.length, 2, 'one cached runtime per runner id');
-  // The built-in runner keeps reading the environment.
+  // Only the built-in runner asks the shared credential store (with its environment fallback).
   assert.equal((await (await resolver.resolve(agent('sprites')))!.start(request)).location, 'sprites:environment-token');
+  assert.deepEqual(built.map(entry => entry.usesInstanceCredential), [false, false, true]);
   await resolver.close();
   assert.ok(built.every(entry => entry.closed));
 });

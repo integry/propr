@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 416
-    documented: 174
+    total: 419
+    documented: 177
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -1699,6 +1699,60 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The agent pool activity could not be read; nothing is deleted. Code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/token:
+    put:
+      operationId: updateSpriteCredential
+      summary: Set, replace or clear the private credential of the built-in Sprites runner
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpriteTokenRequest"
+      responses:
+        "200":
+          description: Credential source; the token is never returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpriteTokenStatus"
+        "400":
+          description: Invalid input or credential refused by Sprites.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: Instance administrator required.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The credential changed concurrently or its organization could not be matched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: Credential storage or provider unavailable; the active token was not changed.
           content:
             application/json:
               schema:
@@ -4306,6 +4360,88 @@ paths:
           $ref: "#/components/responses/LegacyUnauthorized"
         "403":
           $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-legacy-error: true
+  /api/config/agents/model-catalog:
+    get:
+      operationId: getModelCatalog
+      summary: Check the official model catalog
+      description: Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Installed models and availability of an update.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelCatalogStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "503":
+          description: Installed catalog unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_agents
+      x-legacy-error: true
+  /api/config/agents/model-catalog/apply:
+    post:
+      operationId: applyModelCatalog
+      summary: Install the selected official model catalog revision
+      description: Requires the `instance.manage_agents` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyModelCatalog"
+      responses:
+        "200":
+          description: Applied catalog.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelCatalogStatus"
+        "400":
+          description: Invalid revision.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Expected revision changed or a newer catalog is installed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: Fetch, validation or persistence failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -14515,6 +14651,16 @@ components:
         - runtime
       additionalProperties: false
       description: The normalized preference saved for the agent.
+    ApplyModelCatalog:
+      type: object
+      properties:
+        revision:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+        - revision
+      additionalProperties: false
+      description: The exact advertised revision to apply.
     AssignableUsers:
       type: object
       properties:
@@ -15235,6 +15381,35 @@ components:
         recipient:
           type: string
           description: A single Dot email address, or an empty string when disabled.
+        workers:
+          type: array
+          items:
+            type: object
+            properties:
+              enabled:
+                type: boolean
+              recipient:
+                type: string
+                description: A single Dot email address, or an empty string when disabled.
+              connectionId:
+                type: string
+                format: uuid
+                pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              generation:
+                type: string
+                format: uuid
+                pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              label:
+                type: string
+                maxLength: 80
+            required:
+              - enabled
+              - recipient
+              - connectionId
+              - generation
+              - label
+            additionalProperties: false
+          description: Currently eligible Dot worker connections; names and email addresses do not authorize a worker.
         relayConfigured:
           type: boolean
           description: The server has relay settings; this is not a delivery check.
@@ -15246,22 +15421,49 @@ components:
       required:
         - enabled
         - recipient
+        - workers
         - relayConfigured
         - sender
       additionalProperties: false
       description: Private settings for administrators who manage agents.
     DotWakeEmailUpdate:
-      type: object
-      properties:
-        enabled:
-          type: boolean
-        recipient:
-          type: string
-          description: A single Dot email address, or an empty string when disabled.
-      required:
-        - enabled
-        - recipient
-      additionalProperties: false
+      anyOf:
+        - type: object
+          properties:
+            enabled:
+              type: boolean
+            recipient:
+              type: string
+              description: A single Dot email address, or an empty string when disabled.
+          required:
+            - enabled
+            - recipient
+          additionalProperties: false
+        - type: object
+          properties:
+            enabled:
+              type: boolean
+            recipient:
+              type: string
+              description: A single Dot email address, or an empty string when disabled.
+            connectionId:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+            generation:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+            label:
+              type: string
+              maxLength: 80
+          required:
+            - enabled
+            - recipient
+            - connectionId
+            - generation
+            - label
+          additionalProperties: false
       description: Change the optional Dot email wake-up preferences.
     EpicQueueActionError:
       type: object
@@ -17625,7 +17827,19 @@ components:
       properties:
         configured:
           type: boolean
-          description: A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.
+          description: A Sprites token is configured in Settings or in the environment.
+        tokenSource:
+          type: string
+          enum:
+            - settings
+            - environment
+            - none
+        fallbackChanged:
+          description: A previously verified fallback changed or was removed. A new credential needs verification before use.
+          type: string
+          enum:
+            - changed
+            - removed
         prefix:
           description: Name prefix of this instance's Sprites; null until the agent pool has a marker.
           type:
@@ -18193,6 +18407,103 @@ components:
         - moreApps
         - apps
       additionalProperties: false
+    ModelCatalogStatus:
+      type: object
+      properties:
+        installed:
+          type: object
+          properties:
+            source:
+              type: string
+              enum:
+                - bundled
+                - downloaded
+            revision:
+              type: string
+              pattern: ^[a-f0-9]{64}$
+            changedAt:
+              type:
+                - string
+                - "null"
+            reconciledWithBundled:
+              type: boolean
+            agents:
+              type: object
+              propertyNames:
+                type: string
+              additionalProperties:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    shortName:
+                      type: string
+                    shortAlias:
+                      type: string
+                    githubLabel:
+                      type: string
+                    contextWindow:
+                      type: string
+                    maxTokens:
+                      type: number
+                    openRouterId:
+                      type: string
+                    lifecycle:
+                      type: string
+                      enum:
+                        - active
+                        - legacy
+                    minAgentVersion:
+                      type: string
+                    cliEffort:
+                      type: boolean
+                  required:
+                    - id
+                    - name
+                    - shortName
+                    - shortAlias
+                    - githubLabel
+                    - contextWindow
+                    - maxTokens
+                    - openRouterId
+                    - lifecycle
+                  additionalProperties: false
+          required:
+            - source
+            - revision
+            - changedAt
+            - agents
+          additionalProperties: false
+        available:
+          anyOf:
+            - type: object
+              properties:
+                revision:
+                  type: string
+                  pattern: ^[a-f0-9]{64}$
+                changedAt:
+                  type: string
+              required:
+                - revision
+                - changedAt
+              additionalProperties: false
+            - type: "null"
+        check:
+          type: string
+          enum:
+            - current
+            - available
+            - unavailable
+      required:
+        - installed
+        - available
+        - check
+      additionalProperties: false
+      description: Catalog available to coding-agent model selectors. No account selections are changed.
     NotificationUnreadCount:
       type: object
       properties:
@@ -22463,6 +22774,12 @@ components:
         running:
           type: integer
           minimum: 0
+        oldestHeldSince:
+          description: Admission time of the oldest slot this revoked runner definition still holds; null if unknown.
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
         waiting:
           type: integer
           minimum: 0
@@ -22584,6 +22901,12 @@ components:
                       format: date-time
                     - type: "null"
                 enrolledAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+                revokedAt:
+                  description: When the enrolled machine was revoked; not a heartbeat or slot acquisition time.
                   anyOf:
                     - type: string
                       format: date-time
@@ -22907,6 +23230,35 @@ components:
         - poolSize
       additionalProperties: false
       description: New maximum number of task Sprites.
+    SpriteTokenRequest:
+      type: object
+      properties:
+        token:
+          anyOf:
+            - type: string
+              minLength: 1
+              maxLength: 16384
+            - type: "null"
+          description: A Sprites token, or null to clear the saved token or verify a changed environment fallback.
+      required:
+        - token
+      additionalProperties: false
+    SpriteTokenStatus:
+      type: object
+      properties:
+        source:
+          type: string
+          enum:
+            - settings
+            - environment
+            - none
+        organization:
+          type: string
+        free:
+          type: number
+      required:
+        - source
+      additionalProperties: false
     SpriteVersion:
       type: object
       properties:

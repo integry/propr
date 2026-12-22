@@ -4,7 +4,9 @@ import { formatModelName, getModelDisplayName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, LogIn, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
-import { type AgentType, MODEL_INFO_MAP } from '../../config/modelDefinitions';
+import { useCatalogInventory } from './CatalogInventoryContext';
+import { isLegacyCatalogModel } from '@propr/shared';
+import { MODEL_INFO_MAP } from '../../config/modelDefinitions';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import { useAnchoredPopover } from '../../components/TaskPlanner/useAnchoredPopover';
 import './AgentCard.css';
@@ -49,26 +51,6 @@ const AliasChip: React.FC<{ alias: string; modelId: string }> = ({ alias, modelI
   );
 };
 
-// The catalog is ordered for capability rather than release date, so unknown
-// and custom model IDs intentionally stay visible.
-const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
-  claude: new Set([
-    'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8',
-    'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6',
-    'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001',
-  ]),
-  codex: new Set([
-    'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.1-sol',
-    'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4-nano',
-    'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2', 'gpt-5-mini', 'gpt-5-nano',
-  ]),
-  vibe: new Set(['zai-glm-5-3']),
-  pi: new Set(['pi-anthropic/claude-opus-5-5', 'pi-anthropic/claude-sonnet-5-5', 'pi-openai-codex/gpt-6.2-astra']),
-};
-
-const isLegacyModel = (agentType: AgentType, modelId: string) =>
-  LEGACY_MODEL_IDS[agentType]?.has(modelId) ?? false;
-
 const MODEL_CREDENTIAL_STATUS = {
   ready: { label: 'Ready', className: 'text-emerald-700' },
   not_ready: { label: 'Needs login', className: 'text-amber-700' },
@@ -78,6 +60,7 @@ const MODEL_CREDENTIAL_STATUS = {
 const ModelRow: React.FC<{
   modelId: string;
   modelInfo: typeof MODEL_INFO_MAP[string] | undefined;
+  displayName?: string;
   isDefault: boolean;
   customLabel?: string;
   agentAlias: string;
@@ -87,6 +70,7 @@ const ModelRow: React.FC<{
 }> = ({
   modelId,
   modelInfo,
+  displayName = getModelDisplayName(modelId),
   isDefault,
   customLabel,
   agentAlias,
@@ -100,11 +84,11 @@ const ModelRow: React.FC<{
         type="button"
         onClick={onSelect}
         disabled={selectionDisabled || !onSelect}
-        aria-label={`Select ${getModelDisplayName(modelId)}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground${credentialStatus ? `. ${credentialStatus.label}` : ''}`}
+        aria-label={`Select ${displayName}${customLabel ? ` (${customLabel})` : ''} from ${agentAlias} in Playground${credentialStatus ? `. ${credentialStatus.label}` : ''}`}
         className="flex min-w-0 items-center gap-1.5 rounded-sm text-left enabled:cursor-pointer enabled:hover:text-teal-700 enabled:focus-visible:outline-none enabled:focus-visible:ring-2 enabled:focus-visible:ring-teal-500 disabled:cursor-default"
       >
-        <span title={getModelDisplayName(modelId)} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
-          {getModelDisplayName(modelId)}
+        <span title={displayName} className={`truncate text-[13px] ${isDefault ? 'font-medium text-gray-900' : 'text-gray-700'}`}>
+          {displayName}
         </span>
         {customLabel && (
           <span className="px-1 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 text-[9px] rounded font-medium flex-shrink-0">
@@ -262,8 +246,14 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
     event.preventDefault();
     items[nextIndex].focus();
   };
-  const currentModels = agent.supportedModels.filter(modelId => !isLegacyModel(agent.type, modelId));
-  const legacyModels = agent.supportedModels.filter(modelId => isLegacyModel(agent.type, modelId));
+  const catalogRows = useCatalogInventory().agents?.[agent.type];
+  const catalogById = React.useMemo(() => new Map(catalogRows?.map(row => [row.id, row])), [catalogRows]);
+  const legacy = (id: string) => {
+    const row = catalogById.get(id);
+    return row ? row.lifecycle === 'legacy' : isLegacyCatalogModel(agent.type, id);
+  };
+  const currentModels = agent.supportedModels.filter(modelId => !legacy(modelId));
+  const legacyModels = agent.supportedModels.filter(modelId => legacy(modelId));
 
   const credentials = getPiHealthCredentials(agent, health);
   const modelCredentialStatus = (modelId: string) => {
@@ -282,7 +272,8 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
       <ModelRow
         key={modelId}
         modelId={modelId}
-        modelInfo={MODEL_INFO_MAP[modelId]}
+        modelInfo={catalogById.get(modelId) ?? MODEL_INFO_MAP[modelId]}
+        displayName={catalogById.get(modelId)?.name}
         isDefault={agent.defaultModel === modelId}
         customLabel={agent.modelCustomLabels?.[modelId]}
         agentAlias={agent.alias}

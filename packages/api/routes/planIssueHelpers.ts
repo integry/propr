@@ -1,6 +1,6 @@
 import {
   getAuthenticatedOctokit,
-  MODEL_INFO_MAP,
+  catalogModel,
   safeAddLabel,
   safeRemoveLabel,
   safeUpdateLabels,
@@ -137,7 +137,7 @@ export async function getLlmLabel(modelName: string | null, agentAlias?: string 
   if (!effectiveModel) throw new NoDefaultModelConfiguredError();
   // A saved retired Antigravity or OpenCode model is labelled with the model it now runs on.
   effectiveModel = currentOpenCodeModel(currentAntigravityModel(effectiveModel));
-  const modelInfo = MODEL_INFO_MAP[effectiveModel];
+  const modelInfo = catalogModel(effectiveModel);
   if (modelInfo?.githubLabel && !effectiveAgentAlias) return modelInfo.githubLabel;
 
   try {

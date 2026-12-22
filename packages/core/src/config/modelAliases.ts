@@ -1,10 +1,12 @@
+import { MODEL_ALIASES } from './legacyClaudeAliases.js';
+import { catalogModels, catalogModel, catalogModelType, catalogModelList } from './modelCatalogView.js';
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 import { currentVibeModel, OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, claudeRetainedModelForLabel, currentClaudeModel, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from '../agents/impl/openCodeModelIds.js';
 import { isPiModelId, toPiCliModel, toPiOpenRouterId, PI_MODEL_PREFIX } from '../agents/impl/piModelIds.js';
-import { MODEL_SHORT_NAMES, MODEL_INFO_MAP, ALL_MODELS, AGENT_MODELS, type AgentType } from './modelDefinitions.js';
+import { MODEL_SHORT_NAMES, AGENT_MODELS, type AgentType } from './modelDefinitions.js';
 
 export type ModelAlias = string;
 export type ModelId = string;
@@ -19,10 +21,11 @@ export { MODEL_SHORT_NAMES };
  */
 export function getModelShortName(modelId: string | undefined): string {
     if (!modelId) return 'AI';
-    const modelInfo = getModelInfoWithAntigravityCompatibility(modelId);
+    const modelInfo = catalogModel(modelId) ?? getModelInfoWithAntigravityCompatibility(modelId);
     if (modelInfo?.shortName) return modelInfo.shortName;
     const piModel = piUnderlyingModel(modelId);
-    if (piModel && MODEL_INFO_MAP[`${PI_MODEL_PREFIX}${piModel}`]) return MODEL_INFO_MAP[`${PI_MODEL_PREFIX}${piModel}`].shortName;
+    const piName = piModel && catalogModel(`${PI_MODEL_PREFIX}${piModel}`)?.shortName;
+    if (piName) return piName;
     // Pi model refs may end in a `:<variant>` (e.g. OpenRouter `:free`), so their leaf is the model name.
     const normalized = piModel ? stripPiModelVariant(piModel) : modelId.substring(modelId.lastIndexOf(':') + 1);
     const leaf = normalized.substring(normalized.lastIndexOf('/') + 1);
@@ -57,9 +60,9 @@ function piUnderlyingModel(modelId: string): string | undefined {
  */
 export function getModelName(modelId: string | undefined): string {
     if (!modelId) return 'AI';
-    const modelInfo = getModelInfoWithAntigravityCompatibility(modelId);
+    const modelInfo = catalogModel(modelId) ?? getModelInfoWithAntigravityCompatibility(modelId);
     const piModel = piUnderlyingModel(modelId);
-    return modelInfo?.name || (piModel && MODEL_INFO_MAP[`${PI_MODEL_PREFIX}${piModel}`]?.name) || getModelShortName(modelId);
+    return modelInfo?.name || (piModel && catalogModel(`${PI_MODEL_PREFIX}${piModel}`)?.name) || getModelShortName(modelId);
 }
 
 /**
@@ -71,113 +74,11 @@ export interface LlmLabelResolution {
 }
 
 /**
- * Static model aliases for backwards compatibility.
- * These map short names to full Claude model IDs.
- * Default aliases (fable, opus, sonnet, haiku) point to the latest versions for each tier.
- * Use opus45/sonnet45 aliases for older Claude Code versions.
- */
-const MODEL_ALIASES: Record<ModelAlias, ModelId> = {
-    // Fable aliases (top tier, above Opus)
-    'fable': 'claude-fable-5-2',
-    'claude-fable': 'claude-fable-5-2',
-
-    'fable52': 'claude-fable-5-2',
-    'fable-5-2': 'claude-fable-5-2',
-    'claude-fable-5-2': 'claude-fable-5-2',
-
-    // Explicit Fable 5.1 aliases (legacy)
-    'fable51': 'claude-fable-5-1',
-    'fable-5-1': 'claude-fable-5-1',
-    'claude-fable-5-1': 'claude-fable-5-1',
-
-    // Explicit Fable 5 aliases
-    'fable5': 'claude-fable-5',
-    'fable-5': 'claude-fable-5',
-    'claude-fable-5': 'claude-fable-5',
-
-    // Default aliases point to latest tier models
-    'opus': 'claude-opus-5-6',
-    'claude-opus': 'claude-opus-5-6',
-
-    // Explicit 5.6 aliases
-    'opus56': 'claude-opus-5-6',
-    'opus-5-6': 'claude-opus-5-6',
-    'claude-opus-5-6': 'claude-opus-5-6',
-
-    // Explicit 5.5 aliases (legacy)
-    'opus55': 'claude-opus-5-5',
-    'opus-5-5': 'claude-opus-5-5',
-    'claude-opus-5-5': 'claude-opus-5-5',
-
-    // Explicit 5 aliases
-    'opus5': 'claude-opus-5',
-    'opus-5': 'claude-opus-5',
-    'claude-opus-5': 'claude-opus-5',
-
-    // Explicit 4.8 aliases
-    'opus48': 'claude-opus-4-8',
-    'opus-4-8': 'claude-opus-4-8',
-    'claude-opus-4-8': 'claude-opus-4-8',
-
-    'sonnet': 'claude-sonnet-5-6',
-    'claude-sonnet': 'claude-sonnet-5-6',
-
-    'sonnet56': 'claude-sonnet-5-6',
-    'sonnet-5-6': 'claude-sonnet-5-6',
-    'claude-sonnet-5-6': 'claude-sonnet-5-6',
-
-    // Explicit Sonnet 5.5 aliases (legacy)
-    'sonnet55': 'claude-sonnet-5-5',
-    'sonnet-5-5': 'claude-sonnet-5-5',
-    'claude-sonnet-5-5': 'claude-sonnet-5-5',
-
-    'sonnet5': 'claude-sonnet-5',
-    'sonnet-5': 'claude-sonnet-5',
-    'claude-sonnet-5': 'claude-sonnet-5',
-
-    // Explicit 4.7 aliases
-    'opus47': 'claude-opus-4-7',
-    'opus-4-7': 'claude-opus-4-7',
-    'claude-opus-4-7': 'claude-opus-4-7',
-
-    // Explicit 4.6 aliases
-    'opus46': 'claude-opus-4-6',
-    'opus-4-6': 'claude-opus-4-6',
-    'claude-opus-4-6': 'claude-opus-4-6',
-
-    'sonnet46': 'claude-sonnet-4-6',
-    'sonnet-4-6': 'claude-sonnet-4-6',
-    'claude-sonnet-4-6': 'claude-sonnet-4-6',
-
-    // Explicit 4.5 aliases (for older Claude Code versions). Sonnet 4.5 is
-    // deprecated; from its 2026-11-30 retirement it runs on Sonnet 5.5.
-    'opus45': 'claude-opus-4-5-20251101',
-    'opus-4-5': 'claude-opus-4-5-20251101',
-    'claude-opus-4-5': 'claude-opus-4-5-20251101',
-
-    'sonnet45': 'claude-sonnet-4-5-20250929',
-    'sonnet-4-5': 'claude-sonnet-4-5-20250929',
-    'claude-sonnet-4-5': 'claude-sonnet-4-5-20250929',
-
-    // Haiku aliases: the plain alias points to the latest Haiku
-    'haiku': 'claude-haiku-5-5',
-    'claude-haiku': 'claude-haiku-5-5',
-
-    'haiku55': 'claude-haiku-5-5',
-    'haiku-5-5': 'claude-haiku-5-5',
-    'claude-haiku-5-5': 'claude-haiku-5-5',
-
-    'haiku45': 'claude-haiku-4-5-20251001',
-    'haiku-4-5': 'claude-haiku-4-5-20251001',
-    'claude-haiku-4-5': 'claude-haiku-4-5-20251001'
-};
-
-/**
  * Gets the OpenRouter model ID for pricing lookups.
  * Uses the openRouterId field from ModelInfo (modelDefinitions.ts).
  */
 function getOpenRouterId(internalModelId: ModelId): string {
-    const modelInfo = getModelInfoWithAntigravityCompatibility(internalModelId);
+    const modelInfo = catalogModel(internalModelId) ?? getModelInfoWithAntigravityCompatibility(internalModelId);
     if (modelInfo?.openRouterId) return modelInfo.openRouterId;
     // Native opencode-go/* models aren't in the curated catalog; derive their
     // OpenRouter slug so pricing/cost still resolves.
@@ -186,7 +87,7 @@ function getOpenRouterId(internalModelId: ModelId): string {
     // A Pi model with a thinking suffix prices as its catalog entry; one routed
     // through OpenRouter carries its OpenRouter slug.
     const piModel = piUnderlyingModel(internalModelId);
-    const piInfo = piModel ? MODEL_INFO_MAP[`${PI_MODEL_PREFIX}${piModel}`] : undefined;
+    const piInfo = piModel ? catalogModel(`${PI_MODEL_PREFIX}${piModel}`) : undefined;
     if (piInfo?.openRouterId) return piInfo.openRouterId;
     const piOpenRouterId = toPiOpenRouterId(internalModelId);
     if (piOpenRouterId) return piOpenRouterId;
@@ -196,7 +97,7 @@ function getOpenRouterId(internalModelId: ModelId): string {
     // OpenRouter's generic pricing for an ID it does not know.
     if (internalModelId) {
         const alias = resolveModelAlias(internalModelId);
-        const aliasedInfo = getModelInfoWithAntigravityCompatibility(alias);
+        const aliasedInfo = catalogModel(alias) ?? getModelInfoWithAntigravityCompatibility(alias);
         if (aliasedInfo?.openRouterId) return aliasedInfo.openRouterId;
     }
     return internalModelId;
@@ -259,12 +160,12 @@ function resolveModelAlias(modelNameOrAlias?: string | null): ModelId {
     }
 
     // 2. Check if it's an exact model ID in MODEL_INFO_MAP
-    if (MODEL_INFO_MAP[modelNameOrAlias]) {
+    if (catalogModel(modelNameOrAlias)) {
         return modelNameOrAlias;
     }
 
     // 3. Check if it matches a shortAlias in MODEL_INFO_MAP (e.g., "mistral" -> "mistral-medium-3.5")
-    for (const modelInfo of ALL_MODELS) {
+    for (const modelInfo of catalogModelList()) {
         if (modelInfo.shortAlias.toLowerCase() === lowerCaseModel) {
             return modelInfo.id;
         }
@@ -276,9 +177,9 @@ function resolveModelAlias(modelNameOrAlias?: string | null): ModelId {
     if (dashIdx > 0) {
         const possibleAgentType = lowerCaseModel.substring(0, dashIdx);
         const possibleAlias = lowerCaseModel.substring(dashIdx + 1);
-        const candidateModels = possibleAgentType in AGENT_MODELS
-            ? AGENT_MODELS[possibleAgentType as AgentType]
-            : ALL_MODELS;
+        const candidateModels = Object.hasOwn(AGENT_MODELS, possibleAgentType)
+            ? catalogModels(possibleAgentType as AgentType)
+            : catalogModelList();
         for (const modelInfo of candidateModels) {
             if (modelInfo.shortAlias.toLowerCase() === possibleAlias) {
                 return modelInfo.id;
@@ -372,6 +273,8 @@ function getDefaultModel(): ModelId | null {
  * E.g., "antigravity-gemini-3-flash-preview" -> "antigravity", "claude-opus-4-5-20251101" -> "claude"
  */
 function getAgentTypeFromModel(modelId: string): AgentType {
+    const installedType = catalogModelType(modelId);
+    if (installedType) return installedType;
     const lowerModel = modelId.toLowerCase();
     if (isOpenCodeModelId(lowerModel)) return 'opencode';
     if (lowerModel.startsWith('grok-')) return 'grok';
@@ -401,7 +304,7 @@ export function knownVibeModel(suffix: string): string | undefined {
     const key = suffix.toLowerCase();
     const current = currentVibeModel(key);
     if (current !== key) return current;
-    return AGENT_MODELS.vibe.find(model => model.id === key || model.shortAlias === key)?.id;
+    return catalogModels('vibe').find(model => model.id === key || model.shortAlias === key)?.id;
 }
 
 export function resolveVibeAccountLabel(lowerLabel: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
@@ -467,7 +370,7 @@ function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = f
     // Try exact match against shortAlias from modelDefinitions
     // This handles cases like "g3-flash-preview" matching model "gemini-3-flash-preview"
     for (const model of config.supportedModels) {
-        const modelInfo = MODEL_INFO_MAP[model];
+        const modelInfo = catalogModel(model);
         if (modelInfo && modelInfo.shortAlias.toLowerCase() === lowerShort) {
             return model;
         }
@@ -477,7 +380,7 @@ function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = f
 
     // Partial model IDs take precedence over partial short aliases.
     return config.supportedModels.find(model => model.toLowerCase().includes(lowerShort))
-        ?? config.supportedModels.find(model => MODEL_INFO_MAP[model]?.shortAlias.toLowerCase().includes(lowerShort))
+        ?? config.supportedModels.find(model => catalogModel(model)?.shortAlias.toLowerCase().includes(lowerShort))
         ?? null;
 }
 

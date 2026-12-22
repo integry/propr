@@ -4,7 +4,7 @@ import { prepareApiFollowup } from '../../core/src/webhook/commentEventHandler.j
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
-import { issueQueue, getAuthenticatedOctokit, getFollowupKeywords, generateCorrelationId, logger, dispatchPostedFollowup } from '@propr/core';
+import { getIssueQueueRedis, getAuthenticatedOctokit, getFollowupKeywords, generateCorrelationId, logger, dispatchPostedFollowup } from '@propr/core';
 import { followupTargetsPullRequest, resolveFollowupThread, type FollowupTaskRecord } from './followupThread.js';
 import { validateTaskId, validateStringLength } from './validation.js';
 import { postIssueFollowup, type IssueFollowupDeps } from './taskIssueFollowup.js';
@@ -150,7 +150,7 @@ async function resolveFollowupContext(deps: TaskFollowupDeps, input: { taskId: s
     // No PR exists, so PR-comment routing would target a nonexistent pull request.
     const outcome = await postIssueFollowup(db, deps, {
       task, owner: repoOwner, repo: repoName, issueNumber, body: input.body, userId: input.userId,
-      getRedis: async () => await issueQueue.client as unknown as Redis,
+      getRedis: getIssueQueueRedis,
     });
     res.status(outcome.status).json(outcome.body);
     return undefined;
@@ -197,7 +197,7 @@ export function createTaskFollowupRoutes(deps: TaskFollowupDeps) {
 
       if (reviewOnly) {
         if (!await authorizeReview(req, res, deps, { repoOwner, repoName, issueNumber, userId, task })) return;
-        reviewRedis = await issueQueue.client as unknown as Redis;
+        reviewRedis = await getIssueQueueRedis();
         // One review request per source run, shared across users, cards and retries.
         reviewKey = `task-review:${task.task_id}`;
         const pending = { success: false, state: 'unknown', commandMode: 'review', sourceTaskId: taskId,
@@ -211,7 +211,7 @@ export function createTaskFollowupRoutes(deps: TaskFollowupDeps) {
       }
 
       // Reserve API ownership before GitHub can emit the comment webhook.
-      const redisClient = await issueQueue.client as unknown as Redis;
+      const redisClient = await getIssueQueueRedis();
       const postedBody = await prepareApiFollowup(redisClient, { owner: repoOwner, repo: repoName, prNumber: issueNumber }, body.trim());
 
       // Post comment to GitHub

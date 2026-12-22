@@ -136,3 +136,12 @@ test('only epic or auto-merge starts need a preflight', () => {
   assert.equal(planPreflightMode({ useEpic: true }), 'sequential');
   assert.equal(planPreflightMode({ useEpic: true, epicExecution: 'graph' }), 'graph');
 });
+
+
+test('an incomplete acceptance checklist blocks preflight with a size-specific explanation', () => {
+  const notes = Array.from({ length: 205 }, (_, index) => `Handover note ${index + 1}.`);
+  const body = ['## Acceptance criteria', '- Confirm the final report.', ...notes].join('\n\n');
+  const result = runPlanPreflight(input({ items: [{ issueNumber: 1, body }, { issueNumber: 2, body: GOOD_BODY }] }));
+  assert.deepEqual(codes(result.errors), ['MISSING_ACCEPTANCE_CRITERIA']);
+  assert.match(result.errors[0].message, /exceeded the acceptance criteria parsing budget/);
+});

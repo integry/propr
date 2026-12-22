@@ -106,6 +106,9 @@ export { resolveManualDotMergeRoute, revalidateManualDotMergeRoute, type ManualD
 export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
 export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, GROK_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
+export { CATALOG_BYTE_LIMIT, isCatalogRevision, parseCatalogManifest } from '@propr/shared';
+export { catalogModel } from './config/modelCatalogView.js';
+export { refreshInstalledCatalog, persistModelCatalog, catalogCanAdvance, ModelCatalogConflict, catalogDigest, type InstalledModelCatalog } from './config/modelCatalogStore.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';
@@ -148,7 +151,7 @@ export type { MergeOutcome, MergeResult, MergeBaseIntoBranchOptions } from './gi
 export {
     issueQueue,
     indexingQueue,
-    getIssueQueue,
+    getIssueQueue, getIssueQueueRedis,
     getIndexingQueue,
     GITHUB_ISSUE_QUEUE_NAME,
     INDEXING_QUEUE_NAME,
@@ -471,6 +474,7 @@ export {
 export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export { loadSpriteVersion, saveSpriteVersion } from './agents/runtime/sprites/spritesVersion.js';
+export { instanceSpriteCredentials, SpriteCredentialStore } from './agents/runtime/sprites/spriteCredentials.js';
 export {
     REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, RemoteLoginCleanupError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
@@ -920,7 +924,7 @@ export { PluginWebhookRunner, type PluginWebhookRunnerOptions } from './plugins/
 export { PluginWebhookReceiver, type PluginWebhookReceiverOptions, type PluginWebhookReply } from './plugins/pluginWebhookReceiver.js';
 export { PLUGIN_WEBHOOK_ROUTE, pluginWebhookEndpoints, regeneratePluginWebhookKey, type PluginWebhookEndpoints } from './plugins/pluginWebhooks.js';
 export {
-    applicablePluginCommands, authorizeCommentPluginCommand, authorizePluginCommandWrite, candidatePluginCommandName, listPluginCommandHelp, matchPluginCommand, pluginCommandConflicts, pluginCommandExtensions, resolveCommentPluginCommand, resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer,
+    githubWritePermission, applicablePluginCommands, authorizeCommentPluginCommand, authorizePluginCommandWrite, candidatePluginCommandName, listPluginCommandHelp, matchPluginCommand, pluginCommandConflicts, pluginCommandExtensions, resolveCommentPluginCommand, resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer,
     pluginCommandWriteServers, sharedCommandChoiceMessage,
     type PluginCommandDelivery, type PluginCommandHelp, type PluginCommandRun, type PluginCommandResolution, type PluginCommandRequest, type PluginCommandResolver,
     type PluginCommandWriteGrant, type RepositoryWritePermission, type MatchedPluginCommand, type PendingPluginCommandWrite, type PluginCommandWriteAuthorizer,
@@ -991,10 +995,10 @@ export { RepositoryRepairRequiredError } from './git/objectRecovery.js';
 
 export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
-    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
+    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker, isCodingAgentCapabilityBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     readDueDeferredIssueLabels, settleDeferredIssueLabel,
-    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip,
+    type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip, type DeferredIssueLabelSource,
 } from './intake/agentIntakeReadiness.js';
 
 export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
@@ -1017,3 +1021,6 @@ export { changedUsageResults, withheldUsageRow } from './services/accountUsageRe
 export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';
 
 export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
+
+export { dotWorkerRepositoryPattern, monitoredDotWorkerRepositories } from './agents/dot/dotWorkerRepositories.js';
+export { assertCompatibleQueueLayout, checkApiQueueLayouts, checkRuntimeQueueLayout } from './queue/queueCompatibility.js';

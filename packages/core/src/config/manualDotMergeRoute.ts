@@ -1,4 +1,5 @@
-import { ALL_MODELS, DOT_MODEL_ID, MODEL_INFO_MAP } from '@propr/shared';
+import { catalogModelList } from './modelCatalogView.js';
+import { DOT_MODEL_ID, MODEL_INFO_MAP } from '@propr/shared';
 import type { Agent } from '../agents/types.js';
 import { loadAgents, type AgentConfig } from './configManagerAgents.js';
 import { hasValidTriggerLabel } from './configManager.js';
@@ -36,7 +37,7 @@ export async function resolveManualDotMergeRoute(labels: readonly string[]): Pro
     // in the shared resolver. Do not make those normal routes depend on Dot's DB read.
     if (tokens.every(({ token }) => {
         const lower = token.toLowerCase();
-        return ALL_MODELS.some(model => model.id !== DOT_MODEL_ID
+        return catalogModelList().some(model => model.id !== DOT_MODEL_ID
             && (model.id.toLowerCase() === lower || model.githubLabel.toLowerCase() === `llm-${lower}`));
     })) return undefined;
 

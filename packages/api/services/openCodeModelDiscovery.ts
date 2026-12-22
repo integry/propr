@@ -1,4 +1,5 @@
 import {
+  AgentConfigPathUnavailableError,
   effectiveAgentRuntimeName,
   FLY_MACHINES_AGENT_RUNTIME,
   OpenCodeModelProbeError,
@@ -104,6 +105,15 @@ export function createOpenCodeModelDiscovery({
     try {
       return await localModels(agent);
     } catch (error) {
+      // Without a detected Docker endpoint or a supported remote runtime, a
+      // missing host mapping can stop the local fallback before Docker runs.
+      if (runtime !== undefined && error instanceof AgentConfigPathUnavailableError) {
+        throw new OpenCodeModelProbeError(
+          'No local Docker endpoint was detected and the OpenCode credential path is unavailable. ' +
+          'Check this agent’s credential path, then configure Docker for a native database login or select Sprites or Fly Machines for a file-based login.',
+          409,
+        );
+      }
       if (!dockerUnreachable(error)) throw error;
       runtime ??= await resolveRuntime(agent ?? null);
       if (isRemote(runtime)) return remoteModels(explicitlySelected ? agent : undefined, runtime);
