@@ -112,10 +112,22 @@ for (const reason of ['cancelled_by_user', 'cancelled_pr_closed', undefined]) {
 
 // #3686: intake queues a drain job for a comment it stores behind a running
 // job, so cleanup must not queue a second one that would only find the list empty.
-for (const queuedState of ['waiting', 'delayed'] as const) {
-    test(`cleanup leaves pending comments to the PR job already ${queuedState}`, async () => {
+for (const { queuedState, staged } of [
+    { queuedState: 'waiting', staged: false }, { queuedState: 'delayed', staged: false },
+    { queuedState: 'waiting', staged: true }, { queuedState: 'delayed', staged: true },
+]) {
+    test(`cleanup ${staged ? 'queues a separate reader behind a staged CI job' : 'relies on the ordinary reader'} already ${queuedState}`, async () => {
         queued.length = 0;
-        const pickup = { id: 'drain-42', name: 'processPullRequestComment', data: { pullRequestNumber: 42, repoOwner: 'acme', repoName: 'web', comments: [] } };
+        const pickup = {
+            id: 'drain-42', name: 'processPullRequestComment',
+            data: {
+                pullRequestNumber: 42, repoOwner: 'acme', repoName: 'web', comments: [],
+                ...(staged && { automaticCiCooldown: {
+                    role: 'fallback', fallbackJobId: 'drain-42', primaryJobId: 'primary', generation: 'gen',
+                    route: { branchName: 'feature', llm: 'fixture' }, expectedHeadSha: 'a'.repeat(40),
+                } }),
+            },
+        };
         waitingJobs = queuedState === 'waiting' ? [pickup] : [];
         delayedJobs = queuedState === 'delayed' ? [pickup] : [];
         delayedRunAt = { 'drain-42': Date.now() + 3000 };
@@ -133,7 +145,11 @@ for (const queuedState of ['waiting', 'delayed'] as const) {
             delayedJobs = [];
             delayedRunAt = {};
         }
-        assert.equal(queued.length, 0);
+        assert.equal(queued.length, staged ? 1 : 0);
+        if (staged) {
+            assert.deepEqual(queued[0].data.comments, []);
+            assert.equal(queued[0].data.automaticCiCooldown, undefined);
+        }
     });
 }
 

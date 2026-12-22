@@ -65,7 +65,9 @@ export async function hasQueuedPRCommentPickup(
 ): Promise<boolean> {
     const isPRCommentJob = (job: QueuedJob): boolean => {
         const data = job?.data as Partial<CommentJobData> | undefined;
+        // Mirror webhook pickup: staged CI jobs only process their sealed batch.
         return job?.name === 'processPullRequestComment'
+            && !data?.automaticCiCooldown
             && data?.pullRequestNumber === ref.pullRequestNumber && data?.repoOwner === ref.repoOwner && data?.repoName === ref.repoName;
     };
     try {

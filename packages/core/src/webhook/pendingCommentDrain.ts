@@ -73,7 +73,7 @@ function isPRCommentJob(job: Job<CommentJobData> | undefined, context: PendingCo
  * Guarantees that a comment just stored on the PR's pending list has a job
  * that will pick it up.
  *
- * A waiting PR comment job, or a delayed one that runs before the list
+ * An ordinary waiting PR comment job, or a delayed one that runs before the list
  * expires, claims the pending list when it starts (and returns it whenever it
  * waits again), so it is enough. An active job is
  * not: it claimed the list when it started, and it only looks again at the
@@ -97,8 +97,10 @@ export async function ensurePendingCommentDrain(
     // A delayed job counts only when it runs while the stored comment is still
     // retained: a usage-limit retry an hour or more away would find the list
     // expired, and its own payload holds only the comments it already claimed.
-    let pickup = waitingJobs.find(job => isPRCommentJob(job, context));
-    for (const job of pickup ? [] : delayedJobs.filter(job => isPRCommentJob(job, context))) {
+    // A staged CI job only processes its sealed batch; it cannot claim ordinary comments.
+    const canPickUp = (job: Job<CommentJobData>) => isPRCommentJob(job, context) && !job.data.automaticCiCooldown;
+    let pickup = waitingJobs.find(canPickUp);
+    for (const job of pickup ? [] : delayedJobs.filter(canPickUp)) {
         const runsAt = await delayedJobRunsAt(queue, job.id);
         if (runsAt !== undefined && runsAt <= context.pendingRetainedUntil - PENDING_PICKUP_RETENTION_MARGIN_MS) {
             pickup = job;

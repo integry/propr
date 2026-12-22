@@ -1520,6 +1520,41 @@ describe('commentEventHandler — follow-up stored behind a running job', () => 
         assert.strictEqual(mockQueueAdd.mock.callCount(), 0);
     });
 
+    test('a human follow-up gets its own drain even when both staged CI jobs wake within retention', async () => {
+        const scope = { pullRequestNumber: 42, repoOwner: 'testowner', repoName: 'testrepo' };
+        const marker = {
+            generation: 'gen', expectedHeadSha: 'a'.repeat(40), route: { branchName: 'ci', llm: 'fixture' },
+            primaryJobId: 'original', fallbackJobId: 'later',
+        };
+        mockDelayedJobs = (['primary', 'fallback'] as const).map(role => ({
+            id: role === 'primary' ? marker.primaryJobId : marker.fallbackJobId,
+            name: 'processPullRequestComment',
+            data: { ...scope, comments: role === 'primary' ? [{ id: 1 }] : [], automaticCiCooldown: { ...marker, role } },
+        }));
+        mockDelayedRunAt = { original: Date.now() + 3000, later: Date.now() + 6000 };
+        const event = createPRCommentEvent('Please update the documentation.', [createMockLabel('AI')]);
+        const config = createTestConfig();
+
+        const result = await processCommentEvent(event, 'issue_comment', 'corr-staged', config);
+        assert.equal(result.status, 'accepted');
+        const [key, stored] = config.redisClient.rpush.mock.calls[0].arguments as unknown as [string, string];
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assertOnlyDrainJobQueued();
+        const [, data] = mockQueueAdd.mock.calls[0].arguments as unknown as [string, Record<string, unknown>];
+        assert.equal(data.automaticCiCooldown, undefined);
+        // Neither CI executor claims the ordinary list, even if it exits early.
+        // The independent drain uses the worker's normal batch-claim path.
+        const { claimPRCommentBatch } = await import('../src/jobs/prCommentCommandOwnership.js');
+        const pending = [stored];
+        const claimed = await claimPRCommentBatch({ data } as never, [], {
+            correlatedLogger: mockLoggerInstance as never,
+            redisClient: { eval: async (_script: string, _count: number, claimKey: string) => claimKey === key ? pending.splice(0) : [] } as never,
+            queue: { getActive: async () => [], getWaiting: async () => [], getDelayed: async () => [] },
+        });
+        assert.deepEqual(claimed.pickedUpComments.map(comment => comment.id), [event.comment.id]);
+        assert.equal(pending.length, 0);
+    });
+
     test('a usage-limit retry that runs after the pending list expires does not count as a reader', async () => {
         // The retry carries only the comments its attempt already claimed; a
         // comment stored now expires with the list an hour before it runs.
