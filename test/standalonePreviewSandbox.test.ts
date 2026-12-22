@@ -63,3 +63,30 @@ test('offline pinned Git archive renders in local Docker; branch stays untouched
             await assert.rejects(() => captureInLocalDocker(image, input, { ...request, sha, types: ['video'] }), /ffmpeg|recipe/);
         } finally { await rm(dir, { recursive: true, force: true }); }
     });
+
+test('offline combined capture produces a decodable PNG and real H.264 MP4 from the same head',
+    { skip: !process.env.PROPR_PREVIEW_TEST_VIDEO_IMAGE }, async () => {
+        const image = configuredPreviewImage({ PROPR_PREVIEW_CAPTURE_IMAGE: process.env.PROPR_PREVIEW_TEST_VIDEO_IMAGE });
+        const dir = await mkdtemp(join(tmpdir(), 'propr-preview-video-test-'));
+        const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir });
+        try {
+            git('init', '-q'); await mkdir(join(dir, '.propr'));
+            await writeFile(join(dir, '.propr/preview.sh'), [
+                'set -eu',
+                '[ "$PROPR_PREVIEW_TYPES" = image,video ]',
+                '[ "$PROPR_PREVIEW_CONTEXT" = "show red" ] && color=red',
+                'ffmpeg -v error -f lavfi -i "color=c=$color:s=64x64:r=10" -t 0.3 -threads 1 -c:v libx264 -pix_fmt yuv420p "$PROPR_PREVIEW_OUTPUT_DIR/preview.mp4"',
+                'ffmpeg -v error -i "$PROPR_PREVIEW_OUTPUT_DIR/preview.mp4" -frames:v 1 -threads 1 "$PROPR_PREVIEW_OUTPUT_DIR/preview.png"',
+            ].join('\n'));
+            git('add', '.'); git('-c', 'user.name=fixture', '-c', 'user.email=fixture@localhost', 'commit', '-qm', 'one');
+            const sha = git('rev-parse', 'HEAD').toString().trim();
+            const archive = git('archive', '--format=tar.gz', '--prefix=integry-preview-fixture-' + sha.slice(0, 7) + '/', sha);
+            const rendered = await captureInLocalDocker(image, archive, { sha, types: ['image', 'video'], context: 'show red', instructions: '' });
+            for (const [type, codec] of [['image', 'png'], ['video', 'h264']] as const) {
+                const probe = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', 'pipe:0'],
+                    { input: rendered.get(type) }).toString());
+                assert.deepEqual(probe.streams[0], { codec_name: codec, width: 64, height: 64 });
+            }
+            assert.equal(git('status', '--porcelain').toString(), '');
+        } finally { await rm(dir, { recursive: true, force: true }); }
+    });
