@@ -21,6 +21,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 });
 
 const { CredentialBroker } = await import('../packages/core/src/agents/credentials/broker.ts');
+const { isLegacyOpenCodeStoreFile } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
 const { providerCredentialManifests, refreshableCredentialPaths } = await import('../packages/core/src/agents/credentials/providerManifests.ts');
 const { withCredentialStoreLock, credentialStoreLockPath, inspectCredentialStoreLock, CredentialStoreLockTimeoutError } = await import('../packages/core/src/agents/credentials/credentialStoreLock.ts');
 const {
@@ -549,6 +550,29 @@ test('large OpenCode 1.x history never travels with its login files', async () =
     assert.deepEqual(broker.materialize(requests).stores[0].outputs, ['auth.json', 'account.json']);
     assert.deepEqual(fs.readdirSync(root).sort(), names, 'reading an idle WAL-mode database does not create sidecars');
     assert.deepEqual(fs.readFileSync(target), closed);
+});
+
+for (const suffix of ['-wal', '-journal']) test(`OpenCode 1.x history is recognised when opening it changes only the ctime of its ${suffix} file`, t => {
+    const root = makeStore({
+        'opencode.db': loginDatabase('legacy', { legacy: true, empty: true }),
+    });
+    const target = path.join(root, 'opencode.db');
+    const close = suffix === '-wal' ? openHistoryInWal(target) : () => {};
+    if (suffix === '-journal') fs.writeFileSync(target + suffix, Buffer.alloc(512));
+    try {
+        const lstat = fs.lstatSync;
+        let field: 'ctimeMs' | 'mtimeMs' = 'ctimeMs';
+        let reads = 0;
+        t.mock.method(fs, 'lstatSync', (file: fs.PathLike) => {
+            const stat = lstat(file);
+            if (file === target + suffix) stat[field] += ++reads;
+            return stat;
+        });
+        assert.equal(isLegacyOpenCodeStoreFile(root, 'opencode.db'), true);
+        assert.equal(reads, 2);
+        field = 'mtimeMs';
+        assert.equal(isLegacyOpenCodeStoreFile(root, 'opencode.db'), false);
+    } finally { close(); }
 });
 
 test('open OpenCode 1.x history also leaves the config-tree fallback login available', () => {
