@@ -4,7 +4,7 @@ import {
   MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_LENGTH, MAX_ACCEPTANCE_EVIDENCE_LENGTH,
   MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA,
   evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, formatAcceptanceCriteriaList,
-  markdownBlocks,
+  inspectAcceptanceCriteria, inspectAcceptanceReport, markdownBlocks,
 } from '../src/acceptanceCriteria.js';
 
 const texts = (body: string) => extractAcceptanceCriteria(body).map(criterion => criterion.text);
@@ -412,17 +412,19 @@ test('reads criteria and statements from the Markdown syntax tree', () => {
 
 test('bounds the input that slow Markdown constructs can make expensive', () => {
   const started = Date.now();
-  // Many lazy continuation lines and table rows are quadratic in micromark; only the first lines are parsed.
-  const lazy = texts(`## Acceptance criteria\n- First\n${'lazy\n'.repeat(30_000)}- Too late\n`);
-  assert.equal(lazy.length, 1);
-  assert.ok(lazy[0].startsWith('First lazy lazy'));
-  evaluateAcceptanceCriteria([{ id: 'AC1', text: 'x' }], `| a | b |\n| - | - |\n${'| x | y |\n'.repeat(20_000)}`);
+  // A cutoff inside a checklist or report makes its evidence unavailable rather than partial.
+  const lazy = inspectAcceptanceCriteria(`## Acceptance criteria\n- First\n${'lazy\n'.repeat(30_000)}- Too late\n`);
+  assert.deepEqual(lazy, { criteria: [], incomplete: true });
+  // Do not attribute a compliance result to an unavailable report.
+  const report = inspectAcceptanceReport([{ id: 'AC1', text: 'x' }], `| a | b |\n| - | - |\n${'| x | y |\n'.repeat(20_000)}`);
+  assert.equal(report.incomplete, true);
+  assert.equal(report.results[0]?.status, 'not_addressed');
   // A line nested too deep is read with its containers capped: its text stays quoted here, the lines after it are parsed as before.
   assert.deepEqual(texts(`## Acceptance criteria\n- Kept\n${'- > '.repeat(9)}deep\n- Also kept\n`), ['Kept', 'Also kept']);
   assert.deepEqual(texts(`## Acceptance criteria\n- Kept:\n  ${'- > '.repeat(9)}deep\n  - nested\n- Also kept\n`), ['Kept: nested', 'Also kept']);
   assert.deepEqual(texts(`## Acceptance criteria\n- Kept\n${'- > '.repeat(4)}nested\n- Also kept\n`).length, 2);
-  // Many such lines, within the length bound, stay cheap.
-  assert.deepEqual(texts(`## Acceptance criteria\n- Kept\n${`${'- > '.repeat(20)}deep\n`.repeat(500)}- Also kept\n`), ['Kept', 'Also kept']);
+  // Many such lines hit the line budget; a partial checklist stays unavailable.
+  assert.deepEqual(inspectAcceptanceCriteria(`## Acceptance criteria\n- Kept\n${`${'- > '.repeat(20)}deep\n`.repeat(500)}- Also kept\n`), { criteria: [], incomplete: true });
   // Unbounded, these inputs take minutes. The bounded work is about 2s on a busy machine, so allow headroom.
   assert.ok(Date.now() - started < 20_000);
 });
