@@ -359,3 +359,7 @@ Stop the running launcher (Ctrl-C, or stop its container — it stops and remove
 In both cases, persistent state in `data/`, `repos/`, and the Redis volume is unaffected.
 
 For ongoing care — backups, troubleshooting, queue resets, and tuning — see [Maintenance And Troubleshooting](./maintenance.md).
+
+### Existing BullMQ v5 deployments
+
+Before starting a release that uses BullMQ v6, follow the [coordinated Redis queue upgrade](./bullmq-upgrade.md). Do not roll producers or workers independently.

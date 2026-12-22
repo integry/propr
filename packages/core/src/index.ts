@@ -148,7 +148,7 @@ export type { MergeOutcome, MergeResult, MergeBaseIntoBranchOptions } from './gi
 export {
     issueQueue,
     indexingQueue,
-    getIssueQueue,
+    getIssueQueue, getIssueQueueRedis,
     getIndexingQueue,
     GITHUB_ISSUE_QUEUE_NAME,
     INDEXING_QUEUE_NAME,
@@ -1017,3 +1017,5 @@ export { changedUsageResults, withheldUsageRow } from './services/accountUsageRe
 export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';
 
 export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
+
+export { assertCompatibleQueueLayout, checkApiQueueLayouts, checkRuntimeQueueLayout } from './queue/queueCompatibility.js';

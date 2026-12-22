@@ -36,11 +36,11 @@ test('both SDK eras drive persisted goal, TODO, notification, settings and guard
   const issueJobs: Array<{ name: string; data: Record<string, unknown> }> = [];
   let queueFailure = false;
   const queueStates = new Map<string, string>();
-  const issueQueue = { client: Promise.resolve(queueRedis), getJobs: async () => [], getJob: async (id: string) => queueStates.has(id) ? { getState: async () => queueStates.get(id) } : undefined, add: async (name: string, data: Record<string, unknown>, options?: { jobId?: string }) => { if (queueFailure) throw new Error('Queue connection lost after write'); issueJobs.push({ name, data }); if (options?.jobId) queueStates.set(options.jobId, 'waiting'); return { id: options?.jobId || String(issueJobs.length) }; } };
+  const issueQueue = { getBackend: () => ({ client: Promise.resolve(queueRedis) }), getJobs: async () => [], getJob: async (id: string) => queueStates.has(id) ? { getState: async () => queueStates.get(id) } : undefined, add: async (name: string, data: Record<string, unknown>, options?: { jobId?: string }) => { if (queueFailure) throw new Error('Queue connection lost after write'); issueJobs.push({ name, data }); if (options?.jobId) queueStates.set(options.jobId, 'waiting'); return { id: options?.jobId || String(issueJobs.length) }; } };
   // The shared dispatcher imports the queue directly, bypassing the core barrel mock.
   const queueModule = await import('../../core/src/queue/taskQueue.js');
   const queueBoundary = await mock.module('../../core/src/queue/taskQueue.js', {
-    namedExports: { ...queueModule, issueQueue, getIssueQueue: async () => issueQueue },
+    namedExports: { ...queueModule, issueQueue, getIssueQueueRedis: async () => queueRedis, getIssueQueue: async () => issueQueue },
   });
   // Plan starts store (or, without a spend ceiling, clear) the issue's plan budget in Redis.
   const budgetBoundary = await mock.module('../../core/src/budget/runCostCapStore.js', {
@@ -54,7 +54,7 @@ test('both SDK eras drive persisted goal, TODO, notification, settings and guard
   // label orchestration, authorization and SQLite persistence remain the real code.
   const boundary = await mock.module('@propr/core', { namedExports: { ...core,
     getAuthenticatedOctokit: async () => githubBoundary,
-    getIssueQueue: async () => issueQueue, getIndexingQueue: async () => issueQueue, issueQueue,
+    getIssueQueueRedis: async () => queueRedis, getIssueQueue: async () => issueQueue, getIndexingQueue: async () => issueQueue, issueQueue,
     stopTaskExecution: (taskId: string, options: StopTaskExecutionOptions) => core.stopTaskExecution(taskId, {
       ...options,
       // The shared helper imports these dependencies internally, bypassing the barrel mock.

@@ -168,11 +168,10 @@ export async function reconcileSubmissionIntake(database: Knex, row: TaskSubmiss
 
 interface IntakeQueue {
   getJob(jobId: string): Promise<{ timestamp: number; failedReason?: string; getState(): Promise<string> } | undefined | null>;
-  client: Promise<unknown> | unknown;
 }
 
 interface FailureLogClient {
-  zrangebyscore(key: string, min: number | string, max: number | string, ...args: Array<string | number>): Promise<string[]>;
+  zrangebyscore(key: string, min: number, max: string, limit: 'LIMIT', offset: number, count: number): Promise<string[]>;
 }
 
 const FAILURE_LOG = 'metrics:ai:log:v1';
@@ -193,7 +192,7 @@ const createdAt = (row: TaskSubmission & { created_at?: string | number | Date }
  * the failed attempts the worker records for each job, by correlation, which
  * the route's intake job carries as the submission's ID.
  */
-export function queueSubmissionIntakeEvidence(queueOf: () => IntakeQueue | Promise<IntakeQueue>): SubmissionIntakeEvidence {
+export function queueSubmissionIntakeEvidence(queueOf: () => IntakeQueue | Promise<IntakeQueue>, failureLog: () => FailureLogClient | Promise<FailureLogClient>): SubmissionIntakeEvidence {
   return {
     async job(jobId) {
       const job = await (await queueOf()).getJob(jobId);
@@ -205,7 +204,7 @@ export function queueSubmissionIntakeEvidence(queueOf: () => IntakeQueue | Promi
       return state === 'unknown' ? { state: 'absent' } : { state: 'live', timestamp: job.timestamp };
     },
     async failures(row) {
-      const client = await (await queueOf()).client as FailureLogClient;
+      const client = await failureLog();
       // A minute's margin covers clock skew between the API and the worker host.
       const from = Math.max(0, createdAt(row) - 60_000);
       let latest: IntakeFailureEvidence | null = null;
