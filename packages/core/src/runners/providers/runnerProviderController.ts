@@ -57,7 +57,7 @@ import { freeRoom, hasCurrentSettings, isCurrentMachine } from './runnerProvider
 import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRetryDelayMs, resolveProviderTargets, type ProviderRunnerTargets,
+    TOKEN_MARGIN_MS, belongsToProvider, createBootstrap, nextEvent, providerRemoval, providerRetryDelayMs, resolveProviderTargets, type ProviderRemoval, type ProviderRunnerTargets,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type RunnerProviderCall, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
@@ -163,13 +163,14 @@ export class RunnerProviderController {
     async renew(claimId: string): Promise<void> { await this.store.renewClaim(claimId); }
 
     /** A run on a machine ended: drop its claim; an ephemeral machine is destroyed now. */
-    async release(claimId: string): Promise<void> {
+    async release(claimId: string): Promise<ProviderRemoval> {
         const provisioningId = await this.store.releaseClaim(claimId);
         if (!provisioningId) return;
         const machine = await this.store.get(provisioningId);
-        if (machine?.mode === 'ephemeral') await this.destroy(machine, 'run_ended');
-        else if (machine?.state === 'ready') await this.store.transition(provisioningId, ['ready'], { idle_since: this.now() });
+        const removed = machine?.mode === 'ephemeral' ? await this.destroy(machine, 'run_ended') : undefined;
+        if (machine?.mode !== 'ephemeral' && machine?.state === 'ready') await this.store.transition(provisioningId, ['ready'], { idle_since: this.now() });
         this.kick();
+        return removed;
     }
 
     /** Run a tick soon (coalesced with one in progress). */
@@ -457,30 +458,31 @@ export class RunnerProviderController {
      * `destroy`. A failure keeps it `destroying` with a retry time; the
      * operators are told once it failed several times.
      */
-    async destroy(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<void> {
+    async destroy(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<ProviderRemoval> {
         if (machine.state === 'destroyed') return;
         if (machine.state !== 'destroying') {
-            if (await this.store.markDestroying(machine.provisioningId, reason)) await this.destroyMarked(machine, reason, detail);
+            if (await this.store.markDestroying(machine.provisioningId, reason)) return this.destroyMarked(machine, reason, detail);
             return;
         }
         const current = await this.store.get(machine.provisioningId);
-        if (current) await this.attemptDestroy(current);
+        if (current) return this.attemptDestroy(current);
     }
 
     /** A machine this worker just marked `destroying`: log it and call `destroy`. */
-    private async destroyMarked(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<void> {
+    private async destroyMarked(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<ProviderRemoval> {
         logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, reason, detail }, '[runner-providers] Destroying machine');
         const current = await this.store.get(machine.provisioningId);
-        if (current) await this.attemptDestroy(current);
+        if (current) return this.attemptDestroy(current);
     }
 
-    private async attemptDestroy(machine: ProviderMachine): Promise<void> {
+    private async attemptDestroy(machine: ProviderMachine): Promise<ProviderRemoval> {
         const manifest = await this.deps.manifest(machine.pluginId).catch(() => undefined);
         const provider = manifest?.id === machine.pluginId
             ? manifest.contributes.runnerProviders.find(p => p.id === machine.providerId) : undefined;
         const attempt = machine.destroyAttempts + 1;
         const now = this.now();
         let error: string | null = null;
+        let removed: ProviderRemoval = undefined;
         let credential: PluginCredentialBinding | undefined;
         if (!provider) error = `plugin ${machine.pluginId} no longer has runner provider ${machine.providerId}`;
         else {
@@ -488,6 +490,7 @@ export class RunnerProviderController {
                 kind: 'runner_destroy', provider: provider.id, provisioningId: machine.provisioningId, machineId: machine.machineId, settings: machine.settings, attempt,
             });
             if (run.outcome !== 'succeeded') { error = run.error ?? 'destroy failed'; credential = run.credentialRefusal; }
+            else removed = providerRemoval(machine, run.result);
         }
         if (error === null) {
             if (await this.store.transition(machine.provisioningId, ['destroying'], { state: 'destroyed', slot: null, instance_slot: null, destroyed_at: now, destroy_attempts: attempt, next_attempt_at: null })) {
@@ -496,7 +499,7 @@ export class RunnerProviderController {
             }
             if (machine.runnerId) await this.deps.retireMachineRunner(machine.runnerId).catch(failure => logger.warn({ runnerId: machine.runnerId, error: (failure as Error).message }, '[runner-providers] Could not retire the runner of a destroyed machine'));
             this.kick();
-            return;
+            return removed;
         }
         if (credential && await this.calls.credentialReplaced(machine.pluginId, credential)) {
             await this.store.transition(machine.provisioningId, ['destroying'], { next_attempt_at: now });

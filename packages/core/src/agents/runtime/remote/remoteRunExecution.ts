@@ -118,7 +118,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const start = new RemoteRunStart();
     const reads = new Set<Promise<unknown>>();
     const dispatchedAt = Date.now();
-    let timelineChain = Promise.resolve();
+    let timelineChain: Promise<unknown> = Promise.resolve();
 
     const announce = (message: string, diagnostic = false) => {
         if (diagnostic) diagnostics.push(message);
