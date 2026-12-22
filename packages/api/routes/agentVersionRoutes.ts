@@ -3,6 +3,7 @@
  * Provides endpoints for fetching available versions, building images, and cleanup.
  */
 
+import { requireObjectBody } from './validation.js';
 import { Request, Response } from 'express';
 import {
     getAvailableVersions,
@@ -89,6 +90,7 @@ export function createAgentVersionRoutes(deps: Partial<AgentVersionRouteDeps> = 
     async function buildImage(req: Request, res: Response): Promise<void> {
         try {
             const { agentId } = req.params;
+            if (!requireObjectBody(req, res)) return;
             const { cliVersionType, cliVersion } = req.body;
 
             // Load agents to find the one we're building for

@@ -161,6 +161,7 @@ const sidebars: SidebarsConfig = {
       items: [
         'features/self-hosting',
         'operations/deployment',
+        'operations/bullmq-upgrade',
         'operations/github-auth',
         'operations/propr-connect',
         'operations/connect-dashboard',

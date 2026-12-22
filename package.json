@@ -158,7 +158,7 @@
     "@propr/local-setup": "^0.9.4",
     "better-sqlite3": "13.0.3",
     "braces": "file:vendor/braces-3.0.4-depthguard.1.tgz",
-    "bullmq": "^5.81.3",
+    "bullmq": "^6.9.0",
     "cors": "^2.8.5",
     "dotenv": "^16.5.0",
     "execa": "^9.5.2",

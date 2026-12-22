@@ -6,7 +6,7 @@ type QueueReader = {
     getWaiting: () => Promise<QueuedJob[]>;
     getDelayed: () => Promise<QueuedJob[]>;
     /** BullMQ's queue connection and keys, read to learn when a delayed job runs. */
-    client?: Promise<{ zscore: (key: string, member: string) => Promise<string | null> }>;
+    getBackend?: () => { client: Promise<{ zscore: (key: string, member: string) => Promise<string | null> }> };
     keys?: { delayed?: string };
 };
 
@@ -41,8 +41,8 @@ export async function pendingCommentsRetainedUntil(redisClient: RetentionReader,
  * Undefined when the run time cannot be read.
  */
 async function delayedJobRunsAt(queue: QueueReader, jobId: string | undefined): Promise<number | undefined> {
-    if (!jobId || !queue.client || !queue.keys?.delayed) return undefined;
-    const score = await (await queue.client).zscore(queue.keys.delayed, jobId);
+    if (!jobId || !queue.getBackend || !queue.keys?.delayed) return undefined;
+    const score = await (await queue.getBackend().client).zscore(queue.keys.delayed, jobId);
     if (score === null || score === undefined) return undefined;
     const runsAt = Math.floor(Number(score) / 0x1000);
     return Number.isFinite(runsAt) ? runsAt : undefined;

@@ -13,6 +13,8 @@
  * headings inside fenced code blocks are not headings.
  */
 
+import { trimTrailing } from './reviewMarkdownText.js';
+
 /** Heading texts of an issue's scope exclusions, normalized. */
 const ISSUE_EXCLUSION_HEADINGS = ['out of scope', 'non goals', 'non goal', 'nongoals'];
 /** Heading texts of a plan brief's constraints, normalized. */
@@ -28,13 +30,21 @@ export interface ScopeSection {
     text: string;
 }
 
-const ATX_HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+const ATX_OPEN = /^ {0,3}(#{1,6})(?:[ \t]+|$)/;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
+/** Read the opener first, then strip only a whitespace-separated closing run of hashes. */
+function readHeading(line: string): { level: number; text: string } | null {
+    const open = ATX_OPEN.exec(line);
+    if (!open || /[\u2028\u2029]/.test(line)) return null;
+    const content = trimTrailing(line.slice(open[0].length), ' \t');
+    const beforeHashes = trimTrailing(content, '#');
+    const closing = beforeHashes.length < content.length && /[ \t]$/.test(beforeHashes);
+    return { level: open[1].length, text: (closing ? beforeHashes : content).trim() };
+}
+
 function normalizeHeading(text: string): string {
-    return text
-        .replace(/[*_`]/g, '')
-        .replace(/[:.]+\s*$/, '')
+    return trimTrailing(text.replace(/[*_`]/g, '').trimEnd(), ':.')
         .replace(/[\s-]+/g, ' ')
         .trim()
         .toLowerCase();
@@ -69,12 +79,11 @@ export function extractHeadedSections(markdown: string | null | undefined, headi
             current?.lines.push(line);
             continue;
         }
-        const heading = ATX_HEADING.exec(line);
+        const heading = readHeading(line);
         if (heading) {
-            const level = heading[1].length;
+            const { level, text } = heading;
             if (current && level <= current.level) finish();
             if (!current) {
-                const text = (heading[2] ?? '').trim();
                 if (wanted.has(normalizeHeading(text))) current = { heading: text.replace(/[*_`]/g, '').trim(), level, lines: [] };
                 continue;
             }

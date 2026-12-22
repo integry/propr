@@ -159,6 +159,11 @@ function validationSection(digest: ReviewDigest): string[] {
 const STATUS_MARK: Record<AcceptanceCriterionStatus, string> = { met: '✅', not_met: '❌', not_applicable: '➖', not_addressed: '⚠️' };
 
 function acceptanceSection(digest: ReviewDigest, links?: WorkspaceLinkContext): string[] {
+    if (digest.acceptanceCoverage) {
+        const source = digest.acceptanceCoverage === 'checklist_unavailable' ? 'The issue checklist' : "The agent's report";
+        return ['**Acceptance criteria coverage incomplete**', '',
+            `${source} exceeded the parsing budget. No acceptance result was inferred.`, ''];
+    }
     const results = digest.acceptanceCriteria;
     if (!results?.length) return [];
     const met = results.filter(result => result.status === 'met').length;
@@ -192,8 +197,10 @@ export function summarizeReviewDigest(digest: ReviewDigest): string {
     const tiers = REVIEW_RISK_TIERS.map(tier => `${digest.tiers[tier].count} ${tier}`).join(', ');
     const dependencies = digest.newDependencies.count ? `; ${plural(digest.newDependencies.count, 'new dependency').replace(/dependencys$/, 'dependencies')}` : '';
     const validation = digest.validation ? `; validation ${digest.validation.overall}` : '';
-    const criteria = digest.acceptanceCriteria?.length
-        ? `; ${digest.acceptanceCriteria.filter(result => result.status === 'met').length}/${digest.acceptanceCriteria.length} acceptance criteria met`
-        : '';
+    const criteria = digest.acceptanceCoverage
+        ? '; acceptance criteria coverage incomplete'
+        : digest.acceptanceCriteria?.length
+            ? `; ${digest.acceptanceCriteria.filter(result => result.status === 'met').length}/${digest.acceptanceCriteria.length} acceptance criteria met`
+            : '';
     return `Review digest: ${plural(digest.size.files, 'file')} (${lineCounts(digest.size)}): ${tiers} risk${dependencies}${validation}${criteria}`;
 }

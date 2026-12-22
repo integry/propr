@@ -1,9 +1,10 @@
+import { AGENT_IMAGE_PREPARATION_QUEUE_NAME } from '../queue/queueCompatibility.js';
+export { AGENT_IMAGE_PREPARATION_QUEUE_NAME };
 import crypto from 'node:crypto';
 import { ErrorCode, Queue, QueueEvents, type Job } from 'bullmq';
 import { AGENT_IMAGE_BUILD_LOCK_ACQUIRE_TIMEOUT_MS } from './agentImageBuildLock.js';
 import type { AgentCliVersionMatrix } from './version/versionService.js';
 
-export const AGENT_IMAGE_PREPARATION_QUEUE_NAME = 'agent-image-preparation';
 // A configuration refresh can prepare both a base and a runtime image, each
 // with a lease wait and a 20-minute build, plus pulls and inspection overhead.
 // The lease-wait allowance also covers queueing behind other preparations.

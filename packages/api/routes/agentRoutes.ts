@@ -313,7 +313,7 @@ export function createAgentRoutes(redis?: DotPollRedis) {
   // agent configuration, so authenticated members may use it.
   router.post('/chat', async (req: Request, res: Response): Promise<void> => {
     try {
-      const { queries, prompt, context } = req.body as AgentChatRequest;
+      const { queries, prompt, context } = (req.body ?? {}) as AgentChatRequest;
 
       // Validate input
       if (!queries || !Array.isArray(queries) || queries.length === 0) {

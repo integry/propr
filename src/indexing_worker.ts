@@ -1,3 +1,4 @@
+import { checkRuntimeQueueLayout } from '@propr/core';
 import 'dotenv/config';
 import { Job, Worker } from 'bullmq';
 import type { Logger } from 'pino';
@@ -351,6 +352,7 @@ async function startIndexingWorker(options: IndexingWorkerOptions = {}): Promise
 }
 
 async function startIndexingWorkerService(options: IndexingWorkerOptions = {}): Promise<StartedIndexingWorker> {
+    await checkRuntimeQueueLayout();
     const workerId = `indexing-worker:${generateCorrelationId()}`;
 
     // Do not scan or claim indexing work until the shared schema is current.
