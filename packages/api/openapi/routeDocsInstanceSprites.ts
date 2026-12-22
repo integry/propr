@@ -19,7 +19,9 @@ const SpriteCapacity = component('SpriteCapacity', z.object({
 }), 'Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login.');
 
 export const InstanceSprites = component('InstanceSprites', z.object({
-  configured: z.boolean().describe('A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.'),
+  configured: z.boolean().describe('A Sprites token is configured in Settings or in the environment.'),
+  tokenSource: z.enum(['settings', 'environment', 'none']).optional(),
+  fallbackChanged: z.enum(['changed', 'removed']).optional().describe('A previously verified fallback changed or was removed. A new credential needs verification before use.'),
   prefix: z.string().nullable().describe('Name prefix of this instance\'s Sprites; null until the agent pool has a marker.'),
   count: z.number().int(),
   busy: z.number().int().describe('Pool Sprites running an agent or being provisioned; these block removal.'),
@@ -49,6 +51,17 @@ export const INSTANCE_SPRITES_ROUTE_DOCS: Record<string, RouteDoc> = {
       200: { description: 'The instance\'s Sprites; `configured: false` without a Sprites token.', schema: InstanceSprites },
       502: { description: 'The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.' },
       503: { description: 'The agent pool activity or Sprite capacity could not be read.' },
+    },
+  },
+  'PUT /api/admin/sprites/token': {
+    operationId: 'updateSpriteCredential',
+    summary: 'Set, replace or clear the private credential of the built-in Sprites runner',
+    tags: ['Administration'],
+    requestBody: { schema: component('SpriteTokenRequest', z.object({ token: z.string().min(1).max(16384).nullable().describe('A Sprites token, or null to clear the saved token or verify a changed environment fallback.') }).strict()) },
+    responses: {
+      200: { description: 'Credential source; the token is never returned.', schema: component('SpriteTokenStatus', z.object({ source: z.enum(['settings', 'environment', 'none']), organization: z.string().optional(), free: z.number().optional() })) },
+      400: { description: 'Invalid input or credential refused by Sprites.' }, 403: { description: 'Instance administrator required.' },
+      409: { description: 'The credential changed concurrently or its organization could not be matched.' }, 503: { description: 'Credential storage or provider unavailable; the active token was not changed.' },
     },
   },
   'PUT /api/admin/sprites/version': {

@@ -19,7 +19,7 @@ function fixture() {
     const redis = new Redis({ port: port++ });
     const provider = new FakeSpriteOrganization();
     const dir = mkdtempSync(path.join(data, 'install-'));
-    const start = (env = {}) => SpriteInventory.open(provider, { PROPR_SPRITES_MAX: '1', DATA_DIR: dir, ...env }, redis);
+    const start = (env = {}, view = provider, rotating = false) => SpriteInventory.open(view, { PROPR_SPRITES_MAX: '1', DATA_DIR: dir, ...env }, redis, rotating);
     const open = async () => {
         const inventory = await start();
         await inventory.sweep();
@@ -191,6 +191,21 @@ for (const recovers of [true, false]) {
     });
 }
 
+test('a same-organization replacement token cannot expire a live lease on a Sprite hidden from its provider view', async t => {
+    const { start, provider, status } = fixture();
+    const owner = await start({}, provider, true);
+    await owner.sweep();
+    const name = owner.prefix + randomUUID();
+    assert.ok(await owner.reserve(name)); await provider.createSprite(name); assert.ok(await owner.phase(name, 'inUse'));
+    const restrictedView = new FakeSpriteOrganization();
+    const replacement = await start({}, restrictedView, true);
+    t.after(async () => { await owner.finish(name, 'gone'); await Promise.all([replacement.close(), owner.close()]); });
+    await replacement.sweep();
+    assert.equal((await status()).inUse, 1);
+    assert.equal(await replacement.reserve(owner.prefix + randomUUID()), false);
+    assert.equal(owner.signal(name).aborted, false);
+});
+
 test('confirmed external deletion frees an idle reservation even while its owner is alive', async t => {
     const { open, provider, status } = fixture();
     const first = new SpritePool(provider, await open());
@@ -243,6 +258,32 @@ test('an acknowledged delete that leaves the machine visible keeps its cap slot'
     await remove(slot.sprite.name);
     await inventory.sweep();
     assert.equal((await status()).awaitingCleanup, 0);
+});
+
+for (const shared of [false, true]) {
+    test(`deleting with a revoked token hides opaque SDK response text (shared pool: ${shared})`, async t => {
+        const { open, provider } = fixture();
+        const pool = new SpritePool(provider, shared ? await open() : undefined);
+        t.after(() => pool.close());
+        const slot = await pool.acquire(new AbortController().signal);
+        provider.deleteSprite = async () => { throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { statusCode: 403 }); };
+        await assert.rejects(pool.discard(slot.sprite), error => error instanceof Error && error.message === 'Could not confirm Sprite deletion' && !error.cause);
+    });
+}
+
+test('inventory retries do not expose an expired token in a raw provider error', async t => {
+    const { open, provider } = fixture();
+    const inventory = await open();
+    t.after(() => inventory.close());
+    await inventory.sweep();
+    provider.listAllSprites = async () => { throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { statusCode: 403 }); };
+    await assert.rejects(inventory.sweep(), error => error instanceof Error && error.message === 'Could not list Sprites with the configured token' && !error.cause);
+    for (const name of ['AbortError', 'TimeoutError']) {
+        let attempts = 0;
+        provider.listAllSprites = async () => { attempts++; throw Object.assign(new Error('opaque-synthetic-sprites-secret-from-sdk'), { name }); };
+        await assert.rejects(inventory.sweep(), error => error instanceof Error && error.name === name && !error.message.includes('opaque') && !error.cause);
+        assert.equal(attempts, 1, 'aborted or timed-out provider calls must not retry');
+    }
 });
 
 test('different deployments in one provider organization and Redis database have separate inventories', async t => {

@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 418
-    documented: 176
+    total: 419
+    documented: 177
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -1699,6 +1699,60 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The agent pool activity could not be read; nothing is deleted. Code `SPRITES_ACTIVITY_UNAVAILABLE`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/sprites/token:
+    put:
+      operationId: updateSpriteCredential
+      summary: Set, replace or clear the private credential of the built-in Sprites runner
+      description: Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SpriteTokenRequest"
+      responses:
+        "200":
+          description: Credential source; the token is never returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpriteTokenStatus"
+        "400":
+          description: Invalid input or credential refused by Sprites.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: Instance administrator required.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The credential changed concurrently or its organization could not be matched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: Credential storage or provider unavailable; the active token was not changed.
           content:
             application/json:
               schema:
@@ -17717,7 +17771,19 @@ components:
       properties:
         configured:
           type: boolean
-          description: A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.
+          description: A Sprites token is configured in Settings or in the environment.
+        tokenSource:
+          type: string
+          enum:
+            - settings
+            - environment
+            - none
+        fallbackChanged:
+          description: A previously verified fallback changed or was removed. A new credential needs verification before use.
+          type: string
+          enum:
+            - changed
+            - removed
         prefix:
           description: Name prefix of this instance's Sprites; null until the agent pool has a marker.
           type:
@@ -23108,6 +23174,35 @@ components:
         - poolSize
       additionalProperties: false
       description: New maximum number of task Sprites.
+    SpriteTokenRequest:
+      type: object
+      properties:
+        token:
+          anyOf:
+            - type: string
+              minLength: 1
+              maxLength: 16384
+            - type: "null"
+          description: A Sprites token, or null to clear the saved token or verify a changed environment fallback.
+      required:
+        - token
+      additionalProperties: false
+    SpriteTokenStatus:
+      type: object
+      properties:
+        source:
+          type: string
+          enum:
+            - settings
+            - environment
+            - none
+        organization:
+          type: string
+        free:
+          type: number
+      required:
+        - source
+      additionalProperties: false
     SpriteVersion:
       type: object
       properties:

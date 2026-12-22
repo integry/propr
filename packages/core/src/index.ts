@@ -474,6 +474,7 @@ export {
 export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export { loadSpriteVersion, saveSpriteVersion } from './agents/runtime/sprites/spritesVersion.js';
+export { instanceSpriteCredentials, SpriteCredentialStore } from './agents/runtime/sprites/spriteCredentials.js';
 export {
     REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, RemoteLoginCleanupError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';

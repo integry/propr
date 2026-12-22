@@ -32,7 +32,7 @@ export interface BundledTransportDependencies {
     /** The runtime the agent runs on (its own setting, else the instance's or the worker's). */
     runtimeOf(agent: AgentConfig): Promise<string>;
     /** A backend that starts the probe on `runtime`, or why it cannot. */
-    remoteBackend(runtime: string): RemoteAgentTankBackend | { unavailable: string };
+    remoteBackend(runtime: string): RemoteAgentTankBackend | { unavailable: string } | Promise<RemoteAgentTankBackend | { unavailable: string }>;
 }
 
 /** A local Docker daemon: DOCKER_HOST, or the default socket (the same test remote logins use). */
@@ -73,10 +73,13 @@ function runtimeBackend(runtime: string): RemoteAgentTankBackend {
     };
 }
 
-function defaultRemoteBackend(runtime: string, environment: NodeJS.ProcessEnv = process.env): RemoteAgentTankBackend | { unavailable: string } {
+async function defaultRemoteBackend(runtime: string, environment: NodeJS.ProcessEnv = process.env): Promise<RemoteAgentTankBackend | { unavailable: string }> {
     if (runtime === SPRITES_AGENT_RUNTIME) {
-        if (!environment.PROPR_SPRITES_TOKEN?.trim() && !environment.SPRITES_TOKEN?.trim()) {
-            return { unavailable: 'Bundled Agent Tank runs its usage probe on Sprites for these agents: set PROPR_SPRITES_TOKEN on the ProPR app so it can start one.' };
+        let token: string | undefined;
+        try { const { instanceSpriteCredentials } = await import('../agents/runtime/sprites/spriteCredentials.js'); token = (await (await instanceSpriteCredentials()).current()).token; }
+        catch { return { unavailable: 'Could not read the Sprites credential store for the Agent Tank probe.' }; }
+        if (!token) {
+            return { unavailable: 'Bundled Agent Tank runs its usage probe on Sprites for these agents: connect a token in Settings or set PROPR_SPRITES_TOKEN on the ProPR app.' };
         }
         return runtimeBackend(runtime);
     }
@@ -114,7 +117,7 @@ export async function resolveBundledTransport(agent: AgentConfig, docker = bundl
     if (runtime !== SPRITES_AGENT_RUNTIME && runtime !== FLY_MACHINES_AGENT_RUNTIME) {
         return { kind: 'unavailable', reason: NO_DOCKER_DAEMON_REASON };
     }
-    const backend = dependencies.remoteBackend(runtime);
+    const backend = await dependencies.remoteBackend(runtime);
     if ('unavailable' in backend) return { kind: 'unavailable', reason: backend.unavailable };
     return { kind: 'remote', runtime, backend };
 }

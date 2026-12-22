@@ -85,14 +85,8 @@ export async function assertNoSpriteExecutions(sprites: Array<{ listSessions(): 
  * the check fails and the gate never opens; a recovery after the check finds the
  * inert session by its input path and kills it, so a late gate starts nothing.
  */
-export function spritesRuntimeAdmission(token: () => string, client: (token: string) => Promise<Lookup>,
-    taskSprites: (token: string) => Promise<Parameters<typeof assertNoSpriteExecutions>[0]>): AgentRuntimeAdmission {
-    const remove = async (handle: string) => { const value = token(); await removeSpriteExecution(await client(value), handle); };
-    return {
-        boundary: 'dispatch',
-        identity: async () => spritesAdmissionIdentity(token()),
-        assertEmpty: async () => assertNoSpriteExecutions(await taskSprites(token())),
-        removeExecution: remove,
-        confirmExecutionGone: remove,
-    };
+export function spritesRuntimeAdmission(identity: () => Promise<string>,
+    taskSprites: () => Promise<Parameters<typeof assertNoSpriteExecutions>[0]>, remove: (handle: string) => Promise<void>): AgentRuntimeAdmission {
+    return { boundary: 'dispatch', identity, assertEmpty: async () => assertNoSpriteExecutions(await taskSprites()),
+        removeExecution: remove, confirmExecutionGone: remove };
 }
