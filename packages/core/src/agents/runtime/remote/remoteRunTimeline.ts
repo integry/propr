@@ -7,6 +7,7 @@
  * Written as `task_history` rows that keep the task's
  * current state, like the `agent.runner` placement event.
  */
+import type { Knex } from 'knex';
 import { bindRunnerReapHistory, runnerReapKey } from './runnerReapReceipt.js';
 import logger from '../../../utils/logger.js';
 
@@ -16,13 +17,20 @@ export type RemoteRunTimelineEvent =
     | { event: 'agent.runner.teardown'; runner: string; run: string; outcome: 'confirmed' | 'lease_elapsed' | 'unconfirmed'; slotReleased?: true }
     | { event: 'agent.runner.emulation'; runner: string; run: string; image: string; architecture: string | null };
 
-/** Records one timeline entry for task `taskId`; failures are the recorder's to log, never the run's. */
-export type RemoteRunTimelineRecorder = (taskId: string, reason: string, entry: RemoteRunTimelineEvent, protocolRunId?: string) => Promise<void>;
+interface ProviderMachineHistory {
+    recordRemoval(observedAt: string): Promise<void>;
+}
 
-export function remoteRunTimelineRecorder(bind: typeof bindRunnerReapHistory = bindRunnerReapHistory): RemoteRunTimelineRecorder {
+/** A completed machine startup can additionally bind teardown evidence to this exact row. */
+export type RemoteRunTimelineRecorder = (taskId: string, reason: string, entry: RemoteRunTimelineEvent, protocolRunId?: string) => Promise<void | ProviderMachineHistory>;
+
+export function remoteRunTimelineRecorder(
+    bind: typeof bindRunnerReapHistory = bindRunnerReapHistory,
+    loadDatabase: () => Promise<Knex> = async () => (await import('../../../db/connection.js')).db,
+): RemoteRunTimelineRecorder {
     return async (taskId, reason, entry, protocolRunId) => {
         try {
-            const { db: knex } = await import('../../../db/connection.js');
+            const knex = await loadDatabase();
             const latest = await knex('task_history').where({ task_id: taskId }).orderBy('timestamp', 'desc').orderBy('history_id', 'desc').first('state') as { state?: string } | undefined;
             const [historyId] = await knex('task_history').insert({
                 task_id: taskId,
@@ -38,6 +46,19 @@ export function remoteRunTimelineRecorder(bind: typeof bindRunnerReapHistory = b
                 void bind(knex, runnerReapKey(entry.runner, protocolRunId), historyId, taskId).catch(() => {
                     logger.warn({ taskId, event: entry.event }, 'Could not bind runner lease-reap evidence');
                 });
+            }
+            if (entry.event === 'agent.runner.startup' && entry.step === 'machine' && entry.status === 'completed') {
+                return { recordRemoval: async observedAt => {
+                    try {
+                        // A late observation must not append a new latest row or change the
+                        // canonical reason, state, or metadata of a cancellation or retry.
+                        await knex('task_history').where({ history_id: historyId, task_id: taskId }).update({
+                            metadata: knex.raw(`json_insert(metadata, '$.remoteRunner.providerMachineRemovedAt', ?)`, [observedAt]),
+                        });
+                    } catch (error) {
+                        logger.warn({ taskId, error: (error as Error).message }, 'Could not record provider machine removal');
+                    }
+                } };
             }
         } catch (error) {
             logger.warn({ taskId, event: entry.event, error: (error as Error).message }, 'Could not record a remote runner event on the task timeline');

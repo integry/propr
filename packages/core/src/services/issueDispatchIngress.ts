@@ -5,6 +5,7 @@ import type { issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { reserveProjectedDispatch, type DispatchOccurrences } from './issueDispatchProjection.js';
 
 type Ledger = ReturnType<typeof issueDispatchLedger>;
+type ConnectLabelReceipt = Parameters<Ledger['reserve']>[0]['connectLabelReceipt'];
 
 export type DispatchSource =
     | { kind: 'label'; timelineEvent: string }
@@ -36,10 +37,11 @@ export function githubDispatchIdentity(issueId: number): string {
 
 export async function reserveIssueIngress(
     ledger: Ledger,
-    { issueId, observedGeneration, source, data, occurrence, validate }: {
+    { issueId, observedGeneration, source, data, occurrence, validate, connectLabelReceipt }: {
         issueId: number; observedGeneration: number; source: DispatchSource;
         data: IssueJobData; occurrence?: Omit<DispatchOccurrences, 'repository' | 'issueNumber'>;
         validate?: (trx: Knex.Transaction) => Promise<void>;
+        connectLabelReceipt?: ConnectLabelReceipt;
     },
 ) {
     if (![data.repoOwner, data.repoName].every(v => /^[A-Za-z0-9_.-]+$/.test(v))
@@ -49,6 +51,7 @@ export async function reserveIssueIngress(
         issue: githubDispatchIdentity(issueId),
         observedGeneration,
         requireDurable: true,
+        connectLabelReceipt,
         jobPrefix: `issue-${data.repoOwner.toLowerCase()}-${data.repoName.toLowerCase()}-${data.number}`,
         requestKey: dispatchSourceKey(source),
         parentPayload: { ...data, isChildJob: false },

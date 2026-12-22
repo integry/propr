@@ -815,3 +815,26 @@ test('GitHub upload transport failures discard raw bodies, paths, and credential
     t.mock.restoreAll();
   }
 });
+
+test('standalone delivery does not claim an original-only preview whose viewer link is missing from the returned comment', async () => {
+  for (const keepLink of [false, true]) {
+    const attempt = publishPullRequestCommentVisualPreviews({
+      owner: 'integry', repo: 'propr', pullRequestNumber: 42, taskId: connectArtifact.taskId,
+      startingCommentId: 55, worktreePath: fixtureDirectory, evidence, body: 'Preview', reportDelivery: true,
+      authToken: 'fixture', trustedConnectOrigin: 'https://connect.example.test',
+      loadConnectInlinePolicy: async () => undefined,
+      uploadAsset: async () => { throw new Error('not available'); },
+      storeOriginals: async () => [{ version: 1, assetIndex: 0, relativePath: evidence.assets[0].relativePath,
+        stored: true, artifact: connectArtifact }],
+      octokit: { request: async <T>(endpoint: string, params: Record<string, unknown>) => {
+        if (endpoint.startsWith('GET ')) return { data: { id: 2, visibility: 'private' } } as T;
+        const body = String(params.body);
+        const link = `[Full-size original](${connectArtifact.viewerUrl})`;
+        assert.ok(body.includes(link));
+        return { data: { html_url: 'https://github.com/integry/propr/pull/42#issuecomment-55', body: keepLink ? body : body.replace(link, '') } } as T;
+      } },
+    });
+    if (keepLink) assert.equal((await attempt).allAssetsDelivered, true);
+    else await assert.rejects(attempt, /without every uploaded attachment URL/);
+  }
+});

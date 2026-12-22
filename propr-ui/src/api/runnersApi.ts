@@ -85,6 +85,8 @@ export interface RunnerEnrolment {
   publicKeyFingerprint: string | null;
   enrolmentTokenExpiresAt: string | null;
   enrolledAt: string | null;
+  /** When this machine was revoked, not the last heartbeat or when a particular slot was acquired. */
+  revokedAt?: string | null;
   labels: string[];
 }
 
@@ -102,6 +104,8 @@ export interface RunnerStatus {
   capabilities: string[];
   limits: RunnerLimits;
   running: number;
+  /** Oldest charged slot on a revoked runner definition; null if a legacy record has no admission time. */
+  oldestHeldSince?: string | null;
   waiting: number;
   waitReasons: RunnerWaitReasons;
   rate: RunnerRate | null;
@@ -259,6 +263,8 @@ export function applyRunnerUpdate(runners: RunnerStatus[], update: RunnerUpdateP
     return load ? runners.map(runner => matches(runner) ? { ...runner, load } : runner) : runners;
   }
   if (update.change !== 'counts' || !runners.some(runner => runner.id === update.runnerId)) return null;
+  // A positive count alone cannot identify the oldest remaining hold. Fetch the count and age together.
+  if (typeof update.running === 'number' && update.running > 0 && runners.some(runner => runner.id === update.runnerId && runner.connection === 'revoked' && runner.running !== update.running)) return null;
   return runners.map(runner => runner.id === update.runnerId ? {
     ...runner,
     ...(typeof update.running === 'number' ? { running: update.running } : {}),

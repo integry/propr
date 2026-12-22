@@ -16,7 +16,7 @@ export interface EnrolledRow {
     id: string; name: string; kind: string; state: 'pending' | 'active' | 'revoked'; public_key_fingerprint: string | null;
     enrolment_token_hash: string | null; enrolment_token_expires_at: string | number | Date | null; last_seen_at: string | number | Date | null;
     connected_at: string | number | Date | null; reported_capacity: string | null; labels: string; provider_plugin: string | null;
-    enrolled_at: string | number | Date | null;
+    enrolled_at: string | number | Date | null; revoked_at: string | number | Date | null;
 }
 
 export interface MachineRow {
@@ -159,7 +159,7 @@ export function enrolmentOf(enrolled: EnrolledRow): NonNullable<RunnerStatus['en
     return {
         runnerId: enrolled.id, name: enrolled.name, state: enrolled.state, publicKeyFingerprint: enrolled.public_key_fingerprint,
         enrolmentTokenExpiresAt: enrolled.enrolment_token_hash ? iso(enrolled.enrolment_token_expires_at) : null,
-        enrolledAt: iso(enrolled.enrolled_at), labels: parseLabels(enrolled.labels),
+        enrolledAt: iso(enrolled.enrolled_at), revokedAt: enrolled.state === 'revoked' ? iso(enrolled.revoked_at) : null, labels: parseLabels(enrolled.labels),
     };
 }
 

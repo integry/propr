@@ -10,6 +10,7 @@ import { githubDispatchIdentity, reserveIssueIngress } from '../services/issueDi
 import { findIssueSubmission } from '../services/taskSubmissionService.js';
 import { generateCorrelationId } from '../utils/logger.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
+import { connectIssueLabelReceiptRow, readConnectIssueLabelReceipt, withConnectLabelPreAdmissionRead } from './connectIssueLedgerReceipt.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
 import { ManualPlanOccurrenceChanged, prepareDurableManualPlan } from './durableManualPlanStart.js';
 import { prepareDurableSubmissionRelabel } from './durableSubmissionRelabel.js';
@@ -83,28 +84,39 @@ function verifyLabelApplication(issue: DetectedIssue, evidence: TriggerEvidence)
     return { actor, timelineEvent };
 }
 
-/** The ordinary label path. Mutations of GitHub labels, plans, plugin
- * intents, or submissions belong to an accepted dispatch (never this
- * producer). Paths with their own reservation are not adopted here. */
-export async function admitDurableDetectedIssue(
-    database: Knex,
-    redis: Pick<Redis, 'get'>,
-    issue: DetectedIssue,
-    { trigger, triggers }: { trigger: string; triggers: string[] },
-): Promise<DeliveryDisposition> {
-    const ledger = issueDispatchLedger(database);
-    const observedGeneration = await ledger.readGeneration(githubDispatchIdentity(issue.id));
+function validatedConnectBinding(issue: DetectedIssue, trigger: string) {
+    const binding = issue.connectLabelReceipt;
+    if (binding && (binding.issueId !== issue.id || binding.number !== issue.number
+        || binding.repository !== `${issue.repoOwner}/${issue.repoName}`.toLowerCase()
+        || binding.trigger !== trigger || binding.senderId !== issue.triggeredById
+        || (issue.recoveredTriggerEventId && binding.observedAt !== Date.parse(issue.triggerAppliedAt ?? '')))) {
+        throw new Error('Connect issue label admission does not match the delivery binding');
+    }
+    return binding;
+}
+
+function verifyConnectApplication(binding: NonNullable<DetectedIssue['connectLabelReceipt']>, evidence: TriggerEvidence) {
+    const appliedAt = Date.parse(evidence.appliedAt ?? '');
+    if (!Number.isFinite(appliedAt) || appliedAt < binding.observedAt) {
+        // The webhook may arrive before the current application is visible on the timeline.
+        throw new Error('Current GitHub label application has no matching timestamp');
+    }
+    if (appliedAt !== binding.observedAt || evidence.actor?.userId !== binding.senderId) return noWork('intent_not_current');
+    return undefined;
+}
+
+async function verifiedAdmissionTrigger(issue: DetectedIssue, redis: Pick<Redis, 'get'>,
+    { trigger, triggers, binding }: { trigger: string; triggers: string[]; binding?: DetectedIssue['connectLabelReceipt'] }) {
     const { repoOwner, repoName, number } = issue;
     const target = { owner: repoOwner, repo: repoName, issueNumber: number };
     const octokit = await getAuthenticatedOctokit();
-    const current = await readCurrentIssueLabels(target, octokit);
+    const current = await readCurrentIssueLabels(target, octokit, binding?.issueId ?? (issue.requiresDurableIssueDispatch ? issue.id : undefined));
     if (!current.open || !current.labels.includes(trigger)) return noWork('intent_not_current');
     const exclusions = excludeLabelsFor(triggers);
     const markers = current.labels.filter(label => exclusions.includes(label));
     if (markers.length && (!issue.triggerReapplied || (issue.renewedTrigger && issue.renewedTrigger !== trigger))) {
         return noWork('intent_not_current');
     }
-
     const data = { repoOwner, repoName, number, triggeringLabel: trigger, correlationId: generateCorrelationId() };
     if (await readIssueCommandIntent(redis, issueCommandIntentKey(repoOwner, repoName, number))) {
         return noWork('explicit_issue_intent_requires_own_reservation');
@@ -113,26 +125,62 @@ export async function admitDurableDetectedIssue(
     // authorized sender's original delivery can arrive after cancellation.
     const evidence = await readTriggerApplicationEvidence({
         ...target, octokit, targetLabels: [trigger], staleMarkers: markers, appliedMarkers: markers,
-        checkApplicationTime: !!issue.recoveredTriggerEventId,
+        checkApplicationTime: !!issue.recoveredTriggerEventId || !!binding,
     });
+    const refused = binding && verifyConnectApplication(binding, evidence);
+    if (refused) return refused;
     const application = verifyLabelApplication(issue, evidence);
     if ('status' in application) return application;
-    const { actor, timelineEvent } = application;
+    return { ...application, octokit, exclusions, markers, current, data };
+}
+
+async function preReservationRefusal(
+    plan: Awaited<ReturnType<typeof prepareDurableManualPlan>> | undefined,
+    checkPause?: () => Promise<DeliveryDisposition | undefined>,
+): Promise<DeliveryDisposition | undefined> {
+    if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
+    // A worker can become unavailable during timeline/submission lookups.
+    return checkPause?.();
+}
+
+/** The ordinary label path. Mutations of GitHub labels, plans, plugin
+ * intents, or submissions belong to an accepted dispatch (never this
+ * producer). Paths with their own reservation are not adopted here. */
+export async function admitDurableDetectedIssue(
+    database: Knex,
+    redis: Pick<Redis, 'get'>,
+    issue: DetectedIssue,
+    { trigger, triggers, beforeReserve }: {
+        trigger: string; triggers: string[]; beforeReserve?: () => Promise<DeliveryDisposition | undefined>;
+    },
+): Promise<DeliveryDisposition> {
+    const binding = validatedConnectBinding(issue, trigger);
+    const acknowledged = binding && await readConnectIssueLabelReceipt(binding, database);
+    if (acknowledged) return acknowledged;
+    const ledger = issueDispatchLedger(database);
+    const observedGeneration = await ledger.readGeneration(githubDispatchIdentity(issue.id));
+    const verified = await withConnectLabelPreAdmissionRead(binding, () => verifiedAdmissionTrigger(issue, redis, { trigger, triggers, binding }));
+    if ('status' in verified) return verified;
+    const { actor, timelineEvent, octokit, exclusions, markers, current, data } = verified;
+    const seatConsumed = !BOT_LOGIN_PATTERN.test(actor.login);
+    const { repoOwner, repoName, number } = issue;
 
     const submission = await findIssueSubmission(data, database);
     if (submission && BOT_LOGIN_PATTERN.test(actor.login)) return noWork('explicit_issue_intent_requires_own_reservation');
-    const retry = submission ? await prepareDurableSubmissionRelabel(database, submission, {
-        issueId: issue.id, timelineEvent, triggers, octokit,
-    }) : undefined;
+    const retry = submission ? await withConnectLabelPreAdmissionRead(binding, () =>
+        prepareDurableSubmissionRelabel(database, submission, { issueId: issue.id, timelineEvent, triggers, octokit })
+    ) : undefined;
     if (retry === null) return noWork('submission_relabel_not_fresh');
 
     const plan = !submission && !BOT_LOGIN_PATTERN.test(actor.login)
         ? await prepareDurableManualPlan(database, { repository: `${repoOwner}/${repoName}`.toLowerCase(), issueNumber: number, labels: current.labels }) : undefined;
-    if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
+    const refusal = await preReservationRefusal(plan, beforeReserve);
+    if (refusal) return refusal;
     try {
         const admitted = await reserveIssueIngress(ledger, {
             issueId: issue.id, observedGeneration, ...retry, ...plan,
             source: { kind: 'label', timelineEvent },
+            connectLabelReceipt: binding && connectIssueLabelReceiptRow(binding, seatConsumed),
             data: {
                 ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
                 durableTriggerExclusions: exclusions,
@@ -140,8 +188,14 @@ export async function admitDurableDetectedIssue(
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),
             },
         });
+        if (admitted.outcome === 'replay' && binding) {
+            // Another receiver may have committed between our first read and reserve.
+            // A polling or different-delivery claim of the same timeline event does not bill here.
+            const receipt = await readConnectIssueLabelReceipt(binding, database);
+            if (receipt) return receipt;
+        }
         if (admitted.outcome !== 'accepted') return noWork(`dispatch_${admitted.outcome}`);
-        return { status: 'accepted', billing: { seatConsumed: !BOT_LOGIN_PATTERN.test(actor.login) } };
+        return { status: 'accepted', billing: { seatConsumed } };
     } catch (error) {
         if (error instanceof ManualPlanOccurrenceChanged) return noWork('plan_occurrence_changed');
         throw error;
