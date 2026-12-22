@@ -1,5 +1,5 @@
 import {
-  PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
+  cappedText, PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
   type PluginContext, type PluginJsonValue, type PluginSettingValues, type PluginWebhookInput, type PluginWebhookRequest, type PluginWebhookResponse,
 } from '@propr/shared';
 import { SlackApiError, deliveryFailure, permalink, postMessage, userGroupMembers } from './api.js';
@@ -108,7 +108,7 @@ export function slackPlainText(raw: string, botUserId: string | null): string {
 /** The issue title: the first non-empty line, whitespace collapsed, without `<` and `>`, at most `MENTION_LIMITS.titleChars`. */
 export function issueTitle(plain: string): string {
   const line = plain.split('\n').map(l => l.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()).find(Boolean) ?? '';
-  return line.length > MENTION_LIMITS.titleChars ? `${line.slice(0, MENTION_LIMITS.titleChars - 1).trimEnd()}…` : line;
+  return line.length > MENTION_LIMITS.titleChars ? `${cappedText(line, MENTION_LIMITS.titleChars - 1).trimEnd()}…` : line;
 }
 
 /**
@@ -117,7 +117,7 @@ export function issueTitle(plain: string): string {
  * reads), and `@` mentions broken with a word joiner so nobody is notified.
  */
 export function quotedRequest(plain: string): string {
-  const capped = plain.length > MENTION_LIMITS.textChars ? `${plain.slice(0, MENTION_LIMITS.textChars)}…` : plain;
+  const capped = plain.length > MENTION_LIMITS.textChars ? `${cappedText(plain, MENTION_LIMITS.textChars)}…` : plain;
   return capped
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, '$1@⁠')
