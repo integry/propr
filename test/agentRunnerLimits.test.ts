@@ -332,44 +332,63 @@ test('a raised limit admits a waiter on its next acquire, without a drain', inte
     await first.finish();
 });
 
-test('the Fly Machines limit is shared through the ledger: build and kept Machines of any worker count against it', integration, async () => {
+test('the Fly Machines limit is shared through the ledger: build and kept Machines of any worker count against it', integration, async t => {
     const instance = 'fly-shared';
     let limit = 2;
     const runner = { id: 'fly-machines', refreshLimit: () => limit };
     // Two workers, each with its own usage set client and view of the limit.
     const workerA = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => limit, client: redis, pollMs: 10 });
-    const workerB = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => limit, client: redis, pollMs: 10 });
+    const cancelLogin = new AbortController();
+    let loginAttempts = 0;
+    const workerB = new AgentRunnerUsage({ instance, runner: 'fly-machines', client: redis, pollMs: 10, limit: () => {
+        if (++loginAttempts === 2) cancelLogin.abort(new Error('login cancelled'));
+        return limit;
+    } });
+    const cancelWait = new AbortController();
+    let waiting: Promise<AgentExecutionHold | null> | undefined;
+    let run: AgentExecutionHold | null = null;
     try {
         // Worker A has a build Machine running and an agent run admitted: the runner is full for worker B.
         const build = await workerA.take('propr-build-1');
-        const run = (await admit(instance, runner))!;
+        run = await admit(instance, runner);
+        assert.ok(run);
         assert.equal(await workerB.count(), 1);
-        const reasons: string[] = [];
-        const waiting = admit(instance, runner, { onWaiting: reason => reasons.push(reason) });
-        const end = Date.now() + 5000;
-        while (!reasons.length) { assert.ok(Date.now() < end); await delay(10); }
-        assert.deepEqual(reasons, ['runner_limit']);
-        // Worker B's login Machine waits for capacity as well.
-        const cancelLogin = new AbortController();
-        let loginTaken = false;
-        const login = workerB.take('propr-login-1', { signal: cancelLogin.signal }).then(release => { loginTaken = true; return release; });
-        await delay(100);
-        assert.equal(loginTaken, false);
-        cancelLogin.abort(new Error('login cancelled'));
-        await assert.rejects(login, /login cancelled/);
+        const firstRefusal = Promise.withResolvers<string>();
+        const retried = Promise.withResolvers<void>();
+        let remainingPolls = 0;
+        let lastReason: string | undefined;
+        waiting = admit(instance, { ...runner, refreshLimit: () => {
+            if (remainingPolls > 0 && --remainingPolls === 0) retried.resolve();
+            return limit;
+        } }, { signal: AbortSignal.any([cancelWait.signal, t.signal]), onWaiting: reason => {
+            lastReason = reason;
+            firstRefusal.resolve(reason);
+        } });
+        const admitted = waiting.then(() => 'admitted' as const);
+        assert.equal(await Promise.race([firstRefusal.promise, admitted]), 'runner_limit');
+        // A login Machine also gets refused: only a second take attempt triggers the cancellation.
+        await assert.rejects(workerB.take('propr-login-1', { signal: AbortSignal.any([cancelLogin.signal, t.signal]) }), /login cancelled/);
         // The admitted run settles, but its Machine is kept for recovery: it counts until it is gone.
         const kept = await workerA.take('propr-run-1', { force: true });
         await run.finish();
-        await delay(150);
-        assert.deepEqual(reasons, ['runner_limit'], 'still waiting: the build and the kept Machine fill the runner');
+        // finish() fences then releases its holder. A poll between the two may correctly report
+        // "recovering". Two new limit reads prove that a complete post-finish acquire was refused.
+        remainingPolls = 2;
+        assert.notEqual(await Promise.race([retried.promise, admitted]), 'admitted', 'the build and kept Machine still fill the runner');
+        assert.equal(lastReason, 'runner_limit');
+        assert.equal(await workerB.count(), 2);
         build();
-        const next = (await waiting)!;
+        const next = await waiting;
+        assert.ok(next);
         kept();
         await next.finish();
         // A forced entry never waits, even over the limit.
         limit = 0;
         (await workerB.take('propr-build-2', { force: true }))();
     } finally {
+        cancelWait.abort();
+        await waiting?.then(hold => hold?.finish(), () => {});
+        await run?.finish();
         workerA.close();
         workerB.close();
     }
