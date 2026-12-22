@@ -181,9 +181,8 @@ function reviewPromptOptions(ctx: RunReviewsContext, sinceReviewOptions: Partial
         originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria,
         ...(ctx.scopeExclusions && { scopeExclusions: ctx.scopeExclusions }),
         acceptanceCriteriaOmittedIssues: ctx.acceptanceCriteriaOmittedIssues, acceptanceCriteriaUnparsedIssues: ctx.acceptanceCriteriaUnparsedIssues,
-        repoOwner: ctx.repoOwner, repoName: ctx.repoName,
-        instructions: ctx.commandInstructions, fileContents: ctx.fileContents, relatedContext: ctx.relatedContext,
-        checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
+        repoOwner: ctx.repoOwner, repoName: ctx.repoName, instructions: ctx.commandInstructions,
+        fileContents: ctx.fileContents, relatedContext: ctx.relatedContext, checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
         ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
         ...(ctx.epicSeams && { epicSeams: ctx.epicSeams }),
         // The rules are fixed; the issue lists are budgeted separately (compacted, then cut).

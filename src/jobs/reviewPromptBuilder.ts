@@ -6,7 +6,7 @@
  * machine-parseable by the /fix pipeline later.
  */
 
-import { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
+import { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
 import { assembleChangesSinceReview, prioritizeUnreviewedFiles, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
@@ -15,6 +15,7 @@ import { trimReviewTextSection } from './reviewTextSectionTrim.js';
 import { repositoryAccessPromptParts } from './reviewRepositoryAccessPrompt.js';
 import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
 import { buildScopeExclusionsSection, outOfScopeDeclinesGuidance } from './reviewScopeExclusionsSection.js';
+import { buildAcceptanceCriteriaSection } from './reviewAcceptanceCriteriaSection.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
 const SCOPE_DECISION_HEADING = '**Scope decision**';
@@ -165,25 +166,6 @@ function buildChangeSizeSection(options: ReviewPromptOptions): string {
         `- Effective objective: ${objectiveWords} ${objectiveWords === 1 ? 'word' : 'words'} (original objective plus authorized follow-up requests)`,
     ];
     return `\n**Change size (context for judging scope, not a requirement):**\n${lines.join('\n')}\nSize alone is never a blocker. Use it to decide where to look for additions the effective objective did not ask for, and cite those additions specifically.\n`;
-}
-
-/** Each criterion to verify; an unmet one is a `requirement` blocker that names its id. */
-function omittedCriteriaNote(omittedIssues: readonly number[] | undefined): string {
-    if (!omittedIssues?.length) return '';
-    const issues = omittedIssues.map(number => `#${number}`).join(', ');
-    return `\n\nOnly the first ${MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA} criteria across the linked issues are listed; some or all criteria of ${issues} were left out. Judge those issues against the objective above.`;
-}
-
-function buildAcceptanceCriteriaSection(
-    criteria: readonly AcceptanceCriterion[] | undefined, omittedIssues?: readonly number[], unparsedIssues?: readonly number[],
-): string {
-    const incomplete = unparsedIssues?.length
-        ? `\n**ACCEPTANCE CRITERIA COVERAGE INCOMPLETE:**\nThe checklist could not be fully parsed for ${unparsedIssues.map(number => `#${number}`).join(', ')}. This does not mean those issues have no criteria. Verify against the full issue descriptions; if you cannot see or verify the full requirements, state that coverage is incomplete and do not claim readiness based on this checklist.\n`
-        : '';
-    if (!criteria?.length) return incomplete;
-    // Several linked issues prefix each id with its issue number (`#12-AC1`).
-    const source = criteria[0].id.startsWith('#') ? 'from the linked issues' : 'from the linked issue';
-    return `\n**ACCEPTANCE CRITERIA (${source}; verify each one):**\n${formatAcceptanceCriteriaList(criteria)}${omittedCriteriaNote(omittedIssues)}\n\nVerify every criterion above against the base-to-head diff, whatever the implementation summary claims. In the Overall Evaluation, give one line per id stating met, not met, or not applicable, with the changed file or test that shows it. Every criterion the diff does not meet is an F# blocker with category \`requirement\`: start its title and its violatedRequirement with the id (for example \`${criteria[0].id}: ...\`). A follow-up request that explicitly changes a criterion supersedes it.\n${incomplete}`;
 }
 
 /** Findings declined by fix runs; rendered whenever the option is defined, with a notice once the budget emptied it. */
