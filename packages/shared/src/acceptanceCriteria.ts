@@ -10,6 +10,8 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { toString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
+import { trimHorizontal, trimTrailing } from './reviewMarkdownText.js';
+import { boundedAcceptanceMarkdown, indexAtOrBefore, isAcceptanceLabel, scanMarkdownLines, trailingAcceptanceStart } from './reviewMarkdownWindow.js';
 
 export interface AcceptanceCriterion {
     /** Stable id by position: AC1, AC2, ...; prefixed with the issue number (`#12-AC2`) when several issues contribute. */
@@ -47,14 +49,13 @@ export const MAX_ACCEPTANCE_EVIDENCE_LENGTH = 300;
  */
 const MAX_PARSED_LENGTH = 65_536;
 const MAX_PARSED_LINES = 2_000;
+/** Charge the real input to each parser call, including overlap and the optional re-anchor.
+ * One pass covers disjoint windows; allow two more passes' worth for clipped block boundaries. */
+const ACCEPTANCE_SEARCH_PASSES = 3;
 /** The most block quotes and list items one line may open, as in `- > - > …`. */
 const MAX_LINE_CONTAINERS = 8;
-/** A line opening more containers than MAX_LINE_CONTAINERS. */
-const TOO_DEEP = /^[ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)){9}/;
-/** One block quote or list marker with the spaces after it; `y` so markers are read in sequence. */
+/** Sticky: read each successive marker at the cursor, never search ahead. */
 const CONTAINER_MARKER = /(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)/y;
-/** `- - - -` and the like are a thematic break, not nested lists. */
-const THEMATIC_BREAK = /^[ \t]*([-*_])(?:[ \t]*\1)*[ \t]*$/;
 
 export const ACCEPTANCE_CRITERION_STATUS_LABEL: Record<AcceptanceCriterionStatus, string> = {
     met: 'met',
@@ -78,23 +79,41 @@ interface Document { source: string; tree: Root; cut: boolean }
  * the lines before it, such as a fenced code block in a quote or a list item.
  */
 function capContainers(line: string): string {
-    if (!TOO_DEEP.test(line) || THEMATIC_BREAK.test(line)) return line;
     const indent = /^[ \t]*/.exec(line)![0].length;
-    const markers: string[] = [];
-    let end = indent;
     CONTAINER_MARKER.lastIndex = indent;
+    let count = 0;
+    let keepEnd = indent;
+    let last = '';
+    let end = indent;
+    let quoted = false;
     for (let match = CONTAINER_MARKER.exec(line); match; match = CONTAINER_MARKER.exec(line)) {
-        markers.push(match[0]);
+        count++;
         end = CONTAINER_MARKER.lastIndex;
+        if (count < MAX_LINE_CONTAINERS) keepEnd = end;
+        else {
+            if (count === MAX_LINE_CONTAINERS) last = match[0];
+            if (match[0][0] === '>') quoted = true;
+        }
     }
-    const dropped = markers.slice(MAX_LINE_CONTAINERS - 1);
-    const last = dropped.some(marker => marker.startsWith('>')) ? '> ' : dropped[0];
-    return `${line.slice(0, indent)}${markers.slice(0, MAX_LINE_CONTAINERS - 1).join('')}${last}${line.slice(end)}`;
+    if (count <= MAX_LINE_CONTAINERS) return line;
+    // A thematic break looks like repeated list markers. Keep it as a break.
+    const marker = line[indent];
+    if (marker === '-' || marker === '*') {
+        let i = indent;
+        while (i < line.length && (line[i] === marker || line[i] === ' ' || line[i] === '\t')) i++;
+        if (i === line.length) return line;
+    }
+    return line.slice(0, keepEnd) + (quoted ? '> ' : last) + line.slice(end);
+}
+
+/** CommonMark treats a bare CR as a line break too; preserve UTF-16 offsets. */
+function normalizeBareCarriageReturns(text: string): string {
+    return text.replace(/\r(?!\n)/g, '\n');
 }
 
 /** `markdown` up to the first line past the parse bounds, with each line nested too deep capped, and whether the bounds left text out. */
 function parsedSource(markdown: string): { source: string; cut: boolean } {
-    const source = markdown.slice(0, MAX_PARSED_LENGTH);
+    const source = normalizeBareCarriageReturns(markdown.slice(0, MAX_PARSED_LENGTH));
     let cut = source.length < markdown.length;
     let parsed = '';
     let start = 0;
@@ -105,8 +124,9 @@ function parsedSource(markdown: string): { source: string; cut: boolean } {
             cut = true;
             break;
         }
-        parsed += capContainers(source.slice(start, end));
-        parsed += newline < 0 ? '' : '\n';
+        const contentEnd = newline >= 0 && source[end - 1] === '\r' ? end - 1 : end;
+        parsed += capContainers(source.slice(start, contentEnd));
+        parsed += newline < 0 ? '' : source.slice(contentEnd, end + 1);
         start = end + 1;
     }
     return { source: parsed, cut };
@@ -152,22 +172,21 @@ function inlineSource(document: Document, node: Parent): string {
     pieces.push(document.source.slice(position, last));
     // Each comment reads as one space, with the spaces beside it, so the text around it is neither joined nor
     // spread; the spaces within the text, such as in a literal, and its line breaks stay as written.
-    return pieces.map(piece => piece.replace(/^[ \t]+|[ \t]+$/g, '')).filter(Boolean).join(' ');
+    return pieces.map(trimHorizontal).filter(Boolean).join(' ');
 }
 
 /** `Acceptance criteria`, optionally emphasised and followed by a colon. */
 function isAcceptanceHeading(heading: Heading): boolean {
-    const plain = toString(heading).replace(/:\s*$/, '').trim().replace(/\s+/g, ' ');
-    return plain.toLowerCase() === 'acceptance criteria';
+    return isAcceptanceLabel(toString(heading));
 }
 
 /** The first "Acceptance criteria" heading in document order, at top level or in a list item, with the parent holding it. */
-function findAcceptanceHeading(parent: Parent): { parent: Parent; index: number } | null {
+function findAcceptanceHeading(parent: Parent, matches = isAcceptanceHeading): { parent: Parent; index: number } | null {
     for (let index = 0; index < parent.children.length; index++) {
         const child = parent.children[index] as Nodes;
-        if (child.type === 'heading' && isAcceptanceHeading(child)) return { parent, index };
+        if (child.type === 'heading' && matches(child)) return { parent, index };
         if (child.type === 'list' || child.type === 'listItem') {
-            const found = findAcceptanceHeading(child);
+            const found = findAcceptanceHeading(child, matches);
             if (found) return found;
         }
     }
@@ -175,14 +194,14 @@ function findAcceptanceHeading(parent: Parent): { parent: Parent; index: number 
 }
 
 /** The nodes after the heading, up to the next heading of the same or a higher level among them. */
-function criteriaSection(parent: Parent, index: number): RootContent[] {
+function criteriaSection(parent: Parent, index: number): { nodes: RootContent[]; closed: boolean } {
     const level = (parent.children[index] as Heading).depth;
-    const section: RootContent[] = [];
+    const nodes: RootContent[] = [];
     for (const node of parent.children.slice(index + 1)) {
-        if (node.type === 'heading' && node.depth <= level) break;
-        section.push(node);
+        if (node.type === 'heading' && node.depth <= level) return { nodes, closed: true };
+        nodes.push(node);
     }
-    return section;
+    return { nodes, closed: false };
 }
 
 /** The text of an item's paragraphs and headings, including those of nested items, in order. */
@@ -197,13 +216,16 @@ function itemParts(document: Document, item: ListItem | List, parts: string[] = 
 const EMPTY_TASK = /^\[[ xX]\]$/;
 
 /** Line breaks and the indentation of continuation lines read as one space; the spaces within a line, such as in a literal, stay as written. */
-const LINE_BREAK = /[ \t]*\r?\n[ \t]*/g;
-
 function joinParts(parts: readonly string[]): string {
-    return parts
-        .map(part => part.replace(LINE_BREAK, ' ').trim())
-        .filter(Boolean)
-        .reduce((text, part) => (text ? `${text}${/[:;,.]$/.test(text) ? ' ' : '; '}${part}` : part), '');
+    const pieces: string[] = [];
+    let separator = '';
+    for (const part of parts) {
+        const text = part.split(/\r?\n/).map(trimHorizontal).join(' ').trim();
+        if (!text) continue;
+        pieces.push(separator, text);
+        separator = /[:;,.]$/.test(text) ? ' ' : '; ';
+    }
+    return pieces.join('');
 }
 
 /**
@@ -215,13 +237,93 @@ function joinParts(parts: readonly string[]): string {
  * MAX_ACCEPTANCE_CRITERIA criteria of at most MAX_ACCEPTANCE_CRITERION_LENGTH
  * characters each.
  */
-export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
-    if (!body) return [];
-    const document = parse(body);
-    const heading = findAcceptanceHeading(document.tree);
-    if (!heading) return [];
-    const items = criteriaSection(heading.parent, heading.index).flatMap(node => (node.type === 'list' ? node.children : []));
-    return items
+export function inspectAcceptanceCriteria(body: string | null | undefined): {
+    criteria: AcceptanceCriterion[];
+    incomplete: boolean;
+} {
+    if (!body) return { criteria: [], incomplete: false };
+    const issue = normalizeBareCarriageReturns(body.slice(0, MAX_PARSED_LENGTH));
+    const truncated = body.length > issue.length;
+    // A complete document may define reference links anywhere. Let mdast resolve
+    // them and render inline formatting before deciding whether a heading matches.
+    if (!truncated && !boundedAcceptanceMarkdown(issue).cut) {
+        const document = parse(issue);
+        const heading = findAcceptanceHeading(document.tree);
+        const nodes = heading ? criteriaSection(heading.parent, heading.index).nodes : [];
+        return { criteria: sectionCriteria(document, nodes), incomplete: false };
+    }
+    const { boundaries, candidates, lineStarts } = scanMarkdownLines(issue);
+    let remainingChars = ACCEPTANCE_SEARCH_PASSES * issue.length;
+    let remainingLines = ACCEPTANCE_SEARCH_PASSES * Math.min(lineStarts.length, MAX_PARSED_LINES);
+    const at = (start: number) => {
+        const window = boundedAcceptanceMarkdown(issue.slice(start));
+        remainingChars -= window.source.length;
+        remainingLines -= window.lines;
+        if (remainingChars < 0 || remainingLines < 0) return null;
+        const cut = window.cut || truncated;
+        const document = parse(window.source);
+        // With clipped input the last top-level block may be incomplete. A
+        // top-level criterion section is usable only if its end is also visible.
+        const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
+        const heading = findAcceptanceHeading(tree, node => mayRenderAsAcceptanceLabel(toString(node)));
+        return { start, length: window.source.length, cut, document, tree, heading };
+    };
+    // The offset in `issue` of 1-based `line` of a window starting at `start`.
+    // Capping deep containers changes line lengths, not line numbers, so measure by line.
+    const lineOffset = (start: number, line: number) => lineStarts[indexAtOrBefore(lineStarts, start) + line - 1] ?? issue.length;
+    const isOpen = (view: NonNullable<ReturnType<typeof at>>) => view.cut && view.heading?.parent === view.tree
+        && !criteriaSection(view.heading.parent, view.heading.index).closed;
+    // A section the window ends in may fit one parsed from the boundary just before its heading.
+    const fromCandidate = (offset: number) => {
+        const view = at(boundaries[indexAtOrBefore(boundaries, offset)]);
+        if (!view?.heading || !isOpen(view)) return view;
+        const line = view.heading.parent.children[view.heading.index].position?.start.line;
+        const anchor = line === undefined ? view.start : boundaries[indexAtOrBefore(boundaries, lineOffset(view.start, line))];
+        return anchor > view.start ? at(anchor) : view;
+    };
+    // Parse a bounded window from the safe block boundary before the first
+    // line that may mark a heading. A window without the heading moves on to
+    // the next such line past its complete blocks, which hold none.
+    let candidate = 0;
+    while (candidate < candidates.length) {
+        const view = fromCandidate(candidates[candidate]);
+        if (!view) break;
+        const { heading, tree, cut, document, start } = view;
+        if (heading) {
+            if (!isAcceptanceHeading(heading.parent.children[heading.index] as Heading)) return { criteria: [], incomplete: true };
+            if (isOpen(view)) return { criteria: [], incomplete: true };
+            return { criteria: sectionCriteria(document, criteriaSection(heading.parent, heading.index).nodes), incomplete: false };
+        }
+        if (!cut) return { criteria: [], incomplete: false };
+        const lastLine = tree.children.at(-1)?.position?.end.line;
+        let covered = lastLine === undefined ? start : lineOffset(start, lastLine + 1);
+        if (covered <= start) {
+            // One block fills the window. Unless a heading or a list item, it
+            // holds no heading this search reads, so its lines may be skipped.
+            const only = document.tree.children[0];
+            if (!only || only.type === 'list' || only.type === 'heading') break;
+            covered = start + view.length;
+        }
+        while (candidate < candidates.length && candidates[candidate] < covered) candidate++;
+        if (candidate < candidates.length && boundaries[indexAtOrBefore(boundaries, candidates[candidate])] <= start) break;
+    }
+    return { criteria: [], incomplete: truncated || candidate < candidates.length };
+}
+
+/**
+ * Whether a heading's rendered text could be "Acceptance criteria" once its
+ * reference links resolve. Their definitions could be outside a window, so
+ * an unresolved one cannot rule out an earlier acceptance heading. A resolved
+ * `[text][label]`, `[text][]` or `[text]` renders as `text`.
+ */
+function mayRenderAsAcceptanceLabel(label: string): boolean {
+    if (isAcceptanceLabel(label)) return true;
+    return label.includes('[') && isAcceptanceLabel(label.replace(/\]\[[^\]]*\]/g, ']').replace(/!?\[|\]/g, ''));
+}
+
+function sectionCriteria(document: Document, nodes: readonly RootContent[]): AcceptanceCriterion[] {
+    return nodes
+        .flatMap(node => (node.type === 'list' ? node.children : []))
         .map(item => joinParts(itemParts(document, item)))
         // GitHub renders `- [ ]` alone as an empty checkbox; micromark reads it as the text `[ ]`.
         .filter(text => !EMPTY_TASK.test(text))
@@ -230,10 +332,17 @@ export function extractAcceptanceCriteria(body: string | null | undefined): Acce
         .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
 }
 
+/** For callers that only show evidence for known criteria, where absence is not a pass. */
+export function extractAcceptanceCriteria(body: string | null | undefined): AcceptanceCriterion[] {
+    return inspectAcceptanceCriteria(body).criteria;
+}
+
 export interface LinkedIssueAcceptanceCriteria {
     criteria: AcceptanceCriterion[];
     /** Issues, in link order, some or all of whose criteria the total cap left out. */
     omittedIssueNumbers: number[];
+    /** Issues for which the parser could not determine the complete first checklist. */
+    unparsedIssueNumbers?: number[];
 }
 
 /**
@@ -245,16 +354,19 @@ export interface LinkedIssueAcceptanceCriteria {
 export function extractLinkedIssuesAcceptanceCriteria(
     issues: ReadonlyArray<{ number: number; body: string | null | undefined }>,
 ): LinkedIssueAcceptanceCriteria {
-    if (issues.length === 1) return { criteria: extractAcceptanceCriteria(issues[0].body), omittedIssueNumbers: [] };
     const criteria: AcceptanceCriterion[] = [];
     const omittedIssueNumbers: number[] = [];
+    const unparsedIssueNumbers: number[] = [];
     for (const issue of issues) {
-        const own = extractAcceptanceCriteria(issue.body).map(criterion => ({ ...criterion, id: `#${issue.number}-${criterion.id}` }));
+        const { criteria: own, incomplete } = inspectAcceptanceCriteria(issue.body);
+        if (incomplete) unparsedIssueNumbers.push(issue.number);
         const room = MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA - criteria.length;
         if (own.length > room) omittedIssueNumbers.push(issue.number);
-        criteria.push(...own.slice(0, Math.max(room, 0)));
+        criteria.push(...own.slice(0, room).map(criterion => issues.length > 1
+            ? { ...criterion, id: `#${issue.number}-${criterion.id}` }
+            : criterion));
     }
-    return { criteria, omittedIssueNumbers };
+    return { criteria, omittedIssueNumbers, ...(unparsedIssueNumbers.length && { unparsedIssueNumbers }) };
 }
 
 /** `- AC1: text` lines for prompts; empty without criteria. */
@@ -267,12 +379,6 @@ const STATUS_PATTERNS: ReadonlyArray<[AcceptanceCriterionStatus, RegExp]> = [
     ['not_met', /^(?:not[ \t]+met|unmet|partially[ \t]+met|partial)\b/i],
     ['met', /^met\b/i],
 ];
-
-function trimTrailing(text: string, characters: string): string {
-    let end = text.length;
-    while (end > 0 && characters.includes(text[end - 1])) end--;
-    return text.slice(0, end);
-}
 
 /**
  * One per-criterion statement, e.g. `**AC2:** met — \`src/a.ts\``,
@@ -321,24 +427,45 @@ function statementLines(document: Document, parent: Parent, lines: string[] = []
  * example), HTML comments or block quotes are not the agent's report and are
  * ignored.
  */
-export function evaluateAcceptanceCriteria(
+export function inspectAcceptanceReport(
     criteria: readonly AcceptanceCriterion[],
     agentReport: string | null | undefined,
-): AcceptanceCriterionResult[] {
+): { results: AcceptanceCriterionResult[]; incomplete: boolean } {
     const statements = new Map<string, { status: AcceptanceCriterionStatus; evidence: string }>();
     const known = new Set(criteria.map(criterion => criterion.id));
+    let incomplete = false;
     if (agentReport && known.size) {
-        const document = parse(agentReport);
-        for (const line of statementLines(document, document.tree)) {
-            const statement = parseStatementLine(line);
-            if (statement && known.has(statement.id)) statements.set(statement.id, statement);
+        // The report ends with its acceptance list, and a later statement
+        // overrides an earlier one, so parse the longest tail that fits the
+        // budget, from a safe block boundary.
+        const report = normalizeBareCarriageReturns(agentReport);
+        const start = trailingAcceptanceStart(report, scanMarkdownLines(report));
+        const window = start === null ? null : boundedAcceptanceMarkdown(report.slice(start));
+        if (start !== null && window && !window.cut) {
+            const document = parse(window.source);
+            for (const line of statementLines(document, document.tree)) {
+                const statement = parseStatementLine(line);
+                if (statement && known.has(statement.id)) statements.set(statement.id, statement);
+            }
         }
+        // A criterion the tail does not mention may have a statement in the
+        // omitted opening. Never treat that as resolved either way.
+        incomplete = start === null || !window || window.cut || (start > 0 && statements.size < known.size);
     }
-    return criteria.map(criterion => {
+    const results = criteria.map((criterion): AcceptanceCriterionResult => {
         const statement = statements.get(criterion.id);
         if (!statement) return { ...criterion, status: 'not_addressed' };
         return { ...criterion, status: statement.status, ...(statement.evidence && { evidence: statement.evidence }) };
     });
+    return { results, incomplete };
+}
+
+/** For callers that treat unavailable evidence as unverified, never as passed. */
+export function evaluateAcceptanceCriteria(
+    criteria: readonly AcceptanceCriterion[],
+    agentReport: string | null | undefined,
+): AcceptanceCriterionResult[] {
+    return inspectAcceptanceReport(criteria, agentReport).results;
 }
 
 /** One top-level block of a Markdown text, as `[start, end)` offsets into that text. */
@@ -373,24 +500,26 @@ function sourceOffset(markdown: string, parsedLines: readonly string[], starts: 
  * be incomplete, so it is left out too, with the text past the bounds.
  */
 export function markdownBlocks(markdown: string): MarkdownBlock[] {
-    const document = parse(markdown);
+    const originalOffsets = normalizeBareCarriageReturns(markdown.slice(0, MAX_PARSED_LENGTH));
+    const document = parse(originalOffsets);
+    const cut = document.cut || markdown.length > originalOffsets.length;
     const parsedLines = document.source.split('\n');
     const starts: number[] = [];
     for (let offset = 0, line = 0; line < parsedLines.length; line++) {
         starts.push(offset);
-        const newline = markdown.indexOf('\n', offset);
-        offset = newline < 0 ? markdown.length : newline + 1;
+        const newline = originalOffsets.indexOf('\n', offset);
+        offset = newline < 0 ? originalOffsets.length : newline + 1;
     }
     const found = findAcceptanceHeading(document.tree);
     const criteriaOffset = found ? (found.parent.children[found.index] as Heading).position?.start.offset : undefined;
-    const nodes = document.cut ? document.tree.children.slice(0, -1) : document.tree.children;
+    const nodes = cut ? document.tree.children.slice(0, -1) : document.tree.children;
     return nodes.flatMap(node => {
         if (!node.position) return [];
         const { start, end } = node.position;
         return [{
             type: node.type,
-            start: sourceOffset(markdown, parsedLines, starts, start),
-            end: sourceOffset(markdown, parsedLines, starts, end),
+            start: sourceOffset(originalOffsets, parsedLines, starts, start),
+            end: sourceOffset(originalOffsets, parsedLines, starts, end),
             depth: node.type === 'heading' ? node.depth : 0,
             acceptanceHeading: criteriaOffset !== undefined && start.offset !== undefined && end.offset !== undefined
                 && start.offset <= criteriaOffset && criteriaOffset < end.offset,

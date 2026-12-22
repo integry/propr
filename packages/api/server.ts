@@ -1,3 +1,4 @@
+import { checkApiQueueLayouts } from '@propr/core';
 import { once } from 'node:events';
 import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
 import { checkScopedAgentToken } from './services/scopedTokenPreflight.js';
@@ -415,12 +416,13 @@ export async function initRedis(): Promise<void> {
   redisClient.on('error', (err) => console.error('Redis Client Error', err));
   await redisClient.connect();
   
+  await checkApiQueueLayouts(getIoRedisClient());
   const queueName = process.env.GITHUB_ISSUE_QUEUE_NAME || 'github-issue-processor';
   taskQueue = protectStorageQueue(new Queue(queueName, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   }));
   runtimeBuildQueue = new Queue(AGENT_RUNTIME_BUILD_QUEUE_NAME, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   });
   await runtimeBuildQueue.setGlobalConcurrency(1);
   
@@ -606,7 +608,7 @@ export function setupRoutes(): void {
   storageSweep.unref();
   const agentVersionRoutes = createAgentVersionRoutes();
   const activeWorkRoutes = createActiveWorkRoutes({ db, taskQueue });
-  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue) } });
+  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue, getIoRedisClient) } });
   const goalRoutes = createGoalRoutes({ db, taskQueue, redisClient });
   const automationDefinitionRoutes = createAutomationDefinitionRoutes({ db, redisClient });
 

@@ -23,7 +23,7 @@ export interface RetryRunReceipt { receiptEventId: string | null }
 type RunRequest = Pick<IssueRetryRequest, 'id' | 'commentId' | 'requesterId'>;
 
 /** The queue a request's run is recorded with: its client, and its key namespace. */
-export interface RetryRunQueue { client: Promise<unknown> | unknown; toKey(type: string): string }
+export interface RetryRunQueue { getBackend(): { client: Promise<RunRecordClient> }; toKey(type: string): string }
 
 interface RunRecordClient {
   hgetall(key: string): Promise<Record<string, string>>;
@@ -82,16 +82,16 @@ export function queueRetryRunEvidence(queueOf: () => RetryRunQueue | Promise<Ret
   return {
     read: async request => {
       const queue = await queueOf();
-      const record = await (await queue.client as RunRecordClient).hgetall(runKey(queue, request)) ?? {};
+      const record = await (await queue.getBackend().client).hgetall(runKey(queue, request)) ?? {};
       return ownEntry(record[CONSUMED_FIELD], request) ? null : ownEntry(record[RUN_FIELD], request);
     },
     accepted: async request => {
       const queue = await queueOf();
-      return ownEntry((await (await queue.client as RunRecordClient).hgetall(runKey(queue, request)) ?? {})[RUN_FIELD], request);
+      return ownEntry((await (await queue.getBackend().client).hgetall(runKey(queue, request)) ?? {})[RUN_FIELD], request);
     },
     retire: async request => {
       const queue = await queueOf();
-      await (await queue.client as RunRecordClient).hset(runKey(queue, request), { [CONSUMED_FIELD]: retryRunEntry(request) });
+      await (await queue.getBackend().client).hset(runKey(queue, request), { [CONSUMED_FIELD]: retryRunEntry(request) });
     },
   };
 }
@@ -197,15 +197,6 @@ if recorded == count then redis.call('HSET', KEYS[1], 'run', ARGV[4]) end
 return { recorded, 0 }
 `;
 
-interface RunTransaction {
-  eval(script: string, numKeys: number, ...args: Array<string | number>): unknown;
-  exec(): Promise<Array<[Error | null, unknown]> | null>;
-  /** The commands queued so far, the MULTI included, on an ioredis transaction. */
-  length?: number;
-}
-
-type RunQueue = Pick<Queue, 'client' | 'toKey' | 'getJob' | 'jobsOpts'>;
-
 /**
  * Adds a requested retry's children and the record of its run in one Redis
  * transaction, so the record exists exactly when they were accepted, even if
@@ -219,7 +210,7 @@ type RunQueue = Pick<Queue, 'client' | 'toKey' | 'getJob' | 'jobsOpts'>;
  * accepted the run, or false when the queue had already accepted it.
  */
 export async function enqueueIssueRetryRun(
-  queue: RunQueue, request: RunRequest, children: RetryRunChild[],
+  queue: Queue, request: RunRequest, children: RetryRunChild[],
   { receiptEventId, use = run => repositoryStorageLifecycle.use(run) }: {
     receiptEventId: string | null;
     /** The storage barrier the queue's producers join, which the production queue's adds take. */
@@ -228,8 +219,8 @@ export async function enqueueIssueRetryRun(
 ): Promise<boolean> {
   if (request.commentId === null) throw new Error(`Retry request ${request.id} has no posted comment to run`);
   const key = runKey(queue, request);
-  const client = await queue.client;
-  const record = await (client as unknown as RunRecordClient).hgetall(key) ?? {};
+  const client = await queue.getBackend().client;
+  const record = await client.hgetall(key) ?? {};
   if (ownEntry(record[RUN_FIELD], request) || ownEntry(record[CONSUMED_FIELD], request)) return false;
   const childEntry = retryRunEntry(request);
   const pending = children.filter(child => record[childField(child.opts.jobId)] !== childEntry);
@@ -243,14 +234,20 @@ export async function enqueueIssueRetryRun(
   const scriptArgs = (jobIds: string[], runEntry: string) => [1 + jobIds.length + states.length, key, ...jobIds.map(jobId => queue.toKey(jobId)), ...states,
     String(request.commentId), request.requesterId, childEntry, runEntry, ...jobIds] as const;
   return use(async () => {
-    const transaction = client.multi() as unknown as RunTransaction;
+    const transaction = client.multi();
+    // ProPR uses BullMQ's ioredis adapter: its augmented MULTI retains the
+    // native eval and length as well as BullMQ's typed runCommand.
+    if (!('eval' in transaction) || typeof transaction.eval !== 'function'
+        || !('length' in transaction) || typeof transaction.length !== 'number') {
+      throw new Error('Atomic retry requires an ioredis transaction');
+    }
     transaction.eval(FENCE_RUN, ...scriptArgs(pending.map(child => child.opts.jobId), childEntry));
     // Each add is queued on the transaction as it is built, so it is awaited before the transaction runs:
     // one that cannot be built rejects here, and nothing is sent.
-    await Promise.all(pending.map(child => new Job(queue as unknown as Queue, child.name, child.data, { ...queue.jobsOpts, ...child.opts }, child.opts.jobId)
-      .addJob(transaction as never)));
+    await Promise.all(pending.map(child => new Job(queue, child.name, child.data, { ...queue.defaultJobOptions, ...child.opts }, child.opts.jobId)
+      .addJob(transaction)));
     transaction.eval(RECORD_RUN, ...scriptArgs(children.map(child => child.opts.jobId), retryRunEntry(request, receiptEventId)));
-    if (transaction.length !== undefined && transaction.length !== pending.length + 3) {
+    if (transaction.length !== pending.length + 3) {
       throw new Error(`Retry request ${request.id}'s run was not queued as built, so it was not added`);
     }
     const results = await transaction.exec();

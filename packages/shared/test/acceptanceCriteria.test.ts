@@ -4,7 +4,7 @@ import {
   MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_LENGTH, MAX_ACCEPTANCE_EVIDENCE_LENGTH,
   MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA,
   evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, formatAcceptanceCriteriaList,
-  markdownBlocks,
+  inspectAcceptanceCriteria, inspectAcceptanceReport, markdownBlocks,
 } from '../src/acceptanceCriteria.js';
 
 const texts = (body: string) => extractAcceptanceCriteria(body).map(criterion => criterion.text);
@@ -23,6 +23,87 @@ test('matches the heading case-insensitively at any ATX or setext level', () => 
   assert.deepEqual(texts('Intro\n\nAcceptance criteria\n===\n- one'), ['one']);
   assert.deepEqual(texts('Acceptance Criteria\n---\n- one'), ['one']);
   assert.deepEqual(texts('## Acceptance criteria for later\n- no'), []);
+});
+
+test('bounded issue bodies use the rendered heading and document-wide link definitions', () => {
+  const criteria = [{ id: 'AC1', text: 'Send the checklist.' }];
+  for (const heading of ['## Acce**ptance** criteria', '## &#65;cceptance criteria', '## [Acceptance criteria][delivery]']) {
+    const body = `[delivery]: /docs/delivery\n\n${heading}\n- Send the checklist.`;
+    assert.deepEqual(inspectAcceptanceCriteria(body), { criteria, incomplete: false }, heading);
+  }
+  assert.deepEqual(inspectAcceptanceCriteria('## [Acceptance criteria][delivery]\n- Example.'), { criteria: [], incomplete: false });
+});
+
+test('partial issue windows respect formatted headings and uncertain reference labels', () => {
+  // Ordinary paragraphs before a handover section put it just beyond the line budget.
+  const background = Array.from({ length: 205 }, (_, i) => `Handover note ${i + 1}.`).join('\n\n');
+  const prefix = `[delivery]: /docs/delivery\n\n${background}\n\n`;
+  const list = '\n- Send the checklist.\n';
+  for (const heading of ['## Acce**ptance** criteria', '&#65;cceptance criteria\n===']) {
+    assert.deepEqual(inspectAcceptanceCriteria(prefix + heading + list), { criteria: [{ id: 'AC1', text: 'Send the checklist.' }], incomplete: false }, heading);
+  }
+  // An unresolved heading in the window could be the first checklist. Do not select the later one instead.
+  const linked = prefix + '## [Acceptance criteria][delivery]' + list;
+  for (const suffix of ['', '\n## Acceptance criteria\n- Later.']) {
+    assert.deepEqual(inspectAcceptanceCriteria(linked + suffix), { criteria: [], incomplete: true });
+  }
+});
+
+test('partial issue windows skip bracketed headings that cannot render as the acceptance label', () => {
+  const background = Array.from({ length: 205 }, (_, i) => `Handover note ${i + 1}.`).join('\n\n');
+  const section = '## Acceptance criteria\n- Send the checklist.\n';
+  for (const heading of ['## [WIP] Rollout', '## Design [draft]', '### [Optional] Telemetry', '## [Notes][delivery]']) {
+    for (const body of [`${heading}\n\n${background}\n\n${section}`, `${background}\n\n${heading}\n\nDetails.\n\n${section}`]) {
+      assert.deepEqual(inspectAcceptanceCriteria(body), { criteria: [{ id: 'AC1', text: 'Send the checklist.' }], incomplete: false }, heading);
+    }
+  }
+});
+
+test('a multi-section rollout log can use the whole issue budget to find its final checklist', () => {
+  const regions = ['North', 'South', 'East', 'West'];
+  const steps = ['Import complete.', 'Totals match.', 'Owner notified.', 'Handoff signed.'];
+  const weeks = Array.from({ length: 52 }, (_, i) => [
+    `## Week ${i + 1}. Rollout notes`,
+    ...regions.flatMap(region => steps.map(step => `${region}: ${step}`)),
+  ].join('\n\n'));
+  const log = weeks.join('\n\n');
+  const body = log + '\n\n## Acceptance criteria\n- Retain the signed handoff.';
+  assert.ok(body.split('\n').length <= 2_000 && body.length <= 65_536);
+  assert.deepEqual(inspectAcceptanceCriteria(body), {
+    criteria: [{ id: 'AC1', text: 'Retain the signed handoff.' }], incomplete: false,
+  });
+  assert.deepEqual(inspectAcceptanceCriteria(log), { criteria: [], incomplete: false });
+});
+
+test('a section the first window ends in is parsed again from the boundary before its heading', () => {
+  const notes = (count: number) => Array.from({ length: count }, (_, i) => `Note ${i + 1}.`).join('\n\n');
+  const body = `# Migration — plan\n\n${notes(190)}\n\n## Acceptance criteria\n- Compare totals.\n\n${notes(30)}\n\n## Out of scope\n- X\n`;
+  assert.deepEqual(inspectAcceptanceCriteria(body), { criteria: [{ id: 'AC1', text: 'Compare totals.' }], incomplete: false });
+  // A section longer than one window stays unavailable.
+  const long = `# Migration — plan\n\n${notes(190)}\n\n## Acceptance criteria\n- Compare totals.\n\n${notes(250)}\n\n## Out of scope\n- X\n`;
+  assert.deepEqual(inspectAcceptanceCriteria(long), { criteria: [], incomplete: true });
+});
+
+test('an oversized literal block before the acceptance section does not stop the search', () => {
+  const lines = (count: number, line: (i: number) => string) => Array.from({ length: count }, (_, i) => line(i)).join('\n');
+  const section = '## Acceptance criteria\n- Works.\n';
+  const criteria = { criteria: [{ id: 'AC1', text: 'Works.' }], incomplete: false };
+  const literal = lines(450, i => (i === 3 ? '---' : i === 7 ? '    # Configure totals.' : `key${i}: value`));
+  for (const block of [
+    `\`\`\`yaml\n${literal}\n\`\`\``,
+    `Config:\n\`\`\`yaml\n${literal}\n\`\`\``,
+    `~~~\n${literal}\n~~~`,
+    `<!--\n${literal}\n-->`,
+  ]) {
+    for (const join of ['\n\n', '\n']) {
+      assert.deepEqual(inspectAcceptanceCriteria(`Intro.\n\n${block}${join}${section}`), criteria, `${block.slice(0, 12)} ${JSON.stringify(join)}`);
+    }
+  }
+  // Inside an HTML block, which runs to the next blank line, the fence is not known to be literal; the block still ends there.
+  assert.deepEqual(inspectAcceptanceCriteria(`<div>\n\`\`\`\n${literal}\n\`\`\`\n</div>\n\n${section}`), criteria);
+  // A list item may nest the first acceptance heading, so an oversized list makes the checklist unavailable.
+  const list = lines(450, i => (i === 3 ? '- C# client' : `- item ${i}`));
+  assert.deepEqual(inspectAcceptanceCriteria(`${list}\n\n${section}`), { criteria: [], incomplete: true });
 });
 
 test('assigns stable ids in order and stops at the next heading of the same or a higher level', () => {
@@ -412,17 +493,19 @@ test('reads criteria and statements from the Markdown syntax tree', () => {
 
 test('bounds the input that slow Markdown constructs can make expensive', () => {
   const started = Date.now();
-  // Many lazy continuation lines and table rows are quadratic in micromark; only the first lines are parsed.
-  const lazy = texts(`## Acceptance criteria\n- First\n${'lazy\n'.repeat(30_000)}- Too late\n`);
-  assert.equal(lazy.length, 1);
-  assert.ok(lazy[0].startsWith('First lazy lazy'));
-  evaluateAcceptanceCriteria([{ id: 'AC1', text: 'x' }], `| a | b |\n| - | - |\n${'| x | y |\n'.repeat(20_000)}`);
+  // A cutoff inside a checklist or report makes its evidence unavailable rather than partial.
+  const lazy = inspectAcceptanceCriteria(`## Acceptance criteria\n- First\n${'lazy\n'.repeat(30_000)}- Too late\n`);
+  assert.deepEqual(lazy, { criteria: [], incomplete: true });
+  // Do not attribute a compliance result to an unavailable report.
+  const report = inspectAcceptanceReport([{ id: 'AC1', text: 'x' }], `| a | b |\n| - | - |\n${'| x | y |\n'.repeat(20_000)}`);
+  assert.equal(report.incomplete, true);
+  assert.equal(report.results[0]?.status, 'not_addressed');
   // A line nested too deep is read with its containers capped: its text stays quoted here, the lines after it are parsed as before.
   assert.deepEqual(texts(`## Acceptance criteria\n- Kept\n${'- > '.repeat(9)}deep\n- Also kept\n`), ['Kept', 'Also kept']);
   assert.deepEqual(texts(`## Acceptance criteria\n- Kept:\n  ${'- > '.repeat(9)}deep\n  - nested\n- Also kept\n`), ['Kept: nested', 'Also kept']);
   assert.deepEqual(texts(`## Acceptance criteria\n- Kept\n${'- > '.repeat(4)}nested\n- Also kept\n`).length, 2);
-  // Many such lines, within the length bound, stay cheap.
-  assert.deepEqual(texts(`## Acceptance criteria\n- Kept\n${`${'- > '.repeat(20)}deep\n`.repeat(500)}- Also kept\n`), ['Kept', 'Also kept']);
+  // Many such lines hit the line budget; a partial checklist stays unavailable.
+  assert.deepEqual(inspectAcceptanceCriteria(`## Acceptance criteria\n- Kept\n${`${'- > '.repeat(20)}deep\n`.repeat(500)}- Also kept\n`), { criteria: [], incomplete: true });
   // Unbounded, these inputs take minutes. The bounded work is about 2s on a busy machine, so allow headroom.
   assert.ok(Date.now() - started < 20_000);
 });
@@ -474,6 +557,13 @@ test('markdownBlocks marks the block an acceptance heading is nested in', () => 
 test('markdownBlocks leaves out the last block the parse bounds may have cut', () => {
   const body = `Goal.\n\n${Array.from({ length: 2_100 }, (_, index) => `line ${index}`).join('\n')}`;
   assert.deepEqual(markdownBlocks(body).map(block => body.slice(block.start, block.end)), ['Goal.']);
+});
+
+test('a long body keeps an HTML comment open past `--!>`, as the Markdown parser does', () => {
+  const tail = '<!-- note --!>\n\n## Acceptance criteria\n\n- Hidden\n\n-->\n\n## Acceptance criteria\n- Real\n';
+  const filler = Array.from({ length: 2_100 }, (_, index) => `line ${index}`).join('\n');
+  assert.deepEqual(extractAcceptanceCriteria(tail).map(criterion => criterion.text), ['Real']);
+  assert.deepEqual(extractAcceptanceCriteria(`*Goal.*\n\n${filler}\n\n${tail}`).map(criterion => criterion.text), ['Real']);
 });
 
 const criteriaBody = (...items: string[]) => `## Acceptance criteria\n${items.map(item => `- ${item}`).join('\n')}\n`;

@@ -1,2 +1,4 @@
 # The packaged Darwin ACL helper is hash-pinned; keep its source canonical.
 packages/cli/native/darwin-authority-broker.c text eol=lf
+# Keep the reviewed npm adapter source byte-identical to its archived contents.
+vendor/desktop-plist-compat/* text eol=lf

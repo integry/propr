@@ -93,7 +93,7 @@ export function createUserRepoPreferencesRoutes() {
         return;
       }
 
-      const { preferences } = req.body;
+      const { preferences } = req.body ?? {};
 
       if (!preferences || typeof preferences !== 'object') {
         res.status(400).json({ error: 'preferences object is required' });

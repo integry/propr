@@ -4,7 +4,7 @@
  * Pure: callers collect the changes and validation result.
  */
 import {
-    evaluateAcceptanceCriteria, isDependencyLockfile, isDependencyManifest, isDocumentationFile, isTestFile,
+    inspectAcceptanceReport, isDependencyLockfile, isDependencyManifest, isDocumentationFile, isTestFile,
     type AcceptanceCriterion, type AcceptanceCriterionResult,
 } from '@propr/shared';
 import { ALWAYS_PROTECTED_PATHS, compileProtectedPathGlob, type ProtectedPathMatcher } from './autoMergePolicy.js';
@@ -68,11 +68,14 @@ export interface ReviewDigest {
      * absent when the issue has no criteria (and in digests recorded before them).
      */
     acceptanceCriteria?: AcceptanceCriterionResult[];
+    /** A parsing limit left the checklist or its evidence unavailable; not a compliance result. */
+    acceptanceCoverage?: 'checklist_unavailable' | 'report_unavailable';
 }
 
 /** The issue's criteria and the agent's report that states whether each is met. */
 export interface ReviewDigestAcceptanceInput {
     criteria: readonly AcceptanceCriterion[];
+    checklistIncomplete?: boolean;
     agentReport?: string | null;
 }
 
@@ -159,10 +162,14 @@ function count(value: number): number {
 }
 
 /** Criteria and statements are issue- and agent-controlled: redacted here, code-spanned when rendered. */
-function acceptanceCriteriaResults(acceptance: ReviewDigestAcceptanceInput): AcceptanceCriterionResult[] {
-    return evaluateAcceptanceCriteria(acceptance.criteria, acceptance.agentReport).map(result => ({
+function acceptanceCriteriaDetails(acceptance: ReviewDigestAcceptanceInput | undefined): Pick<ReviewDigest, 'acceptanceCriteria' | 'acceptanceCoverage'> {
+    if (acceptance?.checklistIncomplete) return { acceptanceCoverage: 'checklist_unavailable' };
+    if (!acceptance?.criteria.length) return {};
+    const { results, incomplete } = inspectAcceptanceReport(acceptance.criteria, acceptance.agentReport);
+    if (incomplete) return { acceptanceCoverage: 'report_unavailable' };
+    return { acceptanceCriteria: results.map(result => ({
         ...result, text: redactSecrets(result.text), ...(result.evidence && { evidence: redactSecrets(result.evidence) }),
-    }));
+    })) };
 }
 
 /**
@@ -201,6 +208,6 @@ export function buildReviewDigest(
         newDependencies: { count: dependencies.length, entries: dependencies.slice(0, REVIEW_DIGEST_MAX_RECORDED_DEPENDENCIES) },
         validation: validationResult?.commands.length ? validationResult : null,
         size: { files: unique.size, linesAdded, linesRemoved },
-        ...(acceptance?.criteria.length && { acceptanceCriteria: acceptanceCriteriaResults(acceptance) }),
+        ...acceptanceCriteriaDetails(acceptance),
     };
 }

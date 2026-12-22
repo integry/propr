@@ -45,7 +45,7 @@ const { up: identityMigration } = await import('../src/db/migrations/20260922010
 const { up: dispatchLedgerMigration } = await import('../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js');
 const { acquireDispatchLock, insertTaskSubmission } = await import('../src/services/taskSubmissionService.js');
 const { queueSubmissionIntakeEvidence, reconcileSubmissionIntake, submissionIntakeJobId } = await import('../src/services/taskSubmissionIntake.js');
-const { createWorker, getIssueQueue, shutdownQueue, GITHUB_ISSUE_QUEUE_NAME } = await import('../src/queue/taskQueue.js');
+const { createWorker, getIssueQueueRedis, getIssueQueue, shutdownQueue, GITHUB_ISSUE_QUEUE_NAME } = await import('../src/queue/taskQueue.js');
 type TaskSubmission = import('../src/services/taskSubmissionService.js').TaskSubmission;
 
 let redis: Redis | null = null;
@@ -147,7 +147,7 @@ test('a legacy submission left queued by an exhausted intake is settled from the
   const id = await queuedSubmission('api', 35);
   await addIntake(id, 'api', 35);
   await until(() => read(id), row => row.state === 'failed', 'the exhausted intake');
-  const evidence = queueSubmissionIntakeEvidence(() => getIssueQueue());
+  const evidence = queueSubmissionIntakeEvidence(() => getIssueQueue(), getIssueQueueRedis);
   // As before this fix: the queue entry is gone and the submission still reads queued, with no error.
   await until(async () => evidence.failures(await read(id)), value => value?.failures === 3, 'the recorded failures');
   await db('task_submissions').where({ id }).update({ state: 'queued', error: null });
@@ -166,7 +166,7 @@ test('an intake that ended for good on its first attempt, its finalizer interrup
   if (!requireRedis(t)) return;
   const id = await queuedSubmission('cli', 36);
   const jobId = submissionIntakeJobId(OWNER, 'cli', 36);
-  const evidence = queueSubmissionIntakeEvidence(() => getIssueQueue());
+  const evidence = queueSubmissionIntakeEvidence(() => getIssueQueue(), getIssueQueueRedis);
   // The worker's finalizer cannot settle the submission while its dispatch lock is held, as when it is interrupted.
   const release = await acquireDispatchLock(db, id);
   assert.ok(release);

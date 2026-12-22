@@ -1,3 +1,4 @@
+import { assertCompatibleQueueLayout } from '@propr/core';
 import { readDotWorkerConfig } from '@propr/core';
 import 'dotenv/config';
 import { enablePullRequestStatusMaintenance } from './jobs/pullRequestStatusSignal.js';
@@ -157,6 +158,7 @@ export interface DaemonStartOptions {
 }
 
 async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDaemon> {
+    await assertCompatibleQueueLayout(redisClient);
     // No config, queue, or event intake may start against a partially migrated schema.
     await runMigrations();
 
