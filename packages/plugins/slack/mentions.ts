@@ -6,6 +6,7 @@ import { SlackApiError, deliveryFailure, permalink, postMessage, userGroupMember
 import { slackEscape } from './format.js';
 import { deleteMention, mentionExpired, readMention, writeMention } from './mentionRecords.js';
 import { findThread, rememberThread } from './threads.js';
+import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
 
 /**
  * Slack app mode, inbound: the Events API request URL is the plugin's
@@ -120,8 +121,7 @@ export function quotedRequest(plain: string): string {
   const capped = plain.length > MENTION_LIMITS.textChars ? `${cappedText(plain, MENTION_LIMITS.textChars)}…` : plain;
   return capped
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, '$1@⁠')
-    .split('\n').map(line => (line ? `> ${line}` : '>')).join('\n');
+    .split('\n').map(line => (line ? `> ${neutralizeGitHubMentions(line)}` : '>')).join('\n');
 }
 
 export function issueBody(plain: string, link: string | null): string {

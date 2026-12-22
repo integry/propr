@@ -150,6 +150,16 @@ test('a mention from an allowed user in a mapped channel creates one issue with 
   assert.equal(k.posted().length, 1, 'no second reply');
 });
 
+test('italic Slack user mentions stay inert in the created GitHub issue body', async () => {
+  const k = await kit();
+  const input = webhookInput('mention');
+  const envelope = JSON.parse(input.body);
+  envelope.event.text = '<@' + EVENTS.botUserId + '> Ask _<@U0123|sample-user>_ or contact dev_ops_@example.test, _helpdesk_@example.test and _help.desk+alerts_@mail.example.test';
+  await k.onSlackEvent({ ...input, body: JSON.stringify(envelope) }, k.ctx);
+  const issue = k.issues()[0].args[1] as { body: string };
+  assert.ok(issue.body.includes('> Ask _@\u2060sample-user_ or contact dev_ops_@example.test, _helpdesk_@example.test and _help.desk+alerts_@mail.example.test'));
+});
+
 test('a mention inside a thread replies in that thread, and a member of the allowed user group may start tasks', async () => {
   const k = await kit();
   assert.equal((await k.onSlackEvent(webhookInput('mentionInThread'), k.ctx)).outcome, 'created');
