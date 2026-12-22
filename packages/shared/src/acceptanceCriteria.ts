@@ -11,7 +11,7 @@ import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { toString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
 import { trimHorizontal, trimTrailing } from './reviewMarkdownText.js';
-import { acceptancePrefixEnd, boundedAcceptanceMarkdown, isAcceptanceLabel } from './reviewMarkdownWindow.js';
+import { boundedAcceptanceMarkdown, indexAtOrBefore, isAcceptanceLabel, scanMarkdownLines, trailingAcceptanceStart } from './reviewMarkdownWindow.js';
 
 export interface AcceptanceCriterion {
     /** Stable id by position: AC1, AC2, ...; prefixed with the issue number (`#12-AC2`) when several issues contribute. */
@@ -49,6 +49,8 @@ export const MAX_ACCEPTANCE_EVIDENCE_LENGTH = 300;
  */
 const MAX_PARSED_LENGTH = 65_536;
 const MAX_PARSED_LINES = 2_000;
+/** The most bounded windows parsed while looking for the acceptance heading of one body. */
+const MAX_ACCEPTANCE_WINDOWS = 4;
 /** The most block quotes and list items one line may open, as in `- > - > …`. */
 const MAX_LINE_CONTAINERS = 8;
 /** Sticky: read each successive marker at the cursor, never search ahead. */
@@ -240,27 +242,45 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
 } {
     if (!body) return { criteria: [], incomplete: false };
     const issue = normalizeBareCarriageReturns(body.slice(0, MAX_PARSED_LENGTH));
-    const window = boundedAcceptanceMarkdown(issue.slice(acceptancePrefixEnd(issue)));
-    const cut = window.cut || body.length > issue.length;
-    const unparsed = { criteria: [], incomplete: cut };
-    if (!window.source) return unparsed;
-    const document = parse(window.source);
-    // With clipped input the last top-level block may be incomplete. A
-    // top-level criterion section is usable only if its end is also visible.
-    const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
-    const heading = findAcceptanceHeading(tree);
-    if (!heading) return unparsed;
-    const section = criteriaSection(heading.parent, heading.index);
-    if (cut && heading.parent === tree && !section.closed) return unparsed;
-    const items = section.nodes.flatMap(node => (node.type === 'list' ? node.children : []));
-    const criteria = items
+    const truncated = body.length > issue.length;
+    const { boundaries, candidates, lineStarts } = scanMarkdownLines(issue);
+    // Parse a bounded window from the safe block boundary before the first
+    // line that may hold the label. A window without the heading moves on to
+    // the next such line past its complete blocks, which hold none.
+    let candidate = 0;
+    for (let attempt = 0; candidate < candidates.length && attempt < MAX_ACCEPTANCE_WINDOWS; attempt++) {
+        const start = boundaries[indexAtOrBefore(boundaries, candidates[candidate])];
+        const window = boundedAcceptanceMarkdown(issue.slice(start));
+        const cut = window.cut || truncated;
+        const document = parse(window.source);
+        // With clipped input the last top-level block may be incomplete. A
+        // top-level criterion section is usable only if its end is also visible.
+        const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
+        const heading = findAcceptanceHeading(tree);
+        if (heading) {
+            const section = criteriaSection(heading.parent, heading.index);
+            if (cut && heading.parent === tree && !section.closed) return { criteria: [], incomplete: true };
+            return { criteria: sectionCriteria(document, section.nodes), incomplete: false };
+        }
+        if (!cut) return { criteria: [], incomplete: false };
+        // Capping deep containers changes line lengths, not line numbers, so measure by line.
+        const lastLine = tree.children.at(-1)?.position?.end.line ?? 0;
+        const covered = lineStarts[indexAtOrBefore(lineStarts, start) + lastLine] ?? issue.length;
+        while (candidate < candidates.length && candidates[candidate] < covered) candidate++;
+        if (candidate < candidates.length && boundaries[indexAtOrBefore(boundaries, candidates[candidate])] <= start) break;
+    }
+    return { criteria: [], incomplete: truncated || candidate < candidates.length };
+}
+
+function sectionCriteria(document: Document, nodes: readonly RootContent[]): AcceptanceCriterion[] {
+    return nodes
+        .flatMap(node => (node.type === 'list' ? node.children : []))
         .map(item => joinParts(itemParts(document, item)))
         // GitHub renders `- [ ]` alone as an empty checkbox; micromark reads it as the text `[ ]`.
         .filter(text => !EMPTY_TASK.test(text))
         .filter(Boolean)
         .slice(0, MAX_ACCEPTANCE_CRITERIA)
         .map((text, index) => ({ id: `AC${index + 1}`, text: bound(text, MAX_ACCEPTANCE_CRITERION_LENGTH) }));
-    return { criteria, incomplete: false };
 }
 
 /** For callers that only show evidence for known criteria, where absence is not a pass. */
@@ -366,17 +386,22 @@ export function inspectAcceptanceReport(
     const known = new Set(criteria.map(criterion => criterion.id));
     let incomplete = false;
     if (agentReport && known.size) {
-        const window = boundedAcceptanceMarkdown(agentReport);
-        // An omitted later statement could change the result. Never award
-        // compliance from a prefix of a report we could not fully process.
-        incomplete = window.cut;
-        if (!incomplete) {
+        // The report ends with its acceptance list, and a later statement
+        // overrides an earlier one, so parse the longest tail that fits the
+        // budget, from a safe block boundary.
+        const report = normalizeBareCarriageReturns(agentReport);
+        const start = trailingAcceptanceStart(report, scanMarkdownLines(report));
+        const window = start === null ? null : boundedAcceptanceMarkdown(report.slice(start));
+        if (start !== null && window && !window.cut) {
             const document = parse(window.source);
             for (const line of statementLines(document, document.tree)) {
                 const statement = parseStatementLine(line);
                 if (statement && known.has(statement.id)) statements.set(statement.id, statement);
             }
         }
+        // A criterion the tail does not mention may have a statement in the
+        // omitted opening. Never treat that as resolved either way.
+        incomplete = start === null || !window || window.cut || (start > 0 && statements.size < known.size);
     }
     const results = criteria.map((criterion): AcceptanceCriterionResult => {
         const statement = statements.get(criterion.id);

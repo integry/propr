@@ -1,85 +1,99 @@
-import { trimTrailing } from './reviewMarkdownText.js';
-
-/** Only ordinary, context-free prose is safe to omit before locating a Markdown section. */
-const PLAIN_LINE = /^[\p{L}\p{N}]/u;
-const INLINE_SYNTAX = /[&<>*_~`[\]\\|\r]/;
-const ORDERED_ITEM = /^\d{1,9}[.)](?:[ \t]|$)/;
-const ATX = /^ {0,3}#{1,6}[ \t]+/;
-const SETEXT = /^ {0,3}(?:=+|-+)[ \t]*$/;
+/** A line opening a fenced code block; its info string decides whether backticks qualify. */
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const BLANK_LINE = /^[ \t]*$/;
-
-function isPlain(text: string): boolean {
-    return PLAIN_LINE.test(text) && !INLINE_SYNTAX.test(text) && !ORDERED_ITEM.test(text);
-}
+/** HTML blocks that, unlike other blocks, continue across blank lines until their terminator (CommonMark types 1–5). */
+const HTML_BLOCKS: ReadonlyArray<[RegExp, RegExp]> = [
+    [/^ {0,3}<(?:script|pre|style|textarea)(?=[\s>]|$)/i, /<\/(?:script|pre|style|textarea)>/i],
+    [/^ {0,3}<!--/, /-->/],
+    [/^ {0,3}<\?/, /\?>/],
+    [/^ {0,3}<![A-Za-z]/, />/],
+    [/^ {0,3}<!\[CDATA\[/, /\]\]>/],
+];
 
 export function isAcceptanceLabel(text: string): boolean {
     return text.replace(/:\s*$/, '').trim().replace(/\s+/g, ' ').toLowerCase() === 'acceptance criteria';
 }
 
-function lineAt(source: string, start: number): { text: string; next: number } {
-    const newline = source.indexOf('\n', start);
-    const end = newline < 0 ? source.length : newline;
-    const textEnd = newline >= 0 && source[end - 1] === '\r' ? end - 1 : end;
-    return { text: source.slice(start, textEnd), next: newline < 0 ? end : end + 1 };
+/**
+ * Whether a line may hold, or begin, an "Acceptance criteria" heading: its
+ * words, ignoring heading, list, quote and emphasis markers, start with
+ * "acceptance" (a setext heading's text may continue on the next line). Only
+ * a hint where to parse: the Markdown parser decides what the line is.
+ */
+function mayHoldAcceptanceLabel(text: string): boolean {
+    if (!/acceptance/i.test(text)) return false;
+    return text.replace(/[^\p{L}]+/gu, ' ').trim().toLowerCase().startsWith('acceptance');
 }
 
-/**
- * Skip complete top-level text blocks and closed fences, but never guess
- * about a container, HTML block, definition, or formatting we cannot prove.
- * The Markdown parser still owns the meaning of that retained context. In
- * particular, an indented heading must not become top level by slicing.
- */
-export function acceptancePrefixEnd(source: string): number {
-    let start = 0;
-    while (start < source.length) {
-        const first = lineAt(source, start);
-        if (BLANK_LINE.test(first.text)) {
-            start = first.next;
-            continue;
-        }
-        const fence = FENCE.exec(first.text);
-        if (fence && !first.text.includes('\r') && (fence[1][0] === '~' || !first.text.slice(fence[0].length).includes('`'))) {
-            const marker = fence[1][0];
-            let lineStart = first.next;
-            let closed = false;
-            while (lineStart < source.length) {
-                const line = lineAt(source, lineStart);
-                const markerLine = FENCE.exec(line.text);
-                if (markerLine && markerLine[1][0] === marker && markerLine[1].length >= fence[1].length
-                    && BLANK_LINE.test(line.text.slice(markerLine[0].length))) {
-                    start = line.next;
-                    closed = true;
-                    break;
+export interface MarkdownLineScan {
+    /**
+     * Ascending offsets of lines that start a top-level block no earlier text
+     * can change: an unindented line after a blank line, outside top-level
+     * fences and multi-paragraph HTML blocks. After a blank line, only
+     * indentation continues a list item, footnote or indented code, and no
+     * paragraph or quote continues lazily, so such a line opens a new
+     * top-level block (possibly a new list item or quote, read the same on
+     * its own). Always starts with 0, the conservative fallback.
+     */
+    boundaries: number[];
+    /** Ascending offsets of lines that may hold an acceptance heading label. */
+    candidates: number[];
+    /** Ascending offsets of every line start, for line budgets. */
+    lineStarts: number[];
+}
+
+/** One linear pass over `source`, whose bare CRs are already line breaks. */
+export function scanMarkdownLines(source: string): MarkdownLineScan {
+    const boundaries = [0];
+    const candidates: number[] = [];
+    const lineStarts: number[] = [];
+    let fence: { marker: string; length: number } | null = null;
+    let htmlEnd: RegExp | null = null;
+    let previousBlank = true;
+    for (let start = 0; start < source.length;) {
+        const newline = source.indexOf('\n', start);
+        const end = newline < 0 ? source.length : newline;
+        const text = source.slice(start, source[end - 1] === '\r' ? end - 1 : end);
+        lineStarts.push(start);
+        if (mayHoldAcceptanceLabel(text)) candidates.push(start);
+        const blank = BLANK_LINE.test(text);
+        if (fence) {
+            const closing = FENCE.exec(text);
+            if (closing && closing[1][0] === fence.marker && closing[1].length >= fence.length
+                && BLANK_LINE.test(text.slice(closing[0].length))) fence = null;
+        } else if (htmlEnd) {
+            if (htmlEnd.test(text)) htmlEnd = null;
+        } else if (!blank) {
+            if (previousBlank && start > 0 && !/^[ \t]/.test(text)) boundaries.push(start);
+            const opening = FENCE.exec(text);
+            if (opening && (opening[1][0] === '~' || !text.slice(opening[0].length).includes('`'))) {
+                fence = { marker: opening[1][0], length: opening[1].length };
+            } else {
+                for (const [open, close] of HTML_BLOCKS) {
+                    const match = open.exec(text);
+                    if (match) {
+                        if (!close.test(text.slice(match[0].length))) htmlEnd = close;
+                        break;
+                    }
                 }
-                lineStart = line.next;
             }
-            if (!closed) return start;
-            continue;
         }
-        const atx = ATX.exec(first.text);
-        if (atx) {
-            const content = trimTrailing(first.text.slice(atx[0].length), ' \t');
-            const beforeHashes = trimTrailing(content, '#');
-            const title = /[ \t]$/.test(beforeHashes) ? beforeHashes : content;
-            if (!isPlain(title) || isAcceptanceLabel(title)) return start;
-        }
-        if (!atx && !isPlain(first.text)) return start;
-        let current = first.next;
-        let paragraph = atx ? '' : first.text;
-        while (current < source.length) {
-            const line = lineAt(source, current);
-            if (BLANK_LINE.test(line.text)) break;
-            if (ATX.test(line.text) || FENCE.test(line.text)) break;
-            // Keep a possible Setext heading and its entire paragraph together.
-            if (SETEXT.test(line.text) && paragraph) return start;
-            if (!isPlain(line.text)) return start;
-            paragraph = line.text;
-            current = line.next;
-        }
-        start = current;
+        previousBlank = blank;
+        start = newline < 0 ? source.length : newline + 1;
     }
-    return start;
+    return { boundaries, candidates, lineStarts };
+}
+
+/** The index of the last of the ascending `offsets` at or before `offset`, or 0. */
+export function indexAtOrBefore(offsets: readonly number[], offset: number): number {
+    let low = 0;
+    let high = offsets.length - 1;
+    while (low < high) {
+        const middle = (low + high + 1) >> 1;
+        if (offsets[middle] <= offset) low = middle;
+        else high = middle - 1;
+    }
+    return low;
 }
 
 export const MAX_ACCEPTANCE_MARKDOWN_CHARS = 16_384;
@@ -100,4 +114,35 @@ export function boundedAcceptanceMarkdown(markdown: string): { source: string; c
         start = next;
     }
     return { source: markdown, cut: false };
+}
+
+/**
+ * The earliest safe boundary from which the rest of `source` fits the parse
+ * budget, so the window ends where the text does (an agent's report closes
+ * with its acceptance list); null when no boundary leaves a tail that fits.
+ */
+export function trailingAcceptanceStart(source: string, scan: MarkdownLineScan): number | null {
+    const { lineStarts, boundaries } = scan;
+    let earliest = Math.max(0, source.length - MAX_ACCEPTANCE_MARKDOWN_CHARS);
+    if (lineStarts.length > MAX_ACCEPTANCE_MARKDOWN_LINES) {
+        earliest = Math.max(earliest, lineStarts[lineStarts.length - MAX_ACCEPTANCE_MARKDOWN_LINES]);
+    }
+    // Only lines ending inside the tail matter; a longer one moves the start past it.
+    for (let index = lineStarts.length - 1; index >= 0; index--) {
+        const next = lineStarts[index + 1] ?? source.length;
+        if (next <= earliest) break;
+        const end = source[next - 1] === '\n' ? (source[next - 2] === '\r' ? next - 2 : next - 1) : next;
+        if (end - lineStarts[index] > MAX_ACCEPTANCE_MARKDOWN_LINE_CHARS) {
+            earliest = Math.max(earliest, next);
+            break;
+        }
+    }
+    let low = 0;
+    let high = boundaries.length;
+    while (low < high) {
+        const middle = (low + high) >> 1;
+        if (boundaries[middle] < earliest) low = middle + 1;
+        else high = middle;
+    }
+    return low < boundaries.length ? boundaries[low] : null;
 }
