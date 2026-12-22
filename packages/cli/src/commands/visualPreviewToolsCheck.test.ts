@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CHROMIUM_PROBE_LIBRARIES, VISUAL_PREVIEW_PROBE_SCRIPT, visualPreviewProbeArgs, visualPreviewToolsResult } from "./visualPreviewToolsCheck.js";
 
 const IMAGE = "propr/agent:0.9.5";
+
+function installProbeUtilities(bin: string) {
+  // Allow the shell's ordinary helpers, but never discover host ffmpeg or ldconfig.
+  for (const tool of ["awk", "grep", "mktemp", "rm"]) {
+    const executable = execFileSync("/bin/sh", ["-c", 'command -p -v "$1"', "sh", tool], { encoding: "utf8" }).trim();
+    symlinkSync(executable, join(bin, tool));
+  }
+}
+
+function runProbe(bin: string) {
+  const result = spawnSync("/bin/sh", ["-c", VISUAL_PREVIEW_PROBE_SCRIPT], { env: { PATH: bin }, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  return result.stdout;
+}
 
 test("an agent image with Chromium's libraries and ffmpeg passes", () => {
   const result = visualPreviewToolsResult(IMAGE, { status: 0, stdout: "missing-libraries:\nffmpeg=available\n", stderr: "" });
@@ -47,6 +62,7 @@ test("the probe runs the image offline without pulling it", () => {
 test("the probe script reports missing libraries and ffmpeg from the image's own tools", () => {
   const bin = mkdtempSync(join(tmpdir(), "propr-preview-probe-"));
   try {
+    installProbeUtilities(bin);
     const present = CHROMIUM_PROBE_LIBRARIES.filter((lib) => lib !== "libgbm.so.1");
     writeFileSync(join(bin, "ldconfig"), `#!/bin/sh\necho "${present.length} libs found in cache"\n${present.map((lib) => `printf '\\t%s (libc6,x86-64) => /lib/%s\\n' ${lib} ${lib}`).join("\n")}\n`);
     chmodSync(join(bin, "ldconfig"), 0o755);
@@ -55,11 +71,10 @@ test("the probe script reports missing libraries and ffmpeg from the image's own
         writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\nfor last; do :; done\nprintf x > \"$last\"\n");
         chmodSync(join(bin, "ffmpeg"), 0o755);
       } else rmSync(join(bin, "ffmpeg"), { force: true });
-      return spawnSync("/bin/sh", ["-c", VISUAL_PREVIEW_PROBE_SCRIPT], { env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" });
+      return runProbe(bin);
     };
-    const withFfmpeg = run(true);
-    assert.equal(withFfmpeg.stdout, "missing-libraries: libgbm.so.1\nffmpeg=available\n", withFfmpeg.stderr);
-    assert.equal(run(false).stdout, "missing-libraries: libgbm.so.1\nffmpeg=missing\n");
+    assert.equal(run(true), "missing-libraries: libgbm.so.1\nffmpeg=available\n");
+    assert.equal(run(false), "missing-libraries: libgbm.so.1\nffmpeg=missing\n");
   } finally {
     rmSync(bin, { recursive: true, force: true });
   }
@@ -71,14 +86,15 @@ test("the probe checks every Chromium library, not a sample: a missing libXcompo
   }
   const bin = mkdtempSync(join(tmpdir(), "propr-preview-probe-"));
   try {
+    installProbeUtilities(bin);
     const present = CHROMIUM_PROBE_LIBRARIES.filter((lib) => lib !== "libXcomposite.so.1");
     writeFileSync(join(bin, "ldconfig"), `#!/bin/sh\necho "${present.length} libs found in cache"\n${present.map((lib) => `printf '\\t%s (libc6,x86-64) => /lib/%s\\n' ${lib} ${lib}`).join("\n")}\n`);
     chmodSync(join(bin, "ldconfig"), 0o755);
     writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\nfor last; do :; done\nprintf x > \"$last\"\n");
     chmodSync(join(bin, "ffmpeg"), 0o755);
-    const run = spawnSync("/bin/sh", ["-c", VISUAL_PREVIEW_PROBE_SCRIPT], { env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" });
-    assert.equal(run.stdout, "missing-libraries: libXcomposite.so.1\nffmpeg=available\n", run.stderr);
-    const result = visualPreviewToolsResult(IMAGE, { status: 0, stdout: run.stdout, stderr: "" });
+    const stdout = runProbe(bin);
+    assert.equal(stdout, "missing-libraries: libXcomposite.so.1\nffmpeg=available\n");
+    const result = visualPreviewToolsResult(IMAGE, { status: 0, stdout, stderr: "" });
     assert.equal(result.status, "warn");
     assert.match(result.detail, /missing libXcomposite\.so\.1/);
   } finally {
