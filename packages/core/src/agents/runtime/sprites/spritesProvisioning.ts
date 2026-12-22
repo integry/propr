@@ -136,8 +136,11 @@ export class SpritePool {
         } catch (error) {
             if (this.inventory || !spriteGone(error)) {
                 await this.inventory?.finish(sprite.name, 'abandon');
-                logger.error({ sprite: sprite.name, err: error }, 'Could not delete Sprite');
-                throw error;
+                logger.error({ sprite: sprite.name }, 'Could not delete Sprite');
+                // The shared inventory sanitizes the SDK at the provider boundary.
+                // Keep its actionable local errors (e.g. lost lease) intact.
+                if (this.inventory) throw error;
+                throw new Error('Could not confirm Sprite deletion');
             }
         }
         await this.inventory?.finish(sprite.name, 'gone');
@@ -383,8 +386,10 @@ export class SpritePool {
         void release.then(() => this.releases.delete(release));
     }
 
-    private async replace(slot: Slot, step: string, error: unknown): Promise<void> {
-        logger.warn({ sprite: slot.sprite.name, run: slot.restricted?.run, step, error: error instanceof Error ? error.message : String(error) },
+    private async replace(slot: Slot, step: string, diagnostic = `Could not ${step}`): Promise<void> {
+        // Only local, controlled diagnostics. SDK errors may include a body
+        // containing the opaque provider credential.
+        logger.warn({ sprite: slot.sprite.name, run: slot.restricted?.run, step, error: diagnostic },
             'Sprite release failed, discarding Sprite');
         await this.discard(slot.sprite);
         if (!this.closed) await this.replaceInBackground(slot.packages);
@@ -399,10 +404,10 @@ export class SpritePool {
                 if (!sameSpriteNetworkPolicy(policy, restricted.policy, slot.version)) {
                     const message = `Network policy mismatch at release for run ${restricted.run} on Sprite ${sprite.name}`;
                     restricted.recordDiagnostic(message);
-                    throw new Error(message);
+                    return this.replace(slot, 'check applied network policy', message);
                 }
-            } catch (error) {
-                return this.replace(slot, 'check applied network policy', error);
+            } catch {
+                return this.replace(slot, 'check applied network policy');
             }
         }
         try {
@@ -438,11 +443,11 @@ export class SpritePool {
                 step = 'verify cleared network policy';
                 const policy = await startupStep(signal, () => sprite.getNetworkPolicy());
                 if (!sameSpriteNetworkPolicy(policy, OPEN_SPRITE_NETWORK_POLICY, version)) {
-                    throw new Error('Sprite did not verify the cleared network policy');
+                    return this.replace(slot, step, 'Sprite did not verify the cleared network policy');
                 }
             }
-        } catch (error) {
-            return this.replace(slot, step, error);
+        } catch {
+            return this.replace(slot, step);
         }
         await this.recycleClean({ sprite, version, lease: slot.lease, checkpoint, packagesDigest: slot.packagesDigest,
             packageServersDigest: slot.packageServersDigest, ...(slot.packages && { packages: slot.packages }), provisioningMs: 0, restoreMs });

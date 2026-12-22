@@ -29,6 +29,7 @@ export interface SpritesProvider {
 export interface InstanceSpritesDeps {
   redis: { get(key: string): Promise<string | null> };
   env?: NodeJS.ProcessEnv;
+  credentials?: () => Promise<import('@propr/core').SpriteCredentialStore>;
   /** Builds the Sprites client for a token; defaults to the @fly/sprites SDK. */
   createProvider?: (token: string) => Promise<SpritesProvider> | SpritesProvider;
 }
@@ -64,9 +65,14 @@ export function createInstanceSprites(deps: InstanceSpritesDeps) {
   const env = () => deps.env ?? process.env;
   const provider = (token: string) => (deps.createProvider ?? defaultProvider)(token);
 
-  /** The instance's Sprites, or undefined when no Sprites token is configured. */
-  async function list(): Promise<{ prefix: string | undefined; sprites: InstanceSprite[] } | undefined> {
+  const current = async (): Promise<{ token?: string; source: 'settings' | 'environment' | 'none'; fallbackChanged?: 'changed' | 'removed' }> => {
+    if (deps.credentials) return (await deps.credentials()).current();
     const token = spritesToken(env());
+    return { token, source: token ? 'environment' : 'none' };
+  };
+
+  /** The instance's Sprites, or undefined when no Sprites token is configured. */
+  async function list(token: string | undefined): Promise<{ prefix: string | undefined; sprites: InstanceSprite[] } | undefined> {
     if (!token) return undefined;
     const prefix = await instanceSpritesPrefix(deps);
     if (!prefix) return { prefix, sprites: [] };
@@ -83,8 +89,7 @@ export function createInstanceSprites(deps: InstanceSpritesDeps) {
   }
 
   /** Deletes every named Sprite; a 404 counts as removed. */
-  async function remove(names: string[]): Promise<{ deleted: string[]; failed: string[] }> {
-    const token = spritesToken(env());
+  async function remove(names: string[], token: string | undefined): Promise<{ deleted: string[]; failed: string[] }> {
     if (!token) return { deleted: [], failed: names };
     const client = await provider(token);
     const results = await Promise.allSettled(names.map(name => client.deleteSprite(name)));
@@ -97,5 +102,5 @@ export function createInstanceSprites(deps: InstanceSpritesDeps) {
     return { deleted, failed };
   }
 
-  return { list, remove };
+  return { list, remove, current };
 }
