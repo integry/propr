@@ -104,6 +104,17 @@ test('the URL verification challenge is answered at once; other requests go to t
   assert.equal(k.requests.length + k.calls.length, 0);
 });
 
+test('an app mention with an all-emoji title creates an issue without a split surrogate', async () => {
+  const k = await kit();
+  const input = webhookInput('mention');
+  const body = JSON.parse(input.body);
+  body.event.text = `<@${EVENTS.botUserId}> ${'🙂'.repeat(60)}`;
+  await k.onSlackEvent({ ...input, body: JSON.stringify(body) }, k.ctx);
+  const [, issue] = k.issues()[0].args as [string, { title: string; body: string }];
+  assert.equal(issue.title, '🙂'.repeat(49) + '…');
+  assert.ok(issue.body.includes('> ' + '🙂'.repeat(60)));
+});
+
 test('a mention from an allowed user in a mapped channel creates one issue with the trigger label and replies in the thread; retries create no second issue', async () => {
   const k = await kit();
   const first = await k.onSlackEvent(webhookInput('mention'), k.ctx);

@@ -1,4 +1,4 @@
-import type { PluginJsonValue } from '@propr/shared';
+import { cappedText, type PluginJsonValue } from '@propr/shared';
 import type { ChatService } from '../_shared/chatDelivery.js';
 import type { Notification, NotificationTone } from '../_shared/notifications.js';
 
@@ -19,7 +19,7 @@ const LIMITS = { title: 256, fields: 25 } as const;
 export function discordMessage(notification: Notification): PluginJsonValue {
   const [first] = notification.links;
   const embed: Record<string, PluginJsonValue> = {
-    title: notification.title.slice(0, LIMITS.title),
+    title: cappedText(notification.title, LIMITS.title),
     color: TONE_COLORS[notification.tone],
     fields: notification.facts.slice(0, LIMITS.fields).map(f => ({ name: f.label, value: discordEscape(f.value), inline: true })),
   };

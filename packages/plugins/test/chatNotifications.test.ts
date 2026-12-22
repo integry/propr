@@ -309,6 +309,25 @@ for (const id of IDS) {
     await assert.rejects(down.notify(eventInput(CHAT_FIXTURE_EVENTS['task.failed']), down.ctx), deliveryError(error => assert.equal(error.permanent, false)));
   });
 
+  test(`${id}: runner provisioning notifications omit a code point that crosses the error cap`, async () => {
+    const k = await kit(id, ALL);
+    const failed = CHAT_FIXTURE_EVENTS['runner.provision_failed'];
+    // One emoji crosses Discord's embed boundary, and another crosses the shared summary boundary.
+    const first = '🙂'.repeat(77);
+    const error = `<x${first}y${'🙂'.repeat(22)}> not copied`;
+    await k.notify(eventInput({ ...failed, payload: { ...failed.payload, error } }), k.ctx);
+    assert.equal(k.requests.length, 1);
+    const body = k.requests[0].init.body!;
+    if (id === 'discord') {
+      const { embeds, allowed_mentions } = JSON.parse(body);
+      const intro = 'Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): ';
+      assert.equal(embeds[0].title, `${intro}x${'🙂'.repeat(76)}`);
+      assert.deepEqual(allowed_mentions, { parse: [] });
+    } else {
+      assert.ok(body.includes(`: x${first}y${'🙂'.repeat(21)}…`), 'sanitized and capped provider error');
+    }
+  });
+
   test(`${id}: no message contains code, logs, prompt text, tool output or credentials`, async () => {
     const SENTINEL = 'SENTINEL-c0de-l0g-pr0mpt';
     const prose = `Traceback (most recent call last): ${SENTINEL} diff --git a/x b/x`;
@@ -368,6 +387,14 @@ test('runner messages are short and name the runner, its users, its load and the
   assert.equal(runnerErrorSummary(42), null);
   const clipped = runnerErrorSummary(`${'x'.repeat(10)}${' y'.repeat(200)}`)!;
   assert.ok(clipped.length <= 200 && clipped.endsWith('…'), clipped);
+  const stem = 'x '.repeat(98) + 'x';
+  assert.equal(runnerErrorSummary(stem + '🙂zz'), stem + '🙂…', 'a pair fitting the cap survives');
+  assert.equal(runnerErrorSummary(stem + ' yzz'), stem + ' y…', 'ASCII keeps the same budget');
+  assert.equal(runnerErrorSummary(stem + '  zzz'), stem + ' z…', 'whitespace is collapsed before clipping');
+  const trailingSpace = 'x '.repeat(98) + 'yz';
+  assert.equal(runnerErrorSummary(trailingSpace + ' xyz'), trailingSpace + '…', 'the cap does not retain trailing whitespace');
+  const atCap = stem + '🙂z';
+  assert.equal(runnerErrorSummary(atCap), atCap, 'no ellipsis for text within the untruncated budget');
 });
 
 test('the shared formatting compares a review with the threshold setting, else the review goal, else 8', () => {
