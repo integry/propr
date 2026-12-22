@@ -12,6 +12,10 @@ const reasons = {
 };
 
 export type AgentIntakeBlocker = keyof typeof reasons;
+/** Capture runs with no coding model can proceed through these capability-only states. */
+export function isCodingAgentCapabilityBlocker(blocker: AgentIntakeBlocker | null | undefined): boolean {
+    return blocker === 'agent_credentials_missing' || blocker === 'default_model_missing';
+}
 export type AgentIntakeReadiness = AgentIntakeBlocker | 'ready';
 export type AgentIntakeTarget = { repository: string; number: number; kind: 'issue' | 'pr' };
 export type DeferredIssueLabel = {

@@ -1,5 +1,5 @@
 import type { Redis } from 'ioredis';
-import { checkCommentIgnore, checkCommentTrigger, filterCommentByAuthor, logger } from '@propr/core';
+import { checkCommentIgnore, checkCommentTrigger, filterCommentByAuthor, isCodingAgentCapabilityBlocker, logger, skipAgentIntake, type AgentIntakeBlocker } from '@propr/core';
 import { createFollowupGateEvaluator, getSystemBotUsernames, isSystemFollowupComment, refuseGatedComment, rememberRefusedComment, type FollowupGateEvaluator } from '@propr/core';
 
 /** The follow-up assignment gate as polling intake applies it, with the refused comments it remembers. */
@@ -89,5 +89,30 @@ export function createPollingGate(prNumber: number, commentContext: GateContext,
             );
         }
         return false;
+    };
+}
+
+interface IntakePauseConfig {
+    readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
+    redisClient: Redis;
+}
+
+export async function recordPausedIntake(config: IntakePauseConfig, repository: string, number: number): Promise<AgentIntakeBlocker | null> {
+    const blocker = await config.readIntakeBlocker?.();
+    if (!blocker) return null;
+    await skipAgentIntake(config.redisClient, { repository, number, kind: 'pr' }, blocker);
+    return blocker;
+}
+
+/** Credential/model pauses defer prose without starving later standalone captures in the same scan. */
+export function createProsePauseCheck(config: IntakePauseConfig, repository: string, number: number) {
+    let defer = false;
+    return async () => {
+        if (defer) return 'prose' as const;
+        const blocker = await recordPausedIntake(config, repository, number);
+        if (!blocker) return null;
+        if (!isCodingAgentCapabilityBlocker(blocker)) return 'stop' as const;
+        defer = true;
+        return 'prose' as const;
     };
 }
