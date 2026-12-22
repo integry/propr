@@ -1,4 +1,4 @@
-import { supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
+import { queueRedisConnection, supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
 import { automaticCiOriginals } from './prCommentAutomaticCiOriginals.js';
 import { DelayedError, type Job } from 'bullmq';
 import type {
@@ -115,8 +115,8 @@ export async function finishAutomaticCiQueueAttempt(
     const excluded = fallback ? undefined : exclusionsForHandoff(job.data, result);
     if (!spool) {
         const { AutomaticCiCooldownSpool, getIssueQueue } = await import('@propr/core');
-        const redis = await (await getIssueQueue()).client;
-        if (!supportsCooldownSpool(redis)) throw new Error('Automatic CI primary disposition requires the queue Redis connection');
+        const redis = await queueRedisConnection(await getIssueQueue());
+        if (!redis || !supportsCooldownSpool(redis)) throw new Error('Automatic CI primary disposition requires the queue Redis connection');
         spool = new AutomaticCiCooldownSpool(redis);
     }
     const disposition = excluded ? 'handoff' : result.status === 'cancelled' ? 'withdraw' : 'retire';

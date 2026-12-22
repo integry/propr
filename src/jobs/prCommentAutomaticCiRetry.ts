@@ -1,4 +1,4 @@
-import { supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
+import { queueRedisConnection, supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
 import { createHash } from 'node:crypto';
 import type { Job } from 'bullmq';
 import type { Redis } from 'ioredis';
@@ -56,8 +56,8 @@ function registration(scope: AutomaticCiSpoolScope, marker: PinnedMarker, publis
             const queue = await core.getIssueQueue();
             const observed = await core.readAutomaticCiCooldownSchedule(queue, scope, marker);
             if (!observed) return false;
-            const redis = await queue.client;
-            if (!supportsCooldownSpool(redis)) return false;
+            const redis = await queueRedisConnection(queue);
+            if (!redis || !supportsCooldownSpool(redis)) return false;
             return await publish(redis, new core.AutomaticCiCooldownSpool(redis), scope, observed.schedule, observed.proof, marker.expectedHeadSha);
         } catch { return false; }
     };

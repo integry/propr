@@ -7,8 +7,10 @@ type WakeJob = { id?: string; name: string; data: unknown };
 export type AutomaticCiWakeQueue = {
     getJob(id: string): Promise<WakeJob | undefined>;
     keys?: { delayed?: string };
-    client?: Promise<{ zscore(key: string, member: string): Promise<string | null> }>;
+    client?: Promise<DelayedScoreReader>;
+    getBackend?: () => { client: Promise<DelayedScoreReader> };
 };
+type DelayedScoreReader = { zscore(key: string, member: string): Promise<string | null> };
 export type AutomaticCiWakeProof = { delayedKey: string; primaryScore: string; fallbackScore: string };
 type WakeIds = Pick<AutomaticCiSpoolSchedule, 'primaryJobId' | 'fallbackJobId'>;
 type Route = Pick<CommentJobData, 'repoOwner' | 'repoName' | 'pullRequestNumber' | 'branchName' | 'llm' | 'reasoningLevel'>;
@@ -74,8 +76,10 @@ async function delayedJob(queue: AutomaticCiWakeQueue, check: WakeCheck, now: nu
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedHeadSha)) return;
     const id = role === 'primary' ? ids.primaryJobId : ids.fallbackJobId;
     const delayedKey = queue.keys?.delayed;
-    if (!id || !delayedKey || !queue.client) return;
-    const [job, score] = await Promise.all([queue.getJob(id), (await queue.client).zscore(delayedKey, id)]);
+    // BullMQ 6 exposes the Redis connection through its backend; BullMQ 5 on the queue itself.
+    const client = queue.getBackend ? queue.getBackend().client : queue.client;
+    if (!id || !delayedKey || !client) return;
+    const [job, score] = await Promise.all([queue.getJob(id), (await client).zscore(delayedKey, id)]);
     const bounds = boundedAutomaticCiWake(score, now);
     if (!matchingJob(job, id, check) || !score || !bounds) return;
     return { delayedKey, score, ...bounds };
