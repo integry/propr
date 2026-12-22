@@ -28,6 +28,7 @@ export const BUILT_IN_COMMANDS = [
   { name: 'use', description: 'Run one follow-up with another model', where: ['pull_request'] },
   { name: 'ultrafix', description: 'Review and fix in cycles until the review passes', where: ['pull_request'] },
   { name: 'scope', description: 'Record a scope decision that later reviews and fixes must respect, without starting a run', where: ['pull_request'] },
+  { name: 'preview', description: 'Capture a visual preview of the pull request without modifying its branch', where: ['pull_request'] },
 ] as const satisfies readonly BuiltInCommand[];
 export type BuiltInCommandName = typeof BUILT_IN_COMMANDS[number]['name'];
 export const BUILT_IN_COMMAND_NAMES: readonly BuiltInCommandName[] = BUILT_IN_COMMANDS.map(command => command.name);

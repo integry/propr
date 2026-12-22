@@ -621,7 +621,7 @@ describe('buildCommandMeta', () => {
 
 describe('built-in command list shared with plugin commands', () => {
     test('the parser recognizes exactly the shared built-in commands, unchanged', () => {
-        assert.deepStrictEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'validate', 'merge', 'switch', 'use', 'ultrafix', 'scope']);
+        assert.deepStrictEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'validate', 'merge', 'switch', 'use', 'ultrafix', 'scope', 'preview']);
         for (const name of BUILT_IN_COMMAND_NAMES) {
             assert.deepStrictEqual(parseSlashCommand(`/${name} a b\nmore`), { command: name, args: ['a', 'b'], instructions: 'more' });
         }
