@@ -97,10 +97,13 @@ export const UNFILTERED_DELIVERY_INTEREST: DeliveryInterest = Object.freeze({
     events: Object.fromEntries(SUPPORTED_WEBHOOK_EVENTS.map(event => [event, {}])),
 }) as DeliveryInterest;
 
-export function buildRoutingHello(protocolVersion: number, interest: DeliveryInterest | null): Record<string, unknown> {
+export const ISSUE_LABEL_DEFERRAL_CAPABILITY = 'issue_label_deferral.v1';
+
+export function buildRoutingHello(protocolVersion: number, interest: DeliveryInterest | null, issueLabelDeferral = false): Record<string, unknown> {
+    const extra = issueLabelDeferral ? [ISSUE_LABEL_DEFERRAL_CAPABILITY] : [];
     return interest
-        ? { type: 'hello', protocolVersion, capabilities: [ACCOUNT_STATUS_CAPABILITY, DELIVERY_INTEREST_CAPABILITY], interest }
-        : { type: 'hello', protocolVersion, capabilities: [ACCOUNT_STATUS_CAPABILITY] };
+        ? { type: 'hello', protocolVersion, capabilities: [ACCOUNT_STATUS_CAPABILITY, DELIVERY_INTEREST_CAPABILITY, ...extra], interest }
+        : { type: 'hello', protocolVersion, capabilities: [ACCOUNT_STATUS_CAPABILITY, ...extra] };
 }
 
 export function buildInterestFrame(interest: DeliveryInterest): Record<string, unknown> {
@@ -109,7 +112,7 @@ export function buildInterestFrame(interest: DeliveryInterest): Record<string, u
 
 function largestFrameBytes(interest: DeliveryInterest, protocolVersion: number): number {
     return Math.max(
-        Buffer.byteLength(JSON.stringify(buildRoutingHello(protocolVersion, interest)), 'utf8'),
+        Buffer.byteLength(JSON.stringify(buildRoutingHello(protocolVersion, interest, true)), 'utf8'),
         Buffer.byteLength(JSON.stringify(buildInterestFrame(interest)), 'utf8'),
     );
 }
@@ -132,6 +135,7 @@ export function buildDeliveryInterest(inputs: DeliveryInterestInputs, protocolVe
 }
 
 interface DeliveryInterestAnnouncerOptions {
+    issueLabelDeferral?: () => boolean;
     provider: DeliveryInterestProvider | null;
     protocolVersion: number;
     debounceMs?: number;
@@ -146,6 +150,7 @@ interface DeliveryInterestAnnouncerOptions {
  */
 export class DeliveryInterestAnnouncer {
     private readonly provider: DeliveryInterestProvider | null;
+    private readonly issueLabelDeferral: () => boolean;
     private readonly protocolVersion: number;
     private readonly debounceMs: number;
     private readonly now: () => number;
@@ -159,6 +164,7 @@ export class DeliveryInterestAnnouncer {
 
     constructor(options: DeliveryInterestAnnouncerOptions) {
         this.provider = options.provider;
+        this.issueLabelDeferral = options.issueLabelDeferral ?? (() => false);
         this.protocolVersion = options.protocolVersion;
         this.debounceMs = options.debounceMs ?? DEFAULT_INTEREST_DEBOUNCE_MS;
         this.now = options.now;
@@ -168,10 +174,10 @@ export class DeliveryInterestAnnouncer {
     /** The hello for a newly opened socket, declaring the current interest. */
     open(socket: MinimalWebSocket): Record<string, unknown> {
         this.clear();
-        if (!this.provider) return buildRoutingHello(this.protocolVersion, null);
+        if (!this.provider) return buildRoutingHello(this.protocolVersion, null, this.issueLabelDeferral());
         this.socket = socket;
         this.record(this.current());
-        return buildRoutingHello(this.protocolVersion, this.declared);
+        return buildRoutingHello(this.protocolVersion, this.declared, this.issueLabelDeferral());
     }
 
     /**
@@ -181,7 +187,7 @@ export class DeliveryInterestAnnouncer {
      */
     probeHello(): Record<string, unknown> {
         if (this.socket && this.declared) this.declaredAt = this.now();
-        return buildRoutingHello(this.protocolVersion, this.socket ? this.declared : null);
+        return buildRoutingHello(this.protocolVersion, this.socket ? this.declared : null, this.issueLabelDeferral());
     }
 
     /** Re-derive the declaration and send it if it changed (debounced). */

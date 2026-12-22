@@ -331,6 +331,8 @@ no `propr-runner-*` container), confirm it:
 propr runner release <id>      # asks first; --yes skips the question
 ```
 
+Before release, `propr runner list` and **Settings → Runners** show remaining slots as **held**, not confirmed live runs. The revocation time comes from the enrolled machine; the oldest slot age starts at admission to the runner definition, not at revocation or the last heartbeat. Older records without a reliable timestamp show an unknown age.
+
 Only the slots of that revoked machine are released, nested executions first.
 The command is refused for a runner that is not revoked: an active runner
 confirms its own removals. Do not run it while a run of that machine may still

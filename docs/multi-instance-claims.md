@@ -236,13 +236,16 @@ base-branch pushes and the repair sweep. For `auto_merge.require_up_to_date`,
 if a comparison shows the head is behind, a peer with a verified foreign
 receipt does not claim an update turn or request a branch update. If ownership
 is discovered only after an update reports a conflict, the peer also suppresses
-the waiting comment. This does not change merges of already-current heads,
-manual commands or the separate clean-branch sweep.
+the waiting comment. The separate scheduled clean-branch sweep checks the
+authenticated base repository and PR number before comparing commits, recording
+a dispatch, or requesting an update. A verified peer skips that PR and still
+advances its sweep cursor; unknown ownership preserves normal sweep behavior.
+This does not change merges of already-current heads or manual commands.
 
 There is no automatic minting, registration, distribution, lease or transfer
 protocol in this increment. Existing queued work, other CI-triggered work,
-clean-branch sweeps, status updates, direct API submissions and delivery
-policy are not governed by these additions. Do not treat this as safe shared-repository mode;
+status updates, direct API submissions and delivery policy are not governed
+by these additions. Do not treat this as safe shared-repository mode;
 without an independently verified setup, keep repository lists disjoint.
 
 ### Rollout boundary

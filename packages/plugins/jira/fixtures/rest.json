@@ -142,7 +142,21 @@
                 },
                 {
                   "type": "text",
-                  "text": " please merge, @octocat"
+                  "text": " please merge, @octocat "
+                },
+                {
+                  "type": "text",
+                  "text": "@sample-user",
+                  "marks": [{ "type": "em" }]
+                },
+                {
+                  "type": "text",
+                  "text": " or contact dev_ops_@example.test or _helpdesk_@example.test; emphasized: "
+                },
+                {
+                  "type": "text",
+                  "text": "dev_ops_@example.test",
+                  "marks": [{ "type": "em" }]
                 }
               ]
             },

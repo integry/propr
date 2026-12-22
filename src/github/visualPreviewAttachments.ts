@@ -310,6 +310,10 @@ async function publishMedia(options: PublishPullRequestVisualPreviewOptions) {
   const publicEvidence = publicEvidenceForPublication(options.evidence, metadata, originalsByIndex);
   return {
     body: appendVisualPreviewSection(publicPreviewText(options.body, options.evidence), renderVisualPreviewSection(publicEvidence, { published: metadata })),
+    allAssetsDelivered: metadata.assets.length === options.evidence.assets.length
+      && metadata.assets.every(asset => Boolean(asset.githubAttachmentUrl || asset.managedViewerUrl)),
+    originalOnlyLinks: metadata.assets.flatMap(asset => !asset.githubAttachmentUrl && !asset.connectInlineUrl && asset.managedViewerUrl
+      ? [`[Full-size original](${asset.managedViewerUrl})`] : []),
     inlineUrls: metadata.assets.flatMap(asset => asset.githubAttachmentUrl ?? asset.connectInlineUrl ?? []),
   };
 }
@@ -390,6 +394,10 @@ export async function publishPullRequestVisualPreviews(options: PublishPullReque
 }
 
 export interface PublishPullRequestCommentVisualPreviewOptions extends BaseVisualPreviewPublicationOptions {
+  reportDelivery?: boolean;
+  /** Standalone capture only: uploads can take minutes. Reauthorize immediately
+   * before exposing the resulting links on the PR, after all uploads settle. */
+  beforeCommentUpdate?: () => Promise<void>;
   pullRequestNumber: number;
   octokit: {
     request: <T = unknown>(endpoint: string, options: Record<string, unknown>) => Promise<T>;
@@ -398,6 +406,7 @@ export interface PublishPullRequestCommentVisualPreviewOptions extends BaseVisua
 }
 
 export interface PublishedVisualPreviewComment {
+  allAssetsDelivered?: boolean;
   html_url: string;
   body: string;
 }
@@ -408,7 +417,8 @@ export async function publishPullRequestCommentVisualPreviews(
   if (options.evidence.assets.length === 0) {
     throw new Error('Cannot publish an attachment comment without preview assets');
   }
-  const { body, inlineUrls } = await publishMedia(options);
+  const { body, inlineUrls, originalOnlyLinks, allAssetsDelivered } = await publishMedia(options);
+  await options.beforeCommentUpdate?.();
   const updatedStartingComment = await options.octokit.request<{ data: { html_url: string; body?: string } }>(
     'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
     {
@@ -420,8 +430,10 @@ export async function publishPullRequestCommentVisualPreviews(
   );
   assertUploadedBodyHasNoLocalPaths(updatedStartingComment.data.body, options.evidence);
   assertUploadedBodyContainsUrls(updatedStartingComment.data.body, inlineUrls);
+  if (options.reportDelivery) assertUploadedBodyContainsUrls(updatedStartingComment.data.body, originalOnlyLinks);
 
   return {
+    ...(options.reportDelivery ? { allAssetsDelivered } : {}),
     html_url: updatedStartingComment.data.html_url,
     body: updatedStartingComment.data.body,
   };

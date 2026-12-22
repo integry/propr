@@ -1,3 +1,5 @@
+import { cappedText } from '@propr/shared';
+
 /**
  * Jira's rich text (the Atlassian Document Format, ADF:
  * https://developer.atlassian.com/cloud/jira/platform/apis/document/structure/)
@@ -187,7 +189,7 @@ export function adfToMarkdown(value: unknown): string {
   else if (isNode(value) && value.type === 'doc') text = new Converter().blocks(children(value), 1);
   else text = '';
   text = text.replace(/\n{3,}/g, '\n\n').trim();
-  return text.length > ADF_LIMITS.chars ? `${text.slice(0, ADF_LIMITS.chars)}…` : text;
+  return text.length > ADF_LIMITS.chars ? `${cappedText(text, ADF_LIMITS.chars)}…` : text;
 }
 
 /** An ADF document of ProPR's own comment: a sentence, an optional link, and who posted it. */
