@@ -2,7 +2,7 @@ import { ULTRAFIX_MODEL_TOKEN, type UltrafixPins, type UltrafixRoles } from '@pr
 /**
  * Slash command parser for PR comment intake.
  *
- * Recognizes `/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix` and `/scope` commands from PR comments.
+ * Recognizes the built-in PR commands reserved by the shared command registry.
  * Splits the comment into command name, arguments, and trailing multiline instructions.
  */
 
