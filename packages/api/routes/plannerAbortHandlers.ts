@@ -152,7 +152,7 @@ export function createAbortGenerationHandler(db: Knex, dependencies: Partial<Pla
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = req.body;
+    const { draftId } = req.body ?? {};
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {
@@ -205,7 +205,7 @@ export function createAbortRefinementHandler(db: Knex, dependencies: Partial<Pla
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
 
-    const { draftId } = req.body;
+    const { draftId } = req.body ?? {};
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {
