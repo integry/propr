@@ -108,7 +108,7 @@ test('Pi shows model readiness after logging in to a provider other than the def
   const dialog = page.getByRole('dialog', { name: 'Log in to pi' });
   const provider = dialog.getByRole('combobox', { name: 'Provider' });
   await expect(provider).toHaveValue('anthropic');
-  await expect(dialog.getByText('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
+  await expect(dialog.getByText('Unlocks Pi Claude Opus 5.6, Pi Claude Sonnet 5.6, Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
   await provider.selectOption('openai-codex');
   await expect(dialog.getByText('Unlocks Pi GPT-6.3 Astra, Pi GPT-6.2 Astra.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Start login' }).click();
@@ -127,16 +127,16 @@ test('Pi shows model readiness after logging in to a provider other than the def
 
   await expect(alert).toContainText('Default model needs login');
   await expect(alert).toContainText('Credentials are available for OpenAI (ChatGPT subscription).');
-  await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.5, log in to Anthropic.');
+  await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.6, log in to Anthropic.');
   await card.getByRole('button', { name: 'Expand pi models' }).click();
   await expect(card.getByRole('button', { name: /Select Pi GPT-6.3 Astra.*Ready/ })).toBeEnabled();
-  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5/ })).toBeEnabled();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5\.6/ })).toBeEnabled();
   await card.getByRole('button', { name: 'Check again' }).click();
   const disclosure = card.getByText('Available after login', { exact: false });
   await expect(disclosure.locator('..')).not.toHaveAttribute('open');
   await capture(page, card, 'pi-card-actions');
   await disclosure.click();
-  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5.*Needs login/ })).toBeDisabled();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5\.6.*Needs login/ })).toBeDisabled();
 
   await card.getByRole('button', { name: 'Log in', exact: true }).click();
   await expect(provider).toHaveValue('openai-codex');
