@@ -36,7 +36,12 @@ interface CompletionCommentOptions {
     /** The task page; linked in place of log locations, which are internal to the worker. */
     taskUrl?: string;
     /** The run's diff; with changes, the parts include a review digest. */
-    review?: { changes: readonly ReviewDigestChange[]; config?: ReviewConfig; acceptanceCriteria?: readonly AcceptanceCriterion[] };
+    review?: {
+        changes: readonly ReviewDigestChange[];
+        config?: ReviewConfig;
+        acceptanceCriteria?: readonly AcceptanceCriterion[];
+        acceptanceCriteriaIncomplete?: boolean;
+    };
     /** The run committed nothing; the report must not refer to committed work. */
     noCodeChanges?: boolean;
     headSha?: string;
@@ -420,7 +425,11 @@ export async function generateCompletionCommentParts(
     }
     const reviewDigest = options.review
         ? buildReviewDigest(options.review.changes, result.repositoryValidationResult, options.review.config,
-            options.review.acceptanceCriteria && { criteria: options.review.acceptanceCriteria, agentReport: result.summary })
+            (options.review.acceptanceCriteria || options.review.acceptanceCriteriaIncomplete) && {
+                criteria: options.review.acceptanceCriteria ?? [],
+                checklistIncomplete: options.review.acceptanceCriteriaIncomplete,
+                agentReport: result.summary,
+            })
         : null;
     const links = { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, headSha: options.headSha, workspacePath: options.workspacePath };
     return {

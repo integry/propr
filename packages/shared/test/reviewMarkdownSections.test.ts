@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, inspectAcceptanceCriteria } from '../src/acceptanceCriteria.js';
+import { evaluateAcceptanceCriteria, extractAcceptanceCriteria, extractLinkedIssuesAcceptanceCriteria, inspectAcceptanceCriteria, markdownBlocks } from '../src/acceptanceCriteria.js';
 import { extractIssueScopeExclusions } from '../src/scopeExclusions.js';
 
 test('ATX opener and optional closing hashes delimit only actual scope sections', () => {
@@ -89,4 +89,23 @@ test('a cutoff inside an acceptance section cannot expose a partial checklist', 
     assert.deepEqual(extractLinkedIssuesAcceptanceCriteria([{ number: 2, body }, { number: 7, body: '## Acceptance criteria\n- Send the report.' }]),
         { criteria: [{ id: '#7-AC1', text: 'Send the report.' }], omittedIssueNumbers: [], unparsedIssueNumbers: [2] });
     assert.deepEqual(inspectAcceptanceCriteria('Goal: send the report.'), { criteria: [], incomplete: false });
+});
+
+
+test('bare carriage returns keep Markdown containers, reporting and source offsets equivalent', () => {
+    const lines = [
+        '# Status', '', '> ## Acceptance criteria', '> - Earlier example only.', '',
+        '## Acceptance criteria', '- Confirm the final report.', '  - Compare the shared copy.', '',
+        '## Rollout', 'Archive the original.',
+    ];
+    const criteria = [{ id: 'AC1', text: 'Confirm the final report. Compare the shared copy.' }];
+    for (const ending of ['\r', '\r\n', '\n']) {
+        const body = lines.join(ending);
+        assert.deepEqual(extractAcceptanceCriteria(body), criteria);
+        const block = markdownBlocks(body).find(block => block.acceptanceHeading);
+        assert.ok(block);
+        assert.equal(body.slice(block.start, block.end), '## Acceptance criteria');
+        const report = ['# Progress', '', '> - AC1: not met — Old note', '', '- AC1: met — Confirmed with finance'].join(ending);
+        assert.deepEqual(evaluateAcceptanceCriteria(criteria, report), [{ ...criteria[0], status: 'met', evidence: 'Confirmed with finance' }]);
+    }
 });

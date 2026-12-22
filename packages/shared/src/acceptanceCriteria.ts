@@ -103,9 +103,14 @@ function capContainers(line: string): string {
     return line.slice(0, keepEnd) + (quoted ? '> ' : last) + line.slice(end);
 }
 
+/** CommonMark treats a bare CR as a line break too; preserve UTF-16 offsets. */
+function normalizeBareCarriageReturns(text: string): string {
+    return text.replace(/\r(?!\n)/g, '\n');
+}
+
 /** `markdown` up to the first line past the parse bounds, with each line nested too deep capped, and whether the bounds left text out. */
 function parsedSource(markdown: string): { source: string; cut: boolean } {
-    const source = markdown.slice(0, MAX_PARSED_LENGTH);
+    const source = normalizeBareCarriageReturns(markdown.slice(0, MAX_PARSED_LENGTH));
     let cut = source.length < markdown.length;
     let parsed = '';
     let start = 0;
@@ -234,7 +239,7 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
     incomplete: boolean;
 } {
     if (!body) return { criteria: [], incomplete: false };
-    const issue = body.slice(0, MAX_PARSED_LENGTH);
+    const issue = normalizeBareCarriageReturns(body.slice(0, MAX_PARSED_LENGTH));
     const window = boundedAcceptanceMarkdown(issue.slice(acceptancePrefixEnd(issue)));
     const cut = window.cut || body.length > issue.length;
     const unparsed = { criteria: [], incomplete: cut };
@@ -353,17 +358,19 @@ function statementLines(document: Document, parent: Parent, lines: string[] = []
  * example), HTML comments or block quotes are not the agent's report and are
  * ignored.
  */
-export function evaluateAcceptanceCriteria(
+export function inspectAcceptanceReport(
     criteria: readonly AcceptanceCriterion[],
     agentReport: string | null | undefined,
-): AcceptanceCriterionResult[] {
+): { results: AcceptanceCriterionResult[]; incomplete: boolean } {
     const statements = new Map<string, { status: AcceptanceCriterionStatus; evidence: string }>();
     const known = new Set(criteria.map(criterion => criterion.id));
+    let incomplete = false;
     if (agentReport && known.size) {
         const window = boundedAcceptanceMarkdown(agentReport);
         // An omitted later statement could change the result. Never award
         // compliance from a prefix of a report we could not fully process.
-        if (!window.cut) {
+        incomplete = window.cut;
+        if (!incomplete) {
             const document = parse(window.source);
             for (const line of statementLines(document, document.tree)) {
                 const statement = parseStatementLine(line);
@@ -371,11 +378,20 @@ export function evaluateAcceptanceCriteria(
             }
         }
     }
-    return criteria.map(criterion => {
+    const results = criteria.map((criterion): AcceptanceCriterionResult => {
         const statement = statements.get(criterion.id);
         if (!statement) return { ...criterion, status: 'not_addressed' };
         return { ...criterion, status: statement.status, ...(statement.evidence && { evidence: statement.evidence }) };
     });
+    return { results, incomplete };
+}
+
+/** For callers that treat unavailable evidence as unverified, never as passed. */
+export function evaluateAcceptanceCriteria(
+    criteria: readonly AcceptanceCriterion[],
+    agentReport: string | null | undefined,
+): AcceptanceCriterionResult[] {
+    return inspectAcceptanceReport(criteria, agentReport).results;
 }
 
 /** One top-level block of a Markdown text, as `[start, end)` offsets into that text. */
@@ -410,24 +426,26 @@ function sourceOffset(markdown: string, parsedLines: readonly string[], starts: 
  * be incomplete, so it is left out too, with the text past the bounds.
  */
 export function markdownBlocks(markdown: string): MarkdownBlock[] {
-    const document = parse(markdown);
+    const originalOffsets = normalizeBareCarriageReturns(markdown.slice(0, MAX_PARSED_LENGTH));
+    const document = parse(originalOffsets);
+    const cut = document.cut || markdown.length > originalOffsets.length;
     const parsedLines = document.source.split('\n');
     const starts: number[] = [];
     for (let offset = 0, line = 0; line < parsedLines.length; line++) {
         starts.push(offset);
-        const newline = markdown.indexOf('\n', offset);
-        offset = newline < 0 ? markdown.length : newline + 1;
+        const newline = originalOffsets.indexOf('\n', offset);
+        offset = newline < 0 ? originalOffsets.length : newline + 1;
     }
     const found = findAcceptanceHeading(document.tree);
     const criteriaOffset = found ? (found.parent.children[found.index] as Heading).position?.start.offset : undefined;
-    const nodes = document.cut ? document.tree.children.slice(0, -1) : document.tree.children;
+    const nodes = cut ? document.tree.children.slice(0, -1) : document.tree.children;
     return nodes.flatMap(node => {
         if (!node.position) return [];
         const { start, end } = node.position;
         return [{
             type: node.type,
-            start: sourceOffset(markdown, parsedLines, starts, start),
-            end: sourceOffset(markdown, parsedLines, starts, end),
+            start: sourceOffset(originalOffsets, parsedLines, starts, start),
+            end: sourceOffset(originalOffsets, parsedLines, starts, end),
             depth: node.type === 'heading' ? node.depth : 0,
             acceptanceHeading: criteriaOffset !== undefined && start.offset !== undefined && end.offset !== undefined
                 && start.offset <= criteriaOffset && criteriaOffset < end.offset,

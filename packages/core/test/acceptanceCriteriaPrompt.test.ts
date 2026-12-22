@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { generateClaudePrompt } from '../src/claude/prompts/promptGenerator.js';
 import { buildReviewDigest } from '../src/workflow/reviewDigest.js';
-import { renderReviewDigest } from '../src/workflow/reviewDigestMarkdown.js';
+import { renderReviewDigest, summarizeReviewDigest } from '../src/workflow/reviewDigestMarkdown.js';
 
 const issueRef = { number: 7, repoOwner: 'acme', repoName: 'app' };
 const body = '## Goal\n\nPad values.\n\n## Acceptance criteria\n\n- [ ] Values are padded\n- [ ] Usage is documented\n\n## Out of scope\n\n- A CLI\n';
@@ -57,4 +57,27 @@ test('a digest without criteria has no checklist and keeps no criteria field', (
     const digest = buildReviewDigest([{ path: 'src/pad.ts', linesAdded: 3, linesRemoved: 0 }], null, {}, { criteria: [], agentReport: '- AC1: met' });
     assert.equal(digest && 'acceptanceCriteria' in digest, false);
     assert.ok(!renderReviewDigest(digest).includes('Acceptance criteria'));
+});
+
+
+test('a completion digest distinguishes an unavailable checklist and an unavailable report from no criteria', () => {
+    const changes = [{ path: 'src/report.ts', linesAdded: 2, linesRemoved: 0 }];
+    const opening = '- AC1: met — Comparing the next report.';
+    const notes = Array.from({ length: 205 }, (_, index) => `Migration note ${index + 1}.`);
+    const report = [opening, ...notes].join('\n\n');
+    const inputs = [
+        [{ criteria: [], checklistIncomplete: true, agentReport: report }, 'checklist_unavailable', /The issue checklist/],
+        [{ criteria: [{ id: 'AC1', text: 'Compare report totals.' }], agentReport: report }, 'report_unavailable', /The agent's report/],
+    ] as const;
+    for (const [input, coverage, label] of inputs) {
+        const digest = buildReviewDigest(changes, null, {}, input);
+        assert.ok(digest);
+        assert.equal(digest.acceptanceCoverage, coverage);
+        assert.equal(digest.acceptanceCriteria, undefined);
+        const markdown = renderReviewDigest(digest);
+        assert.match(markdown, label);
+        assert.match(markdown, /No acceptance result was inferred/);
+        assert.doesNotMatch(markdown, /met, as stated|not addressed/);
+        assert.match(summarizeReviewDigest(digest), /acceptance criteria coverage incomplete/);
+    }
 });
