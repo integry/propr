@@ -2,13 +2,13 @@ import {
     COMMENT_BATCH_DELAY_MS, extractLlmFromLabels,
     generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
     hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
-    pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
+    pollPublishedIssueUpdates, triggerUltrafixCheckRunHook, wasRefused,
     type AgentIntakeBlocker, type CommentJobData, type PrOriginLookup, type UnprocessedComment,
 } from '@propr/core';
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
-import { createPollingGate, createPollingCiFilter, polledProseIsTriggered } from './prCommentGate.js';
+import { createPollingGate, createPollingCiFilter, polledProseIsTriggered, createProsePauseCheck, recordPausedIntake } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
 import { commentPollPolicy, pollRepositoryCommentChanges, type CommentPollPR } from './repositoryCommentPolling.js';
@@ -30,6 +30,7 @@ interface PRComment {
     body: string | null;
     user: { id: number; login: string; type?: string };
     created_at: string;
+    updated_at?: string;
     pull_request_review_id?: number;
     path?: string;
     line?: number;
@@ -250,13 +251,6 @@ function extractModelFromPRLabels(pr: PullRequest, modelLabelPattern: string, co
     return extractLlmFromLabels(pr.labels, modelLabelPattern, pr.number, correlatedLogger);
 }
 
-async function recordPausedIntake(config: PollingConfig, repository: string, number: number): Promise<boolean> {
-    const blocker = await config.readIntakeBlocker?.();
-    if (!blocker) return false;
-    await skipAgentIntake(config.redisClient, { repository, number, kind: 'pr' }, blocker);
-    return true;
-}
-
 /** Retain the original resource proof before follow-up keywords are stripped. */
 function commentAdmissionProof(comment: PRComment, context: CommentContext, number: number): Pick<UnprocessedComment, 'agentAdmissionParentProof' | 'agentAdmissionParent'> {
     return {
@@ -285,6 +279,7 @@ async function collectUnprocessedComments(
     const hasProcessingLabel = await hasValidTriggerLabel(pr.labels || []);
     let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
     let retry = false;
+    const prosePause = createProsePauseCheck(config, `${owner}/${repo}`, pr.number);
     const onDeferred = () => { retry = true; };
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
 
@@ -320,9 +315,11 @@ async function collectUnprocessedComments(
             continue;
         }
 
-        if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) {
+        const pause = await prosePause();
+        if (pause) {
             retry = true;
-            break;
+            if (pause === 'stop') break;
+            continue;
         }
         if (!await mayFollowUp(comment)) continue;
 

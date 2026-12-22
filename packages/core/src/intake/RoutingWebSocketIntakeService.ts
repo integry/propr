@@ -97,9 +97,10 @@ import {
     type WebSocketCtor,
 } from './routingWebSocketProtocol.js';
 import { ConnectAccountStatusTracker, parseRoutingFrame } from './routingConnectAccountStatus.js';
-import { DeliveryInterestAnnouncer } from './routingDeliveryInterest.js';
+import { DeliveryInterestAnnouncer, ISSUE_LABEL_DEFERRAL_CAPABILITY } from './routingDeliveryInterest.js';
 import { cacheTokenFrame } from './routingTokenFrame.js';
 import { RoutingIdleWake } from './routingIdleFrames.js';
+import { classifyIssueLabelOffer, issueLabelSettings, resolveIssueLabelOffer, type IssueLabelSettings } from './routingIssueLabelFrames.js';
 
 export type {
     DeliveryAckBilling,
@@ -121,6 +122,9 @@ export class RoutingWebSocketIntakeService {
     private readonly relayToken: string;
     private readonly accountStatus: ConnectAccountStatusTracker;
     private readonly dispatch: RoutingEventDispatch;
+    private readonly issueLabel?: IssueLabelSettings;
+    private issueLabelEnabled = false;
+    private issueLabelSocket?: MinimalWebSocket;
     private readonly initialReconnectDelayMs: number;
     private readonly maxReconnectDelayMs: number;
     private readonly pullTimeoutMs: number;
@@ -179,6 +183,7 @@ export class RoutingWebSocketIntakeService {
         this.accountStatus = new ConnectAccountStatusTracker(options.installationId ?? process.env.GH_INSTALLATION_ID,
             () => this.notifyStatusChange());
         this.dispatch = options.dispatch ?? processWebhookEvent;
+        this.issueLabel = issueLabelSettings(options);
         this.initialReconnectDelayMs = options.reconnectDelayMs ?? 1_000;
         this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
         this.pullTimeoutMs = options.pullTimeoutMs ?? DEFAULT_PULL_TIMEOUT_MS;
@@ -200,6 +205,7 @@ export class RoutingWebSocketIntakeService {
         // A custom dispatcher is not described by the shared handler's declaration,
         // so it declares no interest unless the caller supplies one.
         this.deliveryInterest = new DeliveryInterestAnnouncer({
+            issueLabelDeferral: () => this.issueLabelEnabled,
             provider: options.deliveryInterest !== undefined ? options.deliveryInterest
                 : options.dispatch ? null : getWebhookDeliveryInterest,
             protocolVersion: ROUTING_HUB_PROTOCOL_VERSION,
@@ -252,6 +258,7 @@ export class RoutingWebSocketIntakeService {
                 );
             }
 
+            this.issueLabelEnabled = await this.issueLabel?.supported().catch(() => false) ?? false;
             const WebSocketImpl = await loadWebSocketCtor(this.webSocketFactory);
 
             this.stopped = false;
@@ -296,7 +303,11 @@ export class RoutingWebSocketIntakeService {
             logger.info('Routing WebSocket connected. Receiving GitHub events over routing relay.');
             this.keepalive.start(socket);
             this.idleWake.opened(socket);
-            this.accountStatus.open(socket, this.deliveryInterest.open(socket), frame => this.send(frame, socket));
+            this.accountStatus.open(socket, this.deliveryInterest.open(socket), frame => {
+                const sent = this.send(frame, socket);
+                this.issueLabelSocket = sent && this.issueLabelEnabled ? socket : undefined;
+                return sent;
+            });
             this.notifyStatusChange();
         });
 
@@ -319,6 +330,7 @@ export class RoutingWebSocketIntakeService {
             // connection created by a stop/start cycle or reconnect.
             this.idleWake.closed(socket);
             if (socket !== this.socket) return;
+            this.issueLabelSocket = undefined;
             this.keepalive.stop();
             this.socket = null;
             this.connected = false;
@@ -414,11 +426,17 @@ export class RoutingWebSocketIntakeService {
         }
 
         const rawEventType = (delivery.eventType ?? delivery.event ?? '').trim();
+        const offered = classifyIssueLabelOffer(frame, delivery, rawEventType, socket === this.issueLabelSocket);
+        if (offered === 'invalid') {
+            this.sendAck(sequence, deliveryId, socket, { status: 'ignored', reason: 'invalid_issue_label_offer' });
+            return;
+        }
+        const deliveryKey = offered?.key ?? deliveryId;
         if (!rawEventType) {
             log.warn({ deliveryId, sequence }, 'Discarding event frame with no event type');
             // ACK (as ignored) so the relay does not redeliver an event we can never
             // handle, and records it as ignored rather than a plain delivery.
-            this.deliveries.accept(deliveryId, IGNORED_UNSUPPORTED_DISPOSITION);
+            this.deliveries.accept(deliveryKey, IGNORED_UNSUPPORTED_DISPOSITION);
             this.sendAck(sequence, deliveryId, socket, IGNORED_UNSUPPORTED_DISPOSITION);
             return;
         }
@@ -429,10 +447,10 @@ export class RoutingWebSocketIntakeService {
         // id's dedupe recency so a delivery the relay keeps redelivering does not
         // age out of the bounded accepted set and get reprocessed as if it were new
         // under heavy traffic.
-        if (this.deliveries.isAccepted(deliveryId)) {
+        if (this.deliveries.isAccepted(deliveryKey)) {
             log.debug({ deliveryId, sequence }, 'Re-ACKing already-accepted routing delivery');
-            const disposition = this.deliveries.getDisposition(deliveryId) ?? ACCEPTED_DISPOSITION;
-            this.deliveries.touch(deliveryId);
+            const disposition = this.deliveries.getDisposition(deliveryKey) ?? ACCEPTED_DISPOSITION;
+            this.deliveries.touch(deliveryKey);
             this.sendAck(sequence, deliveryId, socket, disposition);
             return;
         }
@@ -441,21 +459,21 @@ export class RoutingWebSocketIntakeService {
         // dropped WITHOUT an ACK: the first attempt may still fail, and ACKing now
         // would let the relay advance past an event we have not yet accepted. The
         // in-flight attempt sends the ACK if and when it succeeds.
-        if (this.deliveries.isInFlight(deliveryId)) {
+        if (this.deliveries.isInFlight(deliveryKey)) {
             log.debug({ deliveryId, sequence }, 'Dropping in-flight duplicate routing delivery (no ACK)');
             return;
         }
 
         if (!isSupportedEventType(rawEventType)) {
             log.debug({ eventType: rawEventType, deliveryId, sequence }, 'Ignoring unsupported routing event type');
-            this.deliveries.accept(deliveryId, IGNORED_UNSUPPORTED_DISPOSITION);
+            this.deliveries.accept(deliveryKey, IGNORED_UNSUPPORTED_DISPOSITION);
             this.sendAck(sequence, deliveryId, socket, IGNORED_UNSUPPORTED_DISPOSITION);
             return;
         }
 
         // Reserve the delivery id before processing so a concurrent redelivery is
         // not processed twice. Released on failure so a later redelivery retries.
-        this.deliveries.begin(deliveryId);
+        this.deliveries.begin(deliveryKey);
 
         let payload: unknown;
         try {
@@ -468,7 +486,7 @@ export class RoutingWebSocketIntakeService {
                 log,
             });
         } catch (error) {
-            this.deliveries.fail(deliveryId);
+            this.deliveries.fail(deliveryKey);
             log.error(
                 { error: (error as Error).message, deliveryId, sequence, eventType: rawEventType },
                 'Failed to fetch routing delivery payload; will not ACK (relay may redeliver)',
@@ -483,9 +501,20 @@ export class RoutingWebSocketIntakeService {
             // report accepted/blocked/ignored (with reason/billing); a void return
             // means a plain `accepted`. A thrown error is handled below and withholds
             // the ACK so the relay redelivers.
-            disposition = normalizeDisposition(await this.dispatch(payload, rawEventType, correlationId, deliveryId));
+            if (offered && this.issueLabel) {
+                const result = await resolveIssueLabelOffer(this.issueLabel, offered.attempt, { delivery, payload, correlationId });
+                if ('retryAtMs' in result) {
+                    // Not an ACK, not a local timer and not accepted in the delivery tracker.
+                    this.deliveries.fail(deliveryKey);
+                    this.send({ type: ISSUE_LABEL_DEFERRAL_CAPABILITY, sequence, deliveryId, retryAtMs: result.retryAtMs }, socket);
+                    return;
+                }
+                disposition = result.disposition;
+            } else {
+                disposition = normalizeDisposition(await this.dispatch(payload, rawEventType, correlationId, deliveryId));
+            }
         } catch (error) {
-            this.deliveries.fail(deliveryId);
+            this.deliveries.fail(deliveryKey);
             log.error(
                 { error: (error as Error).message, eventType: rawEventType, deliveryId, sequence },
                 'Failed to process routing event; will not ACK (relay may redeliver)',
@@ -501,7 +530,7 @@ export class RoutingWebSocketIntakeService {
         // exits first, acceptance is lost and the relay redelivers, so the webhook
         // handler must tolerate a duplicate. Draining in stop() narrows, but does
         // not eliminate, that window (accepted ids are not persisted across restart).
-        this.deliveries.accept(deliveryId, disposition);
+        this.deliveries.accept(deliveryKey, disposition);
         this.sendAck(sequence, deliveryId, socket, disposition);
     }
 
@@ -637,6 +666,7 @@ export class RoutingWebSocketIntakeService {
      */
     async stop(): Promise<void> {
         this.stopped = true;
+        this.issueLabelSocket = undefined;
         this.connected = false;
         this.idleWake.stopped();
         this.accountStatus.clear();
@@ -685,6 +715,7 @@ export class RoutingWebSocketIntakeService {
     }
 
     private markDisconnected(): void {
+        this.issueLabelSocket = undefined;
         if (this.socket) this.idleWake.closed(this.socket);
         this.accountStatus.clear();
         this.deliveryInterest.clear();

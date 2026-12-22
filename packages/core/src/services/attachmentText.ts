@@ -1,3 +1,5 @@
+import { cappedText } from '@propr/shared';
+
 const MAX_TEXT_CHARS = 100000;
 const HEAD_CHARS = 5000;
 const TAIL_CHARS = 20000;
@@ -16,12 +18,23 @@ export function decodeUploadedText(bytes: Buffer, options: { planImport?: boolea
   if (options.planImport || options.fullTextRequired) {
     throw new Error(`Text files over ${MAX_TEXT_CHARS} characters are not supported for ${options.planImport ? 'plan import' : 'plan generation'}. Shorten the attachment before uploading it.`);
   }
-  const removed = content.length - (HEAD_CHARS + TAIL_CHARS);
-  return `${content.slice(0, HEAD_CHARS)}\n\n... [TRUNCATED BY PROPR: REMOVED ${removed} CHARS] ...\n\n${content.slice(-TAIL_CHARS)}`;
+  const head = cappedText(content, HEAD_CHARS);
+  const tail = cappedText(content, TAIL_CHARS, 'tail');
+  const removed = content.length - head.length - tail.length;
+  return `${head}\n\n... [TRUNCATED BY PROPR: REMOVED ${removed} CHARS] ...\n\n${tail}`;
 }
 
-// Match the exact splice made by the legacy uploader, not prose that mentions the marker.
+// Legacy splices retained both exact budgets. Each Unicode-safe end can be one unit shorter.
 export function isPartialTextUpload(content: string): boolean {
-  const splice = content.slice(HEAD_CHARS, -TAIL_CHARS);
-  return /^\n\n\.\.\. \[TRUNCATED BY PROPR: REMOVED \d+ CHARS\] \.\.\.\n\n$/.test(splice);
+  for (const head of [HEAD_CHARS, HEAD_CHARS - 1]) {
+    for (const tail of [TAIL_CHARS, TAIL_CHARS - 1]) {
+      const match = /^\n\n\.\.\. \[TRUNCATED BY PROPR: REMOVED (\d+) CHARS\] \.\.\.\n\n$/.exec(content.slice(head, -tail));
+      if (!match) continue;
+      if (head === HEAD_CHARS && tail === TAIL_CHARS) return true;
+      // Only accept the new offsets for a removed count an oversized upload could produce.
+      const removed = Number(match[1]);
+      if (Number.isSafeInteger(removed) && String(removed) === match[1] && head + removed + tail > MAX_TEXT_CHARS) return true;
+    }
+  }
+  return false;
 }

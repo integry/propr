@@ -117,6 +117,25 @@ const snapshot = (config: AdmissionConfig | null, env: NodeJS.ProcessEnv = { PRO
     readAgentRunAdmissionSnapshot({ client: client(), config, env });
 const agentOf = (report: Awaited<ReturnType<typeof snapshot>>, alias: string) => report.agents.find(agent => agent.alias === alias)!;
 
+test('runner hold age counts separately charged slots, not shared children, lease deadlines or wait times', integration(), async () => {
+    const config = { instance: instance('held-age'), limit: 3 };
+    const [key] = agentAdmissionKeys(config.instance);
+    const add = (token: string, data: object) => client().hset(key, token, JSON.stringify({ runner: 'alias', state: 'recovering', deadline: 9, ...data }));
+    const read = async () => (await readAgentRunAdmissionSnapshot({ client: client(), config, includeRunnerSlotAges: true })).runners[0];
+    await add('new', { admitted: 3000 });
+    await add('nested', { parent: 'other', runnerShared: false, admitted: 2000 });
+    await add('shared', { parent: 'new', runnerShared: true, admitted: 1000 });
+    assert.equal((await read()).inUse, 2);
+    assert.equal((await read()).oldestHeldAt, 2000);
+    assert.equal((await snapshot(config)).runners[0].oldestHeldAt, undefined, 'not exposed by the general admission report');
+    await add('legacy', {});
+    assert.equal((await read()).oldestHeldAt, null);
+    await add('legacy', { admitted: 'invalid' });
+    assert.equal((await read()).oldestHeldAt, null);
+    await client().hdel(key, 'legacy', 'nested');
+    assert.equal((await read()).oldestHeldAt, 3000);
+});
+
 test('counts under contention: holders, waits split by global limit and agent ceiling, and recorded tasks', integration(), async () => {
     const name = instance('contention');
     const config: AdmissionConfig = { instance: name, limit: 3, aliasLimits: { local: 1 } };

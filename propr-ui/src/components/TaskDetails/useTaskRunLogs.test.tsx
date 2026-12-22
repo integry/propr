@@ -24,6 +24,7 @@ describe('task-run MCP policy diagnostics', () => {
     fireEvent.click(heading);
     expect(screen.getByText('Blocked by launch policy')).toBeInTheDocument();
     expect(screen.getByText(/2 confirmed Claude launches/)).toBeInTheDocument();
+    expect(screen.getByText(/not which connectors Claude exposed/)).toBeInTheDocument();
     expect(coalescePipelineHistory([block])).toEqual([]);
     rerender(<TaskLog taskId="older" history={[]} />);
     expect(screen.queryByText('Diagnostics · MCP access')).not.toBeInTheDocument();

@@ -81,6 +81,21 @@ describe('Settings > Runners', () => {
     expect(emitted).toContain('unsubscribe:runners');
   });
 
+  it('shows when the machine was revoked and why slots may still be held, until the count drops to zero', async () => {
+    const revokedAt = '2026-12-13T16:30:00.000Z';
+    const oldestHeldSince = '2026-12-13T16:00:00.000Z';
+    const entry = { ...macRunner, connection: 'revoked', oldestHeldSince, enrolment: { ...macRunner.enrolment, state: 'revoked', revokedAt } };
+    apiFetch.mockResolvedValue(reply({ ...statusFixture, runners: [entry] }));
+    const { deliver } = renderSection();
+    const reason = await screen.findByTestId('revoked-capacity');
+    expect(reason).toHaveTextContent('cannot reconnect to confirm cleanup');
+    expect(within(reason).getByText(/Revoked /)).toHaveAttribute('datetime', revokedAt);
+    expect(within(reason).getByText(/Oldest slot acquired/)).toHaveAttribute('datetime', oldestHeldSince);
+    expect(screen.getByTestId('runner-counts')).toHaveTextContent('2 held');
+    act(() => deliver('runner:update', { eventType: 'runner:update', runnerId: macRunner.id, change: 'counts', occurredAt: revokedAt, running: 0 }));
+    expect(screen.queryByTestId('revoked-capacity')).not.toBeInTheDocument();
+  });
+
   it('patches running and waiting counts from runner:update without a re-read', async () => {
     const { deliver } = renderSection();
     await screen.findAllByTestId('runner-row');

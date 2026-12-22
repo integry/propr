@@ -32,6 +32,7 @@ Polling uses the same PR command dispatcher, author rules, assignment gate and o
 | `/switch <model-id>` | You want future PR work to use a different model | No, unless you include follow-up instructions | [`/switch`](#switch) |
 | `/use <model-id>` | You want one immediate follow-up run with a temporary model | Yes | [`/use`](#use) |
 | `/ultrafix` | You want an automated review-fix loop | Yes | [`/ultrafix`](#ultrafix) |
+| `/preview [image|video] [instructions]` | You want a screenshot or recording of the current PR head | No | [`/preview`](#preview) |
 | `/scope <decision>` | You want reviews and fixes to respect a scope decision | No — it starts no run | [`/scope`](#scope) |
 
 Enabled [plugins](./plugins.md) can add their own commands, which work on pull requests, issues or both. See [Plugin Commands](#plugin-commands).
@@ -42,6 +43,12 @@ Enabled [plugins](./plugins.md) can add their own commands, which work on pull r
 - Arguments go on the same line as the command (for example `/review llm-claude-opus5` or `/ultrafix goal=8 max=10`).
 - Lines below the command become extra instructions for the run.
 - Both top-level PR comments and line-level review comments are processed; line-level comments carry their file, line, and diff context to the agent.
+
+## Preview
+
+Post `/preview` on an open pull request to use the repository's configured visual-preview formats and instructions. To request just one format, use `/preview image Show the empty inbox` or `/preview video Walk through checkout`. Additional instructions can continue on the following lines.
+
+Visual previews must be enabled for the repository. The requester needs write access, and the head branch must be in the same repository. The request is tied to the head commit ProPR verifies when it accepts the comment. This command requests a capture, not a deployment or a code change; `/deploy` remains a separate plugin command.
 
 ## Model IDs
 
@@ -787,7 +794,7 @@ Several plugins can offer the same command name when each marks it **shared**, f
 - When several do, `/deploy` runs the plugin an administrator chose on the Plugins page (**Commands** → **Plugin that /deploy runs when several plugins offer it**).
 - When several do and none was chosen, ProPR replies naming the specific commands, for example "/deploy is offered by more than one plugin here: use /vercel-deploy (Vercel) or /netlify-deploy (Netlify) instead", and starts nothing.
 
-Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
+Plugin command names are lower-case and can never shadow a built-in command (`/review`, `/fix`, `/validate`, `/merge`, `/switch`, `/use`, `/ultrafix`, `/scope`, `/preview`). Apart from shared names, two enabled plugins never share a command name: enabling a plugin whose command another enabled plugin already has is refused, naming that plugin. Built-in commands always behave as described on this page.
 
 ## Completion Comments
 
