@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { executeStandalonePreview, selectedPreviewTypes, type StandalonePreviewDeps } from '../src/jobs/processPullRequestPreviewJob.js';
+import type { CaptureRequest } from '../src/jobs/previewSandbox.js';
+
+const sha = '1'.repeat(40);
+const settings = { enabled: true, types: ['image', 'video'] as CaptureRequest['types'], instructions: 'default' };
+const request: CaptureRequest = { sha, types: ['image', 'video'], context: 'Show signup', instructions: 'default' };
+const checked = { sha, settings, request };
+const deps = (overrides: Partial<StandalonePreviewDeps> = {}): StandalonePreviewDeps => ({
+    check: async () => checked, open: async () => 73, image: () => 'local',
+    archive: async ref => { assert.equal(ref, sha); return Buffer.from('archive'); },
+    capture: async (_, _archive, req) => { assert.deepEqual(req, request); return new Map([['image', Buffer.from('PNG')], ['video', Buffer.from('MP4')]]); },
+    publish: async () => true, failure: async () => {}, ...overrides,
+});
+
+test('bare uses repository defaults; explicit type cannot bypass disabled capture or repository workflow caps', () => {
+    assert.deepEqual(selectedPreviewTypes(settings), ['image', 'video']);
+    assert.deepEqual(selectedPreviewTypes({ ...settings, types: ['image'] }, 'video'), ['video']);
+    assert.throws(() => selectedPreviewTypes({ ...settings, requestableTypes: ['image'] }, 'video'), /not allowed/);
+    assert.throws(() => selectedPreviewTypes({ ...settings, enabled: false }, 'image'), /disabled/);
+});
+test('publishes the pinned SHA and exact requested assets to the existing request comment, then removes staging', async () => {
+    let dir = '';
+    const result = await executeStandalonePreview(deps({ publish: async (id, path, files, capture) => {
+        dir = path; assert.equal(id, 73); assert.equal(capture.sha, sha);
+        assert.deepEqual(files, ['.propr/previews/preview.png', '.propr/previews/preview.mp4']);
+        assert.deepEqual(await Promise.all(files.map(f => readFile(join(path, f), 'utf8'))), ['PNG', 'MP4']);
+        return true;
+    } }));
+    assert.equal(result.status, 'completed'); assert.equal(result.previewHeadSha, sha); await assert.rejects(() => stat(dir));
+});
+test('an edit or revoked access before capture or publication does not publish', async () => {
+    for (const before of [true, false]) {
+        let count = 0, notices = 0;
+        const result = await executeStandalonePreview(deps({
+            check: async () => before || count++ > 0 ? undefined : checked,
+            failure: async () => { notices++; }, publish: async () => assert.fail(),
+        }));
+        assert.equal(result.status, 'cancelled'); assert.equal(notices, before ? 0 : 1);
+    }
+});
+test('missing requested media does not turn a partial result into success', async () => {
+    let notified = false;
+    const result = await executeStandalonePreview(deps({ capture: async () => new Map([['image', Buffer.from('only image')]]),
+        failure: async () => { notified = true; }, publish: async () => assert.fail() }));
+    assert.ok(notified); assert.equal(result.status, 'failed');
+});
+test('incomplete storage/upload is failed, never a successful delivery', async () => {
+    const result = await executeStandalonePreview(deps({ publish: async () => false }));
+    assert.equal(result.status, 'failed'); assert.equal(result.reason, 'preview_publication_incomplete');
+});
+test('on errors, redact provider and capture output, and remove staging', async () => {
+    let dir = '';
+    const result = await executeStandalonePreview(deps({ publish: async (_, path) => { dir = path; throw new Error('test-secret'); },
+        failure: async (_, msg) => { assert.ok(!msg.includes('test-secret')); } }));
+    assert.equal(result.status, 'failed'); await assert.rejects(() => stat(dir));
+});
+

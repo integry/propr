@@ -28,6 +28,7 @@ import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
 import { drainIssueDispatchTerminalReceipts, isVersionedIssueTask, processDurableIssueDispatch } from './jobs/durableIssueDispatchWorker.js';
 import { startDurableIssueDispatchMaintenance } from './jobs/durableIssueDispatchRecoveryLoop.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
+import { processPullRequestPreviewJob } from './jobs/processPullRequestPreviewJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
 import { processTaskImportJob } from './jobs/processTaskImportJob.js';
 import { processSystemTaskJob } from './jobs/processSystemTaskJob.js';
@@ -378,7 +379,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         concurrency: workerConcurrency,
         workerFactory: createWorker,
         processors: {
-            processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob,
+            processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob, processPullRequestPreviewJob,
             processTaskImportJob,
             processSystemTaskJob,
             processMergeConflictJob,

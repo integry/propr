@@ -310,6 +310,7 @@ async function publishMedia(options: PublishPullRequestVisualPreviewOptions) {
   const publicEvidence = publicEvidenceForPublication(options.evidence, metadata, originalsByIndex);
   return {
     body: appendVisualPreviewSection(publicPreviewText(options.body, options.evidence), renderVisualPreviewSection(publicEvidence, { published: metadata })),
+    allAssetsDelivered: metadataInputs.every(asset => Boolean(asset.githubAttachmentUrl || asset.managedOriginal)),
     inlineUrls: metadata.assets.flatMap(asset => asset.githubAttachmentUrl ?? asset.connectInlineUrl ?? []),
   };
 }
@@ -390,6 +391,7 @@ export async function publishPullRequestVisualPreviews(options: PublishPullReque
 }
 
 export interface PublishPullRequestCommentVisualPreviewOptions extends BaseVisualPreviewPublicationOptions {
+  reportDelivery?: boolean;
   pullRequestNumber: number;
   octokit: {
     request: <T = unknown>(endpoint: string, options: Record<string, unknown>) => Promise<T>;
@@ -398,6 +400,7 @@ export interface PublishPullRequestCommentVisualPreviewOptions extends BaseVisua
 }
 
 export interface PublishedVisualPreviewComment {
+  allAssetsDelivered?: boolean;
   html_url: string;
   body: string;
 }
@@ -408,7 +411,7 @@ export async function publishPullRequestCommentVisualPreviews(
   if (options.evidence.assets.length === 0) {
     throw new Error('Cannot publish an attachment comment without preview assets');
   }
-  const { body, inlineUrls } = await publishMedia(options);
+  const { body, inlineUrls, allAssetsDelivered } = await publishMedia(options);
   const updatedStartingComment = await options.octokit.request<{ data: { html_url: string; body?: string } }>(
     'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
     {
@@ -422,6 +425,7 @@ export async function publishPullRequestCommentVisualPreviews(
   assertUploadedBodyContainsUrls(updatedStartingComment.data.body, inlineUrls);
 
   return {
+    ...(options.reportDelivery ? { allAssetsDelivered } : {}),
     html_url: updatedStartingComment.data.html_url,
     body: updatedStartingComment.data.body,
   };
