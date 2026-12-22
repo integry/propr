@@ -50,10 +50,16 @@ export interface MarkdownLineScan {
      * indentation continues a list item, footnote or indented code, and no
      * paragraph or quote continues lazily, so such a line opens a new
      * top-level block (possibly a new list item or quote, read the same on
-     * its own). Always starts with 0, the conservative fallback.
+     * its own). Also the line after a top-level fence or HTML comment-like
+     * block closes, when its opening could not be inside another block: the
+     * parser has nothing open there either. Always starts with 0, the
+     * conservative fallback.
      */
     boundaries: number[];
-    /** Ascending offsets of lines that may mark a heading. */
+    /**
+     * Ascending offsets of lines that may mark a heading, except the lines of
+     * a fence or HTML block known to be top-level, which are literal.
+     */
     candidates: number[];
     /** Ascending offsets of every line start, for line budgets. */
     lineStarts: number[];
@@ -66,34 +72,62 @@ export function scanMarkdownLines(source: string): MarkdownLineScan {
     const lineStarts: number[] = [];
     let fence: { marker: string; length: number } | null = null;
     let htmlEnd: readonly string[] | null = null;
+    // Whether the open fence or HTML block is known to be top-level: it opens
+    // unindented, so it is in no list item, quote or indented code, and no
+    // line since the last blank one opens an HTML block (types 6 and 7 run to
+    // the next blank line) that could hold it.
+    let literal = false;
+    let resume = false;
+    let mayBeInHtml = false;
     let previousBlank = true;
     for (let start = 0; start < source.length;) {
         const newline = source.indexOf('\n', start);
         const end = newline < 0 ? source.length : newline;
         const text = source.slice(start, source[end - 1] === '\r' ? end - 1 : end);
         lineStarts.push(start);
-        if (mayMarkAcceptanceHeading(text)) candidates.push(start);
         const blank = BLANK_LINE.test(text);
         if (fence) {
             const closing = FENCE.exec(text);
             if (closing && closing[1][0] === fence.marker && closing[1].length >= fence.length
-                && BLANK_LINE.test(text.slice(closing[0].length))) fence = null;
+                && BLANK_LINE.test(text.slice(closing[0].length))) {
+                fence = null;
+                resume = literal;
+                if (literal) mayBeInHtml = false;
+            }
+            if (!literal && mayMarkAcceptanceHeading(text)) candidates.push(start);
         } else if (htmlEnd) {
-            if (endsHtmlBlock(text, htmlEnd)) htmlEnd = null;
-        } else if (!blank) {
-            if (previousBlank && start > 0 && !/^[ \t]/.test(text)) boundaries.push(start);
+            if (endsHtmlBlock(text, htmlEnd)) {
+                htmlEnd = null;
+                resume = literal;
+                if (literal) mayBeInHtml = false;
+            }
+            if (!literal && mayMarkAcceptanceHeading(text)) candidates.push(start);
+        } else if (blank) {
+            mayBeInHtml = false;
+            resume = false;
+        } else {
+            if ((resume || (previousBlank && !/^[ \t]/.test(text))) && start > 0) boundaries.push(start);
+            resume = false;
+            const opensLiteral: boolean = !/^[ \t]/.test(text) && !mayBeInHtml;
             const opening = FENCE.exec(text);
             if (opening && (opening[1][0] === '~' || !text.slice(opening[0].length).includes('`'))) {
                 fence = { marker: opening[1][0], length: opening[1].length };
+                literal = opensLiteral;
             } else {
                 for (const [open, close] of HTML_BLOCKS) {
                     const match = open.exec(text);
                     if (match) {
-                        if (!endsHtmlBlock(text.slice(match[0].length), close)) htmlEnd = close;
+                        if (!endsHtmlBlock(text.slice(match[0].length), close)) {
+                            htmlEnd = close;
+                            literal = opensLiteral;
+                        } else resume = opensLiteral;
                         break;
                     }
                 }
             }
+            if (!(literal && (fence || htmlEnd)) && mayMarkAcceptanceHeading(text)) candidates.push(start);
+            // A closed block leaves nothing open; otherwise this line may open an HTML block.
+            mayBeInHtml = resume ? false : mayBeInHtml || /^ {0,3}</.test(text);
         }
         previousBlank = blank;
         start = newline < 0 ? source.length : newline + 1;

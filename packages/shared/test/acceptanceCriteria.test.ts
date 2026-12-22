@@ -49,6 +49,47 @@ test('partial issue windows respect formatted headings and uncertain reference l
   }
 });
 
+test('partial issue windows skip bracketed headings that cannot render as the acceptance label', () => {
+  const background = Array.from({ length: 205 }, (_, i) => `Handover note ${i + 1}.`).join('\n\n');
+  const section = '## Acceptance criteria\n- Send the checklist.\n';
+  for (const heading of ['## [WIP] Rollout', '## Design [draft]', '### [Optional] Telemetry', '## [Notes][delivery]']) {
+    for (const body of [`${heading}\n\n${background}\n\n${section}`, `${background}\n\n${heading}\n\nDetails.\n\n${section}`]) {
+      assert.deepEqual(inspectAcceptanceCriteria(body), { criteria: [{ id: 'AC1', text: 'Send the checklist.' }], incomplete: false }, heading);
+    }
+  }
+});
+
+test('a section the first window ends in is parsed again from the boundary before its heading', () => {
+  const notes = (count: number) => Array.from({ length: count }, (_, i) => `Note ${i + 1}.`).join('\n\n');
+  const body = `# Migration — plan\n\n${notes(190)}\n\n## Acceptance criteria\n- Compare totals.\n\n${notes(30)}\n\n## Out of scope\n- X\n`;
+  assert.deepEqual(inspectAcceptanceCriteria(body), { criteria: [{ id: 'AC1', text: 'Compare totals.' }], incomplete: false });
+  // A section longer than one window stays unavailable.
+  const long = `# Migration — plan\n\n${notes(190)}\n\n## Acceptance criteria\n- Compare totals.\n\n${notes(250)}\n\n## Out of scope\n- X\n`;
+  assert.deepEqual(inspectAcceptanceCriteria(long), { criteria: [], incomplete: true });
+});
+
+test('an oversized literal block before the acceptance section does not stop the search', () => {
+  const lines = (count: number, line: (i: number) => string) => Array.from({ length: count }, (_, i) => line(i)).join('\n');
+  const section = '## Acceptance criteria\n- Works.\n';
+  const criteria = { criteria: [{ id: 'AC1', text: 'Works.' }], incomplete: false };
+  const literal = lines(450, i => (i === 3 ? '---' : i === 7 ? '    # Configure totals.' : `key${i}: value`));
+  for (const block of [
+    `\`\`\`yaml\n${literal}\n\`\`\``,
+    `Config:\n\`\`\`yaml\n${literal}\n\`\`\``,
+    `~~~\n${literal}\n~~~`,
+    `<!--\n${literal}\n-->`,
+  ]) {
+    for (const join of ['\n\n', '\n']) {
+      assert.deepEqual(inspectAcceptanceCriteria(`Intro.\n\n${block}${join}${section}`), criteria, `${block.slice(0, 12)} ${JSON.stringify(join)}`);
+    }
+  }
+  // Inside an HTML block, which runs to the next blank line, the fence is not known to be literal; the block still ends there.
+  assert.deepEqual(inspectAcceptanceCriteria(`<div>\n\`\`\`\n${literal}\n\`\`\`\n</div>\n\n${section}`), criteria);
+  // A list item may nest the first acceptance heading, so an oversized list makes the checklist unavailable.
+  const list = lines(450, i => (i === 3 ? '- C# client' : `- item ${i}`));
+  assert.deepEqual(inspectAcceptanceCriteria(`${list}\n\n${section}`), { criteria: [], incomplete: true });
+});
+
 test('assigns stable ids in order and stops at the next heading of the same or a higher level', () => {
   const body = [
     '## Problem', '- not a criterion', '',

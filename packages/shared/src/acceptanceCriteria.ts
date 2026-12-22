@@ -252,39 +252,64 @@ export function inspectAcceptanceCriteria(body: string | null | undefined): {
         return { criteria: sectionCriteria(document, nodes), incomplete: false };
     }
     const { boundaries, candidates, lineStarts } = scanMarkdownLines(issue);
-    // Parse a bounded window from the safe block boundary before the first
-    // line that may mark a heading. A window without the heading moves on to
-    // the next such line past its complete blocks, which hold none.
-    let candidate = 0;
-    for (let attempt = 0; candidate < candidates.length && attempt < MAX_ACCEPTANCE_WINDOWS; attempt++) {
-        const start = boundaries[indexAtOrBefore(boundaries, candidates[candidate])];
+    const at = (start: number) => {
         const window = boundedAcceptanceMarkdown(issue.slice(start));
         const cut = window.cut || truncated;
         const document = parse(window.source);
         // With clipped input the last top-level block may be incomplete. A
         // top-level criterion section is usable only if its end is also visible.
         const tree = cut ? { ...document.tree, children: document.tree.children.slice(0, -1) } : document.tree;
-        // Unresolved reference links remain bracketed in rendered text. Their
-        // definitions could be outside this window, so they cannot rule out an
-        // earlier acceptance heading, even when a later literal label matches.
-        const heading = findAcceptanceHeading(tree, node => {
-            const label = toString(node);
-            return isAcceptanceLabel(label) || label.includes('[');
-        });
+        const heading = findAcceptanceHeading(tree, node => mayRenderAsAcceptanceLabel(toString(node)));
+        return { start, length: window.source.length, cut, document, tree, heading };
+    };
+    // The offset in `issue` of 1-based `line` of a window starting at `start`.
+    // Capping deep containers changes line lengths, not line numbers, so measure by line.
+    const lineOffset = (start: number, line: number) => lineStarts[indexAtOrBefore(lineStarts, start) + line - 1] ?? issue.length;
+    // Parse a bounded window from the safe block boundary before the first
+    // line that may mark a heading. A window without the heading moves on to
+    // the next such line past its complete blocks, which hold none.
+    let candidate = 0;
+    for (let attempt = 0; candidate < candidates.length && attempt < MAX_ACCEPTANCE_WINDOWS; attempt++) {
+        let view = at(boundaries[indexAtOrBefore(boundaries, candidates[candidate])]);
+        const isOpen = (found: NonNullable<typeof view.heading>) => view.cut && found.parent === view.tree
+            && !criteriaSection(found.parent, found.index).closed;
+        // A section the window ends in may fit one parsed from the boundary just before its heading.
+        if (view.heading && isOpen(view.heading)) {
+            const line = view.heading.parent.children[view.heading.index].position?.start.line;
+            const anchor = line === undefined ? view.start : boundaries[indexAtOrBefore(boundaries, lineOffset(view.start, line))];
+            if (anchor > view.start) view = at(anchor);
+        }
+        const { heading, tree, cut, document, start } = view;
         if (heading) {
             if (!isAcceptanceHeading(heading.parent.children[heading.index] as Heading)) return { criteria: [], incomplete: true };
-            const section = criteriaSection(heading.parent, heading.index);
-            if (cut && heading.parent === tree && !section.closed) return { criteria: [], incomplete: true };
-            return { criteria: sectionCriteria(document, section.nodes), incomplete: false };
+            if (isOpen(heading)) return { criteria: [], incomplete: true };
+            return { criteria: sectionCriteria(document, criteriaSection(heading.parent, heading.index).nodes), incomplete: false };
         }
         if (!cut) return { criteria: [], incomplete: false };
-        // Capping deep containers changes line lengths, not line numbers, so measure by line.
-        const lastLine = tree.children.at(-1)?.position?.end.line ?? 0;
-        const covered = lineStarts[indexAtOrBefore(lineStarts, start) + lastLine] ?? issue.length;
+        const lastLine = tree.children.at(-1)?.position?.end.line;
+        let covered = lastLine === undefined ? start : lineOffset(start, lastLine + 1);
+        if (covered <= start) {
+            // One block fills the window. Unless a heading or a list item, it
+            // holds no heading this search reads, so its lines may be skipped.
+            const only = document.tree.children[0];
+            if (!only || only.type === 'list' || only.type === 'heading') break;
+            covered = start + view.length;
+        }
         while (candidate < candidates.length && candidates[candidate] < covered) candidate++;
         if (candidate < candidates.length && boundaries[indexAtOrBefore(boundaries, candidates[candidate])] <= start) break;
     }
     return { criteria: [], incomplete: truncated || candidate < candidates.length };
+}
+
+/**
+ * Whether a heading's rendered text could be "Acceptance criteria" once its
+ * reference links resolve. Their definitions could be outside a window, so
+ * an unresolved one cannot rule out an earlier acceptance heading. A resolved
+ * `[text][label]`, `[text][]` or `[text]` renders as `text`.
+ */
+function mayRenderAsAcceptanceLabel(label: string): boolean {
+    if (isAcceptanceLabel(label)) return true;
+    return label.includes('[') && isAcceptanceLabel(label.replace(/\]\[[^\]]*\]/g, ']').replace(/!?\[|\]/g, ''));
 }
 
 function sectionCriteria(document: Document, nodes: readonly RootContent[]): AcceptanceCriterion[] {
