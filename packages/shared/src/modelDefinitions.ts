@@ -84,9 +84,6 @@ export const CODEX_MODELS: ModelInfo[] = [
   { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', shortName: 'GPT-6.2 Sol', shortAlias: 'gpt62-sol', githubLabel: 'llm-codex-gpt62-sol', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-sol', minAgentVersion: '0.169.0' },
   { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', shortName: 'GPT-6.1 Terra', shortAlias: 'gpt61-terra', githubLabel: 'llm-codex-gpt61-terra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.1-terra', minAgentVersion: '0.165.0' },
   { id: 'gpt-6-luna', name: 'GPT-6 Luna', shortName: 'GPT-6 Luna', shortAlias: 'gpt6-luna', githubLabel: 'llm-codex-gpt6-luna', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6-luna', minAgentVersion: '0.155.0' },
-  // Legacy Opus/Sonnet 5.5 (still served; superseded by the 5.6 models) stay selectable
-  { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
-  { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   // Superseded by GPT-6.3 Astra; a legacy entry that stays selectable
   { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'gpt62-astra', githubLabel: 'llm-codex-gpt62-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra', minAgentVersion: '0.169.0' },
   // Superseded by GPT-6.2 Astra and GPT-6.2 Sol; legacy entries that stay selectable

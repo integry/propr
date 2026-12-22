@@ -10,6 +10,19 @@ import { getReasoningLevelsForAgentType } from '../packages/shared/src/reasoning
 import { buildAgentModelLlmLabel } from '../packages/shared/src/labelUtils.ts';
 import { AGENT_DEFAULT_VERSIONS } from '../packages/core/src/agents/version/types.ts';
 
+test('selectable model IDs and GitHub labels belong to exactly one agent catalog', () => {
+    const ids = new Set<string>();
+    const labels = new Set<string>();
+    for (const [agent, models] of Object.entries(AGENT_MODELS)) {
+        for (const { id, githubLabel } of models) {
+            assert.ok(!ids.has(id), `Duplicate model ID in ${agent}: ${id}`);
+            assert.ok(!labels.has(githubLabel), `Duplicate GitHub label in ${agent}: ${githubLabel}`);
+            ids.add(id);
+            labels.add(githubLabel);
+        }
+    }
+});
+
 test('Mistral Medium uses the OpenRouter pricing model ID', () => {
     assert.strictEqual(
         MODEL_INFO_MAP['mistral-medium-3.5']?.openRouterId,
@@ -358,6 +371,7 @@ test('Pi Claude Opus/Sonnet 5.6 lead the Pi catalog; Pi Opus/Sonnet 5.5 stay as 
         ['pi-anthropic/claude-sonnet-5-5', 'sonnet55', 'llm-pi-sonnet55'],
     ] as const) {
         assert.ok(AGENT_DEFAULTS.pi.defaultModels.includes(legacy), `${legacy} stays selectable`);
+        assert.ok(!AGENT_DEFAULTS.codex.defaultModels.includes(legacy), `${legacy} is not a Codex model`);
         assert.ok(ids.indexOf(legacy) > ids.indexOf('pi-openrouter/mistralai/mistral-medium-3-5'), `${legacy} is in the legacy section`);
         assert.strictEqual(MODEL_INFO_MAP[legacy]?.shortAlias, alias);
         assert.strictEqual(MODEL_INFO_MAP[legacy]?.githubLabel, label);
