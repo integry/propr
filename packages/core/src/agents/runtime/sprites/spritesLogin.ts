@@ -38,8 +38,8 @@ export async function startSpriteLogin(pool: LoginPool, request: RemoteLoginRequ
     }
     const sprite: Sprite = slot.sprite;
     let closed: Promise<void> | undefined;
-    const close = () => closed ??= pool.discard(sprite).catch(error => {
-        logger.warn({ sprite: sprite.name, err: error }, 'Could not delete the Sprite used for an agent login');
+    const close = () => closed ??= pool.discard(sprite).catch(() => {
+        logger.warn({ sprite: sprite.name }, 'Could not delete the Sprite used for an agent login');
         throw new RemoteLoginCleanupError(() => pool.recheckLoginRemoval?.(sprite) ?? pool.discard(sprite));
     });
     try {

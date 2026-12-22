@@ -54,6 +54,8 @@ async function fixture(t: test.TestContext, availableBytes = 2 * 1024 ** 3) {
   db.prepare('INSERT INTO extension_oauth_pending VALUES(?,?)').run('pending-state-hash', 'oauth-pkce-verifier-canary');
   db.prepare('INSERT INTO extension_oauth_audit(server_name, action, actor) VALUES(?,?,?)').run('documentation', 'connect', '1');
   db.prepare('INSERT INTO plugin_installations VALUES(?,?)').run('example-pack', JSON.stringify({ verbosity: 'quiet' }));
+  db.prepare('INSERT INTO plugin_secrets VALUES(?,?,?)').run('$runtime:sprites', 'active', 'sprite-current-sealed-canary');
+  db.prepare('INSERT INTO plugin_secrets VALUES(?,?,?)').run('$runtime:sprites', 'run:fixture', 'sprite-recovery-sealed-canary');
   db.prepare('INSERT INTO plugin_secrets VALUES(?,?,?)').run('example-pack', 'example-token', 'plugin-connection-secret-canary');
   db.prepare('INSERT INTO plugin_webhook_keys VALUES(?,?,?,?)').run('example-pack', 1, 'webhook-key-hash-canary', 'webhook-installation-key-canary');
   db.prepare('INSERT INTO plugin_audit(plugin_id, action, actor) VALUES(?,?,?)').run('example-pack', 'install', '1');
@@ -153,7 +155,7 @@ test('real WAL writer: coherent restorable customer database, integrity, metadat
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM plugin_secrets').get().n, 0);
       assert.equal(JSON.parse(db.prepare('SELECT settings FROM plugin_installations').get().settings).verbosity, 'quiet');
       assert.equal(db.prepare('SELECT action FROM plugin_audit').get().action, 'install');
-      assert.equal(data.includes(Buffer.from('plugin-connection-secret-canary')), false);
+      for (const canary of ['plugin-connection-secret-canary', 'sprite-current-sealed-canary', 'sprite-recovery-sealed-canary']) assert.equal(data.includes(Buffer.from(canary)), false);
       // The webhook installation key is the URL's unguessable segment: erased, so a restore gets a new one on first use.
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM plugin_webhook_keys').get().n, 0);
       assert.equal(data.includes(Buffer.from('webhook-installation-key-canary')), false);

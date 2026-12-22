@@ -1,4 +1,5 @@
 import { assertNativeLogAdmission } from '../../diagnostics/managedLogRuntime.js';
+import { spriteEnvironmentCredential, type SpriteCredentialStore } from './sprites/spriteCredentials.js';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import { extensionLaunchRefusal } from './extensionCapabilities.js';
 import { randomUUID } from 'node:crypto';
@@ -21,7 +22,7 @@ import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
 import { prepareSpriteRun, spriteInbox, spriteRunWorkdir, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
 import type { AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
 import { spriteCapacityConfig } from '@propr/shared';
-import { spriteExecutionHandle, spritesRuntimeAdmission } from './sprites/spritesAdmission.js';
+import { spriteExecutionHandle, removeSpriteExecution, spritesRuntimeAdmission } from './sprites/spritesAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import logger from '../../utils/logger.js';
 import { LiveOutputLog } from '../impl/utils/liveOutputLog.js';
@@ -75,10 +76,35 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     /** How long a finished run that nobody released keeps its Sprite (tests shorten it). */
     retention: SpriteRunRetention = SPRITE_RUN_RETENTION;
     private closing?: Promise<void>;
+    private readonly retiring = new Set<Promise<void>>();
     private startupRetry?: NodeJS.Timeout;
 
     /** Admitted at dispatch; see `spritesRuntimeAdmission`. */
-    readonly admission = spritesRuntimeAdmission(() => this.requireToken(), token => this.sdk(token), async token => (await this.getPool(token)).listTaskSprites());
+    readonly admission = spritesRuntimeAdmission(async () => {
+        const { identity } = await this.credential();
+        if (!identity) throw new Error('Sprites admission needs a configured token');
+        return identity;
+    }, async () => (await this.getPool(await this.requireToken())).listTaskSprites(), handle => this.removeExecution(handle));
+
+    private async credential() {
+        if (!this.credentials) return spriteEnvironmentCredential(this.environment);
+        const credential = await (await this.credentials()).current();
+        // Drain old local warm pools with their own SDK. Checked-out slots retain
+        // their client and lease; release on a closed pool deletes the old Sprite.
+        for (const [token, pool] of this.pools) {
+            if (token === credential.token) continue;
+            this.pools.delete(token); this.inventories.delete(token);
+            const close = pool.then(old => old.close()).catch(() => logger.warn('Could not retire a previous Sprite pool'));
+            this.retiring.add(close);
+            void close.finally(() => this.retiring.delete(close));
+        }
+        return credential;
+    }
+    private async removeExecution(handle: string) {
+        const remove = async (token: string, raw: string) => removeSpriteExecution(await this.sdk(token), raw);
+        if (this.credentials) return (await this.credentials()).recover(handle, remove);
+        return remove(await this.requireToken(), handle);
+    }
 
     private async sdk(token: string): Promise<SpriteClient> {
         process.env.SPRITES_CLIENT_SIGNALS ??= '0';
@@ -86,19 +112,25 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         return typeof client === 'function' ? await client(token) : client ?? new (await import('@fly/sprites')).SpritesClient(token);
     }
 
-    private requireToken() {
-        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+    private async requireToken() {
+        const { token } = await this.credential();
         if (!token) throw new Error('Sprites admission needs SPRITES_TOKEN or PROPR_SPRITES_TOKEN to identify and reach the runner');
         return token;
     }
 
+    private readonly loadPackages: SpritePackageSource;
+    private readonly credentials?: () => Promise<SpriteCredentialStore>;
     constructor(private readonly client?: SpriteClient | ((token: string) => Promise<SpriteClient>), private readonly environment = process.env,
         private readonly poolRedis?: SpritePoolRedis,
         // Sprites have no image: the list Sprites accepted is installed while provisioning. It is
         // re-checked against the Sprite base image's package index (Ubuntu, detected from each new
         // Sprite) before a Sprite is provisioned with it, not when a warm Sprite's checkpoint has it.
         // Each new Sprite also reports its distribution and apt sources (`detectBase`).
-        private readonly loadPackages: SpritePackageSource = Object.assign(remoteRuntimePackageSource('sprites'), { detectBase: detectSpritePackageBase })) {}
+        options: SpritePackageSource | { loadPackages?: SpritePackageSource; credentials?: () => Promise<SpriteCredentialStore> } = {}) {
+        const supplied = typeof options === 'function' ? { loadPackages: options } : options;
+        this.loadPackages = supplied.loadPackages ?? Object.assign(remoteRuntimePackageSource('sprites'), { detectBase: detectSpritePackageBase });
+        this.credentials = supplied.credentials;
+    }
 
     /**
      * Inferred from the task pool size: the Settings override (Redis), else `PROPR_SPRITES_MAX` or the
@@ -106,14 +138,14 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
      * token, or before the pool can be reached, the environment's pool size.
      */
     async capacity(): Promise<AgentRuntimeCapacity> {
-        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        const { token } = await this.credential();
         if (token && !this.closing) {
             try {
                 await this.getPool(token);
                 const pooled = await this.inventories.get(token)?.capacity();
                 if (pooled) return pooled;
-            } catch (error) {
-                logger.debug({ error: String(error) }, 'Sprite pool unavailable; inferring the Sprites limit from the environment');
+            } catch {
+                logger.debug('Sprite pool unavailable; inferring the Sprites limit from the environment');
             }
         }
         const { poolSize } = spriteCapacityConfig(this.environment);
@@ -122,7 +154,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
 
     close(): Promise<void> {
         clearTimeout(this.startupRetry);
-        return this.closing ??= Promise.allSettled([...this.pools.values()].map(async pool => (await pool).close())).then(() => {});
+        return this.closing ??= Promise.allSettled([...this.retiring, ...[...this.pools.values()].map(async pool => (await pool).close())]).then(() => {});
     }
 
     unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec) {
@@ -132,9 +164,11 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     }
 
     async initialize() {
-        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
-        if (!token || this.closing) return;
-        try { await this.getPool(token); }
+        try {
+            const { token } = await this.credential();
+            if (!token || this.closing) return;
+            await this.getPool(token);
+        }
         catch {
             logger.warn('Sprite pool initialization failed. Will retry in five minutes or at the next launch.');
             if (!this.closing) this.startupRetry = setTimeout(() => void this.initialize(), 5 * 60_000).unref();
@@ -142,7 +176,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
-        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        const { token } = await this.credential();
         if (!token || this.closing) return 'unavailable';
         const cwd = spriteRunWorkdir(taskId);
         return startupStep(AbortSignal.timeout(30_000), async () => {
@@ -165,7 +199,8 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         });
     }
 
-    private getPool(token: string) {
+    private getPool(token: string): Promise<SpritePool> {
+        if (this.closing) return Promise.reject(new Error('Sprites runtime is closed'));
         let pool = this.pools.get(token);
         if (!pool) {
             const load = async () => {
@@ -173,9 +208,9 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 // Embedded clients can supply an already managed Sprite (including the live smoke test).
                 const inventory = sdk.listAllSprites && sdk.getSprite
                     ? await SpriteInventory.open({ listAllSprites: sdk.listAllSprites.bind(sdk), getSprite: sdk.getSprite.bind(sdk),
-                        deleteSprite: sdk.deleteSprite.bind(sdk) }, this.environment, this.poolRedis)
+                        deleteSprite: sdk.deleteSprite.bind(sdk) }, this.environment, this.poolRedis, Boolean(this.credentials))
                     : undefined;
-                this.inventories.set(token, inventory);
+                if (this.pools.get(token) === pool) this.inventories.set(token, inventory);
                 return new SpritePool(sdk, inventory, this.loadPackages);
             };
             pool = load();
@@ -190,8 +225,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
      * The Sprite is deleted when the returned process is closed.
      */
     async startLogin(request: RemoteLoginRequest): Promise<RemoteLoginProcess> {
-        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
-        if (!token) throw new Error('Set PROPR_SPRITES_TOKEN to log in to agents on Sprites');
+        const token = await this.requireToken();
         if (this.closing) throw new Error('Sprites runtime is closed');
         if (!SPRITES_AGENT_TYPES.includes(request.agentType)) throw new Error(`Sprites cannot run the ${request.agentType} login`);
         process.env.SPRITES_CLIENT_SIGNALS ??= '0';
@@ -207,15 +241,14 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         const extensionRefusal = extension && extensionLaunchRefusal(this, extension.requires);
         if (extensionRefusal) throw extensionRefusal;
         assertNativeLogAdmission(options.diagnostics);
-        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
-        if (!token) throw new Error('Set SPRITES_TOKEN or PROPR_SPRITES_TOKEN in the worker environment to run agents on Sprites. On Fly, the variable must reach the ProPR app container. Rerun propr deploy fly after adding it as an app secret.');
+        if (!this.credentials && !spriteEnvironmentCredential(this.environment).token) throw new Error('Set SPRITES_TOKEN or PROPR_SPRITES_TOKEN in the worker environment to run agents on Sprites. On Fly, the variable must reach the ProPR app container. Rerun propr deploy fly after adding it as an app secret.');
         // Named networks, private MCP endpoints and malformed policies stay refused.
         // URL MCP servers go through the extension gateway: a restricted Sprite allows its host too.
         const networkPolicy = spriteNetworkPolicy(spec, extension?.gatewayUrl ? [extension.gatewayUrl] : []);
         const forwardTarget = mcpForwardTarget(spec, this.environment, extension?.gatewayUrl);
         process.env.SPRITES_CLIENT_SIGNALS ??= '0';
         if (this.closing) throw new Error('Sprites runtime is closed');
-        const pool = this.getPool(token);
+        let pool: ReturnType<SpritesRuntime['getPool']> | undefined;
         options = { ...options, extraEnvVars: { ...options.extraEnvVars } };
         const envDefaults = networkPolicy ? AGENT_EGRESS_RESTRICTED_ENV[spec.profile.agentType] : undefined;
         const diagnostics: string[] = [];
@@ -249,9 +282,13 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             const refusal = await startupStep(signal, () => admitCostExecution('sprites', [], { ...options, agentRun: { spec } }));
             if (refusal) return refuseCostExecution(refusal, options.preserveOutputOnTimeout ?? false);
             const inputPath = `${spriteRunWorkdir(options.taskId)}/${randomUUID()}.json`;
+            const credential = await this.credential();
+            const { token } = credential;
+            if (!token) throw new Error('Connect a Sprites token in Settings → Maintenance → Agent runtime.');
+            pool = this.getPool(token);
             const launch = { spec, options, token, inputPath, skillFiles: extension?.skillFiles };
             const validated = validateSpriteRun(launch, envDefaults);
-            const ready = await startupStep(signal, () => pool);
+            const ready = await startupStep(signal, () => pool!);
             const { sprite, version, prepared, checkedOutAt, queueMs, provisioningMs, restoreMs, packageInstallMs, packageServerInstallMs } = await startupStep(signal, async () => {
                 let waitIndex = -1;
                 const acquired = await ready.acquire(signal, { onWaiting(message) {
@@ -267,7 +304,12 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 const admission = options.executionAdmission;
                 if (admission) {
                     signal = AbortSignal.any([signal, admission.signal]);
-                    await startupStep(signal, () => admission.attach(spriteExecutionHandle(acquired.sprite.name, inputPath)))
+                    await startupStep(signal, async () => {
+                        const raw = spriteExecutionHandle(acquired.sprite.name, inputPath);
+                        // Before Settings is used, legacy environment-only handles stay compatible.
+                        if (this.credentials && credential.revision) await (await this.credentials()).attach(raw, token, signal, handle => admission.attach(handle));
+                        else await admission.attach(raw);
+                    })
                         .catch(error => { ready.releaseInBackground(acquired); throw error; });
                 }
                 let prepared: ReturnType<typeof prepareSpriteRun> | undefined;
@@ -361,9 +403,9 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             if (readDeadline.signal.aborted) {
                 // The SDK read itself cannot be cancelled. Never restore or reuse this Sprite.
                 slot.lease?.throwIfAborted();
-                return (await pool).discard(slot.sprite);
+                return (await pool!).discard(slot.sprite);
             }
-            await (await pool).release(slot, commit);
+            await (await pool!).release(slot, commit);
         })();
         // A finished run's Sprite stays checked out only for a bounded time: a caller that keeps
         // it (an unreturned result) or never releases it must not hold the slot and its lease forever.
