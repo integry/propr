@@ -10,6 +10,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { toString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
+import { trimHorizontal, trimTrailing } from './reviewMarkdownText.js';
 
 export interface AcceptanceCriterion {
     /** Stable id by position: AC1, AC2, ...; prefixed with the issue number (`#12-AC2`) when several issues contribute. */
@@ -49,12 +50,8 @@ const MAX_PARSED_LENGTH = 65_536;
 const MAX_PARSED_LINES = 2_000;
 /** The most block quotes and list items one line may open, as in `- > - > …`. */
 const MAX_LINE_CONTAINERS = 8;
-/** A line opening more containers than MAX_LINE_CONTAINERS. */
-const TOO_DEEP = /^[ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)){9}/;
-/** One block quote or list marker with the spaces after it; `y` so markers are read in sequence. */
+/** Sticky: read each successive marker at the cursor, never search ahead. */
 const CONTAINER_MARKER = /(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)/y;
-/** `- - - -` and the like are a thematic break, not nested lists. */
-const THEMATIC_BREAK = /^[ \t]*([-*_])(?:[ \t]*\1)*[ \t]*$/;
 
 export const ACCEPTANCE_CRITERION_STATUS_LABEL: Record<AcceptanceCriterionStatus, string> = {
     met: 'met',
@@ -78,18 +75,31 @@ interface Document { source: string; tree: Root; cut: boolean }
  * the lines before it, such as a fenced code block in a quote or a list item.
  */
 function capContainers(line: string): string {
-    if (!TOO_DEEP.test(line) || THEMATIC_BREAK.test(line)) return line;
     const indent = /^[ \t]*/.exec(line)![0].length;
-    const markers: string[] = [];
-    let end = indent;
     CONTAINER_MARKER.lastIndex = indent;
+    let count = 0;
+    let keepEnd = indent;
+    let last = '';
+    let end = indent;
+    let quoted = false;
     for (let match = CONTAINER_MARKER.exec(line); match; match = CONTAINER_MARKER.exec(line)) {
-        markers.push(match[0]);
+        count++;
         end = CONTAINER_MARKER.lastIndex;
+        if (count < MAX_LINE_CONTAINERS) keepEnd = end;
+        else {
+            if (count === MAX_LINE_CONTAINERS) last = match[0];
+            if (match[0][0] === '>') quoted = true;
+        }
     }
-    const dropped = markers.slice(MAX_LINE_CONTAINERS - 1);
-    const last = dropped.some(marker => marker.startsWith('>')) ? '> ' : dropped[0];
-    return `${line.slice(0, indent)}${markers.slice(0, MAX_LINE_CONTAINERS - 1).join('')}${last}${line.slice(end)}`;
+    if (count <= MAX_LINE_CONTAINERS) return line;
+    // A thematic break looks like repeated list markers. Keep it as a break.
+    const marker = line[indent];
+    if (marker === '-' || marker === '*') {
+        let i = indent;
+        while (i < line.length && (line[i] === marker || line[i] === ' ' || line[i] === '\t')) i++;
+        if (i === line.length) return line;
+    }
+    return line.slice(0, keepEnd) + (quoted ? '> ' : last) + line.slice(end);
 }
 
 /** `markdown` up to the first line past the parse bounds, with each line nested too deep capped, and whether the bounds left text out. */
@@ -152,7 +162,7 @@ function inlineSource(document: Document, node: Parent): string {
     pieces.push(document.source.slice(position, last));
     // Each comment reads as one space, with the spaces beside it, so the text around it is neither joined nor
     // spread; the spaces within the text, such as in a literal, and its line breaks stay as written.
-    return pieces.map(piece => piece.replace(/^[ \t]+|[ \t]+$/g, '')).filter(Boolean).join(' ');
+    return pieces.map(trimHorizontal).filter(Boolean).join(' ');
 }
 
 /** `Acceptance criteria`, optionally emphasised and followed by a colon. */
@@ -197,13 +207,16 @@ function itemParts(document: Document, item: ListItem | List, parts: string[] = 
 const EMPTY_TASK = /^\[[ xX]\]$/;
 
 /** Line breaks and the indentation of continuation lines read as one space; the spaces within a line, such as in a literal, stay as written. */
-const LINE_BREAK = /[ \t]*\r?\n[ \t]*/g;
-
 function joinParts(parts: readonly string[]): string {
-    return parts
-        .map(part => part.replace(LINE_BREAK, ' ').trim())
-        .filter(Boolean)
-        .reduce((text, part) => (text ? `${text}${/[:;,.]$/.test(text) ? ' ' : '; '}${part}` : part), '');
+    const pieces: string[] = [];
+    let separator = '';
+    for (const part of parts) {
+        const text = part.split(/\r?\n/).map(trimHorizontal).join(' ').trim();
+        if (!text) continue;
+        pieces.push(separator, text);
+        separator = /[:;,.]$/.test(text) ? ' ' : '; ';
+    }
+    return pieces.join('');
 }
 
 /**
@@ -267,12 +280,6 @@ const STATUS_PATTERNS: ReadonlyArray<[AcceptanceCriterionStatus, RegExp]> = [
     ['not_met', /^(?:not[ \t]+met|unmet|partially[ \t]+met|partial)\b/i],
     ['met', /^met\b/i],
 ];
-
-function trimTrailing(text: string, characters: string): string {
-    let end = text.length;
-    while (end > 0 && characters.includes(text[end - 1])) end--;
-    return text.slice(0, end);
-}
 
 /**
  * One per-criterion statement, e.g. `**AC2:** met — \`src/a.ts\``,
