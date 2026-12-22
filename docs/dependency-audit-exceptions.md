@@ -1,38 +1,5 @@
 # Dependency audit exception
 
-## plist GHSA-rwwr-mcmf-whxp
-
-**Not applicable to the locked `plist` 3.1.1. Recorded 2026-12-22.**
-[GHSA-rwwr-mcmf-whxp](https://github.com/advisories/GHSA-rwwr-mcmf-whxp)
-(high) is unmemoized recursion in plist's binary property-list parser
-(`parseBinary`). The fix is in `plist` 5.0.1. The advisory was published on
-2026-11-06 and updated on 2026-12-21 to cover every `plist < 5.0.1`. After that
-update, `npm run desktop:audit:packaging` started failing through the dev-only
-`@electron/osx-sign`, `@electron/packager`, `@electron/universal` and
-`@electron-forge/*` chain. The runtime audit is not affected.
-
-`plist` 3.1.1 has no binary parser. Its published files contain only
-`lib/parse.js` (XML via `@xmldom/xmldom`) and `lib/build.js`, and nothing
-mentions `parseBinary` or `bplist`. The vulnerable function first appears in
-the 5.x rewrite. Upgrading is not a drop-in change. The latest
-`@electron/osx-sign` (2.7.2), `@electron/packager` (20.3.1) and
-`@electron/universal` (3.0.6) still declare `plist ^3`, and they use
-`import plist from 'plist'`. plist 5 is ESM-only and has no default export, so
-an override would break macOS packaging and signing.
-
-The audit wrapper (`scripts/audit-dependencies.mjs`) treats the advisory as not
-applicable only when all of these hold:
-- the cause matches this advisory exactly (URL, `<5.0.1` range, `high` severity);
-- every `plist` resolved in `package-lock.json` is a reviewed version without
-  `parseBinary` (currently only 3.1.1);
-- every dependent package's findings trace back only to that advisory.
-
-Any other locked plist version, a changed advisory range or severity, or
-another advisory on the chain blocks again. CI prints the advisory and affected
-packages every time the exception applies. `test/dependencyAudit.test.mjs`
-covers these rules and the committed lockfile. Remove this exception once the
-Electron packages declare plist 5.0.1 or later.
-
 ## minimatch GHSA-g3hv-75wg-m249
 
 **minimatch GHSA-g3hv-75wg-m249, remediated 2026-10-31 without an exception.**
