@@ -15,6 +15,12 @@ Use a client that supports remote MCP with browser sign-in. Enable MCP on your P
 
 If your client supports reusable skills, install the [ProPR Dot worker skill](https://github.com/integry/propr/tree/main/skills/propr-dot-worker) from the matching ProPR release using the client's skill installation process. Install the entire `skills/propr-dot-worker` folder, or add its `SKILL.md` as reusable instructions if that is how your client manages skills. This is a separate step from connecting the MCP server; neither step starts a loop. The live worker may also expose `get_dot_worker_instructions` for a short, read-only guide. That tool neither grants permission nor starts work. The skill is for the external worker client, not the ProPR Extension Library, which would attach instructions to ProPR tasks instead. A client without a compatible MCP OAuth connection or skill installation flow does not gain those capabilities from this guide.
 
+### Identify each connected Dot
+
+Use the **same worker endpoint** for every Dot, but authorize a **separate connection** for each. To match a Dot to its row in **Connected apps**, ask it to call `get_dot_worker_instructions` and return just its `workerConnectionId`. Compare that value to the row's **Worker connection ID**. This read does not check the queue. The ID is a reference, not a credential: knowing it cannot claim, renew or complete work.
+
+Each connection can compete for eligible work in the shared queue, but only the claimant can update its live lease. Refreshing a connection's OAuth token keeps its ID. Revoking a grant disables that connection without revoking other Dots; authorizing a replacement creates a new ID. If two Dots report the same ID, they are using the same authorization and ProPR cannot distinguish them. Connect each separately before assigning different wake mailboxes. A Dot's name or email address is not proof of its identity.
+
 <a id="email-wake" />
 
 ### Optional email wake

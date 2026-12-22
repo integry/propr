@@ -206,9 +206,10 @@ export function renderConnectedApp(grant: ConnectedAppGrant, csrfField: string, 
   const repositories = grant.repositories.filter(repo => !seen.has(repo.toLowerCase()) && !!seen.add(repo.toLowerCase()));
   const hidden = repositories.slice(REPOSITORY_PREVIEW_LIMIT);
   const connected = new Date(grant.createdAt).toISOString();
+  const idLabel = grant.scopes.includes(DOT_WORKER_SCOPE) ? 'Worker connection ID' : 'ID';
   return `<li class="app"><div class="app-head"><div class="app-title"><span class="app-icon">${appIcon}</span><h2 title="${escape(grant.clientName)}">${escape(grant.clientName)}</h2></div>`
     + `<form method="post" action="/mcp/apps/revoke">${csrfField}<input type="hidden" name="grant" value="${escape(grant.id)}"><button class="revoke" aria-label="Revoke access for ${escape(grant.clientName)} (ID: ${escape(grant.id)})">Revoke access</button></form></div>`
-    + `<div class="app-body"><p class="meta"><span title="${connected}">Connected ${relativeTime(grant.createdAt)}</span>${activityMeta(activity)}<span aria-hidden="true">•</span><span class="meta-id">ID: <span class="chip" title="${escape(grant.id)}">${escape(grant.id)}</span></span></p>`
+    + `<div class="app-body"><p class="meta"><span title="${connected}">Connected ${relativeTime(grant.createdAt)}</span>${activityMeta(activity)}<span aria-hidden="true">•</span><span class="meta-id">${idLabel}: <span class="chip" title="${escape(grant.id)}">${escape(grant.id)}</span></span></p>`
     + `<div role="group" aria-labelledby="scopes-${escape(grant.id)}"><p class="label" id="scopes-${escape(grant.id)}">Permissions</p><ul class="chips">${orderScopes(grant.scopes).map(scope => `<li><span class="scope">${escape(scope)}</span></li>`).join('')}</ul></div>`
     + `<div role="group" aria-labelledby="repos-${escape(grant.id)}"><p class="label" id="repos-${escape(grant.id)}">Repositories</p>${grant.scopes.includes(DOT_WORKER_SCOPE) ? '<p>Enabled monitored repositories, only through assigned work.</p>' : chipList(repositories.slice(0, REPOSITORY_PREVIEW_LIMIT))}`
     + (hidden.length ? `<details class="more"><summary><span class="collapsed">+ ${hidden.length} more ${hidden.length === 1 ? 'repository' : 'repositories'}</span><span class="expanded">Show fewer</span></summary>${chipList(hidden)}</details>` : '')

@@ -181,6 +181,40 @@ test('worker instructions do not claim, empty polls are real evidence and a refr
   assert.deepEqual((await checklist()).dotWorkerSetup, { endpointUrl: worker, oauthAuthorization: 'not_authorized', oauthPolling: 'not_seen' });
 });
 
+test('separate connections for one administrator can identify themselves but cannot adopt another connection’s lease', async t => {
+  const f = await fixture(t);
+  const a = await f.connect();
+  const b = await f.connect();
+  const identity = async (token: string) => toolValue(await tool(f, token, 'get_dot_worker_instructions')).workerConnectionId;
+  const [aId, bId] = await Promise.all([identity(a.access_token), identity(b.access_token)]);
+  assert.equal(aId, (await f.workerOAuth.verifyAccessToken(a.access_token)).extra.grantId);
+  assert.equal(bId, (await f.workerOAuth.verifyAccessToken(b.access_token)).extra.grantId);
+  assert.notEqual(aId, bId);
+  const page = await f.request('/mcp/apps').then(r => r.text());
+  for (const id of [aId, bId]) assert.ok(page.includes(`Worker connection ID: <span class="chip" title="${id}">${id}</span>`));
+  assert.equal(f.marked.size, 0, 'looking up an identity is not a poll');
+
+  const task = { id: randomUUID(), repository: repo, kind: 'execute' as const, model: 'synthetic-model',
+    baseSha: 'b'.repeat(40), prompt: 'Return the synthetic marker.', expiresAt: Date.now() + 60_000 };
+  await f.queue.enqueue(task);
+  const { assignment } = toolValue(await tool(f, a.access_token, 'claim_dot_work', { repository: repo }));
+  assert.equal(assignment.id, task.id);
+  assert.deepEqual(toolValue(await tool(f, b.access_token, 'claim_dot_work', { repository: repo })), { assignment: null });
+  const fence = { repository: repo, id: task.id, lease: assignment.lease };
+  const progress = { stage: 'testing', message: 'Checked synthetic fixture.' };
+  const result = { status: 'succeeded', summary: 'Synthetic marker.' };
+  assert.deepEqual(toolValue(await tool(f, b.access_token, 'heartbeat_dot_work', fence)), { leaseExpiresAt: null });
+  assert.deepEqual(toolValue(await tool(f, b.access_token, 'report_dot_work_progress', { ...fence, progress })), { accepted: false });
+  assert.deepEqual(toolValue(await tool(f, b.access_token, 'complete_dot_work', { ...fence, result })), { accepted: false });
+
+  const replacement: Tokens = await (await f.refresh(a)).json();
+  assert.equal(await identity(replacement.access_token), aId);
+  assert.equal((await f.posted('/mcp/apps/revoke', { csrf, grant: bId })).status, 302);
+  assert.equal((await call(f, b.access_token, 'tools/list')).status, 401);
+  assert.equal((await f.refresh(b)).status, 400);
+  assert.deepEqual(toolValue(await tool(f, replacement.access_token, 'complete_dot_work', { ...fence, result })), { accepted: true });
+});
+
 test('last work check is historical OAuth claim evidence, not a heartbeat, tool read or failed poll', async t => {
   const f = await fixture(t);
   const token = (await f.connect()).access_token;
