@@ -137,7 +137,7 @@ async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promi
 
 export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: PersistMatrix): Promise<JobResult> {
     // Read through the issue queue's own connection, and only when a request is deferred.
-    const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.client);
+    const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.getBackend().client);
     const retryRuns = queueRetryRunEvidence(() => issueQueue);
     return handleDispatchWithDeps(job, {
         persistMatrix,
