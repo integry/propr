@@ -42,7 +42,7 @@ function aroundTransactions(queue: Queue, around: (exec: () => Promise<unknown>)
     transaction.exec = () => around(exec);
     return transaction;
   } });
-  return new Proxy(queue, { get: (target, prop) => prop === 'client' ? target.client.then(hooked) : bind(target, prop) });
+  return new Proxy(queue, { get: (target, prop) => prop === 'getBackend' ? () => ({ client: target.getBackend().client.then(hooked) }) : bind(target, prop) });
 }
 
 test('a requested run whose transaction never reached Redis leaves no child and no record, and its retry adds and records it', { skip, timeout: 30_000 }, async () => {

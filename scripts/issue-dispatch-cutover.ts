@@ -6,6 +6,7 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import knex from 'knex';
 import { Queue } from 'bullmq';
+import { assertCompatibleQueueLayout } from '../packages/core/src/queue/queueCompatibility.js';
 import {
     activateIssueDispatchCutover, inspectDurableDispatchWork, inspectLegacyDispatchWork,
     listLiveIssueDeliveries, prepareIssueDispatchCutover, readIssueDispatchMode, rollbackIssueDispatch,
@@ -51,6 +52,7 @@ async function main() {
     const queue = new Queue(queueName, { connection: { host, port, retryStrategy: () => null, maxRetriesPerRequest: 1 },
         skipMetasUpdate: true });
     try {
+        await assertCompatibleQueueLayout(await queue.getBackend().client, [queueName], queue.opts.prefix);
         const mode = await readIssueDispatchMode(database);
         if (command === 'status') {
             console.log(JSON.stringify({ database: filename, redis: { host, port, queue: queueName }, mode,

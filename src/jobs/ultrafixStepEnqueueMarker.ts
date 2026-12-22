@@ -28,7 +28,7 @@ const STEP_ENQUEUE_TTL_SECONDS = 24 * 60 * 60;
 export const ULTRAFIX_STEP_ENQUEUE_GRACE_MS = 10 * 60_000;
 
 /** Every BullMQ state in which a job has not finished yet. */
-export const LIVE_QUEUE_JOB_STATES = ['waiting', 'active', 'delayed', 'prioritized', 'waiting-children', 'paused'] as const;
+export const LIVE_QUEUE_JOB_STATES = ['waiting', 'active', 'delayed', 'prioritized', 'waiting-children'] as const;
 
 /** Outstanding-work reason when the loop's current step was enqueued recently and has not finished. */
 export const STEP_RECENTLY_ENQUEUED_REASON = 'step_recently_enqueued';
@@ -104,7 +104,7 @@ export async function findLiveCurrentEpochStep(
         jobState = 'unreadable';
     }
     if (jobState === 'completed' || jobState === 'failed') return null;
-    if ((LIVE_QUEUE_JOB_STATES as readonly string[]).includes(jobState)) {
+    if (jobState === 'paused' || (LIVE_QUEUE_JOB_STATES as readonly string[]).includes(jobState)) {
         // Live: its continuation owns the loop. Look again after the grace period at the latest.
         return { retryDelayMs: Math.max(graceEndsAt - now, graceMs), jobState };
     }

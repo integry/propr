@@ -1,3 +1,4 @@
+import { checkRuntimeQueueLayout } from '@propr/core';
 import { readDotWorkerConfig } from '@propr/core';
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
 import { closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob } from '@propr/core';
@@ -163,6 +164,7 @@ export interface StartedWorker {
 }
 
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
+    await checkRuntimeQueueLayout();
     // Opt-in (Fly legacy Docker): the API is already serving; only the worker
     // waits for a Docker daemon that is still booting.
     await waitForDockerApiAtStartup({ logger, signal: options.signal });
