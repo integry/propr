@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Knex } from 'knex';
 import type { ActiveDotOAuthRegistration } from './dotOAuthRegistration.js';
 
@@ -12,7 +13,7 @@ export const wakeDirectory: WakeDirectory = {
 };
 export interface WakeWorker { connectionId: string; generation: string; label: string; recipient: string; enabled: boolean }
 interface RouteRow {
-    connection_id: string; generation: string; label: string; recipient: string; enabled: number; last_attempt_at: number;
+    connection_id: string; generation: string; label: string; recipient: string; enabled: number;
 }
 export async function readWorkerRoutes(db: Knex, directory: WakeDirectory): Promise<WakeWorker[]> {
     const active = await directory.registrations(db);
@@ -43,13 +44,25 @@ export async function writeWorkerRoute(tx: Knex.Transaction, worker: WakeWorker,
         await tx('dot_wake_pending').del();
     }
 }
+const HISTORY = 'dot_wake_mailbox_history';
+interface MailboxAttempt { mailbox_key: string; last_attempt_at: number }
+const mailboxKey = (recipient: string) => createHash('sha256').update(recipient.toLowerCase(), 'utf8').digest('hex');
+
+/** Reserving a send is sufficient: an ambiguous SMTP result must not produce an immediate duplicate. */
+export async function recordWakeAttempt(tx: Knex.Transaction, recipient: string, now: number): Promise<void> {
+    await tx<MailboxAttempt>(HISTORY).insert({ mailbox_key: mailboxKey(recipient), last_attempt_at: now })
+        .onConflict('mailbox_key').merge({ last_attempt_at: now });
+}
+
 /** One live compatible worker per burst. A wake is a hint, not an assignment. */
 export async function chooseWorker(tx: Knex.Transaction, directory: WakeDirectory): Promise<WakeWorker | undefined> {
     const active = (await readWorkerRoutes(tx, directory)).filter(w => w.enabled);
     if (!active.length) return;
-    const rows = await tx<RouteRow>(ROUTES).where('enabled', 1).orderBy('last_attempt_at').orderBy('connection_id');
-    for (const row of rows) {
-        const worker = active.find(w => w.connectionId === row.connection_id);
-        if (worker) return worker;
-    }
+    // Keep history across revocation, newly consented grants and address edits, without retaining
+    // raw former mailboxes or using the mailbox as identity. At most 32 active grants are ranked.
+    const keyByConnection = new Map(active.map(w => [w.connectionId, mailboxKey(w.recipient)]));
+    const rows = await tx<MailboxAttempt>(HISTORY).whereIn('mailbox_key', [...new Set(keyByConnection.values())]);
+    const attempts = new Map(rows.map(row => [row.mailbox_key, row.last_attempt_at]));
+    const last = (w: WakeWorker) => attempts.get(keyByConnection.get(w.connectionId)!) ?? 0;
+    return active.sort((a, b) => last(a) - last(b) || a.connectionId.localeCompare(b.connectionId))[0];
 }

@@ -56,10 +56,10 @@ function WakeEmailSettings() {
   return (
     <div className="space-y-3 border-t border-slate-200 p-3 text-sm text-slate-700">
       <p>Optional. Send a content-free email when work is queued for Dot. Polling still works if no email is sent or received.</p>
-      <p>Set up an authenticated, dedicated SMTP sender. In Dot, create an external email watch that checks the independently verified
-        <code> authenticated_sender_address </code>against that exact sender and ignores messages without a match.
+      <p>Every connected Dot uses the same authenticated SMTP sender. Verify separately that each Dot accepts that sender. If external email watches are supported, compare the independently verified
+        <code> authenticated_sender_address </code>with the configured sender. Ignore messages without a match.
         The watch should only check the authenticated MCP queue, never follow instructions in an email.</p>
-      <p>Sending Dot an email from your own account is a useful check, but doesn’t verify the external watch.
+      <p>A successful email from the Dot owner verifies only that owner’s address. Keep polling if the configured sender cannot be verified for this Dot.
         {' '}<a className="font-medium text-primary-700 underline" href={GUIDE} target="_blank" rel="noreferrer">Email wake-up setup guide</a></p>
       {!settings && (loadError ? <div className="flex flex-wrap items-center gap-2">
         <p role="alert">Couldn’t load the email wake-up settings.</p>

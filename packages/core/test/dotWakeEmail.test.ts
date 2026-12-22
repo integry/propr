@@ -151,3 +151,23 @@ test('legacy transition is explicit; duplicate mailboxes do not merge identities
     await enqueue('eligible'); assert.equal(await dispatchDotWake(db, { ...options, directory }), 'sent');
     assert.deepEqual(sent, [a.recipient]); assert.equal((await getDotWakeSettings(db, relay, directory)).workers[0].connectionId, b.connectionId);
 });
+test('a re-added or new alias for a recently nudged mailbox does not jump ahead of a waiting mailbox', async t => {
+    const { db, now, options, sent, enqueue } = await fixture(t), { a, b, registry, directory } = workers();
+    const waiting = { ...b, connectionId: b.connectionId.slice(0, -1) + '3' };
+    registry.push({ id: waiting.connectionId, generation: waiting.generation });
+    await saveDotWakeSettings(db, a, relay, directory); await saveDotWakeSettings(db, waiting, relay, directory);
+    await enqueue('first'); assert.equal(await dispatchDotWake(db, { ...options, directory }), 'sent');
+    registry.shift(); // The first grant is revoked; its replacement sorts before the waiting worker.
+    await saveDotWakeSettings(db, { ...b, recipient: a.recipient.toUpperCase() }, relay, directory);
+    await enqueue('again'); assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 300_000 }), 'sent');
+    assert.deepEqual(sent, [a.recipient, waiting.recipient]);
+});
+test('editing a worker to a new mailbox does not inherit the previous mailbox’s send time', async t => {
+    const { db, now, options, sent, enqueue } = await fixture(t), { a, b, directory } = workers();
+    await saveDotWakeSettings(db, a, relay, directory); await saveDotWakeSettings(db, b, relay, directory);
+    await enqueue('first'); assert.equal(await dispatchDotWake(db, { ...options, directory }), 'sent');
+    const changed = { ...a, recipient: 'never-before@dotmail.com' };
+    await saveDotWakeSettings(db, changed, relay, directory);
+    await enqueue('again'); assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 300_000 }), 'sent');
+    assert.deepEqual(sent, [a.recipient, changed.recipient]);
+});

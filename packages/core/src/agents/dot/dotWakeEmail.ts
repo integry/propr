@@ -2,7 +2,7 @@ import type { Knex } from 'knex';
 import { isSqliteContentionError } from '../../db/sqliteRetry.js';
 import { dotWakeRelayFrom, normalizeDotWakeRecipient, sendDotWakeEmail } from './dotWakeTransport.js';
 
-import { chooseWorker, readWorkerRoutes, ROUTES, wakeDirectory, writeWorkerRoute, type WakeDirectory, type WakeWorker } from './dotWakeRoutes.js';
+import { chooseWorker, recordWakeAttempt, readWorkerRoutes, ROUTES, wakeDirectory, writeWorkerRoute, type WakeDirectory, type WakeWorker } from './dotWakeRoutes.js';
 
 const SETTINGS = 'dot_wake_settings';
 const PENDING = 'dot_wake_pending';
@@ -83,7 +83,8 @@ export async function dispatchDotWake(db: Knex, options: DispatchOptions = {}): 
             return null;
         }
         // Coalescing by mailbox is independent of worker identity and shared across API replicas.
-        if (worker) await tx(ROUTES).whereRaw('lower(recipient) = lower(?)', [worker.recipient]).update({ last_attempt_at: now });
+        // Include legacy sends so opting into scoped mode cannot give that same mailbox priority.
+        await recordWakeAttempt(tx, worker?.recipient ?? row.recipient, now);
         return { recipient: worker?.recipient ?? row.recipient, revision: row.revision, worker, work };
     }).catch((error: unknown) => {
         // Another writer may own SQLite. No reservation committed; the next tick can retry.

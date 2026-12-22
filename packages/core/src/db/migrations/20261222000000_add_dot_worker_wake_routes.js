@@ -11,7 +11,11 @@ export async function up(knex) {
     t.text('label').notNullable().defaultTo('');
     t.text('recipient').notNullable().defaultTo('');
     t.boolean('enabled').notNullable().defaultTo(false);
-    t.bigInteger('last_attempt_at').notNullable().defaultTo(0);
+  });
+  // Fairness is per normalized mailbox, not per grant. No obsolete mailbox addresses are stored here.
+  await knex.schema.createTable('dot_wake_mailbox_history', t => {
+    t.text('mailbox_key').primary();
+    t.bigInteger('last_attempt_at').notNullable();
   });
   await knex.raw('DROP TRIGGER dot_wake_on_insert');
   await knex.raw(capture(true));
@@ -21,5 +25,6 @@ export async function down(knex) {
   await knex.raw(capture(false));
   // Discard only optional nudges, not assignments. Never replay scoped nudges to a legacy mailbox.
   await knex('dot_wake_pending').del();
+  await knex.schema.dropTable('dot_wake_mailbox_history');
   await knex.schema.dropTable('dot_worker_wake_routes');
 }
