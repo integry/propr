@@ -425,11 +425,11 @@ export async function generateCompletionCommentParts(
     }
     const reviewDigest = options.review
         ? buildReviewDigest(options.review.changes, result.repositoryValidationResult, options.review.config,
-            (options.review.acceptanceCriteria || options.review.acceptanceCriteriaIncomplete) && {
+            options.review.acceptanceCriteria || options.review.acceptanceCriteriaIncomplete ? {
                 criteria: options.review.acceptanceCriteria ?? [],
                 checklistIncomplete: options.review.acceptanceCriteriaIncomplete,
                 agentReport: result.summary,
-            })
+            } : undefined)
         : null;
     const links = { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, headSha: options.headSha, workspacePath: options.workspacePath };
     return {
