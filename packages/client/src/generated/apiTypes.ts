@@ -330,6 +330,11 @@ export interface AgentRuntimeUpdated {
   runtime: string | string[];
 }
 
+/** The exact advertised revision to apply. */
+export interface ApplyModelCatalog {
+  revision: string;
+}
+
 /** Users that can be assigned to issues and pull requests of a repository. */
 export interface AssignableUsers {
   users: AttributedUser[];
@@ -1565,6 +1570,36 @@ export interface McpSetup {
     name: string;
     lastUsedAt?: string | null;
   }>;
+}
+
+/** Catalog available to coding-agent model selectors. No account selections are changed. */
+export interface ModelCatalogStatus {
+  installed: {
+    source: "bundled" | "downloaded";
+    revision: string;
+    changedAt: string | null;
+    reconciledWithBundled?: boolean;
+    agents: {
+      [key: string]: Array<{
+        id: string;
+        name: string;
+        shortName: string;
+        shortAlias: string;
+        githubLabel: string;
+        contextWindow: string;
+        maxTokens: number;
+        openRouterId: string;
+        lifecycle: "active" | "legacy";
+        minAgentVersion?: string;
+        cliEffort?: boolean;
+      }>;
+    };
+  };
+  available: {
+    revision: string;
+    changedAt: string;
+  } | null;
+  check: "current" | "available" | "unavailable";
 }
 
 export interface NotificationUnreadCount {

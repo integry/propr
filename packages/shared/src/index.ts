@@ -1,6 +1,10 @@
 /** Temporary release gate for the experimental dashboard AI activity strip; saved opt-ins remain intact. */
 export const DASHBOARD_AI_ACTIVITY_AVAILABLE: boolean = false;
 
+export { bundledModelCatalog, serializeModelCatalog, type CatalogModel, type ModelCatalog, type ModelCatalogManifest } from './modelCatalogFeed.js';
+export * from './modelCatalogValidation.js';
+export { isLegacyCatalogModel } from './modelCatalogLifecycle.js';
+
 // Export all model definitions
 export {
   type AgentType,

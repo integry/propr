@@ -1,12 +1,12 @@
-import { buildAgentModelLlmLabel, buildDynamicLlmLabel, currentVibeModel, shortHash, VIBE_MODELS } from '@propr/shared';
+import { buildAgentModelLlmLabel, buildDynamicLlmLabel, currentVibeModel, shortHash } from '@propr/shared';
 import type { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 import type { LlmLabelResolution } from './modelAliases.js';
-import { MODEL_INFO_MAP } from './modelDefinitions.js';
+import { catalogModel, catalogModels } from './modelCatalogView.js';
 
-const VIBE_HASH_LABEL_MODELS = [
-    ...VIBE_MODELS,
+const vibeHashLabelModels = () => [
+    ...catalogModels('vibe'),
     { id: 'zai-glm-5-2', githubLabel: 'llm-vibe-glm52' },
 ].map(model => ({ ...model, hash: shortHash(model.id) }));
 
@@ -18,7 +18,7 @@ export async function resolveHashedVibeLabel(
 ): Promise<LlmLabelResolution | null | undefined> {
     if (!label.includes('~')) return undefined;
     const hash = label.slice(label.lastIndexOf('-') + 1).toLowerCase();
-    const catalog = VIBE_HASH_LABEL_MODELS.filter(model => model.hash === hash);
+    const catalog = vibeHashLabelModels().filter(model => model.hash === hash);
     if (!catalog.length) return undefined;
 
     // A truncated alias may itself be another account. Only accounts whose
@@ -32,7 +32,7 @@ export async function resolveHashedVibeLabel(
         }
         // Custom models on other providers can generate exactly the same token.
         return config.supportedModels.filter(model => {
-            const info = MODEL_INFO_MAP[model];
+            const info = catalogModel(model);
             const modelLabel = info
                 ? buildAgentModelLlmLabel(config.type, config.alias, info)
                 : buildDynamicLlmLabel(config.alias, config.type === 'opencode' ? toProprOpenCodeModelId(model) : model);

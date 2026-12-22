@@ -33,6 +33,7 @@ test('Dot wake settings remain private and the write route only saves preference
     next();
   });
   registerRouteEntries(app, createAgentConfigRouteEntries({
+    getModelCatalog: () => assert.fail(), applyModelCatalog: () => assert.fail(),
     ...routes,
     getAgents: unexpected, postAgents: unexpected, patchAgentRuntime: unexpected,
     getSyntheticAgents: unexpected, postSyntheticAgents: unexpected,

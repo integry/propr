@@ -190,8 +190,26 @@ export function buildStandardSelectableModels(
   availableModelIds: readonly string[],
   supportedModels: readonly string[],
   defaultModel?: string,
+  installed?: readonly ModelInfo[],
 ): ModelInfo[] {
-  return buildSelectableModels(agentType, [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])]);
+  const ids = [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])];
+  if (!installed) return buildSelectableModels(agentType, ids);
+  const merged = new Map(installed.map(row => [row.id, row]));
+  for (const row of buildSelectableModels(agentType, ids, false)) {
+    if (!merged.has(row.id)) merged.set(row.id, row);
+  }
+  return [...merged.values()];
+}
+
+/** A draft edited before version evidence arrived must be rechecked at save time. */
+export function incompatibleDraftModel(
+  inventory: readonly ModelInfo[], selected: readonly string[], targetDefault: string | undefined,
+  original: AgentConfig | null, blocked: (row: ModelInfo) => boolean,
+): ModelInfo | undefined {
+  return inventory.find(row => blocked(row) && (
+    (selected.includes(row.id) && !original?.supportedModels.includes(row.id))
+    || (targetDefault === row.id && original?.defaultModel !== row.id)
+  ));
 }
 
 export function buildImplementationAgentOptions(enabledAgents: ModelSelectionAgent[]): AgentOption[] {

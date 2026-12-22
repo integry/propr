@@ -6,7 +6,7 @@ import {
     describePullRequest,
     db,
     getModelShortName,
-    MODEL_INFO_MAP,
+    catalogModel,
     buildAgentModelLlmLabel,
     getAgentTypeFromModel,
     isEpicBranch,
@@ -105,7 +105,7 @@ export function getPullRequestModelLabel(
     issueRef: Pick<IssueJobData, 'agentAlias' | 'modelLabel'>,
     modelName: string
 ): string | null {
-    const modelInfo = MODEL_INFO_MAP[modelName];
+    const modelInfo = catalogModel(modelName);
     if (modelInfo && issueRef.agentAlias) {
         return buildAgentModelLlmLabel(
             getAgentTypeFromModel(modelName),

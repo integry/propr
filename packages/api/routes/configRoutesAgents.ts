@@ -1,3 +1,4 @@
+import { newlyIncompatibleModel } from './catalogImageVersions.js';
 import { assertConfigRevision } from './configRevision.js';
 import { reconcileDotSubagentDefaults } from './configDotSubagentDefaults.js';
 import { Request, Response } from 'express';
@@ -250,6 +251,8 @@ export async function applyAgentsUpdate({
   const dotDefaults = reconcileDotSubagentDefaults(restored.agents, agents, previousAgents);
   if (dotDefaults.error !== undefined) return { status: 400, body: { error: dotDefaults.error } };
   const processedAgents = dotDefaults.agents;
+  const incompatible = await newlyIncompatibleModel(processedAgents, previousAgents, registry, { getModel: configManager.catalogModel });
+  if (incompatible) return { status: 400, body: { error: incompatible } };
   const stockError = disableRemovedStockDotAgent(previousAgents, processedAgents);
   if (stockError) return stockError;
   const syntheticAgents = await loadSyntheticAgents(configStore);
