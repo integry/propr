@@ -126,7 +126,14 @@ export interface ScopeCommandMeta {
     text: string;
 }
 
-export type CommandMeta = ScopeCommandMeta | ReviewCommandMeta | FixCommandMeta | ValidateCommandMeta | MergeCommandMeta | SwitchCommandMeta | UseCommandMeta | UltrafixCommandMeta;
+export interface PreviewCommandMeta {
+    mode: 'preview';
+    mediaType?: 'image' | 'video';
+    instructions: string;
+    error?: string;
+}
+
+export type CommandMeta = PreviewCommandMeta | ScopeCommandMeta | ReviewCommandMeta | FixCommandMeta | ValidateCommandMeta | MergeCommandMeta | SwitchCommandMeta | UseCommandMeta | UltrafixCommandMeta;
 
 const SLASH_COMMANDS = new Set<SlashCommandName>(BUILT_IN_COMMAND_NAMES);
 
@@ -231,6 +238,13 @@ export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
         }
         case 'ultrafix': {
             return parseUltrafixArgs(parsed);
+        }
+        case 'preview': {
+            const [mediaType, ...extra] = parsed.args;
+            if (mediaType !== undefined && mediaType !== 'image' && mediaType !== 'video') {
+                return { mode: 'preview', instructions: '', error: 'Use `/preview` for repository defaults, or `/preview image` or `/preview video` followed by optional capture instructions.' };
+            }
+            return { mode: 'preview', ...(mediaType ? { mediaType } : {}), instructions: [extra.join(' '), parsed.instructions].filter(Boolean).join('\n') };
         }
         case 'scope':
             return { mode: 'scope', text: [parsed.args.join(' '), parsed.instructions].filter(Boolean).join('\n').trim() };

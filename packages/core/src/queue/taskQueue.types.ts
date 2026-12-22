@@ -209,10 +209,12 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     subtitle?: string;
     systemAction?: SystemAction;
     autoResolveContext?: AutoResolveContext;
+    /** Exact verified open PR head for a capture-only processPullRequestPreview job. */
+    previewHeadSha?: string;
     /** Structured slash-command metadata (e.g. /review, /fix) */
     commandMeta?: CommandMeta;
     /** Flattened command mode for queue serialization; defaults to 'default' when absent */
-    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
+    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix' | 'preview';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
     /** Model chosen by /use or /switch for this run; it beats the pull request's model label. */
@@ -272,7 +274,7 @@ export interface UnprocessedComment {
     type: 'review' | 'issue';
     hasCodeContext?: boolean;
     commandMeta?: CommandMeta;
-    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
+    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix' | 'preview';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
     commandInstructions?: string;

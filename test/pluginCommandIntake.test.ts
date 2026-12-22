@@ -111,12 +111,14 @@ await mock.module('../packages/core/src/utils/logger.js', {
 });
 
 // Mock configManager
+let previewsEnabled = true;
 const actualConfigManager = await import('../packages/core/src/config/configManager.js');
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         ...actualConfigManager,
         loadFollowupIgnoreKeywords: mock.fn(async () => []),
         loadMonitoredRepos: mock.fn(async () => []),
+        loadMonitoredReposRaw: mock.fn(async () => [{ name: 'TestOwner/TestRepo', visualPreview: { enabled: previewsEnabled, types: ['video'], instructions: 'Open settings.' } }]),
         loadAiPrimaryTag: mock.fn(async () => 'AI'),
         loadPrimaryProcessingLabels: mock.fn(async () => ['AI']),
         hasValidTriggerLabel: mock.fn(async (labels: Array<{ name: string } | string>) => (labels ?? []).some(l => (typeof l === 'string' ? l : l.name) === 'AI')),
@@ -374,6 +376,75 @@ type QueuedJob = { pluginCommand?: { instruction: string; extensions: typeof EXP
 const queued = () => mockQueueAdd.mock.calls.map(call => ({ name: call.arguments[0] as string, data: call.arguments[1] as QueuedJob, options: call.arguments[2] as { jobId: string } }));
 
 // ========== Pull requests ==========
+
+describe('capture-only pull request preview intake', () => {
+    const head = 'a'.repeat(40);
+    function github(permission = 'write', repo = 'TestOwner/TestRepo', state = 'open', sha = head) {
+        mockOctokit.request.mock.mockImplementation(async (...args: unknown[]) => {
+            const route = String(args[0]);
+            if (route.includes('/permission')) return { data: { permission } };
+            return { data: { state, head: { ref: 'review-head', sha, repo: { full_name: repo } }, labels: [], assignees: [] } };
+        });
+    }
+    for (const [command, meta] of [
+        ['/preview', { mode: 'preview', instructions: '' }],
+        ['/preview image Show Settings.\nThen expand Usage.', { mode: 'preview', mediaType: 'image', instructions: 'Show Settings.\nThen expand Usage.' }],
+        ['/preview video', { mode: 'preview', mediaType: 'video', instructions: '' }],
+    ] as const) {
+        test(`dedicated head-bound capture, not ordinary follow-up: ${command}`, async () => {
+            github();
+            const ctx = config();
+            const event = prComment(command);
+            const first = await processCommentEvent(event, 'issue_comment', 'preview', ctx);
+            assert.equal(first.status, 'accepted');
+            assert.equal((await processCommentEvent(event, 'issue_comment', 'preview-duplicate', ctx)).reason, 'duplicate_delivery');
+            assert.equal(queued().length, 1);
+            const [job] = queued();
+            assert.equal(job.name, 'processPullRequestPreview');
+            assert.match(job.options.jobId, /^pr-preview-testowner-testrepo-42-issue_comment-501-/);
+            const data = job.data as typeof job.data & { branchName: string; previewHeadSha: string; commandMeta: unknown; commandCommentId: number };
+            assert.equal(data.previewHeadSha, head);
+            assert.equal(data.branchName, 'review-head');
+            assert.equal(data.commandMode, 'preview');
+            assert.deepEqual(data.commandMeta, meta);
+            assert.equal(data.commandCommentId, event.comment.id);
+            assert.equal(data.comments?.[0].body, command);
+        });
+    }
+    test('review comments use the live repository and head, and another editor cannot reauthorize changed instructions', async () => {
+        github();
+        const inline = createWebhookPRReviewCommentCreatedEvent({ comment: { id: 501, body: '/preview video' }, pullRequest: { number: 42, head: { ref: 'stale-event-ref', sha: 'b'.repeat(40) } } });
+        const ctx = config();
+        await processCommentEvent(inline, 'pull_request_review_comment', 'preview-inline', ctx);
+        assert.equal(queued().length, 1);
+        assert.match(queued()[0].options.jobId, /-pull_request_review_comment-/);
+        assert.equal((queued()[0].data as { previewHeadSha?: string }).previewHeadSha, head);
+        const altered = { ...prComment('/preview image changed text'), action: 'edited', sender: { ...inline.sender, login: 'other-editor' } } as IssueCommentEvent;
+        assert.equal((await processCommentEvent(altered, 'issue_comment', 'preview-edit', ctx)).reason, 'preview_refused');
+        assert.equal(queued().length, 1);
+    });
+    test('invalid options, denied write, disabled policy, closed, fork and unverifiable head never dispatch', async () => {
+        for (const [command, permission, enabled, repo, state, sha] of [
+            ['/preview gif', 'write', true, 'TestOwner/TestRepo', 'open', head],
+            ['/preview', 'read', true, 'TestOwner/TestRepo', 'open', head],
+            ['/preview', 'write', false, 'TestOwner/TestRepo', 'open', head],
+            ['/preview', 'write', true, 'TestOwner/TestRepo', 'closed', head],
+            ['/preview', 'write', true, 'other/fork', 'open', head],
+            ['/preview', 'write', true, 'TestOwner/TestRepo', 'open', ''],
+        ] as const) {
+            previewsEnabled = enabled;
+            try {
+                github(permission, repo, state, sha);
+                const ctx = config(), event = prComment(command);
+                assert.equal((await processCommentEvent(event, 'issue_comment', 'preview-noop', ctx)).reason, 'preview_refused');
+                assert.equal((await processCommentEvent(event, 'issue_comment', 'preview-noop', ctx)).reason, 'duplicate_delivery');
+                assert.equal(queued().length, 0);
+            } finally { previewsEnabled = true; }
+        }
+        assert.equal((await processCommentEvent(issueComment('/preview'), 'issue_comment', 'preview-issue', config())).reason, 'not_pull_request_comment');
+        assert.equal(queued().length, 0);
+    });
+});
 
 describe('plugin prompt command on a pull request', () => {
     test('queues one follow-up job with the manifest prompt, the delimited argument and the plugin\'s skill and read server', async () => {
