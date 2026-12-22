@@ -17,6 +17,15 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
+// The connection can be initialized by transitive Core imports below. Own its
+// SQLite file before loading any of them, including during focused test reruns.
+assert.equal(process.env.NODE_ENV, 'test', 'Agent Tank needs the isolated test database');
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-tank-'));
+const fixtureVariables = ['DATA_DIR', 'DB_FILENAME', 'PROPR_SPRITES_TOKEN', 'SPRITES_TOKEN'] as const;
+const inherited = fixtureVariables.map(name => [name, process.env[name]] as const);
+for (const name of fixtureVariables) delete process.env[name];
+process.env.DATA_DIR = path.join(root, 'db');
+
 await mock.module('../packages/core/src/utils/logger.js', {
     defaultExport: { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {} },
 });
@@ -79,7 +88,6 @@ const b64 = (value: string | Buffer) => Buffer.from(value).toString('base64');
 
 // ---- the managed credential store on the instance volume ------------------
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-tank-'));
 const claudeHome = path.join(root, 'claude');
 const codexHome = path.join(root, 'codex');
 const agyHome = path.join(root, 'agy');
@@ -218,8 +226,7 @@ function useSprites(stub: ReturnType<typeof spriteStub>): void {
 const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
 before(async () => {
     // The production Sprites transport checks sealed Settings first, even for
-    // an env-only configuration. CI gives every test file a fresh SQLite DB.
-    assert.equal(process.env.NODE_ENV, 'test', 'Agent Tank needs the isolated test database');
+    // an env-only configuration. Use the same schema with this file's own DB.
     const { up: definitions } = await import('../packages/core/src/db/migrations/20261006000000_create_agent_definitions.js');
     const { up: identity } = await import('../packages/core/src/db/migrations/20261013210000_extension_profiles.js');
     const { up: credentials } = await import('../packages/core/src/db/migrations/20261114000000_plugin_installations.js');
@@ -227,7 +234,16 @@ before(async () => {
     await identity(db);
     await credentials(db);
 });
-after(closeConnection);
+after(async () => {
+    try { await closeConnection(); }
+    finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        for (const [name, value] of inherited) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+    }
+});
 
 beforeEach(() => {
     // Never the instance's Redis: a test that wants persistence installs its own store.
