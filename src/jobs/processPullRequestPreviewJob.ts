@@ -79,7 +79,7 @@ async function currentCommand(api: Octokit, {owner, repo, repository}: {owner: s
 }
 
 export function matchesPreviewRevision(comment: {created_at: string; updated_at?: string | null}, created?: string, updated?: string): boolean {
-    return Boolean(updated && comment.created_at === created && (comment.updated_at ?? comment.created_at) === updated);
+    return Boolean(updated && comment.created_at === created && comment.updated_at === updated);
 }
 
 /** Deletion/hidden source is withdrawal, not a transient service failure. */

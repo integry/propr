@@ -97,7 +97,7 @@ test('exact source revision prevents edit-then-restore from reusing a request; h
     const restored = '2026-03-15T12:02:00Z';
     assert.equal(matchesPreviewRevision({ created_at: created, updated_at: restored }, created, changed), false);
     assert.equal(matchesPreviewRevision({ created_at: created, updated_at: changed }, created, changed), true);
-    assert.equal(matchesPreviewRevision({ created_at: created }, created, created), true);
+    assert.equal(matchesPreviewRevision({ created_at: created }, created, created), false);
     assert.equal(matchesPreviewRevision({ created_at: created }, created, undefined), false);
     assert.equal(await readPreviewComment(async () => { throw Object.assign(new Error(), { status: 404 }); }), undefined);
     await assert.rejects(() => readPreviewComment(async () => { throw Object.assign(new Error('unavailable'), { status: 503 }); }), /unavailable/);
