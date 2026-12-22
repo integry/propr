@@ -386,8 +386,10 @@ export class SpritePool {
         void release.then(() => this.releases.delete(release));
     }
 
-    private async replace(slot: Slot, step: string): Promise<void> {
-        logger.warn({ sprite: slot.sprite.name, run: slot.restricted?.run, step },
+    private async replace(slot: Slot, step: string, diagnostic = `Could not ${step}`): Promise<void> {
+        // Only local, controlled diagnostics. SDK errors may include a body
+        // containing the opaque provider credential.
+        logger.warn({ sprite: slot.sprite.name, run: slot.restricted?.run, step, error: diagnostic },
             'Sprite release failed, discarding Sprite');
         await this.discard(slot.sprite);
         if (!this.closed) await this.replaceInBackground(slot.packages);
@@ -402,7 +404,7 @@ export class SpritePool {
                 if (!sameSpriteNetworkPolicy(policy, restricted.policy, slot.version)) {
                     const message = `Network policy mismatch at release for run ${restricted.run} on Sprite ${sprite.name}`;
                     restricted.recordDiagnostic(message);
-                    throw new Error(message);
+                    return this.replace(slot, 'check applied network policy', message);
                 }
             } catch {
                 return this.replace(slot, 'check applied network policy');
@@ -441,7 +443,7 @@ export class SpritePool {
                 step = 'verify cleared network policy';
                 const policy = await startupStep(signal, () => sprite.getNetworkPolicy());
                 if (!sameSpriteNetworkPolicy(policy, OPEN_SPRITE_NETWORK_POLICY, version)) {
-                    throw new Error('Sprite did not verify the cleared network policy');
+                    return this.replace(slot, step, 'Sprite did not verify the cleared network policy');
                 }
             }
         } catch {

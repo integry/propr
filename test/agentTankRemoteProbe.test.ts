@@ -8,7 +8,7 @@
  * take a slot a queued run needs, and refresh Claude tokens in-process.
  */
 
-import { afterEach, beforeEach, mock, test } from 'node:test';
+import { after, afterEach, before, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -215,6 +215,20 @@ function useSprites(stub: ReturnType<typeof spriteStub>): void {
     setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'sprites' });
 }
 
+const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
+before(async () => {
+    // The production Sprites transport checks sealed Settings first, even for
+    // an env-only configuration. CI gives every test file a fresh SQLite DB.
+    assert.equal(process.env.NODE_ENV, 'test', 'Agent Tank needs the isolated test database');
+    const { up: definitions } = await import('../packages/core/src/db/migrations/20261006000000_create_agent_definitions.js');
+    const { up: identity } = await import('../packages/core/src/db/migrations/20261013210000_extension_profiles.js');
+    const { up: credentials } = await import('../packages/core/src/db/migrations/20261114000000_plugin_installations.js');
+    await definitions(db);
+    await identity(db);
+    await credentials(db);
+});
+after(closeConnection);
+
 beforeEach(() => {
     // Never the instance's Redis: a test that wants persistence installs its own store.
     setLastKnownStore(null);
@@ -294,6 +308,30 @@ test('on Sprites the probe runs on the login Sprite with the credentials copied 
     assert.ok(spawned.join(' ').includes('agent-tank --once --json --config'));
     // Provenance survives the remote path: an alias read answers for the inspected account.
     assert.deepEqual(getBundledStatusForAlias('codex'), { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null });
+});
+
+test('the default Agent Tank transport uses a Settings-only Sprites credential', async () => {
+    const stub = spriteStub();
+    useSprites(stub);
+    delete process.env.PROPR_SPRITES_TOKEN;
+    const previousKey = process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY;
+    const actor = 'agent-tank-settings-fixture';
+    process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY = 'synthetic-agent-tank-fixture-key';
+    try {
+        const { instanceSpriteCredentials } = await import('../packages/core/src/agents/runtime/sprites/spriteCredentials.js');
+        const store = await instanceSpriteCredentials();
+        const before = await store.current();
+        assert.equal(before.source, 'none');
+        await store.save(before, { token: 'synthetic-agent-tank-sprites-token', organization: 'test-org', actor }, async () => {});
+        assert.deepEqual(await bundledAgentTankAvailability(), { usable: true, agents: 2, transports: ['sprites'] });
+        const measured = await refreshBundledStatuses({ force: true });
+        assert.deepEqual(Object.keys(measured ?? {}).sort(), ['claude', 'codex']);
+        assert.equal(stub.calls.acquired.length, 1);
+    } finally {
+        await db('plugin_secrets').where({ set_by: actor }).delete();
+        if (previousKey === undefined) delete process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY;
+        else process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY = previousKey;
+    }
 });
 
 test('a remote Claude measurement clears the recorded failure of the login it copied, and an error row does not', async () => {
