@@ -1,14 +1,26 @@
 /** A line opening a fenced code block; its info string decides whether backticks qualify. */
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const BLANK_LINE = /^[ \t]*$/;
-/** HTML blocks that, unlike other blocks, continue across blank lines until their terminator (CommonMark types 1–5). */
-const HTML_BLOCKS: ReadonlyArray<[RegExp, RegExp]> = [
-    [/^ {0,3}<(?:script|pre|style|textarea)(?=[\s>]|$)/i, /<\/(?:script|pre|style|textarea)>/i],
-    [/^ {0,3}<!--/, /-->/],
-    [/^ {0,3}<\?/, /\?>/],
-    [/^ {0,3}<![A-Za-z]/, />/],
-    [/^ {0,3}<!\[CDATA\[/, /\]\]>/],
+/**
+ * HTML blocks that, unlike other blocks, continue across blank lines until a
+ * line contains one of their terminators (CommonMark types 1–5), matched
+ * case-insensitively. These mirror the Markdown parser's block rules, not
+ * browser HTML parsing: CommonMark ends a comment block only at `-->` (not
+ * `--!>`), and ending a block earlier than the parser does could start a
+ * parser window inside what the parser still reads as HTML.
+ */
+const HTML_BLOCKS: ReadonlyArray<[RegExp, readonly string[]]> = [
+    [/^ {0,3}<(?:script|pre|style|textarea)(?=[\s>]|$)/i, ['</script>', '</pre>', '</style>', '</textarea>']],
+    [/^ {0,3}<!--/, ['-->']],
+    [/^ {0,3}<\?/, ['?>']],
+    [/^ {0,3}<![A-Za-z]/, ['>']],
+    [/^ {0,3}<!\[CDATA\[/, [']]>']],
 ];
+
+function endsHtmlBlock(text: string, terminators: readonly string[]): boolean {
+    const lower = text.toLowerCase();
+    return terminators.some((terminator) => lower.includes(terminator));
+}
 
 export function isAcceptanceLabel(text: string): boolean {
     return text.replace(/:\s*$/, '').trim().replace(/\s+/g, ' ').toLowerCase() === 'acceptance criteria';
@@ -48,7 +60,7 @@ export function scanMarkdownLines(source: string): MarkdownLineScan {
     const candidates: number[] = [];
     const lineStarts: number[] = [];
     let fence: { marker: string; length: number } | null = null;
-    let htmlEnd: RegExp | null = null;
+    let htmlEnd: readonly string[] | null = null;
     let previousBlank = true;
     for (let start = 0; start < source.length;) {
         const newline = source.indexOf('\n', start);
@@ -62,7 +74,7 @@ export function scanMarkdownLines(source: string): MarkdownLineScan {
             if (closing && closing[1][0] === fence.marker && closing[1].length >= fence.length
                 && BLANK_LINE.test(text.slice(closing[0].length))) fence = null;
         } else if (htmlEnd) {
-            if (htmlEnd.test(text)) htmlEnd = null;
+            if (endsHtmlBlock(text, htmlEnd)) htmlEnd = null;
         } else if (!blank) {
             if (previousBlank && start > 0 && !/^[ \t]/.test(text)) boundaries.push(start);
             const opening = FENCE.exec(text);
@@ -72,7 +84,7 @@ export function scanMarkdownLines(source: string): MarkdownLineScan {
                 for (const [open, close] of HTML_BLOCKS) {
                     const match = open.exec(text);
                     if (match) {
-                        if (!close.test(text.slice(match[0].length))) htmlEnd = close;
+                        if (!endsHtmlBlock(text.slice(match[0].length), close)) htmlEnd = close;
                         break;
                     }
                 }

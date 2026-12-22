@@ -478,6 +478,13 @@ test('markdownBlocks leaves out the last block the parse bounds may have cut', (
   assert.deepEqual(markdownBlocks(body).map(block => body.slice(block.start, block.end)), ['Goal.']);
 });
 
+test('a long body keeps an HTML comment open past `--!>`, as the Markdown parser does', () => {
+  const tail = '<!-- note --!>\n\n## Acceptance criteria\n\n- Hidden\n\n-->\n\n## Acceptance criteria\n- Real\n';
+  const filler = Array.from({ length: 2_100 }, (_, index) => `line ${index}`).join('\n');
+  assert.deepEqual(extractAcceptanceCriteria(tail).map(criterion => criterion.text), ['Real']);
+  assert.deepEqual(extractAcceptanceCriteria(`*Goal.*\n\n${filler}\n\n${tail}`).map(criterion => criterion.text), ['Real']);
+});
+
 const criteriaBody = (...items: string[]) => `## Acceptance criteria\n${items.map(item => `- ${item}`).join('\n')}\n`;
 
 test('one linked issue keeps the plain ids', () => {
