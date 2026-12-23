@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, type SyntheticAgentConfig, type SyntheticUsageLimits } from '@propr/shared';
-import type { Agent } from '../agents/types.js';
+import type { Agent, AgentExecutionResult, AnalysisResult } from '../agents/types.js';
 
 export interface SyntheticUsageSnapshot {
   directAgentAlias: string;
@@ -32,6 +32,8 @@ export interface SyntheticMemberDiagnostic {
 
 export interface SyntheticPhysicalSelection {
   virtualAgentAlias: string;
+  /** Stable identity of a pool; never infer it from a reused alias on failover. */
+  virtualAgentId?: string;
   virtualModel: string;
   physicalAgent: Agent;
   physicalAgentAlias: string;
@@ -136,6 +138,18 @@ function isCapacityWait(names: Array<string | undefined>, texts: unknown[]): boo
 export function isCapacityWaitFailure(failure: unknown): boolean {
   const value = failure as { name?: string; errorName?: string; message?: string; error?: string } | null;
   return !!value && isCapacityWait([value.name, value.errorName], [value.message, value.error]);
+}
+
+export function isUnspentAnalysisStop(error: unknown, invoked: boolean): boolean {
+  return isCapacityWaitFailure(error) || (!invoked && error instanceof SyntheticPoolExhaustedError);
+}
+
+export function resultFailure(result: AnalysisResult | AgentExecutionResult): Error {
+  const error = new Error(result.error || 'Physical agent execution failed');
+  const resultError = result as typeof result & { errorName?: string; errorCode?: string };
+  if (resultError.errorName) error.name = resultError.errorName;
+  if (resultError.errorCode) (error as Error & { code?: string }).code = resultError.errorCode;
+  return error;
 }
 
 /**

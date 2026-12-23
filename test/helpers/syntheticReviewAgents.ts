@@ -41,9 +41,10 @@ export async function syntheticReviewAgents(members: [Member, Member], firstSucc
             id: config.id, directAgentAlias: config.alias, model: config.defaultModel!, enabled: true, priority: i === 0 ? 10 : 1,
         })) }],
     };
+    const pools = [pool];
     const router = new SyntheticRoutingService({
-        getDirectAgent: byAlias, loadSyntheticConfigs: async () => [pool], aliasCapacity: async () => true,
+        getDirectAgent: byAlias, loadSyntheticConfigs: async () => pools, aliasCapacity: async () => true,
         usageSnapshotProvider: { getSnapshot: async () => null },
     });
-    return { calls, registry: { getAgentByAlias: byAlias, beginRoutingSession: router.begin.bind(router) } };
+    return { calls, agents, pools, registry: { getAgentByAlias: byAlias, beginRoutingSession: router.begin.bind(router) } };
 }

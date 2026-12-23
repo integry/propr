@@ -6,7 +6,7 @@ import type { Logger } from 'pino';
 import type { getAuthenticatedOctokit } from '@propr/core';
 import type { Agent, AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
 import {
-    rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
+    antigravitySupportedModel, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
 } from '@propr/shared';
 import type { Redis } from 'ioredis';
 import { calculateReviewCost, type ReviewBudgetSettings } from './reviewContextHelpers.js';
@@ -118,6 +118,12 @@ export interface RunReviewsContext {
     correlatedLogger: Logger;
 }
 
+function usableDirectReviewer(live: Agent | undefined, fitted: Agent, model: string | undefined): boolean {
+    return !!live && live.config.enabled !== false && !('syntheticConfig' in live)
+        && live.config.id === fitted.config.id && live.config.type === fitted.config.type
+        && (!model || !Array.isArray(live.config.supportedModels) || antigravitySupportedModel(live.config, model));
+}
+
 async function assignedReviewer(assignment: ReviewAssignment, alias: string, registry: AgentRegistry) {
     if (assignment.pin) return (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry);
     const live = registry.getAgentByAlias(alias);
@@ -125,7 +131,7 @@ async function assignedReviewer(assignment: ReviewAssignment, alias: string, reg
     // A direct session reuses its preselected object even across registry reloads. Fit that object's runtime,
     // not the replacement's larger window, and never treat a different account under this alias as the same route.
     const selected = (await assignment.routingSession?.select())?.physicalAgent;
-    if (selected && (selected.config.id !== live.config.id || selected.config.type !== live.config.type)) return;
+    if (!usableDirectReviewer(live, selected ?? live, assignment.physicalModel || assignment.model)) return;
     return selected ?? live;
 }
 
@@ -137,6 +143,10 @@ async function analyzeAsAssigned({ assignment, registry, agent }: { assignment: 
             throw new UnavailableUltrafixPin('Pinned agent configuration changed while fitting this review; retry to fit the current configuration.');
         }
         return agent.analyze(prompt, options);
+    }
+    const alias = assignment.physicalAgentAlias || assignment.agentAlias;
+    if (!usableDirectReviewer(registry.getAgentByAlias(alias), agent, options.model)) {
+        throw new Error(`Physical reviewer ${alias} is no longer available for this review.`);
     }
     return assignment.routingSession ? assignment.routingSession.analyze(prompt, options) : agent.analyze(prompt, options);
 }

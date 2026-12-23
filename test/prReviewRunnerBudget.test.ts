@@ -154,6 +154,75 @@ describe('physical attempts in routed reviews', () => {
         });
     }
 
+    test('a removed, disabled or changed pool member is skipped before preparation or during the checkout', async () => {
+        for (const change of ['remove-before-fit', 'replace-account', 'disable-account', 'remove-model', 'remove-member']) {
+            const { calls, agents, pools, registry } = await syntheticReviewAgents(['verified', 'verified'], true);
+            const logs: Array<Record<string, unknown>> = [];
+            let acquired = 0, released = 0;
+            const ctx = {
+                ...createContext({}, new Map(), logs, []), registry, reviewRepositoryAccess: 'always',
+                acquireRepositoryWorkspace: async () => {
+                    if (acquired++ === 0) {
+                        if (change === 'replace-account') agents[0] = (await syntheticReviewAgents(['opt-out', 'verified'])).agents[0];
+                        if (change === 'disable-account') agents[0].config.enabled = false;
+                        if (change === 'remove-model') agents[0].config.supportedModels = [];
+                        if (change === 'remove-member') pools[0].models[0].members.shift();
+                    }
+                    return { path: '/test-worktree/member', release: async () => { released++; } };
+                },
+            };
+            const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'pool', model: 'review', label: 'Pool' }], 7, ctx.correlatedLogger as never);
+            assert.equal(routed.status, 'routed');
+            if (change === 'remove-before-fit') agents.shift();
+            const result = await runSingleReview(routed.assignment, ctx as never);
+            assert.equal(result.error, undefined, change);
+            assert.deepEqual(calls.map(call => call.alias), ['fallback'], change);
+            assert.equal(result.assignment.physicalAgentAlias, 'fallback');
+            assert.equal(result.analysisResult.providerCostUsd, 3, 'revocation never counts as a provider attempt');
+            assert.equal(acquired, change === 'remove-before-fit' ? 1 : 2);
+            assert.equal(released, acquired);
+        }
+    });
+
+    test('revoked pools cannot run a former member or silently become a direct agent with the same alias', async () => {
+        for (const change of ['remove', 'disable', 'replace', 'disable-model', 'reuse-after-failure']) {
+            const { calls, agents, pools, registry } = await syntheticReviewAgents(['verified', 'verified']);
+            const ctx = { ...createContext({}, new Map(), [], []), registry };
+            const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'pool', model: 'review', label: 'Pool' }], 7, ctx.correlatedLogger as never);
+            assert.equal(routed.status, 'routed');
+            if (change === 'remove') pools.length = 0;
+            if (change === 'disable') pools[0].enabled = false;
+            if (change === 'replace') pools[0] = { ...pools[0], id: 'replacement' };
+            if (change === 'disable-model') pools[0].models[0].enabled = false;
+            if (change === 'reuse-after-failure') {
+                const primary = agents[0], analyze = primary.analyze.bind(primary);
+                primary.analyze = async (...args) => {
+                    pools.length = 0;
+                    agents[1].config.alias = 'pool'; // A newly direct alias is not this review's original pool.
+                    return analyze(...args);
+                };
+            }
+            const result = await runSingleReview(routed.assignment, ctx as never);
+            assert.match(result.error ?? '', /pool removed, replaced or disabled/, change);
+            assert.deepEqual(calls.map(call => call.alias), change === 'reuse-after-failure' ? ['primary'] : [], change);
+        }
+    });
+
+    test('removing a direct account during async prompt preparation prevents invocation', async () => {
+        const { registry, agents, calls } = await syntheticReviewAgents(['verified', 'verified'], true);
+        let released = 0;
+        const ctx = {
+            ...createContext({}, new Map(), [], []), registry, reviewRepositoryAccess: 'always',
+            acquireRepositoryWorkspace: async () => { agents.shift(); return { path: '/test-worktree/direct', release: async () => { released++; } }; },
+        };
+        const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'primary', model: claudeModel, label: 'Direct' }], 7, ctx.correlatedLogger as never);
+        assert.equal(routed.status, 'routed');
+        const result = await runSingleReview(routed.assignment, ctx as never);
+        assert.match(result.error ?? '', /no longer available/);
+        assert.deepEqual(calls, []);
+        assert.equal(released, 1);
+    });
+
     test('a direct registry refresh cannot oversize the already selected agent', async () => {
         const previous = await syntheticReviewAgents(['opt-out', 'verified'], true);
         const replacement = await syntheticReviewAgents(['verified', 'verified'], true);

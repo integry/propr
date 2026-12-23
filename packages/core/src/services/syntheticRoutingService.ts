@@ -7,9 +7,9 @@ import { getModelHardLimit } from '../config/modelLimits.js';
 import { loadSyntheticAgents } from '../config/configManager.js';
 import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../agents/types.js';
 import logger from '../utils/logger.js';
-import { estimateAnalysisTokens, fitAnalysis, type PrepareAnalysis } from './syntheticAnalysisRequest.js';
+import { confirmReviewAgent, estimateAnalysisTokens, fitAnalysis, revokedReviewPool, type PrepareAnalysis } from './syntheticAnalysisRequest.js';
 import { DEFAULT_OUTPUT_RESERVE_TOKENS, estimateTaskRequiredTokens } from './syntheticTaskTokens.js';
-import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type RestrictedDotInvocation, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
+import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type RestrictedDotInvocation, resultFailure, addKnownCost, analysisAttemptCost, isUnspentAnalysisStop, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
@@ -24,14 +24,6 @@ interface EligibleMember extends CapacityCandidate {
   member: SyntheticModelMember;
   agent: Agent;
   headroom: number;
-}
-
-function resultFailure(result: AnalysisResult | AgentExecutionResult): Error {
-  const error = new Error(result.error || 'Physical agent execution failed');
-  const resultError = result as typeof result & { errorName?: string; errorCode?: string };
-  if (resultError.errorName) error.name = resultError.errorName;
-  if (resultError.errorCode) (error as Error & { code?: string }).code = resultError.errorCode;
-  return error;
 }
 
 export class SyntheticRoutingSession {
@@ -66,9 +58,7 @@ export class SyntheticRoutingSession {
 
   get requiredTokens(): number { return this._requiredTokens; }
 
-  get attemptedMembers(): ReadonlySet<string> {
-    return this.attemptedMemberIds;
-  }
+  get attemptedMembers(): ReadonlySet<string> { return this.attemptedMemberIds; }
 
   /** Metadata for the current, or most recently failed, physical member of a synthetic call. */
   get routingMetadata(): Record<string, unknown> | undefined { const selection = this.current?.synthetic ? this.current : this.lastFailedSelection; return selection ? this.service.metadataFor(selection) : undefined; }
@@ -83,9 +73,9 @@ export class SyntheticRoutingSession {
     return this.service.assertSubscriptionUsageAvailable(this);
   }
 
-  async select(): Promise<SyntheticPhysicalSelection> {
+  async select(preparedPoolId?: string): Promise<SyntheticPhysicalSelection> {
     if (this.current) return this.current;
-    try { this.current = await this.service.select(this); }
+    try { this.current = await this.service.select(this, preparedPoolId); }
     finally { this.pinnedMemberId = undefined; this.deferOnCapacity = false; }
     if (this.current.memberId) this.attemptedMemberIds.add(this.current.memberId);
     return this.current;
@@ -133,12 +123,14 @@ export class SyntheticRoutingSession {
     if (typeof input === 'string') this.constrain(estimateAnalysisTokens(input, fixedOptions));
     // spentAttempts counts attempts that reached a provider; a capacity wait is not one.
     let providerCostUsd: number | undefined = 0, spentAttempts = 0;
+    let preparedPoolId = this.current?.virtualAgentId;
     for (;;) {
       // Exhaustion or a capacity wait after fully priced attempts still reports what they cost.
-      const selection = await this.select().catch((error: unknown) => { throw withAnalysisSpend(error, spentAttempts, providerCostUsd); });
+      const selection = await this.select(typeof input === 'string' ? undefined : preparedPoolId).catch((error: unknown) => { throw withAnalysisSpend(error, spentAttempts, providerCostUsd); });
       let invoked = false;
       try {
-        const { prompt, options } = typeof input === 'string' ? { prompt: input, options: fixedOptions } : await fitAnalysis(selection, input);
+        const { prompt, options } = typeof input === 'string' ? { prompt: input, options: fixedOptions } : await this.service.fitReview(selection, input, preparedPoolId ??= selection.virtualAgentId);
+        this.service.confirmReviewAgent(selection, input, options);
         this.executionAttemptCount += 1;
         invoked = true;
         const result = await selection.physicalAgent.analyze(prompt, {
@@ -153,7 +145,7 @@ export class SyntheticRoutingSession {
         if (result.success || isNonRetryableSyntheticFailure(result) || !selection.synthetic) return result.providerCostUsd === providerCostUsd ? result : { ...result, providerCostUsd };
         this.failCurrent(resultFailure(result).message);
       } catch (error) {
-        if (isCapacityWaitFailure(error)) throw withAnalysisSpend(error, spentAttempts, providerCostUsd);
+        if (isUnspentAnalysisStop(error, invoked)) throw withAnalysisSpend(error, spentAttempts, providerCostUsd);
         if (isNonRetryableSyntheticFailure(error) || !selection.synthetic) throw error;
         if (invoked) { spentAttempts += 1; providerCostUsd = undefined; }
         this.failCurrent((error as Error).message);
@@ -226,6 +218,12 @@ export class SyntheticRoutingService {
       pinnedMemberId: options.pinnedMemberId,
       deferOnCapacity: options.deferOnCapacity,
     });
+  }
+
+  confirmReviewAgent(s: SyntheticPhysicalSelection, input: string | PrepareAnalysis, options: AnalyzeOptions): void { confirmReviewAgent(s, input, options, this.getDirectAgent); }
+
+  fitReview(selection: SyntheticPhysicalSelection, prepare: PrepareAnalysis, poolId?: string) {
+    return fitAnalysis(selection, prepare, poolId, { pools: this.loadConfigs, direct: this.getDirectAgent });
   }
 
   private async loadSyntheticModel(alias: string, requestedModel: string, callId: string): Promise<{
@@ -303,8 +301,9 @@ export class SyntheticRoutingService {
     });
   }
 
-  async select(session: SyntheticRoutingSession): Promise<SyntheticPhysicalSelection> {
+  async select(session: SyntheticRoutingSession, preparedPoolId?: string): Promise<SyntheticPhysicalSelection> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
+    if (preparedPoolId && synthetic?.agent.id !== preparedPoolId) throw revokedReviewPool(session.requestedAgentAlias, session.requestedModel, session.callId);
     // Check the exact live snapshot used here, before telemetry, capacity, history, or fallback.
     this.assertDotPolicy(session.requestedAgentAlias, synthetic, session.rejectDotFor);
     if (!synthetic) {
@@ -349,7 +348,7 @@ export class SyntheticRoutingService {
     });
 
     return {
-      virtualAgentAlias: synthetic.agent.alias,
+      virtualAgentAlias: synthetic.agent.alias, virtualAgentId: synthetic.agent.id,
       virtualModel: synthetic.model.id,
       physicalAgent: chosen.agent,
       physicalAgentAlias: chosen.member.directAgentAlias,
