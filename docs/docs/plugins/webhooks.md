@@ -56,6 +56,25 @@ endpoint. Earlier events are not replayed. Each delivery appears in
   addresses. The checked address is the one dialled, and redirects are not
   followed. A new endpoint's signing connection is limited to that exact URL.
 
+### Try a single signed delivery
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A disposable GitHub pull request opens, ProPR signs an HTTPS delivery, and the receiver verifies its signature before returning 204.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">Open a draft pull request</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Filter and sign one event</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">HTTPS receiver</span><span className="propr-flow__detail">Verify HMAC · return 204</span></div>
+  </div>
+</div>
+
+1. Use a disposable monitored repository with automatic agent work and PR follow-ups disabled. On a receiver you control, implement the [signature check](#verifying-a-delivery) and return `204` only after it succeeds. Keep the receiver's signing secret out of URLs and request logs.
+2. In **Plugins → Outbound webhooks → Configure**, add one endpoint. Set **Events** to only `pull_request.opened` and **Repositories** to the disposable repository. Save the secret, then enable the plugin.
+3. Open one harmless draft PR without a ProPR trigger label. In the receiver, check the event type, signature verification, repository and PR number; in **Activity**, look for a successful delivery. Close the PR without merging.
+4. Disable the test plugin or remove the test endpoint; remove its receiver and secret when finished. Do not retain request payloads from other repositories.
+
+**Verified pilot:** one draft PR produced one signed HTTPS delivery, the receiver verified it, and returned `204`. This checks the opening event, not every event type or retry condition; receivers should still deduplicate by `X-ProPR-Delivery`.
+
 ## Events
 
 | Event | Sent when |

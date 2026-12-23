@@ -122,6 +122,18 @@
   line-height: 1;
 }
 
+/* Compact tutorial flows: keep connectors beside their nodes at narrow
+   documentation column widths, and avoid tall empty cards on phones. */
+.propr-flow--compact .propr-flow__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 1.5rem minmax(0, 1fr) 1.5rem minmax(0, 1fr);
+}
+
+.propr-flow--compact .propr-flow__node {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 720px) {
   .propr-flow__row {
     flex-direction: column;
@@ -130,5 +142,21 @@
   .propr-flow__arrow {
     min-height: 1.25rem;
     transform: rotate(90deg);
+  }
+}
+
+@media (max-width: 720px) {
+  .propr-flow--compact .propr-flow__row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.35rem;
+  }
+
+  .propr-flow--compact .propr-flow__node {
+    padding: 0.65rem 0.85rem;
+  }
+
+  .propr-flow--compact .propr-flow__arrow {
+    justify-self: center;
+    width: 1.5rem;
   }
 }
