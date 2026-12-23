@@ -11,7 +11,7 @@ const agents = (['claude', 'codex', 'vibe', 'antigravity', 'opencode'] as const)
   dockerImage: 'propr/agent:test',
   configPath: AGENT_DEFAULTS[type].configPath,
   supportedModels: AGENT_MODELS[type].map(model => model.id),
-  defaultModel: type === 'claude' ? 'claude-opus-5-5' : type === 'codex' ? 'gpt-6.1-sol' : AGENT_MODELS[type][0].id,
+  defaultModel: type === 'claude' ? 'claude-opus-5-6' : type === 'codex' ? 'gpt-6.1-sol' : AGENT_MODELS[type][0].id,
 }));
 
 async function openConfiguration(page: Page, mobile = false) {
@@ -108,7 +108,7 @@ test('Pi shows model readiness after logging in to a provider other than the def
   const dialog = page.getByRole('dialog', { name: 'Log in to pi' });
   const provider = dialog.getByRole('combobox', { name: 'Provider' });
   await expect(provider).toHaveValue('anthropic');
-  await expect(dialog.getByText('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
+  await expect(dialog.getByText('Unlocks Pi Claude Opus 5.6, Pi Claude Sonnet 5.6, Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
   await provider.selectOption('openai-codex');
   await expect(dialog.getByText('Unlocks Pi GPT-6.3 Astra, Pi GPT-6.2 Astra.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Start login' }).click();
@@ -127,16 +127,16 @@ test('Pi shows model readiness after logging in to a provider other than the def
 
   await expect(alert).toContainText('Default model needs login');
   await expect(alert).toContainText('Credentials are available for OpenAI (ChatGPT subscription).');
-  await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.5, log in to Anthropic.');
+  await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.6, log in to Anthropic.');
   await card.getByRole('button', { name: 'Expand pi models' }).click();
   await expect(card.getByRole('button', { name: /Select Pi GPT-6.3 Astra.*Ready/ })).toBeEnabled();
-  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5/ })).toBeEnabled();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5\.6/ })).toBeEnabled();
   await card.getByRole('button', { name: 'Check again' }).click();
   const disclosure = card.getByText('Available after login', { exact: false });
   await expect(disclosure.locator('..')).not.toHaveAttribute('open');
   await capture(page, card, 'pi-card-actions');
   await disclosure.click();
-  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5.*Needs login/ })).toBeDisabled();
+  await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5\.6.*Needs login/ })).toBeDisabled();
 
   await card.getByRole('button', { name: 'Log in', exact: true }).click();
   await expect(provider).toHaveValue('openai-codex');
@@ -273,8 +273,8 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await expect(configuration.getByText('Ready', { exact: true })).toHaveCount(4);
     await expectHeaderRails(configuration);
     const claudeCard = agentCard(configuration, 'claude');
-    const opusAlias = claudeCard.getByRole('button', { name: 'Copy opus55', exact: true });
-    await expect(opusAlias).toHaveAttribute('title', 'Claude Opus 5.5 — Click to copy opus55');
+    const opusAlias = claudeCard.getByRole('button', { name: 'Copy opus56', exact: true });
+    await expect(opusAlias).toHaveAttribute('title', 'Claude Opus 5.6 — Click to copy opus56');
     const modelRow = opusAlias.locator('xpath=../..');
     await expect(modelRow.getByRole('button', { name: /^Copy / })).toHaveCount(1);
     await expect(modelRow).toHaveCSS('grid-template-rows', /^\d+(?:\.\d+)?px$/);
@@ -286,8 +286,8 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     expect(await readClipboard(page, sentinel)).toBe(sentinel);
     await opusAlias.click();
     await expect(opusAlias).toHaveText('Copied');
-    expect(await readClipboard(page)).toBe('opus55');
-    await expect(opusAlias).toHaveText('opus55');
+    expect(await readClipboard(page)).toBe('opus56');
+    await expect(opusAlias).toHaveText('opus56');
 
     expect(await configuration.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
     await capture(page, configuration, `coding-agents-${name}`);

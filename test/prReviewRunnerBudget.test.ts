@@ -3,7 +3,7 @@
  * to its own capacity from the shared untrimmed diff, omission reasons reach
  * the review comment separately, and logs carry sizes but never prompt text.
  */
-import { describe, test, mock } from 'node:test';
+import { after, describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import knex from 'knex';
 import { DotAgent } from '../packages/core/src/agents/impl/DotAgent.js';
@@ -14,12 +14,14 @@ import { up as addDotPlan } from '../packages/core/src/db/migrations/20261216010
 import { up as addDotMerge } from '../packages/core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addDotDefaults } from '../packages/core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { up as addDotReviewWindow } from '../packages/core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
+import { claudeModel, syntheticReviewAgents } from './helpers/syntheticReviewAgents.js';
 import { DotReviewRun } from '../src/jobs/dotReviewOwnership.js';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
 
 await mock.module('@propr/core', {
     namedExports: {
         buildAnalysisSafetySuffix,
+        AgentRegistry: {}, getConfigStrict: mock.fn(), resolveLlmLabel: mock.fn(), toPiCliModel: mock.fn(), toProprPiModelId: mock.fn(),
         getAuthenticatedOctokit: mock.fn(),
         calculateCostWithCachePricing: mock.fn(),
         getDetailedUsageStats: mock.fn(() => ({ totalTokens: 0 })),
@@ -54,9 +56,11 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', {
     },
 });
 
-const { runSingleReview, runReviewRoutingOutcomes } = await import('../src/jobs/prReviewRunner.js');
+const { routeReviewAssignments, runSingleReview, runReviewRoutingOutcomes } = await import('../src/jobs/prReviewRunner.js');
 const { preparePRDiff, preparePRDiffWithOrder } = await import('../src/jobs/prDiffFormatting.js');
-const { ReviewTokenStatsCache } = await import('../src/jobs/reviewTokenEstimator.js');
+const { ReviewTokenEstimator, ReviewTokenStatsCache } = await import('../src/jobs/reviewTokenEstimator.js');
+
+after(closeAgentDatabase);
 
 const MARKER = 'UNIQUE_PROMPT_TEXT_MARKER';
 
@@ -72,7 +76,7 @@ function largeDiffFiles() {
     return files;
 }
 
-function createContext(agents: Record<string, { type: string }>, prompts: Map<string, string>, logs: Array<Record<string, unknown>>) {
+function createContext(agents: Record<string, { type: string; verifiedCliVersionForModel?: (model: string) => Promise<string | undefined> }>, prompts: Map<string, string>, logs: Array<Record<string, unknown>>, files = largeDiffFiles()) {
     const logger = {
         info: (fields: Record<string, unknown>) => logs.push(fields),
         warn: (fields: Record<string, unknown>) => logs.push(fields),
@@ -82,6 +86,7 @@ function createContext(agents: Record<string, { type: string }>, prompts: Map<st
         registry: {
             getAgentByAlias: (alias: string) => agents[alias] && {
                 config: { alias, type: agents[alias].type },
+                verifiedCliVersionForModel: agents[alias].verifiedCliVersionForModel,
                 analyze: async (prompt: string, options: { model: string }) => {
                     prompts.set(alias, prompt);
                     return { response: '## Overall Evaluation\nok', modelUsed: options.model, executionTimeMs: 1, success: true };
@@ -91,7 +96,7 @@ function createContext(agents: Record<string, { type: string }>, prompts: Map<st
         octokit: { request: async () => ({ data: { id: 1, html_url: 'https://example.test/comment' } }) },
         pullRequestNumber: 7, repoOwner: 'acme', repoName: 'repo', taskId: 'task-1', taskUrl: 'https://example.test/task',
         combinedCommentBody: '/review', commentHistory: '', originalTaskSpec: 'Original objective',
-        preparedDiff: preparePRDiff(largeDiffFiles(), 4000000),
+        preparedDiff: preparePRDiff(files, 4000000),
         tokenStats: new ReviewTokenStatsCache(),
         changedFilePaths: [], findingStartNumber: 1, suggestionStartNumber: 1, redisClient: {},
         fileContents: '', relatedContext: '', checkSummary: '', hasCurrentCheckFailure: false,
@@ -101,7 +106,194 @@ function createContext(agents: Record<string, { type: string }>, prompts: Map<st
     };
 }
 
+describe('physical attempts in routed reviews', () => {
+    for (const [first, second] of [['verified', 'opt-out'], ['verified', 'remote'], ['codex', 'opt-out'], ['old', 'verified']] as const) {
+        test(`refits ${first} → ${second} and reports only the final member's coverage`, async () => {
+            const logs: Array<Record<string, unknown>> = [];
+            const { calls, registry } = await syntheticReviewAgents([first, second]);
+            const paths: string[] = [], released: string[] = [];
+            const ctx = {
+                ...createContext({}, new Map(), logs, largeDiffFiles().filter(file => file.patch)), registry, reviewRepositoryAccess: 'partial',
+                acquireRepositoryWorkspace: async () => {
+                    const path = '/test-worktree/' + paths.length;
+                    paths.push(path);
+                    return { path, release: async () => { released.push(path); } };
+                },
+            };
+            const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'pool', model: 'review', label: 'Pool' }], 7, ctx.correlatedLogger as never);
+            assert.equal(routed.status, 'routed');
+            const result = await runSingleReview(routed.assignment, ctx as never);
+            assert.equal(result.error, undefined);
+            assert.deepEqual(calls.map(call => call.alias), first === 'old' ? ['fallback'] : ['primary', 'fallback']);
+            assert.equal(result.analysisResult.providerCostUsd, first === 'old' ? 3 : 4, 'preflight refusals never incur provider spend');
+            const budgets = logs.filter(row => 'safeInputTokens' in row);
+            assert.deepEqual(budgets.map(b => b.agentAlias), calls.map(call => call.alias));
+            const final = calls.at(-1)!;
+            assert.equal(result.prompt, final.prompt);
+            assert.equal(result.assignment.physicalAgentAlias, 'fallback');
+            assert.equal(result.assignment.physicalModel, claudeModel);
+            assert.equal(final.options.model, claudeModel);
+            const lastBudget = budgets.at(-1)!;
+            assert.deepEqual(released, paths, 'all checkouts are released, including earlier attempts');
+            assert.equal(final.options.readOnlyWorkspacePath, paths.at(-1));
+            assert.equal(result.isPartial, second !== 'verified');
+            const size = new ReviewTokenEstimator('anthropic-calibrated').estimate(final.prompt);
+            const omitted = renderCalls.at(-1)!.budgetOmittedFiles as string[];
+            if (second === 'verified') {
+                assert.equal(lastBudget.safeInputTokens, 948000);
+                assert.ok(size > 148000 && size <= 948000);
+                assert.deepEqual(omitted, []);
+            } else {
+                assert.equal(lastBudget.safeInputTokens, 148000);
+                assert.ok(size <= 148000);
+                assert.ok(new ReviewTokenEstimator('anthropic-calibrated').estimate(calls[0].prompt) > 148000);
+                assert.ok(omitted.length > 0);
+                assert.ok(omitted.every(name => !final.prompt.includes('## ' + name)), 'reported omissions match the actual fallback prompt');
+                assert.ok(omitted.some(name => calls[0].prompt.includes('## ' + name)), 'the failed attempt covered different files');
+            }
+        });
+    }
+
+    test('a removed, disabled or changed pool member is skipped before preparation or during the checkout', async () => {
+        for (const change of ['remove-before-fit', 'replace-account', 'disable-account', 'remove-model', 'remove-member']) {
+            const { calls, agents, pools, registry } = await syntheticReviewAgents(['verified', 'verified'], true);
+            const logs: Array<Record<string, unknown>> = [];
+            let acquired = 0, released = 0;
+            const ctx = {
+                ...createContext({}, new Map(), logs, []), registry, reviewRepositoryAccess: 'always',
+                acquireRepositoryWorkspace: async () => {
+                    if (acquired++ === 0) {
+                        if (change === 'replace-account') agents[0] = (await syntheticReviewAgents(['opt-out', 'verified'])).agents[0];
+                        if (change === 'disable-account') agents[0].config.enabled = false;
+                        if (change === 'remove-model') agents[0].config.supportedModels = [];
+                        if (change === 'remove-member') pools[0].models[0].members.shift();
+                    }
+                    return { path: '/test-worktree/member', release: async () => { released++; } };
+                },
+            };
+            const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'pool', model: 'review', label: 'Pool' }], 7, ctx.correlatedLogger as never);
+            assert.equal(routed.status, 'routed');
+            if (change === 'remove-before-fit') agents.shift();
+            const result = await runSingleReview(routed.assignment, ctx as never);
+            assert.equal(result.error, undefined, change);
+            assert.deepEqual(calls.map(call => call.alias), ['fallback'], change);
+            assert.equal(result.assignment.physicalAgentAlias, 'fallback');
+            assert.equal(result.analysisResult.providerCostUsd, 3, 'revocation never counts as a provider attempt');
+            assert.equal(acquired, change === 'remove-before-fit' ? 1 : 2);
+            assert.equal(released, acquired);
+        }
+    });
+
+    test('revoked pools cannot run a former member or silently become a direct agent with the same alias', async () => {
+        for (const change of ['remove', 'disable', 'replace', 'disable-model', 'reuse-after-failure']) {
+            const { calls, agents, pools, registry } = await syntheticReviewAgents(['verified', 'verified']);
+            const ctx = { ...createContext({}, new Map(), [], []), registry };
+            const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'pool', model: 'review', label: 'Pool' }], 7, ctx.correlatedLogger as never);
+            assert.equal(routed.status, 'routed');
+            if (change === 'remove') pools.length = 0;
+            if (change === 'disable') pools[0].enabled = false;
+            if (change === 'replace') pools[0] = { ...pools[0], id: 'replacement' };
+            if (change === 'disable-model') pools[0].models[0].enabled = false;
+            if (change === 'reuse-after-failure') {
+                const primary = agents[0], analyze = primary.analyze.bind(primary);
+                primary.analyze = async (...args) => {
+                    pools.length = 0;
+                    agents[1].config.alias = 'pool'; // A newly direct alias is not this review's original pool.
+                    return analyze(...args);
+                };
+            }
+            const result = await runSingleReview(routed.assignment, ctx as never);
+            assert.match(result.error ?? '', /pool removed, replaced or disabled/, change);
+            assert.deepEqual(calls.map(call => call.alias), change === 'reuse-after-failure' ? ['primary'] : [], change);
+        }
+    });
+
+    test('removing a direct account during async prompt preparation prevents invocation', async () => {
+        const { registry, agents, calls } = await syntheticReviewAgents(['verified', 'verified'], true);
+        let released = 0;
+        const ctx = {
+            ...createContext({}, new Map(), [], []), registry, reviewRepositoryAccess: 'always',
+            acquireRepositoryWorkspace: async () => { agents.shift(); return { path: '/test-worktree/direct', release: async () => { released++; } }; },
+        };
+        const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'primary', model: claudeModel, label: 'Direct' }], 7, ctx.correlatedLogger as never);
+        assert.equal(routed.status, 'routed');
+        const result = await runSingleReview(routed.assignment, ctx as never);
+        assert.match(result.error ?? '', /no longer available/);
+        assert.deepEqual(calls, []);
+        assert.equal(released, 1);
+    });
+
+    test('a direct registry refresh cannot oversize the already selected agent', async () => {
+        const previous = await syntheticReviewAgents(['opt-out', 'verified'], true);
+        const replacement = await syntheticReviewAgents(['verified', 'verified'], true);
+        let live = previous.registry;
+        const registry = { ...live, getAgentByAlias: (alias: string) => live.getAgentByAlias(alias) };
+        const logs: Array<Record<string, unknown>> = [];
+        const ctx = { ...createContext({}, new Map(), logs), registry };
+        const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'primary', model: claudeModel, label: 'direct' }], 7, ctx.correlatedLogger as never);
+        assert.equal(routed.status, 'routed');
+        live = replacement.registry; // Same id, alias and model, but the new object no longer opts out.
+        const result = await runSingleReview(routed.assignment, ctx as never);
+        assert.equal(result.error, undefined);
+        assert.deepEqual(replacement.calls, []);
+        assert.equal(previous.calls.length, 1);
+        assert.equal(result.prompt, previous.calls[0].prompt);
+        assert.ok(new ReviewTokenEstimator('anthropic-calibrated').estimate(result.prompt!) <= 148000);
+        assert.equal(logs.find(row => 'safeInputTokens' in row)?.safeInputTokens, 148000);
+    });
+
+    test('a pin replaced during workspace preparation refuses the stale fit without invoking either account object', async () => {
+        const previous = await syntheticReviewAgents(['verified', 'verified'], true);
+        const replacement = await syntheticReviewAgents(['opt-out', 'verified'], true);
+        let live = previous.registry, released = 0;
+        const registry = { ...live, getAgentByAlias: (alias: string) => live.getAgentByAlias(alias) };
+        const ctx = {
+            ...createContext({}, new Map(), []), registry, reviewRepositoryAccess: 'always',
+            acquireRepositoryWorkspace: async () => {
+                live = replacement.registry;
+                return { path: '/test-worktree/pin', release: async () => { released++; } };
+            },
+        };
+        const pin = { agentId: 'primary', agentAlias: 'primary', provider: 'claude' as const, model: claudeModel };
+        const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'primary', model: claudeModel, label: 'pin', pin }], 7, ctx.correlatedLogger as never);
+        assert.equal(routed.status, 'routed');
+        await assert.rejects(runSingleReview(routed.assignment, ctx as never), { name: 'UnavailableUltrafixPin', message: /retry to fit the current configuration/ });
+        assert.deepEqual([...previous.calls, ...replacement.calls], []);
+        assert.equal(released, 1);
+    });
+
+    test('direct and pinned verified 5.6 reviews keep their 1M window and do not fall through', async () => {
+        for (const pinned of [false, true]) {
+            const logs: Array<Record<string, unknown>> = [];
+            const { calls, registry } = await syntheticReviewAgents(['verified', 'opt-out'], !pinned);
+            const ctx = { ...createContext({}, new Map(), logs), registry };
+            const pin = { agentId: 'primary', agentAlias: 'primary', provider: 'claude' as const, model: claudeModel };
+            const assignment = pinned ? { agentAlias: 'pool', model: 'review', label: 'pinned', pin } : { agentAlias: 'primary', model: claudeModel, label: 'direct' };
+            const [routed] = await routeReviewAssignments(registry as never, [assignment], 7, ctx.correlatedLogger as never);
+            assert.equal(routed.status, 'routed');
+            const result = await runSingleReview(routed.assignment, ctx as never);
+            assert.equal(result.analysisResult.success, !pinned);
+            assert.deepEqual(calls.map(call => call.alias), ['primary']);
+            assert.equal(logs.find(row => 'safeInputTokens' in row)?.safeInputTokens, 948000);
+            assert.ok(new ReviewTokenEstimator('anthropic-calibrated').estimate(calls[0].prompt) > 148000);
+        }
+    });
+});
+
 describe('runSingleReview budgeting', () => {
+    test('budgets Claude 5.6 against the selected physical reviewer, not the pool or requested pin', async () => {
+        const model = 'claude-sonnet-5-6';
+        for (const [imageVersion, expected] of [['2.1.357', 948000], [undefined, 148000]] as const) {
+            const logs: Array<Record<string, unknown>> = [], seen: string[] = [];
+            const ctx = createContext({ physical: { type: 'claude', verifiedCliVersionForModel: async id => { seen.push(id); return imageVersion; } } }, new Map(), logs);
+            ctx.preparedDiff = preparePRDiff([], 500);
+            const result = await runSingleReview({ agentAlias: 'pool', model: 'review', label: 'review', physicalAgentAlias: 'physical', physicalModel: model }, ctx as never);
+            assert.equal(result.error, undefined);
+            assert.deepEqual(seen, [model]);
+            assert.equal(logs.find(row => 'safeInputTokens' in row)?.safeInputTokens, expected);
+        }
+    });
+
     test('fits each routed reviewer to its own capacity and reports omission reasons separately', async () => {
         const prompts = new Map<string, string>();
         const logs: Array<Record<string, unknown>> = [];
@@ -296,7 +488,7 @@ test('Dot receives the reviewed SHA and a fitting budget with whole-file omissio
 
 test('the real PR review runner waits for a scheduled Dot claim, then consumes a fenced result after the original wall-clock deadline', async t => {
     const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-    t.after(() => Promise.all([database.destroy(), closeAgentDatabase()]));
+    t.after(() => database.destroy());
     for (const up of [addDotWork, addDotPlan, addDotMerge, addDotDefaults, addDotReviewWindow]) await up(database);
     const minute = 60_000;
     const started = 1_798_000_000_000;

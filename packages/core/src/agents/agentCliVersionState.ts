@@ -23,6 +23,8 @@ export interface AgentCliVersionState {
     effectiveVersion: string | null;
     /** Version label inspected on this agent’s active local Docker image; absent for unverified/remote runners. */
     localCatalogVersion?: string;
+    /** Version proof usable for Claude review sizing, absent for operator-mutable image tags. */
+    reviewCliVersion?: string;
     status: AgentCliVersionStatus;
     /** Why preparation failed, when it did. */
     error?: string;

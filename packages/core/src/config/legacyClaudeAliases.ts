@@ -24,10 +24,15 @@ export const MODEL_ALIASES: Record<string, string> = {
     'claude-fable-5': 'claude-fable-5',
 
     // Default aliases point to latest tier models
-    'opus': 'claude-opus-5-5',
-    'claude-opus': 'claude-opus-5-5',
+    'opus': 'claude-opus-5-6',
+    'claude-opus': 'claude-opus-5-6',
 
-    // Explicit 5.5 aliases
+    // Explicit 5.6 aliases
+    'opus56': 'claude-opus-5-6',
+    'opus-5-6': 'claude-opus-5-6',
+    'claude-opus-5-6': 'claude-opus-5-6',
+
+    // Explicit 5.5 aliases (legacy)
     'opus55': 'claude-opus-5-5',
     'opus-5-5': 'claude-opus-5-5',
     'claude-opus-5-5': 'claude-opus-5-5',
@@ -42,9 +47,14 @@ export const MODEL_ALIASES: Record<string, string> = {
     'opus-4-8': 'claude-opus-4-8',
     'claude-opus-4-8': 'claude-opus-4-8',
 
-    'sonnet': 'claude-sonnet-5-5',
-    'claude-sonnet': 'claude-sonnet-5-5',
+    'sonnet': 'claude-sonnet-5-6',
+    'claude-sonnet': 'claude-sonnet-5-6',
 
+    'sonnet56': 'claude-sonnet-5-6',
+    'sonnet-5-6': 'claude-sonnet-5-6',
+    'claude-sonnet-5-6': 'claude-sonnet-5-6',
+
+    // Explicit Sonnet 5.5 aliases (legacy)
     'sonnet55': 'claude-sonnet-5-5',
     'sonnet-5-5': 'claude-sonnet-5-5',
     'claude-sonnet-5-5': 'claude-sonnet-5-5',

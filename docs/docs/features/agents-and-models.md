@@ -120,7 +120,9 @@ Pi routes to many providers, so its model IDs name the provider: `pi-<provider>/
 
 Mistral retired Devstral 2 (`devstral-2512`) on 2026-07-31, and OpenRouter and Pi 1.9.0 and later no longer offer it. The Pi preset `pi-openrouter/mistralai/devstral-2512` is replaced by Mistral Medium 3.5 through OpenRouter (`pi-openrouter/mistralai/mistral-medium-3-5`, label `llm-pi-mistral-medium35`), the model Mistral names as its replacement. Saved Devstral 2 selections, the `llm-pi-devstral2` label and the `pi-devstral2` alias run on Mistral Medium 3.5, and on startup Pi agents replace the Devstral 2 preset with it, keeping its custom label and reasoning setting.
 
-The bundled Pi is 1.10.0. From 1.9.0 its `codemode.inlineBudget` defaults to 0 (was 3000) and the `codemode` tool description is about a third as long; this mainly changes runs with tools on.
+The bundled Pi is 1.11.0. From 1.9.0 its `codemode.inlineBudget` defaults to 0 (was 3000) and the `codemode` tool description is about a third as long; this mainly changes runs with tools on.
+
+Claude Opus 5.6 (`pi-anthropic/claude-opus-5-6`, label `llm-pi-opus56`, alias `pi-opus56`) and Claude Sonnet 5.6 (`pi-anthropic/claude-sonnet-5-6`, label `llm-pi-sonnet56`, alias `pi-sonnet56`) are the Pi Anthropic presets and need Pi 1.11.0 or later. Claude Opus 5.5 and Claude Sonnet 5.5 (`llm-pi-opus55`, `llm-pi-sonnet55`) stay selectable as legacy presets, folded under **Show legacy models** on the agent card, and saved selections of them keep running on them.
 
 GPT-6.3 Astra (`pi-openai-codex/gpt-6.3-astra`) is the Pi preset behind the `llm-pi-astra` label and the `pi-astra` alias. GPT-6.2 Astra (`pi-openai-codex/gpt-6.2-astra`) stays selectable as a legacy preset with the label `llm-pi-gpt62-astra`, and saved selections of it keep running on it. On startup, a Pi agent that has GPT-6.2 Astra selected is offered GPT-6.3 Astra once, next to it; its default model, custom labels and reasoning settings stay as they are. GPT-6.3 Astra rejects the `off` and `minimal` thinking levels, so ProPR runs it at `low` when a task, model setting, suffix or global default asks for either.
 
@@ -211,14 +213,18 @@ See [PR Slash Commands](./pr-commands.md) for full command syntax.
 
 ## Claude Code Models
 
-Claude Opus 5.5 is the default Claude model and the target of the plain `opus` alias. Claude Fable 5.2, Claude Sonnet 5.5, and Claude Haiku 5.5 are the targets of the plain `fable`, `sonnet`, and `haiku` aliases, so labels such as `llm-claude-fable` and `llm-claude-haiku` also select them. Claude Fable 5.1 is now a legacy model: it stays available through `llm-claude-fable51` and its explicit aliases.
+Claude Opus 5.6 is the default Claude model and the target of the plain `opus` alias. Claude Fable 5.2, Claude Sonnet 5.6, and Claude Haiku 5.5 are the targets of the plain `fable`, `sonnet`, and `haiku` aliases, so labels such as `llm-claude-fable` and `llm-claude-haiku` also select them. Claude Opus 5.5, Claude Sonnet 5.5, and Claude Fable 5.1 are now legacy models: they stay available through `llm-claude-opus55`, `llm-claude-sonnet55`, `llm-claude-fable51` and their explicit aliases. When an existing Claude agent is first offered Opus 5.6, a previous Opus 5.5 (or Opus 5) default moves to 5.6. An agent without catalog history keeps its saved model selection. To stay on Opus 5.5, select it as the agent default; subsequent restarts preserve that choice.
+
+**Before using Opus 5.6:** For both Claude and Pi's Anthropic provider, [Anthropic requires 30-day data retention](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) unless it confirms your organization qualifies to use Opus 5.6 with zero data retention (ZDR). Using the explicit model ID does not change this requirement.
 
 | Model | Label | Context |
 |-------|-------|---------|
-| Claude Opus 5.5 | `llm-claude-opus55` | 1M |
+| Claude Opus 5.6 | `llm-claude-opus56` | 1M |
 | Claude Fable 5.2 | `llm-claude-fable52` | 1M |
-| Claude Sonnet 5.5 | `llm-claude-sonnet55` | 1M |
+| Claude Sonnet 5.6 | `llm-claude-sonnet56` | 1M |
 | Claude Haiku 5.5 | `llm-claude-haiku55` | 1M |
+| Claude Opus 5.5 | `llm-claude-opus55` | 1M |
+| Claude Sonnet 5.5 | `llm-claude-sonnet55` | 1M |
 | Claude Fable 5.1 | `llm-claude-fable51` | 1M |
 | Claude Fable 5 | `llm-claude-fable5` | 1M |
 | Claude Opus 5 | `llm-claude-opus5` | 1M |
@@ -230,7 +236,7 @@ Claude Opus 5.5 is the default Claude model and the target of the plain `opus` a
 | Claude Opus 4.5 (deprecated) | `llm-claude-opus45` | 200K |
 | Claude Haiku 4.5 | `llm-claude-haiku45` | 200K |
 
-Some models require a minimum agent CLI version (for example, Fable 5.2 requires Claude Code ≥ 2.1.321); ProPR records this in the catalog and the agent image is kept current. A model missing from a CLI's bundled model catalog is still added once that CLI runs it, with `minAgentVersion` set to the version verified to run it.
+Some models require a minimum agent CLI version (for example, Fable 5.2 requires Claude Code ≥ 2.1.321); ProPR records this in the catalog and the agent image is kept current. Claude Opus 5.6 and Sonnet 5.6 require Claude Code ≥ 2.1.354. ProPR bundles 2.1.357, passes the explicit model IDs, and offers these models to existing accounts once their configured CLI supports them. Reviews use 1M when the active local image is verified to support 5.6; unknown images, remote runners, mutable tags such as `propr/agent:latest`, and `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` use a conservative 200K budget. If a synthetic reviewer fails over, ProPR refits the review to the next member and reports omissions from the prompt that member received. A known-incompatible CLI refuses an explicit 5.6 request rather than running a different model. A model missing from a CLI's bundled model catalog is still added once that CLI runs it, with `minAgentVersion` set to the version verified to run it.
 
 Anthropic retired Claude Sonnet 4.5 on 2026-11-30, and it is no longer offered for new selections. Claude runs launched with a saved Sonnet 4.5 selection, alias or `llm-claude-sonnet45` label use Claude Sonnet 5.5.
 

@@ -7,6 +7,8 @@ import { ANTIGRAVITY_MODEL_LABELS, getAntigravityCompatibilityRoute } from '../a
  */
 import {
     AGENT_DEFAULTS,
+    claude56MinimumVersion, configuredClaudeCliVersion,
+    meetsClaudeCliMinimum,
     OPENCODE_MODELS,
     OPENCODE_RETIRED_MODEL_ROUTES,
     currentPiModel,
@@ -55,7 +57,21 @@ function migrateCliVersion(agent: AgentConfig): boolean {
     return true;
 }
 
-function applyDefaultAgentFields(agent: AgentConfig): boolean {
+function eligibleCatalogModels(agent: AgentConfig): string[] | undefined {
+    const catalog = CURRENT_DEFAULT_MODELS[agent.type];
+    if (agent.type !== 'claude' || !catalog || agent.cliVersionType === 'default') return catalog;
+    const version = configuredClaudeCliVersion(agent);
+    // Keep an old or unresolved custom pin's prior catalog/default. Do not mark the new
+    // models as offered: upgrading the pin can then offer them through the normal migration.
+    const eligible = catalog.filter(model => {
+        const minimum = claude56MinimumVersion(model);
+        return !minimum || meetsClaudeCliMinimum(version, minimum) === true;
+    });
+    if (eligible.length === catalog.length) return catalog;
+    return ['claude-opus-5-5', ...eligible.filter(id => id !== 'claude-opus-5-5')];
+}
+
+function applyDefaultAgentFields(agent: AgentConfig, catalog?: string[]): boolean {
     const defaults = AGENT_DEFAULTS[agent.type];
     let migrated = false;
 
@@ -77,7 +93,7 @@ function applyDefaultAgentFields(agent: AgentConfig): boolean {
 
     // Pi accounts start with no models and choose them after saving credentials.
     if (!agent.supportedModels || (agent.type === 'opencode' && agent.supportedModels.length === 0)) {
-        agent.supportedModels = agent.type === 'pi' ? [] : [...defaults.defaultModels];
+        agent.supportedModels = agent.type === 'pi' ? [] : [...(catalog ?? defaults.defaultModels)];
         migrated = true;
         logger.info({ agentAlias: agent.alias, supportedModels: agent.supportedModels }, 'Added default agent models');
     }
@@ -123,17 +139,20 @@ function updateCodexDefaults(agent: AgentConfig): boolean {
     return migrated;
 }
 
+/** Earlier default Claude models (canonical "opus" targets) that migrate to the current default. */
+const PREVIOUS_CLAUDE_DEFAULT_MODELS: ReadonlySet<string> = new Set(['claude-opus-5', 'claude-opus-5-5']);
+
 /**
- * Moves Claude agents still pinned to the previous canonical "opus" model onto
+ * Moves Claude agents still pinned to a previous canonical "opus" model onto
  * the current default Claude model. Deliberate picks in other tiers (Fable,
  * Sonnet, Haiku) are left untouched.
  */
-function updateClaudeDefaults(agent: AgentConfig): boolean {
-    if (agent.type !== 'claude') {
+function updateClaudeDefaults(agent: AgentConfig, firstOffer: boolean): boolean {
+    if (!firstOffer) {
         return false;
     }
 
-    if (agent.defaultModel && agent.defaultModel !== 'claude-opus-5') {
+    if (agent.defaultModel && !PREVIOUS_CLAUDE_DEFAULT_MODELS.has(agent.defaultModel)) {
         return false;
     }
 
@@ -373,6 +392,13 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
     return true;
 }
 
+function isFirstClaudeDefaultOffer(agent: AgentConfig, eligible?: string[]): boolean {
+    // Without offer history, baseline the saved selection rather than guessing it was an old default.
+    return agent.type === 'claude' && !!eligible?.includes(AGENT_DEFAULTS.claude.defaultModels[0])
+        && Array.isArray(agent.offeredCatalogModels)
+        && !agent.offeredCatalogModels.includes(AGENT_DEFAULTS.claude.defaultModels[0]);
+}
+
 function hasOfferedVibeSuccessor(agent: AgentConfig): boolean {
     return agent.type === 'vibe' &&
         Array.isArray(agent.offeredCatalogModels) &&
@@ -389,16 +415,17 @@ export function migrateAgentConfig(agent: AgentConfig, preserveUnlisted = false)
 function migrateLocalAgentConfig(agent: AgentConfig, preserveUnlisted: boolean): boolean {
     let migrated = false;
     migrated = migrateCliVersion(agent) || migrated;
-    migrated = applyDefaultAgentFields(agent) || migrated;
+    const currentDefaultModels = eligibleCatalogModels(agent);
+    migrated = applyDefaultAgentFields(agent, currentDefaultModels) || migrated;
     // Capture history before the catalog migrator records this release’s offers.
     const previouslyOfferedVibeSuccessor = hasOfferedVibeSuccessor(agent);
-    const currentDefaultModels = CURRENT_DEFAULT_MODELS[agent.type];
+    const firstClaudeDefaultOffer = isFirstClaudeDefaultOffer(agent, currentDefaultModels);
     if (agent.type !== 'opencode' && currentDefaultModels) {
         migrated = offerNewCatalogModels(agent, currentDefaultModels) || migrated;
     }
 
     migrated = updateCodexDefaults(agent) || migrated;
-    migrated = updateClaudeDefaults(agent) || migrated;
+    migrated = updateClaudeDefaults(agent, firstClaudeDefaultOffer) || migrated;
     migrated = updateDefaultCliVersion(agent) || migrated;
     migrated = updateAntigravityDefaults(agent) || migrated;
     migrated = normalizeOpenCodeModelIds(agent) || migrated;

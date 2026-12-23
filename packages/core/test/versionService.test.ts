@@ -79,7 +79,7 @@ test('default Claude Code, Codex, Antigravity and Vibe versions match the bundle
     const buildScript = repoFile('scripts/build-images.sh');
     const versions = getDefaultAgentCliVersionMatrix();
 
-    assert.equal(versions.claude, '2.1.352');
+    assert.equal(versions.claude, '2.1.357');
     assert.equal(versions.codex, '0.179.0');
     assert.equal(versions.antigravity, '1.6.2');
     assert.equal(versions.vibe, '3.2.7');

@@ -10,6 +10,19 @@ import { getReasoningLevelsForAgentType } from '../packages/shared/src/reasoning
 import { buildAgentModelLlmLabel } from '../packages/shared/src/labelUtils.ts';
 import { AGENT_DEFAULT_VERSIONS } from '../packages/core/src/agents/version/types.ts';
 
+test('selectable model IDs and GitHub labels belong to exactly one agent catalog', () => {
+    const ids = new Set<string>();
+    const labels = new Set<string>();
+    for (const [agent, models] of Object.entries(AGENT_MODELS)) {
+        for (const { id, githubLabel } of models) {
+            assert.ok(!ids.has(id), `Duplicate model ID in ${agent}: ${id}`);
+            assert.ok(!labels.has(githubLabel), `Duplicate GitHub label in ${agent}: ${githubLabel}`);
+            ids.add(id);
+            labels.add(githubLabel);
+        }
+    }
+});
+
 test('Mistral Medium uses the OpenRouter pricing model ID', () => {
     assert.strictEqual(
         MODEL_INFO_MAP['mistral-medium-3.5']?.openRouterId,
@@ -64,9 +77,21 @@ test('current GPT-6 Codex models are in the catalog with runtime requirements', 
     }
 });
 
-test('Claude Opus 5.5 leads the Claude catalog as the default Claude model', () => {
-    assert.strictEqual(CLAUDE_MODELS[0]?.id, 'claude-opus-5-5');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultModels[0], 'claude-opus-5-5');
+test('Claude Opus 5.6 leads the Claude catalog as the default Claude model', () => {
+    assert.strictEqual(CLAUDE_MODELS[0]?.id, 'claude-opus-5-6');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultModels[0], 'claude-opus-5-6');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.githubLabel, 'llm-claude-opus56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.shortAlias, 'opus56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.openRouterId, 'anthropic/claude-opus-5.6');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.contextWindow, '1M');
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.maxTokens, 1000000);
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.minAgentVersion, '2.1.354');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.minAgentVersion, '2.1.354');
+});
+
+test('Claude Opus 5.5 stays selectable as a legacy model', () => {
+    const ids = CLAUDE_MODELS.map(model => model.id);
+    assert.ok(ids.indexOf('claude-opus-5-5') > ids.indexOf('claude-haiku-5-5'), 'folded after the current tier');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.githubLabel, 'llm-claude-opus55');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.shortAlias, 'opus55');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.openRouterId, 'anthropic/claude-opus-5.5');
@@ -74,7 +99,7 @@ test('Claude Opus 5.5 leads the Claude catalog as the default Claude model', () 
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.maxTokens, 1000000);
     // Opus 5.5 shipped in Claude Code 2.1.280, so the pinned CLI must support it
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.minAgentVersion, '2.1.280');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.352');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.357');
     assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, AGENT_DEFAULT_VERSIONS.claude);
 });
 
@@ -137,8 +162,18 @@ test('Claude Opus 4.5 stays selectable until 2027-01-22, then runs on Opus 5.5',
     assert.strictEqual(currentClaudeModel('claude:Claude-Opus-4-5-20251101', on), 'claude-opus-5-5');
 });
 
-test('Claude Sonnet 5.5 is the current canonical Sonnet model', () => {
-    assert.ok(CLAUDE_MODELS.some(model => model.id === 'claude-sonnet-5-5'));
+test('Claude Sonnet 5.6 is the current canonical Sonnet model', () => {
+    assert.ok(CLAUDE_MODELS.some(model => model.id === 'claude-sonnet-5-6'));
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.githubLabel, 'llm-claude-sonnet56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.shortAlias, 'sonnet56');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.openRouterId, 'anthropic/claude-sonnet-5.6');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.contextWindow, '1M');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.maxTokens, 1000000);
+});
+
+test('Claude Sonnet 5.5 stays selectable as a legacy model', () => {
+    const ids = CLAUDE_MODELS.map(model => model.id);
+    assert.ok(ids.indexOf('claude-sonnet-5-5') > ids.indexOf('claude-haiku-5-5'), 'folded after the current tier');
     assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-5']?.githubLabel, 'llm-claude-sonnet55');
     assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-5']?.shortAlias, 'sonnet55');
     assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-5']?.openRouterId, 'anthropic/claude-sonnet-5.5');
@@ -311,6 +346,46 @@ test('Pi GPT-6.3 Astra takes the llm-pi-astra label; Pi GPT-6.2 Astra stays as a
     const ids = PI_MODELS.map(model => model.id);
     assert.ok(ids.indexOf('pi-openai-codex/gpt-6.2-astra') > ids.indexOf('pi-openai-codex/gpt-6.3-astra'));
     assert.strictEqual(PI_MODELS.filter(model => model.githubLabel === 'llm-pi-astra').length, 1);
+});
+
+test('Pi Claude Opus/Sonnet 5.6 lead the Pi catalog; Pi Opus/Sonnet 5.5 stay as legacy presets', () => {
+    const expected = [
+        ['pi-anthropic/claude-opus-5-6', 'opus56', 'llm-pi-opus56', 'anthropic/claude-opus-5.6', 'Claude Opus 5.6'],
+        ['pi-anthropic/claude-sonnet-5-6', 'sonnet56', 'llm-pi-sonnet56', 'anthropic/claude-sonnet-5.6', 'Claude Sonnet 5.6'],
+    ] as const;
+    for (const [id, shortAlias, githubLabel, openRouterId, shortName] of expected) {
+        const info = MODEL_INFO_MAP[id];
+        assert.strictEqual(info?.shortAlias, shortAlias);
+        assert.strictEqual(info?.githubLabel, githubLabel);
+        assert.strictEqual(info?.openRouterId, openRouterId);
+        assert.strictEqual(info?.shortName, shortName);
+        assert.strictEqual(info?.contextWindow, '1M');
+        assert.strictEqual(info?.minAgentVersion, '1.11.0');
+    }
+    const ids = PI_MODELS.map(model => model.id);
+    assert.deepStrictEqual(ids.slice(0, 2), ['pi-anthropic/claude-opus-5-6', 'pi-anthropic/claude-sonnet-5-6']);
+    for (const [legacy, alias, label] of [
+        ['pi-anthropic/claude-opus-5-5', 'opus55', 'llm-pi-opus55'],
+        ['pi-anthropic/claude-sonnet-5-5', 'sonnet55', 'llm-pi-sonnet55'],
+    ] as const) {
+        assert.ok(AGENT_DEFAULTS.pi.defaultModels.includes(legacy), `${legacy} stays selectable`);
+        assert.ok(!AGENT_DEFAULTS.codex.defaultModels.includes(legacy), `${legacy} is not a Codex model`);
+        assert.ok(ids.indexOf(legacy) > ids.indexOf('pi-openrouter/mistralai/mistral-medium-3-5'), `${legacy} is in the legacy section`);
+        assert.strictEqual(MODEL_INFO_MAP[legacy]?.shortAlias, alias);
+        assert.strictEqual(MODEL_INFO_MAP[legacy]?.githubLabel, label);
+    }
+});
+
+test('Pi CLI defaults agree and support every catalog model', () => {
+    assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, '1.11.0');
+    assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, AGENT_DEFAULT_VERSIONS.pi);
+    for (const { id, minAgentVersion } of PI_MODELS) {
+        if (!minAgentVersion) continue;
+        assert.ok(
+            AGENT_DEFAULT_VERSIONS.pi.localeCompare(minAgentVersion, undefined, { numeric: true }) >= 0,
+            `Pi default ${AGENT_DEFAULT_VERSIONS.pi} must be >= ${minAgentVersion} for ${id}`
+        );
+    }
 });
 
 test('GPT-6.2 Sol supersedes GPT-6.1 Sol; GPT-6 Astra and GPT-6.1 Sol stay as legacy entries', () => {

@@ -1,4 +1,24 @@
-import { CLAUDE_RETAINED_MODELS } from './modelDefinitions.js';
+import { CLAUDE_RETAINED_MODELS, MODEL_INFO_MAP } from './modelDefinitions.js';
+import { compareStableVersions, normalizeStableVersion } from './proprRelease.js';
+
+/** The explicit Claude 5.6 IDs, including the dated and [1m] forms the CLI accepts. */
+export function claude56MinimumVersion(model?: string): string | undefined {
+    const id = model?.split(':').pop()?.trim().toLowerCase().replace(/\[1m\]$/, '').replace(/-\d{8}$/, '');
+    return id === 'claude-opus-5-6' || id === 'claude-sonnet-5-6' ? MODEL_INFO_MAP[id]?.minAgentVersion : undefined;
+}
+
+/** An unparseable/custom/unreported version is unknown, not proof of support. */
+export function meetsClaudeCliMinimum(version: string | null | undefined, minimum: string): boolean | undefined {
+    const normalized = normalizeStableVersion(version);
+    return normalized ? compareStableVersions(normalized, minimum) >= 0 : undefined;
+}
+
+/** The lowest known pin wins while a requested upgrade and its resolution disagree. */
+export function configuredClaudeCliVersion(config: { cliVersionType?: string; cliVersion?: string; cliVersionResolved?: string }): string | undefined {
+    const versions = [config.cliVersionResolved, config.cliVersionType === 'specific' ? config.cliVersion : undefined]
+        .map(normalizeStableVersion).filter((version): version is string => !!version);
+    return versions.sort(compareStableVersions)[0];
+}
 
 // Anthropic publishes a retirement date for each deprecated Claude model
 // (https://docs.claude.com/en/docs/about-claude/model-deprecations). A

@@ -31,13 +31,13 @@ const RECOMMENDED_SUMMARIZATION_ALIASES = ['haiku55', 'gpt56-luna', 'hydrogen', 
 const RECOMMENDED_CONTEXT_ANALYSIS_ALIASES = ['haiku55', 'gpt56-luna', 'hydrogen', 'big-pickle'];
 
 // Models recommended for plan generation (high capability options)
-const RECOMMENDED_PLAN_GENERATION_ALIASES = ['opus55', 'fable52', 'sonnet55', 'astra', 'hydrogen', 'argon', 'mistral'];
+const RECOMMENDED_PLAN_GENERATION_ALIASES = ['opus56', 'fable52', 'sonnet56', 'astra', 'hydrogen', 'argon', 'mistral'];
 
 // Models recommended for implementation (high capability options)
 const RECOMMENDED_IMPLEMENTATION_ALIASES = ['claude'];
 
 // Models recommended for PR review (high capability options)
-const RECOMMENDED_PR_REVIEW_ALIASES = ['opus55', 'fable52', 'sonnet55', 'astra', 'hydrogen', 'argon', 'mistral'];
+const RECOMMENDED_PR_REVIEW_ALIASES = ['opus56', 'fable52', 'sonnet56', 'astra', 'hydrogen', 'argon', 'mistral'];
 
 function formatFallbackModelName(modelId: string): string {
   const gptMatch = modelId.match(/^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/i);

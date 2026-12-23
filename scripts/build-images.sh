@@ -31,7 +31,7 @@ cd "$REPO_ROOT"
 
 # --- Config -------------------------------------------------------------------
 DOCKERHUB_NS="${DOCKERHUB_NS:-propr}"
-CLAUDE_CLI_VERSION="${CLAUDE_CLI_VERSION:-2.1.352}"
+CLAUDE_CLI_VERSION="${CLAUDE_CLI_VERSION:-2.1.357}"
 CODEX_CLI_VERSION="${CODEX_CLI_VERSION:-0.179.0}"
 ANTIGRAVITY_CLI_VERSION="${ANTIGRAVITY_CLI_VERSION:-1.6.2}"
 ANTIGRAVITY_CLI_RELEASE_ID="${ANTIGRAVITY_CLI_RELEASE_ID:-5702762789470208}"
@@ -39,7 +39,7 @@ ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-97ce6d696c04f8cc871a92097c043e
 OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.6.6}"
 VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.2.7}"
 GROK_CLI_VERSION="${GROK_CLI_VERSION:-2.0.25}"
-PI_CLI_VERSION="${PI_CLI_VERSION:-1.10.0}"
+PI_CLI_VERSION="${PI_CLI_VERSION:-1.11.0}"
 # Keep this default identical to the ARG default in Dockerfile.agent: only the
 # Dockerfile literal participates in the agent bundle content hash, so a
 # mismatch here would ship a different Agent Tank build under an existing tag.

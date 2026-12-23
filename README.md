@@ -53,7 +53,7 @@ ProPR is an **open-source, self-hosted platform** that manages AI coding agents 
 
 |        | Step                        | What happens                                                                                             |
 | ------ | --------------------------- | -------------------------------------------------------------------------------------------------------- |
-| **01** | Label an issue              | Add the `AI` label to a normal GitHub issue. Add a model label such as `llm-claude-opus55` to pick the agent. |
+| **01** | Label an issue              | Add the `AI` label to a normal GitHub issue. Add a model label such as `llm-claude-opus56` to pick the agent. |
 | **02** | Get a pull request          | The agent works in its own Docker container and Git worktree, then ProPR opens a PR with the diff and a run summary: status, duration, token cost and model. Full prompts and logs stay in the ProPR Web UI. |
 | **03** | Review, refine and merge    | Leave ordinary review comments or use `/review`, `/fix` and `/ultrafix`. The agent pushes follow-up commits. You make the merge decision. |
 

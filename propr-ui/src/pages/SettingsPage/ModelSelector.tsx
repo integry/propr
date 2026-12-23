@@ -51,6 +51,19 @@ function defaultModelTitle(isSupported: boolean, unavailable: boolean): string {
   return isSupported ? 'Set as default model' : 'Enable this model to set as default';
 }
 
+function retentionNoteId(agentType: AgentType, modelId: string, group: string): string | undefined {
+  const applies = (agentType === 'claude' && modelId === 'claude-opus-5-6')
+    || (agentType === 'pi' && modelId === 'pi-anthropic/claude-opus-5-6');
+  return applies ? `${group}-opus56-retention` : undefined;
+}
+
+function ModelRetentionNote({ id }: { id?: string }) {
+  if (!id) return null;
+  return <p id={id} className="mt-1 text-xs text-slate-600">
+    Requires 30-day data retention unless Anthropic confirms your organization qualifies for zero data retention (ZDR).
+  </p>;
+}
+
 function modelControls(upgrade: boolean, enabled: boolean, isDefault: boolean, unavailable: boolean) {
   return { disableEnable: upgrade && !enabled, disableDefault: !enabled || unavailable || (upgrade && !isDefault) };
 }
@@ -139,6 +152,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const isSupported = supportedModels.includes(model.id);
     const needsUpgrade = modelNeedsUpgrade(model, effectiveVersion);
     const isDefault = defaultModel === model.id;
+    const retentionNote = retentionNoteId(agentType, model.id, defaultGroupName);
     const controls = modelControls(needsUpgrade, isSupported, isDefault, defaultDisabled);
     const modelCustomLabel = modelCustomLabels?.[model.id] || '';
     const supportedReasoningLevels = getReasoningLevelsForAgentType(agentType, model.id);
@@ -158,6 +172,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               disabled={controls.disableEnable}
               onChange={() => onModelToggle(model.id)}
               aria-label={modelName}
+              aria-describedby={retentionNote}
               className="size-4 accent-primary-600 focus:ring-primary-500 cursor-pointer"
             />
             <span className={NARROW_LABEL}>Use</span>
@@ -171,6 +186,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               checked={isDefault}
               disabled={controls.disableDefault}
               aria-label={`Set ${modelName} as default`}
+              aria-describedby={retentionNote}
               onChange={() => onDefaultModelChange(model.id)}
               className="size-4 accent-primary-600 focus:ring-primary-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title={defaultModelTitle(isSupported, defaultDisabled)}
@@ -188,6 +204,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             )}
             {showRoutingLabels && <span className="break-all font-mono text-[11px] text-slate-600" title="Model alias">{model.shortAlias}</span>}
           </div>
+          <ModelRetentionNote id={retentionNote} />
           <MinimumVersion minimum={model.minAgentVersion} upgrade={needsUpgrade} />
         </th>
         <td role="cell" className={`${cell} order-4 col-span-2 sm:w-[27%]`}>

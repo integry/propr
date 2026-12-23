@@ -505,6 +505,8 @@ export interface AgentExecutionResult {
 export type AgentTerminationReason = 'timeout' | 'max_turns' | 'cost_cap' | 'stalled' | 'degenerate_output' | 'runtime_crash';
 
 export interface Agent {
+    /** Check known model/CLI incompatibilities; returns an inspected execution-image version if available. */
+    verifiedCliVersionForModel?(model: string | undefined): Promise<string | undefined>;
     readonly config: AgentConfig;
 
     /** Whether this provider implements a proven durable goal/session path. */

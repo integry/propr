@@ -72,6 +72,11 @@ const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
         prompt: perMillion(10), completion: perMillion(50),
         cacheCreation: perMillion(12.5), cacheRead: perMillion(1)
     },
+    // Opus/Sonnet 5.6 keep the 5.5 prices; on all four, cached reads cost 5% of input.
+    'anthropic/claude-opus-5.6': {
+        prompt: perMillion(4), completion: perMillion(20),
+        cacheCreation: perMillion(5), cacheRead: perMillion(0.2)
+    },
     'anthropic/claude-opus-5.5': {
         prompt: perMillion(4), completion: perMillion(20),
         cacheCreation: perMillion(5), cacheRead: perMillion(0.2)
@@ -100,9 +105,13 @@ const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
         prompt: perMillion(2), completion: perMillion(10),
         cacheCreation: perMillion(2.5), cacheRead: perMillion(0.2)
     },
+    'anthropic/claude-sonnet-5.6': {
+        prompt: perMillion(2), completion: perMillion(10),
+        cacheCreation: perMillion(2.5), cacheRead: perMillion(0.1)
+    },
     'anthropic/claude-sonnet-5.5': {
         prompt: perMillion(2), completion: perMillion(10),
-        cacheCreation: perMillion(2.5), cacheRead: perMillion(0.2)
+        cacheCreation: perMillion(2.5), cacheRead: perMillion(0.1)
     },
     'anthropic/claude-sonnet-4.6': {
         prompt: perMillion(3), completion: perMillion(15),

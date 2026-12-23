@@ -165,7 +165,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CLAUDE_CLI_VERSION=2.1.357
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -241,7 +241,7 @@ RUN set -eu; \
 
 FROM agent-base AS pi-cli
 # Pi needs Node >= 22.19.0; agent-base pins AGENT_NODE_VERSION (22.23.x).
-ARG PI_CLI_VERSION=1.10.0
+ARG PI_CLI_VERSION=1.11.0
 USER root
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
     && npm cache clean --force \
@@ -522,13 +522,13 @@ WORKDIR /home/node/workspace
 FROM --platform=${AGENT_PLATFORM} scratch AS final
 ARG AGENT_NODE_VERSION
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CLAUDE_CLI_VERSION=2.1.357
 ARG CODEX_CLI_VERSION=0.179.0
 ARG ANTIGRAVITY_CLI_VERSION=1.6.2
 ARG OPENCODE_CLI_VERSION=2.6.6
 ARG VIBE_CLI_VERSION=3.2.7
 ARG GROK_CLI_VERSION=2.0.25
-ARG PI_CLI_VERSION=1.10.0
+ARG PI_CLI_VERSION=1.11.0
 ARG AGENT_TANK_CLI_VERSION=0.11.0
 
 LABEL dev.propr.agent-bundle="true" \
