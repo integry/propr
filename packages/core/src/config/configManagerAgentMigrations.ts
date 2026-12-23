@@ -392,9 +392,10 @@ function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccess
     return true;
 }
 
-function isFirstClaudeDefaultOffer(agent: AgentConfig): boolean {
+function isFirstClaudeDefaultOffer(agent: AgentConfig, eligible?: string[]): boolean {
     // Without offer history, baseline the saved selection rather than guessing it was an old default.
-    return agent.type === 'claude' && Array.isArray(agent.offeredCatalogModels)
+    return agent.type === 'claude' && !!eligible?.includes(AGENT_DEFAULTS.claude.defaultModels[0])
+        && Array.isArray(agent.offeredCatalogModels)
         && !agent.offeredCatalogModels.includes(AGENT_DEFAULTS.claude.defaultModels[0]);
 }
 
@@ -418,8 +419,7 @@ function migrateLocalAgentConfig(agent: AgentConfig, preserveUnlisted: boolean):
     migrated = applyDefaultAgentFields(agent, currentDefaultModels) || migrated;
     // Capture history before the catalog migrator records this release’s offers.
     const previouslyOfferedVibeSuccessor = hasOfferedVibeSuccessor(agent);
-    const firstClaudeDefaultOffer = isFirstClaudeDefaultOffer(agent)
-        && !!currentDefaultModels?.includes(AGENT_DEFAULTS.claude.defaultModels[0]);
+    const firstClaudeDefaultOffer = isFirstClaudeDefaultOffer(agent, currentDefaultModels);
     if (agent.type !== 'opencode' && currentDefaultModels) {
         migrated = offerNewCatalogModels(agent, currentDefaultModels) || migrated;
     }
