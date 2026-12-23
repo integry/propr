@@ -126,14 +126,16 @@ function commentText(json: PluginJsonValue | undefined): string {
   return body.content.map(p => p.content.map(n => (n.marks?.[0]?.attrs?.href ? `[${n.text}](${n.marks[0].attrs.href})` : n.text)).join('')).join('\n');
 }
 
-test('the manifest: an X-Hub-Signature sha256 webhook with X-Atlassian-Webhook-Identifier ids, Basic credentials, the configured *.atlassian.net site as the only host, choices through optionsFrom', () => {
+test('the manifest: an X-Hub-Signature sha256 webhook with X-Atlassian-Webhook-Identifier ids, Basic credentials, the site plus declared scoped gateway, choices through optionsFrom', () => {
   const { manifest, assets } = plugin();
   assert.equal(manifest.category, 'issue-tracking');
   assert.deepEqual(manifest.contributes.webhooks.map(w => [w.name, w.handler, w.deliveryIdHeader, w.verification]), [
     ['issues', 'onJiraWebhook', 'x-atlassian-webhook-identifier', { scheme: 'hmac-sha256', header: 'x-hub-signature', prefix: 'sha256=', encoding: 'hex', connection: 'webhook-secret' }],
   ]);
   assert.deepEqual(manifest.connections.map(c => [c.name, c.type, c.type === 'token' ? c.authorization ?? 'bearer' : null]), [['api-token', 'token', 'basic'], ['webhook-secret', 'signing_secret', null]]);
-  assert.deepEqual([manifest.outboundHosts, manifest.outboundHostsFromSettings], [[], ['siteUrl']]);
+  assert.deepEqual([manifest.outboundHosts, manifest.outboundHostsFromSettings], [['api.atlassian.com'], ['siteUrl']]);
+  const mode = manifest.settings.properties.tokenMode;
+  assert.deepEqual(mode.type === 'string' && [mode.enum, mode.default, mode.label], [['classic', 'scoped'], 'classic', 'API token type']);
   const site = manifest.settings.properties.siteUrl;
   assert.deepEqual(site.type === 'string' ? [site.format, site.hosts] : null, ['https-url', ['*.atlassian.net']]);
   assert.deepEqual(manifest.settings.required, ['siteUrl']);
@@ -145,7 +147,7 @@ test('the manifest: an X-Hub-Signature sha256 webhook with X-Atlassian-Webhook-I
   assert.deepEqual([...new Set(manifest.contributes.subscriptions.map(s => s.handler))], ['syncBack']);
 });
 
-test('a site URL outside *.atlassian.net is refused when the settings are saved, and adds no outbound host', () => {
+test('a site URL outside *.atlassian.net is refused when the settings are saved, and adds no site host', () => {
   const { manifest } = plugin();
   const site = manifest.settings.properties.siteUrl;
   for (const url of ['https://acme.atlassian.net', 'https://acme.atlassian.net/', 'https://ACME.atlassian.net/jira/your-work']) {
@@ -165,8 +167,8 @@ test('a site URL outside *.atlassian.net is refused when the settings are saved,
     assert.deepEqual(validatePluginSettings(manifest.settings, { siteUrl: url }), { ok: false, errors: [message] }, url);
   }
   // A URL off the hosts saved before (or forced past validation) gives the handlers no host at all.
-  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://jira.example.com' }), []);
-  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://acme.atlassian.net/x' }), ['acme.atlassian.net']);
+  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://jira.example.com' }), ['api.atlassian.com']);
+  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://acme.atlassian.net/x' }), ['api.atlassian.com', 'acme.atlassian.net']);
 });
 
 test('the trigger label added on a mapped ticket creates exactly one GitHub issue with the link and the trigger label; a repeated or replayed webhook creates no second one', async () => {
@@ -387,7 +389,7 @@ test('a failed comment is retried with the delivery while a done transition is n
 
   const unauthorized = await handedOver(BASE_SETTINGS, { rest: c => (c.path.endsWith('/comment') ? REST.unauthorized : undefined) });
   await assert.rejects(unauthorized.syncBack(task('started'), unauthorized.ctx), (error: unknown) => error instanceof PluginDeliveryError && error.permanent
-    && error.message === 'Jira refused the comment on ENG-123 with UNAUTHORIZED; it is not retried. Check the account email and API token under Connections');
+    && error.message === 'Jira refused the comment on ENG-123 with UNAUTHORIZED; it is not retried. Check the saved API token type, the account email and API token');
   const unreadable = await kit(BASE_SETTINGS, { rest: c => (c.method === 'GET' ? { status: 503, body: 'down' } : undefined) });
   await assert.rejects(unreadable.onJiraWebhook(webhook('labelAdded'), unreadable.ctx), (error: unknown) => error instanceof PluginDeliveryError && !error.permanent && /Jira answered HTTP_503 for reading the ticket/.test(error.message));
   assert.equal(unreadable.issues().length, 0);
