@@ -1,3 +1,4 @@
+import { jiraApiHttp } from './jiraApiHttp.js';
 import type { PluginCredentialBinding } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
@@ -278,6 +279,11 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   const outboundHosts = pluginOutboundHosts(manifest, settings);
   const legacyEndpoints = deps.outboundWebhookEvent ? OUTBOUND_WEBHOOK_LEGACY_SLOTS.map(slot => legacyWebhookEndpoint(settings, slot)) : [];
   const authorizeChat = chatRouteAuthorization(deps, target, settings, authorize.request);
+  const httpForConnection = pluginId === 'jira' ? jiraApiHttp(settings, async () => {
+    const current = await deps.database('plugin_installations').where({ plugin_id: pluginId, installed_at: record.installedAt }).first<{ settings: string }>('settings');
+    if (!current) throw new PluginSdkError('unavailable', 'Jira is no longer installed');
+    return JSON.parse(current.settings);
+  }) : () => createPluginHttp;
   const http = (connection?: string): PluginHttpFetch => {
     let credential: (() => Promise<string>) | undefined;
     let credentialUse: 'bearer' | 'raw' | 'basic' | 'signature' | 'url' = 'bearer';
@@ -311,7 +317,8 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
       };
     }
     const authorizeManaged = deliveryAuthorization(authorizeOutbound, authorizeNamedChat);
-    const fetch = createPluginHttp({
+    const createHttp = httpForConnection(connection);
+    const fetch = createHttp({
       outboundHosts: destination ? [pluginHttpsUrlHost(destination.url) ?? ''] : outboundHosts,
       credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
       authorize: deliveryAuthorization(authorizeManaged, credential ? authorize.request : undefined),

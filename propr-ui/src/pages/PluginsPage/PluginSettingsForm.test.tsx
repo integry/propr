@@ -1,3 +1,4 @@
+import jira from '../../../../packages/plugins/jira/manifest.json';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginView } from '../../api/pluginsApi';
@@ -19,6 +20,20 @@ const field = (key: string) => screen.getAllByTestId('plugin-setting').find(elem
 const errorOf = (key: string) => within(field(key)).queryByTestId('plugin-setting-error')?.textContent;
 
 describe('PluginSettingsForm', () => {
+  it('offers the Jira token types from the shipped manifest and saves scoped without replacing the site identity', () => {
+    const site = 'https://acme.atlassian.net';
+    const view = withSettings({ siteUrl: site });
+    const { tokenMode, siteUrl } = jira.settings.properties;
+    const manifest = { ...view.manifest!, settings: { ...jira.settings, type: 'object' as const, properties: { siteUrl, tokenMode } } };
+    const { onSave } = renderForm({ ...view, manifest });
+    const type = screen.getByRole('combobox', { name: 'API token type' });
+    expect(within(type).getAllByRole('option').map(option => option.textContent)).toEqual(['Not set', 'classic', 'scoped']);
+    expect(type).toHaveAccessibleDescription(/default if not set/);
+    fireEvent.change(type, { target: { value: 'scoped' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    expect(onSave).toHaveBeenCalledWith({ siteUrl: site, tokenMode: 'scoped' });
+  });
+
   it('generates a field of every settings type from the manifest and shows the saved values', () => {
     renderForm(withSettings(saved));
     expect(screen.getByLabelText('Greeting')).toHaveAttribute('type', 'text');
