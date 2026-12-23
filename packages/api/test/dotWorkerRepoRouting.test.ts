@@ -138,3 +138,24 @@ test('the only wake-enabled Dot is not emailed before it can immediately claim',
   assert.equal(await dispatch(), 'sent'); assert.deepEqual(sent, ['a@dotmail.com']);
   assert.equal((await queue.claim(repo, holder))?.id, 'pending');
 });
+
+test('broad and review-only Dots share compatible reviews, while review-only demand does not hold execute turns', async t => {
+  const f = await fixture(t); await f.connect(); await f.connect(); await f.connect();
+  const [a, , c] = (await activeDotOAuthRegistrations(f.database)).sort((x,y) => x.id.localeCompare(y.id));
+  let now = Date.now();
+  const claim = async (reg: typeof a, reviewsOnly = false) => {
+    const queue = new RoutedDotQueue(f.database, reg, () => now), holder = `oauth:${reg.id}`;
+    const r = await queue.claim(repo, holder, { reviewsOnly });
+    if (r) assert.ok(await queue.complete(repo, holder, r.id, r.lease, { status: 'succeeded', summary: 'ok' }));
+    return r;
+  };
+  for (let i=0; i<6; i++) await f.queue.enqueue({ id: `review${i}`, repository: repo, kind: 'analyze', model: 'test', prompt: 'fixture', baseSha: 'a'.repeat(40), prNumber: 1, reviewResultTimeoutMs: 120_000 });
+  let cClaims = 0;
+  for (let i=0; i<6; i++) { await claim(a); if (await claim(c, true)) cClaims++; now += 60_001; }
+  assert.ok(cClaims >= 2);
+  await claim(c, true); // record fresh review-only demand after the previous turn
+  await f.queue.enqueue({ id: 'execute-only', repository: repo, kind: 'execute', model: 'test', prompt: 'fixture', expiresAt: now + 240_000 });
+  // The newly enqueued work gets the ordinary 30s turn, never a new offer based on the incompatible demand.
+  now += 31_000;
+  assert.equal((await claim(a))?.id, 'execute-only');
+});

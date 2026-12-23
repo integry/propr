@@ -18,6 +18,23 @@ function groupByRepo<T extends { repository: string }>(rows: T[]) {
 }
 const identity = (id: string, generation: string) => `${id}/${generation}`;
 
+// Translate the worker's negotiated lanes into the same actual task kinds
+// selected by DotAgentQueue. Broad claims support generic work AND reviews.
+function workMask(lane: number) { return lane === 4 ? 4 : lane | 4 | 8; }
+async function availableKinds(tx: Knex, scope: readonly string[], now: number) {
+    const reviewSupported = !!(await tx('dot_agent_work').columnInfo()).review_result_timeout_ms;
+    const rows = await inScope(tx, 'dot_agent_work', scope).where('work_expires_at', '>', now).andWhere(q =>
+        q.whereIn('state', reviewSupported ? ['pending', 'awaiting'] : ['pending'])
+            .orWhere(q => q.where('state', 'leased').where('lease_expires_at', '<=', now)))
+        .distinct('repository', 'kind', tx.raw(reviewSupported ? 'review_result_timeout_ms IS NOT NULL as review' : '0 as review'));
+    const masks = new Map<string, number>();
+    for (const row of rows) {
+        const bit = row.kind === 'plan' ? 1 : row.kind === 'merge' ? 2 : row.kind === 'analyze' && row.review ? 4 : 8;
+        masks.set(row.repository, (masks.get(row.repository) ?? 0) | bit);
+    }
+    return masks;
+}
+
 /** A turn is offered once per lease epoch. A peer showing demand after the previous
  * lease gets a fresh bounded offer, even when its polling cadence outlasts the old
  * cursor. A silent registration never renews its own offer. Busy peers do not hold
@@ -28,6 +45,7 @@ export async function routingTurns(tx: Knex.Transaction, scope: readonly string[
     const demands: Demand[] = await inScope(tx, DEMAND, scope);
     const busy = new Set((await tx('dot_agent_work').where('state', 'leased').where('lease_expires_at', '>', now)
         .where('work_expires_at', '>', now).distinct('lease_holder')).map(r => r.lease_holder));
+    const kinds = await availableKinds(tx, scope, now);
     const byPin = groupByRepo(pins);
     const byDemand = groupByRepo(demands);
     const byCursor = new Map(cursors.map(c => [c.repository, c]));
@@ -37,7 +55,7 @@ export async function routingTurns(tx: Knex.Transaction, scope: readonly string[
         const eligible = roster.filter(r => !selected || selected.some(p => p.connection_id === r.id && p.generation === r.generation));
         const cursor = byCursor.get(repo);
         const waiting = new Set((byDemand.get(repo) ?? []).filter(d => d.checked_at >= (cursor?.claimed_at ?? 0) && d.checked_at >= now - 45 * 60_000 && d.connection_id !== cursor?.last_id
-            && (!caller || d.lane === caller.lane)).map(d => identity(d.connection_id, d.generation)));
+            && !!((kinds.get(repo) ?? 0) & workMask(d.lane) & (caller ? workMask(caller.lane) : 15))).map(d => identity(d.connection_id, d.generation)));
         const ready = eligible.filter(r => r.id === caller?.id || !busy.has(`oauth:${r.id}`) || waiting.has(identity(r.id, r.generation)));
         const candidates = ready.length ? ready : eligible;
         let preferred = nextRegistered(candidates.map(r => r.id), cursor?.last_id), anchor = cursor?.claimed_at ?? 0;
