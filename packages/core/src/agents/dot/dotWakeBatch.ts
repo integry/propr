@@ -1,5 +1,6 @@
 import type { Knex } from 'knex';
-import { nextRegistered, chooseWorker, readWorkerRoutes, type WakeDirectory, type WakeWorker } from './dotWakeRoutes.js';
+import { canWakeTurn, routingTurns } from './dotRoutingTurn.js';
+import { chooseWorker, readWorkerRoutes, type WakeDirectory, type WakeWorker } from './dotWakeRoutes.js';
 
 const PENDING = 'dot_wake_pending', PINS = 'dot_repo_worker_routes';
 export async function allowedMailWorkers(db: Knex, repo: string, roster: WakeWorker[]) {
@@ -23,13 +24,18 @@ export async function selectWakeBatch(tx: Knex.Transaction, directory: WakeDirec
             SELECT 1 FROM ?? p, json_each(?) w WHERE p.repository = work.repository AND p.connection_id = json_extract(w.value,'$.id')
             AND p.generation = json_extract(w.value,'$.gen')))`, [PINS, PINS, JSON.stringify(enabled.map(w => ({ id: w.connectionId, gen: w.generation })))]);
     }
-    const work = await live.orderBy('work.enqueued_at').orderBy('work.id').first<{ id: string; repository: string }>('work.id', 'work.repository');
-    if (!work) return;
-    const scope = await allowedMailWorkers(tx, work.repository, roster);
-    const cursor = single ? undefined : await tx('dot_repo_worker_cursor').where({ repository: work.repository }).first('last_id');
-    const preferred = nextRegistered(scope.map(w => w.connectionId), cursor?.last_id);
-    const worker = single ? undefined : await chooseWorker(tx, scope, preferred);
-    if (!single && !worker) return;
+    const works = await live.orderBy('work.enqueued_at').orderBy('work.id').select<{ id: string; repository: string; enqueued_at: number; work_expires_at: number }[]>('work.id', 'work.repository', 'work.enqueued_at', 'work.work_expires_at');
+    if (!works.length) return;
+    const turns = single ? new Map() : await routingTurns(tx, [...new Set(works.map(w => w.repository))], roster.map(w => ({ id: w.connectionId, generation: w.generation })), now);
+    let chosen: { work: typeof works[number]; worker?: WakeWorker } | undefined;
+    for (const work of works) {
+        const turn = turns.get(work.repository);
+        const scope = single ? [] : roster.filter(w => w.enabled && turn && canWakeTurn(turn, w.connectionId, work, now));
+        const worker = single ? undefined : await chooseWorker(tx, scope, turn?.preferred);
+        if (single || worker) { chosen = { work, worker }; break; }
+    }
+    if (!chosen) return 'deferred' as const;
+    const { work, worker } = chosen;
     // Coalesce all notices this mailbox was chosen to represent in this repository only.
     await tx(PENDING).whereIn('work_id', tx('dot_agent_work').select('id').where({ repository: work.repository })).del();
     return { worker, work };

@@ -76,6 +76,11 @@ export async function dispatchDotWake(db: Knex, options: DispatchOptions = {}): 
         }).returning(['enabled', 'recipient', 'revision']);
         if (!row) return null;
         const batch = await selectWakeBatch(tx, directory, !!row.enabled, now);
+        if (batch === 'deferred') {
+            // No SMTP reservation yet: retain the wake for the next dispatch tick.
+            await tx(SETTINGS).where(SINGLETON).update({ next_attempt_at: 0 });
+            return null;
+        }
         if (!batch) {
             await tx(PENDING).del();
             await tx(SETTINGS).where(SINGLETON).update({ next_attempt_at: 0 });

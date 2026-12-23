@@ -194,3 +194,18 @@ test('repo-specific mail survives another repo’s cooldown, never wakes an unse
     await enqueue('unpinned'); assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 600_001 }), 'sent');
     assert.deepEqual(sent, [b.recipient, a.recipient, recipient]);
 });
+
+test('fallback-only mailbox stays queued until its recipient can claim the repository turn', async t => {
+    const { db, now, options, sent, queue, enqueue, count } = await fixture(t);
+    const { a, b, directory } = workers();
+    const ref = ({ connectionId, generation }: typeof a) => ({ connectionId, generation });
+    await saveDotWakeSettings(db, a, relay, directory);
+    await saveDotWakeSettings(db, { repository: 'example/private', connections: [ref(a), ref(b)] }, relay, directory);
+    await db('dot_repo_worker_cursor').insert({ repository: 'example/private', last_id: a.connectionId, last_generation: a.generation, claimed_at: now });
+    await enqueue('pending');
+    assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 10_000 }), 'idle');
+    assert.equal(await count(), 1); assert.deepEqual(sent, []);
+    assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 30_000 }), 'sent');
+    assert.deepEqual(sent, [a.recipient]);
+    assert.equal((await queue.read('pending'))?.state, 'pending');
+});
