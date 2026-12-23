@@ -1,9 +1,9 @@
 import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  OUTBOUND_WEBHOOK_PLUGIN_ID, PLUGIN_CONNECTION_VALUE_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
+  OUTBOUND_WEBHOOK_PLUGIN_ID, PLUGIN_CONNECTION_VALUE_PATTERN, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
-  type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
+  type PluginAuditAction, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { DURABLE_ADMIN_REQUIRED } from '../extensions/extensionErrors.js';
@@ -22,8 +22,9 @@ import { deletePluginState } from './pluginStateStore.js';
 import { liveProviderMachineCount } from '../runners/providers/runnerProviderMachines.js';
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
 import { slackSetupBlockers } from './slackSetupReadiness.js';
+import { pluginAuditEvents } from './pluginAuditEvents.js';
 import { chatWebhookView } from './chatWebhookDestinations.js';
-import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
+import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView, pluginInstallationDefaults } from './outboundWebhookEndpoints.js';
 import { PLUGIN_WEBHOOK_DESTINATION_TABLE } from './pluginWebhookDestinations.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
 import { pluginCommandConflicts } from './pluginCommands.js';
@@ -35,7 +36,6 @@ import {
 
 export { PluginError } from './pluginState.js';
 
-const AUDIT_LIMIT = 50;
 const SECRET_COLUMNS = ['plugin_id', 'connection_name', 'set_by', 'set_at'] as const;
 /** A pre-registered OAuth client id, as the extension library accepts it. */
 
@@ -199,13 +199,9 @@ export class PluginStore {
     await this.authorize(actor);
     const pluginId = PluginStore.pluginId(id);
     const view = await this.view(pluginId, await this.load(pluginId, this.database));
-    const audit = await this.auditEvents(pluginId);
+    const audit = await pluginAuditEvents(this.database, pluginId);
     await this.authorize(actor);
     return { ...view, audit };
-  }
-  private async auditEvents(pluginId: string): Promise<PluginAuditEvent[]> {
-    const rows = await this.database('plugin_audit').where({ plugin_id: pluginId }).orderBy('id', 'desc').limit(AUDIT_LIMIT).select('action', 'actor', 'at', 'detail');
-    return rows.map(row => ({ action: row.action, actor: row.actor, at: Number(row.at), detail: JSON.parse(row.detail || '{}') }));
   }
 
   /** Install a registry plugin, disabled, with its default settings and its manifest's permissions granted. */
@@ -218,7 +214,7 @@ export class PluginStore {
       const acknowledgements = nextAcknowledgements(manifest, {}, acknowledged, actor, now);
       await trx('plugin_installations').insert({
         plugin_id: pluginId, manifest_version: manifest.version, enabled: false,
-        settings: JSON.stringify(defaultPluginSettings(manifest.settings)), repositories: null,
+        settings: JSON.stringify(pluginInstallationDefaults(manifest)), repositories: null,
         granted_permissions: JSON.stringify([...manifest.permissions]), acknowledgements: JSON.stringify(acknowledgements),
         installed_by: actor, installed_at: now, updated_by: actor, updated_at: now,
       });
