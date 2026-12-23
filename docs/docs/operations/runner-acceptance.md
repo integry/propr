@@ -345,3 +345,127 @@ For each runner kind used in A1–A6, open one completed task's run summary
 | `plugin` (Fly Machines) | none | none (unpriced) | Not performed |
 
 **Outcome:** Not performed. The reason is in the table above.
+
+## Scheduled staging intake and revoke checks (#4344, #4345)
+
+**Status: not performed.** The `Runner staging acceptance` workflow schedules a
+04:17 UTC daily staging check and also supports manual dispatch. The
+`live` job is **skipped** unless the repository variable
+`PROPR_RUNNER_STAGING_ACCEPTANCE=1` is set on `integry/propr`; it runs only
+from main, never PR code. The PR fixture checks have a separate concurrency
+group and cannot displace a pending staging run. A green fixture check or skipped
+live job is **not** acceptance. The existing nightly second-Docker-daemon test covers individual
+runner operations, not this GitHub intake path.
+
+### Prerequisites before enabling
+
+This PR supplies the workflow and scenario client, **not** a provisioned
+staging controller. Do not enable it until an operator has set up:
+
+- A dedicated ephemeral/self-hosted Linux Actions worker with Node 22+, label
+  `propr-disposable-runner-staging`, isolated runner group restricted to this
+  trusted workflow on main, and protected environment `runner-staging-acceptance`.
+- An exclusive ProPR staging instance at the tested revision, capacity one,
+  only a synthetic agent, no model credentials, no shared DB, queue or
+  Docker daemon. Scope a separate GitHub App installation and intake to
+  `integry/propr-test` only. There must be two distinct staging Docker hosts.
+- A trusted **staging-only driver** listening on the local, access-controlled
+  Unix socket `/run/propr-runner-staging/acceptance.sock`. This is a new
+  test-fixture contract, **not a ProPR production endpoint**. The protected
+  driver owns test credentials; no PAT, SSH command, target hostname or
+  machine identifier is accepted from a dispatch. Absence of the socket,
+  a rejected proof or a timeout fails the enabled job. Do not substitute
+  the offline fake or run this against a shared GitFix installation.
+
+### Driver contract and evidence
+
+The client sends JSON `{version:1,repo,revision,run}` via `POST /v1/<action>`
+with additional release conditions described below. The driver must
+independently enforce scope, verify isolation on **every** mutation, and derive
+resource IDs from the run. Echo the envelope and action with the actual observed
+values checked in `scripts/runner-staging-acceptance.mjs`. Never echo
+credentials, raw logs or user content. The per-step deadline is 85 s except
+for physical removal (330 s, allowing the default three-minute grace plus lease
+expiry).
+The steps are:
+
+1. `inspect`: read-only, attest the dedicated single-slot staging instance,
+   exclusive pair of machines, matched revision, real dial-out and Docker,
+   test-repo-only intake, synthetic-only execution, unused run namespace.
+2. `prepare`: acquire the run namespace; create and join two **new** runner
+   records named `s-<first 27 nonce hex digits>-a` and `-b` (31 characters).
+   Verify both names are unused and persist their exact machine IDs against
+   the full nonce; a name match alone is not ownership. Never adopt, stop or
+   revoke existing runner registrations. `fallback`: open a run-tagged GitHub
+   issue on the ordered fixture route A then B. For that same issue/task, observe
+   the actual effective candidate order, both configured, A offline at route time,
+   B ready and selected, and one real container on B exiting 0. An unrelated
+   health snapshot, or B success with A unconfigured or second, is not fallback.
+   Do not substitute a direct task submission.
+3. `hold`: reconnect A, open another issue, observe its running task and
+   Docker container on A. `revoke`: ordinary revoke, *not* force release;
+   observe that task's recovering holder. `waiter`: open the third issue
+   targeting B; observe that holder (not a timer) blocking its start.
+4. `observe-removal`: inspect A's actual Docker engine for the exact recorded
+   container's absence while the same holder remains charged. Return the complete
+   machine holder inventory, including nested or non-visible entries. It must
+   contain exactly one holder: the recovering holder from this run (machine,
+   runner, opaque non-secret holder ID, task, issue and container). A filtered
+   view or aggregate count is not proof.
+5. The client requests `confirmed-release` only after that proof and sends
+   `condition.expectedHolder` with that exact identity. Under the exclusive
+   fixture lock, before the machine-wide operation, the driver independently
+   rechecks the full machine inventory, revoked state, run ownership and
+   physical absence, with no intervening holder or registration changes allowed.
+   On any mismatch it must abort **without calling release**. Return the fresh
+   pre-mutation inventory and attestation of the lock and removal, not only the
+   number released. The caller cannot enforce server behavior; the driver needs
+   its own tests showing it never executes the machine-wide mutation when the
+   inventory changes or the fixture lock cannot be held. A successful response
+   lets `completion` verify the original queued task, issue, release ordering,
+   real healthy-runner exit and absence of duplicate tasks.
+6. `cleanup` must be idempotent and only close/remove run-owned disposable
+   issues, tasks and new registrations. The driver needs a server-side lease
+   and expiry sweeper: a killed Actions job cannot guarantee final cleanup.
+   An absent response does not imply a failed mutation; preserve ownership
+   and check pending work before cleanup.
+
+Publish only the run ID/revision/result. Never mark either issue live-verified
+until the enabled live job completes on the real fixture with cleanup confirmed.
+
+### Existing integration points for a staging driver
+
+- Intake: create an issue in the dedicated test repo with its configured
+  primary processing label and fixture-agent selector. Exercise the normal
+  GitHub daemon intake described in `docs/docs/architecture/daemon.md`; do not
+  use a direct task-submission API as a substitute.
+- Registration: `POST /api/admin/runners/remote` and the real CLI
+  `propr runner join` / `connect` (see `runnerRouteRegistry.ts` in
+  `packages/api` and `packages/cli/src/commands/runnerDialOutCommands.ts`).
+  Keep each single-use token with its own test host. Record the machine ID
+  separately from its short runner alias.
+- Observation: `GET /api/tasks` filtered to the staging repository,
+  `GET /api/task/:taskId/history`, `GET /api/agent-run-admission`
+  and exact run/runner labels on the **owning** Docker host. Aggregate
+  counters alone cannot prove the identity of a task or a removed container.
+- Revoke, then release: `packages/cli/src/commands/runnerAdminCommands.ts`
+  and `POST /api/admin/runners/:runnerId/{revoke,release-runs}`. The REST
+  release is machine-wide, not a per-holder removal proof. Before invoking
+  it, recheck exclusive ownership, no other holders, exact single-holder
+  identity and physical absence. Do not send an affirmative CLI confirmation
+  instead of that observation.
+- The deterministic agent here means a **fixture executable/image** without
+  a model or network, not ProPR's Synthetic Pools: those route to direct
+  provider accounts. Provisioning must supply the digest-pinned fixture,
+  test-only GitHub intake identity, dedicated host supervision and lease
+  cleanup before the controller can drive those real services.
+
+### First controller milestone
+
+Start with read-only `inspect`, then one run-scoped GitHub intake/fallback
+scenario using the two registered fixture runners and cleanup. Prove the
+real ordered route for that issue, including A offline at route time, before
+adding revoke/release capabilities. Do not enable this workflow as a partial
+test: the release-side controller, fixture lock and complete evidence
+are still required. This workflow does not provision the instance, runner
+machines, test agent, controller or credentials.
