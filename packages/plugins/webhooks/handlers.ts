@@ -112,6 +112,11 @@ async function saveProgress(ctx: PluginContext, key: string, progress: Progress)
 
 export interface WebhookDeliveryResult extends Json { event: string; delivered: string[] }
 
+function skipped(ctx: PluginContext, event: string): WebhookDeliveryResult {
+  ctx.log.info('No webhook endpoint matched this event. No request was sent on this attempt.');
+  return { event, delivered: [] };
+}
+
 /**
  * The handler of every subscribed event: one POST to each target whose
  * selection takes the event. A retry sends only to the targets that did not
@@ -126,7 +131,7 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
   const { event } = input;
   const name = eventName(event);
   const targets = webhookTargets(ctx.settings).filter(target => outboundWebhookEventSelected(target, event));
-  if (!targets.length) return { event: name, delivered: [] };
+  if (!targets.length) return skipped(ctx, name);
   const key = `${PROGRESS_PREFIX}${input.deliveryId}`;
   const now = Date.now();
   if (input.attempt === 1) await pruneProgress(ctx, now);
@@ -173,7 +178,7 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
   const refused = targets.flatMap(t => (Object.hasOwn(progress.refused, t.name) ? [progress.refused[t.name]] : []));
   if (!transient.length && !refused.length) {
     if (stored) await ctx.state.delete(key);
-    return { event: name, delivered };
+    return delivered.length ? { event: name, delivered } : skipped(ctx, name);
   }
   // Not every target has it: an automatic retry, or a manual Retry of the failed delivery, needs what was sent (and refused).
   if (transient.length || delivered.length) await saveProgress(ctx, key, progress);

@@ -61,10 +61,12 @@ export function skippedNamedChatAttempt(reason: string, now: number): PluginHand
   return { outcome: 'succeeded', timedOut: false, durationMs: 0, error: null, result: { skipped: 'destination_changed' }, logs: [{ level: 'info', message: reason, at: now }] };
 }
 
-/** The built-in chat handler's explicit no-delivery reasons are terminal, not failure/retry inputs. */
-export function isSkippedNamedChatAttempt(target: PluginInstallationTarget, row: PluginDeliveryRow, run: PluginHandlerRun): boolean {
-  if (!isChatNotification(target, row) || run.outcome !== 'succeeded') return false;
+/** Only the built-in handlers with known no-delivery results may turn a successful run into a terminal skip. */
+export function isSkippedDeliveryAttempt(target: PluginInstallationTarget, row: PluginDeliveryRow, run: PluginHandlerRun): boolean {
+  if (run.outcome !== 'succeeded') return false;
   const result = run.result;
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  if (target.pluginId === 'webhooks' && row.handler === 'deliver') return Array.isArray(result.delivered) && result.delivered.length === 0;
+  if (!isChatNotification(target, row)) return false;
   return result.skipped === 'destination_unavailable' || result.skipped === 'destination_changed' || result.skipped === 'destination_added_later';
 }

@@ -158,6 +158,34 @@ test('the real ctx.http signs each delivery with the target secret and reaches o
   assert.equal(s.sent.length, 1, 'none of the refused requests was sent');
 });
 
+test('Activity distinguishes a filtered PR event from an actual webhook delivery, without masking endpoint failures', async t => {
+  const s = await setup(t);
+  await s.store.install('1', ID);
+  await changeOutboundWebhookEndpoint(s.store, '1', {
+    type: 'create', input: { url: 'https://hooks.public.example/events', events: ['pull_request.opened'], repositories: [], signingSecret: SECRET },
+  });
+  await s.store.setEnabled('1', ID, true);
+  const dispatcher = new PluginDispatcher({ ...s.options, notify: async () => undefined });
+  t.after(() => dispatcher.stop());
+  const dispatch = async (type: 'opened' | 'closed', pr: number) => {
+    await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type, entityId: pr, prNumber: pr, payload: {} }, { publish: false });
+    assert.equal(await drain(dispatcher), 1);
+    return listPluginActivity(s.database, ID);
+  };
+  s.answerWith({ status: 410 });
+  assert.equal((await dispatch('opened', 1)).deliveries[0].status, 'failed');
+  const activity = await dispatch('closed', 1);
+  const [skipped] = activity.deliveries;
+  assert.equal(skipped.status, 'skipped'); assert.equal(skipped.error, null); assert.equal(skipped.nextAttemptAt, null);
+  assert.match(skipped.logs[0].message, /No webhook endpoint matched this event/);
+  assert.equal(activity.health.consecutiveFailures, 1, 'a filtered event says nothing about endpoint health');
+  assert.equal(s.sent.length, 1, 'closing the PR caused no second HTTP request');
+  s.answerWith({ status: 204 });
+  const next = await dispatch('opened', 2);
+  assert.equal(next.deliveries[0].status, 'succeeded'); assert.equal(next.health.consecutiveFailures, 0);
+  assert.equal(s.sent.length, 2, 'the cursor advanced and the next matching PR reached the endpoint');
+});
+
 test('through the dispatcher, a 429 with Retry-After is retried after the delay and a permanent error fails the delivery at once', async t => {
   const s = await setup(t);
   await enabled(s);
