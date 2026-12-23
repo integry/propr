@@ -6,9 +6,8 @@ import { PluginDeliveryError, PluginSdkError, parsePluginRetryAfter, pluginHttps
  * site the plugin's settings name, through `ctx.http('api-token')`. ProPR
  * sends the stored `<account email>:<API token>` as HTTP Basic credentials
  * (https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/;
- * the connection declares `authorization: basic`) and only to that site: its
- * host is derived from the Jira site URL setting (`outboundHostsFromSettings`),
- * which must be on `*.atlassian.net`. Errors are reported by HTTP status only:
+ * the connection declares `authorization: basic`) through the site's classic or scoped
+ * credential route. Handler URLs always identify the configured Jira site. Errors are reported by HTTP status only:
  * Jira's error messages may quote input, so they are never repeated. Rate
  * limits answer 429 with `Retry-After`
  * (https://developer.atlassian.com/cloud/jira/platform/rate-limiting/).
@@ -97,7 +96,7 @@ export function deliveryFailure(error: unknown, what: string): Error {
     return new PluginDeliveryError(`Jira answered ${error.code} for ${what}${wait}`, { retryAfterMs: error.retryAfterMs });
   }
   const hint = error.code === 'UNAUTHORIZED'
-    ? 'Check the account email and API token under Connections'
+    ? 'Check the saved API token type, the account email and API token'
     : 'Check that the account can browse the project, add comments and transition issues, and the plugin\'s settings';
   return new PluginDeliveryError(`Jira refused ${what} with ${error.code}; it is not retried. ${hint}`, { permanent: true });
 }

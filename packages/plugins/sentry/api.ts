@@ -21,7 +21,7 @@ import { PluginDeliveryError, PluginSdkError, parsePluginRetryAfter, pluginHttps
  * - `PUT organizations/<org>/issues/<id>/` with `{ status: "resolved" }`
  *   (https://docs.sentry.io/api/events/update-an-issue/; `event:write`).
  * - `GET organizations/<org>/projects/`: the projects, for the settings form
- *   (`project:read`).
+ *   (optional `org:read`; issue intake never lists projects).
  */
 
 export const AUTH_TOKEN = 'auth-token';
@@ -101,8 +101,14 @@ export async function sentryRequest<T>(ctx: PluginContext, method: 'GET' | 'POST
   try { return JSON.parse(text) as T; } catch { throw new SentryApiError('NOT_JSON', false); }
 }
 
-/** A `SentryApiError` (or any other error) as the delivery's failure. */
-export function deliveryFailure(error: unknown, what: string): Error {
+const forbiddenHint = {
+  projects: 'Check the organization slug. To keep current permissions, enter the project slug or numeric ID manually. Only automatic project discovery needs Organization: Read.',
+  readIssue: 'Check access to this project and Issue & Event: Read.',
+  writeIssue: 'Check access to this project and Issue & Event: Read & Write for sync-back.',
+} as const;
+
+/** A coded refusal with guidance specific to the endpoint, never Sentry's response body. */
+export function deliveryFailure(error: unknown, what: string, operation: keyof typeof forbiddenHint): Error {
   if (!(error instanceof SentryApiError)) return error instanceof Error ? error : new Error(String(error));
   if (!error.permanent) {
     const wait = error.retryAfterMs === null ? '' : `; it asked to retry after ${Math.max(1, Math.ceil(error.retryAfterMs / 1000))} s`;
@@ -110,7 +116,7 @@ export function deliveryFailure(error: unknown, what: string): Error {
   }
   const hint = error.code === 'UNAUTHORIZED'
     ? 'Check the internal integration token under Connections'
-    : 'Check the organization slug and that the integration has Project: Read and Issue & Event: Read & Write';
+    : error.code === 'FORBIDDEN' ? forbiddenHint[operation] : 'Check the organization slug and the requested resource.';
   return new PluginDeliveryError(`Sentry refused ${what} with ${error.code}; it is not retried. ${hint}`, { permanent: true });
 }
 

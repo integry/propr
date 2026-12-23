@@ -72,6 +72,6 @@ export async function settingOptions(input: PluginSettingOptionsInput, ctx: Plug
       .slice(0, PLUGIN_SETTING_OPTIONS_LIMITS.options);
     return { options };
   } catch (error) {
-    throw deliveryFailure(error, `the list for ${input.setting}`);
+    throw deliveryFailure(error, `the list for ${input.setting}`, 'projects');
   }
 }
