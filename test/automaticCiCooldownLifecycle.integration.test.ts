@@ -30,6 +30,10 @@ await mock.module('@propr/core', { namedExports: { ...core, db: handoffDb } });
 const { gatePredecessorHandoff } = await import('../src/jobs/prCommentHandoffIntegration.js');
 const { recordCancelledClaims, handoffRepositoryKey } = await import('../src/jobs/followupHandoffStore.js');
 after(async () => { await handoffDb.destroy(); await closeConnection(); });
+// Setup before the worker starts takes milliseconds; these wakes only need to
+// stay in the future until then, with the fallback after the primary.
+const PRIMARY_DELAY_MS = 500;
+const FALLBACK_DELAY_MS = 700;
 type EarlyExit = 'global' | 'source' | 'source-edit' | 'source-edit-no-newer' | 'recovered' | 'source-then-stop' | 'closed-before-fallback' | 'missing-source';
 
 function makeComment(repoOwner: string, id: number, newer = false) {
@@ -98,10 +102,10 @@ async function startFixture(t: TestContext, port: number, multiSource = false, o
     };
     const fallback = await queue.add('processPullRequestComment', {
         ...ref, comments: [], automaticCiCooldown: { ...marker, role: 'fallback' },
-    }, { jobId: ids.fallbackJobId, delay: 1_800 });
+    }, { jobId: ids.fallbackJobId, delay: FALLBACK_DELAY_MS });
     const primary = await queue.add('processPullRequestComment', {
         ...ref, comments: [first.comment, ...(multiSource ? [rawSibling] : [])], automaticCiCooldown: { ...marker, role: 'primary' },
-    }, { jobId: ids.primaryJobId, delay: 1_300 });
+    }, { jobId: ids.primaryJobId, delay: PRIMARY_DELAY_MS });
     const wake = await readAutomaticCiCooldownSchedule(queue, scope, ids);
     assert.ok(wake);
     const proof = options.failedRegistration ? { ...wake.proof, fallbackScore: String(Number(wake.proof.fallbackScore) + 1) } : wake.proof;
