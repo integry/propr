@@ -37,7 +37,7 @@ export function jiraApiHttp(settings: PluginSettingValues, currentSettings: () =
       if (current.origin !== origin || current.mode !== mode) throw new PluginSdkError('unavailable', 'The Jira site or token type changed; retry with the current settings');
     };
     if (mode === 'classic') return createPluginHttp({ ...options, outboundHosts: [new URL(origin).hostname], authorize });
-    if (!options.outboundHosts.includes(GATEWAY) || options.credentialUse !== 'basic') throw new PluginSdkError('permission_denied', 'The Jira scoped-token gateway is not declared');
+    if (!options.outboundHosts.some(host => host === GATEWAY) || options.credentialUse !== 'basic') throw new PluginSdkError('permission_denied', 'The Jira scoped-token gateway is not declared');
     // Fresh unauthenticated GET to the configured site: never forward the caller's headers, body or credentials.
     const anonymous = createPluginHttp({ outboundHosts: [new URL(origin).hostname], lookup: options.lookup, transport: options.transport, signal: options.signal, onDecision: options.onDecision, authorize });
     const authenticated = createPluginHttp({ ...options, outboundHosts: [GATEWAY], authorize });

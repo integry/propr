@@ -172,7 +172,9 @@ test('a scoped webhook hands off with the real site link, then sync-back comment
   assert.equal(issues.length, 1);
   const [, issue] = issues[0].args as [string, { body: string }];
   assert.ok(issue.body.includes(SITE + '/browse/ENG-123'));
-  assert.ok(!issue.body.includes('api.atlassian.com'));
+  const linkedOrigins = [...issue.body.matchAll(/https?:\/\/[^\s<>()[\]"'`]+/gi)].map(([link]) => new URL(link).origin);
+  assert.deepEqual([...new Set(linkedOrigins)], [SITE, 'https://example.com'], 'only the real site and the link in the ticket text, never the gateway');
+  assert.ok(!issue.body.includes(CLOUD_ID), 'no tenant routing detail');
   assert.deepEqual(s.jira.requests.map(r => [r.url.origin + r.url.pathname, !!r.headers.authorization]), [
     [SITE + '/_edge/tenant_info', false], [`https://api.atlassian.com/ex/jira/${CLOUD_ID}/rest/api/3/issue/${HOOKS.ids.tickets.mapped}`, true],
   ]);
