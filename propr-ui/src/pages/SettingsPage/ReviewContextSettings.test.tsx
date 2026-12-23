@@ -147,13 +147,13 @@ describe('review context budget settings reload', () => {
   it('only previews 1M for a verified compatible image on the exact enabled Claude account', () => {
     const model = 'claude-opus-5-6';
     const settings = { pr_review_model: 'claude:' + model, default_agent_alias: 'claude', pr_review_context_budget_percent: 100, pr_review_max_context_tokens: 0 };
-    for (const [agentId, localCatalogVersion, configured, expected] of [
+    for (const [agentId, reviewCliVersion, configured, expected] of [
       ['c', '2.1.357', '2.1.357', 948000], ['c', '2.1.352', '2.1.357', 148000],
       ['c', '2.1.357', '2.1.352', 148000], ['stale', '2.1.357', '2.1.357', 148000],
       ['c', undefined, '2.1.357', 148000],
     ] as const) {
       const agent = { ...claudeAgent, id: 'c', defaultModel: model, supportedModels: [model], cliVersionType: 'specific', cliVersionResolved: configured };
-      const loaded = parseLoadedData([settings, {}, {}, {}, {}, { agents: [agent], cliVersionStates: [{ agentId, alias: 'claude', type: 'claude', localCatalogVersion }] }, {}, {}]);
+      const loaded = parseLoadedData([settings, {}, {}, {}, {}, { agents: [agent], cliVersionStates: [{ agentId, alias: 'claude', type: 'claude', localCatalogVersion: '2.1.357', reviewCliVersion }] }, {}, {}]);
       const preview = resolveConfiguredReviewerPreview(settings, loaded.agents);
       expect(preview.status === 'resolved' && preview.reviewer.capacity.safeInputTokens).toBe(expected);
     }

@@ -236,7 +236,7 @@ export function parseLoadedData(results: any[]) {
       const state = (aData.cliVersionStates as AgentCliVersionState[] | undefined)?.find(
         row => row.agentId === agent.id && row.type === agent.type && row.alias === agent.alias,
       );
-      return { ...agent, verifiedCliVersion: state?.localCatalogVersion };
+      return { ...agent, verifiedCliVersion: state?.reviewCliVersion };
     }),
     summarizationSettings: {
       enabled: summarizationData.enabled || false,

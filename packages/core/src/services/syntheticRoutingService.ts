@@ -7,7 +7,7 @@ import { getModelHardLimit } from '../config/modelLimits.js';
 import { loadSyntheticAgents } from '../config/configManager.js';
 import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../agents/types.js';
 import logger from '../utils/logger.js';
-import { estimateTokens } from '../utils/tokenCalculation.js';
+import { estimateAnalysisTokens, fitAnalysis, type PrepareAnalysis } from './syntheticAnalysisRequest.js';
 import { DEFAULT_OUTPUT_RESERVE_TOKENS, estimateTaskRequiredTokens } from './syntheticTaskTokens.js';
 import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type RestrictedDotInvocation, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
@@ -64,9 +64,7 @@ export class SyntheticRoutingSession {
     this.rejectDotFor = options.rejectDotFor;
   }
 
-  get requiredTokens(): number {
-    return this._requiredTokens;
-  }
+  get requiredTokens(): number { return this._requiredTokens; }
 
   get attemptedMembers(): ReadonlySet<string> {
     return this.attemptedMemberIds;
@@ -130,15 +128,19 @@ export class SyntheticRoutingSession {
     this.current = undefined;
   }
 
-  async analyze(prompt: string, options: AnalyzeOptions = {}): Promise<AnalysisResult> {
-    this.constrain(estimateTokens(`${prompt}${options.context || ''}`) + DEFAULT_OUTPUT_RESERVE_TOKENS);
+  /** Fixed prompts constrain every member alike. A fitted review prepares a fresh request for each physical attempt. */
+  async analyze(input: string | PrepareAnalysis, fixedOptions: AnalyzeOptions = {}): Promise<AnalysisResult> {
+    if (typeof input === 'string') this.constrain(estimateAnalysisTokens(input, fixedOptions));
     // spentAttempts counts attempts that reached a provider; a capacity wait is not one.
     let providerCostUsd: number | undefined = 0, spentAttempts = 0;
     for (;;) {
       // Exhaustion or a capacity wait after fully priced attempts still reports what they cost.
       const selection = await this.select().catch((error: unknown) => { throw withAnalysisSpend(error, spentAttempts, providerCostUsd); });
-      this.executionAttemptCount += 1;
+      let invoked = false;
       try {
+        const { prompt, options } = typeof input === 'string' ? { prompt: input, options: fixedOptions } : await fitAnalysis(selection, input);
+        this.executionAttemptCount += 1;
+        invoked = true;
         const result = await selection.physicalAgent.analyze(prompt, {
           ...options,
           model: selection.physicalModel,
@@ -153,8 +155,7 @@ export class SyntheticRoutingSession {
       } catch (error) {
         if (isCapacityWaitFailure(error)) throw withAnalysisSpend(error, spentAttempts, providerCostUsd);
         if (isNonRetryableSyntheticFailure(error) || !selection.synthetic) throw error;
-        spentAttempts += 1;
-        providerCostUsd = undefined;
+        if (invoked) { spentAttempts += 1; providerCostUsd = undefined; }
         this.failCurrent((error as Error).message);
       }
     }

@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ClaudeAgent } from '../packages/core/src/agents/impl/ClaudeAgent.js';
+import { verifiedClaudeExecutionVersion } from '../packages/core/src/agents/claudeExecutionVersion.js';
 import { verifiedLocalCliVersion } from '../packages/core/src/agents/localCatalogImage.js';
 import type { AgentConfig, AgentTaskOptions } from '../packages/core/src/agents/types.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
@@ -12,7 +14,7 @@ function config(runtime: AgentConfig['runtime'], pin: string, image: string): Ag
     return {
         alias: 'claude-test', id: 'test', type: 'claude', enabled: true, configPath: '/unused',
         supportedModels: [model], defaultModel: model, runtime, cliVersionType: 'specific',
-        cliVersion: pin, cliVersionResolved: pin, dockerImage: 'propr/agent:test-56-' + image,
+        cliVersion: pin, cliVersionResolved: pin, dockerImage: 'propr/agent:test-56@sha256:' + createHash('sha256').update(image).digest('hex'),
     };
 }
 
@@ -40,4 +42,15 @@ test('budget evidence comes from the local execution image, never the configured
             assert.equal(await new ClaudeAgent({ ...saved, runtime }).verifiedCliVersionForModel(model), undefined);
         }
     }
+});
+
+test('a mutable tag never grants 1M and a retag to an old CLI fails preflight despite a cached display sample', async () => {
+    const saved = { ...config('docker', '2.1.357', 'retag'), dockerImage: 'propr/agent:latest' };
+    let label = '2.1.357', reads = 0;
+    const inspect = async () => { reads++; return label; };
+    await verifiedLocalCliVersion(saved, inspect);
+    assert.equal(await verifiedClaudeExecutionVersion(saved, model, inspect), undefined);
+    label = '2.1.352';
+    await assert.rejects(verifiedClaudeExecutionVersion(saved, model, inspect), /2\.1\.352/);
+    assert.equal(reads, 3);
 });

@@ -1,9 +1,9 @@
 import { claude56MinimumVersion, configuredClaudeCliVersion, meetsClaudeCliMinimum } from '@propr/shared';
-import { verifiedLocalCliVersion } from './localCatalogImage.js';
+import { isVersionedLocalImage, verifiedLocalCliVersion } from './localCatalogImage.js';
 import type { AgentConfig } from './types.js';
 
 /** Reject a known-incompatible 5.6 selection; only an inspected execution image is evidence for its larger window. */
-export async function verifiedClaudeExecutionVersion(config: AgentConfig, model?: string): Promise<string | undefined> {
+export async function verifiedClaudeExecutionVersion(config: AgentConfig, model?: string, inspect?: Parameters<typeof verifiedLocalCliVersion>[1]): Promise<string | undefined> {
     const minimum = claude56MinimumVersion(model);
     if (!minimum) return;
     const requireMinimum = (version: string | undefined) => {
@@ -14,7 +14,8 @@ export async function verifiedClaudeExecutionVersion(config: AgentConfig, model?
     // A saved explicit choice remains intact, including after a downgrade, but
     // never launch it on a known-incompatible pin or an older active image.
     requireMinimum(configuredClaudeCliVersion(config));
-    const active = await verifiedLocalCliVersion(config);
+    const versionedImage = isVersionedLocalImage(config.dockerImage);
+    const active = await verifiedLocalCliVersion(config, inspect, versionedImage);
     requireMinimum(active);
-    return active;
+    return versionedImage ? active : undefined;
 }

@@ -3,18 +3,18 @@ import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import type { EpicCoverage } from './epicCoverageGit.js';
 import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
 import type { Logger } from 'pino';
-import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
+import type { getAuthenticatedOctokit } from '@propr/core';
 import type { Agent, AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
 import {
-    normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
+    rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
 } from '@propr/shared';
 import type { Redis } from 'ioredis';
-import { calculateReviewCost, resolvePhysicalReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
-import { fitDotReviewPrompt } from './dotReviewPromptBudget.js';
-import { buildReviewPromptWithinBudget, type ReviewPromptBudgetResult, type ReviewPromptOptions } from './reviewPromptBuilder.js';
-import { changesSinceReviewPromptInputs, type ChangesSinceLastReview } from './reviewSinceLastReviewText.js';
+import { calculateReviewCost, type ReviewBudgetSettings } from './reviewContextHelpers.js';
+import { prepareReviewAttempt } from './reviewAttemptPrompt.js';
+import type { ReviewPromptBudgetResult } from './reviewPromptBuilder.js';
+import type { ChangesSinceLastReview } from './reviewSinceLastReviewText.js';
 import type { PreparedPRDiff } from './prDiffFormatting.js';
-import { ReviewTokenEstimator, type ReviewTokenStatsCache } from './reviewTokenEstimator.js';
+import type { ReviewTokenStatsCache } from './reviewTokenEstimator.js';
 import type { EpicReviewScopeText } from './epicReviewPrompt.js';
 import {
     analyzeReviewResponse, buildReviewErrorComment, formatReviewRejection, type ReviewRecordStartNumbers,
@@ -24,16 +24,14 @@ import type { AcquireReviewRepositoryWorkspace, ReviewRepositoryWorkspace } from
 import { buildReviewCommentWithReservedRecordRanges } from './reviewFindingNumberAllocator.js';
 
 const REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
-const REVIEW_ANALYSIS_SAFETY_SUFFIX = buildAnalysisSafetySuffix('text', false, undefined);
-/** The suffix the analysis runtime appends with repository inspection; only the path's presence matters. */
-const repositoryAccessSafetySuffix = (workspacePath: string): string => buildAnalysisSafetySuffix('text', true, workspacePath);
-
 export interface ReviewAssignment {
     agentAlias: string;
     model: string;
     label: string;
     /** Physical route selected before this reviewer's own input budget is resolved. */
     routingSession?: SyntheticRoutingSession;
+    /** A real pool selection; a direct route also has a routing session. */
+    synthetic?: boolean;
     pin?: import('@propr/shared').UltrafixAgentPin;
     physicalAgentAlias?: string;
     physicalModel?: string;
@@ -120,86 +118,6 @@ export interface RunReviewsContext {
     correlatedLogger: Logger;
 }
 
-/** The review would be partial: the prompt does not show every change. */
-function isPartialPrompt(promptResult: ReviewPromptBudgetResult): boolean {
-    return promptResult.prDiffTruncated === true || promptResult.missingPatchFiles.length > 0
-        || promptResult.ioGuardOmittedFiles.length > 0 || promptResult.budgetOmittedFiles.length > 0;
-}
-
-type RepositoryAccessGrant = { outcome: ReviewRepositoryAccessOutcome; workspace?: ReviewRepositoryWorkspace };
-
-/**
- * A read-only checkout of the reviewed head for this reviewer, or why it has
- * none. Only an agent that confines analysis to runtime-enforced read-only
- * repository tools gets one; the scout's sandbox is the limit.
- */
-async function grantRepositoryAccess(agent: Agent, ctx: RunReviewsContext, logContext: Record<string, unknown>): Promise<RepositoryAccessGrant> {
-    // A capability the agent declares (see `Agent.readOnlyRepositoryInspection`), not a list of agent types.
-    if (agent.readOnlyRepositoryInspection !== true) {
-        ctx.correlatedLogger.info({ ...logContext, agentType: agent.config.type },
-            'Reviewer cannot run with a read-only workspace; reviewing without repository access');
-        return { outcome: { status: 'unavailable', reason: 'this reviewer cannot run with a read-only workspace' } };
-    }
-    if (!ctx.acquireRepositoryWorkspace) {
-        return { outcome: { status: 'unavailable', reason: 'the reviewed head could not be checked out' } };
-    }
-    try {
-        const workspace = await ctx.acquireRepositoryWorkspace();
-        return { outcome: { status: 'granted' }, workspace };
-    } catch (error) {
-        ctx.correlatedLogger.warn({ ...logContext, error: (error as Error).message },
-            'Could not prepare the read-only review checkout; reviewing without repository access');
-        return { outcome: { status: 'unavailable', reason: 'the reviewed head could not be checked out' } };
-    }
-}
-
-/**
- * This reviewer's prompt and, when `pr_review_repository_access` asks for it,
- * its repository access. `partial` keys on this reviewer's own budget
- * selection: only a review that would otherwise omit changes gets the checkout.
- */
-async function fitReviewerPrompt(
-    agent: Agent, ctx: RunReviewsContext, buildPrompt: (workspacePath?: string) => ReviewPromptBudgetResult, logContext: Record<string, unknown>,
-): Promise<{ promptResult: ReviewPromptBudgetResult } & Partial<RepositoryAccessGrant>> {
-    const accessMode = normalizeReviewRepositoryAccess(ctx.reviewRepositoryAccess);
-    const withoutAccess = accessMode === 'always' ? undefined : buildPrompt();
-    if (withoutAccess && (accessMode === 'off' || !isPartialPrompt(withoutAccess))) return { promptResult: withoutAccess };
-    const { outcome, workspace } = await grantRepositoryAccess(agent, ctx, { ...logContext, accessMode });
-    if (!workspace) return { promptResult: withoutAccess ?? buildPrompt(), outcome };
-    try {
-        return { promptResult: buildPrompt(workspace.path), outcome, workspace };
-    } catch (error) {
-        await workspace.release();
-        throw error;
-    }
-}
-
-/** Prompt inputs shared by every reviewer of the job; each reviewer fits them to its own budget. */
-function reviewPromptOptions(ctx: RunReviewsContext, sinceReviewOptions: Partial<ReviewPromptOptions>): ReviewPromptOptions {
-    return {
-        pullRequestNumber: ctx.pullRequestNumber, combinedCommentBody: ctx.combinedCommentBody, commentHistory: ctx.commentHistory,
-        originalTaskSpec: ctx.originalTaskSpec, authorizedFollowups: ctx.authorizedFollowups, acceptanceCriteria: ctx.acceptanceCriteria,
-        ...(ctx.scopeExclusions && { scopeExclusions: ctx.scopeExclusions }),
-        acceptanceCriteriaOmittedIssues: ctx.acceptanceCriteriaOmittedIssues, acceptanceCriteriaUnparsedIssues: ctx.acceptanceCriteriaUnparsedIssues,
-        repoOwner: ctx.repoOwner, repoName: ctx.repoName, instructions: ctx.commandInstructions,
-        fileContents: ctx.fileContents, relatedContext: ctx.relatedContext, checkSummary: ctx.checkSummary, reviewPromptOverride: ctx.reviewPromptOverride,
-        ...(ctx.epicPlan !== undefined && { epicPlan: ctx.epicPlan }),
-        ...(ctx.epicSeams && { epicSeams: ctx.epicSeams }),
-        // The rules are fixed; the issue lists are budgeted separately (compacted, then cut).
-        ...epicScopeOptions(ctx.epicScope),
-        epicPartialLine: ctx.epicPartialLine,
-        epicCarriedFindings: ctx.epicCarriedFindings,
-        declinedFindings: ctx.declinedFindings,
-        addressedFindings: ctx.addressedFindings,
-        ...sinceReviewOptions,
-    };
-}
-
-/** The prompt options of an epic review scope: fixed rules, and issue lists in full and compact form. */
-function epicScopeOptions(scope: EpicReviewScopeText | undefined): { epicScope?: string; epicScopeIssues?: string; epicScopeIssuesCompact?: string } {
-    return scope ? { epicScope: scope.rules, epicScopeIssues: scope.issues, epicScopeIssuesCompact: scope.compactIssues } : {};
-}
-
 async function assignedReviewer(assignment: ReviewAssignment, alias: string, registry: AgentRegistry) {
     return assignment.pin ? (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry) : registry.getAgentByAlias(alias);
 }
@@ -224,7 +142,8 @@ export async function runSingleReview(
 
     const executionAgentAlias = assignment.physicalAgentAlias || agentAlias;
     const executionModel = assignment.physicalModel || model;
-    const agent = await assignedReviewer(assignment, executionAgentAlias, registry);
+    const pool = assignment.synthetic && !assignment.pin ? assignment.routingSession : undefined;
+    const agent = pool ? (await pool.select()).physicalAgent : await assignedReviewer(assignment, executionAgentAlias, registry);
     if (!agent) {
         const errorMsg = `Agent not found for alias: ${agentAlias}`;
         correlatedLogger.error({ agentAlias }, errorMsg);
@@ -234,6 +153,7 @@ export async function runSingleReview(
     // Built inside the try so a budget too small for the mandatory review
     // instructions is reported like any other review failure instead of
     // aborting the remaining reviewers.
+    const attempt: { assignment: ReviewAssignment; agentType: Agent['config']['type']; promptResult?: ReviewPromptBudgetResult } = { assignment, agentType: agent.config.type };
     let reviewPrompt = '';
     let repositoryAccess: ReviewRepositoryAccessOutcome | undefined;
     let repositoryWorkspace: ReviewRepositoryWorkspace | undefined;
@@ -243,72 +163,33 @@ export async function runSingleReview(
         await workspace?.release();
     };
     try {
-        const { capacity, ceiling } = await resolvePhysicalReviewerBudget(agent, executionModel, ctx.reviewBudgetSettings);
-        const sinceReview = changesSinceReviewPromptInputs(ctx.changesSinceReview);
-        const promptOptions = reviewPromptOptions(ctx, sinceReview.options);
-        const estimator = new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats);
-        const buildPrompt = (workspacePath?: string): ReviewPromptBudgetResult => {
-            const fit = (limit: number) => buildReviewPromptWithinBudget(
-                workspacePath ? { ...promptOptions, repositoryAccess: true } : promptOptions,
-                limit,
-                workspacePath ? repositoryAccessSafetySuffix(workspacePath) : REVIEW_ANALYSIS_SAFETY_SUFFIX,
-                { preparedDiff: ctx.preparedDiff, ...sinceReview.budget, estimator },
-            );
-            return agent.config.type === 'dot' ? fitDotReviewPrompt(fit, ceiling.ceiling) : fit(ceiling.ceiling);
+        const prepare = async (target: Agent, targetModel: string, alias: string) => {
+            await releaseRepositoryWorkspace();
+            attempt.agentType = target.config.type;
+            const { promptResult, outcome, workspace } = await prepareReviewAttempt(target, targetModel, alias, ctx);
+            attempt.promptResult = promptResult;
+            if (pool) attempt.assignment = { ...assignment, physicalAgentAlias: alias, physicalModel: targetModel };
+            reviewPrompt = promptResult.prompt;
+            repositoryAccess = outcome;
+            repositoryWorkspace = workspace;
+            const options: AnalyzeOptions = {
+                model: targetModel, taskId, prNumber: pullRequestNumber, repository: `${repoOwner}/${repoName}`,
+                executionType: 'pr-review', repositoryRevision: ctx.reviewedHead, responseFormat: 'text',
+                ...dotReviewOptions(ctx.dotReviewRun, assignment), reasoningLevel: ctx.reasoningLevel, timeoutMs: REVIEW_TIMEOUT_MS,
+                ...(workspace && { readOnlyWorkspacePath: workspace.path, allowReadOnlyCommands: true }),
+            };
+            return { prompt: reviewPrompt, options };
         };
-
-        const { promptResult, outcome, workspace } = await fitReviewerPrompt(agent, ctx, buildPrompt, { pullRequestNumber, agentAlias: executionAgentAlias });
-        repositoryAccess = outcome;
-        repositoryWorkspace = workspace;
-        reviewPrompt = promptResult.prompt;
-        // Sizes and reasons only: prompt text stays out of ordinary logs.
-        const budgetLog = {
-            pullRequestNumber,
-            agentAlias: executionAgentAlias,
-            agentType: agent.config.type,
-            model: executionModel,
-            capacitySource: capacity.source,
-            contextWindow: capacity.contextWindow,
-            outputReserve: capacity.outputReserve,
-            runtimeOverheadReserve: capacity.runtimeOverheadReserve,
-            safeInputTokens: capacity.safeInputTokens,
-            budgetPercent: ceiling.percent,
-            legacyMaxContextTokens: ceiling.legacyMaxContextTokens,
-            ceilingLimitedBy: ceiling.limitedBy,
-            maxContextTokens: ceiling.ceiling,
-            tokenizerProfile: capacity.tokenizerProfile,
-            estimatedTokens: promptResult.estimatedTokens,
-            sectionTokens: promptResult.sectionTokens,
-            missingPatchFileCount: promptResult.missingPatchFiles.length,
-            ioGuardOmittedFileCount: promptResult.ioGuardOmittedFiles.length,
-            budgetOmittedFileCount: promptResult.budgetOmittedFiles.length,
-            repositoryAccess: repositoryAccess?.status ?? 'off',
-        };
-        if (promptResult.trimmedSections.length > 0) {
-            correlatedLogger.warn({
-                ...budgetLog,
-                truncatedSections: promptResult.trimmedSections,
-                trimReason: ceiling.limitedBy === 'legacy-cap' ? 'legacy token cap' : 'review context budget',
-            }, 'Trimmed PR review context to fit token budget');
-        } else {
-            correlatedLogger.info(budgetLog, 'PR review context fits token budget');
-        }
-
-        const analyzeOptions: AnalyzeOptions = {
-            model: executionModel,
-            taskId,
-            prNumber: pullRequestNumber,
-            repository: `${repoOwner}/${repoName}`,
-            executionType: 'pr-review',
-            repositoryRevision: ctx.reviewedHead,
-            responseFormat: 'text',
-            ...dotReviewOptions(ctx.dotReviewRun, assignment),
-            reasoningLevel: ctx.reasoningLevel,
-            timeoutMs: REVIEW_TIMEOUT_MS,
-            // The scout's sandbox: a read-only mount and read-only repository tools only.
-            ...(repositoryWorkspace && { readOnlyWorkspacePath: repositoryWorkspace.path, allowReadOnlyCommands: true }),
-        };
-        const analysisResult = await runReviewAnalysis(() => analyzeAsAssigned({ assignment, registry, agent }, reviewPrompt, analyzeOptions));
+        const analysisResult = await runReviewAnalysis(async () => {
+            if (pool) {
+                return pool.analyze(({ physicalAgent, physicalModel, physicalAgentAlias }) =>
+                    prepare(physicalAgent, physicalModel, physicalAgentAlias));
+            }
+            const { prompt, options } = await prepare(agent, executionModel, executionAgentAlias);
+            return analyzeAsAssigned({ assignment, registry, agent }, prompt, options);
+        });
+        const { promptResult } = attempt;
+        if (!promptResult) throw new Error('Review analysis completed without a prepared prompt');
         // The reviewer is done with the checkout; `finally` covers a failed or timed-out analysis.
         await releaseRepositoryWorkspace();
         correlatedLogger.info({
@@ -326,7 +207,7 @@ export async function runSingleReview(
         const { coverage, remaining, truncated, isPartial } = assessOmissions(promptResult, ctx.subReviewCoverage);
         await assertDotReviewCanPublish(ctx.dotReviewRun);
         const { reviewCommentBody, findingCount, suggestionCount } = await buildReviewCommentWithReservedRecordRanges(
-            assignment, analysisResult, taskUrl, {
+            attempt.assignment, analysisResult, taskUrl, {
                 reviewedHead: ctx.reviewedHead, taskId,
                 omittedDiffFiles: remaining,
                 subReviewCoverage: coverage,
@@ -353,11 +234,11 @@ export async function runSingleReview(
         });
 
         // Still partial with repository access: ProPR cannot know which omitted files the reviewer read.
-        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, ...(coverage?.covered && { subReviewCoverage: coverage }), commentBody: body, repositoryAccess };
+        return { assignment: attempt.assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, ...(coverage?.covered && { subReviewCoverage: coverage }), commentBody: body, repositoryAccess };
     } catch (reviewError) {
         propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;
-        if (await isStoppedDotReview(agent.config.type, reviewError, ctx.dotReviewRun)) {
+        if (await isStoppedDotReview(attempt.agentType, reviewError, ctx.dotReviewRun)) {
             return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, error: errorMsg };
         }
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
@@ -425,7 +306,7 @@ export async function routeReviewAssignments(
             const selection = await routingSession.select();
             return {
                 status: 'routed' as const,
-                assignment: { ...assignment, routingSession,
+                assignment: { ...assignment, routingSession, synthetic: selection.synthetic,
                     physicalAgentAlias: selection.physicalAgentAlias,
                     physicalModel: selection.physicalModel },
             };
