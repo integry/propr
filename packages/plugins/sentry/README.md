@@ -43,7 +43,7 @@ and the Sentry URL policy through ProPR's real receiver and runner).
    integration's **Webhook URL**, tick **Alert Rule Action** and, under
    **Webhooks**, **issue**. Save the integration.
 6. **Settings**: map repositories to Sentry projects (**Repository projects**;
-   choices are loaded from Sentry). Leave **Start a task automatically** off
+   enter a slug or numeric ID if the choices cannot be loaded). Leave **Start a task automatically** off
    to begin with. Save.
 7. **Enable**.
 8. Optional: in Sentry, create an issue alert rule for the project with the
@@ -57,7 +57,8 @@ and the Sentry URL policy through ProPR's real receiver and runner).
 
 | Where | What | Why |
 | --- | --- | --- |
-| Sentry integration | **Project: Read** | The project choices in the settings form. |
+| Sentry integration | **Project: Read** | Project-level read access, not organization-wide project discovery. |
+| Sentry integration | **Organization: Read** (optional) | Load project choices for the settings form. Not needed when entering a project slug or numeric ID manually, receiving issues or syncing back. |
 | Sentry integration | **Issue & Event: Read** | Read the issue and its latest event. |
 | Sentry integration | **Issue & Event: Write** | The note on merge and resolving the issue. Without sync-back, Read is enough. |
 | Sentry integration | Webhooks: **issue**; **Alert Rule Action** | The two kinds of request that hand errors over. |
@@ -135,7 +136,9 @@ only (the plugin endpoint policy).
 Use a Sentry organization and a test repository you can experiment in.
 
 - [ ] Install, set the Sentry URL and organization, paste the token, and open
-      **Settings**: **Repository projects** lists the organization's projects.
+      **Settings**. Without **Organization: Read**, confirm **Repository projects**
+      explains the refusal and lets you save a project slug or numeric ID.
+      With the optional permission, check that project choices load.
 - [ ] Clear the token: the choices show "Sentry is not connected yet…".
       Paste it again.
 - [ ] Set the integration's webhook URL and tick **issue**. Trigger an error in
@@ -176,6 +179,7 @@ Use a Sentry organization and a test repository you can experiment in.
   https://docs.sentry.io/organization/integrations/integration-platform/webhooks/issue-alerts/
 - Internal integrations and tokens: https://docs.sentry.io/organization/integrations/integration-platform/internal-integration/
 - API authentication (Bearer tokens): https://docs.sentry.io/api/auth/
+- List an organization's projects (optional discovery; `org:read`): https://docs.sentry.io/api/organizations/list-an-organizations-projects/
 - Retrieve an issue event (`latest`): https://docs.sentry.io/api/events/retrieve-an-issue-event/
 - Update an issue (`status`): https://docs.sentry.io/api/events/update-an-issue/
 - Rate limits: https://docs.sentry.io/api/ratelimits/

@@ -38,7 +38,13 @@ Jira Data Center and Jira Server are not supported: the site URL must be on
    `pull_requests.read`.
 3. **Site.** In **Settings**, set **Jira site URL** to your site, such as
    `https://acme.atlassian.net`, and save. A URL on any other host is refused
-   when you save.
+   when you save. For an [API token created with scopes](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/),
+   choose **scoped** under **API token type** before saving. For the plugin’s
+   read operations (projects, statuses and issues), select `read:jira-work`;
+   for sync-back comments and transitions also select `write:jira-work`.
+   These are Jira’s recommended scope groups, not administrative permissions.
+   Limit the account’s project access separately. The API token account does
+   not need Jira administrator access to run this integration.
 4. **Connect.** Under **Connections**, enter the account's email, a colon and
    the token in **Account email and API token**, such as
    `ada@example.com:ATATT3x…`. A value without the email is refused.
@@ -63,7 +69,8 @@ such as `ENG` works in **Repository projects**.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| **Jira site URL** | none (required) | Your Jira Cloud site. Only `*.atlassian.net` hosts are accepted; the plugin calls Jira's REST API on this host only. |
+| **Jira site URL** | none (required) | Your Jira Cloud site. Keep the `*.atlassian.net` site URL in both modes; it identifies tickets and their browser links. |
+| **API token type** | `classic` (existing installations unchanged) | Classic sends Basic credentials directly to your site. Scoped looks up the site’s cloud ID without credentials and sends Basic only to `https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3/`. |
 | **Repository projects** | none | Repository (`owner/repo`) → Jira project (chosen from Jira and saved as its key, or typed as a key or project id). |
 | **Jira trigger label** | `propr` | The Jira label that hands a ticket over when it is added, compared without letter case. |
 | **GitHub trigger label** | `AI` | The label the created GitHub issue gets: ProPR's trigger label for the repository. It is the only label. |
@@ -158,8 +165,11 @@ the comment and later events go ahead.
 ## Limits
 
 - Jira Cloud only (`*.atlassian.net`).
-- Classic API tokens only: scoped API tokens are called through
-  `api.atlassian.com`, which the plugin does not use.
+- No fallback between token types. If scoped setup fails, verify that
+  [your site's tenant-info endpoint](https://support.atlassian.com/jira/kb/retrieve-my-atlassian-sites-cloud-id/)
+  (`https://<site>.atlassian.net/_edge/tenant_info`) returns its cloud ID.
+  ProPR discovers it automatically; no URL or ID needs to be copied. An
+  HTTP 403 can also indicate missing token scopes or project permissions.
 - The plugin reads at most 250 projects for the choices, and statuses of at
   most 20 mapped projects.
 - ProPR remembers several hundred handed-over tickets at once, each for a year;
