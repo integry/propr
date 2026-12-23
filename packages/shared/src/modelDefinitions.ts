@@ -113,7 +113,7 @@ export const CODEX_MODELS: ModelInfo[] = [
 // "--effort is not supported for model", and accepts every base model without
 // `--effort`. Without `--effort`, agy runs a non-default model family at
 // that family's server-configured default effort (before 1.5.31: `medium`).
-// Last checked signed in on agy 1.5.32; the 1.6.1 pin was checked offline only.
+// Last checked signed in on agy 1.5.32; the 1.6.2 pin was checked offline only.
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.
   { id: 'antigravity-gemini-4-hydrogen', name: 'Antigravity Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen', shortAlias: 'hydrogen', githubLabel: 'llm-antigravity-hydrogen', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-hydrogen', minAgentVersion: '1.5.8' },
@@ -285,7 +285,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.6.1'
+    defaultCliVersion: '1.6.2'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',

@@ -3,3 +3,4 @@ self-hosted-runner:
     - propr
     - propr-rootless
     - propr-desktop-live-github
+    - propr-disposable-runner-staging

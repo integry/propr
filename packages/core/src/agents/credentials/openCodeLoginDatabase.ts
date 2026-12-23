@@ -97,7 +97,9 @@ function sameDatabaseFiles(before: (Stats | undefined)[], after: (Stats | undefi
         if (stat.dev !== current.dev || stat.ino !== current.ino || stat.size !== current.size) return false;
         // A read transaction can update shared-memory read marks. Actual
         // committed schema content lives in the database and WAL, not SHM.
-        return sidecars[index] === '-shm' || (stat.mtimeMs === current.mtimeMs && stat.ctimeMs === current.ctimeMs);
+        if (sidecars[index] === '-shm') return true;
+        // As root, SQLite chowns the WAL or journal it opens, which changes only its ctime.
+        return stat.mtimeMs === current.mtimeMs && (sidecars[index] !== '' || stat.ctimeMs === current.ctimeMs);
     });
 }
 

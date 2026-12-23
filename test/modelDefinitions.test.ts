@@ -578,7 +578,7 @@ test('Gemini Helium uses the documented Antigravity limits and four efforts', ()
     assert.strictEqual(model?.githubLabel, 'llm-antigravity-helium');
     assert.strictEqual(model?.shortAlias, 'helium');
     assert.strictEqual(model?.openRouterId, 'google/gemini-helium');
-    // Antigravity CLI 1.6.1 is the version supported by this integration.
+    // Antigravity CLI 1.6.1 is the first version that serves Gemini Helium.
     assert.strictEqual(model?.minAgentVersion, '1.6.1');
     assert.strictEqual(model?.contextWindow, '512K');
     assert.strictEqual(model?.maxTokens, 512_000);
