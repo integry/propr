@@ -186,6 +186,35 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('claude-sonnet-4-6'));
     });
 
+    test('defers 5.6 offers across restarts until an explicit CLI pin is compatible', () => {
+        const previous = 'claude-opus-5-5', opus = 'claude-opus-5-6', sonnet = 'claude-sonnet-5-6';
+        const prior = AGENT_DEFAULTS.claude.defaultModels.filter(id => id !== opus && id !== sonnet);
+        for (const pin of [
+            { cliVersionType: 'specific' as const, cliVersion: '2.1.352', cliVersionResolved: '2.1.352' },
+            { cliVersionType: 'specific' as const, cliVersion: '2.1.352', cliVersionResolved: '2.1.357' },
+            { cliVersionType: 'tag' as const, cliVersion: 'custom-channel', cliVersionResolved: undefined },
+        ]) {
+            const saved = createAgent({ ...pin, supportedModels: [previous], defaultModel: previous, offeredCatalogModels: [...prior] });
+            for (let reload = 0; reload < 2; reload++) {
+                migrateAgentConfig(saved);
+                assert.deepEqual(saved.supportedModels, [previous]);
+                assert.equal(saved.defaultModel, previous);
+                assert.deepEqual(saved.offeredCatalogModels, prior);
+                assert.equal(saved.cliVersionResolved, pin.cliVersionResolved);
+            }
+            const upgraded = buildAgentConfig({ ...saved, cliVersionType: 'specific', cliVersion: '2.1.357', cliVersionResolved: '2.1.357' });
+            const reloaded: AgentConfig = JSON.parse(JSON.stringify(upgraded));
+            migrateAgentConfig(reloaded);
+            assert.equal(reloaded.defaultModel, opus);
+            assert.ok(reloaded.supportedModels.includes(sonnet));
+            assert.ok(reloaded.offeredCatalogModels?.includes(opus));
+            assert.equal(migrateAgentConfig(reloaded), false);
+            reloaded.defaultModel = previous;
+            assert.equal(migrateAgentConfig(reloaded), false);
+            assert.equal(reloaded.defaultModel, previous);
+        }
+    });
+
     test('moves Claude agents defaulting to Opus 5 onto Opus 5.6', () => {
         const agent = createAgent({
             type: 'claude',

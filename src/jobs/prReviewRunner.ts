@@ -9,7 +9,7 @@ import {
     normalizeReviewRepositoryAccess, rewriteWorkspaceLinks, type AcceptanceCriterion, type ReasoningLevel, type ReviewRepositoryAccessMode,
 } from '@propr/shared';
 import type { Redis } from 'ioredis';
-import { calculateReviewCost, resolveReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
+import { calculateReviewCost, resolvePhysicalReviewerBudget, type ReviewBudgetSettings } from './reviewContextHelpers.js';
 import { fitDotReviewPrompt } from './dotReviewPromptBudget.js';
 import { buildReviewPromptWithinBudget, type ReviewPromptBudgetResult, type ReviewPromptOptions } from './reviewPromptBuilder.js';
 import { changesSinceReviewPromptInputs, type ChangesSinceLastReview } from './reviewSinceLastReviewText.js';
@@ -243,11 +243,7 @@ export async function runSingleReview(
         await workspace?.release();
     };
     try {
-        const { capacity, ceiling } = resolveReviewerBudget({
-            agentType: agent.config.type,
-            model: executionModel,
-            runtimeEnv: agent.config.envVars,
-        }, ctx.reviewBudgetSettings);
+        const { capacity, ceiling } = await resolvePhysicalReviewerBudget(agent, executionModel, ctx.reviewBudgetSettings);
         const sinceReview = changesSinceReviewPromptInputs(ctx.changesSinceReview);
         const promptOptions = reviewPromptOptions(ctx, sinceReview.options);
         const estimator = new ReviewTokenEstimator(capacity.tokenizerProfile, ctx.tokenStats);

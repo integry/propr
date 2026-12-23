@@ -1,3 +1,5 @@
+import { claude56MinimumVersion, configuredClaudeCliVersion, meetsClaudeCliMinimum } from '@propr/shared';
+import { verifiedLocalCliVersion } from '../localCatalogImage.js';
 import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 /** Claude Agent Implementation. */
@@ -118,8 +120,25 @@ export class ClaudeAgent implements Agent {
         this.timeoutMs = parseInt(process.env.CLAUDE_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
     }
 
+    async verifiedCliVersionForModel(model: string | undefined): Promise<string | undefined> {
+        const minimum = claude56MinimumVersion(model);
+        if (!minimum) return;
+        const requireMinimum = (version: string | undefined) => {
+            if (meetsClaudeCliMinimum(version, minimum) === false) {
+                throw new Error(`Claude Opus and Sonnet 5.6 require Claude Code ${minimum} or newer; this agent is configured for or running ${version}. Upgrade its CLI/image or select a 5.5 model.`);
+            }
+        };
+        // A saved explicit choice remains intact, including after a downgrade, but
+        // never launch it on a known-incompatible pin or an older active image.
+        requireMinimum(configuredClaudeCliVersion(this.config));
+        const active = await verifiedLocalCliVersion(this.config);
+        requireMinimum(active);
+        return active;
+    }
+
     /** Executes a task that modifies files in the worktree. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
+        await this.verifiedCliVersionForModel(options.model || this.config.defaultModel);
         const { result, login } = await withClaudeRunLogin(this.config,
             () => executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared)));
         await noteClaudeRunAuthOutcome(this.config, result, login);
@@ -315,6 +334,7 @@ export class ClaudeAgent implements Agent {
 
     /** Runs a lightweight, read-only analysis for planning, summarization, and PR reviews. */
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
+        await this.verifiedCliVersionForModel(options?.model || this.config.defaultModel);
         const { result, login } = await withClaudeRunLogin(this.config, () => this.runAnalysis(prompt, options));
         await noteClaudeRunAuthOutcome(this.config, result, login);
         return result;

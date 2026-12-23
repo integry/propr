@@ -72,7 +72,7 @@ function largeDiffFiles() {
     return files;
 }
 
-function createContext(agents: Record<string, { type: string }>, prompts: Map<string, string>, logs: Array<Record<string, unknown>>) {
+function createContext(agents: Record<string, { type: string; verifiedCliVersionForModel?: (model: string) => Promise<string | undefined> }>, prompts: Map<string, string>, logs: Array<Record<string, unknown>>) {
     const logger = {
         info: (fields: Record<string, unknown>) => logs.push(fields),
         warn: (fields: Record<string, unknown>) => logs.push(fields),
@@ -82,6 +82,7 @@ function createContext(agents: Record<string, { type: string }>, prompts: Map<st
         registry: {
             getAgentByAlias: (alias: string) => agents[alias] && {
                 config: { alias, type: agents[alias].type },
+                verifiedCliVersionForModel: agents[alias].verifiedCliVersionForModel,
                 analyze: async (prompt: string, options: { model: string }) => {
                     prompts.set(alias, prompt);
                     return { response: '## Overall Evaluation\nok', modelUsed: options.model, executionTimeMs: 1, success: true };
@@ -102,6 +103,19 @@ function createContext(agents: Record<string, { type: string }>, prompts: Map<st
 }
 
 describe('runSingleReview budgeting', () => {
+    test('budgets Claude 5.6 against the selected physical reviewer, not the pool or requested pin', async () => {
+        const model = 'claude-sonnet-5-6';
+        for (const [imageVersion, expected] of [['2.1.357', 948000], [undefined, 148000]] as const) {
+            const logs: Array<Record<string, unknown>> = [], seen: string[] = [];
+            const ctx = createContext({ physical: { type: 'claude', verifiedCliVersionForModel: async id => { seen.push(id); return imageVersion; } } }, new Map(), logs);
+            ctx.preparedDiff = preparePRDiff([], 500);
+            const result = await runSingleReview({ agentAlias: 'pool', model: 'review', label: 'review', physicalAgentAlias: 'physical', physicalModel: model }, ctx as never);
+            assert.equal(result.error, undefined);
+            assert.deepEqual(seen, [model]);
+            assert.equal(logs.find(row => 'safeInputTokens' in row)?.safeInputTokens, expected);
+        }
+    });
+
     test('fits each routed reviewer to its own capacity and reports omission reasons separately', async () => {
         const prompts = new Map<string, string>();
         const logs: Array<Record<string, unknown>> = [];

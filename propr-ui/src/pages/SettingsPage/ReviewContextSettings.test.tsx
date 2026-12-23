@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import ReviewContextSettings from './ReviewContextSettings';
 import { parseLoadedData } from './parseLoadedData';
-import type { ReviewBudgetPreviewAgent } from './reviewContextBudgetPreview';
+import { resolveConfiguredReviewerPreview, type ReviewBudgetPreviewAgent } from './reviewContextBudgetPreview';
 
 const claudeAgent: ReviewBudgetPreviewAgent = {
   alias: 'claude', type: 'claude', enabled: true, supportedModels: ['claude-opus-5-5'], defaultModel: 'claude-opus-5-5',
@@ -143,6 +143,21 @@ describe('review context budget settings reload', () => {
   const load = (settings: Record<string, unknown>) => parseLoadedData([
     settings, {}, {}, {}, {}, { agents: [] }, {}, {},
   ]).settings;
+
+  it('only previews 1M for a verified compatible image on the exact enabled Claude account', () => {
+    const model = 'claude-opus-5-6';
+    const settings = { pr_review_model: 'claude:' + model, default_agent_alias: 'claude', pr_review_context_budget_percent: 100, pr_review_max_context_tokens: 0 };
+    for (const [agentId, localCatalogVersion, configured, expected] of [
+      ['c', '2.1.357', '2.1.357', 948000], ['c', '2.1.352', '2.1.357', 148000],
+      ['c', '2.1.357', '2.1.352', 148000], ['stale', '2.1.357', '2.1.357', 148000],
+      ['c', undefined, '2.1.357', 148000],
+    ] as const) {
+      const agent = { ...claudeAgent, id: 'c', defaultModel: model, supportedModels: [model], cliVersionType: 'specific', cliVersionResolved: configured };
+      const loaded = parseLoadedData([settings, {}, {}, {}, {}, { agents: [agent], cliVersionStates: [{ agentId, alias: 'claude', type: 'claude', localCatalogVersion }] }, {}, {}]);
+      const preview = resolveConfiguredReviewerPreview(settings, loaded.agents);
+      expect(preview.status === 'resolved' && preview.reviewer.capacity.safeInputTokens).toBe(expected);
+    }
+  });
 
   it('treats a missing or legacy zero percentage as automatic 100%', () => {
     expect(load({}).pr_review_context_budget_percent).toBe(100);

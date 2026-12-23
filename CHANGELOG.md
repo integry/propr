@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirms your organization qualifies for zero data retention (ZDR).
   Both models require Claude Code 2.1.354 or later. ProPR bundles 2.1.357
   as a one-time exception to its stable-only policy (npm `latest`, not `stable`,
-  at the time of the bump).
+  at the time of the bump). Accounts with an older CLI pin keep their
+  existing default until they upgrade; 5.5 remains selectable afterwards.
   Antigravity and OpenCode keep their 5.5 entries.
 - **Pi Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Pi catalog as
   `pi-anthropic/claude-opus-5-6` (`llm-pi-opus56`, `pi-opus56`) and

@@ -112,7 +112,13 @@ describe('review input capacity resolution', () => {
 
     test('budgets both Claude 5.6 reviews for the pinned CLI and honors the 1M opt-out', () => {
         for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
-            const route = { agentType: 'claude', model };
+            const route = { agentType: 'claude', model, verifiedCliVersion: '2.1.357' };
+            for (const verifiedCliVersion of [undefined, 'unknown', '2.1.352']) {
+                const fallback = resolveReviewInputCapacity({ ...route, verifiedCliVersion });
+                assert.equal(fallback.contextWindow, 200000);
+                assert.equal(fallback.safeInputTokens, 148000);
+                assert.equal(fallback.source, 'fallback');
+            }
             const capacity = resolveReviewInputCapacity(route);
             assert.equal(capacity.source, 'runtime-verified');
             assert.equal(capacity.contextWindow, 1000000);

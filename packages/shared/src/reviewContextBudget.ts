@@ -1,6 +1,7 @@
 // PR review context budgeting shared by the worker, API validation, CLI, MCP and
 // Settings UI. The worker is the only component that measures prompt text; the
 // UI uses the same capacity table to preview the effective allowance.
+import { claude56MinimumVersion, meetsClaudeCliMinimum } from './claudeCompatibility.js';
 import { MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import { getModelInfoWithAntigravityCompatibility } from './antigravityCompatibility.js';
 
@@ -69,6 +70,8 @@ export interface ReviewRouteDescriptor {
   model: string;
   /** Agent container environment; only runtime context switches are read. */
   runtimeEnv?: Record<string, string | undefined>;
+  /** CLI version inspected on the active execution image, never the requested pin. */
+  verifiedCliVersion?: string;
 }
 
 export interface ReviewInputCapacity {
@@ -186,8 +189,13 @@ function buildCapacity(
 }
 
 function resolveClaudeCodeCapacity(route: ReviewRouteDescriptor): ReviewInputCapacity {
-  const { id, oneMillionSuffix } = normalizeClaudeModelId(route.model);
+  const minimum = claude56MinimumVersion(route.model);
+  const { id, oneMillionSuffix } = normalizeClaudeModelId(minimum ? route.model.split(':').pop()! : route.model);
   const oneMillionDisabled = isTruthyEnv(route.runtimeEnv?.CLAUDE_CODE_DISABLE_1M_CONTEXT);
+  if (minimum && meetsClaudeCliMinimum(route.verifiedCliVersion, minimum) !== true) {
+    return buildCapacity(route, CLAUDE_CODE_DEFAULT_WINDOW, CLAUDE_CODE_RUNTIME_RESERVE, 'fallback',
+      'Claude Code 5.6 support is not verified on this execution image; using 200K.', 'anthropic-calibrated');
+  }
   const known = CLAUDE_CODE_NATIVE_1M_MODELS.has(id) || CLAUDE_CODE_200K_MODELS.has(id);
   const oneMillion = !oneMillionDisabled && known && (CLAUDE_CODE_NATIVE_1M_MODELS.has(id) || oneMillionSuffix);
   if (!known) {
