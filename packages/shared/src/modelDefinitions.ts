@@ -34,14 +34,12 @@ export interface AgentDisplayInfo {
 // Claude 5 and 4.8/4.7/4.6 models require newer Claude Code versions; 4.5 models work with older versions
 export const CLAUDE_MODELS: ModelInfo[] = [
   // Claude Opus 5.6 - the default Claude model and the canonical "opus" alias target.
-  // Claude Code 2.1.354 is the first release whose bundled catalog lists the 5.6
-  // models; until it reaches npm `stable`, minAgentVersion records the pinned
-  // 2.1.352, which receives the explicit model ID from ProPR.
-  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', shortName: 'Claude Opus 5.6', shortAlias: 'opus56', githubLabel: 'llm-claude-opus56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.6', minAgentVersion: '2.1.352' },
+  // Claude Code first bundled the 5.6 models in 2.1.354.
+  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', shortName: 'Claude Opus 5.6', shortAlias: 'opus56', githubLabel: 'llm-claude-opus56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.6', minAgentVersion: '2.1.354' },
   // Claude Fable 5.2 - the canonical "fable" alias target (top tier, above Opus)
   { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', shortName: 'Claude Fable 5.2', shortAlias: 'fable52', githubLabel: 'llm-claude-fable52', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-fable-5.2', minAgentVersion: '2.1.321' },
   // Claude Sonnet 5.6 - the canonical "sonnet" alias target
-  { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', shortName: 'Claude Sonnet 5.6', shortAlias: 'sonnet56', githubLabel: 'llm-claude-sonnet56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.6', minAgentVersion: '2.1.352' },
+  { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', shortName: 'Claude Sonnet 5.6', shortAlias: 'sonnet56', githubLabel: 'llm-claude-sonnet56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.6', minAgentVersion: '2.1.354' },
   // Claude Haiku 5.5 - the canonical "haiku" alias target
   { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', shortName: 'Claude Haiku 5.5', shortAlias: 'haiku55', githubLabel: 'llm-claude-haiku55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-haiku-5.5', minAgentVersion: '2.1.293' },
   // Legacy Opus/Sonnet 5.5 releases (still served; superseded by the 5.6 models)
@@ -271,7 +269,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CLAUDE_MODELS.map(m => m.id),
     defaultAlias: 'claude',
     npmPackage: '@anthropic-ai/claude-code',
-    defaultCliVersion: '2.1.352'
+    defaultCliVersion: '2.1.357'
   },
   codex: {
     dockerImage: 'propr/agent:latest',

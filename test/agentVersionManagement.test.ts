@@ -175,6 +175,10 @@ describe('agent version management', () => {
 
         assert.match(agentDockerfile, new RegExp(`^ARG OPENCODE_CLI_VERSION=${AGENT_DEFAULT_VERSIONS.opencode}$`, 'm'));
         assert.match(agentDockerfile, new RegExp(`^ARG VIBE_CLI_VERSION=${AGENT_DEFAULT_VERSIONS.vibe}$`, 'm'));
+        const rootPackage = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+        const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+        assert.strictEqual(rootPackage.dependencies['@anthropic-ai/claude-code'], AGENT_DEFAULT_VERSIONS.claude);
+        assert.strictEqual(lock.packages['node_modules/@anthropic-ai/claude-code'].version, AGENT_DEFAULT_VERSIONS.claude);
         const piPins = [...agentDockerfile.matchAll(/^ARG PI_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
         assert.strictEqual(piPins.length, 2, 'the pi-cli stage and the final stage both pin PI_CLI_VERSION');
         assert.deepStrictEqual(new Set(piPins), new Set([AGENT_DEFAULT_VERSIONS.pi]));

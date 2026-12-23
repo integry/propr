@@ -165,7 +165,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CLAUDE_CLI_VERSION=2.1.357
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -522,7 +522,7 @@ WORKDIR /home/node/workspace
 FROM --platform=${AGENT_PLATFORM} scratch AS final
 ARG AGENT_NODE_VERSION
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CLAUDE_CLI_VERSION=2.1.357
 ARG CODEX_CLI_VERSION=0.179.0
 ARG ANTIGRAVITY_CLI_VERSION=1.6.1
 ARG OPENCODE_CLI_VERSION=2.6.6

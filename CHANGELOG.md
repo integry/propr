@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent default; later restarts preserve that choice. With Claude or Pi's
   Anthropic provider, Opus 5.6 requires 30-day data retention unless Anthropic
   confirms your organization qualifies for zero data retention (ZDR).
-  The Claude Code pin stays at 2.1.352 until
-  2.1.354, the first release that lists the 5.6 models, reaches npm `stable`.
+  Both models require Claude Code 2.1.354 or later. ProPR bundles 2.1.357
+  as a one-time exception to its stable-only policy (npm `latest`, not `stable`,
+  at the time of the bump).
   Antigravity and OpenCode keep their 5.5 entries.
 - **Pi Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Pi catalog as
   `pi-anthropic/claude-opus-5-6` (`llm-pi-opus56`, `pi-opus56`) and
@@ -111,8 +112,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bundled agent versions (December 22 update).** Pi 1.11.0, with ProPR's own
   `@earendil-works/pi-ai` moved to 1.11.0 to match Pi. Pi 1.11.0 adds Claude
   Opus 5.6 and Sonnet 5.6 to its `anthropic` provider. The CLI flags ProPR
-  passes and Pi's built-in login providers are unchanged. Claude Code stays
-  at 2.1.352 (npm `stable`) and Antigravity at 1.6.1.
+  passes and Pi's built-in login providers are unchanged.
 - **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
   `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
   Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's

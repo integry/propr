@@ -85,10 +85,8 @@ test('Claude Opus 5.6 leads the Claude catalog as the default Claude model', () 
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.openRouterId, 'anthropic/claude-opus-5.6');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.contextWindow, '1M');
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.maxTokens, 1000000);
-    // Claude Code 2.1.354 (first to list 5.6) is not on npm `stable` yet, so the
-    // 5.6 models record the pinned CLI instead of a newer, non-stable release.
-    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.minAgentVersion, AGENT_DEFAULTS.claude.defaultCliVersion);
-    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.minAgentVersion, AGENT_DEFAULTS.claude.defaultCliVersion);
+    assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-6']?.minAgentVersion, '2.1.354');
+    assert.strictEqual(MODEL_INFO_MAP['claude-sonnet-5-6']?.minAgentVersion, '2.1.354');
 });
 
 test('Claude Opus 5.5 stays selectable as a legacy model', () => {
@@ -101,7 +99,7 @@ test('Claude Opus 5.5 stays selectable as a legacy model', () => {
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.maxTokens, 1000000);
     // Opus 5.5 shipped in Claude Code 2.1.280, so the pinned CLI must support it
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.minAgentVersion, '2.1.280');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.352');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.357');
     assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, AGENT_DEFAULT_VERSIONS.claude);
 });
 

@@ -93,17 +93,14 @@ export const REVIEW_OUTPUT_TOKEN_RESERVE = 32000;
 /** Conservative window for a model the routed runtime does not know. */
 export const REVIEW_FALLBACK_CONTEXT_WINDOW = 200000;
 
-// Claude Code 2.1.326 (AGENT_DEFAULTS.claude.defaultCliVersion) bundled model
-// catalog: models flagged `native_1m` run with a 1,000,000-token window; the
+// In the bundled Claude Code catalog, `native_1m` models use 1,000,000 tokens;
 // other models run with the runtime's 200,000-token default unless the model
 // name carries the `[1m]` suffix. ProPR does not add that suffix, and
 // CLAUDE_CODE_DISABLE_1M_CONTEXT forces the 200,000-token window.
-// Opus 5.6 and Sonnet 5.6 are not in the pinned 2.1.352 catalog (they first
-// appear in 2.1.354), so reviews budget them at the 200,000-token default until
-// the pin moves to a release that lists them.
+// Claude Code 2.1.357 reports 1M by default for both explicit 5.6 model IDs.
 const CLAUDE_CODE_NATIVE_1M_MODELS = new Set([
-  'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-  'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5', 'claude-mythos-5-1',
+  'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6',
+  'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5', 'claude-mythos-5-1',
 ]);
 const CLAUDE_CODE_200K_MODELS = new Set([
   'claude-3-5-haiku', 'claude-3-5-sonnet', 'claude-3-7-sonnet', 'claude-haiku-4-5',
