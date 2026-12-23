@@ -515,10 +515,13 @@ export async function runSuite(argv = process.argv.slice(2), env = process.env) 
         return 0;
     }
 
+    // Relocation belongs to this discovery pass only. A unit may launch a new
+    // runner with explicit files or a shard; it must not inherit our exclusion.
+    const { PROPR_TEST_SUITE_RELOCATED_FILE: relocatedFile, ...unitEnv } = env;
     const plan = planRun({
         requestedFiles: options.files,
         shard: resolveShard(options.shard, env),
-        relocatedFile: env.PROPR_TEST_SUITE_RELOCATED_FILE,
+        relocatedFile,
     });
     if (options.list) {
         console.log(JSON.stringify(buildManifest(plan), null, 2));
@@ -572,7 +575,7 @@ export async function runSuite(argv = process.argv.slice(2), env = process.env) 
                 cwd: ROOT,
                 env: {
                     PROPR_DESKTOP_TEST_FSYNC: 'off',
-                    ...env,
+                    ...unitEnv,
                     NODE_ENV: 'test',
                     DATA_DIR: testDataDirectory,
                 },

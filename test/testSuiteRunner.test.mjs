@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
     NATIVE_WORKSPACE_PARTS,
     TIMEOUT_MARGIN_RATIO,
@@ -312,6 +313,44 @@ describe('release test-suite runner', () => {
         });
         assert.equal(listed.status, 0, listed.stderr);
         assert.deepEqual(JSON.parse(listed.stdout).shard, { index: 4, count: 4 });
+    });
+
+    test('nightly relocation excludes only the outer unit, not units in nested runner calls', () => {
+        const root = mkdtempSync(join(tmpdir(), 'propr-runner-relocation-'));
+        try {
+            mkdirSync(join(root, 'scripts'));
+            mkdirSync(join(root, 'test'));
+            copyFileSync(new URL('../scripts/run-test-suite.mjs', import.meta.url), join(root, 'scripts/run-test-suite.mjs'));
+            symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(root, 'node_modules'), 'junction');
+            writeJson(join(root, 'package.json'), { workspaces: [] });
+            writeFileSync(join(root, 'test/relocated.test.mjs'), "throw new Error('relocated unit ran');");
+            // A nested manifest needs to discover BOTH units. The outer run,
+            // however, must run this probe alone and must actually execute it.
+            writeFileSync(join(root, 'test/probe.test.mjs'), [
+                "import { execFileSync } from 'node:child_process';",
+                "import { writeFileSync } from 'node:fs';",
+                "const out = execFileSync(process.execPath, ['scripts/run-test-suite.mjs', '--list', '--shard=1/1']);",
+                "writeFileSync('nested.json', out);",
+            ].join('\n'));
+            const env = {
+                ...process.env,
+                PROPR_TEST_SUITE_RELOCATED_FILE: 'test/relocated.test.mjs',
+                PROPR_TEST_SHARD_INDEX: '',
+                PROPR_TEST_SHARD_COUNT: '',
+                PROPR_TEST_REDIS_ISOLATION: '',
+                PROPR_TEST_SUMMARY_FILE: join(root, 'outer.json'),
+                GITHUB_STEP_SUMMARY: '',
+            };
+            delete env.NODE_TEST_CONTEXT;
+            const run = spawnSync(process.execPath, ['scripts/run-test-suite.mjs'], { cwd: root, env, encoding: 'utf8' });
+            assert.equal(run.status, 0, run.stdout + run.stderr);
+            const outer = JSON.parse(readFileSync(join(root, 'outer.json'), 'utf8'));
+            assert.deepEqual(outer.results.map(({ id, status }) => [id, status]), [['test/probe.test.mjs', 'passed']]);
+            const nested = JSON.parse(readFileSync(join(root, 'nested.json'), 'utf8'));
+            assert.deepEqual(nested.units.map(({ id }) => id), ['test/probe.test.mjs', 'test/relocated.test.mjs']);
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
     });
 
     test('verifies shard summaries cover the suite exactly once', () => {
