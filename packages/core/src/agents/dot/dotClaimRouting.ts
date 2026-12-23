@@ -27,7 +27,7 @@ export class RoutedDotQueue extends DotAgentQueue {
             // Serialize the candidate, lease, and per-repository turn even on vanilla SQLite.
             await tx('dot_repo_worker_cursor').whereRaw('0').update({ claimed_at: 0 });
             const now = this.clock(), reg = this.registration;
-            
+
             let fence: Knex.Raw;
             if (!reg) {
                 fence = tx.raw('repository NOT IN (SELECT repository FROM dot_repo_worker_routes)');
@@ -54,4 +54,3 @@ export class RoutedDotQueue extends DotAgentQueue {
         return this.database.isTransaction ? run(this.database as Knex.Transaction) : this.database.transaction(run);
     }
 }
-
