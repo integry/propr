@@ -26,7 +26,7 @@ export async function selectWakeBatch(tx: Knex.Transaction, directory: WakeDirec
     }
     const works = await live.orderBy('work.enqueued_at').orderBy('work.id').select<{ id: string; repository: string; enqueued_at: number; work_expires_at: number }[]>('work.id', 'work.repository', 'work.enqueued_at', 'work.work_expires_at');
     if (!works.length) return;
-    const turns = single ? new Map() : await routingTurns(tx, [...new Set(works.map(w => w.repository))], roster.map(w => ({ id: w.connectionId, generation: w.generation })), now);
+    const turns = single ? new Map() : await routingTurns(tx, [...new Set(works.map(w => w.repository))], roster.map(w => ({ id: w.connectionId, generation: w.generation })), { now });
     let chosen: { work: typeof works[number]; worker?: WakeWorker } | undefined;
     for (const work of works) {
         const turn = turns.get(work.repository);

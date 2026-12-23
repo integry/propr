@@ -110,11 +110,11 @@ test('silent middle of ring cannot starve the later healthy worker even when cad
   const claimed = new Map<string, number>();
   const claim = async (reg: typeof a) => {
     const queue = new RoutedDotQueue(f.database, reg, () => now), holder = `oauth:${reg.id}`;
-    const item = await queue.claim(repo, holder);
+    const item = await queue.claim(repo, holder, { includePlanning: reg.id === a.id });
     if (item) { claimed.set(reg.id, (claimed.get(reg.id) ?? 0) + 1); assert.ok(await queue.complete(repo, holder, item.id, item.lease, { status: 'succeeded', summary: 'ok' })); }
   };
   for (let i = 0; i < 12; i++) await f.queue.enqueue({ id: `item${String(i).padStart(2,'0')}`, repository: repo, kind: 'analyze', model: 'test', prompt: 'fixture', expiresAt: now + 60 * 60_000 });
-  for (let i = 0; i < 12; i++) { await claim(a); await claim(c); now += 60_001; }
+  for (let i = 0; i < 12; i++) { await claim(a); now += 1; await claim(c); now += 60_001; }
   assert.equal((claimed.get(a.id) ?? 0) + (claimed.get(c.id) ?? 0), 12);
   assert.ok((claimed.get(c.id) ?? 0) >= 4, 'C must get regular turns despite A always polling first');
 });

@@ -40,8 +40,8 @@ export class RoutedDotQueue extends DotAgentQueue {
                 await tx('dot_worker_activity').whereRaw(`NOT EXISTS (SELECT 1 FROM json_each(?) r
                     WHERE connection_id = json_extract(r.value,'$.id') AND generation = json_extract(r.value,'$.generation'))`, [JSON.stringify(roster)]).del();
                 await tx('dot_worker_activity').insert({ ...key, last_checked_at: now }).onConflict(['connection_id', 'generation']).merge({ last_checked_at: now });
-                const turns = await routingTurns(tx, scope, roster, now, { id: reg.id, lane });
-                await recordRouteDemand(tx, turns, reg, now, lane);
+                const turns = await routingTurns(tx, scope, roster, { now, caller: { id: reg.id, lane } });
+                await recordRouteDemand(tx, turns, reg, { now, lane });
                 fence = routeFence(tx, turns, reg.id, now);
             }
             const result = await new DotAgentQueue(tx, this.clock, fence).claimFrom(...args);

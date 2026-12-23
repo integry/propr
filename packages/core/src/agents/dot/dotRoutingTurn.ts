@@ -39,7 +39,7 @@ async function availableKinds(tx: Knex, scope: readonly string[], now: number) {
  * lease gets a fresh bounded offer, even when its polling cadence outlasts the old
  * cursor. A silent registration never renews its own offer. Busy peers do not hold
  * the turn if someone else can work. All decisions share SQLite's writer lock. */
-export async function routingTurns(tx: Knex.Transaction, scope: readonly string[], roster: Registration[], now: number, caller?: { id: string; lane: number }): Promise<Map<string, Turn>> {
+export async function routingTurns(tx: Knex.Transaction, scope: readonly string[], roster: Registration[], { now, caller }: { now: number; caller?: { id: string; lane: number } }): Promise<Map<string, Turn>> {
     const pins: Pin[] = await inScope(tx, PINS, scope);
     const cursors: Cursor[] = await inScope(tx, CURSOR, scope);
     const demands: Demand[] = await inScope(tx, DEMAND, scope);
@@ -79,7 +79,7 @@ export async function routingTurns(tx: Knex.Transaction, scope: readonly string[
     return turns;
 }
 
-export async function recordRouteDemand(tx: Knex.Transaction, turns: Map<string, Turn>, reg: Registration, now: number, lane: number) {
+export async function recordRouteDemand(tx: Knex.Transaction, turns: Map<string, Turn>, reg: Registration, { now, lane }: { now: number; lane: number }) {
     // One scoped record per active generation and eligible monitored repo. No task
     // data is retained. Use chunking for SQLite's bounded parameter count.
     const rows = [...turns].filter(([, turn]) => turn.eligible.some(r => r.id === reg.id && r.generation === reg.generation))
