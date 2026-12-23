@@ -119,12 +119,25 @@ export interface RunReviewsContext {
 }
 
 async function assignedReviewer(assignment: ReviewAssignment, alias: string, registry: AgentRegistry) {
-    return assignment.pin ? (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry) : registry.getAgentByAlias(alias);
+    if (assignment.pin) return (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry);
+    const live = registry.getAgentByAlias(alias);
+    if (!live || live.config.enabled === false) return;
+    // A direct session reuses its preselected object even across registry reloads. Fit that object's runtime,
+    // not the replacement's larger window, and never treat a different account under this alias as the same route.
+    const selected = (await assignment.routingSession?.select())?.physicalAgent;
+    if (selected && (selected.config.id !== live.config.id || selected.config.type !== live.config.type)) return;
+    return selected ?? live;
 }
 
 async function analyzeAsAssigned({ assignment, registry, agent }: { assignment: ReviewAssignment; registry: AgentRegistry; agent: Agent }, prompt: string, options: AnalyzeOptions) {
     // Never use a pool session for a pinned review; check again immediately before physical invocation.
-    if (assignment.pin) return (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry).analyze(prompt, options);
+    if (assignment.pin) {
+        const { requirePhysicalPin, UnavailableUltrafixPin } = await import('./ultrafixPins.js');
+        if (requirePhysicalPin(assignment.pin, registry) !== agent) {
+            throw new UnavailableUltrafixPin('Pinned agent configuration changed while fitting this review; retry to fit the current configuration.');
+        }
+        return agent.analyze(prompt, options);
+    }
     return assignment.routingSession ? assignment.routingSession.analyze(prompt, options) : agent.analyze(prompt, options);
 }
 

@@ -154,6 +154,45 @@ describe('physical attempts in routed reviews', () => {
         });
     }
 
+    test('a direct registry refresh cannot oversize the already selected agent', async () => {
+        const previous = await syntheticReviewAgents(['opt-out', 'verified'], true);
+        const replacement = await syntheticReviewAgents(['verified', 'verified'], true);
+        let live = previous.registry;
+        const registry = { ...live, getAgentByAlias: (alias: string) => live.getAgentByAlias(alias) };
+        const logs: Array<Record<string, unknown>> = [];
+        const ctx = { ...createContext({}, new Map(), logs), registry };
+        const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'primary', model: claudeModel, label: 'direct' }], 7, ctx.correlatedLogger as never);
+        assert.equal(routed.status, 'routed');
+        live = replacement.registry; // Same id, alias and model, but the new object no longer opts out.
+        const result = await runSingleReview(routed.assignment, ctx as never);
+        assert.equal(result.error, undefined);
+        assert.deepEqual(replacement.calls, []);
+        assert.equal(previous.calls.length, 1);
+        assert.equal(result.prompt, previous.calls[0].prompt);
+        assert.ok(new ReviewTokenEstimator('anthropic-calibrated').estimate(result.prompt!) <= 148000);
+        assert.equal(logs.find(row => 'safeInputTokens' in row)?.safeInputTokens, 148000);
+    });
+
+    test('a pin replaced during workspace preparation refuses the stale fit without invoking either account object', async () => {
+        const previous = await syntheticReviewAgents(['verified', 'verified'], true);
+        const replacement = await syntheticReviewAgents(['opt-out', 'verified'], true);
+        let live = previous.registry, released = 0;
+        const registry = { ...live, getAgentByAlias: (alias: string) => live.getAgentByAlias(alias) };
+        const ctx = {
+            ...createContext({}, new Map(), []), registry, reviewRepositoryAccess: 'always',
+            acquireRepositoryWorkspace: async () => {
+                live = replacement.registry;
+                return { path: '/test-worktree/pin', release: async () => { released++; } };
+            },
+        };
+        const pin = { agentId: 'primary', agentAlias: 'primary', provider: 'claude' as const, model: claudeModel };
+        const [routed] = await routeReviewAssignments(registry as never, [{ agentAlias: 'primary', model: claudeModel, label: 'pin', pin }], 7, ctx.correlatedLogger as never);
+        assert.equal(routed.status, 'routed');
+        await assert.rejects(runSingleReview(routed.assignment, ctx as never), { name: 'UnavailableUltrafixPin', message: /retry to fit the current configuration/ });
+        assert.deepEqual([...previous.calls, ...replacement.calls], []);
+        assert.equal(released, 1);
+    });
+
     test('direct and pinned verified 5.6 reviews keep their 1M window and do not fall through', async () => {
         for (const pinned of [false, true]) {
             const logs: Array<Record<string, unknown>> = [];
