@@ -286,6 +286,105 @@ test('fresh endpoint management is bounded, admin-only, sealed and independent o
   assert.deepEqual(await s.database('plugin_secrets').select(), []);
 });
 
+// Before the runner-event expansion, all three 1.0.0 slots persisted twelve
+// default subscriptions even when the administrator never opened their forms.
+async function installPreRunnerWebhooks(s: Awaited<ReturnType<typeof setup>>) {
+  const old = structuredClone(manifest);
+  old.version = '1.0.0';
+  const events = old.contributes.subscriptions.map(sub => sub.on).filter(event => !event.startsWith('runner.'));
+  assert.equal(events.length, 12);
+  for (const slot of [1, 2, 3]) {
+    const prop = old.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array');
+    prop.default = [...events];
+  }
+  const oldStore = new PluginStore(s.database, ENVIRONMENT, async () => [old]);
+  oldStore.hostLookup = s.store.hostLookup;
+  await oldStore.install('1', ID);
+  return { oldStore, events };
+}
+const { up: normalizeUnusedSlots } = await import('../src/db/migrations/20261223000000_normalize_unused_webhook_slots.js');
+
+test('upgrading an untouched twelve-event install restores the empty detail view and all admission capacity', async t => {
+  const s = await setup(t);
+  await installPreRunnerWebhooks(s);
+  const detail = async () => (await s.store.get('1', ID)).outboundWebhookEndpoints!;
+  assert.deepEqual((await detail()).endpoints.map(endpoint => endpoint.events.length), [12, 12, 12]);
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual((await detail()).endpoints, []);
+  const create = (i: number) => changeOutboundWebhookEndpoint(s.store, '1', { type: 'create', input: {
+    url: `https://hooks.public.example/actual-${i}`, events: ['task.failed'], repositories: [], signingSecret: SECRET,
+  } });
+  const { limit } = await detail();
+  for (let i = 0; i < limit; i++) await create(i);
+  await assert.rejects(create(limit), refused(409, /Add up to/));
+  assert.equal((await detail()).endpoints.length, limit);
+});
+
+test('old-shaped selections explicitly restored by an admin and partial slots survive; unrelated old defaults disappear', async t => {
+  const s = await setup(t);
+  const { oldStore, events } = await installPreRunnerWebhooks(s);
+  const defaults = { target1Events: events, target2Events: events, target3Events: events };
+  await oldStore.updateSettings('1', ID, { ...defaults, target1Events: ['task.failed'] });
+  await oldStore.updateSettings('1', ID, defaults);
+  await oldStore.setConnection('1', ID, 'target-2-secret', SECRET);
+  const secrets = () => s.database('plugin_secrets').where({ plugin_id: ID }).select();
+  const saved = await secrets();
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  const { endpoints } = (await s.store.get('1', ID)).outboundWebhookEndpoints!;
+  assert.deepEqual(endpoints.map(e => [e.id, e.events, e.hasSigningSecret]), [['target-1', events, false], ['target-2', events, true]]);
+  assert.deepEqual(await secrets(), saved);
+});
+
+test('cleanup beside a pending delivery preserves its receipt, retry, cursor, ciphertext and destination IDs', async t => {
+  const s = await setup(t);
+  const { oldStore, events } = await installPreRunnerWebhooks(s);
+  await oldStore.updateSettings('1', ID, { target1Events: events, target2Events: events, target3Events: events,
+    target1Url: 'https://hooks.public.example/ok', target2Url: 'https://hooks.second.example/retry' });
+  for (const id of ['target-1-secret', 'target-2-secret']) await oldStore.setConnection('1', ID, id, SECRET);
+  await oldStore.setEnabled('1', ID, true);
+  const clock = { now: Date.now() };
+  const dispatcher = new PluginDispatcher({ ...s.options, now: () => clock.now, timeoutMs: 5_000, pauseAfterFailures: 100, notify: async () => undefined });
+  await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type: 'merged', entityId: 12, prNumber: 12, payload: {} }, { publish: false });
+  s.hostAnswers['hooks.second.example'] = { status: 429, headers: { 'retry-after': '90' } };
+  assert.equal(await drain(dispatcher), 1);
+  const tables = ['plugin_dispatch', 'plugin_delivery_cursors', 'plugin_deliveries', 'plugin_state', 'plugin_secrets', 'plugin_audit'];
+  const snapshot = () => Promise.all(tables.map(table => s.database(table).where({ plugin_id: ID }).select()));
+  const before = await snapshot();
+  assert.ok(before[3].length, 'target 1 acceptance is checkpointed');
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual((await s.store.get('1', ID)).outboundWebhookEndpoints!.endpoints.map(endpoint => endpoint.id), ['target-1', 'target-2']);
+  s.sent.length = 0;
+  delete s.hostAnswers['hooks.second.example'];
+  clock.now += 90_000;
+  assert.equal(await drain(dispatcher), 1);
+  assert.deepEqual(s.sent.map(send => send.host), ['hooks.second.example'], 'only the failed recipient is retried');
+});
+
+test('URL-only, repository-only and explicitly empty event drafts are not placeholders', async t => {
+  const s = await setup(t);
+  const { oldStore } = await installPreRunnerWebhooks(s);
+  await oldStore.updateSettings('1', ID, { target1Url: 'https://hooks.public.example/draft', target2Repositories: ['acme/api'], target3Events: [] });
+  const before = (await s.store.get('1', ID)).outboundWebhookEndpoints;
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal(before?.endpoints.length, 3);
+  assert.deepEqual((await s.store.get('1', ID)).outboundWebhookEndpoints, before);
+});
+
+test('missing or ambiguous provenance never discards an old-shaped event-only draft', async t => {
+  const s = await setup(t);
+  await installPreRunnerWebhooks(s);
+  await s.database('plugin_audit').insert({ plugin_id: ID, action: 'update_settings', actor: '1', at: Date.now(), detail: '{}' });
+  const read = async () => (await s.store.get('1', ID)).outboundWebhookEndpoints!.endpoints;
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal((await read()).length, 3);
+  await s.database('plugin_audit').where({ plugin_id: ID }).delete();
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal((await read()).length, 3);
+});
+
 test('legacy slots and receipts stay byte-for-byte; added endpoints get only future events and retain stable IDs on retry', async t => {
   const s = await setup(t);
   const targetOne = 'https://hooks.public.example/propr';

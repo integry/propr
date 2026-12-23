@@ -1,0 +1,58 @@
+// Webhooks 1.0.0 stored all twelve then-default events on each of its three
+// slots at install. After runner events were added, those old defaults looked
+// like custom event-only drafts and occupied three destination admission slots.
+const oldEvents = [
+  'pull_request.opened', 'pull_request.review_scored', 'pull_request.ultrafix_ended', 'pull_request.merged', 'pull_request.closed',
+  'task.queued', 'task.started', 'task.completed', 'task.failed', 'task.cancelled', 'epic_queue.blocked', 'epic_queue.completed',
+];
+const plugin = { plugin_id: 'webhooks' };
+const parse = raw => { try { return JSON.parse(raw); } catch { return null; } };
+
+export async function up(knex) {
+  const row = await knex('plugin_installations').where(plugin).first('settings', 'installed_at', 'installed_by');
+  if (!row) return;
+  const settings = parse(row.settings);
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
+  // Match the exact persisted shape and order, not an arbitrary twelve-event selection.
+  const untouched = new Set([1, 2, 3].filter(slot => {
+    const prefix = `target${slot}`;
+    const url = settings[`${prefix}Url`], repos = settings[`${prefix}Repositories`];
+    return JSON.stringify(settings[`${prefix}Events`]) === JSON.stringify(oldEvents) &&
+      (url === undefined || url === '') && (repos === undefined || (Array.isArray(repos) && repos.length === 0));
+  }));
+  if (!untouched.size) return;
+  const audit = () => knex('plugin_audit').where(plugin);
+  const install = await audit().where({ action: 'install' }).orderBy('id', 'desc').first('id', 'at', 'actor', 'detail');
+  if (!install || Number(install.at) < Number(row.installed_at) || install.actor !== row.installed_by || parse(install.detail)?.version !== '1.0.0') return;
+  const names = await knex('plugin_secrets').where(plugin).pluck('connection_name');
+  for (const slot of untouched) if (names.includes(`target-${slot}-secret`)) untouched.delete(slot);
+  // A deliberately saved old-shaped subset is a real draft. Preserve any slot
+  // the audit says was edited; unknown evidence means leaving the data alone.
+  let after = install.id;
+  while (untouched.size) {
+    const edits = await audit().where('id', '>', after).whereIn('action', ['update_settings', 'set_connection', 'uninstall'])
+      .orderBy('id').limit(100).select('id', 'action', 'detail');
+    if (!edits.length) break;
+    for (const edit of edits) {
+      const detail = parse(edit.detail);
+      if (edit.action === 'uninstall' || !detail) return;
+      if (edit.action === 'set_connection' && typeof detail.connection === 'string') {
+        for (const slot of untouched) if (detail.connection === `target-${slot}-secret`) untouched.delete(slot);
+      } else if (edit.action === 'update_settings' && Array.isArray(detail.changed) && detail.changed.every(key => typeof key === 'string')) {
+        for (const slot of untouched) if (detail.changed.some(key => key.startsWith(`target${slot}`))) untouched.delete(slot);
+      } else if (edit.action === 'update_settings' && typeof detail.endpointId === 'string') {
+        for (const slot of untouched) if (detail.endpointId === `target-${slot}`) untouched.delete(slot);
+      } else return;
+    }
+    after = edits[edits.length - 1].id;
+  }
+  if (!untouched.size) return;
+  for (const slot of untouched) delete settings[`target${slot}Events`];
+  // Missing values inherit manifest defaults. Never edit credentials, IDs,
+  // destinations, retries, audit, cursors, or delivery receipts.
+  await knex('plugin_installations').where({ ...plugin, installed_at: row.installed_at, settings: row.settings }).update({ settings: JSON.stringify(settings) });
+}
+
+// A slot inheriting defaults is also valid on older versions. Do not fabricate
+// stale defaults or overwrite edits made after this migration.
+export async function down() {}
