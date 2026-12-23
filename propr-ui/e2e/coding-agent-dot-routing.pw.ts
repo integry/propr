@@ -10,7 +10,7 @@ const dot: AgentConfig = {
 const worker = (id: string, label: string) => ({
   connectionId: id, generation: id, label, enabled: false, recipient: '', lastCheckedAt: '2026-12-20T14:00:00Z',
 });
-for (const width of [1280, 390]) test(`an administrator routes a repository without SMTP at ${width}px`, async ({ page }) => {
+for (const width of [1440, 1280, 390, 320]) test(`an administrator routes a repository without SMTP at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 900 });
   const a = worker('aaaaaaaa-0000-4000-8000-000000000001', 'Design');
   const b = worker('bbbbbbbb-0000-4000-8000-000000000002', 'Build');

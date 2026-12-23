@@ -13,14 +13,15 @@ for (const width of [1440, 390, 320]) {
   const mobile = width !== 1440;
   test.describe(`Dot queue at ${width}px`, () => {
     test.use({ hasTouch: mobile });
-    test('keeps keyboard order and only loads queue status or email settings on the matching action', async ({ page }) => {
+    test('keeps keyboard order and only loads queue status or Dot settings on the matching action', async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       const healthChecks: string[] = [];
       const emailRequests: string[] = [];
       await mockConfiguration(page, [dot], (route, { pathname, searchParams }) => {
         if (pathname === '/api/config/agents/dot/wake-email') {
           emailRequests.push(route.request().method());
-          return route.fulfill({ json: { enabled: false, recipient: '', sender: null, relayConfigured: false } });
+          return route.fulfill({ json: { enabled: false, recipient: '', sender: null, relayConfigured: false,
+            workers: [], repositories: ['fixture/repository'], repoRouting: {} } });
         }
         if (pathname !== `/api/agents/${dot.id}/health`) return;
         const fresh = searchParams.get('fresh') === 'true';
@@ -45,7 +46,11 @@ for (const width of [1440, 390, 320]) {
       const pending = disclosures.filter({ has: page.getByText('Pending work', { exact: true }) });
       await expect(pending.getByText('Not checked')).toBeVisible();
       const summary = pending.locator('summary');
-      const email = disclosures.filter({ has: page.locator('summary').filter({ hasText: /^Email wake-up\s+Optional$/ }) });
+      const connectedSummary = disclosures.locator('summary').filter({ hasText: /Connected Dots/ });
+      const emailSummary = disclosures.locator('summary').filter({ hasText: /Email wake-up\s+Optional/ });
+      const connected = connectedSummary.locator('..');
+      const email = emailSummary.locator('..');
+      await expect(connected).toHaveJSProperty('open', false);
       await expect(email).toHaveJSProperty('open', false);
       if (mobile) await summary.tap();
       else {
@@ -70,21 +75,50 @@ for (const width of [1440, 390, 320]) {
       expect(healthChecks).toEqual(['ordinary', 'fresh']);
       expect(await pending.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
 
-      // Optional email settings follow the shared status action and load only when opened explicitly.
+      // Both admin disclosures follow the shared status action. Neither loads
+      // merely by visiting or refreshing work, nor does either open the other.
+      await expect(connected).toHaveJSProperty('open', false);
       await expect(email).toHaveJSProperty('open', false);
       expect(emailRequests).toEqual([]);
-      const emailSummary = email.locator('summary');
-      if (mobile) await emailSummary.tap();
+      if (mobile) await connectedSummary.tap();
       else {
         await expect(refresh).toBeFocused();
         await page.keyboard.press('Tab');
+        await expect(connectedSummary).toBeFocused();
+        await page.keyboard.press('Tab');
         await expect(emailSummary).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(connectedSummary).toBeFocused();
         await page.keyboard.press('Enter');
       }
+      await expect(connected.getByText('No Dots connected.', { exact: false })).toBeVisible();
+      await expect(email).toHaveJSProperty('open', false);
+      expect(emailRequests).toEqual(['GET']);
+      expect(healthChecks).toEqual(['ordinary', 'fresh']);
+      expect(await connected.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+
+      // Opening the optional email panel while Connections is still open uses
+      // the shared settings snapshot; it must not start another queue read.
+      if (mobile) await emailSummary.tap();
+      else { await emailSummary.focus(); await page.keyboard.press('Enter'); }
       await expect(email.getByText('No SMTP sender configured on the server.')).toBeVisible();
+      await expect(connected).toHaveJSProperty('open', true);
       expect(emailRequests).toEqual(['GET']);
       expect(healthChecks).toEqual(['ordinary', 'fresh']);
       expect(await email.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+
+      // Once both panels close, reopening just email loads current settings;
+      // there is still no queue poll or unnecessary connection disclosure.
+      if (mobile) { await emailSummary.tap(); await connectedSummary.tap(); await emailSummary.tap(); }
+      else {
+        await page.keyboard.press('Enter');
+        await connectedSummary.focus(); await page.keyboard.press('Enter');
+        await page.keyboard.press('Tab'); await expect(emailSummary).toBeFocused(); await page.keyboard.press('Enter');
+      }
+      await expect(connected).toHaveJSProperty('open', false);
+      await expect(email.getByText('No SMTP sender configured on the server.')).toBeVisible();
+      expect(emailRequests).toEqual(['GET', 'GET']);
+      expect(healthChecks).toEqual(['ordinary', 'fresh']);
     });
   });
 }
