@@ -122,7 +122,7 @@ export async function handleSentryWebhook(input: PluginWebhookInput, ctx: Plugin
   try {
     issue = await getIssue(ctx, handed.id);
     event = await getLatestEvent(ctx, handed.id);
-  } catch (error) { throw deliveryFailure(error, 'reading the Sentry issue'); }
+  } catch (error) { throw deliveryFailure(error, 'reading the Sentry issue', 'readIssue'); }
   const shortId = str(issue.shortId);
   if (idOf(issue.id) !== handed.id || !shortId || !SHORT_ID.test(shortId)) return result('ignored', 'unreadable_issue');
   const mapping = projectRepository(ctx.settings, { id: idOf(issue.project?.id), slug: str(issue.project?.slug) });

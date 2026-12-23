@@ -326,7 +326,7 @@ test('an issue that could not be created gives its start back and is forgotten; 
   await assert.rejects(k.onSentryWebhook(webhook('issueCreated'), k.ctx), (error: unknown) => error instanceof PluginDeliveryError && error.permanent);
   assert.equal(await startsUsed(k.ctx, 'acme/api', utcDate(HOOKS.receivedAt)), 0);
   const refused = await kit(BASE_SETTINGS, { rest: call => (call.path.startsWith('organizations/acme/issues/4501/') ? { status: 403, json: { detail: 'SECRET DETAIL' } } : undefined) });
-  await assert.rejects(refused.onSentryWebhook(webhook('issueCreated'), refused.ctx), (error: unknown) => error instanceof PluginDeliveryError && error.permanent && !error.message.includes('SECRET') && /FORBIDDEN/.test(error.message));
+  await assert.rejects(refused.onSentryWebhook(webhook('issueCreated'), refused.ctx), (error: unknown) => error instanceof PluginDeliveryError && error.permanent && !error.message.includes('SECRET') && /FORBIDDEN.*Issue & Event: Read/.test(error.message) && !/Organization: Read|Read & Write/.test(error.message));
   const limited = await kit(BASE_SETTINGS, { rest: call => (call.method === 'GET' ? { status: 429, headers: { 'retry-after': '30' }, body: '' } : undefined) });
   await assert.rejects(limited.onSentryWebhook(webhook('issueCreated'), limited.ctx), (error: unknown) => error instanceof PluginDeliveryError && !error.permanent && error.retryAfterMs === 30_000);
 }); });
@@ -376,6 +376,26 @@ test('Repository projects choices come from Sentry\'s projects', async () => {
   const k = await kit();
   const { options } = await k.projectOptions({ kind: 'setting_options', setting: 'repositoryProjects' }, k.ctx) as PluginSettingOptions;
   assert.deepEqual(options, [{ value: 'api', label: 'API (api)' }, { value: 'billing', label: 'Billing (billing)' }, { value: 'web', label: 'Web app (web)' }]);
+});
+
+test('a project-list 403 offers manual mapping without preventing issue intake or sync-back', async () => {
+  const k = await kit(BASE_SETTINGS, { rest: c => c.path.includes('/projects/') ? { status: 403, json: { detail: 'SECRET DETAIL' } } : undefined });
+  await assert.rejects(k.projectOptions({ kind: 'setting_options', setting: 'repositoryProjects' }, k.ctx), (error: unknown) =>
+    error instanceof PluginDeliveryError && error.permanent && /FORBIDDEN.*slug or numeric ID manually.*Organization: Read/.test(error.message)
+      && !/SECRET|Issue & Event/.test(error.message));
+  await k.onSentryWebhook(webhook('issueCreated'), k.ctx);
+  assert.deepEqual(k.created().map(([repo, issue]) => [repo, issue.labels]), [['acme/api', []]]);
+  assert.equal((await k.syncBack(pull('merged'), k.ctx) as { commented: boolean }).commented, true);
+  assert.equal(k.sentry().filter(c => c.path.includes('/projects/')).length, 1, 'only the settings form lists projects');
+});
+
+test('project-list authentication and retry guidance stays distinct from a missing discovery scope', async () => {
+  for (const status of [401, 429]) {
+    const k = await kit(BASE_SETTINGS, { rest: () => ({ status, headers: { 'retry-after': '5' }, body: '' }) });
+    await assert.rejects(k.projectOptions({ kind: 'setting_options', setting: 'repositoryProjects' }, k.ctx), (error: unknown) =>
+      error instanceof PluginDeliveryError && !error.message.includes('Organization: Read')
+      && (status === 401 ? error.permanent && /UNAUTHORIZED.*token/.test(error.message) : !error.permanent && error.retryAfterMs === 5000));
+  }
 });
 
 test('stack-trace trimming: in-app frames first, frame limit, line and total length caps, no variables or context', () => {

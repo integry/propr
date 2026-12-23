@@ -71,6 +71,22 @@ describe('settings with optionsFrom', () => {
     expect(within(field('repositoryTeams')).getByRole('alert')).toBeInTheDocument();
   });
 
+  it('can save a manual Sentry project mapping after optional discovery is forbidden', async () => {
+    const view = exampleAt('connected');
+    const sentry = { ...view, id: 'sentry', manifest: { ...view.manifest!, settings: { type: 'object' as const, required: [], properties: {
+      repositoryProjects: { type: 'object' as const, format: 'repository-map' as const, additionalProperties: { type: 'string' as const },
+        label: 'Repository projects', optionsFrom: 'projectOptions' },
+    } } }, installation: { ...view.installation!, settings: {} } };
+    getPluginSettingOptions.mockRejectedValue(new Error('FORBIDDEN: Only automatic project discovery needs Organization: Read.'));
+    const { onSave } = renderForm(sentry);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Organization: Read');
+    fireEvent.click(screen.getByRole('button', { name: 'Add repository to Repository projects' }));
+    fireEvent.change(screen.getByLabelText('Repository projects: repository 1'), { target: { value: 'acme/api' } });
+    fireEvent.change(screen.getByLabelText('Repository projects: value for repository 1'), { target: { value: 'node' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    expect(onSave).toHaveBeenCalledWith({ repositoryProjects: { 'acme/api': 'node' } });
+  });
+
   it('asks nothing for settings without optionsFrom', () => {
     render(<PluginSettingsForm view={exampleAt('connected')} busy={false} apiError="" repositories={[]} onSave={vi.fn()} />);
     expect(getPluginSettingOptions).not.toHaveBeenCalled();
