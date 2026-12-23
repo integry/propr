@@ -406,6 +406,84 @@ test('real dispatcher keeps journal cursors and pending deliveries when a manage
   assert.ok(s.sent.every(send => JSON.parse(send.body).pullRequest.number === 14));
 });
 
+for (const scenario of ['accepted endpoint deselected', 'accepted endpoint removed', 'accepted endpoint retained', 'nothing accepted', 'refused remaining endpoint'] as const) {
+  test(`Activity settles a retry with accurate receipt history (${scenario})`, async t => {
+    const s = await setup(t);
+    await s.store.install('1', ID);
+    const primary = 'hooks.public.example', secondary = 'hooks.second.example';
+    const create = (host: string) => changeOutboundWebhookEndpoint(s.store, '1', {
+      type: 'create', input: { url: `https://${host}/events`, events: ['pull_request.opened'], repositories: [], signingSecret: SECRET },
+    });
+    const first = (await create(primary)).outboundWebhookEndpoints!.endpoints[0].id;
+    const second = (await create(secondary)).outboundWebhookEndpoints!.endpoints.find(row => row.url.includes(secondary))!.id;
+    await s.store.setEnabled('1', ID, true);
+    const clock = { now: 1_800_000_000_000 };
+    const dispatcher = new PluginDispatcher({ ...s.options, now: () => clock.now, notify: async () => undefined });
+    t.after(() => dispatcher.stop());
+    const append = (type: 'opened' | 'closed', n: number) => appendRepositoryEvent(s.database, {
+      repository: 'acme/api', domain: 'pull_request', type, entityId: n, prNumber: n, payload: {},
+    }, { publish: false });
+    const selectClosed = (endpointId: string, host: string) => changeOutboundWebhookEndpoint(s.store, '1', {
+      type: 'edit', endpointId, input: { url: `https://${host}/events`, events: ['pull_request.closed'], repositories: [] },
+    });
+    const remove = (endpointId: string) => changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId });
+    const progress = (deliveryId: string) => s.database('plugin_state').where({ plugin_id: ID, state_key: `progress:${deliveryId}` }).first('value');
+    const rateLimit = { status: 429, headers: { 'retry-after': '5' } };
+    s.hostAnswers[secondary] = rateLimit;
+    if (scenario === 'nothing accepted') s.hostAnswers[primary] = rateLimit;
+    await append('opened', 1);
+    assert.equal(await drain(dispatcher), 1);
+    const [retrying] = (await listPluginActivity(s.database, ID)).deliveries;
+    assert.equal(retrying.status, 'retrying');
+    assert.deepEqual(s.sent.map(request => request.host).sort(), [primary, secondary].sort());
+    assert.deepEqual(JSON.parse((await progress(retrying.deliveryId))!.value).sent, scenario === 'nothing accepted' ? [] : [first]);
+
+    if (scenario === 'accepted endpoint removed') {
+      await remove(first);
+      await selectClosed(second, secondary);
+    } else {
+      if (scenario !== 'accepted endpoint retained') await selectClosed(first, primary);
+      if (scenario !== 'refused remaining endpoint') await remove(second);
+      else s.hostAnswers[secondary] = { status: 410 };
+    }
+    const before = s.sent.length;
+    clock.now += 6_000;
+    assert.equal(await drain(dispatcher), 1);
+    const activity = await listPluginActivity(s.database, ID);
+    const [settled] = activity.deliveries;
+    assert.equal(settled.deliveryId, retrying.deliveryId);
+    assert.equal(settled.attempt, 2);
+    assert.equal(settled.nextAttemptAt, null);
+    if (scenario === 'refused remaining endpoint') {
+      assert.equal(settled.status, 'failed');
+      assert.deepEqual(s.sent.slice(before).map(request => request.host), [secondary]);
+      assert.deepEqual(JSON.parse((await progress(retrying.deliveryId))!.value).sent, [first], 'the deselected accepted endpoint receipt survives a remaining permanent refusal');
+      await remove(second);
+      await retryPluginDelivery(s.database, ID, String(settled.id), '1', clock.now);
+      assert.equal(await drain(dispatcher), 1);
+      const [manual] = (await listPluginActivity(s.database, ID)).deliveries;
+      assert.equal(manual.status, 'succeeded');
+      assert.match(manual.logs[0].message, /already delivered on an earlier attempt/);
+      assert.equal(s.sent.length, before + 1);
+    } else {
+      assert.equal(settled.status, scenario === 'nothing accepted' ? 'skipped' : 'succeeded');
+      assert.match(settled.logs[0].message, scenario === 'nothing accepted' ? /No webhook endpoint matched/ : /already delivered on an earlier attempt/);
+      assert.equal(activity.health.consecutiveFailures, scenario === 'nothing accepted' ? 1 : 0);
+      assert.equal(s.sent.length, before, 'retry makes no additional request');
+    }
+    assert.equal(await progress(retrying.deliveryId), undefined, 'settled delivery clears its receipts');
+    assert.equal(await drain(dispatcher), 0);
+    s.hostAnswers[primary] = { status: 204 };
+    s.hostAnswers[secondary] = { status: 204 };
+    await append(scenario === 'accepted endpoint retained' ? 'opened' : 'closed', 2);
+    assert.equal(await drain(dispatcher), 1);
+    const next = s.sent.slice(scenario === 'refused remaining endpoint' ? before + 1 : before);
+    assert.deepEqual(next.map(request => request.host), [scenario === 'accepted endpoint removed' ? secondary : primary]);
+    assert.equal(JSON.parse(next[0].body).pullRequest.number, 2, 'the cursor advanced to the next selected event');
+    assert.equal((await listPluginActivity(s.database, ID)).health.consecutiveFailures, 0);
+  });
+}
+
 /** Pause one functional delivery before the final authorization but after taking the handler's settings snapshot. */
 function pauseEndpointLookup(s: Awaited<ReturnType<typeof setup>>, targetHost: string) {
   const started = Promise.withResolvers<void>();
