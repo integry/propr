@@ -617,22 +617,33 @@ export interface DotWakeEmailSettings {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
+  /** Enabled monitored repositories. */
+  repositories: string[];
+  /** Explicit pins per repository, including inactive connections. Missing or empty means use all eligible connections. */
+  repoRouting: {
+    [key: string]: {
+      connectionId: string;
+      generation: string;
+    }[];
+  };
   /** Currently eligible Dot worker connections; names and email addresses do not authorize a worker. */
-  workers: {
+  workers: Array<{
     enabled: boolean;
     /** A single Dot email address, or an empty string when disabled. */
     recipient: string;
     connectionId: string;
     generation: string;
     label: string;
-  }[];
+    /** Most recent successful work check on this registration, not a live availability signal. */
+    lastCheckedAt: string | null;
+  }>;
   /** The server has relay settings; this is not a delivery check. */
   relayConfigured: boolean;
   /** The configured sender address, without credentials. */
   sender: string | null;
 }
 
-/** Change the optional Dot email wake-up preferences. */
+/** Set a repository route, name a worker, or change optional email wake-up preferences. */
 export type DotWakeEmailUpdate = {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
@@ -644,6 +655,16 @@ export type DotWakeEmailUpdate = {
   connectionId: string;
   generation: string;
   label: string;
+} | {
+  repository: string;
+  connections: {
+    connectionId: string;
+    generation: string;
+  }[];
+  expectedConnections?: {
+    connectionId: string;
+    generation: string;
+  }[];
 };
 
 /** A refused queue action. */
