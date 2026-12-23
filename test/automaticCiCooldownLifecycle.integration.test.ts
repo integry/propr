@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, mock, test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Queue, QueueEvents, Worker } from 'bullmq';
 import { GitHubRateLimitError, MAX_AUTOMATIC_CI_COOLDOWN_MS, AUTOMATIC_CI_WAKE_SLACK_MS, closeConnection } from '@propr/core';
 import { Redis } from 'ioredis';
@@ -30,10 +31,9 @@ await mock.module('@propr/core', { namedExports: { ...core, db: handoffDb } });
 const { gatePredecessorHandoff } = await import('../src/jobs/prCommentHandoffIntegration.js');
 const { recordCancelledClaims, handoffRepositoryKey } = await import('../src/jobs/followupHandoffStore.js');
 after(async () => { await handoffDb.destroy(); await closeConnection(); });
-// Setup before the worker starts takes milliseconds; these wakes only need to
-// stay in the future until then, with the fallback after the primary.
-const PRIMARY_DELAY_MS = 500;
-const FALLBACK_DELAY_MS = 700;
+// Leave time to publish and collect before the primary is due.
+const PRIMARY_DELAY_MS = 800;
+const FALLBACK_DELAY_MS = PRIMARY_DELAY_MS + 200;
 type EarlyExit = 'global' | 'source' | 'source-edit' | 'source-edit-no-newer' | 'recovered' | 'source-then-stop' | 'closed-before-fallback' | 'missing-source';
 
 function makeComment(repoOwner: string, id: number, newer = false) {
@@ -52,7 +52,7 @@ function makeComment(repoOwner: string, id: number, newer = false) {
     return { report, comment };
 }
 
-type SourceFixtureOptions = { originalOnlySibling?: boolean; fullCollector?: boolean; newerSibling?: boolean; tombstonedSibling?: boolean; emptyCollector?: boolean; missingCollector?: boolean; failedRegistration?: boolean };
+type SourceFixtureOptions = { originalOnlySibling?: boolean; fullCollector?: boolean; newerSibling?: boolean; tombstonedSibling?: boolean; emptyCollector?: boolean; missingCollector?: boolean; failedRegistration?: boolean; fallbackAckDelayMs?: number };
 async function startFixture(t: TestContext, port: number, multiSource = false, options: SourceFixtureOptions = {}) {
     const name = `test-auto-ci-lifecycle-${randomUUID()}`;
     const connection = { host: '127.0.0.1', port, maxRetriesPerRequest: null };
@@ -100,12 +100,15 @@ async function startFixture(t: TestContext, port: number, multiSource = false, o
         ...ids, generation: scope.generation,
         route: { branchName: scope.branchName, llm: scope.llm, reasoningLevel: scope.reasoningLevel },
     };
+    // Enqueue the fallback first, but anchor both deadlines to the same instant.
+    const timestamp = Date.now();
     const fallback = await queue.add('processPullRequestComment', {
         ...ref, comments: [], automaticCiCooldown: { ...marker, role: 'fallback' },
-    }, { jobId: ids.fallbackJobId, delay: FALLBACK_DELAY_MS });
+    }, { jobId: ids.fallbackJobId, timestamp, delay: FALLBACK_DELAY_MS });
+    if (options.fallbackAckDelayMs) await delay(options.fallbackAckDelayMs);
     const primary = await queue.add('processPullRequestComment', {
         ...ref, comments: [first.comment, ...(multiSource ? [rawSibling] : [])], automaticCiCooldown: { ...marker, role: 'primary' },
-    }, { jobId: ids.primaryJobId, delay: PRIMARY_DELAY_MS });
+    }, { jobId: ids.primaryJobId, timestamp, delay: PRIMARY_DELAY_MS });
     const wake = await readAutomaticCiCooldownSchedule(queue, scope, ids);
     assert.ok(wake);
     const proof = options.failedRegistration ? { ...wake.proof, fallbackScore: String(Number(wake.proof.fallbackScore) + 1) } : wake.proof;
@@ -283,6 +286,8 @@ function testLifecycle(name: string, stopPrimary: boolean, expected: number[][],
 }
 
 testLifecycle('verified arrivals join one original retry without altering its job payload or running fallback', false, [[100, 101, 102]]);
+testLifecycle('a fallback enqueue acknowledgement slower than the wake gap preserves primary-first execution',
+    false, [[100, 101, 102]], undefined, { fallbackAckDelayMs: 275 });
 testLifecycle('operator Stop on the delayed primary retires accepted CI arrivals without invoking fallback', true, []);
 
 testLifecycle('a pre-seal PR withdrawal retires every accepted report within one wake', false, [], 'global');
