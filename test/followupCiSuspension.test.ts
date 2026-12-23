@@ -2467,7 +2467,13 @@ describe('follow-up CI suspension lifecycle wiring', () => {
         assert.equal(reviewJob.includes('FollowupCiSuspension'), false, 'review processing must never cancel checks');
         const labelGate = job.indexOf("reason: 'missing_required_label'");
         const authorizedFindings = job.indexOf("reason: 'no_authorized_review_findings'");
-        const begin = job.indexOf('await suspendObsoleteValidationForImplementation(');
+        // The job suspends through a helper that skips exact-head automatic CI
+        // cohorts; what must follow authorization is the helper's call site.
+        const helper = job.match(/async function suspendUnpinnedObsoleteValidation\([\s\S]*?\n\}\n/);
+        assert.ok(helper, 'the suspension helper is still defined');
+        assert.match(helper[0], /await suspendObsoleteValidationForImplementation\(/, 'the helper still suspends obsolete validation');
+        assert.equal(job.split('await suspendObsoleteValidationForImplementation(').length, 2, 'the helper is the only suspension path');
+        const begin = job.indexOf('await suspendUnpinnedObsoleteValidation(');
         assert.ok(labelGate > 0, 'the label authorization gate is still in place');
         assert.ok(authorizedFindings > 0, 'the /fix authorization gate is still in place');
         assert.ok(begin > authorizedFindings, 'suspension must follow instruction filtering and authorization');
