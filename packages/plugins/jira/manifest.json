@@ -3,7 +3,7 @@
   "id": "jira",
   "name": "Jira Cloud",
   "description": "Hands Jira Cloud tickets to ProPR and keeps them in sync. Adding the trigger label (propr by default) to a ticket of a mapped project creates one GitHub issue with the ProPR trigger label, so ProPR starts a task. ProPR then comments on the ticket as the task starts, its pull request opens, the review reaches its goal, the pull request merges or closes, or the task fails, and can move the ticket to a workflow status. No code or logs are posted. Jira Data Center is not supported.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "category": "issue-tracking",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/jira",
   "icon": "icon.svg",
@@ -19,7 +19,7 @@
       "name": "api-token",
       "label": "Account email and API token",
       "required": true,
-      "help": "The Atlassian account email, a colon and an API token of that account (from id.atlassian.com, Security, API tokens), such as name@example.com:ATATT3x…. The account needs Browse projects, Add comments and Transition issues in the mapped projects. ProPR sends it only to the Jira site URL below, as HTTP Basic credentials, as Atlassian documents for API tokens; the handlers never see it.",
+      "help": "The Atlassian account email, a colon and an API token of that account (from id.atlassian.com, Security, API tokens), such as name@example.com:ATATT3x…. The account needs Browse projects, Add comments and Transition issues in the mapped projects. Choose the matching API token type under Settings: classic uses the site; scoped uses Atlassian’s Jira gateway for that site. The plugin never sees the credentials.",
       "helpUrl": "https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/",
       "authorization": "basic"
     },
@@ -41,7 +41,14 @@
         "hosts": ["*.atlassian.net"],
         "maxLength": 200,
         "label": "Jira site URL",
-        "help": "Your Jira Cloud site, such as https://acme.atlassian.net. Only *.atlassian.net sites are accepted (Jira Data Center is not supported). The plugin calls Jira's REST API on this host only."
+        "help": "Your Jira Cloud site, such as https://acme.atlassian.net. Only *.atlassian.net sites are accepted (Jira Data Center is not supported). This is always the site users visit, not the Atlassian API gateway."
+      },
+      "tokenMode": {
+        "type": "string",
+        "enum": ["classic", "scoped"],
+        "default": "classic",
+        "label": "API token type",
+        "help": "Choose scoped for a token created with scopes. ProPR looks up this site’s cloud ID without credentials, then uses api.atlassian.com only for its Jira API calls. Classic (the default if not set) sends the token directly to the configured site. There is no automatic fallback."
       },
       "repositoryProjects": {
         "type": "object",
@@ -109,7 +116,7 @@
     },
     "required": ["siteUrl"]
   },
-  "outboundHosts": [],
+  "outboundHosts": ["api.atlassian.com"],
   "outboundHostsFromSettings": [
     "siteUrl"
   ],

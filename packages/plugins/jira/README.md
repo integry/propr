@@ -19,7 +19,7 @@ User documentation: [`docs/docs/plugins/jira.md`](../../../docs/docs/plugins/jir
 | `adf.ts` | Jira's rich text (Atlassian Document Format) to inert Markdown, and ProPR's comments as ADF. |
 | `sync.ts` | Sync-back comments and transitions (planned by `../_shared/trackerSync.ts`). |
 | `settings.ts` | Setting keys, the project → repository mapping and the choice loaders. |
-| `api.ts` | Jira REST API v3 calls through `ctx.http('api-token')`, on the configured site only. |
+| `api.ts` | Jira REST API v3 calls through `ctx.http('api-token')`, for the configured site. |
 | `skills/jira-ticket/` | The skill telling the agent where the ticket is and how to treat its text. |
 | `fixtures/` | Signed webhook bodies (`webhooks.json`) and REST answers (`rest.json`) for the tests. |
 
@@ -35,7 +35,7 @@ through ProPR's real store, receiver and runner).
    are posted in its name) and create an API token.
 2. **Install.** In ProPR, **Plugins → Jira Cloud → Install**.
 3. **Site.** **Settings → Jira site URL**: `https://<your-site>.atlassian.net`.
-   Save. Any other host is refused.
+   Choose **API token type → scoped** for a token created with scopes; keep **classic** for an existing unscoped token. Save.
 4. **Connections → Account email and API token**: enter the account's email, a
    colon and the token, such as `ada@example.com:ATATT3x…`.
 5. **Webhook.** Copy the **issues** webhook URL from the plugin's page. In
@@ -62,12 +62,16 @@ through ProPR's real store, receiver and runner).
 | ProPR | `issues.create` | The GitHub issue for a ticket. |
 | ProPR | `issues.read`, `pull_requests.read` | The links in comments, and finding the ticket of a pull request from its branch. |
 
-A classic (unscoped) API token carries the account's own permissions. A scoped
-API token works too if it has `read:jira-work` and `write:jira-work`; scoped
-tokens are called through `api.atlassian.com` with the site's cloud id, which
-this plugin does not do, so use a classic token.
+A classic (unscoped) API token carries the account's own permissions. For a [scoped token](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/),
+select Jira’s recommended scope groups: `read:jira-work` for issue, project and
+status reads; add `write:jira-work` for comments and transitions. Project
+permissions still apply. In scoped mode the broker reads the configured
+[site’s cloud ID](https://support.atlassian.com/jira/kb/retrieve-my-atlassian-sites-cloud-id/)
+from `/_edge/tenant_info` without credentials, validates it and uses only
+`https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3/` for the supported
+Jira operations. A failed discovery or authorization never falls back to classic.
 
-ProPR sends the stored `<email>:<token>` only to the configured site, as
+ProPR sends the stored `<email>:<token>` only to the chosen route, as
 `Authorization: Basic <base64>` (the connection declares
 `"authorization": "basic"`), as Atlassian documents for API tokens. The
 handlers never see it; it is redacted from responses, logs and errors, the
