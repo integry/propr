@@ -149,10 +149,11 @@ test('broad and review-only Dots share compatible reviews, while review-only dem
     if (r) assert.ok(await queue.complete(repo, holder, r.id, r.lease, { status: 'succeeded', summary: 'ok' }));
     return r;
   };
-  for (let i=0; i<6; i++) await f.queue.enqueue({ id: `review${i}`, repository: repo, kind: 'analyze', model: 'test', prompt: 'fixture', baseSha: 'a'.repeat(40), prNumber: 1, reviewResultTimeoutMs: 120_000 });
+  for (let i=0; i<6; i++) await f.queue.enqueue({ id: `review${i}`, repository: repo, kind: 'analyze', model: 'test', prompt: 'fixture', baseSha: 'a'.repeat(40), prNumber: 1, responseFormat: 'text', reviewResultTimeoutMs: 120_000 });
   let cClaims = 0;
   for (let i=0; i<6; i++) { await claim(a); if (await claim(c, true)) cClaims++; now += 60_001; }
   assert.ok(cClaims >= 2);
+  assert.equal(Number((await f.database('dot_agent_work').whereIn('state', ['pending', 'awaiting']).count('* as n').first())?.n), 0);
   await claim(c, true); // record fresh review-only demand after the previous turn
   await f.queue.enqueue({ id: 'execute-only', repository: repo, kind: 'execute', model: 'test', prompt: 'fixture', expiresAt: now + 240_000 });
   // The newly enqueued work gets the ordinary 30s turn, never a new offer based on the incompatible demand.
