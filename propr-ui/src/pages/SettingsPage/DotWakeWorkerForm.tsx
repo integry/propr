@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { RelativeTime } from '../../components/ui/RelativeTime';
+import { parseDate } from '../../utils/dateFormat';
 import { putDotWakeEmail, type DotWakeWorker } from '../../api/dotWakeEmailApi';
 
 export function DotWakeWorkerForm({ worker, canEnable, onSaved }: {
@@ -26,12 +28,13 @@ export function DotWakeWorkerForm({ worker, canEnable, onSaved }: {
       if (!controller.signal.aborted) setError('Couldn’t save. Check the address, SMTP settings and wake mode. Reopen this panel if the connection changed.');
     } finally { if (!controller.signal.aborted) setBusy(false); }
   }
+  const lastCheckedAt = parseDate(worker.lastCheckedAt);
   return <form onSubmit={save} aria-label={`Wake settings for connection ${worker.connectionId}`} className="rounded border border-slate-200 p-3">
     <fieldset disabled={busy} className="min-w-0 space-y-2">
       <legend className="max-w-full break-words font-semibold">{worker.label || 'Unnamed Dot'}</legend>
       <p className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600"><span>Connection code: <code>{worker.connectionId.slice(0, 8)}</code></span>
-        <span>{worker.lastCheckedAt && Number.isFinite(Date.parse(worker.lastCheckedAt))
-          ? <>Last checked for work: <time dateTime={worker.lastCheckedAt}>{new Date(worker.lastCheckedAt).toLocaleString()}</time></>
+        <span>{lastCheckedAt
+          ? <>Last checked for work: <RelativeTime value={lastCheckedAt} /></>
           : 'Last work check unknown'}</span></p>
       <details className="text-xs"><summary className="cursor-pointer">Full connection ID</summary><code className="break-all">{worker.connectionId}</code></details>
       <label className="block">Display name <input className="block w-full min-w-0 rounded border px-2 py-1" value={draft.label}

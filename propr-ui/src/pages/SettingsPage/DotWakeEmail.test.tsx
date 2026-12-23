@@ -6,6 +6,7 @@ import { AuthProvider } from '../../contexts/AuthContext';
 import { DemoModeContext } from '../../contexts/DemoModeContext';
 import { getDotWakeEmail, putDotWakeEmail } from '../../api/dotWakeEmailApi';
 import { DotWakeEmail } from './DotWakeEmail';
+import { formatDateTime, formatRelativeTime, toDateTimeAttribute } from '../../utils/dateFormat';
 
 vi.mock('../../api/dotWakeEmailApi', () => ({ getDotWakeEmail: vi.fn(), putDotWakeEmail: vi.fn() }));
 
@@ -92,12 +93,24 @@ describe('DotWakeEmail', () => {
     expect(card.getByText('01234567')).toBeVisible();
     expect(card.getByText('Unnamed Dot')).toBeVisible();
     expect(card.getByText('Last checked for work:')).toBeVisible();
+    const time = card.getByText(formatRelativeTime(worker.lastCheckedAt));
+    expect(time).toHaveAttribute('dateTime', toDateTimeAttribute(worker.lastCheckedAt));
+    expect(time).toHaveAttribute('title', formatDateTime(worker.lastCheckedAt));
     expect(screen.getByText('get_dot_worker_instructions')).toBeVisible();
     expect(screen.queryByRole('form', { name: 'Email wake-up preferences' })).toBeNull();
     fireEvent.change(card.getByLabelText('Display name'), { target: { value: 'Design Dot' } });
     fireEvent.click(card.getByText('Save connection'));
     expect(await card.findByRole('status')).toHaveTextContent('Connection saved.');
     expect(putDotWakeEmail).toHaveBeenCalledWith({ connectionId: worker.connectionId, generation: 'gen-a', label: 'Design Dot', enabled: false, recipient: '' }, expect.any(AbortSignal));
+  });
+
+  it('shows missing or invalid work checks as unknown, never as an online indicator or bogus date', async () => {
+    const worker = { connectionId: '01234567-full-id', generation: 'gen-a', label: 'Never polled', enabled: false, recipient: '', lastCheckedAt: null };
+    vi.mocked(getDotWakeEmail).mockResolvedValue({ ...settings, workers: [worker,
+      { ...worker, connectionId: 'abcdef00-full-id', label: 'Invalid timestamp', lastCheckedAt: 'not-a-date' }] });
+    render(view()); open('Connected Dots');
+    expect(await screen.findAllByText('Last work check unknown')).toHaveLength(2);
+    expect(screen.queryByText('Invalid Date')).toBeNull();
   });
 
   it('preserves disconnected pins until explicitly removed, even with no active Dots', async () => {
