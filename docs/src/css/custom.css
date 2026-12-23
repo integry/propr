@@ -134,6 +134,10 @@
   overflow-wrap: anywhere;
 }
 
+[data-theme='dark'] .propr-flow--compact .propr-flow__title {
+  color: var(--ifm-color-primary);
+}
+
 @media (max-width: 720px) {
   .propr-flow__row {
     flex-direction: column;
