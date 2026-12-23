@@ -364,6 +364,62 @@ test('upgrading an untouched twelve-event install restores the empty detail view
   assert.equal((await detail()).endpoints.length, limit);
 });
 
+const historicalFifteenEvents = [
+  'pull_request.opened', 'pull_request.review_scored', 'pull_request.ultrafix_ended', 'pull_request.merged', 'pull_request.closed',
+  'task.queued', 'task.started', 'task.completed', 'task.failed', 'task.cancelled', 'epic_queue.blocked', 'epic_queue.completed',
+  'runner.disconnected', 'runner.at_limit', 'runner.provision_failed',
+];
+async function historical1_1Install(s: Awaited<ReturnType<typeof setup>>, version = '1.1.0') {
+  const historical = structuredClone(manifest);
+  historical.version = version;
+  for (const slot of [1, 2, 3]) {
+    const prop = historical.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array');
+    prop.default = [...historicalFifteenEvents];
+  }
+  const store = new PluginStore(s.database, ENVIRONMENT, async () => [historical]);
+  store.hostLookup = s.store.hostLookup;
+  await store.install('1', ID);
+  await s.database('plugin_installations').where({ plugin_id: ID }).update({ settings: JSON.stringify(defaultPluginSettings(historical.settings)) });
+  const future = structuredClone(historical);
+  for (const slot of [1, 2, 3]) {
+    const prop = future.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array' && Array.isArray(prop.default));
+    prop.default.push('runner.connected');
+  }
+  return { store, future: new PluginStore(s.database, ENVIRONMENT, async () => [future]) };
+}
+
+test('already installed 1.1.0 defaults are normalized before future manifest expansion; unknown versions are not guessed', async t => {
+  const s = await setup(t);
+  const { store, future } = await historical1_1Install(s);
+  assert.deepEqual((await store.get('1', ID)).outboundWebhookEndpoints!.endpoints, []);
+  assert.equal((await future.get('1', ID)).outboundWebhookEndpoints!.endpoints.length, 3);
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual((await future.get('1', ID)).outboundWebhookEndpoints!.endpoints, []);
+  await store.uninstall('1', ID, ID);
+  const unknown = await historical1_1Install(s, '1.2.0');
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal((await unknown.future.get('1', ID)).outboundWebhookEndpoints!.endpoints.length, 3);
+});
+
+test('explicit pre-fix removal clears earlier intent, but later selector or credential edits are preserved', async t => {
+  const s = await setup(t);
+  const { store, future } = await historical1_1Install(s);
+  const eventDefaults = { target1Events: historicalFifteenEvents, target2Events: historicalFifteenEvents, target3Events: historicalFifteenEvents };
+  await store.updateSettings('1', ID, { ...eventDefaults, target1Url: 'https://hooks.public.example/one', target2Url: 'https://hooks.public.example/two', target3Url: 'https://hooks.public.example/three' });
+  for (const slot of [1, 2, 3]) await changeOutboundWebhookEndpoint(store, '1', { type: 'remove', endpointId: `target-${slot}` });
+  // Reproduce the historical removal writer: it persisted the fifteen defaults
+  // rather than deleting the selector. The real removal audit remains intact.
+  await s.database('plugin_installations').where({ plugin_id: ID }).update({ settings: JSON.stringify(eventDefaults) });
+  await store.setConnection('1', ID, 'target-2-secret', SECRET);
+  await store.setConnection('1', ID, 'target-2-secret', null);
+  await store.updateSettings('1', ID, { ...eventDefaults, target3Events: [] });
+  await store.updateSettings('1', ID, eventDefaults);
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual((await future.get('1', ID)).outboundWebhookEndpoints!.endpoints.map(endpoint => endpoint.id), ['target-2', 'target-3']);
+});
+
 test('old-shaped selections explicitly restored by an admin and partial slots survive; unrelated old defaults disappear', async t => {
   const s = await setup(t);
   const { oldStore, events } = await installPreRunnerWebhooks(s);
