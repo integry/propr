@@ -58,7 +58,7 @@ own or a public request bin.
 - [ ] The body has `"version": 1`, the repository and pull request links, and
       no code, logs, prompt text or secrets.
 - [ ] Deselect `pull_request.opened` for the endpoint and open another pull request.
-      Nothing arrives.
+      Nothing arrives. **Activity** shows *Skipped* for the event, not *Succeeded*.
 - [ ] Set **Repositories** to another repository. Events of this
       repository no longer arrive.
 - [ ] Make the inspector answer `429` with `Retry-After: 120`. The delivery in
