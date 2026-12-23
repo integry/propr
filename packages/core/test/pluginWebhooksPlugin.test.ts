@@ -1,7 +1,7 @@
 import test, { mock, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { PluginSdkError, type PluginEventInput, type PluginHandlerInput, type PluginHandlerModule, type PluginContext } from '@propr/shared';
+import { defaultPluginSettings, PluginSdkError, type PluginEventInput, type PluginHandlerInput, type PluginHandlerModule, type PluginContext } from '@propr/shared';
 
 /**
  * The official `webhooks` plugin end to end against SQLite: installed through
@@ -18,6 +18,7 @@ const { changeOutboundWebhookEndpoint } = await import('../src/plugins/outboundW
 const { PluginError, PluginStore } = await import('../src/plugins/pluginStore.js');
 const { PluginDispatcher } = await import('../src/plugins/pluginDispatcher.js');
 const { runPluginHandler } = await import('../src/plugins/pluginHandlerRunner.js');
+const { handlerSettings } = await import('../src/plugins/pluginContext.js');
 const { listPluginActivity, retryPluginDelivery } = await import('../src/plugins/pluginDeliveries.js');
 const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
 const { down: rollbackDestinations } = await import('../src/db/migrations/20261219170000_create_plugin_webhook_destinations.js');
@@ -301,9 +302,50 @@ async function installPreRunnerWebhooks(s: Awaited<ReturnType<typeof setup>>) {
   const oldStore = new PluginStore(s.database, ENVIRONMENT, async () => [old]);
   oldStore.hostLookup = s.store.hostLookup;
   await oldStore.install('1', ID);
+  // Reproduce the historical writer which persisted these defaults at install.
+  await s.database('plugin_installations').where({ plugin_id: ID }).update({ settings: JSON.stringify(defaultPluginSettings(old.settings)) });
   return { oldStore, events };
 }
 const { up: normalizeUnusedSlots } = await import('../src/db/migrations/20261223000000_normalize_unused_webhook_slots.js');
+
+test('new installs and removed numbered endpoints inherit changing defaults without phantom rows', async t => {
+  const s = await setup(t);
+  await s.store.install('1', ID);
+  const detail = async () => s.store.get('1', ID);
+  assert.deepEqual((await detail()).outboundWebhookEndpoints!.endpoints, []);
+  assert.deepEqual((await detail()).installation!.settings, {});
+
+  // Simulate a later manifest expanding the defaults, without publishing an
+  // invalid catalog event: runner.connected already exists, but is opt-in.
+  const future = structuredClone(manifest);
+  for (const slot of [1, 2, 3]) {
+    const prop = future.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array' && Array.isArray(prop.default));
+    assert.ok(!prop.default.includes('runner.connected'));
+    prop.default.push('runner.connected');
+  }
+  const updated = new PluginStore(s.database, ENVIRONMENT, async () => [future]);
+  const untouched = await updated.get('1', ID);
+  assert.deepEqual(untouched.outboundWebhookEndpoints!.endpoints, [], 'an untouched fresh install stays empty after defaults change');
+  assert.deepEqual(handlerSettings(future, untouched.installation!), defaultPluginSettings(future.settings), 'missing selectors inherit all runtime defaults');
+
+  // Set a genuine legacy URL plus event and repository drafts in another slot.
+  // Editing or removing the first slot must never alter the unrelated draft.
+  await s.store.updateSettings('1', ID, { target1Url: 'https://hooks.public.example/legacy', target2Events: [], target2Repositories: ['acme/api'] });
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'edit', endpointId: 'target-1', input: {
+    url: 'https://hooks.public.example/legacy', events: ['task.failed'], repositories: [], signingSecret: SECRET,
+  } });
+  assert.deepEqual((await detail()).installation!.settings.target2Events, []);
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: 'target-1' });
+  assert.deepEqual((await detail()).installation!.settings, { target2Events: [], target2Repositories: ['acme/api'] });
+
+  const view = await updated.get('1', ID);
+  assert.deepEqual(view.outboundWebhookEndpoints!.endpoints.map(endpoint => endpoint.id), ['target-2']);
+  assert.deepEqual(view.outboundWebhookEndpoints!.endpoints[0].events, []);
+  assert.deepEqual(view.outboundWebhookEndpoints!.endpoints[0].repositories, ['acme/api']);
+  await changeOutboundWebhookEndpoint(updated, '1', { type: 'remove', endpointId: 'target-2' });
+  assert.deepEqual((await updated.get('1', ID)).outboundWebhookEndpoints!.endpoints, []);
+});
 
 test('upgrading an untouched twelve-event install restores the empty detail view and all admission capacity', async t => {
   const s = await setup(t);

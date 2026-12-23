@@ -1,7 +1,7 @@
 import { pluginSecretIdentity, unsealPluginCredential } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
-  OUTBOUND_WEBHOOK_PLUGIN_ID, PLUGIN_CONNECTION_VALUE_PATTERN, defaultPluginSettings, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
+  OUTBOUND_WEBHOOK_PLUGIN_ID, PLUGIN_CONNECTION_VALUE_PATTERN, pluginTokenProblem, missingRequiredPluginSettings, pluginIdSchema,
   requiredPluginConnections, validatePluginSettings,
   type PluginAuditAction, type PluginAuditEvent, type PluginConnectionCheckState, type PluginConnectionRefusal, type PluginConnectionState, type PluginDetail, type PluginManifest, type PluginView,
 } from '@propr/shared';
@@ -23,7 +23,7 @@ import { liveProviderMachineCount } from '../runners/providers/runnerProviderMac
 import { deletePluginDispatch, restartPluginDispatch } from './pluginDeliveries.js';
 import { slackSetupBlockers } from './slackSetupReadiness.js';
 import { chatWebhookView } from './chatWebhookDestinations.js';
-import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView } from './outboundWebhookEndpoints.js';
+import { assertLegacyEndpointAdmission, vetLegacyEndpointSettings, outboundWebhookEndpoints, outboundWebhookView, pluginInstallationDefaults } from './outboundWebhookEndpoints.js';
 import { PLUGIN_WEBHOOK_DESTINATION_TABLE } from './pluginWebhookDestinations.js';
 import { deletePluginWebhookKey } from './pluginWebhooks.js';
 import { pluginCommandConflicts } from './pluginCommands.js';
@@ -218,7 +218,7 @@ export class PluginStore {
       const acknowledgements = nextAcknowledgements(manifest, {}, acknowledged, actor, now);
       await trx('plugin_installations').insert({
         plugin_id: pluginId, manifest_version: manifest.version, enabled: false,
-        settings: JSON.stringify(defaultPluginSettings(manifest.settings)), repositories: null,
+        settings: JSON.stringify(pluginInstallationDefaults(manifest)), repositories: null,
         granted_permissions: JSON.stringify([...manifest.permissions]), acknowledgements: JSON.stringify(acknowledgements),
         installed_by: actor, installed_at: now, updated_by: actor, updated_at: now,
       });
