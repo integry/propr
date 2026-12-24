@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -260,12 +260,19 @@ test('tampering, supersession, damaged blobs and racing manifest writes never pr
 test('S3 adapter uses fixed bucket/host and conditional writes, distinguishes missing object from missing bucket', t => {
   const dir = temp(t), calls=[];
   const env = { MODEL_CATALOG_ACCOUNT_ID:'1'.repeat(32), AWS_ACCESS_KEY_ID:'fixture',AWS_SECRET_ACCESS_KEY:'fixture-secret' };
-  let fail = null;
+  let fail = null, listed = true;
   const store = r2Store(dir, env, (cmd,args,opts) => {
     calls.push({cmd,args});
     assert.equal(cmd,'aws'); assert.ok(args.includes('propr-model-catalog')); assert.ok(!args.includes('fixture-secret'));
     assert.equal(opts.env.AWS_EC2_METADATA_DISABLED,'true');
     assert.ok(args.includes('https://'+'1'.repeat(32)+'.r2.cloudflarestorage.com'));
+    if (args[1] === 'list-objects-v2') {
+      assert.equal(args[args.indexOf('--prefix')+1],ptr); assert.ok(args.includes('--no-paginate'));
+      assert.equal(args[args.indexOf('--max-keys')+1],'1'); assert.ok(!args.includes('--key'));
+      return JSON.stringify({Name:'propr-model-catalog',Prefix:ptr,MaxKeys:1,IsTruncated:false,
+        KeyCount:Number(listed),Contents:listed ? [{Key:ptr}] : []});
+    }
+    assert.equal(args[args.indexOf('--key')+1],ptr);
     if (fail) { const e = Error(); e.stderr = `An error occurred (${fail}) when calling the GetObject operation: test`; throw e; }
     if(args[1] === 'get-object') { writeFileSync(args.at(-1),'ok'); return '{"ETag":"\\"ab\\"","Metadata":{"source":"a"}}'; }
     return '{}';
@@ -278,7 +285,74 @@ test('S3 adapter uses fixed bucket/host and conditional writes, distinguishes mi
   assert.throws(() => store.put(ptr,Buffer.from('z'),{}),/Unconditional/);
   fail='NoSuchBucket'; assert.throws(() => store.get(ptr,2048),/failed/);
   fail='AccessDenied'; assert.throws(() => store.get(ptr,2048),/failed/);
-  fail='NoSuchKey'; assert.equal(store.get(ptr,2048),null);
+  fail='NoSuchKey'; assert.throws(() => store.get(ptr,2048),/failed.*NoSuchKey/);
+  listed=false; assert.equal(store.get(ptr,2048),null); assert.equal(calls.at(-1).args[1],'list-objects-v2');
+});
+
+const testCredentials = { MODEL_CATALOG_ACCOUNT_ID:'1'.repeat(32), AWS_ACCESS_KEY_ID:'fixture',AWS_SECRET_ACCESS_KEY:'fixture-secret' };
+
+test('only an authenticated, complete exact-prefix listing can establish absence', t => {
+  const page = {Name:'propr-model-catalog',Prefix:ptr,MaxKeys:1,IsTruncated:false,KeyCount:0};
+  const dir = temp(t);
+  for (const invalid of [null, [], {}, '', { ...page, Name:'another' }, { ...page, Prefix:'models/' },
+    { ...page, MaxKeys:0 }, { ...page, IsTruncated:true }, { ...page, IsTruncated:undefined },
+    { ...page, NextContinuationToken:'next' }, { ...page, NextToken:'next' }, { ...page, StartAfter:ptr },
+    { ...page, CommonPrefixes:[{Prefix:ptr}] }, { ...page, KeyCount:'0' }, { ...page, KeyCount:undefined },
+    { ...page, Contents:null }, { ...page, KeyCount:1 }, { ...page, Contents:[{Key:ptr}] },
+    { ...page, KeyCount:1, Contents:[{Key:ptr+'-copy'}] }, { ...page, KeyCount:1, Contents:[null] }]) {
+    const store=r2Store(dir,testCredentials,(_cmd,args) => {
+      assert.equal(args[1],'list-objects-v2'); return JSON.stringify(invalid);
+    });
+    assert.throws(() => store.get(ptr,2048),/invalid CLI response|unexpected listing/);
+  }
+  assert.equal(r2Store(dir,testCredentials,() => JSON.stringify(page)).get(ptr,2048),null);
+});
+
+test('listing failures produce only bounded action-specific diagnostics, never initialize', t => {
+  const dir = temp(t);
+  for (const [failure,label] of [
+    [{stderr:'An error occurred (AccessDenied) when calling the ListObjectsV2 operation: fixture-secret'},'AccessDenied'],
+    [{stderr:'aws: [ERROR]: An error occurred (NoSuchBucket) when calling the ListObjectsV2 operation: x'},'NoSuchBucket'],
+    [{stderr:'An error occurred (SignatureDoesNotMatch) when calling the ListObjectsV2 operation (reached max retries: 0): x'},'SignatureDoesNotMatch'],
+    [{status:254,stderr:'An error occurred (private-value) when calling the ListObjectsV2 operation: x'},'service-error'],
+    [{status:254,stderr:'An error occurred (404) when calling the GetObject operation: x'},'service-error'],
+    [{status:255,stderr:'could not connect: fixture-secret'},'cli-or-transport-error'],
+    [{code:'ETIMEDOUT',stderr:'fixture-secret'},'timeout'], [{code:'ENOENT'},'aws-cli-not-found'],
+    [{status:252},'cli-usage'], [{status:253},'cli-configuration'], [{},'unclassified-cli-failure'],
+  ]) {
+    const store = r2Store(dir,testCredentials,() => { throw Object.assign(Error('fixture-secret'),failure); });
+    assert.throws(() => store.get(ptr,2048), {message:`R2 list-objects-v2 failed for ${ptr} (${label}); promotion stopped`});
+  }
+});
+
+test('production publisher entry point bootstraps an empty fake R2 and then verifies a no-op, offline', t => {
+  const f = fixture(t), repo = temp(t), bin = temp(t), x = f.artifact('first published catalog',1);
+  // Real Git repo and history; the fixed production fetch is redirected to this
+  // repo only by the fixture shim. The subprocess has no real tokens or AWS CLI.
+  const git=(...args) => execFileSync('git',args,{cwd:repo,stdio:'pipe',encoding:'utf8'}).trim();
+  git('init','-b','main');
+  mkdirSync(join(repo,'scripts/model-catalog'),{recursive:true}); writeFileSync(join(repo,'scripts/model-catalog/input'),'a');
+  git('add','.'); git('-c','user.name=Fixture','-c','user.email=test@example.invalid','-c','commit.gpgsign=false','commit','-m','seed');
+  const source=git('rev-parse','HEAD');
+  writeFileSync(join(bin,'git'), `#!${process.execPath}
+const {execFileSync}=require('node:child_process'); let args=process.argv.slice(2);
+if (args[0]==='fetch') {
+  if (args.join(' ')!=='fetch --quiet --no-tags https://github.com/integry/propr.git refs/heads/main') process.exit(21);
+  args=['fetch','--quiet','--no-tags','.','refs/heads/main'];
+}
+execFileSync('git',args,{stdio:'inherit',env:{...process.env,PATH:${JSON.stringify(process.env.PATH)}}});
+`,{mode:0o755});
+  const aws=join(bin,'aws'); cpSync(join(root,'test/fixtures/model-catalog/aws.cjs'),aws);
+  const text=readFileSync(aws,'utf8').replace('#!/usr/bin/env node','#!'+process.execPath);
+  writeFileSync(aws,text); chmodSync(aws,0o755);
+  const publish=() => execFileSync(process.execPath,[join(root,'scripts/model-catalog/publish.mjs'),f.dir],
+    {cwd:repo,encoding:'utf8',stdio:'pipe',env:{...testCredentials,PATH:bin+':'+process.env.PATH,GITHUB_SHA:source,
+      GITHUB_REPOSITORY:'integry/propr',GITHUB_REF:'refs/heads/main',GITHUB_EVENT_NAME:'workflow_dispatch',
+      MODEL_CATALOG_REPO_READ_TOKEN:'synthetic-fixture-token'}});
+  assert.equal(publish().trim(),'Published '+x.revision);
+  assert.equal(publish().trim(),'Catalog already current');
+  const writes=readFileSync(join(bin,'writes'),'utf8').trim().split('\n');
+  assert.deepEqual(writes,[x.key,ptr]);
 });
 
 test('workflow checks every model source, no production authority in build, opt-in protected main only', () => {

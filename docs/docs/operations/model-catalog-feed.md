@@ -81,6 +81,19 @@ immutable blob first, then uses a conditional write on the manifest so concurren
 or stale jobs cannot overwrite newer data. [R2 conditional
 writes](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)
 require an AWS CLI v2 supporting `s3api put-object --if-match/--if-none-match`.
+Before reading each key, the publisher requests a single
+[ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
+page with the full object key as its prefix. Only an authenticated, complete
+empty listing proves absence. This uses the same [bucket-scoped Object Read &
+Write permission](https://developers.cloudflare.com/r2/api/tokens/); no
+account-wide list or administration permission is needed. A missing object
+after a positive listing, a partial listing, or a failed command stops the run.
+For `AccessDenied`, `InvalidAccessKeyId`, or `SignatureDoesNotMatch`, check the
+protected environment's account, scoped S3 credential pair and token expiry.
+For `NoSuchBucket`, check that account's bucket name. The publisher logs fixed
+diagnostic labels, not raw CLI errors or credentials. Do not copy secrets into
+logs, grant broader access, or manually seed the pointer to bypass a failure.
+
 A timeout or conflicting promotion is an error, not permission to force a write.
 Dispatch again from current main after inspecting the run. To undo a mistaken
 catalog change, submit a normal correcting/reverting PR; do not rewrite blobs.

@@ -70,6 +70,40 @@ export async function publishCatalog({ dir, store, isCurrent, source, isAncestor
   return `Published ${next.revision}`;
 }
 
+// Do not log error messages, commands or raw stderr: service/proxy/CLI output
+// can contain credential material. These fixed labels are diagnostics only;
+// no failure (including a 404) is ever interpreted as an absent object.
+const serviceCodes = new Set(['AccessDenied', 'InvalidAccessKeyId', 'SignatureDoesNotMatch',
+  'NoSuchBucket', 'NoSuchKey', 'NotFound', '403', '404', 'ExpiredToken', 'InvalidToken',
+  'PreconditionFailed', 'ConditionalRequestConflict', 'RequestTimeTooSkewed', 'SlowDown',
+  'InternalError', 'ServiceUnavailable', 'AuthorizationHeaderMalformed']);
+const operations = { 'list-objects-v2': 'ListObjectsV2', 'get-object': 'GetObject', 'put-object': 'PutObject' };
+function failureCode(error, action) {
+  if (error.code === 'ETIMEDOUT') return 'timeout';
+  if (error.code === 'ENOENT') return 'aws-cli-not-found';
+  if (error.code === 'ENOBUFS') return 'oversized-cli-output';
+  if (error.signal) return 'interrupted';
+  const first = String(error.stderr ?? '').trimStart().split('\n', 1)[0].slice(0, 512);
+  const match = /^(?:aws: \[ERROR\]: )?An error occurred \(([A-Za-z0-9]+)\) when calling the ([A-Za-z0-9]+) operation(?: \(reached max retries: [0-9]+\))?:/.exec(first);
+  if (match?.[2] === operations[action] && serviceCodes.has(match[1])) return match[1];
+  return ({ 2: 'cli-usage', 252: 'cli-usage', 253: 'cli-configuration',
+    254: 'service-error', 255: 'cli-or-transport-error' })[error.status] ?? 'unclassified-cli-failure';
+}
+
+// A zero-length response, a sibling with a longer name, and a partial page are
+// not evidence of absence. Ask for one exact prefix in the dedicated bucket.
+function listedKey(page, key) {
+  const contents = page.Contents === undefined ? [] : page.Contents;
+  if (page.Name === bucket && page.Prefix === key && page.MaxKeys === 1 && page.IsTruncated === false &&
+    !['NextContinuationToken','NextToken','ContinuationToken','StartAfter','Delimiter'].some(k => k in page) &&
+    (page.CommonPrefixes === undefined || (Array.isArray(page.CommonPrefixes) && page.CommonPrefixes.length === 0)) &&
+    Array.isArray(contents) && page.KeyCount === contents.length) {
+    if (contents.length === 0) return false;
+    if (contents.length === 1 && contents[0]?.Key === key) return true;
+  }
+  throw Error(`R2 list-objects-v2 failed for ${key} (unexpected listing); promotion stopped`);
+}
+
 export function r2Store(dir, environment = process.env, execute = execFileSync) {
   const { MODEL_CATALOG_ACCOUNT_ID: account, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY } = environment;
   if (!/^[a-f0-9]{32}$/.test(account ?? '') || !AWS_ACCESS_KEY_ID || !AWS_SECRET_ACCESS_KEY) {
@@ -80,26 +114,31 @@ export function r2Store(dir, environment = process.env, execute = execFileSync) 
   const env = {
     PATH: process.env.PATH, HOME: dir, AWS_REGION: 'auto', AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
     AWS_EC2_METADATA_DISABLED: 'true', AWS_MAX_ATTEMPTS: '1', AWS_CONFIG_FILE: '/dev/null',
-    AWS_SHARED_CREDENTIALS_FILE: '/dev/null', AWS_PAGER: '',
+    AWS_SHARED_CREDENTIALS_FILE: '/dev/null', AWS_PAGER: '', AWS_CLI_ERROR_FORMAT: 'legacy',
   };
-  const aws = (action, key, args, allowAbsent = false) => {
+  const aws = (action, key, args) => {
+    let out;
     try {
-      const out = execute('aws', ['s3api', action, '--endpoint-url', endpoint, '--bucket', bucket,
-        '--key', key, '--no-cli-pager', '--cli-connect-timeout', '5', '--cli-read-timeout', '15',
-        '--output', 'json', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 25000 });
-      return JSON.parse(out);
+      out = execute('aws', ['s3api', action, '--endpoint-url', endpoint, '--bucket', bucket,
+        '--no-cli-pager', '--cli-connect-timeout', '5', '--cli-read-timeout', '15',
+        '--output', 'json', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 25000, maxBuffer: 64 * 1024 });
     } catch (error) {
-      // Only a definite *object* absence is permission to initialize. Wrong
-      // bucket/account, access denied, precondition failure and timeouts all stop.
-      if (allowAbsent && /\(NoSuchKey\) when calling the GetObject operation:/.test(String(error.stderr))) return null;
-      throw Error(`R2 ${action} failed for ${key}; promotion stopped`);
+      throw Error(`R2 ${action} failed for ${key} (${failureCode(error, action)}); promotion stopped`);
     }
+    try {
+      const result = JSON.parse(out);
+      if (result !== null && typeof result === 'object' && !Array.isArray(result)) return result;
+    } catch { /* never include parser excerpts in logs */ }
+    throw Error(`R2 ${action} failed for ${key} (invalid CLI response); promotion stopped`);
   };
   return {
     get(key, max) {
+      const page = aws('list-objects-v2', key, ['--prefix', key, '--max-keys', '1', '--no-paginate']);
+      if (!listedKey(page, key)) return null;
       const path = join(dir, 'download');
-      const meta = aws('get-object', key, ['--range', `bytes=0-${max}`, path], true);
-      if (!meta) return null;
+      rmSync(path, { force: true });
+      const meta = aws('get-object', key, ['--key', key, '--range', `bytes=0-${max}`, path]);
       const bytes = readBounded(path, max);
       if (typeof meta.ETag !== 'string' || !/^"[a-fA-F0-9-]+"$/.test(meta.ETag)) throw Error('Invalid R2 ETag');
       return { bytes, etag: meta.ETag, source: meta.Metadata?.source };
@@ -108,7 +147,7 @@ export function r2Store(dir, environment = process.env, execute = execFileSync) 
       const path = join(dir, 'upload');
       writeFileSync(path, bytes);
       if (!opts.create && !opts.etag) throw Error('Unconditional writes are forbidden');
-      aws('put-object', key, ['--body', path, '--content-type', 'application/json',
+      aws('put-object', key, ['--key', key, '--body', path, '--content-type', 'application/json',
         '--cache-control', opts.cache, '--metadata', `source=${opts.source}`,
         ...(opts.create ? ['--if-none-match', '*'] : ['--if-match', opts.etag])]);
     },
