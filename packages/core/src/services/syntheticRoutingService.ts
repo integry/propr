@@ -14,7 +14,7 @@ import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type Restri
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
-import { advanceRoutingCursor, pickProviderAccount, providerAccountBindingKey, savedAccountMember } from './providerAccountTaskBindings.js';
+import { advanceRoutingCursor, pickProviderAccount, providerAccountBindingKey, savedAccountBinding } from './providerAccountTaskBindings.js';
 import { accountModelCompatible, providerAccountReady } from './providerAccountReadiness.js';
 import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCapacitySelection.js';
 
@@ -65,6 +65,9 @@ export class SyntheticRoutingService {
       physicalAgentEligibility: options.physicalAgentEligibility,
       rejectDotFor: options.rejectDotFor,
       pinnedMemberId: options.pinnedMemberId,
+      pinnedAccountScope: options.pinnedAccountScope,
+      pinnedDirectAlias: options.pinnedDirectAlias,
+      preflightOnly: options.preflightOnly,
       deferOnCapacity: options.deferOnCapacity,
     });
   }
@@ -161,11 +164,36 @@ export class SyntheticRoutingService {
     };
   }
 
+  private async accountConstraint(synthetic: { agent: SyntheticAgentConfig; model: SyntheticModelConfig }, session: SyntheticRoutingSession) {
+    if (!isProviderAccountRoute(synthetic.agent)) return undefined;
+    return await savedAccountBinding(this.database, session.taskId, providerAccountBindingKey(synthetic.agent.id, synthetic.model.id)) ??
+      (!session.preflightOnly && session.pinnedMember && session.pinnedScope ? { memberId: session.pinnedMember, accountScope: session.pinnedScope } : undefined);
+  }
+
+  private routeMembers(synthetic: { model: SyntheticModelConfig }, binding: { memberId: string } | undefined) {
+    return binding ? synthetic.model.members.filter(member => member.id === binding.memberId) : synthetic.model.members;
+  }
+
+  private preflightPinCompatible(member: EligibleMember, session: SyntheticRoutingSession) {
+    // Before dispatch another alias may take over. A changed login/home on the formerly pinned alias cannot masquerade as that account.
+    if (!session.preflightOnly || !session.pinnedScope) return true;
+    if (member.member.id === session.pinnedMember || member.member.directAgentAlias === session.pinnedDirectAlias) {
+      return member.member.id === session.pinnedMember && member.accountScope === session.pinnedScope;
+    }
+    return true;
+  }
+
   async assertSubscriptionUsageAvailable(session: SyntheticRoutingSession): Promise<void> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
     this.assertDotPolicy(session.requestedAgentAlias, synthetic, session.rejectDotFor);
     if (!synthetic?.agent.enabled || !synthetic.model.enabled || !synthetic.model.members.some(member => member.enabled && member.usageLimits)) return;
-    assertSubscriptionTelemetryReady(await Promise.all(synthetic.model.members.map(async member => (await this.inspectMember(member, session, 'brief', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)).diagnostic)));
+    const bound = await this.accountConstraint(synthetic, session);
+    const members = this.routeMembers(synthetic, bound);
+    const inspected = await Promise.all(members.map(member => this.inspectMember(member, session, 'brief', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)));
+    if (bound && inspected.some(item => item.eligible && item.eligible.accountScope !== bound.accountScope)) throw new Error('The task’s bound provider account login changed. No other account will resume it.');
+    assertSubscriptionTelemetryReady(inspected.map(item => !bound && item.eligible && !this.preflightPinCompatible(item.eligible, session) ?
+      { ...item.diagnostic, eligible: false, reason: 'previously selected account identity changed' } : item.diagnostic));
+    if (bound && !inspected.some(item => item.eligible)) throw new Error('The task’s bound provider account is not eligible. No other account will resume it.');
   }
 
   private async nextCursor(key: string): Promise<number> {
@@ -175,15 +203,16 @@ export class SyntheticRoutingService {
   private async choosePhysical(synthetic: { agent: SyntheticAgentConfig; model: SyntheticModelConfig }, session: SyntheticRoutingSession, eligible: EligibleMember[]) {
     const native = isProviderAccountRoute(synthetic.agent);
     const key = providerAccountBindingKey(synthetic.agent.id, synthetic.model.id);
-    const bound = native ? await savedAccountMember(this.database, session.taskId, key) : undefined;
-    const routed = bound ? eligible.filter(item => item.member.id === bound) : eligible;
-    if (!routed.length) throw new Error('The task’s bound provider account is not eligible. No other account will resume it.');
+    const bound = await this.accountConstraint(synthetic, session);
+    const routed = bound ? eligible.filter(item => item.member.id === bound.memberId && item.accountScope === bound.accountScope) :
+      eligible.filter(item => !native || this.preflightPinCompatible(item, session));
+    if (!routed.length) throw new Error(bound ? 'The task’s bound provider account is not eligible. No other account will resume it.' : 'No eligible provider account with verified identity remains for this preflight.');
     const highestPriority = Math.max(...routed.map(item => item.member.priority));
     const tier = routed.filter(item => item.member.priority === highestPriority);
     return chooseMemberWithCapacity({
       pinnedMemberId: session.pinnedMember, defersOnCapacity: session.defersOnCapacity, strategy: synthetic.model.strategy,
       eligible: routed, tier, highestPriority, aliasCapacity: this.aliasCapacity,
-      accountPick: native ? rows => pickProviderAccount(this.database, key, session.taskId, { candidates: rows, pinnedId: session.pinnedMember }) : undefined,
+      accountPick: native ? rows => pickProviderAccount(this.database, key, session.taskId, { candidates: rows, pinnedId: bound?.memberId ?? session.pinnedMember, preflightOnly: session.preflightOnly, eligible: routed, defersOnCapacity: session.defersOnCapacity }) : undefined,
       nextCursor: () => this.nextCursor(`${synthetic.agent.id}:${synthetic.model.id}`),
     });
   }
@@ -219,10 +248,13 @@ export class SyntheticRoutingService {
     }
 
     // Unlike queue preflight, selection and mid-call failover cannot defer the job.
-    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'probe', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)));
+    const binding = await this.accountConstraint(synthetic, session);
+    const members = this.routeMembers(synthetic, binding);
+    const inspected = await Promise.all(members.map(member => this.inspectMember(member, session, 'probe', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)));
     const diagnostics = inspected.map(item => item.diagnostic);
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     if (eligible.length === 0) {
+      if (binding) throw new Error('The task’s bound provider account is not eligible. No other account will resume it. ' + (diagnostics.map(item => item.reason).join('; ') || 'account identity or exact model changed'));
       throw new SyntheticPoolExhaustedError(synthetic.agent.alias, synthetic.model.id, session.callId, diagnostics);
     }
 

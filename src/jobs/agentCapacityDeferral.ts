@@ -72,11 +72,11 @@ function sameRequest(selection: { requestedAlias: string; requestedModel?: strin
  * temporarily unusable telemetry can defer before any physical selection.
  */
 export async function checkJobAgentCapacity<T extends AgentCapacityDeferralData>(
-    job: CapacityJob<T>, requested: AgentCapacityRequest[] | (() => Promise<AgentCapacityRequest[]>), options: { registry?: RoutingRegistry; raceWaitMs?: number } = {},
+    job: CapacityJob<T>, requested: AgentCapacityRequest[] | (() => Promise<AgentCapacityRequest[]>), options: { registry?: RoutingRegistry; raceWaitMs?: number; taskId?: string; usage?: Parameters<typeof checkQueuedSubscriptionUsage>[2] } = {},
 ): Promise<(AgentCapacityJobContext & { reservations: AgentCapacityReservation[] }) | undefined> {
     let resolved: AgentCapacityRequest[] | undefined;
     const resolveOnce = async () => resolved ??= typeof requested === 'function' ? await requested() : requested;
-    await checkQueuedSubscriptionUsage(job, resolveOnce);
+    await checkQueuedSubscriptionUsage(job, resolveOnce, { ...options.usage, taskId: options.taskId });
     if (!process.env.PROPR_AGENT_RUN_ALIAS_LIMITS?.trim()) return undefined;
     const capacity = await core();
     if (!capacity.agentCapacityPolicyConfigured()) return undefined;
@@ -88,9 +88,9 @@ export async function checkJobAgentCapacity<T extends AgentCapacityDeferralData>
     const saturated: string[] = [];
     const ceilings: Record<string, number> = {};
     for (const request of requests) {
-        const pinnedMemberId = previous.find(selection => sameRequest(selection, request))?.memberId;
+        const pinned = previous.find(selection => sameRequest(selection, request));
         try {
-            const reservation = await capacity.reserveAgentCapacity(registry, { ...request, pinnedMemberId });
+            const reservation = await capacity.reserveAgentCapacity(registry, { ...request, taskId: options.taskId, pinnedMemberId: pinned?.memberId, pinnedAccountScope: pinned?.accountScope, pinnedDirectAlias: pinned?.directAlias });
             if (reservation) reservations.push(reservation);
         } catch (error) {
             if (!capacity.isAgentCapacityError(error)) throw error;
@@ -100,11 +100,12 @@ export async function checkJobAgentCapacity<T extends AgentCapacityDeferralData>
     }
     // Kept for a re-entry (this deferral, or a later capacity wait before the agents run).
     const chosen = reservations.filter(reservation => reservation.memberId)
-        .map(({ requestedAlias, requestedModel, directAlias, memberId }) => ({ requestedAlias, ...(requestedModel ? { requestedModel } : {}), directAlias, memberId }));
+        .map(({ requestedAlias, requestedModel, directAlias, memberId, accountScope }) => ({ requestedAlias, ...(requestedModel ? { requestedModel } : {}), directAlias, memberId, ...(accountScope ? { accountScope } : {}) }));
     const selections = [...previous.filter(selection => !chosen.some(kept => sameRequest(selection, { agentAlias: kept.requestedAlias, model: kept.requestedModel }))), ...chosen];
     if (JSON.stringify(selections) !== JSON.stringify(previous)) await job.updateData({ ...job.data, agentCapacitySelections: selections });
     if (saturated.length) throw new capacity.AgentCapacityError([...new Set(saturated)], ceilings);
-    return { reservations, pins: capacity.agentCapacityPins(reservations), ...(options.raceWaitMs === undefined ? {} : { raceWaitMs: options.raceWaitMs }) };
+    const nativeScopes = new Map(reservations.flatMap(r => r.accountScope ? [[`${r.requestedAlias}:${r.requestedModel ?? ''}`, r.accountScope] as const] : []));
+    return { reservations, pins: capacity.agentCapacityPins(reservations), ...(nativeScopes.size ? { accountScopes: nativeScopes } : {}), ...(options.raceWaitMs === undefined ? {} : { raceWaitMs: options.raceWaitMs }) };
 }
 
 /** The direct aliases a refusal names (an AgentCapacityError). */

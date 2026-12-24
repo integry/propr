@@ -41,7 +41,7 @@ export interface AgentCapacityDeferralData {
      * Synthetic members chosen by the capacity pre-check, reused after a deferral
      * so the job does not select (or advance the round-robin cursor) twice.
      */
-    agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string }>;
+    agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string; accountScope?: string }>;
 }
 
 /** Worker-owned checkpoint for a finished implementation whose remote branch is already pushed. */

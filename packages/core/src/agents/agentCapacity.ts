@@ -351,6 +351,8 @@ export async function wakeAgentCapacityWaiters(alias: string, options: CapacityO
 export interface AgentCapacityJobContext {
     /** Synthetic member chosen by the job's capacity pre-check, keyed by `alias:model`. Consumed by the first executeTask. */
     pins?: Map<string, string>;
+    /** Verified native account login scope, with the same keys as pins. */
+    accountScopes?: Map<string, string>;
     /**
      * When set, an alias-ceiling wait at the acquire longer than this throws
      * AgentCapacityError so the job can defer. Unset: the launch keeps waiting.
@@ -375,17 +377,24 @@ export function agentCapacityPinKey(alias: string, model: string | undefined): s
 }
 
 /** The pre-selected member for this synthetic request, once. */
-export function takeAgentCapacityPin(alias: string, model: string | undefined): string | undefined {
-    const pins = jobContext.getStore()?.pins;
+export function takeAgentCapacityRoutePin(alias: string, model: string | undefined): { memberId: string; accountScope?: string } | undefined {
+    const context = jobContext.getStore();
+    const pins = context?.pins;
     if (!pins) return undefined;
     // A reservation made without a model pins the request's default model.
     for (const key of [agentCapacityPinKey(alias, model), agentCapacityPinKey(alias, undefined)]) {
         const pinned = pins.get(key);
         if (pinned === undefined) continue;
         pins.delete(key);
-        return pinned;
+        const accountScope = context?.accountScopes?.get(key);
+        context?.accountScopes?.delete(key);
+        return { memberId: pinned, ...(accountScope ? { accountScope } : {}) };
     }
     return undefined;
+}
+
+export function takeAgentCapacityPin(alias: string, model: string | undefined): string | undefined {
+    return takeAgentCapacityRoutePin(alias, model)?.memberId;
 }
 
 export function agentCapacityRaceWaitMs(): number | undefined {
@@ -454,11 +463,12 @@ export interface AgentCapacityReservation {
     directAlias: string;
     /** Synthetic member chosen with capacity in mind; reused after a deferral. */
     memberId?: string;
+    accountScope?: string;
 }
 
 interface RoutingRegistry {
-    beginRoutingSession(options: { requestedAgentAlias: string; requestedModel?: string; pinnedMemberId?: string; deferOnCapacity?: boolean; rejectDotFor?: RestrictedDotInvocation }): {
-        select(): Promise<{ physicalAgentAlias: string; physicalModel: string; memberId?: string; synthetic: boolean }>;
+    beginRoutingSession(options: { requestedAgentAlias: string; requestedModel?: string; taskId?: string; pinnedMemberId?: string; pinnedAccountScope?: string; pinnedDirectAlias?: string; preflightOnly?: boolean; deferOnCapacity?: boolean; rejectDotFor?: RestrictedDotInvocation }): {
+        select(): Promise<{ physicalAgentAlias: string; physicalModel: string; memberId?: string; synthetic: boolean; physicalAccountScope?: string }>;
     };
 }
 
@@ -471,11 +481,12 @@ interface RoutingRegistry {
  * is configured: the request then routes lazily exactly as before.
  */
 export async function reserveAgentCapacity(
-    registry: RoutingRegistry, request: { agentAlias: string; model?: string; pinnedMemberId?: string; rejectDotFor?: RestrictedDotInvocation },
+    registry: RoutingRegistry, request: { agentAlias: string; model?: string; taskId?: string; pinnedMemberId?: string; pinnedAccountScope?: string; pinnedDirectAlias?: string; rejectDotFor?: RestrictedDotInvocation },
 ): Promise<AgentCapacityReservation | null> {
     if (!agentCapacityPolicyConfigured()) return null;
     const session = registry.beginRoutingSession({
         requestedAgentAlias: request.agentAlias, requestedModel: request.model, pinnedMemberId: request.pinnedMemberId, deferOnCapacity: true,
+        ...(request.taskId ? { taskId: request.taskId } : {}), ...(request.pinnedAccountScope ? { pinnedAccountScope: request.pinnedAccountScope } : {}), ...(request.pinnedDirectAlias ? { pinnedDirectAlias: request.pinnedDirectAlias } : {}), preflightOnly: true,
         ...(request.rejectDotFor ? { rejectDotFor: request.rejectDotFor } : {}),
     });
     let selection: Awaited<ReturnType<ReturnType<RoutingRegistry['beginRoutingSession']>['select']>>;
@@ -492,6 +503,7 @@ export async function reserveAgentCapacity(
     return {
         requestedAlias: request.agentAlias, ...(request.model ? { requestedModel: request.model } : {}),
         directAlias: selection.physicalAgentAlias, ...(selection.memberId ? { memberId: selection.memberId } : {}),
+        ...(selection.physicalAccountScope ? { accountScope: selection.physicalAccountScope } : {}),
     };
 }
 

@@ -363,7 +363,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // agent defers here, before the starting comment, worktree and handoff exist.
         const { resolvePRCommentAdmissionAgent } = await import('./prCommentAgentUtils.js');
         const executionAgent = await resolvePRCommentAdmissionAgent(llm, correlatedLogger, state.unprocessedComments, job.data.ultrafixMeta);
-        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent]);
+        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent], { taskId });
         await admitAgentCapacity(job);
 
         await markSelectedUltrafixFindings(

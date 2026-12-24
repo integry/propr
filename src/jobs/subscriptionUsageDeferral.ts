@@ -23,6 +23,7 @@ export async function checkQueuedSubscriptionUsage(
     job: { data: AgentCapacityDeferralData },
     requested: AgentCapacityRequest[] | (() => Promise<AgentCapacityRequest[]>),
     options: {
+        taskId?: string;
         loadConfigs?: typeof import('@propr/core').loadSyntheticAgents;
         getRegistry?: () => Promise<Pick<import('@propr/core').AgentRegistry, 'beginRoutingSession'>>;
     } = {},
@@ -39,7 +40,9 @@ export async function checkQueuedSubscriptionUsage(
     const registry = options.getRegistry ? await options.getRegistry() : (await import('@propr/core')).AgentRegistry.getInstance();
     if (!options.getRegistry && 'ensureInitialized' in registry && typeof registry.ensureInitialized === 'function') await registry.ensureInitialized();
     await Promise.all(requests.map(async request => {
+        const previous = job.data.agentCapacitySelections?.find(item => item.requestedAlias === request.agentAlias && (item.requestedModel ?? '') === (request.model ?? ''));
         const session = registry.beginRoutingSession({ requestedAgentAlias: request.agentAlias, requestedModel: request.model,
+            ...(options.taskId ? { taskId: options.taskId } : {}), ...(previous?.accountScope ? { pinnedMemberId: previous.memberId, pinnedAccountScope: previous.accountScope, pinnedDirectAlias: previous.directAlias } : {}), preflightOnly: true,
             ...(request.rejectDotFor ? { rejectDotFor: request.rejectDotFor } : {}), });
         try {
             await session.assertSubscriptionUsageAvailable();

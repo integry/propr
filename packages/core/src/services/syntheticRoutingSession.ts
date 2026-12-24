@@ -17,6 +17,9 @@ export class SyntheticRoutingSession {
   private executionAttemptCount = 0;
   private readonly physicalAgentEligibility?: (agent: Agent) => boolean;
   private pinnedMemberId?: string;
+  private pinnedAccountScope?: string;
+  readonly pinnedDirectAlias?: string;
+  readonly preflightOnly: boolean;
   taskId?: string;
   private deferOnCapacity: boolean; // Failover after a provider failure waits at admission instead.
 
@@ -29,9 +32,12 @@ export class SyntheticRoutingSession {
   constructor(
     private readonly service: SyntheticRoutingService,
     options: Required<Pick<BeginSyntheticRoutingOptions, 'requestedAgentAlias' | 'requestedModel' | 'requiredTokens' | 'callId'>>
-      & Pick<BeginSyntheticRoutingOptions, 'physicalAgentEligibility' | 'pinnedMemberId' | 'deferOnCapacity' | 'rejectDotFor' | 'taskId'>,
+      & Pick<BeginSyntheticRoutingOptions, 'physicalAgentEligibility' | 'pinnedMemberId' | 'pinnedAccountScope' | 'pinnedDirectAlias' | 'preflightOnly' | 'deferOnCapacity' | 'rejectDotFor' | 'taskId'>,
   ) {
     [this.pinnedMemberId, this.deferOnCapacity] = [options.pinnedMemberId, options.deferOnCapacity ?? false];
+    this.pinnedAccountScope = options.pinnedAccountScope;
+    this.pinnedDirectAlias = options.pinnedDirectAlias;
+    this.preflightOnly = options.preflightOnly === true;
     this.requestedAgentAlias = options.requestedAgentAlias;
     this.requestedModel = options.requestedModel;
     this._requiredTokens = options.requiredTokens;
@@ -48,6 +54,7 @@ export class SyntheticRoutingSession {
     if (this.current?.accountGroup && this.current.memberId) {
       // Rebind a request that was prepared before its durable task ID was known, without rotating twice.
       this.pinnedMemberId = this.current.memberId;
+      this.pinnedAccountScope = this.current.physicalAccountScope;
       this.attemptedMemberIds.delete(this.current.memberId);
       this.current = undefined;
     }
@@ -64,6 +71,7 @@ export class SyntheticRoutingSession {
 
   /** The pre-selected member to reuse, and whether a saturated agent throws AgentCapacityError; both apply to the first selection only. */
   get pinnedMember(): string | undefined { return this.pinnedMemberId; }
+  get pinnedScope(): string | undefined { return this.pinnedAccountScope; }
   get defersOnCapacity(): boolean { return this.deferOnCapacity; }
 
   assertSubscriptionUsageAvailable(): Promise<void> {
@@ -73,7 +81,7 @@ export class SyntheticRoutingSession {
   async select(preparedPoolId?: string): Promise<SyntheticPhysicalSelection> {
     if (this.current) return this.current;
     try { this.current = await this.service.select(this, preparedPoolId); }
-    finally { this.pinnedMemberId = undefined; this.deferOnCapacity = false; }
+    finally { this.pinnedMemberId = undefined; this.pinnedAccountScope = undefined; this.deferOnCapacity = false; }
     if (this.current.memberId) this.attemptedMemberIds.add(this.current.memberId);
     return this.current;
   }

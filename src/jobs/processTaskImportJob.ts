@@ -124,7 +124,7 @@ async function processAdmittedTaskImportJob(job: Job<TaskImportJobData>): Promis
         await registry.ensureInitialized();
         const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
         // Before cloning: a saturated default agent defers the job.
-        const agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: resolvedAlias, model: resolvedModel }], { raceWaitMs: JOB_AGENT_CAPACITY_RACE_WAIT_MS });
+        const agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: resolvedAlias, model: resolvedModel }], { raceWaitMs: JOB_AGENT_CAPACITY_RACE_WAIT_MS, taskId });
         admittedWait = await admitAgentCapacity(job);
 
         octokit = await withRetry(

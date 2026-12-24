@@ -8,7 +8,7 @@ import {
   type SyntheticRoutingSession,
 } from '../services/syntheticRoutingService.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
-import { takeAgentCapacityPin } from './agentCapacity.js';
+import { takeAgentCapacityRoutePin } from './agentCapacity.js';
 
 /** Agent facade that keeps the requested virtual identity while routing calls centrally. */
 export class SyntheticAgent implements Agent {
@@ -45,6 +45,7 @@ export class SyntheticAgent implements Agent {
 
   executeTask(options: AgentTaskOptions, rejectDotFor?: RestrictedDotInvocation): Promise<AgentExecutionResult> {
     const requestedModel = options.model || this.config.defaultModel;
+    const pin = takeAgentCapacityRoutePin(this.config.alias, options.model) ?? takeAgentCapacityRoutePin(this.config.alias, requestedModel);
     const session = this.routing.begin({
       requestedAgentAlias: this.config.alias,
       requestedModel,
@@ -52,7 +53,7 @@ export class SyntheticAgent implements Agent {
       taskId: options.taskId,
       rejectDotFor,
       // The member the job's capacity pre-check chose (and charged), if any.
-      pinnedMemberId: takeAgentCapacityPin(this.config.alias, options.model) ?? takeAgentCapacityPin(this.config.alias, requestedModel),
+      pinnedMemberId: pin?.memberId, pinnedAccountScope: pin?.accountScope,
     });
     return session.executeTask(options);
   }

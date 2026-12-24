@@ -292,3 +292,69 @@ test('subcalls forked from an existing durable task retain its physical account 
   assert.equal((await first.fork().select()).physicalAgentAlias, selected.physicalAgentAlias);
   assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
 });
+
+test('native preflight reuses an existing task binding and waits for its own quota and capacity', async () => {
+  const f = await fixture(); await f.start(); await f.db('tasks').insert({ task_id: 'capacity-task' });
+  const selected = await f.group(undefined, f.model, 'capacity-task').select();
+  const alias = selected.physicalAgentAlias;
+  const registry = { beginRoutingSession: f.router().begin.bind(f.router()) };
+  const { checkJobAgentCapacity } = await import('../../../src/jobs/agentCapacityDeferral.js');
+  const { checkQueuedSubscriptionUsage } = await import('../../../src/jobs/subscriptionUsageDeferral.js');
+  const options = { taskId: 'capacity-task', registry, usage: { loadConfigs: () => loadRoutableAgents(f.db), getRegistry: async () => registry } };
+  let data: import('../src/queue/taskQueue.types.js').AgentCapacityDeferralData = {};
+  const job = { get data() { return data; }, updateData: async (next: typeof data) => { data = next; } };
+  const policy = { PROPR_AGENT_RUN_ALIAS_LIMITS: 'codex=1,codex-tg=1', PROPR_AGENT_RUN_LIMIT: '4', PROPR_INSTANCE_ID: 'capacity-native-fixture' };
+  const before = Object.fromEntries(Object.keys(policy).map(key => [key, process.env[key]])); Object.assign(process.env, policy);
+  try {
+    f.busy(alias);
+    await assert.rejects(checkJobAgentCapacity(job, [{ agentAlias: 'accounts-codex', model: f.model }], options), error => (error as { aliases?: string[] }).aliases?.join(',') === alias);
+    assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+    assert.ok(!data.agentCapacitySelections);
+    f.busy(''); f.used.set(alias, undefined);
+    await assert.rejects(checkQueuedSubscriptionUsage(job, [{ agentAlias: 'accounts-codex', model: f.model }], { ...options.usage, taskId: options.taskId }), { name: 'SubscriptionUsageWaitError', message: 'Waiting for fresh subscription usage: ' + alias });
+    f.used.set(alias, 30); f.scopes.set(alias, 'different-login');
+    await assert.rejects(checkJobAgentCapacity(job, [{ agentAlias: 'accounts-codex', model: f.model }], options), /bound provider account login changed/);
+    f.scopes.set(alias, selected.physicalAccountScope!);
+    const admitted = await checkJobAgentCapacity(job, [{ agentAlias: 'accounts-codex', model: f.model }], options);
+    assert.equal(admitted?.reservations[0].directAlias, alias);
+    assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+  } finally { for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+});
+
+test('first capacity preflight is a scoped pin, not a durable binding, including draft IDs with foreign keys enabled', async () => {
+  const f = await fixture(); await f.start(); await f.db.raw('PRAGMA foreign_keys = ON');
+  const registry = f.router(), taskId = 'not-yet-a-task';
+  const { reserveAgentCapacity } = await import('../src/agents/agentCapacity.js');
+  const policy = { PROPR_AGENT_RUN_ALIAS_LIMITS: 'codex=1,codex-tg=1', PROPR_AGENT_RUN_LIMIT: '4', PROPR_INSTANCE_ID: 'capacity-native-fixture' };
+  const before = Object.fromEntries(Object.keys(policy).map(key => [key, process.env[key]])); Object.assign(process.env, policy);
+  try {
+    const first = await reserveAgentCapacity({ beginRoutingSession: registry.begin.bind(registry) }, { agentAlias: 'accounts-codex', model: f.model, taskId });
+    assert.ok(first?.accountScope); assert.equal(Number((await f.db('provider_account_task_bindings').count({ n: 'task_id' }).first())!.n), 0);
+    const pin = { requestedAgentAlias: 'accounts-codex', requestedModel: f.model, taskId, pinnedMemberId: first.memberId, pinnedAccountScope: first.accountScope };
+    assert.equal((await registry.begin(pin).select()).memberId, first.memberId, 'draft route preserves the selected account without a task FK');
+    assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+    await f.db('tasks').insert({ task_id: taskId });
+    const second = await reserveAgentCapacity({ beginRoutingSession: registry.begin.bind(registry) }, { agentAlias: 'accounts-codex', model: f.model, taskId, pinnedMemberId: first.memberId, pinnedAccountScope: first.accountScope });
+    assert.equal(second?.memberId, first.memberId); assert.equal(Number((await f.db('provider_account_task_bindings').count({ n: 'task_id' }).first())!.n), 0, 'capacity is not dispatch');
+    await registry.begin(pin).select();
+    const bound = await f.db('provider_account_task_bindings').where({ task_id: taskId }).first(); assert.equal(bound.member_id, first.memberId); assert.equal(bound.scope_key, first.accountScope);
+    assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+  } finally { for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+});
+
+test('unbound preflight may charge a different ready account, but never a changed login under the previous alias', async () => {
+  const f = await fixture(); await f.start(); await f.db('tasks').insert({ task_id: 'unlaunched' });
+  const registry = f.router(), request = { requestedAgentAlias: 'accounts-codex', requestedModel: f.model, taskId: 'unlaunched', preflightOnly: true, deferOnCapacity: true };
+  const first = await registry.begin(request).select();
+  assert.equal(Number((await f.db('provider_account_task_bindings').count({ n: 'task_id' }).first())!.n), 0);
+  const old = { ...request, pinnedMemberId: first.memberId, pinnedAccountScope: first.physicalAccountScope, pinnedDirectAlias: first.physicalAgentAlias };
+  f.used.set(first.physicalAgentAlias, 100);
+  await registry.begin(old).assertSubscriptionUsageAvailable();
+  const next = await registry.begin(old).select(); assert.notEqual(next.physicalAgentAlias, first.physicalAgentAlias);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+  f.used.set(first.physicalAgentAlias, 20); f.scopes.set(first.physicalAgentAlias, 'changed-login');
+  const moved = await registry.begin(old).select(); assert.equal(moved.physicalAgentAlias, next.physicalAgentAlias);
+  f.used.set(next.physicalAgentAlias, 100);
+  await assert.rejects(registry.begin(old).select(), /No eligible provider account with verified identity/);
+  assert.equal(Number((await f.db('provider_account_task_bindings').count({ n: 'task_id' }).first())!.n), 0);
+});

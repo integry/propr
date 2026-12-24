@@ -134,7 +134,7 @@ async function runValidationAgent(params: ExecuteValidationParams, octokit: Octo
     state.localRepoPath = prepared.localRepoPath;
     state.worktreeInfo = prepared.worktreeInfo;
     const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection, ...scope });
-    const agentCapacity = await checkJobAgentCapacity(job, [executionAgent]);
+    const agentCapacity = await checkJobAgentCapacity(job, [executionAgent], { taskId });
     await admitAgentCapacity(job);
     const { claudeResult } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
         llm: params.llm, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer, worktreePath: prepared.worktreeInfo.worktreePath, branchName: prepared.worktreeInfo.branchName, prompt,

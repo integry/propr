@@ -353,7 +353,7 @@ async function processIssueWithAdmission(
   // does any user-visible work. The chosen member is kept on the job until it runs.
   let agentCapacity: Awaited<ReturnType<typeof checkJobAgentCapacity>>;
   try {
-    agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: context.agentAlias, model: context.modelName }]);
+        agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: context.agentAlias, model: context.modelName }], { taskId });
     await admitAgentCapacity(job, { keepSelections: true });
   } catch (error) {
     if (isAgentCapacityRefusal(error)) throw error;

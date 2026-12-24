@@ -82,6 +82,11 @@ export interface BeginSyntheticRoutingOptions {
    * cursor while it stays eligible.
    */
   pinnedMemberId?: string;
+  /** Verified login scope of a native account selected before a task row existed. */
+  pinnedAccountScope?: string;
+  pinnedDirectAlias?: string;
+  /** A queue precheck can reuse existing binding, but cannot create a new binding until launch. */
+  preflightOnly?: boolean;
   /**
    * Selection for a deferrable job: when no member of the chosen priority tier
    * (or the direct agent) has room under its per-agent ceiling, throw
