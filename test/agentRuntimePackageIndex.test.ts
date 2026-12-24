@@ -83,7 +83,7 @@ function index(): AgentImagePackageIndex {
 /** Every apt source Dockerfile.agent's agent image has: its Debian base's suites plus each `deb` line it writes. */
 function dockerfileAgentSources() {
     const dockerfile = readFileSync(new URL('../Dockerfile.agent', import.meta.url), 'utf8');
-    const from = /^FROM\s+\S*\s*node:\$\{AGENT_NODE_VERSION\}-(\w+)-slim AS agent-base$/m.exec(dockerfile.replace(/--platform=\S+\s+/g, ''));
+    const from = /^FROM --platform=\$\{AGENT_PLATFORM\} node:\d+\.\d+\.\d+-(\w+)-slim@sha256:[a-f0-9]{64} AS node-pinned$/m.exec(dockerfile);
     assert.ok(from, 'Dockerfile.agent builds on a node:<version>-<debian>-slim base');
     const codename = from[1];
     const base = [

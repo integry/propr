@@ -220,7 +220,7 @@ function toWork(row: WorkRow): DotAgentWork {
  * The database is the fence: no process-local locks or check-then-write.
  */
 export class DotAgentQueue {
-    constructor(private readonly db: Knex, private readonly now = Date.now) {}
+    constructor(private readonly db: Knex, private readonly now = Date.now, private readonly routeFence?: Knex.Raw) {}
 
     async supportsScheduledReviews(): Promise<boolean> {
         const columns = await this.db(TABLE).columnInfo();
@@ -299,6 +299,7 @@ export class DotAgentQueue {
         const lease = randomBytes(32).toString('hex');
         const fences = dotLeaseFences(leaseDigest(lease));
         const candidate = this.db<WorkRow>(TABLE).select('id');
+        if (this.routeFence) candidate.where(this.routeFence);
         if (scope.length === 1) candidate.where({ repository: scope[0] });
         // One bound JSON parameter avoids SQLite variable-count limits on large instances.
         else candidate.whereRaw('repository IN (SELECT value FROM json_each(?))', [JSON.stringify(scope)]);

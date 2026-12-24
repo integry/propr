@@ -7,3 +7,7 @@ test('links GitHub App bots to their app pages and mentions users', () => {
     assert.equal(formatGitHubActor('github-actions[bot]'), '[github-actions](https://github.com/apps/github-actions)');
     assert.equal(formatGitHubActor('integry'), '@integry');
 });
+
+test('synthetic plugin authors are attributed without GitHub mentions', () => {
+    assert.equal(formatGitHubActor('plugin:slack'), 'plugin:slack');
+});

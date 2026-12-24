@@ -1,8 +1,10 @@
+import { reservedAccountAlias } from '@propr/shared';
 import type { Request, Response } from 'express';
 import {
   getRepositoriesIndexingStatus,
   loadAgents,
-  loadSyntheticAgents,
+  loadRoutableAgents,
+  isProviderAccountRoute,
   loadMonitoredReposRaw,
   loadSettings,
   loadUltrafixMaxCycles,
@@ -48,7 +50,7 @@ function catalogAgent(agent: AgentConfig): InstanceCatalogAgent {
 function catalogSyntheticAgent(agent: SyntheticAgentConfig): InstanceCatalogAgent {
   return {
     id: agent.id,
-    kind: 'synthetic',
+    ...(isProviderAccountRoute(agent) ? { kind: 'provider_group' as const, type: agent.providerAccountType } : { kind: 'synthetic' as const }),
     alias: agent.alias,
     enabled: true,
     supportedModels: agent.models.filter(model => model.enabled).map(model => model.id),
@@ -97,7 +99,7 @@ function catalogIndexingStatus(status: RepositoryIndexingStatus): RepositoryInde
 export function createInstanceCatalogRoutes({ services: overrides }: InstanceCatalogRoutesDeps = {}) {
   const services: InstanceCatalogServices = {
     loadAgents,
-    loadSyntheticAgents,
+    loadSyntheticAgents: loadRoutableAgents,
     loadIndexingStatuses: getRepositoriesIndexingStatus,
     loadRepositories: loadMonitoredReposRaw,
     loadSettings,
@@ -128,7 +130,7 @@ export function createInstanceCatalogRoutes({ services: overrides }: InstanceCat
       const response: InstanceCatalogResponse = {
         agents: catalogAgents,
         repositories: repositories.filter(repository => repository.enabled).map(catalogRepository),
-        ...(defaultAgentAlias && catalogAgents.some(agent => agent.alias === defaultAgentAlias)
+        ...(defaultAgentAlias && (reservedAccountAlias(defaultAgentAlias) || catalogAgents.some(agent => agent.alias === defaultAgentAlias))
           ? { defaultAgentAlias }
           : {}),
         // Lets the planner name the model behind its "Default" choice without an admin settings read.

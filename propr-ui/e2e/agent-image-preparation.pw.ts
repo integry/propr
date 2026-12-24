@@ -16,6 +16,8 @@ for (const width of [1280, 320]) {
         '/api/auth/user': { id: 'preview', login: 'preview', username: 'preview', displayName: 'Preview', email: null, avatarUrl: null, role: 'admin', permissions: ['instance.manage_agents'], authorizationSource: 'local' },
         '/api/config/agents': { agents: [{ id: 'claude', type: 'claude', alias: 'Claude', enabled: true,
           dockerImage: 'propr/agent:test', configPath: '~/.claude', supportedModels: ['claude-haiku-4-5-20251001'] }] },
+        '/api/config/agents/model-catalog': { installed: { revision: 'fixture', source: 'bundled', changedAt: null, agents: {} },
+          available: null, check: 'current' },
         '/api/config/synthetic-agents': { synthetic_agents: [] },
         '/api/config/agent-tank/status': { available: false },
         '/api/notifications/unread-count': { unreadCount: 0 },
@@ -37,7 +39,7 @@ for (const width of [1280, 320]) {
     if (process.env.PROPR_CAPTURE_PREVIEWS) await card.screenshot({ path: `../.propr/previews/agent-ready-${width}.png` });
     state = 'failed';
     await open();
-    await expect(configuration.getByRole('alert')).toContainText('Agent image preparation failed');
+    await expect(configuration.getByRole('alert').filter({ hasText: 'Agent image preparation failed' })).toContainText('Agent image preparation failed');
     await expect(configuration.getByRole('button', { name: 'Check again' })).toBeVisible();
     await expect(configuration.getByRole('button', { name: 'Log in', exact: true })).toHaveCount(0);
     const dimensions = await configuration.evaluate(element => ({ client: element.clientWidth, scroll: element.scrollWidth }));

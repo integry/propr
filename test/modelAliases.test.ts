@@ -26,8 +26,10 @@ test('Model Aliases Configuration', async (t) => {
     await t.test('should resolve known aliases to full model IDs', () => {
         // Default aliases point to the latest tier models
         assert.strictEqual(resolveModelAlias('fable'), 'claude-fable-5-2');
-        assert.strictEqual(resolveModelAlias('opus'), 'claude-opus-5-5');
-        assert.strictEqual(resolveModelAlias('sonnet'), 'claude-sonnet-5-5');
+        assert.strictEqual(resolveModelAlias('opus'), 'claude-opus-5-6');
+        assert.strictEqual(resolveModelAlias('claude-opus'), 'claude-opus-5-6');
+        assert.strictEqual(resolveModelAlias('sonnet'), 'claude-sonnet-5-6');
+        assert.strictEqual(resolveModelAlias('claude-sonnet'), 'claude-sonnet-5-6');
         // Explicit 4.5 aliases
         assert.strictEqual(resolveModelAlias('opus45'), 'claude-opus-4-5-20251101');
         assert.strictEqual(resolveModelAlias('sonnet45'), 'claude-sonnet-4-5-20250929');
@@ -37,8 +39,8 @@ test('Model Aliases Configuration', async (t) => {
     });
 
     await t.test('should handle case-insensitive aliases', () => {
-        assert.strictEqual(resolveModelAlias('OPUS'), 'claude-opus-5-5');
-        assert.strictEqual(resolveModelAlias('Sonnet'), 'claude-sonnet-5-5');
+        assert.strictEqual(resolveModelAlias('OPUS'), 'claude-opus-5-6');
+        assert.strictEqual(resolveModelAlias('Sonnet'), 'claude-sonnet-5-6');
         assert.strictEqual(resolveModelAlias('HAIKU'), 'claude-haiku-5-5');
     });
 
@@ -77,6 +79,15 @@ test('Model Aliases Configuration', async (t) => {
         assert.strictEqual(resolveModelAlias('fable-5'), 'claude-fable-5');
         assert.strictEqual(resolveModelAlias('claude-fable-5'), 'claude-fable-5');
         // 5.5/5/4.8/4.7/4.6 aliases
+        assert.strictEqual(resolveModelAlias('opus56'), 'claude-opus-5-6');
+        assert.strictEqual(resolveModelAlias('opus-5-6'), 'claude-opus-5-6');
+        assert.strictEqual(resolveModelAlias('claude-opus-5-6'), 'claude-opus-5-6');
+        assert.strictEqual(resolveModelAlias('sonnet56'), 'claude-sonnet-5-6');
+        assert.strictEqual(resolveModelAlias('sonnet-5-6'), 'claude-sonnet-5-6');
+        assert.strictEqual(resolveModelAlias('claude-sonnet-5-6'), 'claude-sonnet-5-6');
+        // Legacy 5.5 aliases keep resolving to 5.5
+        assert.strictEqual(resolveModelAlias('claude-opus-5-5'), 'claude-opus-5-5');
+        assert.strictEqual(resolveModelAlias('claude-sonnet-5-5'), 'claude-sonnet-5-5');
         assert.strictEqual(resolveModelAlias('opus55'), 'claude-opus-5-5');
         assert.strictEqual(resolveModelAlias('opus-5-5'), 'claude-opus-5-5');
         assert.strictEqual(resolveModelAlias('sonnet55'), 'claude-sonnet-5-5');
@@ -110,7 +121,7 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
                 type: 'claude' as const,
                 alias: 'claude',
                 enabled: true,
-                supportedModels: ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001'],
+                supportedModels: ['claude-opus-5-6', 'claude-fable-5-2', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001'],
                 defaultModel: 'claude-sonnet-4-6'
             }
         },
@@ -391,13 +402,13 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
     await t.test('Step 6: resolves static MODEL_ALIASES for backwards compatibility (opus)', async () => {
         const result = await resolveLlmLabel('opus');
         assert.strictEqual(result.agentAlias, 'claude', 'Should resolve to default (claude) agent');
-        assert.strictEqual(result.model, 'claude-opus-5-5', 'Should resolve to claude-opus-5-5 from static aliases');
+        assert.strictEqual(result.model, 'claude-opus-5-6', 'Should resolve to claude-opus-5-6 from static aliases');
     });
 
     await t.test('Step 6: resolves static MODEL_ALIASES for sonnet', async () => {
         const result = await resolveLlmLabel('sonnet');
         assert.strictEqual(result.agentAlias, 'claude', 'Should resolve to default agent');
-        assert.strictEqual(result.model, 'claude-sonnet-5-5', 'Should resolve to claude-sonnet-5-5');
+        assert.strictEqual(result.model, 'claude-sonnet-5-6', 'Should resolve to claude-sonnet-5-6');
     });
 
     await t.test('Step 6: resolves static MODEL_ALIASES for haiku', async () => {

@@ -22,6 +22,9 @@ import { PluginContributions } from '../src/plugins/pluginContributions.js';
 import { officialPluginAssets } from '../src/plugins/pluginAssets.js';
 import { ExtensionLibraryStore, type ExtensionLaunchContext } from '../src/extensions/extensionProfileStore.js';
 import { ExtensionOAuthStore, setExtensionOAuth } from '../src/extensions/extensionOAuthStore.js';
+import { codexToolPolicyArgs } from '../src/agents/mcpLaunch/codexMcpLaunch.js';
+import { antigravityMcpConfigTemplate } from '../src/agents/mcpLaunch/antigravityMcpLaunch.js';
+import { dockerBridgeExtensionEndpoint } from '../src/extensions/extensionGateway.js';
 import { executeWithExtensions } from '../src/extensions/extensionLaunch.js';
 import { extensionGatewayCall } from '../src/extensions/mcpGateway.js';
 import type { AgentConfig, AgentExtensionRequest, AgentTaskOptions } from '../src/agents/types.js';
@@ -72,16 +75,16 @@ async function fixture(t: TestContext) {
   const synthetic = syntheticOAuthProvider({ advertise: { dynamic: true } });
   setExtensionOAuth(library, new ExtensionOAuthStore(library, { transport: synthetic.transport, retryDelayMs: 1 }));
   const worktree = path.join(root, 'worktree'); await fs.mkdir(worktree);
-  const run = async (extensions: AgentExtensionRequest) => {
+  const run = async (extensions: AgentExtensionRequest, config: AgentConfig = claude) => {
     const taskId = randomUUID();
     await database('tasks').insert({ task_id: taskId });
     let launched: AgentTaskOptions | undefined;
     const options: AgentTaskOptions = { extensions, taskId, issueRef: { repoOwner: 'team', repoName: 'repo', number: 1 }, worktreePath: worktree, prompt: 'Run', githubToken: '' };
-    await executeWithExtensions(claude, options, async prepared => { launched = prepared; return result; }, library);
+    await executeWithExtensions(config, options, async prepared => { launched = prepared; return result; }, library);
     const history = await database('task_history').where({ task_id: taskId });
     const event = history.map(h => JSON.parse(h.metadata)).find(m => m.event === 'extensions.resolved');
     return {
-      event,
+      event, policy: launched!.toolPolicy,
       remote: launched!.toolPolicy?.mcpServers?.map(s => s.name) ?? [],
       skills: [...launched!.prompt.matchAll(/for ([a-z-]+)\. Declared/g)].map(m => m[1]),
     };
@@ -132,6 +135,35 @@ test('install, sign-in and enable give one read-only managed Notion server and t
   const signedOut = await f.run(task('team/specs'));
   assert.deepEqual(signedOut.remote, []);
   assert.deepEqual(signedOut.event.skipped.find((s: { name: string }) => s.name === 'notion'), { kind: 'server', name: 'notion', reason: 'oauth_not_connected', source: 'auto' });
+});
+
+test('a Docker issue run advertises the public instance gateway to Codex and AgY without granting a private network', async t => {
+  const keys = ['API_PUBLIC_URL', 'PROPR_AGENT_MCP_URL', 'PROPR_AGENT_DOCKER_NETWORK', 'PROPR_INTERNAL_API_URL'];
+  const original = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, index) => {
+    if (original[index] === undefined) delete process.env[key]; else process.env[key] = original[index];
+  }));
+  keys.forEach(key => { delete process.env[key]; });
+  process.env.API_PUBLIC_URL = 'https://propr.example.org/subpath/';
+  const f = await fixture(t);
+  await f.plugins.install('1', ID); await f.plugins.setRepositories('1', ID, ['team/specs']); await f.connect(); await f.plugins.setEnabled('1', ID, true);
+  const url = 'https://propr.example.org/subpath/api/extensions/mcp/notion';
+  for (const [type, cliVersionResolved] of [['codex', '0.179.0'], ['antigravity', '1.6.2']] as const) {
+    const { policy } = await f.run(task('team/specs'), { ...claude, type, cliVersionResolved });
+    assert.ok(policy); assert.equal(policy.dockerNetwork, undefined);
+    if (type === 'codex') assert.ok(codexToolPolicyArgs(policy).cliArgs.some(arg => arg.includes(JSON.stringify(url))));
+    else assert.equal(JSON.parse(antigravityMcpConfigTemplate(policy)!).mcpServers.notion.serverUrl, url);
+  }
+});
+
+test('the bridge fallback preserves explicit routing and ignores unusable public origins', () => {
+  const origin = { API_PUBLIC_URL: 'https://public.example.org' };
+  for (const extra of [{ PROPR_INTERNAL_API_URL: 'https://internal.example.org' }, { PROPR_AGENT_DOCKER_NETWORK: 'api-only' }, { PROPR_AGENT_MCP_URL: 'https://explicit.example.org/api/mcp' }]) {
+    assert.equal(dockerBridgeExtensionEndpoint({ ...origin, ...extra }), undefined);
+  }
+  for (const API_PUBLIC_URL of ['http://localhost:4000', 'https://127.0.0.1', 'http://public.example.org', 'https://user:pass@public.example.org', 'https://public.example.org/?token=x', 'not-a-url']) {
+    assert.equal(dockerBridgeExtensionEndpoint({ API_PUBLIC_URL }), undefined);
+  }
 });
 
 test('the managed Notion server keeps its read capability and tool list: the library refuses a write capability or another tool', async t => {

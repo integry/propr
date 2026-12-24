@@ -1,0 +1,53 @@
+name: Runner staging acceptance
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/runner-staging-acceptance.yml'
+      - 'scripts/runner-staging-acceptance.mjs'
+      - 'test/runnerStagingAcceptance.test.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    concurrency:
+      group: runner-staging-fixtures-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: node --test test/runnerStagingAcceptance.test.mjs
+      - name: Report staging gate
+        if: github.event_name != 'pull_request'
+        env:
+          ENABLED: ${{ vars.PROPR_RUNNER_STAGING_ACCEPTANCE }}
+        run: |
+          if [ "$ENABLED" = 1 ]; then
+            echo "Staging is enabled; only the separate live job can record acceptance." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Not performed: isolated runner staging is not enabled. This is not a live pass." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  live:
+    needs: scope
+    concurrency:
+      group: runner-staging-acceptance-live
+      cancel-in-progress: false
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.repository == 'integry/propr' && github.ref == 'refs/heads/main' && vars.PROPR_RUNNER_STAGING_ACCEPTANCE == '1'
+    runs-on: [self-hosted, linux, propr-disposable-runner-staging]
+    environment: runner-staging-acceptance
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check staging driver and run correlated cases
+        run: node scripts/runner-staging-acceptance.mjs

@@ -32,7 +32,7 @@ issue tracker plugins in `packages/plugins/_shared/`.
 1. **API key.** In Linear, open **Settings → Security & access → Personal API
    keys** and create a key. Give it **Read**, **Write** and **Create comments**
    (without **Write** the ticket is not moved; with **Read** alone, the choices
-   load and the MCP server works but nothing is posted). See
+   load and the MCP server works but nothing is posted back to Linear). See
    [Linear's GraphQL API](https://linear.app/developers/graphql).
 2. **Install.** In ProPR, open **Plugins**, choose **Linear** and install it. It
    asks for `events.read`, `issues.create`, `issues.read` and
@@ -47,12 +47,43 @@ issue tracker plugins in `packages/plugins/_shared/`.
    **Repository teams**, and optionally to a project in **Repository projects**.
    The choices are loaded from Linear. Set the state moves if you want them, keep
    or narrow **Comment on the ticket when**, and save.
-6. **Enable** the plugin, and limit it to the mapped repositories if you like.
+6. **Enable** the plugin, limiting its scope to the mapped repositories.
 
 If the choices cannot be loaded, the form says why next to the field, for
 example "Linear is not connected yet. Set the Linear API key under Connections,
 then choose Reload choices." You can still type a value: a team key such as
 `ENG` works in **Repository teams**.
+
+### Try a ticket hand-off without starting an agent
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A labelled Linear ticket sends a signed webhook; ProPR reads and maps the ticket and creates one GitHub issue.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">Linear</span><span className="propr-flow__detail">Test team · label propr</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Verify signature and map team</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">One fixture issue</span></div>
+  </div>
+</div>
+
+1. Create a dedicated Linear team and one disposable GitHub repository. Restrict the personal API key to the test team; grant read access, issue creation/update and comment creation, not workspace administration. Use a disposable key. Configure **Issues** events and the signing secret as above.
+2. In ProPR, map only that team to the test repository and restrict the plugin to it. Keep **Linear trigger label** as `propr`. For the pilot, create a GitHub label such as `plugin-validation` and select it as **GitHub trigger label** in the plugin. Verify that label is *not* a ProPR work trigger. Keep the repository monitored but disable automatic review, CI fixes and other PR follow-ups; do not use `/implement` or `/review`. This is a delivery test, not an implementation run.
+3. Set **Move the ticket when the pull request opens to** to an available state such as `In Progress`. Enable comments for pull request opening and closing, then enable the plugin.
+4. Add `propr` to a new harmless Linear ticket. Check that the signed event produces exactly one linked GitHub issue with the test label and no agent task. Record its GitHub issue number.
+5. In that same repository, manually open a draft PR from a branch named `<issue-number>/plugin-validation` (for example `17/plugin-validation` for GitHub issue 17). Verify the ticket moves to `In Progress` and receives an opening comment; close the PR without merging and verify the closing comment. Check ProPR **Activity** and that no duplicate issue or comments appeared.
+6. Disable the plugin and remove the test webhook/key when no longer needed. Close the test ticket and issue, remove the temporary branch, and restore only the settings changed for your pilot.
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A draft GitHub pull request is linked by its issue-numbered branch, then ProPR updates the original Linear ticket.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">Issue-numbered draft PR</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Find the linked ticket</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">Linear</span><span className="propr-flow__detail">In Progress · open and close comments</span></div>
+  </div>
+</div>
+
+**Verified pilot:** team-scoped credentials, signed issue intake, one issue, a draft PR linked by the issue-numbered branch, the configured state move, and open/close comments. No agent was started. This does not claim that merge, every workflow state or agent MCP was live-tested.
 
 ## Settings
 
@@ -164,3 +195,26 @@ events go ahead.
 | `… mapped to several repositories` | Map the team or project to one repository only. |
 | `Ignored a Linear webhook whose webhookTimestamp is more than a minute…` | Check the ProPR server's clock. |
 | A delivery is refused with 401 | The signing secret in ProPR does not match the webhook's in Linear. |
+
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+The signed event must also explicitly prove the trigger label was added; a partial event does not qualify just because the ticket currently has the label.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
+### Follow up without a task ID
+
+Grants determine who may invoke commands, not who may see the reply. Anyone who can view the ticket can view its status or acknowledgment. Accepted follow-up instructions may be posted on the linked GitHub PR, including in a public repository; do not send confidential ticket-only content as a command.
+
+To opt in, set separate **Who may request work status** and **Who may submit
+follow-ups** account IDs for each repository. An empty list grants no access.
+Subscribe the signed webhook to new comments in the mapped project or team,
+then type a new comment on a linked ticket, for example `@ProPR status` or
+`@ProPR Also test the mobile layout`. Use the literal prefix, not a person
+mention. ProPR answers on that ticket; it does not open a new issue. On upgrade,
+approve the requested ProPR task permissions before testing.

@@ -1,7 +1,7 @@
 import React, { useId, useState } from 'react';
 import { getReasoningLevelsForAgentType, type ReasoningLevel } from '@propr/shared';
 import { getModelDisplayName } from '../../utils/modelDisplay';
-import { AgentType } from '../../config/modelDefinitions';
+import type { AgentType, ModelInfo } from '../../config/modelDefinitions';
 import { buildSelectableModels, buildStandardSelectableModels, getModelGithubLabel } from './modelSelectionHelpers';
 import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './reasoningLevelOptions';
 
@@ -11,6 +11,9 @@ const GitHubIcon: React.FC<{ className?: string }> = ({ className = "w-4 h-4" })
     <path fillRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clipRule="evenodd" />
   </svg>
 );
+
+import type { CatalogModel } from '../../api/modelCatalogApi';
+import { modelNeedsUpgrade } from './CatalogInventoryContext';
 
 export interface ModelGroup {
   label: string;
@@ -25,6 +28,8 @@ export interface ModelSelectorProps {
   supportedModels: string[];
   defaultModel?: string;
   availableModelIds?: string[];
+  catalogRows?: CatalogModel[];
+  effectiveVersion?: string;
   groups?: ModelGroup[];
   /** Context window from discovery when the static catalog lacks one. */
   modelDetails?: Record<string, { contextWindow?: string }>;
@@ -44,6 +49,33 @@ const modelHeading = (type: AgentType) => type === 'dot' ? 'Primary Dot model' :
 function defaultModelTitle(isSupported: boolean, unavailable: boolean): string {
   if (unavailable) return 'Log in to this provider to set its model as default';
   return isSupported ? 'Set as default model' : 'Enable this model to set as default';
+}
+
+function retentionNoteId(agentType: AgentType, modelId: string, group: string): string | undefined {
+  const applies = (agentType === 'claude' && modelId === 'claude-opus-5-6')
+    || (agentType === 'pi' && modelId === 'pi-anthropic/claude-opus-5-6');
+  return applies ? `${group}-opus56-retention` : undefined;
+}
+
+function ModelRetentionNote({ id }: { id?: string }) {
+  if (!id) return null;
+  return <p id={id} className="mt-1 text-xs text-slate-600">
+    Requires 30-day data retention unless Anthropic confirms your organization qualifies for zero data retention (ZDR).
+  </p>;
+}
+
+function modelControls(upgrade: boolean, enabled: boolean, isDefault: boolean, unavailable: boolean) {
+  return { disableEnable: upgrade && !enabled, disableDefault: !enabled || unavailable || (upgrade && !isDefault) };
+}
+
+function MinimumVersion({ minimum, upgrade }: { minimum?: string; upgrade: boolean }) {
+  if (!minimum) return null;
+  return <span className="block text-[11px] text-slate-600">Minimum CLI: {minimum}.
+    {upgrade && ' Choose a newer CLI version and rebuild the agent image before enabling this model.'}</span>;
+}
+
+function rowName(model: ModelInfo, group: boolean, catalog: ReadonlyMap<string, CatalogModel>) {
+  return catalog.get(model.id)?.name ?? (group ? getModelDisplayName(model.id) : model.name);
 }
 
 const NARROW_LABEL = 'block text-[11px] font-medium text-slate-600 sm:hidden';
@@ -106,18 +138,22 @@ function ModelTriggerField({
 }
 
 const ModelSelector: React.FC<ModelSelectorProps> = ({
-  agentType, agentAlias, supportedModels, defaultModel, availableModelIds = [], groups, modelDetails, modelCustomLabels, modelReasoningLevels,
+  agentType, agentAlias, supportedModels, defaultModel, availableModelIds = [], catalogRows, effectiveVersion, groups, modelDetails, modelCustomLabels, modelReasoningLevels,
   errors, onModelToggle, onDefaultModelChange, onSelectAll, onDeselectAll, onCustomLabelChange,
   onReasoningLevelChange
 }) => {
   const defaultGroupName = useId();
   const [revealedTrigger, setRevealedTrigger] = useState<string>();
+  const catalogById = React.useMemo(() => new Map(catalogRows?.map(row => [row.id, row])), [catalogRows]);
   const cell = 'min-w-0 px-3 py-1.5 sm:table-cell sm:px-2';
   const renderModel = (model: ReturnType<typeof buildSelectableModels>[number], unavailable: boolean, defaultDisabled: boolean) => {
-    const modelName = groups && !unavailable ? getModelDisplayName(model.id) : model.name;
+    const modelName = rowName(model, Boolean(groups) && !unavailable, catalogById);
     const contextWindow = model.contextWindow || modelDetails?.[model.id]?.contextWindow;
     const isSupported = supportedModels.includes(model.id);
+    const needsUpgrade = modelNeedsUpgrade(model, effectiveVersion);
     const isDefault = defaultModel === model.id;
+    const retentionNote = retentionNoteId(agentType, model.id, defaultGroupName);
+    const controls = modelControls(needsUpgrade, isSupported, isDefault, defaultDisabled);
     const modelCustomLabel = modelCustomLabels?.[model.id] || '';
     const supportedReasoningLevels = getReasoningLevelsForAgentType(agentType, model.id);
     const modelReasoningLevel = modelReasoningLevels?.[model.id] || '';
@@ -133,8 +169,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             <input
               type="checkbox"
               checked={isSupported}
+              disabled={controls.disableEnable}
               onChange={() => onModelToggle(model.id)}
               aria-label={modelName}
+              aria-describedby={retentionNote}
               className="size-4 accent-primary-600 focus:ring-primary-500 cursor-pointer"
             />
             <span className={NARROW_LABEL}>Use</span>
@@ -146,8 +184,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               type="radio"
               name={defaultGroupName}
               checked={isDefault}
-              disabled={!isSupported || defaultDisabled}
+              disabled={controls.disableDefault}
               aria-label={`Set ${modelName} as default`}
+              aria-describedby={retentionNote}
               onChange={() => onDefaultModelChange(model.id)}
               className="size-4 accent-primary-600 focus:ring-primary-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title={defaultModelTitle(isSupported, defaultDisabled)}
@@ -165,6 +204,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             )}
             {showRoutingLabels && <span className="break-all font-mono text-[11px] text-slate-600" title="Model alias">{model.shortAlias}</span>}
           </div>
+          <ModelRetentionNote id={retentionNote} />
+          <MinimumVersion minimum={model.minAgentVersion} upgrade={needsUpgrade} />
         </th>
         <td role="cell" className={`${cell} order-4 col-span-2 sm:w-[27%]`}>
           <ModelTriggerField modelName={modelName} isSupported={isSupported} githubLabel={githubLabel || undefined}
@@ -211,6 +252,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   );
 
   return <div>
+    <p className="mb-1.5 text-xs text-slate-600">Effective CLI: {effectiveVersion ?? 'unknown'}.</p>
     {!groups && (
       <div className="mb-1.5 flex justify-between">
         <span className="text-sm font-medium text-gray-700">{modelHeading(agentType)}</span>
@@ -226,7 +268,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         {groups ? groups.map(group => {
           const unavailable = Boolean(group.unavailable);
           const defaultDisabled = unavailable || Boolean(group.disableDefaults);
-          const rows = buildSelectableModels(agentType, group.modelIds, false).map(model => renderModel(model, unavailable, defaultDisabled));
+          const rows = buildSelectableModels(agentType, group.modelIds, false).map(model => renderModel(catalogById.get(model.id) ?? model, unavailable, defaultDisabled));
           return group.unavailable ? (
             <details key={group.label}>
               <summary className="cursor-pointer bg-gray-100 px-3 py-2 text-sm font-medium text-gray-700">{group.label}</summary>
@@ -238,7 +280,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               {modelTable(rows, group.label)}
             </section>
           );
-        }) : modelTable(buildStandardSelectableModels(agentType, availableModelIds, supportedModels, defaultModel)
+        }) : modelTable(buildStandardSelectableModels(agentType, availableModelIds, supportedModels, defaultModel, catalogRows)
           .map(model => renderModel(model, false, false)), 'Supported models')}
       </div>
     )}

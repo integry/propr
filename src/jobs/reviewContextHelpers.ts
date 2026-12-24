@@ -15,7 +15,7 @@ import {
     type ReviewInputCeiling,
     type ReviewRouteDescriptor,
 } from '@propr/shared';
-import type { AnalysisResult } from '@propr/core';
+import type { Agent, AnalysisResult } from '@propr/core';
 import { fetchLinkedIssueContext, buildCommentHistory } from './prCommentJobHelpers.js';
 import { fetchAllComments, fetchPRFiles, fetchPRFileContents, formatFileContents } from './prCommentJobUtils.js';
 import { assemblePRDiff, preparePRDiffWithOrder } from './prDiffFormatting.js';
@@ -99,6 +99,14 @@ export interface ReviewBudgetSettings {
 export interface ReviewerBudget {
     capacity: ReviewInputCapacity;
     ceiling: ReviewInputCeiling;
+}
+
+/** Resolve only after choosing the physical agent: a configured pin does not identify its active image. */
+export async function resolvePhysicalReviewerBudget(agent: Agent, model: string, settings: ReviewBudgetSettings): Promise<ReviewerBudget> {
+    return resolveReviewerBudget({
+        agentType: agent.config.type, model, runtimeEnv: agent.config.envVars,
+        verifiedCliVersion: await agent.verifiedCliVersionForModel?.(model),
+    }, settings);
 }
 
 /**

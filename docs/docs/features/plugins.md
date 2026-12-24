@@ -804,7 +804,7 @@ export const onTaskEvent = definePluginHandler<PluginEventInput>(async (input, c
 | `ctx.repositories` | The repository limit (`owner/repo` list), or `null` for all repositories. |
 | `ctx.propr` | ProPR, limited to the granted permissions and the repository limit (below). |
 | `ctx.http(connection?)` | `fetch`-like outbound HTTPS to the manifest's `outboundHosts` (and the hosts of its `outboundHostsFromSettings` URLs) only. With a `token` connection name, its credential is injected. With a `signing_secret` connection name, ProPR signs each request. |
-| `ctx.state` | A small JSON key-value store for this installation: `get`, `set`, `delete`, `keys(prefix?)`, and `update(key, change)`, an atomic read-and-replace. |
+| `ctx.state` | A small JSON key-value store for this installation: `get`, `set`, `delete`, `keys(prefix?)`, `update(key, change)` and `updatePair([first, second], change)` for atomic updates. |
 | `ctx.log` | `debug`, `info`, `warn`, `error(message, fields?)`: structured lines returned with the run, redacted. |
 | `ctx.signal` | Aborted when the handler runs past its 30 second limit. |
 
@@ -899,8 +899,12 @@ pull request maps to that chat thread". Handlers can run at the same time, in
 several ProPR processes: a `get` followed by a `set` can overwrite what another
 handler wrote in between. `update(key, current => next)` reads and replaces a
 key atomically; `change` must not await, and returns `undefined` to leave the
-value unchanged. It is kept when the plugin is disabled
-and deleted when it is uninstalled.
+value unchanged. To maintain an invariant spanning two distinct keys,
+`updatePair([first, second], ([a, b]) => [changeA, changeB])` reads both keys
+and commits both changes atomically. Each change is `undefined` (leave as is),
+`{kind: 'delete'}` or `{kind: 'set', value: next}`. The callback is synchronous;
+all changes roll back on error, cancellation or a state limit. State is kept
+when the plugin is disabled and deleted when it is uninstalled.
 
 ### Imports
 

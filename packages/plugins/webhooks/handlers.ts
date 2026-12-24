@@ -112,6 +112,11 @@ async function saveProgress(ctx: PluginContext, key: string, progress: Progress)
 
 export interface WebhookDeliveryResult extends Json { event: string; delivered: string[] }
 
+function skipped(ctx: PluginContext, event: string): WebhookDeliveryResult {
+  ctx.log.info('No webhook endpoint matched this event. No request was sent on this attempt.');
+  return { event, delivered: [] };
+}
+
 /**
  * The handler of every subscribed event: one POST to each target whose
  * selection takes the event. A retry sends only to the targets that did not
@@ -126,7 +131,8 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
   const { event } = input;
   const name = eventName(event);
   const targets = webhookTargets(ctx.settings).filter(target => outboundWebhookEventSelected(target, event));
-  if (!targets.length) return { event: name, delivered: [] };
+  // A retry may have receipts for endpoints which have since been removed or deselected.
+  if (!targets.length && input.attempt === 1) return skipped(ctx, name);
   const key = `${PROGRESS_PREFIX}${input.deliveryId}`;
   const now = Date.now();
   if (input.attempt === 1) await pruneProgress(ctx, now);
@@ -169,11 +175,16 @@ export const deliver = definePluginHandler<PluginEventInput, WebhookDeliveryResu
       await record(target, failure, index < pending.length - 1);
     }
   }
-  const delivered = targets.filter(t => progress.sent.includes(t.name)).map(t => t.name);
+  // Keep the usual target ordering, followed by receipts from endpoints no longer selected.
+  // Removing a destination withdraws work still owed, not proof of an earlier successful send.
+  const delivered = [...new Set([...targets.map(t => t.name), ...progress.sent])].filter(id => progress.sent.includes(id));
   const refused = targets.flatMap(t => (Object.hasOwn(progress.refused, t.name) ? [progress.refused[t.name]] : []));
   if (!transient.length && !refused.length) {
     if (stored) await ctx.state.delete(key);
-    return { event: name, delivered };
+    if (delivered.length && delivered.length === saved?.sent.length) {
+      ctx.log.info('The event was already delivered on an earlier attempt. No additional request was sent on this attempt.');
+    }
+    return delivered.length ? { event: name, delivered } : skipped(ctx, name);
   }
   // Not every target has it: an automatic retry, or a manual Retry of the failed delivery, needs what was sent (and refused).
   if (transient.length || delivered.length) await saveProgress(ctx, key, progress);

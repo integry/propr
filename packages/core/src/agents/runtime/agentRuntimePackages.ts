@@ -1,3 +1,5 @@
+import { AGENT_RUNTIME_BUILD_QUEUE_NAME } from '../../queue/queueCompatibility.js';
+export { AGENT_RUNTIME_BUILD_QUEUE_NAME };
 import crypto from 'node:crypto';
 import logger from '../../utils/logger.js';
 import { getConfig, saveConfig } from '../../config/configStore.js';
@@ -18,7 +20,6 @@ import { acceptRemoteAgentRuntimePackages, buildOutcomeWithoutDocker, normalizeR
 
 export { validateAgentRuntimePackages, type RuntimePackageValidation };
 
-export const AGENT_RUNTIME_BUILD_QUEUE_NAME = 'agent-runtime-build';
 const CONFIG_KEY = AGENT_RUNTIME_PACKAGES_CONFIG_KEY;
 const IMAGE_REFERENCE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/;
 const SAFE_USER = /^[A-Za-z0-9_.:-]+$/;

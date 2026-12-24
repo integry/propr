@@ -1,6 +1,7 @@
 // PR review context budgeting shared by the worker, API validation, CLI, MCP and
 // Settings UI. The worker is the only component that measures prompt text; the
 // UI uses the same capacity table to preview the effective allowance.
+import { claude56MinimumVersion, meetsClaudeCliMinimum } from './claudeCompatibility.js';
 import { MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import { getModelInfoWithAntigravityCompatibility } from './antigravityCompatibility.js';
 
@@ -69,6 +70,8 @@ export interface ReviewRouteDescriptor {
   model: string;
   /** Agent container environment; only runtime context switches are read. */
   runtimeEnv?: Record<string, string | undefined>;
+  /** CLI version inspected on the active execution image, never the requested pin. */
+  verifiedCliVersion?: string;
 }
 
 export interface ReviewInputCapacity {
@@ -93,14 +96,14 @@ export const REVIEW_OUTPUT_TOKEN_RESERVE = 32000;
 /** Conservative window for a model the routed runtime does not know. */
 export const REVIEW_FALLBACK_CONTEXT_WINDOW = 200000;
 
-// Claude Code 2.1.326 (AGENT_DEFAULTS.claude.defaultCliVersion) bundled model
-// catalog: models flagged `native_1m` run with a 1,000,000-token window; the
+// In the bundled Claude Code catalog, `native_1m` models use 1,000,000 tokens;
 // other models run with the runtime's 200,000-token default unless the model
 // name carries the `[1m]` suffix. ProPR does not add that suffix, and
 // CLAUDE_CODE_DISABLE_1M_CONTEXT forces the 200,000-token window.
+// Claude Code 2.1.357 reports 1M by default for both explicit 5.6 model IDs.
 const CLAUDE_CODE_NATIVE_1M_MODELS = new Set([
-  'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-  'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5', 'claude-mythos-5-1',
+  'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6',
+  'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5', 'claude-mythos-5-1',
 ]);
 const CLAUDE_CODE_200K_MODELS = new Set([
   'claude-3-5-haiku', 'claude-3-5-sonnet', 'claude-3-7-sonnet', 'claude-haiku-4-5',
@@ -186,8 +189,13 @@ function buildCapacity(
 }
 
 function resolveClaudeCodeCapacity(route: ReviewRouteDescriptor): ReviewInputCapacity {
-  const { id, oneMillionSuffix } = normalizeClaudeModelId(route.model);
+  const minimum = claude56MinimumVersion(route.model);
+  const { id, oneMillionSuffix } = normalizeClaudeModelId(minimum ? route.model.split(':').pop()! : route.model);
   const oneMillionDisabled = isTruthyEnv(route.runtimeEnv?.CLAUDE_CODE_DISABLE_1M_CONTEXT);
+  if (minimum && meetsClaudeCliMinimum(route.verifiedCliVersion, minimum) !== true) {
+    return buildCapacity(route, CLAUDE_CODE_DEFAULT_WINDOW, CLAUDE_CODE_RUNTIME_RESERVE, 'fallback',
+      'Claude Code 5.6 support is not verified on this execution image; using 200K.', 'anthropic-calibrated');
+  }
   const known = CLAUDE_CODE_NATIVE_1M_MODELS.has(id) || CLAUDE_CODE_200K_MODELS.has(id);
   const oneMillion = !oneMillionDisabled && known && (CLAUDE_CODE_NATIVE_1M_MODELS.has(id) || oneMillionSuffix);
   if (!known) {

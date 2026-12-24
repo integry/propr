@@ -18,7 +18,16 @@ import {
 } from './pluginWebhookDestinations.js';
 
 const pluginId = OUTBOUND_WEBHOOK_PLUGIN_ID;
-const jsonSettings = (manifest: PluginManifest, settings: PluginSettingValues) => ({ ...defaultPluginSettings(manifest.settings), ...settings });
+/** Unused numbered slots inherit the manifest defaults instead of freezing a
+ * selection at install time. Other default settings still persist normally. */
+export function pluginInstallationDefaults(manifest: PluginManifest): PluginSettingValues {
+  const defaults = defaultPluginSettings(manifest.settings);
+  if (manifest.id === pluginId) for (const slot of OUTBOUND_WEBHOOK_LEGACY_SLOTS) {
+    const endpoint = legacyWebhookEndpoint(defaults, slot);
+    if (!endpoint.url && !endpoint.repositories.length) delete defaults[`target${slot}Events`];
+  }
+  return defaults;
+}
 const exactList = (a: string[], b: string[]) => a.length === b.length && a.every(item => b.includes(item));
 const eventOptions = (manifest: PluginManifest) => [...new Set(manifest.contributes.subscriptions.map(subscription => subscription.on))];
 
@@ -110,13 +119,18 @@ function requireInstallation(loaded: Awaited<ReturnType<PluginStore['load']>>) {
   return { row: loaded.row, manifest: loaded.manifest, secrets: loaded.secrets };
 }
 
-function writeLegacySettings(manifest: PluginManifest, row: PluginInstallationRow, id: string, value: OutboundWebhookEndpointInput | null) {
+function writeLegacySettings(row: PluginInstallationRow, id: string, value: OutboundWebhookEndpointInput | null) {
   const slot = legacyWebhookSlot(id)!;
-  const previous = jsonSettings(manifest, installationRecord(row).settings);
-  const defaults = legacyWebhookEndpoint(defaultPluginSettings(manifest.settings), slot);
-  if (value) previous[`target${slot}Url`] = value.url;
-  else delete previous[`target${slot}Url`];
-  previous[`target${slot}Events`] = value?.events ?? defaults.events;
+  const previous = { ...installationRecord(row).settings };
+  // Do not materialize defaults for unrelated slots or persist a removed slot's
+  // event defaults: on the next manifest expansion those would look like drafts.
+  if (value) {
+    previous[`target${slot}Url`] = value.url;
+    previous[`target${slot}Events`] = value.events;
+  } else {
+    delete previous[`target${slot}Url`];
+    delete previous[`target${slot}Events`];
+  }
   if (value?.repositories.length) previous[`target${slot}Repositories`] = value.repositories;
   else delete previous[`target${slot}Repositories`];
   return { settings: JSON.stringify(previous) };
@@ -174,7 +188,7 @@ export async function changeOutboundWebhookEndpoint(store: PluginStore, actor: s
       new URL(endpoint.url).href === new URL(value.url).href)) throw new PluginError(409, 'That endpoint URL is already configured');
 
     const now = store.now();
-    const settings = legacyWebhookSlot(id) ? writeLegacySettings(current.manifest, current.row, id, value) : {};
+    const settings = legacyWebhookSlot(id) ? writeLegacySettings(current.row, id, value) : {};
     if (!legacyWebhookSlot(id)) await writeManagedDestination(trx, { row: current.row, id, now, type: action.type, value });
     if (!value) await trx('plugin_secrets').where({ plugin_id: pluginId, connection_name: outboundWebhookConnection(id) }).delete();
     else if (value.signingSecret) await saveSigningSecret(trx, store, { actor, id, secret: value.signingSecret, now });

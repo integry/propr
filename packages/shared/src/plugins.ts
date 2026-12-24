@@ -32,7 +32,7 @@ export type PluginCategory = typeof PLUGIN_CATEGORIES[number];
 /** What a plugin's handlers may do. A closed set: anything not listed here cannot be requested. */
 export const PLUGIN_PERMISSIONS = [
   'events.read',
-  'tasks.read', 'tasks.create',
+  'tasks.read', 'tasks.create', 'tasks.followup',
   'issues.read', 'issues.create', 'issues.comment',
   'pull_requests.read', 'pull_requests.comment',
   'labels.write',
@@ -45,6 +45,7 @@ export const PLUGIN_PERMISSION_DESCRIPTIONS: Record<PluginPermission, string> = 
   'events.read': 'Receive ProPR task, pull request and automation events',
   'tasks.read': 'Read tasks and their status',
   'tasks.create': 'Start tasks',
+  'tasks.followup': 'Send follow-up instructions to existing linked work',
   'issues.read': 'Read issues of the repositories it is enabled for',
   'issues.create': 'Create issues',
   'issues.comment': 'Comment on issues',
@@ -465,7 +466,7 @@ const RESERVED_WEBHOOK_HEADERS = ['host', 'content-length', 'content-type', 'coo
  */
 export const PLUGIN_WEBHOOK_CREDENTIAL_HEADERS: readonly string[] = ['authorization', 'proxy-authorization'];
 /** Inbound webhook verification schemes; ProPR verifies a request before any plugin code runs. */
-export const PLUGIN_WEBHOOK_SCHEMES = ['hmac-sha256', 'slack-v0', 'token-header'] as const;
+export const PLUGIN_WEBHOOK_SCHEMES = ['hmac-sha256', 'slack-v0', 'token-header', 'discord-ed25519'] as const;
 export type PluginWebhookScheme = typeof PLUGIN_WEBHOOK_SCHEMES[number];
 /**
  * How ProPR verifies an inbound webhook, with a `signing_secret` connection:
@@ -475,6 +476,7 @@ export type PluginWebhookScheme = typeof PLUGIN_WEBHOOK_SCHEMES[number];
  */
 export const pluginWebhookVerificationSchema = z.discriminatedUnion('scheme', [
   z.strictObject({ scheme: z.literal('hmac-sha256'), header: pluginHeaderNameSchema, prefix: headerPrefixSchema.optional(), encoding: z.enum(['hex', 'base64']).default('hex'), connection: keySchema }),
+  z.strictObject({ scheme: z.literal('discord-ed25519'), connection: keySchema }),
   z.strictObject({ scheme: z.literal('slack-v0'), connection: keySchema }),
   z.strictObject({ scheme: z.literal('token-header'), header: pluginHeaderNameSchema, prefix: headerPrefixSchema.optional(), connection: keySchema }),
 ]);
@@ -495,6 +497,7 @@ export const pluginWebhookSchema = z.strictObject({
 export type PluginWebhook = z.infer<typeof pluginWebhookSchema>;
 /** The headers a webhook's verification reads: never stored, logged or handed to the handler. */
 export function pluginWebhookVerificationHeaders(verification: PluginWebhookVerification): string[] {
+  if (verification.scheme === 'discord-ed25519') return ['x-signature-ed25519', 'x-signature-timestamp'];
   return verification.scheme === 'slack-v0' ? ['x-slack-signature', 'x-slack-request-timestamp'] : [verification.header];
 }
 
@@ -610,6 +613,10 @@ function checkConnectionReferences(manifest: z.infer<typeof pluginManifestObject
   manifest.contributes.webhooks.forEach((webhook, index) => {
     const at = ['contributes', 'webhooks', index];
     expect(webhook.verification.connection, 'signing_secret', [...at, 'verification', 'connection'], `Webhook ${webhook.name}`);
+    if (webhook.verification.scheme === 'discord-ed25519' &&
+        (manifest.id !== 'discord' || webhook.name !== 'interactions' || webhook.handler !== 'onDiscordCommand' || webhook.respond || webhook.deliveryIdHeader)) {
+      issue('Discord interaction verification is reserved for the official Discord interactions command handler', at);
+    }
     const verified = pluginWebhookVerificationHeaders(webhook.verification);
     for (const header of [...verified, ...(webhook.deliveryIdHeader ? [webhook.deliveryIdHeader] : [])].filter(h => RESERVED_WEBHOOK_HEADERS.includes(h))) issue(`Webhook ${webhook.name} cannot use header ${header}`, at);
     if (webhook.deliveryIdHeader && PLUGIN_WEBHOOK_CREDENTIAL_HEADERS.includes(webhook.deliveryIdHeader)) issue(`Webhook ${webhook.name} cannot use the credential header ${webhook.deliveryIdHeader} as its delivery id`, [...at, 'deliveryIdHeader']);

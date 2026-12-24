@@ -18,16 +18,25 @@
 # include amd64 binNMU suffixes, so do not build this Dockerfile for arm64
 # until those pins are split per architecture.
 ARG AGENT_PLATFORM=linux/amd64
-ARG UV_VERSION=0.8.17
+# Explicit version overrides keep selecting that tag; default builds use the
+# literal manifest-list pins below. Full UV_IMAGE / AGENT_NODE_IMAGE overrides
+# can also name an explicitly pinned custom image.
+ARG UV_VERSION
+ARG UV_IMAGE=${UV_VERSION:+ghcr.io/astral-sh/uv:${UV_VERSION}}
 # The node base is pinned to an exact release because `final` re-declares that
 # image's ENV (NODE_VERSION, YARN_VERSION) after flattening. Bump both
 # together; agent-base fails if they disagree with the base image.
-ARG AGENT_NODE_VERSION=22.23.4
-ARG AGENT_YARN_VERSION=1.22.22
-FROM --platform=${AGENT_PLATFORM} ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
-
-FROM --platform=${AGENT_PLATFORM} node:${AGENT_NODE_VERSION}-bookworm-slim AS agent-base
+ARG AGENT_NODE_DEFAULT_VERSION=22.23.4
 ARG AGENT_NODE_VERSION
+ARG AGENT_NODE_IMAGE=${AGENT_NODE_VERSION:+node:${AGENT_NODE_VERSION}-bookworm-slim}
+ARG AGENT_YARN_VERSION=1.22.22
+FROM --platform=${AGENT_PLATFORM} ghcr.io/astral-sh/uv:0.8.17@sha256:e4644cb5bd56fdc2c5ea3ee0525d9d21eed1603bccd6a21f887a938be7e85be1 AS uv-pinned
+FROM --platform=${AGENT_PLATFORM} ${UV_IMAGE:-uv-pinned} AS uv-bin
+
+FROM --platform=${AGENT_PLATFORM} node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node-pinned
+FROM --platform=${AGENT_PLATFORM} ${AGENT_NODE_IMAGE:-node-pinned} AS agent-base
+ARG AGENT_NODE_DEFAULT_VERSION
+ARG AGENT_NODE_VERSION=${AGENT_NODE_DEFAULT_VERSION}
 ARG AGENT_YARN_VERSION
 
 # These package prefixes intentionally constrain the apt install set while
@@ -165,7 +174,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CLAUDE_CLI_VERSION=2.1.357
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -241,7 +250,7 @@ RUN set -eu; \
 
 FROM agent-base AS pi-cli
 # Pi needs Node >= 22.19.0; agent-base pins AGENT_NODE_VERSION (22.23.x).
-ARG PI_CLI_VERSION=1.10.0
+ARG PI_CLI_VERSION=1.11.0
 USER root
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
     && npm cache clean --force \
@@ -299,9 +308,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.6.1
-ARG ANTIGRAVITY_CLI_RELEASE_ID=5833254750781440
-ARG ANTIGRAVITY_CLI_SHA512=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
+ARG ANTIGRAVITY_CLI_VERSION=1.6.2
+ARG ANTIGRAVITY_CLI_RELEASE_ID=5702762789470208
+ARG ANTIGRAVITY_CLI_SHA512=97ce6d696c04f8cc871a92097c043e0f9d092298963a7ec2af8d9b5f72d83dc2b62ebb067fbf2ab8d4d06bbabb91408504dbfd24f93f557fd39d40088cdae971
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -520,15 +529,16 @@ WORKDIR /home/node/workspace
 # pin keeps a bare `FROM scratch` from labelling the amd64 contents with the
 # build host's architecture.
 FROM --platform=${AGENT_PLATFORM} scratch AS final
-ARG AGENT_NODE_VERSION
+ARG AGENT_NODE_DEFAULT_VERSION
+ARG AGENT_NODE_VERSION=${AGENT_NODE_DEFAULT_VERSION}
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.352
+ARG CLAUDE_CLI_VERSION=2.1.357
 ARG CODEX_CLI_VERSION=0.179.0
-ARG ANTIGRAVITY_CLI_VERSION=1.6.1
+ARG ANTIGRAVITY_CLI_VERSION=1.6.2
 ARG OPENCODE_CLI_VERSION=2.6.6
 ARG VIBE_CLI_VERSION=3.2.7
 ARG GROK_CLI_VERSION=2.0.25
-ARG PI_CLI_VERSION=1.10.0
+ARG PI_CLI_VERSION=1.11.0
 ARG AGENT_TANK_CLI_VERSION=0.11.0
 
 LABEL dev.propr.agent-bundle="true" \

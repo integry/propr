@@ -330,6 +330,11 @@ export interface AgentRuntimeUpdated {
   runtime: string | string[];
 }
 
+/** The exact advertised revision to apply. */
+export interface ApplyModelCatalog {
+  revision: string;
+}
+
 /** Users that can be assigned to issues and pull requests of a repository. */
 export interface AssignableUsers {
   users: AttributedUser[];
@@ -612,18 +617,55 @@ export interface DotWakeEmailSettings {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
+  /** Enabled monitored repositories. */
+  repositories: string[];
+  /** Explicit pins per repository, including inactive connections. Missing or empty means use all eligible connections. */
+  repoRouting: {
+    [key: string]: {
+      connectionId: string;
+      generation: string;
+    }[];
+  };
+  /** Currently eligible Dot worker connections; names and email addresses do not authorize a worker. */
+  workers: Array<{
+    enabled: boolean;
+    /** A single Dot email address, or an empty string when disabled. */
+    recipient: string;
+    connectionId: string;
+    generation: string;
+    label: string;
+    /** Most recent successful work check on this registration, not a live availability signal. */
+    lastCheckedAt: string | null;
+  }>;
   /** The server has relay settings; this is not a delivery check. */
   relayConfigured: boolean;
   /** The configured sender address, without credentials. */
   sender: string | null;
 }
 
-/** Change the optional Dot email wake-up preferences. */
-export interface DotWakeEmailUpdate {
+/** Set a repository route, name a worker, or change optional email wake-up preferences. */
+export type DotWakeEmailUpdate = {
   enabled: boolean;
   /** A single Dot email address, or an empty string when disabled. */
   recipient: string;
-}
+} | {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  connectionId: string;
+  generation: string;
+  label: string;
+} | {
+  repository: string;
+  connections: {
+    connectionId: string;
+    generation: string;
+  }[];
+  expectedConnections?: {
+    connectionId: string;
+    generation: string;
+  }[];
+};
 
 /** A refused queue action. */
 export interface EpicQueueActionError {
@@ -1406,8 +1448,11 @@ export interface InstanceRepositoryInventory {
 
 /** The Sprites this instance created, from the Sprites organization of its token. */
 export interface InstanceSprites {
-  /** A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance. */
+  /** A Sprites token is configured in Settings or in the environment. */
   configured: boolean;
+  tokenSource?: "settings" | "environment" | "none";
+  /** A previously verified fallback changed or was removed. A new credential needs verification before use. */
+  fallbackChanged?: "changed" | "removed";
   /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
   prefix: string | null;
   count: number;
@@ -1562,6 +1607,36 @@ export interface McpSetup {
     name: string;
     lastUsedAt?: string | null;
   }>;
+}
+
+/** Catalog available to coding-agent model selectors. No account selections are changed. */
+export interface ModelCatalogStatus {
+  installed: {
+    source: "bundled" | "downloaded";
+    revision: string;
+    changedAt: string | null;
+    reconciledWithBundled?: boolean;
+    agents: {
+      [key: string]: Array<{
+        id: string;
+        name: string;
+        shortName: string;
+        shortAlias: string;
+        githubLabel: string;
+        contextWindow: string;
+        maxTokens: number;
+        openRouterId: string;
+        lifecycle: "active" | "legacy";
+        minAgentVersion?: string;
+        cliEffort?: boolean;
+      }>;
+    };
+  };
+  available: {
+    revision: string;
+    changedAt: string;
+  } | null;
+  check: "current" | "available" | "unavailable";
 }
 
 export interface NotificationUnreadCount {
@@ -1912,7 +1987,7 @@ export interface PluginDetailResponse {
       category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
       homepage: string;
       permissions: Array<{
-        name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
+        name: "events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
         description: string;
       }>;
       connections: Array<{
@@ -1979,7 +2054,7 @@ export interface PluginDetailResponse {
           name: string;
           description: string;
           /** How ProPR verifies the webhook's requests. */
-          scheme: "hmac-sha256" | "slack-v0" | "token-header";
+          scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
         }>;
         /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
         runnerProviders: Array<{
@@ -2022,7 +2097,7 @@ export interface PluginDetailResponse {
       };
       /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
       repositories: string[] | null;
-      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
       /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
       acknowledgements: {
         [key: string]: {
@@ -2066,7 +2141,7 @@ export interface PluginDetailResponse {
     }>;
     /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
     needsApproval: boolean;
-    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     pendingAcknowledgements: {
       server: string;
       package: string;
@@ -2288,7 +2363,7 @@ export interface PluginView {
     category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
     homepage: string;
     permissions: Array<{
-      name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
+      name: "events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
       description: string;
     }>;
     connections: Array<{
@@ -2355,7 +2430,7 @@ export interface PluginView {
         name: string;
         description: string;
         /** How ProPR verifies the webhook's requests. */
-        scheme: "hmac-sha256" | "slack-v0" | "token-header";
+        scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
       }>;
       /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
       runnerProviders: Array<{
@@ -2398,7 +2473,7 @@ export interface PluginView {
     };
     /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
     repositories: string[] | null;
-    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
     acknowledgements: {
       [key: string]: {
@@ -2442,7 +2517,7 @@ export interface PluginView {
   }>;
   /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
   needsApproval: boolean;
-  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
   pendingAcknowledgements: {
     server: string;
     package: string;
@@ -2541,7 +2616,7 @@ export interface PluginWebhooksResponse {
   webhooks: Array<{
     name: string;
     description: string;
-    scheme: "hmac-sha256" | "slack-v0" | "token-header";
+    scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
     /** `/api/plugins/<installation key>/hooks/<name>`. The key is unguessable: treat the URL as a secret. */
     path: string;
     /** The full URL; null when the instance has no public base URL. */
@@ -2665,6 +2740,60 @@ export interface ProprUpdateStatus {
     /** When the idle detector looked. */
     checkedAt: string;
   } | null;
+}
+
+/** Opt in or out for this provider only. */
+export interface ProviderAccountGroupToggle {
+  enabled: boolean;
+}
+
+/** Enabled native groups and structural model coverage, not live quota. */
+export interface ProviderAccountGroups {
+  providers: Array<"codex" | "claude" | "antigravity" | "grok" | "opencode" | "vibe" | "pi">;
+  coverage: {
+    codex?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    claude?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    antigravity?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    grok?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    opencode?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    vibe?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    pi?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+  };
 }
 
 /** The full settings of a provider-backed runner, replacing its current ones; validated as on creation. */
@@ -3047,6 +3176,8 @@ export interface RunnerStatus {
     effective: number | null;
   };
   running: number;
+  /** Admission time of the oldest slot this revoked runner definition still holds; null if unknown. */
+  oldestHeldSince?: string | null;
   waiting: number;
   waitReasons: {
     globalLimit: number;
@@ -3077,6 +3208,8 @@ export interface RunnerStatus {
     publicKeyFingerprint: string | null;
     enrolmentTokenExpiresAt: string | null;
     enrolledAt: string | null;
+    /** When the enrolled machine was revoked; not a heartbeat or slot acquisition time. */
+    revokedAt?: string | null;
     labels: string[];
   } | null;
   provider: {
@@ -3160,6 +3293,17 @@ export interface SpriteCapacity {
 /** New maximum number of task Sprites. */
 export interface SpriteCapacityRequest {
   poolSize: number;
+}
+
+export interface SpriteTokenRequest {
+  /** A Sprites token, or null to clear the saved token or verify a changed environment fallback. */
+  token: string | null;
+}
+
+export interface SpriteTokenStatus {
+  source: "settings" | "environment" | "none";
+  organization?: string;
+  free?: number;
 }
 
 /** Protocol for new Sprite tasks and logins. Defaults to Sprites 1. */

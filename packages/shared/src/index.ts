@@ -1,6 +1,10 @@
 /** Temporary release gate for the experimental dashboard AI activity strip; saved opt-ins remain intact. */
 export const DASHBOARD_AI_ACTIVITY_AVAILABLE: boolean = false;
 
+export { bundledModelCatalog, serializeModelCatalog, type CatalogModel, type ModelCatalog, type ModelCatalogManifest } from './modelCatalogFeed.js';
+export * from './modelCatalogValidation.js';
+export { isLegacyCatalogModel } from './modelCatalogLifecycle.js';
+
 // Export all model definitions
 export {
   type AgentType,
@@ -645,7 +649,7 @@ export { ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_COMPATIBILITY_ALIASES, ge
 export { ANTIGRAVITY_FILE_TOKEN_ENV, ANTIGRAVITY_FILE_TOKEN_SIGN_IN_COMMAND, ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_KEYRING_MARKER_FILE, ANTIGRAVITY_KEYRING_LOGIN_GUIDANCE, ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, antigravityMissingLoginReason, isAntigravityMissingLoginOutput, antigravityLoginFailureReason, type AntigravityMissingLoginOptions } from './antigravityKeyringLogin.js';
 export { OPENCODE_RETIRED_MODEL_ROUTES, OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, retiredOpenCodeModelLabel } from './openCodeCompatibility.js';
 export { PI_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, currentPiModel } from './piCompatibility.js';
-export { claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
+export { claude56MinimumVersion, configuredClaudeCliVersion, meetsClaudeCliMinimum, claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
 export * from './goalBlockers.js';
 export * from './goalWait.js';
 
@@ -688,6 +692,7 @@ export * from './commands.js';
 export * from './plugins.js';
 export * from './pluginInstallations.js';
 export * from './pluginSdk.js';
+export * from './discordPluginCommands.js';
 export * from './pluginRunnerProviders.js';
 export * from './runnerStatus.js';
 export * from './pluginDeliveries.js';
@@ -777,3 +782,5 @@ export * from './pluginDestinationLimits.js';
 export * from './pluginWebhookDestinations.js';
 export * from './pluginChatWebhookDestinations.js';
 export * from './slackPluginSetup.js';
+
+export * from './providerAccountGroups.js';

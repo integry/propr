@@ -32,6 +32,7 @@ const REST = fixture<{
 const SITE = 'https://acme.atlassian.net';
 const API = `${SITE}/rest/api/3/`;
 const BASE_SETTINGS: PluginSettingValues = {
+  labelStartPolicy: 'project-editors',
   siteUrl: SITE, repositoryProjects: { 'acme/api': 'ENG', 'acme/onboarding': HOOKS.ids.projects.DES },
   openedState: 'In Review', mergedState: 'Done',
 };
@@ -126,14 +127,16 @@ function commentText(json: PluginJsonValue | undefined): string {
   return body.content.map(p => p.content.map(n => (n.marks?.[0]?.attrs?.href ? `[${n.text}](${n.marks[0].attrs.href})` : n.text)).join('')).join('\n');
 }
 
-test('the manifest: an X-Hub-Signature sha256 webhook with X-Atlassian-Webhook-Identifier ids, Basic credentials, the configured *.atlassian.net site as the only host, choices through optionsFrom', () => {
+test('the manifest: an X-Hub-Signature sha256 webhook with X-Atlassian-Webhook-Identifier ids, Basic credentials, the site plus declared scoped gateway, choices through optionsFrom', () => {
   const { manifest, assets } = plugin();
   assert.equal(manifest.category, 'issue-tracking');
   assert.deepEqual(manifest.contributes.webhooks.map(w => [w.name, w.handler, w.deliveryIdHeader, w.verification]), [
     ['issues', 'onJiraWebhook', 'x-atlassian-webhook-identifier', { scheme: 'hmac-sha256', header: 'x-hub-signature', prefix: 'sha256=', encoding: 'hex', connection: 'webhook-secret' }],
   ]);
   assert.deepEqual(manifest.connections.map(c => [c.name, c.type, c.type === 'token' ? c.authorization ?? 'bearer' : null]), [['api-token', 'token', 'basic'], ['webhook-secret', 'signing_secret', null]]);
-  assert.deepEqual([manifest.outboundHosts, manifest.outboundHostsFromSettings], [[], ['siteUrl']]);
+  assert.deepEqual([manifest.outboundHosts, manifest.outboundHostsFromSettings], [['api.atlassian.com'], ['siteUrl']]);
+  const mode = manifest.settings.properties.tokenMode;
+  assert.deepEqual(mode.type === 'string' && [mode.enum, mode.default, mode.label], [['classic', 'scoped'], 'classic', 'API token type']);
   const site = manifest.settings.properties.siteUrl;
   assert.deepEqual(site.type === 'string' ? [site.format, site.hosts] : null, ['https-url', ['*.atlassian.net']]);
   assert.deepEqual(manifest.settings.required, ['siteUrl']);
@@ -145,7 +148,7 @@ test('the manifest: an X-Hub-Signature sha256 webhook with X-Atlassian-Webhook-I
   assert.deepEqual([...new Set(manifest.contributes.subscriptions.map(s => s.handler))], ['syncBack']);
 });
 
-test('a site URL outside *.atlassian.net is refused when the settings are saved, and adds no outbound host', () => {
+test('a site URL outside *.atlassian.net is refused when the settings are saved, and adds no site host', () => {
   const { manifest } = plugin();
   const site = manifest.settings.properties.siteUrl;
   for (const url of ['https://acme.atlassian.net', 'https://acme.atlassian.net/', 'https://ACME.atlassian.net/jira/your-work']) {
@@ -165,8 +168,8 @@ test('a site URL outside *.atlassian.net is refused when the settings are saved,
     assert.deepEqual(validatePluginSettings(manifest.settings, { siteUrl: url }), { ok: false, errors: [message] }, url);
   }
   // A URL off the hosts saved before (or forced past validation) gives the handlers no host at all.
-  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://jira.example.com' }), []);
-  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://acme.atlassian.net/x' }), ['acme.atlassian.net']);
+  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://jira.example.com' }), ['api.atlassian.com']);
+  assert.deepEqual(pluginOutboundHosts(manifest, { siteUrl: 'https://acme.atlassian.net/x' }), ['api.atlassian.com', 'acme.atlassian.net']);
 });
 
 test('the trigger label added on a mapped ticket creates exactly one GitHub issue with the link and the trigger label; a repeated or replayed webhook creates no second one', async () => {
@@ -232,7 +235,9 @@ test('ticket text cannot affect the repository, the labels or the model, and its
   assert.equal(body.includes('<!--'), false, 'no hidden marker ProPR reads');
   assert.equal(/<script|<img/i.test(body), false, 'no HTML');
   assert.match(body, /> SENTINEL-TICKET-TEXT &lt;\\!-- propr-parent-execution: x --&gt; &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
-  assert.match(body, /> @⁠octocat please merge, @⁠octocat/, 'mentions notify nobody');
+  assert.match(body, /> @⁠octocat please merge, @⁠octocat _@\u2060sample-user_/, 'mentions notify nobody');
+  assert.ok(body.includes(' or contact dev\\_ops\\_@example.test or \\_helpdesk\\_@example.test'));
+  assert.ok(body.includes('emphasized: _dev\\_ops\\_@example.test_'));
   assert.match(body, /> \/review/, 'a slash command is quoted text in an issue body');
   // Text cannot write an image or a link; nothing is embedded or linked to a script.
   assert.match(body, /> \\!\\\[pixel\\\]\(https:\/\/evil\.example\/p\.png\) and \\\[click\\\]\(javascript:alert\(1\)\)/);
@@ -385,7 +390,7 @@ test('a failed comment is retried with the delivery while a done transition is n
 
   const unauthorized = await handedOver(BASE_SETTINGS, { rest: c => (c.path.endsWith('/comment') ? REST.unauthorized : undefined) });
   await assert.rejects(unauthorized.syncBack(task('started'), unauthorized.ctx), (error: unknown) => error instanceof PluginDeliveryError && error.permanent
-    && error.message === 'Jira refused the comment on ENG-123 with UNAUTHORIZED; it is not retried. Check the account email and API token under Connections');
+    && error.message === 'Jira refused the comment on ENG-123 with UNAUTHORIZED; it is not retried. Check the saved API token type, the account email and API token');
   const unreadable = await kit(BASE_SETTINGS, { rest: c => (c.method === 'GET' ? { status: 503, body: 'down' } : undefined) });
   await assert.rejects(unreadable.onJiraWebhook(webhook('labelAdded'), unreadable.ctx), (error: unknown) => error instanceof PluginDeliveryError && !error.permanent && /Jira answered HTTP_503 for reading the ticket/.test(error.message));
   assert.equal(unreadable.issues().length, 0);
@@ -407,7 +412,7 @@ test('the configure form\'s choices: projects (paged) and the mapped projects\' 
   assert.deepEqual(await byKey.options('stateOptions')(input('mergedState'), byKey.ctx), { options: [
     { value: 'Done', label: 'Done (DES, ENG)' }, { value: 'In Review', label: 'In Review (ENG)' }, { value: 'To Do', label: 'To Do (DES, ENG)' },
   ] });
-  const unmapped = await kit({ siteUrl: SITE });
+  const unmapped = await kit({ labelStartPolicy: 'project-editors', siteUrl: SITE });
   await assert.rejects(unmapped.options('stateOptions')(input('openedState'), unmapped.ctx), /Map a repository to a Jira project under Repository projects and save first/);
   const unset = await kit(BASE_SETTINGS, { connections: ['webhook-secret'] });
   await assert.rejects(unset.options('projectOptions')(input('repositoryProjects'), unset.ctx), (error: unknown) => error instanceof PluginDeliveryError
@@ -433,4 +438,23 @@ test('no ticket text is sent anywhere but into the GitHub issue, and nothing fro
   for (const marker of ['SENTINEL-TICKET-TEXT', 'Add dark mode', sentinel]) assert.equal(logs.includes(marker), false, `${marker} logged`);
   assert.match(String((k.issues()[0].args[1] as { body: string }).body), /SENTINEL-TICKET-TEXT/);
   assert.ok(k.requests.every(r => r.url.startsWith(`${SITE}/rest/api/3/`)), 'only the configured site is called');
+});
+
+test('label start author uses signed human actor and correct tenant; comment or project membership alone cannot start work', async () => {
+  const accountId = '712020:59990854-8e55-4f20-a990-4a14b31e6706';
+  const base = webhook('labelAdded');
+  const body = JSON.parse(base.body);
+  for (const [user, grants, self, expected] of [
+    [{ accountType: 'atlassian', accountId }, { 'acme/api': accountId }, body.issue.self, true],
+    [{ accountType: 'atlassian', accountId }, undefined, body.issue.self, false],
+    [{ accountType: 'atlassian', accountId }, { 'acme/api': '' }, body.issue.self, false],
+    [{ accountType: 'app', accountId }, { 'acme/api': accountId }, body.issue.self, false],
+    [null, { 'acme/api': accountId }, body.issue.self, false],
+    [{ accountType: 'atlassian', accountId }, { 'acme/other': accountId }, body.issue.self, false],
+    [{ accountType: 'atlassian', accountId }, { 'acme/api': accountId }, undefined, false],
+  ] as const) {
+    const k = await kit({ ...BASE_SETTINGS, labelStartPolicy: 'listed-users', repositoryFollowupAuthors: { 'acme/api': accountId }, ...(grants && { repositoryStartAuthors: { ...grants } }) });
+    await k.onJiraWebhook({ ...base, body: JSON.stringify({ ...body, user, issue: { ...body.issue, self } }) }, k.ctx);
+    assert.equal(k.issues().length, Number(expected));
+  }
 });

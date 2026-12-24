@@ -5,7 +5,7 @@ import { mockConfiguration } from './coding-agents-configuration.fixtures';
 const claude = {
   id: 'claude-config', type: 'claude' as const, alias: 'claude', enabled: true,
   dockerImage: 'propr/agent:test', configPath: AGENT_DEFAULTS.claude.configPath,
-  supportedModels: AGENT_MODELS.claude.map(model => model.id), defaultModel: 'claude-opus-5-5',
+  supportedModels: AGENT_MODELS.claude.map(model => model.id), defaultModel: 'claude-opus-5-6',
 };
 
 for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
@@ -20,7 +20,7 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     const card = pane.locator('.coding-agent-card');
     await expect(card.getByText('Ready', { exact: true })).toBeVisible();
     const trigger = card.getByRole('button', { name: 'More actions for claude' });
-    const model = card.getByRole('button', { name: 'Copy opus55', exact: true });
+    const model = card.getByRole('button', { name: 'Copy opus56', exact: true });
     const before = await model.boundingBox();
     expect(before).not.toBeNull();
     await trigger.click();

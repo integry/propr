@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { jobDataForStorage } from './agentCapacitySnapshot.js';
 import { logger } from '@propr/core';
 import type { Logger } from 'pino';
 import fs from 'fs-extra';
@@ -174,6 +175,8 @@ export interface LinkedIssueResult {
     acceptanceCriteria?: AcceptanceCriterion[];
     /** Linked issues some or all of whose criteria the total cap left out. */
     acceptanceCriteriaOmittedIssues?: number[];
+    /** Linked issues whose criteria could not be fully parsed. */
+    acceptanceCriteriaUnparsedIssues?: number[];
     /** Every fetched linked issue's full, untruncated body, in link order; read for its scope exclusions. */
     issueBodies?: Array<{ number: number; body: string }>;
 }
@@ -291,10 +294,11 @@ export async function fetchLinkedIssueContext(
     const bodyHtml = bodyHtmlParts.length > 0 ? bodyHtmlParts.join('\n') : undefined;
     // Every fetched linked issue contributes its criteria, in link order.
     const bodies = [...issueBodies].map(([number, body]) => ({ number, body }));
-    const { criteria, omittedIssueNumbers } = extractLinkedIssuesAcceptanceCriteria(bodies);
+    const { criteria, omittedIssueNumbers, unparsedIssueNumbers } = extractLinkedIssuesAcceptanceCriteria(bodies);
     return {
         context: originalTaskSpec, linkedIssueNumber, linkedIssue, bodyHtml, linkedIssueLabels,
         acceptanceCriteria: criteria, acceptanceCriteriaOmittedIssues: omittedIssueNumbers, issueBodies: bodies,
+        ...(unparsedIssueNumbers && { acceptanceCriteriaUnparsedIssues: unparsedIssueNumbers }),
     };
 }
 
@@ -439,10 +443,11 @@ interface UpdateTaskTitleOptions {
 export async function updateTaskTitleForPR(options: UpdateTaskTitleOptions): Promise<void> {
     const { taskId, jobData, stateManager, correlatedLogger, linkedIssueNumber } = options;
 
+    const safeJobData = jobDataForStorage(jobData, 'history');
     // Add linkedIssueNumber to jobData for DB storage
     const jobDataWithIssue = linkedIssueNumber
-        ? { ...jobData, issueNumber: linkedIssueNumber }
-        : jobData;
+        ? { ...safeJobData, issueNumber: linkedIssueNumber }
+        : safeJobData;
 
     try {
         await db('tasks').where({ task_id: taskId }).update({ initial_job_data: JSON.stringify(jobDataWithIssue) });

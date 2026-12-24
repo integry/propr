@@ -39,6 +39,14 @@ describe('runner:update', () => {
     expect(applyRunnerUpdate(runners, update({ change: 'load', load }))![0].load).toEqual(load);
   });
 
+  it('re-reads a changed positive revoked slot count instead of retaining the wrong oldest age', () => {
+    const revoked = { ...macRunner, connection: 'revoked' as const, running: 2, oldestHeldSince: '2026-12-13T16:00:00Z' };
+    expect(applyRunnerUpdate([revoked], update({ running: 1 }))).toBeNull();
+    expect(applyRunnerUpdate([revoked], update({ running: 3 }))).toBeNull();
+    expect(applyRunnerUpdate([revoked], update({ waiting: 1 }))![0]).toMatchObject({ running: 2, oldestHeldSince: revoked.oldestHeldSince });
+    expect(applyRunnerUpdate([revoked], update({ running: 0 }))![0].running).toBe(0);
+  });
+
   it('fans load out by enrolled id only but keeps admission counts on the listed definition', () => {
     const runners = [
       { ...macRunner, id: 'gpu' }, { ...macRunner, id: 'gpu-alt' },

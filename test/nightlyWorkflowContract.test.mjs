@@ -34,17 +34,20 @@ const green = () => ({
   'full-tests': { result: 'success', outputs: { full_tests: 'success' } },
   'e2e-tests': { result: 'success', outputs: { e2e_config: 'success', e2e_tests: 'success' } },
   'native-electron': { result: 'success' },
+  'credential-broker': { result: 'success' },
   'desktop-package': { result: 'success' },
   'desktop-connect': { result: 'success' },
 });
 
 test('live execution requires the entire prerequisite job and canonical suite output to succeed', () => {
-  assert.deepEqual(live.needs, ['full-tests']);
+  assert.deepEqual(live.needs, ['full-tests', 'credential-broker']);
   for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
     for (const outcome of ['success', 'failure', 'cancelled', 'skipped', '']) {
-      const needs = { 'full-tests': { result, outputs: { full_tests: outcome } } };
-      assert.equal(evaluate(live.if, { needs }), result === 'success' && outcome === 'success');
-      assert.equal(evaluate(live.if, { needs, success: false }), false);
+      for (const broker of ['success', 'failure', 'cancelled', 'skipped', undefined]) {
+        const needs = { 'full-tests': { result, outputs: { full_tests: outcome } }, 'credential-broker': { result: broker } };
+        assert.equal(evaluate(live.if, { needs }), result === 'success' && outcome === 'success' && broker === 'success');
+        assert.equal(evaluate(live.if, { needs, success: false }), false);
+      }
     }
   }
   for (const outcome of ['success', 'failure', 'skipped', 'cancelled']) {
@@ -138,7 +141,7 @@ test('nightly configuration rejects task budgets that cannot fit both model phas
 
 test('both consumers observe both jobs; every missing or non-success result blocks all-checks-passed', () => {
   for (const id of ['desktop-nightly-download', 'nightly-health']) {
-    for (const dependency of ['full-tests', 'e2e-tests']) assert.ok(jobs[id].needs.includes(dependency));
+    for (const dependency of ['full-tests', 'e2e-tests', 'credential-broker']) assert.ok(jobs[id].needs.includes(dependency));
   }
   for (const job of ['full-tests', 'e2e-tests']) {
     for (const field of ['result', ...Object.keys(jobs[job].outputs)]) {
@@ -152,6 +155,12 @@ test('both consumers observe both jobs; every missing or non-success result bloc
         if (field === 'result') assert.equal(nightlyOutcome(needs), outcome === 'failure' ? 'failure' : 'unknown');
       }
     }
+  }
+  for (const result of ['failure', 'cancelled', 'skipped', undefined]) {
+    const needs = green();
+    needs['credential-broker'].result = result;
+    assert.equal(classifyNightly(readNightlyChecks(needs)).releaseValidationCandidate, false);
+    assert.equal(nightlyOutcome(needs), result === 'failure' ? 'failure' : 'unknown');
   }
   assert.equal(classifyNightly(readNightlyChecks(green())).nightly, 'passed');
 });
@@ -198,4 +207,23 @@ test('canonical full discovery runs each unit once and keeps live tests separate
       assert.equal(evaluate(gate.if, { steps: { ...outcomes, [id]: { outcome: 'failure' } } }), true);
     }
   }
+});
+
+test('nightly moves exactly one unit to a blocking hosted non-root job', () => {
+  const broker = jobs['credential-broker'];
+  const command = broker.steps.at(-1);
+  const relocatedFile = step(full, 'full_tests').env.PROPR_TEST_SUITE_RELOCATED_FILE;
+  assert.equal(broker['runs-on'], 'ubuntu-24.04');
+  assert.equal(command['continue-on-error'], undefined);
+  assert.match(command.run, /^test "\$\(id -u\)" -ne 0\n/m);
+  const [, hostedFile] = command.run.trim().split('\n').at(-1).match(/^node scripts\/run-test-suite\.mjs (\S+)$/);
+  assert.equal(hostedFile, relocatedFile);
+  const allKeys = planRun().units.map(unitKey);
+  const selfHosted = planRun({ relocatedFile }).units.map(unitKey);
+  const hosted = planRun({ requestedFiles: [hostedFile] }).units.map(unitKey);
+  assert.deepEqual(hosted, [`file:${relocatedFile}`]);
+  assert.deepEqual(selfHosted, allKeys.filter(key => key !== hosted[0]));
+  assert.throws(() => planRun({ relocatedFile: 'missing.test.ts' }), /one discovered test file/);
+  assert.throws(() => planRun({ relocatedFile, requestedFiles: [hostedFile] }), /unsharded full-suite discovery/);
+  assert.throws(() => planRun({ relocatedFile, shard: { index: 1, count: 2 } }), /unsharded full-suite discovery/);
 });

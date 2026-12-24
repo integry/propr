@@ -1,5 +1,5 @@
 import { PluginDeliveryError, isInstanceEventStream, type PluginContext, type PluginEventInput } from '@propr/shared';
-import { MUTED_DESTINATION, type ChatDeliveryResult } from '../_shared/chatDelivery.js';
+import { MUTED_DESTINATION, filteredChatNotification, type ChatDeliveryResult } from '../_shared/chatDelivery.js';
 import { eventName } from '../_shared/eventSelection.js';
 import { NOTIFICATION_SETTINGS, buildNotification } from '../_shared/notifications.js';
 import { SlackApiError, deliveryFailure, postMessage } from './api.js';
@@ -32,8 +32,8 @@ export async function deliverAppNotification(input: PluginEventInput, ctx: Plugi
   const { event } = input;
   const name = eventName(event);
   const notification = buildNotification(event, ctx.settings);
-  if (!notification) return { event: name, kind: null, destination: null, skipped: 'not_selected', thread: null };
-  if (muted(ctx, event.repository)) return { event: name, kind: notification.kind, destination: null, skipped: 'muted', thread: null };
+  if (!notification) return { ...filteredChatNotification(ctx, name, null, 'not_selected'), thread: null };
+  if (muted(ctx, event.repository)) return { ...filteredChatNotification(ctx, name, notification.kind, 'muted'), thread: null };
 
   const instance = isInstanceEventStream(event.repository);
   const found = instance ? null : await findThread(ctx, event.repository, event.prNumber, event.issueNumber);

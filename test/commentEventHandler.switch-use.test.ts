@@ -64,9 +64,10 @@ await mock.module('bullmq', {
                 getDelayed: mock.fn(async () => mockDelayedJobs),
                 getJobs: mock.fn(async () => [...mockActiveJobs, ...mockWaitingJobs, ...mockDelayedJobs]),
                 keys: { delayed: mockDelayedKey },
-                client: Promise.resolve({
+                toKey: () => mockDelayedKey,
+                getBackend: () => ({ client: Promise.resolve({
                     zscore: async (key: string, id: string) => key === mockDelayedKey && id in mockDelayedRunAt ? String(mockDelayedRunAt[id] * 0x1000) : null,
-                }),
+                }) }),
             };
         },
         QueueEvents: function QueueEvents() {
@@ -246,8 +247,8 @@ after(async () => {
 // Canonical models behind the bare aliases. Promoting a new default Claude
 // model retargets an alias, so the /switch and /use expectations read them from
 // here rather than repeating the ids.
-const CANONICAL_OPUS_MODEL = 'claude-opus-5-5';
-const CANONICAL_SONNET_MODEL = 'claude-sonnet-5-5';
+const CANONICAL_OPUS_MODEL = 'claude-opus-5-6';
+const CANONICAL_SONNET_MODEL = 'claude-sonnet-5-6';
 const CANONICAL_HAIKU_MODEL = 'claude-haiku-5-5';
 
 function createMockRedis() {

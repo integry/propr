@@ -4,7 +4,7 @@ export interface InstanceCatalogAgent {
   /** Stable configuration identity. Omitted by older servers. */
   id?: string;
   /** Omitted by older servers; consumers should treat omission as direct. */
-  kind?: 'direct' | 'synthetic';
+  kind?: 'direct' | 'synthetic' | 'provider_group';
   alias: string;
   /** Agent runtime of a direct agent (e.g. `claude`). Omitted for synthetic agents and by older servers. */
   type?: AgentType;

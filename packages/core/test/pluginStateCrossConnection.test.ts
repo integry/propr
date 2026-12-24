@@ -65,3 +65,32 @@ test('negative check: with deferred transactions (no retry layer) the same updat
   assert.ok(failed.length > 0, 'a deferred read-then-write transaction loses the race instead of waiting');
   assert.ok(failed.every(r => /SQLITE_BUSY/.test(String((r.reason as { code?: string }).code ?? r.reason))), String(failed[0]?.reason));
 });
+
+test('two-key changes across separate SQLite connections are atomic, including rollback and deletion',async t=>{
+  const [api,daemon]=await twoProcesses(t,true);
+  await api.updatePair(['floor','binding'],()=>[{kind:'set',value:0},{kind:'set',value:0}]);
+  await Promise.all(Array.from({length:40},(_,i)=>(i%2?daemon:api).updatePair(['floor','binding'],([a,b])=>{
+    assert.equal(a,b,'each read sees a consistent committed pair');
+    return [{kind:'set',value:Number(a)+1},{kind:'set',value:Number(b)+1}];
+  })));
+  assert.equal(await api.get('floor'),40);assert.equal(await daemon.get('binding'),40);
+  await assert.rejects(api.updatePair(['floor','binding'],()=>[{kind:'set',value:41},{kind:'set',value:'x'.repeat(20*1024)}]),{code:'state_limit'});
+  assert.equal(await daemon.get('floor'),40);assert.equal(await daemon.get('binding'),40);
+  await assert.rejects(api.updatePair(['floor','floor'],()=>undefined),{code:'invalid_input'});
+  await assert.rejects(api.updatePair(['floor','binding'],()=>[{kind:'delete'},{kind:'set',value:'x'.repeat(20*1024)}]),{code:'state_limit'});
+  assert.equal(await daemon.get('floor'),40);assert.equal(await daemon.get('binding'),40);
+  await daemon.updatePair(['floor','binding'],()=>[{kind:'set',value:41},{kind:'delete'}]);
+  assert.equal(await api.get('floor'),41);assert.equal(await api.get('binding'),undefined);
+  await assert.rejects(api.updatePair(['floor','binding'],(async()=>{throw Error('async is refused');}) as unknown as ()=>undefined),{code:'invalid_input'});
+  await assert.rejects(api.updatePair(['floor','binding'],()=>[{kind:'delete'},{kind:'set',value:null,extra:true}] as unknown as import('@propr/shared').PluginStatePairChanges),{code:'invalid_input'});
+  assert.equal(await daemon.get('floor'),41);assert.equal(await daemon.get('binding'),undefined);
+});
+
+test('pair updates respect key capacity and a failed second write cannot leak the first',async t=>{
+  const [api,daemon]=await twoProcesses(t,true);
+  for(let i=0;i<256;i++)await api.set('key-'+i,i);
+  await assert.rejects(daemon.updatePair(['key-0','new-key'],()=>[{kind:'set',value:'changed'},{kind:'set',value:'overflow'}]),{code:'state_limit'});
+  assert.equal(await api.get('key-0'),0);assert.equal(await api.get('new-key'),undefined);
+  await daemon.updatePair(['key-0','new-key'],()=>[{kind:'delete'},{kind:'set',value:'replacement'}]);
+  assert.equal((await api.keys()).length,256);assert.equal(await api.get('key-0'),undefined);assert.equal(await api.get('new-key'),'replacement');
+});

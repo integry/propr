@@ -163,7 +163,24 @@ function extractMessageContentBlocks(content: unknown): ClaudeMessageContent[] |
   return null;
 }
 
+// The metrics writer stores the *message* as JSON. Antigravity emits an empty
+// system init and an empty result when the terminal answer repeats streamed
+// narration. Interpret those by row type, never by the shape of authored text.
+export function isEmptyStoredLifecycleMessage(row: ExecutionDetailRow): boolean {
+  if ((row.event_type !== 'system' && row.event_type !== 'result') || row.tool_name || row.metadata || !row.content) return false;
+  try {
+    const message = JSON.parse(row.content);
+    return !!message && Object.keys(message).length === 1 && Array.isArray(message.content) && message.content.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 function appendStoredMessageEvent(row: ExecutionDetailRow, context: ClaudeMessageContext): boolean {
+  if (isEmptyStoredLifecycleMessage(row)) {
+    if (row.is_error) context.events.push({ type: 'tool_result', result: 'Execution error', isError: true, timestamp: context.timestamp });
+    return true;
+  }
   if ((row.event_type !== 'user' && row.event_type !== 'assistant') || !row.content) return false;
   let message: unknown;
   try {

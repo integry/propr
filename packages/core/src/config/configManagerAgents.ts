@@ -145,11 +145,15 @@ export async function saveAgents(agents: AgentConfig[]): Promise<boolean> {
 
 export async function migrateAgentConfigs(): Promise<boolean> {
     try {
+        // Keep the catalog store out of callers that only need settings
+        // helpers, such as Agent Tank settings migration.
+        const { hasInstalledModelCatalog } = await import('./modelCatalogStore.js');
+        const preserveUnlisted = await hasInstalledModelCatalog();
         const agents = await getConfigStrict<AgentConfig[]>('agents', []);
         let migrated = false;
 
         for (const agent of agents) {
-            migrated = migrateAgentConfig(agent) || migrated;
+            migrated = migrateAgentConfig(agent, preserveUnlisted) || migrated;
         }
 
         const bundleImage = generateAgentBundleImageTag(getAgentCliVersionMatrix(agents), computeContentHash());

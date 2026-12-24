@@ -37,9 +37,9 @@ test('Antigravity agent build uses a versioned artifact with a pinned checksum',
   assert.match(dockerfile, /antigravity-cli\/\$\{ANTIGRAVITY_CLI_VERSION\}-\$\{ANTIGRAVITY_CLI_RELEASE_ID\}/);
 });
 
-test('the Antigravity 1.6.1 login launches agy without arguments and waits for a new file token', () => {
+test('the Antigravity 1.6.2 login launches agy without arguments and waits for a new file token', () => {
   const versions = [...dockerfile.matchAll(/^ARG ANTIGRAVITY_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
-  assert.deepEqual(versions, ['1.6.1', '1.6.1'], 'Recheck the interactive login and file token when changing the CLI pin');
+  assert.deepEqual(versions, ['1.6.2', '1.6.2'], 'Recheck the interactive login and file token when changing the CLI pin');
 
   const home = mkdtempSync(join(tmpdir(), 'propr-antigravity-login-'));
   try {
@@ -165,11 +165,12 @@ test('the published agent image is one layer copied from the image build stage',
 });
 
 test('the single-layer agent image re-declares the layered image config exactly', () => {
-  const nodeVersion = dockerfile.match(/^ARG AGENT_NODE_VERSION=(\d+\.\d+\.\d+)$/m)?.[1];
+  const nodeVersion = dockerfile.match(/^ARG AGENT_NODE_DEFAULT_VERSION=(\d+\.\d+\.\d+)$/m)?.[1];
   const yarnVersion = dockerfile.match(/^ARG AGENT_YARN_VERSION=(\d+\.\d+\.\d+)$/m)?.[1];
   assert.ok(nodeVersion, 'the node base must be pinned to an exact release');
   assert.ok(yarnVersion);
-  assert.match(dockerfile, /node:\$\{AGENT_NODE_VERSION\}-bookworm-slim AS agent-base$/m);
+  assert.match(dockerfile, new RegExp(`node:${nodeVersion.replaceAll('.', '\\.')}\\-bookworm-slim@sha256:[a-f0-9]{64} AS node-pinned$`, 'm'));
+  assert.match(dockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} \$\{AGENT_NODE_IMAGE:-node-pinned\} AS agent-base$/m);
 
   const baseStage = dockerfile.slice(dockerfile.indexOf('AS agent-base\n'), dockerfile.indexOf('FROM agent-base AS claude-cli'));
   assert.match(baseStage, /test "\$NODE_VERSION" = "\$AGENT_NODE_VERSION"/);
@@ -191,7 +192,7 @@ test('the single-layer agent image re-declares the layered image config exactly'
     'AGY_CLI_DISABLE_AUTO_UPDATE=true',
   ]);
   assert.equal(finalStage.match(/^ENV\b/gm)?.length, 1);
-  assert.match(finalStage, /^ARG AGENT_NODE_VERSION$/m);
+  assert.match(finalStage, /^ARG AGENT_NODE_VERSION=\$\{AGENT_NODE_DEFAULT_VERSION\}$/m);
   assert.match(finalStage, /^ARG AGENT_YARN_VERSION$/m);
   assert.match(finalStage, /^USER node$/m);
   assert.match(finalStage, /^WORKDIR \/home\/node\/workspace$/m);

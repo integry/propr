@@ -1,3 +1,4 @@
+import { reservedAccountAlias } from '@propr/shared';
 export interface PlanIssueSelectionAgent {
     alias: string;
     enabled: boolean;
@@ -22,6 +23,10 @@ export function getPlanIssueDefaultSelection(
     const registryDefaultAgent = registryDefaultAlias
         ? enabledAgents.find(agent => agent.alias === registryDefaultAlias)
         : undefined;
+    const requested = configuredDefaultAlias || registryDefaultAlias;
+    if (requested && reservedAccountAlias(requested) && !enabledAgents.some(agent => agent.alias === requested)) {
+        return { agent_alias: requested, model_name: null };
+    }
     const selectedAgent = configuredAgent ?? registryDefaultAgent ?? enabledAgents[0];
 
     return {

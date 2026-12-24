@@ -23,23 +23,26 @@ export async function checkQueuedSubscriptionUsage(
     job: { data: AgentCapacityDeferralData },
     requested: AgentCapacityRequest[] | (() => Promise<AgentCapacityRequest[]>),
     options: {
+        taskId?: string;
         loadConfigs?: typeof import('@propr/core').loadSyntheticAgents;
         getRegistry?: () => Promise<Pick<import('@propr/core').AgentRegistry, 'beginRoutingSession'>>;
     } = {},
 ): Promise<void> {
     const waitBudgetExhausted = (job.data.subscriptionUsageDeferrals ?? 0) >= MAX_SUBSCRIPTION_DEFERRALS;
-    const loadConfigs = options.loadConfigs ?? (await import('@propr/core')).loadSyntheticAgents;
+    const loadConfigs = options.loadConfigs ?? (await import('@propr/core')).loadRoutableAgents;
     // Some small worker fixtures do not load the package's configuration API.
     if (!loadConfigs) return;
-    const capped = new Set((await loadConfigs()).filter(config => config.enabled && config.models.some(model =>
-        model.enabled && model.members.some(member => member.enabled && member.usageLimits))).map(config => config.alias));
+    const capped = new Set((await loadConfigs()).filter(config => config.enabled && ('providerAccountType' in config || config.models.some(model =>
+        model.enabled && model.members.some(member => member.enabled && member.usageLimits)))).map(config => config.alias));
     if (!capped.size) return;
     const requests = (typeof requested === 'function' ? await requested() : requested).filter(request => capped.has(request.agentAlias));
     if (!requests.length) return;
     const registry = options.getRegistry ? await options.getRegistry() : (await import('@propr/core')).AgentRegistry.getInstance();
     if (!options.getRegistry && 'ensureInitialized' in registry && typeof registry.ensureInitialized === 'function') await registry.ensureInitialized();
     await Promise.all(requests.map(async request => {
+        const previous = job.data.agentCapacitySelections?.find(item => item.requestedAlias === request.agentAlias && (item.requestedModel ?? '') === (request.model ?? ''));
         const session = registry.beginRoutingSession({ requestedAgentAlias: request.agentAlias, requestedModel: request.model,
+            ...(options.taskId ? { taskId: options.taskId } : {}), ...(previous?.accountScope ? { pinnedMemberId: previous.memberId, pinnedAccountScope: previous.accountScope, pinnedDirectAlias: previous.directAlias } : {}), preflightOnly: true,
             ...(request.rejectDotFor ? { rejectDotFor: request.rejectDotFor } : {}), });
         try {
             await session.assertSubscriptionUsageAvailable();

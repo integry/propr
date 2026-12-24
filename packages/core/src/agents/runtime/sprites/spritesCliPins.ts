@@ -20,7 +20,10 @@ export function readSpritesCliPins(root = projectRoot()): SpritesCliPins {
     if (cached) return cached;
     const dockerfile = readFileSync(path.join(root, 'Dockerfile.agent'), 'utf8');
     const pins = Object.fromEntries(pinNames.map(name => {
-        const value = new RegExp(`^ARG ${name}=([a-zA-Z0-9.+_-]+)$`, 'm').exec(dockerfile)?.[1];
+        const value = new RegExp(`^ARG ${name}=([a-zA-Z0-9.+_-]+)$`, 'm').exec(dockerfile)?.[1]
+            // UV_VERSION is now an optional build override. The shipped default
+            // lives in the literal pinned FROM; a Sprite still installs its tag.
+            ?? (name === 'UV_VERSION' ? /^FROM (?:--platform=\S+ )?ghcr\.io\/astral-sh\/uv:([a-zA-Z0-9.+_-]+)@sha256:[a-f0-9]{64} AS uv-pinned$/m.exec(dockerfile)?.[1] : undefined);
         if (!value) throw new Error(`Missing ${name} pin in Dockerfile.agent`);
         return [name, value];
     })) as SpritesCliPins;

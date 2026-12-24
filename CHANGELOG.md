@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Automatic provider account selection**: opt in per physical coding-agent provider to rotate new tasks across eligible accounts with the selected model. Verified applicable subscription quota informs rotation for Codex, Claude, Antigravity and Grok; missing quota, OpenCode, Vibe and Pi use round robin. Existing account pins and cross-agent synthetic pools are unchanged.
+
+- **Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Claude model catalog
+  (`llm-claude-opus56`, `llm-claude-sonnet56`, 1M context). Opus 5.6 is now the
+  default Claude model and the target of the plain `opus` alias; Sonnet 5.6 is
+  the target of `sonnet`. Both keep the 5.5 prices ($4 / $20 and $2 / $10 per
+  MTok). Claude Opus 5.5 and Claude Sonnet 5.5 move to legacy and stay
+  selectable through `llm-claude-opus55`, `llm-claude-sonnet55` and their
+  explicit aliases. Claude agents still defaulting to Opus 5.5 (or Opus 5) are
+  migrated once when first offered 5.6. To stay on Opus 5.5, select it as the
+  agent default; later restarts preserve that choice. With Claude or Pi's
+  Anthropic provider, Opus 5.6 requires 30-day data retention unless Anthropic
+  confirms your organization qualifies for zero data retention (ZDR).
+  Both models require Claude Code 2.1.354 or later. ProPR bundles 2.1.357
+  as a one-time exception to its stable-only policy (npm `latest`, not `stable`,
+  at the time of the bump). Accounts with an older CLI pin keep their
+  existing default until they upgrade; 5.5 remains selectable afterwards.
+  Antigravity and OpenCode keep their 5.5 entries.
+- **Pi Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Pi catalog as
+  `pi-anthropic/claude-opus-5-6` (`llm-pi-opus56`, `pi-opus56`) and
+  `pi-anthropic/claude-sonnet-5-6` (`llm-pi-sonnet56`, `pi-sonnet56`), 1M
+  context, for Pi 1.11.0 or later. Pi Claude Opus 5.5 and Sonnet 5.5 move to
+  legacy and stay selectable through `llm-pi-opus55` and `llm-pi-sonnet55`.
 - **Runners: agent runs on other machines.** A machine with Docker joins an
   instance with `propr runner join <url> --token <token> --no-connect && propr runner install`
   (a systemd unit on Linux, a launchd user agent on macOS). It dials out, so it
@@ -89,6 +112,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled agent versions (December 22 update).** Pi 1.11.0, with ProPR's own
+  `@earendil-works/pi-ai` moved to 1.11.0 to match Pi. Pi 1.11.0 adds Claude
+  Opus 5.6 and Sonnet 5.6 to its `anthropic` provider. The CLI flags ProPR
+  passes and Pi's built-in login providers are unchanged.
+- **Bundled Antigravity CLI 1.6.2 (December 22 update).** The agent image
+  pins Antigravity CLI 1.6.2 (release `5702762789470208`, SHA-512 checked
+  against the official release manifest). Model labels, aliases and other
+  agent versions are unchanged. For ProPR's headless runs, print mode (`-p`)
+  no longer hangs, `--print-timeout` also bounds slash commands such as the
+  goal launch, `--model` is no longer overridden by a model in `--settings`,
+  an edit with no replacement text is rejected, and up to 16 tool calls run
+  in parallel. Gemini Helium is now built into the binary's model catalog.
+  From 1.6.2 a saved `allow` rule no longer overrides an `ask` rule for the
+  same target; the permissions ProPR writes for repository inspection have
+  no `ask` rules, so its runs cannot wait for an approval.
 - **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
   `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
   Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's

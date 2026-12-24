@@ -360,6 +360,11 @@ Files run serially within each shard with fresh data directories and an
 isolated Redis flush between files. Native workspace suites such as `propr-ui`
 are split into eight workspace parts. Docs preparation runs once in its own job.
 
+The PR workflow gives each shard job 55 minutes, including checkout, dependency
+installation, builds and artifact upload. The earlier 45-minute cap interrupted
+two hosted jobs in their final workspace part after all 401 preceding units
+passed. This extra headroom does not change the per-unit limit or coverage.
+
 Every unit is bounded by the same per-unit timeout (`PROPR_TEST_TIMEOUT_MS`,
 180s by default). `propr-ui` once crossed it as a single unit and failed the
 nightly suite with no earlier signal, so the timing report now also lists the

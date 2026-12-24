@@ -1,4 +1,5 @@
 import type { Stats } from 'node:fs';
+import type { ProviderAccountFingerprint } from '../../services/providerAccountFingerprint.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -97,7 +98,9 @@ function sameDatabaseFiles(before: (Stats | undefined)[], after: (Stats | undefi
         if (stat.dev !== current.dev || stat.ino !== current.ino || stat.size !== current.size) return false;
         // A read transaction can update shared-memory read marks. Actual
         // committed schema content lives in the database and WAL, not SHM.
-        return sidecars[index] === '-shm' || (stat.mtimeMs === current.mtimeMs && stat.ctimeMs === current.ctimeMs);
+        if (sidecars[index] === '-shm') return true;
+        // As root, SQLite chowns the WAL or journal it opens, which changes only its ctime.
+        return stat.mtimeMs === current.mtimeMs && (sidecars[index] !== '' || stat.ctimeMs === current.ctimeMs);
     });
 }
 
@@ -197,6 +200,26 @@ export function mergeOpenCodeLogin(incoming: Buffer, current?: Buffer): Buffer {
     const retained = previous.filter(row => !providers.has(row.integration_id));
     if (rows.some(row => retained.some(other => other.id === row.id))) throw new Error('OpenCode login identity conflict. Use a new managed agent.');
     return snapshot([...retained, ...rows]);
+}
+
+/** Only a digest of a uniquely selected active provider login, never rows, labels or secrets.
+ * Null means a recognized store has no such provider; undefined means invalid or ambiguous. */
+export function managedOpenCodeProviderCredentialContext(input: Buffer, provider: string, fingerprint: ProviderAccountFingerprint): { digest: string; configuration?: string } | null | undefined {
+    const rows = readRows(input, true);
+    if (!rows) return undefined;
+    const matches = rows.filter(row => row.integration_id === provider && row.active !== 0);
+    if (!matches.length) return null;
+    const contexts = matches.map(row => {
+        const entry = JSON.parse(row.value) as Record<string, unknown>, secret = openCodeEntrySecret(entry);
+        if (!secret) return undefined;
+        const ids = ['account_id', 'accountId', 'workspace_id', 'workspaceId'].flatMap(key => { const value = entry[key]; return typeof value === 'string' && value.trim() ? [value.trim()] : []; });
+        return {
+            digest: fingerprint('credential', secret),
+            ...(ids.length ? { configuration: fingerprint('configuration', JSON.stringify(ids)) } : {}),
+        };
+    });
+    if (contexts.some(value => !value)) return undefined;
+    return new Set(contexts.map(value => JSON.stringify(value))).size === 1 ? contexts[0] : undefined;
 }
 
 export function isManagedOpenCodeLogin(input: Buffer): boolean {

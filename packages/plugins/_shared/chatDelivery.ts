@@ -72,6 +72,12 @@ const transientStatus = (status: number) => status === 408 || status === 425 || 
 
 export interface ChatDeliveryResult { [key: string]: PluginJsonValue; event: string; kind: string | null; destination: string | null; skipped: string | null }
 
+/** No transport was attempted. Keep the Activity explanation and the machine-readable result in sync across delivery modes. */
+export function filteredChatNotification(ctx: PluginContext, event: string, kind: string | null, skipped: 'not_selected' | 'muted'): ChatDeliveryResult {
+  ctx.log.info(skipped === 'muted' ? 'No message sent on this attempt: this repository is muted.' : 'No message sent on this attempt: this notification was not selected.');
+  return { event, kind, destination: null, skipped };
+}
+
 /**
  * Post one subscribed event to its destination, or nothing when the `events`
  * setting does not select it or its repository is muted. A rate limit or a
@@ -80,13 +86,13 @@ export interface ChatDeliveryResult { [key: string]: PluginJsonValue; event: str
  * webhook URL, or a bad destination map marks the delivery failed with a
  * readable message.
  */
-export async function deliverChatNotification(service: ChatService, input: PluginEventInput, ctx: PluginContext): Promise<ChatDeliveryResult> {
+export async function deliverChatNotification(service: ChatService, input: PluginEventInput, ctx: PluginContext, onSent?: (response: import('@propr/shared').PluginHttpResponse) => Promise<void>): Promise<ChatDeliveryResult> {
   const { event } = input;
   const name = eventName(event);
   const notification = buildNotification(event, ctx.settings);
-  if (!notification) return { event: name, kind: null, destination: null, skipped: 'not_selected' };
+  if (!notification) return filteredChatNotification(ctx, name, null, 'not_selected');
   const resolution = resolveDestination(service, ctx.settings, event.repository);
-  if ('muted' in resolution) return { event: name, kind: notification.kind, destination: null, skipped: 'muted' };
+  if ('muted' in resolution) return filteredChatNotification(ctx, name, notification.kind, 'muted');
   if ('unavailable' in resolution) {
     ctx.log.info('Skipped: the named webhook for this repository is unavailable. Select another destination or mute this repository');
     return { event: name, kind: notification.kind, destination: null, skipped: 'destination_unavailable' };
@@ -98,9 +104,11 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
   }
   const body = JSON.stringify(service.render(notification));
 
+  let completedResponse: import('@propr/shared').PluginHttpResponse | undefined;
   let status: number; let retryAfter: string | undefined; let text = '';
   try {
     const response = await ctx.http(destination.connection)(PLUGIN_CONNECTION_URL, { method: 'POST', body, headers: { 'content-type': 'application/json' } });
+    if (response.ok) completedResponse = response;
     status = response.status; retryAfter = response.headers['retry-after'];
     if (!response.ok) text = (await response.text()).slice(0, 2_000);
   } catch (error) {
@@ -117,6 +125,7 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
     throw new PluginDeliveryError(`${service.name} could not be reached for ${destination.label}: ${sdk ? sdk.message : 'the request failed'}`);
   }
   if (status >= 200 && status < 300) {
+    if (completedResponse && onSent) await onSent(completedResponse);
     ctx.log.info(`Posted ${notification.kind} to ${destination.label}`, { destination: destination.connection, status });
     return { event: name, kind: notification.kind, destination: destination.connection, skipped: null };
   }

@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import type { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
 import {
+  reservedAccountAlias,
   syntheticAgentConfigsSchema,
   validateSyntheticAgentReferences,
   validateExecutableSyntheticDefault,
@@ -78,6 +79,9 @@ export function createSyntheticAgentConfigRoutes({
         loadPersistedSettingsRecord(configStore),
       ]);
       assertConfigRevision(req.body.expectedRevision, previousSyntheticAgents);
+      if (parsed.syntheticAgents.some(agent => reservedAccountAlias(agent.alias) && !previousSyntheticAgents.some(old => old.id === agent.id && old.alias === agent.alias))) {
+        throw new ConfigRouteError(409, { error: 'This alias is reserved for automatic provider account routing. Choose another alias.' });
+      }
       const validation = validateSyntheticAgentReferences(parsed.syntheticAgents, directAgents);
       if (validation.errors.length > 0) {
         throw new ConfigRouteError(400, { error: validation.errors.join('; ') });

@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import {
   defaultPluginSettings, pluginCommandTaskInstruction, type PluginManifest,
-  PLUGIN_CONNECTION_URL, PLUGIN_PERMISSIONS, PLUGIN_PROPR_OPERATIONS, PLUGIN_STATE_LIMITS, PluginSdkError, pluginOutboundHosts, pluginSecretUrlProblem,
+  PLUGIN_CONNECTION_URL, PLUGIN_PERMISSIONS, PLUGIN_PROPR_OPERATIONS, PLUGIN_STATE_LIMITS, checkedPluginStatePairChanges, PluginSdkError, pluginOutboundHosts, pluginSecretUrlProblem,
   type PluginConnection, type PluginContext, type PluginHttpRequestInit, type PluginHttpResponse, type PluginJsonValue, type PluginLogLevel, type PluginLogLine,
   type PluginPermission, type PluginProprClient, type PluginProprOperation, type PluginSettings, type PluginSettingValues,
 } from '@propr/shared';
@@ -77,6 +77,8 @@ const placeholders: { [K in PluginProprOperation]: (...args: never[]) => unknown
   getPullRequest: (repository: string, number: number) => ({ repository, number, title: '', state: 'open', url: '', labels: [], author: null, createdAt: '', updatedAt: '', draft: false, merged: false, headRef: '', baseRef: '', headSha: '' }),
   getIssue: (repository: string, number: number) => ({ repository, number, title: '', state: 'open', url: '', labels: [], author: null, createdAt: '', updatedAt: '' }),
   getTask: (taskId: string) => ({ taskId, repository: 'owner/repo', kind: 'implementation', issueNumber: null, prNumber: null, state: null, model: null, createdAt: '' }),
+  getLinkedWork: () => ({ state: 'none' }),
+  followUpLinkedWork: () => ({ state: 'unavailable' }),
   listEvents: () => [],
   createIssue: (repository: string) => ({ repository, number: 1, url: '' }),
   createTask: (repository: string, issueNumber: number) => ({ repository, issueNumber, jobId: `issue-${repository.replace('/', '-')}-${issueNumber}` }),
@@ -144,6 +146,18 @@ function stateStore(state: Map<string, PluginJsonValue>, secrets: readonly strin
       const next = change(structuredClone(state.get(check(key))));
       if (next !== undefined) put(key, next);
       return structuredClone(state.get(key));
+    },
+    async updatePair(keys,change) {
+      if(!Array.isArray(keys)||keys.length!==2||keys[0]===keys[1]||typeof change!=='function')throw new PluginSdkError('invalid_input','updatePair needs two distinct keys and a synchronous callback');
+      const [first,second]=keys.map(check);
+      const changes=checkedPluginStatePairChanges(change([structuredClone(state.get(first)),structuredClone(state.get(second))]));
+      if(!changes)return;
+      const before=new Map(state);
+      const actions=[{key:first,change:changes[0]},{key:second,change:changes[1]}];
+      try{
+        for(const item of actions)if(item.change!==undefined)state.delete(item.key);
+        for(const item of actions)if(item.change?.kind==='set')put(item.key,item.change.value);
+      }catch(error){state.clear();for(const [key,value] of before)state.set(key,value);throw error;}
     },
     delete: async key => state.delete(check(key)),
     keys: async (prefix = '') => [...state.keys()].filter(key => key.startsWith(prefix)).sort(),

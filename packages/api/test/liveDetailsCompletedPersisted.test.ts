@@ -396,3 +396,32 @@ test('a subscribed client of a task completing between polls gets its persisted 
     await database.destroy();
   }
 });
+
+test('completed Antigravity run shows its reported check outcome, not its empty init or duplicate terminal message', async () => {
+  const { buildAntigravityConversationLog } = await import('../../core/src/agents/impl/utils/antigravityConversationLog.js');
+  const answer = '**Result:** The requested tool was unavailable. No source changes.';
+  const log = buildAntigravityConversationLog([
+    { event: 'init', conversation_id: SESSION, init: { model: 'gemini' } },
+    { event: 'step_update', step_update: { conversation_id: SESSION, step_index: 1, step_type: 'agent_response', state: 'DONE', text_delta: answer } },
+    { event: 'result', result: { conversation_id: SESSION, status: 'SUCCESS', response: answer } },
+  ]) as Array<{ type: string; message: object; isError?: boolean }>;
+  const database = await createDatabase();
+  try {
+    const executionId = 'execution-attempt-2';
+    await database('llm_execution_details').where({ execution_id: executionId }).delete();
+    // Same serialization as llmMetrics. All three messages can share a timestamp.
+    await database('llm_execution_details').insert(log.map((step, index) => ({
+      execution_id: executionId, sequence_number: index, event_type: step.type,
+      event_timestamp: timestamp(47), content: JSON.stringify(step.message), is_error: step.isError ?? false,
+    })));
+    const { events } = await readLiveDetails(createRedis('completed'), database);
+    assert.deepEqual(events.map(({ type, content }) => [type, content]), [['thought', answer]]);
+
+    // A genuinely empty terminal result must not promote the task-wide Redis
+    // narration (which can belong to a different attempt) into this overview.
+    await database('llm_execution_details').where({ execution_id: executionId, event_type: 'assistant' }).delete();
+    assert.deepEqual((await readLiveDetails(createRedis('completed'), database)).events, []);
+    const projected = await projectTaskLiveDetails(createRedis('completed'), database, TASK_ID, { sessionId: SESSION });
+    assert.deepEqual(projected?.events, []);
+  } finally { await database.destroy(); }
+});

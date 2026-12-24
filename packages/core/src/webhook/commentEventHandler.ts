@@ -24,7 +24,7 @@ import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
 import { ultrafixInstructionSource, ultrafixInstructionCount, ultrafixInstructionText, prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, parseReasoningLevelFromLabels, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
-import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
+import { catalogModel } from '../config/modelCatalogView.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { hasAutoCiPrLabel } from './autoCiPrLabel.js';
@@ -80,7 +80,7 @@ function loadUltrafixDeps(): UltrafixDeps {
 }
 
 async function isKnownOrConfiguredModel(model: string): Promise<boolean> {
-    if (MODEL_INFO_MAP[model]) {
+    if (catalogModel(model)) {
         return true;
     }
 
@@ -98,6 +98,9 @@ async function isKnownOrConfiguredModel(model: string): Promise<boolean> {
 export type CommentEventType = 'issue_comment' | 'pull_request_review_comment';
 
 export interface CommentEventConfig {
+    /** Final authorization check for an already-posted scoped prose follow-up. */
+    beforeSubmission?: () => Promise<void>;
+    requiresProcessingLabel?: true;
     redisClient: Redis;
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN?: string;
@@ -122,7 +125,7 @@ interface PRJobData extends CommentJobData {
 
 interface CommentContext { eventType: CommentEventType; prNumber: number; owner: string; repo: string }
 interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string; automaticCiReport?: AutomaticCiReport }
-interface EnqueueCommentOptions { previewHeadSha?: string; startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun; automaticCiReport?: AutomaticCiReport }
+interface EnqueueCommentOptions { requiresProcessingLabel?: true; beforeSubmission?: () => Promise<void>; previewHeadSha?: string; startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun; automaticCiReport?: AutomaticCiReport }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
 type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'ciRequestOrigin' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
@@ -1147,7 +1150,7 @@ export async function dispatchPostedFollowup(
     }
     // Explicit prose submissions preserve their existing direct-queue behavior.
     return enqueueNewCommentJob(comment, comment.user.login, eventContext, {
-        payload, redisClient: config.redisClient, correlationId, jobId: config.jobId, onSubmissionAttempt: config.onSubmissionAttempt,
+        payload, redisClient: config.redisClient, correlationId, jobId: config.jobId, onSubmissionAttempt: config.onSubmissionAttempt, beforeSubmission: config.beforeSubmission, requiresProcessingLabel: config.requiresProcessingLabel,
         PR_FOLLOWUP_TRIGGER_KEYWORDS: [], prefetchedPRData: { branchName: branchName ?? '', prLabels: [] },
     });
 }
@@ -1572,6 +1575,11 @@ function commentQueueJobId(eventContext: CommentContext, comment: Pick<PRComment
         : `pr-comments-batch-${owner}-${repo}-${prNumber}-${Date.now()}`);
 }
 
+async function beforeCommentSubmission(options: EnqueueCommentOptions, jobId: string): Promise<void> {
+    await options.beforeSubmission?.();
+    options.onSubmissionAttempt?.(jobId);
+}
+
 async function enqueueNewCommentJob(comment: { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
     const { eventType, prNumber, owner, repo } = eventContext;
     const { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, correlationId, MODEL_LABEL_PATTERN = '^llm-(.+)$', commandMeta, prefetchedPRData, ultrafixMeta, pluginCommand } = options;
@@ -1579,6 +1587,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
 
     const { unprocessedComment, llmFromKeywords } = prepareComment(comment, commentAuthor, eventType, PR_FOLLOWUP_TRIGGER_KEYWORDS);
     attachAutomaticCiReport(unprocessedComment, options.automaticCiReport);
+    if (options.requiresProcessingLabel) unprocessedComment.requiresProcessingLabel = true;
     const { branchName, prLabels } = prefetchedPRData || await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
     const llm = resolveLlm(llmFromKeywords, prLabels, { modelLabelPattern: MODEL_LABEL_PATTERN, prNumber, correlatedLogger, commandMeta });
     // The /use or /switch model rides on the comment too, so a batch, handoff
@@ -1609,7 +1618,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
 
     try {
         const queue = await getIssueQueue();
-        options.onSubmissionAttempt?.(jobId);
+        await beforeCommentSubmission(options, jobId);
         await queue.add(captureOnly ? 'processPullRequestPreview' : 'processPullRequestComment', jobData, {
             jobId,
             delay: COMMENT_BATCH_DELAY_MS,

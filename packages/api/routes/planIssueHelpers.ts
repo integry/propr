@@ -1,6 +1,6 @@
 import {
   getAuthenticatedOctokit,
-  MODEL_INFO_MAP,
+  catalogModel,
   safeAddLabel,
   safeRemoveLabel,
   safeUpdateLabels,
@@ -21,7 +21,7 @@ import {
   parseContextConfigRecord,
   ensureEpicTrackingIssue
 } from '@propr/core';
-import { agentSupportsSavedModel, currentAntigravityModel, currentOpenCodeModel, retiredOpenCodeModelLabel } from '@propr/shared';
+import { agentSupportsSavedModel, currentAntigravityModel, currentOpenCodeModel, reservedAccountAlias, retiredOpenCodeModelLabel } from '@propr/shared';
 
 export interface ImplementIssueContext {
   octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
@@ -122,6 +122,19 @@ async function publishImplementationLabels(params: {
   }
 }
 
+// A saved account-group selection is a dispatch constraint, even after the
+// operator removes the group. Never look for another account with this model.
+async function accountGroupLabel(alias: string, model: string | null): Promise<string> {
+  const registry = AgentRegistry.getInstance();
+  await registry.ensureInitialized();
+  const agent = registry.getAgentByAlias(alias);
+  const selected = model ?? agent?.config.defaultModel;
+  if (!agent?.config.enabled || !selected || !agent.config.supportedModels.includes(selected)) {
+    throw new Error(`Account group selection is unavailable: ${alias}:${selected ?? '(default)'}`);
+  }
+  return buildDynamicLlmLabel(alias, selected);
+}
+
 /**
  * Gets the LLM GitHub label for a given model name.
  * Falls back to the default agent's model if model_name is null.
@@ -129,15 +142,20 @@ async function publishImplementationLabels(params: {
 export async function getLlmLabel(modelName: string | null, agentAlias?: string | null): Promise<string | null> {
   let effectiveModel = modelName;
   let effectiveAgentAlias = agentAlias;
-  if (!effectiveModel) {
+  if (!effectiveModel && !reservedAccountAlias(effectiveAgentAlias ?? '')) {
     const selection = await resolvePlanIssueDefaultSelection();
     effectiveModel = selection.model_name;
     effectiveAgentAlias = effectiveAgentAlias || selection.agent_alias;
   }
+  if (effectiveAgentAlias && reservedAccountAlias(effectiveAgentAlias)) return accountGroupLabel(effectiveAgentAlias, effectiveModel);
   if (!effectiveModel) throw new NoDefaultModelConfiguredError();
+  return resolveLegacyLabel(effectiveModel, effectiveAgentAlias);
+}
+
+async function resolveLegacyLabel(model: string, effectiveAgentAlias?: string | null): Promise<string | null> {
   // A saved retired Antigravity or OpenCode model is labelled with the model it now runs on.
-  effectiveModel = currentOpenCodeModel(currentAntigravityModel(effectiveModel));
-  const modelInfo = MODEL_INFO_MAP[effectiveModel];
+  const effectiveModel = currentOpenCodeModel(currentAntigravityModel(model));
+  const modelInfo = catalogModel(effectiveModel);
   if (modelInfo?.githubLabel && !effectiveAgentAlias) return modelInfo.githubLabel;
 
   try {
@@ -180,6 +198,9 @@ export async function getLlmLabel(modelName: string | null, agentAlias?: string 
  * before it was retired, which still dispatches to its successor.
  */
 export async function getAttachedLlmLabels(modelName: string | null, agentAlias?: string | null): Promise<string[]> {
+  // This is the old selector being removed, not a new dispatch. Reconstruct
+  // its label even if the group disappeared so the operator can reassign it.
+  if (agentAlias && modelName && reservedAccountAlias(agentAlias)) return [buildDynamicLlmLabel(agentAlias, modelName)];
   const labels = new Set<string>();
   const label = await getLlmLabel(modelName, agentAlias);
   if (label) labels.add(label);

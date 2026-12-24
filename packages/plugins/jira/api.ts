@@ -6,9 +6,8 @@ import { PluginDeliveryError, PluginSdkError, parsePluginRetryAfter, pluginHttps
  * site the plugin's settings name, through `ctx.http('api-token')`. ProPR
  * sends the stored `<account email>:<API token>` as HTTP Basic credentials
  * (https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/;
- * the connection declares `authorization: basic`) and only to that site: its
- * host is derived from the Jira site URL setting (`outboundHostsFromSettings`),
- * which must be on `*.atlassian.net`. Errors are reported by HTTP status only:
+ * the connection declares `authorization: basic`) through the site's classic or scoped
+ * credential route. Handler URLs always identify the configured Jira site. Errors are reported by HTTP status only:
  * Jira's error messages may quote input, so they are never repeated. Rate
  * limits answer 429 with `Retry-After`
  * (https://developer.atlassian.com/cloud/jira/platform/rate-limiting/).
@@ -97,7 +96,7 @@ export function deliveryFailure(error: unknown, what: string): Error {
     return new PluginDeliveryError(`Jira answered ${error.code} for ${what}${wait}`, { retryAfterMs: error.retryAfterMs });
   }
   const hint = error.code === 'UNAUTHORIZED'
-    ? 'Check the account email and API token under Connections'
+    ? 'Check the saved API token type, the account email and API token'
     : 'Check that the account can browse the project, add comments and transition issues, and the plugin\'s settings';
   return new PluginDeliveryError(`Jira refused ${what} with ${error.code}; it is not retried. ${hint}`, { permanent: true });
 }
@@ -112,7 +111,7 @@ export interface JiraTicket {
   id: string; key: string;
   fields: {
     summary?: unknown; description?: unknown; labels?: unknown;
-    project?: { id?: unknown; key?: unknown } | null;
+    project?: { id?: unknown; key?: unknown; projectTypeKey?: unknown } | null;
     status?: { name?: unknown } | null;
   };
 }
@@ -122,6 +121,26 @@ export async function getTicket(ctx: PluginContext, id: string): Promise<JiraTic
   const issue = await jiraRequest<JiraTicket>(ctx, 'GET', `issue/${checkedId(id)}?fields=summary,description,labels,project,status`);
   if (!issue || typeof issue !== 'object' || !issue.fields || typeof issue.fields !== 'object') throw new JiraApiError('NOT_FOUND', true);
   return issue;
+}
+
+// Contextual commands need only the project, never the description or comments.
+// A Service Management internal note can lack a visibility flag. Confirm Software
+// from Jira itself, rather than treating an omitted field as a public project.
+export async function getCommandTicket(ctx: PluginContext, id: string): Promise<JiraTicket | null> {
+  const issue = await jiraRequest<JiraTicket>(ctx, 'GET', `issue/${checkedId(id)}?fields=project`);
+  if (issue?.id !== id) return null;
+  const project = issue.fields?.project;
+  if (!project || typeof project.id !== 'string' || !ISSUE_ID.test(project.id)) return null;
+  if (project.projectTypeKey !== undefined) return project.projectTypeKey === 'software' ? issue : null;
+  try {
+    // The existing scoped-token gateway already supports this Browse-projects operation.
+    const result = await jiraRequest<{ values?: { id?: unknown; key?: unknown; projectTypeKey?: unknown }[] }>(ctx, 'GET', `project/search?id=${project.id}&maxResults=1`);
+    const current = result?.values?.length === 1 ? result.values[0] : null;
+    return current?.id === project.id && current.key === project.key && current.projectTypeKey === 'software' ? issue : null;
+  } catch (error) {
+    if (error instanceof JiraApiError && ['FORBIDDEN', 'NOT_FOUND'].includes(error.code)) return null;
+    throw error;
+  }
 }
 
 /** Comment on the ticket (permission: Add comments). `body` is an ADF document of ProPR's own text. */

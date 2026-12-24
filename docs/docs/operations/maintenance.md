@@ -313,3 +313,12 @@ To remove ProPR from a host completely:
    ```
 
 Optionally reclaim disk from the pulled images: list them with `docker images 'propr/*'` and remove with `docker rmi`.
+
+
+## Production container base images
+
+The production Dockerfiles pin the official Node and Astral uv base-image tags by their **OCI index / multi-platform manifest-list digests**. A default build does not resolve a moved tag. Docker still selects the correct platform within the index; app/UI/docs builds support amd64 and arm64, and the managed agent remains amd64-only. This pins the base images, not every package installed later in those images.
+
+`.github/dependabot.yml` schedules weekly Docker updates for the production Dockerfile directories only, restricted to Node and uv. Same-tag digest refreshes can be reviewed as ordinary PRs; semantic version upgrades are deliberately separate, since the agent's exact Node version and the Sprite uv runtime have coordinated version constraints. No automatic merging or release publishing is enabled. GitHub's Dependabot service executes the schedule after the config is present on the default branch. If it does not propose a same-tag digest refresh, use `docker buildx imagetools inspect <official-image>:<tag>` to inspect the live registry index and update the literal `@sha256:` pins in a normal reviewed PR; check that required platforms still exist. Never substitute a child architecture digest for the index.
+
+For developer builds, the old explicit `--build-arg UV_VERSION=<version>` and `--build-arg AGENT_NODE_VERSION=<version>` still select their requested tag rather than accidentally pairing a new version with the old digest. Supply a full pinned `UV_IMAGE` or `AGENT_NODE_IMAGE` reference to override the base itself. For a different agent Node version, also set `AGENT_NODE_VERSION` so the build's version checks and flattened image metadata match. These explicit overrides are not the repository's pinned release defaults; the default tag and digest must be reviewed together. Existing agent Docker images selected in ProPR are unaffected.

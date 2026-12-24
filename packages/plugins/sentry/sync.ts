@@ -53,7 +53,7 @@ export async function syncSentryIssue(input: PluginEventInput, ctx: PluginContex
       const done = await run(ctx, ticket, id, action);
       if (done === 'commented') summary.commented = true; else summary.resolved = true;
     } catch (error) {
-      failures.push(deliveryFailure(error, action.kind === 'comment' ? `the note on ${ticket.k}` : `resolving ${ticket.k}`));
+      failures.push(deliveryFailure(error, action.kind === 'comment' ? `the note on ${ticket.k}` : `resolving ${ticket.k}`, 'writeIssue'));
     }
   }
   if (failures.length) throw failures.find(f => !(f instanceof PluginDeliveryError && f.permanent)) ?? failures[0];

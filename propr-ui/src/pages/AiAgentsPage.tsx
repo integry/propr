@@ -3,13 +3,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageSquare, Settings } from 'lucide-react';
 import type { SyntheticAgentConfig } from '@propr/shared';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import {
-  getAgents,
-  saveAgents,
-  getSyntheticAgents,
-  saveSyntheticAgents,
-  AgentConfig
-} from '../api/proprApi';
+import { getAgents, saveAgents, getSyntheticAgents, saveSyntheticAgents, type AgentConfig } from '../api/proprApi';
 import { AgentsList } from './SettingsPage/AgentsListSection';
 import { useAgentListEditor } from './SettingsPage/useAgentListEditor';
 import { useAgentHealth } from './SettingsPage/useAgentHealth';
@@ -23,6 +17,12 @@ import { useDesktopLayout } from '../hooks/useDesktopLayout';
 import SyntheticPoolsSection from './SyntheticPoolsSection';
 import AiAgentsDesktopWorkspace from './AiAgentsDesktopWorkspace';
 import { PageHeading } from '../components/ui/PageHeading';
+
+import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
+import { useProviderAccountGroups } from './SettingsPage/useProviderAccountGroups';
+import { useModelCatalog } from './SettingsPage/useModelCatalog';
+import { ModelCatalogPanel } from './SettingsPage/ModelCatalogPanel';
+import { CatalogInventoryContext } from './SettingsPage/CatalogInventoryContext';
 
 type ConfigurationLayout = 'mobile' | 'desktop';
 
@@ -40,6 +40,10 @@ const AiAgentsPage: React.FC = () => {
   const [agentsError, setAgentsError] = useState<string | null>(null);
   const [agentsSuccess, setAgentsSuccess] = useState<string | null>(null);
   const [agentsWarning, setAgentsWarning] = useState<string | null>(null);
+  const user = useCurrentUser();
+  const catalogOwner = !isDemoMode && userHasPermission(user, 'instance.manage_agents') ? user?.id ?? null : null;
+  const catalog = useModelCatalog(catalogOwner);
+  const accountGroups = useProviderAccountGroups(catalogOwner, JSON.stringify([agents, catalog.status?.installed.revision]));
   const cliVersions = useCliVersionStates();
   const { update: updateCliVersions } = cliVersions;
   const agentsReloadRequiredRef = useRef(false);
@@ -275,9 +279,11 @@ const AiAgentsPage: React.FC = () => {
         <button type="button" aria-pressed={configView === 'direct'} onClick={() => setConfigView('direct')} className={`touch-hit flex-1 rounded border border-transparent px-2 py-1.5 focus-visible:outline focus-visible:outline-teal-700 ${configView === 'direct' ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-white'}`}>Direct agents</button>
         <button type="button" aria-pressed={configView === 'synthetic'} onClick={() => setConfigView('synthetic')} className={`touch-hit flex-1 rounded border border-transparent px-2 py-1.5 focus-visible:outline focus-visible:outline-teal-700 ${configView === 'synthetic' ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-white'}`}>Synthetic Pools</button>
       </div>
+      {configView === 'direct' && catalogOwner && <ModelCatalogPanel catalog={catalog} />}
       {configView === 'direct' ? <AgentsList
         agents={agents}
         agentHealth={agentHealth}
+        accountGroups={accountGroups}
         loading={agentsLoading}
         saving={agentsSaving}
         error={agentsError}
@@ -412,11 +418,11 @@ const AiAgentsPage: React.FC = () => {
   );
 
   return (
-    <>
+    <CatalogInventoryContext.Provider value={{ agents: catalog.status?.installed.agents, stateFor: cliVersions.stateFor }}>
       {renderMobileLayout()}
       {renderDesktopLayout()}
       {directAgentEditor.dialogs}
-    </>
+    </CatalogInventoryContext.Provider>
   );
 };
 

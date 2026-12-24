@@ -1,3 +1,4 @@
+import { accountGroupLabel } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import { describePiModel } from './piAgentFieldsUtils';
 import { AgentConfig } from '../../api/proprApi';
@@ -31,13 +32,13 @@ const RECOMMENDED_SUMMARIZATION_ALIASES = ['haiku55', 'gpt56-luna', 'hydrogen', 
 const RECOMMENDED_CONTEXT_ANALYSIS_ALIASES = ['haiku55', 'gpt56-luna', 'hydrogen', 'big-pickle'];
 
 // Models recommended for plan generation (high capability options)
-const RECOMMENDED_PLAN_GENERATION_ALIASES = ['opus55', 'fable52', 'sonnet55', 'astra', 'hydrogen', 'argon', 'mistral'];
+const RECOMMENDED_PLAN_GENERATION_ALIASES = ['opus56', 'fable52', 'sonnet56', 'astra', 'hydrogen', 'argon', 'mistral'];
 
 // Models recommended for implementation (high capability options)
 const RECOMMENDED_IMPLEMENTATION_ALIASES = ['claude'];
 
 // Models recommended for PR review (high capability options)
-const RECOMMENDED_PR_REVIEW_ALIASES = ['opus55', 'fable52', 'sonnet55', 'astra', 'hydrogen', 'argon', 'mistral'];
+const RECOMMENDED_PR_REVIEW_ALIASES = ['opus56', 'fable52', 'sonnet56', 'astra', 'hydrogen', 'argon', 'mistral'];
 
 function formatFallbackModelName(modelId: string): string {
   const gptMatch = modelId.match(/^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/i);
@@ -83,7 +84,7 @@ function buildSortedModelOptions(agents: ModelSelectionAgent[], recommendedAlias
   return agents.flatMap(agent =>
     agent.supportedModels.map(model => ({
       value: `${agent.alias}:${model}`,
-      label: getModelLabel(agent.alias, model),
+      label: getModelLabel(accountGroupLabel(agent) ?? agent.alias, model),
       enabled: agent.enabled,
       isRecommended: isRecommendedFor(model, recommendedAliases)
     }))
@@ -98,7 +99,7 @@ export function buildAllModelOptions(agents: ModelSelectionAgent[]): ModelOption
   return agents.flatMap(agent =>
     agent.supportedModels.map(model => ({
       value: `${agent.alias}:${model}`,
-      label: getModelLabel(agent.alias, model),
+      label: getModelLabel(accountGroupLabel(agent) ?? agent.alias, model),
       enabled: agent.enabled
     }))
   );
@@ -190,15 +191,33 @@ export function buildStandardSelectableModels(
   availableModelIds: readonly string[],
   supportedModels: readonly string[],
   defaultModel?: string,
+  installed?: readonly ModelInfo[],
 ): ModelInfo[] {
-  return buildSelectableModels(agentType, [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])]);
+  const ids = [...availableModelIds, ...supportedModels, ...(defaultModel ? [defaultModel] : [])];
+  if (!installed) return buildSelectableModels(agentType, ids);
+  const merged = new Map(installed.map(row => [row.id, row]));
+  for (const row of buildSelectableModels(agentType, ids, false)) {
+    if (!merged.has(row.id)) merged.set(row.id, row);
+  }
+  return [...merged.values()];
+}
+
+/** A draft edited before version evidence arrived must be rechecked at save time. */
+export function incompatibleDraftModel(
+  inventory: readonly ModelInfo[], selected: readonly string[], targetDefault: string | undefined,
+  original: AgentConfig | null, blocked: (row: ModelInfo) => boolean,
+): ModelInfo | undefined {
+  return inventory.find(row => blocked(row) && (
+    (selected.includes(row.id) && !original?.supportedModels.includes(row.id))
+    || (targetDefault === row.id && original?.defaultModel !== row.id)
+  ));
 }
 
 export function buildImplementationAgentOptions(enabledAgents: ModelSelectionAgent[]): AgentOption[] {
   return enabledAgents.map(agent => ({
     value: agent.alias,
-    label: agent.alias,
-    isRecommended: RECOMMENDED_IMPLEMENTATION_ALIASES.some(alias =>
+    label: accountGroupLabel(agent) ?? agent.alias,
+    isRecommended: !accountGroupLabel(agent) && RECOMMENDED_IMPLEMENTATION_ALIASES.some(alias =>
       agent.alias.toLowerCase().includes(alias.toLowerCase())
     )
   })).sort((a, b) => {

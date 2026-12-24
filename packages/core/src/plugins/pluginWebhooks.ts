@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { verifyDiscordInteraction } from './discordVerification.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
@@ -72,6 +73,7 @@ export interface VerifyPluginWebhookInput {
  */
 export function verifyPluginWebhook({ verification, secret, headers, body, now }: VerifyPluginWebhookInput): PluginWebhookVerdict {
   const fail = (reason: PluginWebhookRejection): PluginWebhookVerdict => ({ ok: false, reason });
+  if (verification.scheme === 'discord-ed25519') return verifyDiscordInteraction(secret, headers, body, now);
   if (verification.scheme === 'slack-v0') {
     const timestamp = headerValue(headers, 'x-slack-request-timestamp');
     const signature = headerValue(headers, 'x-slack-signature');

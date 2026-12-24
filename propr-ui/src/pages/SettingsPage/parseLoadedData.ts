@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseUsageTipsSettings } from '@propr/shared';
-import { AgentConfig, SummarizationSettings } from '../../api/proprApi';
+import { AgentConfig, type AgentCliVersionState, SummarizationSettings } from '../../api/proprApi';
 import { Settings } from './types';
 import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeEpicSubPrCoverage, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess } from '@propr/shared';
 
@@ -232,7 +232,12 @@ export function parseLoadedData(results: any[]) {
     ignoreKeywords: (ignoreData as { followup_ignore_keywords?: string[] }).followup_ignore_keywords || [],
     prLabel: (pLabelData as { pr_label?: string }).pr_label || 'propr',
     primaryLabels: (pLabelsData as { primary_processing_labels?: string[] }).primary_processing_labels || ['AI'],
-    agents: agentsList,
+    agents: agentsList.map(agent => {
+      const state = (aData.cliVersionStates as AgentCliVersionState[] | undefined)?.find(
+        row => row.agentId === agent.id && row.type === agent.type && row.alias === agent.alias,
+      );
+      return { ...agent, verifiedCliVersion: state?.reviewCliVersion };
+    }),
     summarizationSettings: {
       enabled: summarizationData.enabled || false,
       agent_alias: summarizationData.agent_alias || '',

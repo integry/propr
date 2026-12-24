@@ -104,8 +104,8 @@ describe('agent version management', () => {
         assert.ok((AGENT_TYPES as readonly string[]).includes('pi'));
         assert.strictEqual(AGENT_CLI_PACKAGES.pi, '@earendil-works/pi-coding-agent');
         assert.deepStrictEqual(AGENT_CLI_TAGS.pi, ['latest']);
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.10.0');
-        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.10.0');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.11.0');
+        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.11.0');
     });
 
     test('resolves Pi versions against the scoped npm package', async () => {
@@ -114,25 +114,25 @@ describe('agent version management', () => {
             fetchedUrls.push(input.toString());
             return new Response(JSON.stringify({
                 name: '@earendil-works/pi-coding-agent',
-                'dist-tags': { latest: '1.10.1' },
+                'dist-tags': { latest: '1.11.1' },
                 versions: {
-                    '1.10.0': { name: '@earendil-works/pi-coding-agent', version: '1.10.0' },
-                    '1.10.1': { name: '@earendil-works/pi-coding-agent', version: '1.10.1' }
+                    '1.11.0': { name: '@earendil-works/pi-coding-agent', version: '1.11.0' },
+                    '1.11.1': { name: '@earendil-works/pi-coding-agent', version: '1.11.1' }
                 },
-                time: { '1.10.0': '2026-12-11T00:00:00.000Z', '1.10.1': '2026-12-14T00:00:00.000Z' }
+                time: { '1.11.0': '2026-12-21T00:00:00.000Z', '1.11.1': '2026-12-24T00:00:00.000Z' }
             }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch;
 
-        assert.strictEqual(await resolveVersion('pi', 'default'), '1.10.0');
-        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.10.1');
-        assert.strictEqual(await resolveVersion('pi', 'specific', '1.10.0'), '1.10.0');
+        assert.strictEqual(await resolveVersion('pi', 'default'), '1.11.0');
+        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.11.1');
+        assert.strictEqual(await resolveVersion('pi', 'specific', '1.11.0'), '1.11.0');
         assert.ok(fetchedUrls.length > 0);
         for (const url of fetchedUrls) assert.match(url, /\/@earendil-works%2Fpi-coding-agent$/);
 
         const available = await getAvailableVersions('pi');
         assert.strictEqual(available.packageName, '@earendil-works/pi-coding-agent');
-        assert.strictEqual(available.defaultVersion, '1.10.0');
-        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.10.1' }]);
+        assert.strictEqual(available.defaultVersion, '1.11.0');
+        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.11.1' }]);
     });
 
     test('the Pi CLI version is part of the unified bundle image tag', () => {
@@ -175,6 +175,10 @@ describe('agent version management', () => {
 
         assert.match(agentDockerfile, new RegExp(`^ARG OPENCODE_CLI_VERSION=${AGENT_DEFAULT_VERSIONS.opencode}$`, 'm'));
         assert.match(agentDockerfile, new RegExp(`^ARG VIBE_CLI_VERSION=${AGENT_DEFAULT_VERSIONS.vibe}$`, 'm'));
+        const rootPackage = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+        const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+        assert.strictEqual(rootPackage.dependencies['@anthropic-ai/claude-code'], AGENT_DEFAULT_VERSIONS.claude);
+        assert.strictEqual(lock.packages['node_modules/@anthropic-ai/claude-code'].version, AGENT_DEFAULT_VERSIONS.claude);
         const piPins = [...agentDockerfile.matchAll(/^ARG PI_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
         assert.strictEqual(piPins.length, 2, 'the pi-cli stage and the final stage both pin PI_CLI_VERSION');
         assert.deepStrictEqual(new Set(piPins), new Set([AGENT_DEFAULT_VERSIONS.pi]));
@@ -282,8 +286,8 @@ describe('agent version management', () => {
         const agentDockerfile = fs.readFileSync('Dockerfile.agent', 'utf8');
 
         assert.match(agentDockerfile, /^ARG AGENT_PLATFORM=linux\/amd64$/m);
-        assert.match(agentDockerfile, /^ARG AGENT_NODE_VERSION=22\.\d+\.\d+$/m);
-        assert.match(agentDockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} node:\$\{AGENT_NODE_VERSION\}-bookworm-slim AS agent-base$/m);
+        assert.match(agentDockerfile, /^ARG AGENT_NODE_DEFAULT_VERSION=22\.\d+\.\d+$/m);
+        assert.match(agentDockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} node:22\.\d+\.\d+-bookworm-slim@sha256:[a-f0-9]{64} AS node-pinned$/m);
         assert.match(agentDockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} scratch AS final$/m);
         assert.match(agentDockerfile, /https:\/\/cli\.github\.com\/packages stable main/);
         assert.match(agentDockerfile, /^ARG GITHUBCLI_KEYRING_SHA256=[0-9a-f]{64}$/m);

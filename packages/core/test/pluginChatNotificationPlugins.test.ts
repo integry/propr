@@ -168,6 +168,11 @@ test('Slack app outbound and signed-mention-only setups are independent of the w
   await assert.rejects(enabled(true), refused(409, /exactly one included repository/));
   await configure({ mode: 'incoming-webhook', events: [], repositoryChannels: channelMap, allowedUsers: ['oops'] });
   await assert.rejects(enabled(true), refused(409, /Slack user or user group/));
+  await configure({ mode: 'app', events: [], repositoryChannels: channelMap, repositoryStatusUsers: { 'acme/other': 'U123USER' } });
+  await assert.rejects(enabled(true), refused(409, /Slack user or user group/), 'grant in unrelated repository does not enable inbound access');
+  await configure({ mode: 'app', events: [], repositoryChannels: channelMap, repositoryStatusUsers: { 'acme/routed': 'U123USER' } });
+  assert.equal((await enabled(true)).installation?.enabled, true, 'read-only thread access needs no task-creation grant');
+  await enabled(false);
   await configure({ mode: 'app', events: [], repositoryChannels: channelMap, allowedUserGroup: 'S123ALLOWED' });
   assert.equal((await enabled(true)).installation?.enabled, true, 'mentions-only is also ready in app mode');
   await enabled(false);
@@ -310,6 +315,69 @@ const namedUrls = {
   discord: ['https://discord.com/api/webhooks/100/synthetic-default', 'https://discord.com/api/v10/webhooks/101/synthetic-discord-destination'],
   teams: ['https://fixture.logic.azure.com/workflows/default/invoke?sig=synthetic-default', 'https://fixture.logic.azure.com/workflows/routed/invoke?sig=synthetic-teams-destination'],
 } as const;
+
+// Exercise the catalog entry points and the persisted Activity, not only the handler result.
+for (const mode of ['discord', 'teams', 'slack', 'slack-app'] as const) test(`${mode}: Activity distinguishes delivered, filtered and muted notifications`, async t => {
+  const s = await setup(t);
+  const pluginId = mode === 'slack-app' ? 'slack' : mode;
+  await s.store.install('1', pluginId);
+  const settings = { events: ['pull_request.opened'], repositoryDestinations: { 'acme/quiet': 'none' } };
+  if (mode === 'slack-app') {
+    s.addresses['slack.com'] = '34.192.0.13';
+    await s.store.setConnection('1', pluginId, 'bot-token', 'xoxb-12345-12345-test-only-token');
+    await s.store.updateSettings('1', pluginId, { ...settings, mode: 'app', defaultChannel: 'C0123CHANNEL' });
+    s.answerWith({ status: 200, body: JSON.stringify({ ok: true, channel: 'C0123CHANNEL', ts: '1700000000.000001' }) });
+  } else {
+    await s.store.setConnection('1', pluginId, 'default-webhook', namedUrls[pluginId][0]);
+    await s.store.updateSettings('1', pluginId, settings);
+  }
+  await s.store.setEnabled('1', pluginId, true);
+  const worker = new PluginDispatcher({ ...s.options, notify: async () => undefined });
+  t.after(() => worker.stop());
+  const dispatch = async (type: 'opened' | 'closed', repository: string, prNumber: number) => {
+    await appendRepositoryEvent(s.database, { repository, domain: 'pull_request', type, entityId: prNumber, prNumber, payload: {} }, { publish: false });
+    assert.equal(await drain(worker), 1);
+    return listPluginActivity(s.database, pluginId);
+  };
+  const [delivered] = (await dispatch('opened', 'acme/api', 12)).deliveries;
+  assert.equal(delivered.status, 'succeeded', delivered.error ?? '');
+  assert.equal(s.sent.length, 1);
+  await s.database('plugin_dispatch').where({ plugin_id: pluginId }).update({ consecutive_failures: 2, degraded_at: 1 });
+  for (const [type, repository, reason] of [['closed', 'acme/api', /not selected/i], ['opened', 'acme/quiet', /muted/i]] as const) {
+    const activity = await dispatch(type, repository, 13);
+    const [skipped] = activity.deliveries;
+    assert.equal(skipped.status, 'skipped'); assert.equal(skipped.error, null); assert.equal(skipped.nextAttemptAt, null);
+    assert.ok(skipped.logs.some(line => reason.test(line.message)));
+    assert.equal(activity.health.consecutiveFailures, 2); assert.equal(activity.health.state, 'degraded');
+    assert.equal(activity.deliveries.find(row => row.deliveryId === delivered.deliveryId)?.status, 'succeeded');
+    assert.equal(s.sent.length, 1, 'no additional HTTP request');
+  }
+  const next = await dispatch('opened', 'acme/api', 14);
+  assert.equal(next.deliveries[0].status, 'succeeded'); assert.equal(next.health.consecutiveFailures, 0);
+  assert.equal(s.sent.length, 2, 'the cursor advances past skipped events');
+});
+
+test('a rate-limited Discord notification deselected before retry skips without clearing the failure or sending again', async t => {
+  const s = await setup(t);
+  await s.store.install('1', 'discord');
+  await s.store.setConnection('1', 'discord', 'default-webhook', namedUrls.discord[0]);
+  await s.store.updateSettings('1', 'discord', { events: ['pull_request.opened'] });
+  await s.store.setEnabled('1', 'discord', true);
+  let now = 1_800_000_000_000;
+  const worker = new PluginDispatcher({ ...s.options, now: () => now });
+  t.after(() => worker.stop());
+  s.answerWith({ status: 429, headers: { 'retry-after': '45' } });
+  await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type: 'opened', entityId: 12, prNumber: 12, payload: {} }, { publish: false });
+  assert.equal(await drain(worker), 1);
+  const [prior] = (await listPluginActivity(s.database, 'discord')).deliveries;
+  assert.equal(prior.status, 'retrying'); assert.equal(prior.nextAttemptAt, now + 45_000);
+  await s.store.updateSettings('1', 'discord', { events: ['pull_request.closed'] });
+  now += 45_000;
+  assert.equal(await drain(worker), 1);
+  const { deliveries: [last], health } = await listPluginActivity(s.database, 'discord');
+  assert.equal(last.deliveryId, prior.deliveryId); assert.equal(last.attempt, 2); assert.equal(last.status, 'skipped');
+  assert.equal(last.nextAttemptAt, null); assert.equal(health.consecutiveFailures, 1); assert.equal(s.sent.length, 1);
+});
 
 for (const pluginId of Object.keys(namedUrls) as (keyof typeof namedUrls)[]) test(`${pluginId}: add a named write-only URL and deliver through the existing guarded transport`, async t => {
   const s = await setup(t);

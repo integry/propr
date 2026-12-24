@@ -42,7 +42,7 @@ export interface AgentCapacityDeferralData {
      * Synthetic members chosen by the capacity pre-check, reused after a deferral
      * so the job does not select (or advance the round-robin cursor) twice.
      */
-    agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string }>;
+    agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string; accountScope?: string }>;
 }
 
 /** Worker-owned checkpoint for a finished implementation whose remote branch is already pushed. */
@@ -281,6 +281,8 @@ export interface UnprocessedComment {
     automaticCiExact?: true;
     /** Handoff receipt only. Never return this live overlay to the generic pending queue. */
     automaticCiOverlay?: true;
+    /** Scoped external prose requires a processing label at execution, including after handoff or batching. */
+    requiresProcessingLabel?: true;
     /** Trusted per-comment provenance. Explicit API submissions can quote or reproduce a CI report. */
     ciRequestOrigin?: 'automatic' | 'explicit_api';
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */

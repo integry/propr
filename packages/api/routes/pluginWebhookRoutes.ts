@@ -19,7 +19,7 @@ import { pluginRouteHandler } from './pluginRoutes.js';
  * `PLUGIN_WEBHOOK_LIMITS.bodyBytes` (413 beyond), and nothing here logs the
  * body or a header.
  */
-export function createPluginWebhookHandlers(receiver: () => PluginWebhookReceiver | null, environment: NodeJS.ProcessEnv = process.env): RequestHandler[] {
+export function createPluginWebhookHandlers(receiver: () => Pick<PluginWebhookReceiver, 'receive'> | null, environment: NodeJS.ProcessEnv = process.env): RequestHandler[] {
   const raw = express.raw({ type: () => true, limit: PLUGIN_WEBHOOK_LIMITS.bodyBytes });
   // The signature covers the bytes as transmitted, so the body is read without inflation: the
   // parser (which reads the header synchronously) sees no Content-Encoding, and the receiver
@@ -38,6 +38,11 @@ export function createPluginWebhookHandlers(receiver: () => PluginWebhookReceive
   const send = (res: express.Response, reply: PluginWebhookReply) => {
     res.status(reply.status).set({ 'Cache-Control': 'no-store', 'Content-Type': reply.contentType, 'X-Content-Type-Options': 'nosniff' });
     if (reply.retryAfterSeconds) res.set('Retry-After', String(reply.retryAfterSeconds));
+    if (reply.afterFlush) {
+      // Neither a closed socket nor an unsent response may release a Discord command.
+      const activate = reply.afterFlush;
+      res.once('finish', () => { void activate().catch(() => undefined); }); // the durable staging record fails closed
+    }
     res.send(reply.body);
   };
   const handle: RequestHandler = async (req, res) => {

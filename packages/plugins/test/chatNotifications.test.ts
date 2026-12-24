@@ -103,9 +103,9 @@ for (const id of IDS) {
     assert.equal(manifest.category, 'messaging');
     // Slack also has an app mode (test/slackApp.test.ts): a bot token for slack.com, a signing secret and issue creation.
     const app = id === 'slack';
-    assert.deepEqual(manifest.permissions, app ? ['events.read', 'issues.create'] : ['events.read']);
-    assert.deepEqual(manifest.outboundHosts, app ? ['slack.com'] : [], 'the only hosts are those of the webhook URLs (and the Slack Web API)');
-    assert.deepEqual(manifest.connections.map(c => [c.name, c.type]), [...DESTINATIONS.map(name => [name, 'token']), ...(app ? [['bot-token', 'token'], ['signing-secret', 'signing_secret']] : [])]);
+    assert.deepEqual(manifest.permissions, app ? ['events.read', 'issues.create', 'tasks.read', 'tasks.followup'] : id === 'discord' ? ['events.read','tasks.read','tasks.followup','issues.create'] : ['events.read']);
+    assert.deepEqual(manifest.outboundHosts, app ? ['slack.com'] : id === 'discord' ? ['discord.com'] : [], 'the only hosts are those of the webhook URLs (and the Slack Web API)');
+    assert.deepEqual(manifest.connections.map(c => [c.name, c.type]), [...DESTINATIONS.map(name => [name, 'token']), ...(app ? [['bot-token', 'token'], ['signing-secret', 'signing_secret']] : id === 'discord' ? [['discord-public-key','signing_secret'],['discord-bot','token']] : [])]);
     for (const connection of manifest.connections.filter(c => (DESTINATIONS as readonly string[]).includes(c.name))) assert.ok(connection.type === 'token' && connection.secretUrl, `${connection.name} is a secret URL connection`);
     assert.deepEqual(manifest.contributes.subscriptions.map(s => s.on), [...NOTIFICATION_SUBSCRIPTIONS]);
     assert.ok(manifest.contributes.subscriptions.every(s => s.handler === 'notify'));
@@ -309,6 +309,25 @@ for (const id of IDS) {
     await assert.rejects(down.notify(eventInput(CHAT_FIXTURE_EVENTS['task.failed']), down.ctx), deliveryError(error => assert.equal(error.permanent, false)));
   });
 
+  test(`${id}: runner provisioning notifications omit a code point that crosses the error cap`, async () => {
+    const k = await kit(id, ALL);
+    const failed = CHAT_FIXTURE_EVENTS['runner.provision_failed'];
+    // One emoji crosses Discord's embed boundary, and another crosses the shared summary boundary.
+    const first = '🙂'.repeat(77);
+    const error = `<x${first}y${'🙂'.repeat(22)}> not copied`;
+    await k.notify(eventInput({ ...failed, payload: { ...failed.payload, error } }), k.ctx);
+    assert.equal(k.requests.length, 1);
+    const body = k.requests[0].init.body!;
+    if (id === 'discord') {
+      const { embeds, allowed_mentions } = JSON.parse(body);
+      const intro = 'Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): ';
+      assert.equal(embeds[0].title, `${intro}x${'🙂'.repeat(76)}`);
+      assert.deepEqual(allowed_mentions, { parse: [] });
+    } else {
+      assert.ok(body.includes(`: x${first}y${'🙂'.repeat(21)}…`), 'sanitized and capped provider error');
+    }
+  });
+
   test(`${id}: no message contains code, logs, prompt text, tool output or credentials`, async () => {
     const SENTINEL = 'SENTINEL-c0de-l0g-pr0mpt';
     const prose = `Traceback (most recent call last): ${SENTINEL} diff --git a/x b/x`;
@@ -368,6 +387,14 @@ test('runner messages are short and name the runner, its users, its load and the
   assert.equal(runnerErrorSummary(42), null);
   const clipped = runnerErrorSummary(`${'x'.repeat(10)}${' y'.repeat(200)}`)!;
   assert.ok(clipped.length <= 200 && clipped.endsWith('…'), clipped);
+  const stem = 'x '.repeat(98) + 'x';
+  assert.equal(runnerErrorSummary(stem + '🙂zz'), stem + '🙂…', 'a pair fitting the cap survives');
+  assert.equal(runnerErrorSummary(stem + ' yzz'), stem + ' y…', 'ASCII keeps the same budget');
+  assert.equal(runnerErrorSummary(stem + '  zzz'), stem + ' z…', 'whitespace is collapsed before clipping');
+  const trailingSpace = 'x '.repeat(98) + 'yz';
+  assert.equal(runnerErrorSummary(trailingSpace + ' xyz'), trailingSpace + '…', 'the cap does not retain trailing whitespace');
+  const atCap = stem + '🙂z';
+  assert.equal(runnerErrorSummary(atCap), atCap, 'no ellipsis for text within the untruncated budget');
 });
 
 test('the shared formatting compares a review with the threshold setting, else the review goal, else 8', () => {

@@ -86,6 +86,7 @@ async function withServer(
 
 const managementRequests = [
   ['PUT', '/api/admin/sprites/version'],
+  ['PUT', '/api/admin/sprites/token'],
   ['GET', '/api/config/settings'],
   ['GET', '/api/config/agents'],
   ['PATCH', '/api/config/agents/codex/runtime'],

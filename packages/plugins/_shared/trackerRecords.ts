@@ -129,6 +129,21 @@ export async function readTicket(ctx: PluginContext, id: string): Promise<Ticket
   return (await loadList<TicketRecord>(ctx, ticketKey(id))).find(entry => entry.t === id);
 }
 
+/** A Jira comment self URL may use a project key instead of the numeric ID.
+ * Require exactly one recorded ticket with that reference in the current site.
+ * Its current key and repository are checked against Jira before dispatch. */
+export async function uniqueTicketWithKey(ctx: PluginContext, sitePrefix: string, reference: string): Promise<TicketRecord | null> {
+  let candidate: TicketRecord | null = null;
+  for (let shard = 0; shard < TICKET_SHARDS; shard++) {
+    for (const ticket of await loadList<TicketRecord>(ctx, `tickets:${shard}`)) {
+      if (ticket.s !== 'created' || ticket.k !== reference || !ticket.t.startsWith(sitePrefix)) continue;
+      if (candidate) return null;
+      candidate = ticket;
+    }
+  }
+  return candidate;
+}
+
 /**
  * A shard's size once every pending record in it is created: each counted
  * with the largest issue number it could get. Kept within `SHARD_BYTES` by

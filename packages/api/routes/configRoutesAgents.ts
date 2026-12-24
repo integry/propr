@@ -1,3 +1,5 @@
+import { providerGroupsForDefault } from './configRoutesAgentDefaults.js';
+import { newlyIncompatibleModel } from './catalogImageVersions.js';
 import { assertConfigRevision } from './configRevision.js';
 import { reconcileDotSubagentDefaults } from './configDotSubagentDefaults.js';
 import { Request, Response } from 'express';
@@ -206,6 +208,9 @@ async function resolveAgentUpdateDefaults(
 }> {
   const settings = await loadPersistedSettingsRecord(configStore);
   const currentDefault = (settings as Record<string, unknown>).default_agent_alias as string | undefined;
+  const groups = await providerGroupsForDefault(currentDefault, previousAgents, processedAgents, syntheticAgents);
+  if (!groups) return { status: 409, body: { error: 'Choose a different default agent before removing its last available account or model.' } };
+  syntheticAgents = [...syntheticAgents, ...groups];
   const defaultError = validateExecutableSyntheticDefault(
     currentDefault?.trim() || '',
     syntheticAgents,
@@ -250,6 +255,8 @@ export async function applyAgentsUpdate({
   const dotDefaults = reconcileDotSubagentDefaults(restored.agents, agents, previousAgents);
   if (dotDefaults.error !== undefined) return { status: 400, body: { error: dotDefaults.error } };
   const processedAgents = dotDefaults.agents;
+  const incompatible = await newlyIncompatibleModel(processedAgents, previousAgents, registry, { getModel: configManager.catalogModel });
+  if (incompatible) return { status: 400, body: { error: incompatible } };
   const stockError = disableRemovedStockDotAgent(previousAgents, processedAgents);
   if (stockError) return stockError;
   const syntheticAgents = await loadSyntheticAgents(configStore);

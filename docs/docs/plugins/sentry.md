@@ -31,7 +31,8 @@ hosted MCP server serves sentry.io organizations only.
 1. **Integration.** In Sentry, open **Settings → Developer Settings → Custom
    Integrations → Create New Integration → Internal Integration**. Name it
    ProPR and give it **Project: Read** and **Issue & Event: Read & Write**
-   (Read is enough without sync-back). See
+   (Read is enough without sync-back). No organization permission is needed
+   for manual mapping or issue intake. See
    [internal integrations](https://docs.sentry.io/organization/integrations/integration-platform/internal-integration/).
 2. **Install.** In ProPR, open **Plugins**, choose **Sentry** and install it.
    It asks for `events.read`, `issues.create`, `issues.read` and
@@ -48,8 +49,11 @@ hosted MCP server serves sentry.io organizations only.
    into the integration's **Webhook URL**. Tick **Alert Rule Action**, and
    **issue** under **Webhooks**. Save.
 6. **Map.** In **Settings**, map each repository to a Sentry project in
-   **Repository projects** (the choices are loaded from Sentry; a project slug
-   such as `api` also works) and save.
+   **Repository projects** and save. If choices cannot load, enter the project
+   slug (such as `api`) or numeric ID yourself. To load choices automatically,
+   the token needs **Organization: Read** for Sentry's
+   [organization project list](https://docs.sentry.io/api/organizations/list-an-organizations-projects/).
+   This permission is optional; do not grant it just to receive errors.
 7. **Enable** the plugin.
 8. **Alerts (optional).** To hand over only frequent errors, untick **issue**
    in the integration. Then create issue alert rules whose action is the
@@ -57,6 +61,26 @@ hosted MCP server serves sentry.io organizations only.
 9. **Agent sign-in (optional).** Under **Connections → Sentry account for the
    agent**, sign in to Sentry so the agent can read the issue through Sentry's
    MCP server.
+
+### Try one synthetic error (no agent run)
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A new synthetic issue in the test Sentry project sends a signed webhook to ProPR, which verifies the mapped project and creates one unlabeled GitHub issue.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">Sentry</span><span className="propr-flow__detail">One new synthetic error</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Verify webhook and map project</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">One issue · no start label</span></div>
+  </div>
+</div>
+
+1. Create a dedicated project in your test organization (for example a Node.js project). For EU-hosted Sentry set **Sentry URL** to `https://de.sentry.io`. Create the internal integration with `project:read` and issue/event access (`event:read`; add `event:write` for sync-back). Configure its **issue** webhook and Client Secret as above.
+2. Map only the test project to the disposable GitHub repository and limit the plugin to that repository. If project discovery returns `403` with no `org:read` permission, enter the project slug manually in **Repository projects** rather than widening access. Keep **Start a task automatically** off; disable optional resolve/comment-on-merge for this intake-only test if not needed.
+3. Enable the plugin. Use the test project's SDK setup instructions to send one harmless synthetic exception that creates a new Sentry issue. Use only fixture text, no customer information, tokens or request data.
+4. Check that the Sentry issue link and expected error summary appear in a single GitHub issue. In ProPR **Activity**, confirm successful intake, no trigger label and no queued agent task. Later events for the same issue must not create another GitHub issue.
+5. Disable the plugin; remove the test integration webhook and token, and resolve or archive the test error and close the fixture GitHub issue.
+
+**Verified pilot:** EU-hosted project intake worked with `project:read`, `event:read` and `event:write`, without organization read permission. Manual slug mapping succeeded when project discovery returned `403`. One synthetic issue produced one GitHub issue; no agent started. Merge resolution and agent MCP were not live-tested in this pilot.
 
 ## The issue ProPR creates
 
@@ -144,7 +168,7 @@ error is sent to Sentry.
 - One GitHub issue per Sentry issue, remembered for a year. A Sentry issue
   that regresses later does not create another one.
 - Metric alerts and other webhook resources are ignored.
-- **Repository projects** lists the first 100 projects. Type a slug for others.
+- **Repository projects** offers at most the first 100 projects from Sentry. Without discovery, enter the slug or numeric ID manually.
 - The plugin calls Sentry's API on the Sentry URL's host only.
 
 ## Troubleshooting
@@ -153,6 +177,7 @@ error is sent to Sentry.
 | --- | --- |
 | Sentry shows failed webhook deliveries with 401 | The client secret in ProPR does not match the integration's. |
 | Activity shows "Sentry refused … with UNAUTHORIZED" | The integration token is wrong or was revoked. |
-| Activity shows "… with FORBIDDEN" or "NOT_FOUND" | The organization slug is wrong, or the integration lacks **Issue & Event** permissions. |
+| **Reload choices** shows FORBIDDEN | Check the organization slug. Enter a project slug or numeric ID manually, or grant **Organization: Read** only if you want automatic project discovery. |
+| Reading an issue fails with FORBIDDEN or NOT_FOUND | Check the organization slug, project access and **Issue & Event: Read**. For a merge comment or resolution, check **Issue & Event: Read & Write** instead. |
 | An error created nothing | Its project is not mapped, or is mapped to several repositories (Activity says which). |
 | The issue was created but no task started | See the sentence at the top of the issue: automatic start is off, or a check failed. |

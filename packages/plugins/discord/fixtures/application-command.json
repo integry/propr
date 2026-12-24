@@ -1,0 +1,42 @@
+{
+  "name": "propr",
+  "description": "Work with the ProPR task linked to this thread",
+  "type": 1,
+  "options": [
+    {
+      "name": "status",
+      "type": 1,
+      "description": "Show the linked work status"
+    },
+    {
+      "name": "followup",
+      "type": 1,
+      "description": "Send instructions to the linked work",
+      "options": [
+        {
+          "type": 3,
+          "name": "instructions",
+          "description": "What should ProPR do?",
+          "required": true,
+          "min_length": 1,
+          "max_length": 2000
+        }
+      ]
+    },
+    {
+      "name": "start",
+      "type": 1,
+      "description": "Start new work in this thread",
+      "options": [
+        {
+          "type": 3,
+          "name": "instructions",
+          "description": "What should ProPR do?",
+          "required": true,
+          "min_length": 1,
+          "max_length": 2000
+        }
+      ]
+    }
+  ]
+}

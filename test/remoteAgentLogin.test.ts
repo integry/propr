@@ -582,7 +582,7 @@ describe('remote runtime readiness', () => {
         assert.match(missing?.error ?? '', /PROPR_SPRITES_TOKEN/);
         const refused = await checkRemoteRuntimeReadiness(agent, 'sprites', { PROPR_SPRITES_TOKEN: 't' },
             { listSprites: async () => { throw Object.assign(new Error('unauthorized'), { statusCode: 401 }); } });
-        assert.match(refused?.error ?? '', /refused PROPR_SPRITES_TOKEN \(HTTP 401\)/);
+        assert.match(refused?.error ?? '', /refused the configured token \(HTTP 401\).*Settings.*PROPR_SPRITES_TOKEN/);
         const pinned = await checkRemoteRuntimeReadiness({ ...agent, cliVersionType: 'specific', cliVersion: '0.0.1', cliVersionResolved: '0.0.1' },
             'sprites', { PROPR_SPRITES_TOKEN: 't' }, { listSprites: async () => ({}) });
         assert.match(pinned?.error ?? '', /runs only claude CLI/);

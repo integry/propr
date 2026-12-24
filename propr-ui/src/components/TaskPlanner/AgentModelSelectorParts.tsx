@@ -1,3 +1,5 @@
+import { accountGroupLabel } from '../../utils/accountGroupLabel';
+import UnavailableSelectionOption from '../ui/UnavailableSelectionOption';
 import React from 'react';
 import { ChevronDown, Users, Check } from 'lucide-react';
 import type { InstanceCatalogAgent } from '@propr/shared';
@@ -50,9 +52,10 @@ const MultiDropdownItem: React.FC<MultiDropdownItemProps> = ({ pair, isSelected,
 
 interface SelectedModelsChipsProps {
   selectedModels: AgentModelPair[];
+  allAgentModelPairs: AgentModelPairWithDisplay[];
 }
 
-const SelectedModelsChips: React.FC<SelectedModelsChipsProps> = ({ selectedModels }) => (
+const SelectedModelsChips: React.FC<SelectedModelsChipsProps> = ({ selectedModels, allAgentModelPairs }) => (
   <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
     {selectedModels.map(m => (
       <span
@@ -60,7 +63,7 @@ const SelectedModelsChips: React.FC<SelectedModelsChipsProps> = ({ selectedModel
         className="inline-flex max-w-full min-w-0 items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-xs text-indigo-700"
       >
         <ProviderLogo provider={m.agent_alias} modelId={m.model_name} className="h-2.5 w-2.5 flex-shrink-0" />
-        <span className="truncate">{getModelDisplayName(m.model_name)}</span>
+        <span className="truncate">{getModelDisplayName(m.model_name)}{allAgentModelPairs.find(p => p.agent_alias === m.agent_alias && p.model_name === m.model_name)?.displayName.endsWith(' (unavailable)') ? ' (unavailable)' : ''}</span>
       </span>
     ))}
   </div>
@@ -169,7 +172,7 @@ export const MultiSelectMode: React.FC<MultiSelectModeProps> = ({
     </div>
 
     {selectedModels.length > 0 && (
-      <SelectedModelsChips selectedModels={selectedModels} />
+      <SelectedModelsChips selectedModels={selectedModels} allAgentModelPairs={allAgentModelPairs} />
     )}
   </div>
 );
@@ -197,6 +200,8 @@ function getCatalogAgentType(agents: InstanceCatalogAgent[], alias: string | nul
   return agents.find(agent => agent.alias === alias)?.type;
 }
 
+const showModelSelect = (agent: string | null, model: string | null, available: string[]) => !!agent && (available.length > 0 || !!model);
+
 export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
   compact,
   disabled,
@@ -208,7 +213,7 @@ export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
   onAgentChange,
   onModelChange,
   showMultiOption,
-  formatAgentLabel = agent => agent.alias,
+  formatAgentLabel = agent => accountGroupLabel(agent) ?? agent.alias,
   agentPlaceholder = 'Select Agent',
   agentPlaceholderProvider,
   agentLabel,
@@ -243,6 +248,7 @@ export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
           aria-label={agentLabel}
         >
           <option value="">{agentPlaceholder}</option>
+          <UnavailableSelectionOption value={selectedAgent} options={enabledAgents.map(agent => ({ value: agent.alias }))} />
           {enabledAgents.map(agent => (
             <option key={agent.alias} value={agent.alias}>
               {formatAgentLabel(agent)}
@@ -257,7 +263,7 @@ export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
         />
       </div>
 
-      {selectedAgent && availableModels.length > 0 && (
+      {showModelSelect(selectedAgent, selectedModel, availableModels) && (
         <div className={wrapperClass}>
           <select
             value={selectedModel || ''}
@@ -267,6 +273,7 @@ export const SingleSelectMode: React.FC<SingleSelectModeProps> = ({
             title="Select model"
           >
             <option value="">Select Model</option>
+            <UnavailableSelectionOption value={selectedModel} options={availableModels.map(value => ({ value }))} label={selectedModel ? formatModelName(selectedModel) : undefined} />
             {availableModels.map(modelId => (
               <option key={modelId} value={modelId}>
                 {formatModelName(modelId)}

@@ -136,7 +136,7 @@ export class RunnerStatusService {
 
     private async admission(): Promise<Map<string, AgentAdmissionRunnerReport>> {
         try {
-            const read = this.deps.readAdmission ?? (async () => (await import('../agents/agentRunAdmissionSnapshot.js')).readAgentRunAdmissionSnapshot());
+            const read = this.deps.readAdmission ?? (async () => (await import('../agents/agentRunAdmissionSnapshot.js')).readAgentRunAdmissionSnapshot({ includeRunnerSlotAges: true }));
             const snapshot = await read();
             return new Map((snapshot?.runners ?? []).map(entry => [entry.runner, entry]));
         } catch (error) {
@@ -234,6 +234,7 @@ export class RunnerStatusService {
             connection, lastSeenAt: iso(enrolled?.last_seen_at), capabilities,
             limits: { inferred: inferred.limit, inferredSource: inferred.source, operator, effective },
             ...counts,
+            ...(connection === 'revoked' && counts.running > 0 ? { oldestHeldSince: iso(context.admission?.oldestHeldAt) } : {}),
             rate: rate.rate, rateSource: rate.source, hourlyUsd: rate.hourlyUsd, packages: context.packages,
             load: enrolled ? this.deps.load?.(enrolled.id) ?? null : null,
             enrolment: enrolled ? enrolmentOf(enrolled) : null,

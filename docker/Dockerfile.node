@@ -1,7 +1,10 @@
-ARG UV_VERSION=0.8.17
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
+# An explicit version (or full UV_IMAGE reference) overrides the pinned default.
+ARG UV_VERSION
+ARG UV_IMAGE=${UV_VERSION:+ghcr.io/astral-sh/uv:${UV_VERSION}}
+FROM ghcr.io/astral-sh/uv:0.8.17@sha256:e4644cb5bd56fdc2c5ea3ee0525d9d21eed1603bccd6a21f887a938be7e85be1 AS uv-pinned
+FROM ${UV_IMAGE:-uv-pinned} AS uv-bin
 
-FROM node:24-alpine
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 COPY --from=uv-bin /uv /usr/local/bin/uv
 
 ARG GH_VERSION=2.99.0

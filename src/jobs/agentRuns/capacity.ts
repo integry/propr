@@ -12,10 +12,10 @@ import { UnsupportedDotInvocationError, type AgentCapacityJobContext, type Agent
 import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, persistAgentCapacityDeferral } from '../agentCapacityDeferral.js';
 
 /** Checks the resolved agent's ceiling; throws AgentCapacityError when it is full. */
-export type AgentRunCapacityCheck = (job: Job<AgentRunJobData>, agent: { alias: string; model?: string }) => Promise<AgentCapacityJobContext | undefined>;
+export type AgentRunCapacityCheck = (job: Job<AgentRunJobData>, agent: { alias: string; model?: string }, taskId?: string) => Promise<AgentCapacityJobContext | undefined>;
 
-export const checkAgentRunCapacity: AgentRunCapacityCheck = async (job, { alias, model }) => {
-    const context = await checkJobAgentCapacity(job, [{ agentAlias: alias, model, rejectDotFor: 'automation' }]);
+export const checkAgentRunCapacity: AgentRunCapacityCheck = async (job, { alias, model }, taskId) => {
+    const context = await checkJobAgentCapacity(job, [{ agentAlias: alias, model, rejectDotFor: 'automation' }], { taskId });
     await admitAgentCapacity(job);
     return context;
 };
@@ -36,7 +36,7 @@ export async function checkAgentRunCapacityBeforeClaim(options: {
     const { job, resolved, log } = options;
     let capacity: AgentCapacityJobContext | undefined;
     try {
-        if (resolved) capacity = await options.check(job, resolved);
+        if (resolved) capacity = await options.check(job, resolved, options.taskId);
     } catch (error) {
         if (error instanceof UnsupportedDotInvocationError) return { policyRefusal: error };
         if (isAgentCapacityRefusal(error)) {

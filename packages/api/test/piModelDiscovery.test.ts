@@ -5,7 +5,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import type { Request, Response } from 'express';
 import { closeConnection, shutdownQueue, type AgentConfig } from '@propr/core';
-import type { PiDiscoveredModel } from '@propr/shared';
+import { PI_MODELS, type ModelInfo, type PiDiscoveredModel } from '@propr/shared';
 import { createPiModelDiscovery, piCredentialState, PiModelDiscoveryError } from '../services/piModelDiscovery.js';
 import { registerPiModelDiscoveryRoutes, setPiModelDiscoveryForTesting } from '../routes/piModelDiscoveryRoutes.js';
 
@@ -23,12 +23,13 @@ const listed: PiDiscoveredModel[] = [
   { provider: 'openrouter', model: 'some-vendor/an-extremely-long-model-name-for-hashing-v2', contextWindow: 131_072, thinking: false, images: false },
 ];
 
-function harness(overrides: { agents?: AgentConfig[]; state?: () => string; discover?: () => Promise<PiDiscoveredModel[]> } = {}) {
+function harness(overrides: { agents?: AgentConfig[]; state?: () => string; discover?: () => Promise<PiDiscoveredModel[]>; catalog?: () => readonly ModelInfo[] } = {}) {
   let clock = Date.parse('2026-11-28T00:00:00Z');
   let runs = 0;
   const agents = overrides.agents ?? [pi];
   const discovery = createPiModelDiscovery({
     loadAgents: async () => agents,
+    loadCatalog: async () => overrides.catalog?.() ?? PI_MODELS,
     createAgent: () => ({ discoverModels: async () => { runs += 1; return (overrides.discover ?? (async () => listed))(); } }),
     credentialState: overrides.state ?? (config => JSON.stringify(config.envVars ?? {})),
     now: () => clock,
@@ -61,6 +62,37 @@ describe('Pi model discovery service', () => {
     const long = result.models.find(model => model.provider === 'openrouter')!;
     assert.ok(long.githubLabel.length <= 50);
     assert.match(long.githubLabel, /^llm-pi~.+-[0-9a-z]+$/);
+  });
+
+  test('reprojects cached account discovery against updated presets without changing provider evidence', async () => {
+    let presets = [...PI_MODELS];
+    const published = { ...PI_MODELS[0], id: 'pi-openai-codex/gpt-6-luna', name: 'Published Luna',
+      shortName: 'Published Luna', shortAlias: 'luna-fixture', contextWindow: '512K', githubLabel: 'llm-pi-luna-fixture' };
+    const locked = { ...published, id: 'pi-anthropic/claude-new-fixture', name: 'Published Anthropic fixture' };
+    const missing = { ...published, id: 'pi-openai-codex/gpt-not-listed', name: 'Published but not returned' };
+    const h = harness({ catalog: () => presets });
+    const first = (await h.discovery(pi.id))!;
+    assert.equal(first.models.find(model => model.id === published.id)?.inCatalog, false);
+    assert.ok(!first.catalog.some(row => row.id === locked.id));
+    presets = [...presets, published, locked, missing];
+
+    const current = (await h.discovery(pi.id))!;
+    assert.equal(h.runs(), 1);
+    assert.equal(current.cached, true);
+    assert.deepEqual(current.providers, first.providers);
+    assert.deepEqual(current.providerEnvKeys, first.providerEnvKeys);
+    assert.deepEqual(current.catalog.filter(row => [published.id, locked.id, missing.id].includes(row.id)), [
+      { id: published.id, provider: 'openai-codex', credentialed: true },
+      { id: locked.id, provider: 'anthropic', credentialed: false },
+      { id: missing.id, provider: 'openai-codex', credentialed: true },
+    ]);
+    const entry = current.models.find(model => model.id === published.id)!;
+    assert.equal(entry.name, published.name);
+    assert.equal(entry.githubLabel, published.githubLabel);
+    assert.equal(entry.contextWindow, listed[0].contextWindow);
+    assert.equal(entry.contextWindowLabel, published.contextWindow);
+    assert.equal(entry.inCatalog, true);
+    assert.ok(!current.models.some(row => row.id === locked.id || row.id === missing.id));
   });
 
   test('reports only names of provider keys needed from the agent environment', async t => {
@@ -163,6 +195,7 @@ describe('Pi model discovery service', () => {
     const launched: Array<string | undefined> = [];
     const discover = createPiModelDiscovery({
       loadAgents: async () => [pi],
+      loadCatalog: async () => PI_MODELS,
       resolveRuntime: async () => runtime,
       createAgent: config => ({ discoverModels: async () => { launched.push(config.runtime); return listed; } }),
     });

@@ -1,10 +1,18 @@
+import { reservedAccountAlias, type AgentTankUsageWindow } from '@propr/shared';
 import type { Knex } from 'knex';
 import { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, type SyntheticAgentConfig, type SyntheticUsageLimits } from '@propr/shared';
-import type { Agent } from '../agents/types.js';
+import type { Agent, AgentExecutionResult, AnalysisResult } from '../agents/types.js';
 
 export interface SyntheticUsageSnapshot {
   directAgentAlias: string;
   capturedAt: Date;
+  /** Internal verified account scope; never render, log, or include in routing metadata. */
+  accountScope?: string;
+  /** Private proof tying a bundled usage sample to its independently bound execution login. */
+  tankIdentity?: string;
+  exhaustedModels?: string[];
+  /** Full normalized quota windows (native groups only); legacy pool cap semantics stay unchanged. */
+  windows?: AgentTankUsageWindow[];
   sessionPercent?: number;
   weeklyPercent?: number;
   /** When the session window resets, from the countdown Agent Tank reported at `capturedAt`. */
@@ -32,6 +40,8 @@ export interface SyntheticMemberDiagnostic {
 
 export interface SyntheticPhysicalSelection {
   virtualAgentAlias: string;
+  /** Stable identity of a pool; never infer it from a reused alias on failover. */
+  virtualAgentId?: string;
   virtualModel: string;
   physicalAgent: Agent;
   physicalAgentAlias: string;
@@ -43,6 +53,9 @@ export interface SyntheticPhysicalSelection {
   requiredTokens: number;
   diagnostics: SyntheticMemberDiagnostic[];
   synthetic: boolean;
+  /** Group rotation chooses an account for a new run, never retries work under another credential. */
+  accountGroup?: boolean;
+  physicalAccountScope?: string;
 }
 
 export type RestrictedDotInvocation = 'automation' | 'playground';
@@ -55,6 +68,7 @@ export class UnsupportedDotInvocationError extends Error {
 }
 
 export interface BeginSyntheticRoutingOptions {
+  taskId?: string;
   requestedAgentAlias: string;
   requestedModel?: string;
   /** Prompt plus output/runtime reserve. This constraint is immutable for retries. */
@@ -72,6 +86,11 @@ export interface BeginSyntheticRoutingOptions {
    * cursor while it stays eligible.
    */
   pinnedMemberId?: string;
+  /** Verified login scope of a native account selected before a task row existed. */
+  pinnedAccountScope?: string;
+  pinnedDirectAlias?: string;
+  /** A queue precheck can reuse existing binding, but cannot create a new binding until launch. */
+  preflightOnly?: boolean;
   /**
    * Selection for a deferrable job: when no member of the chosen priority tier
    * (or the direct agent) has room under its per-agent ceiling, throw
@@ -85,6 +104,8 @@ export interface SyntheticRoutingServiceOptions {
   loadSyntheticConfigs?: () => Promise<SyntheticAgentConfig[]>;
   getDirectAgent: (alias: string) => Agent | undefined;
   usageSnapshotProvider?: SyntheticUsageSnapshotProvider;
+  accountReady?: (agent: Agent) => Promise<boolean>;
+  accountCredentialContext?: (agent: Agent['config'], model: string) => Promise<import('./providerAccountCredentialContext.js').ProviderAccountCredentialContext | undefined>;
   now?: () => Date;
   /** Whether a direct agent alias has room under its per-agent ceiling (advisory). */
   aliasCapacity?: (directAgentAlias: string) => Promise<boolean>;
@@ -100,7 +121,7 @@ export class SyntheticPoolExhaustedError extends Error {
     const details = diagnostics.length === 0
       ? 'no configured members'
       : diagnostics.map(item => `${item.directAgentAlias}:${item.model} (${item.reason})`).join('; ');
-    super(`Synthetic pool exhausted for '${virtualAgentAlias}:${virtualModel}' [call ${callId}]: ${details}`);
+    super(`${reservedAccountAlias(virtualAgentAlias) ? 'Provider account group unavailable' : 'Synthetic pool exhausted'} for '${virtualAgentAlias}:${virtualModel}' [call ${callId}]: ${details}`);
     this.name = 'SyntheticPoolExhaustedError';
   }
 
@@ -136,6 +157,18 @@ function isCapacityWait(names: Array<string | undefined>, texts: unknown[]): boo
 export function isCapacityWaitFailure(failure: unknown): boolean {
   const value = failure as { name?: string; errorName?: string; message?: string; error?: string } | null;
   return !!value && isCapacityWait([value.name, value.errorName], [value.message, value.error]);
+}
+
+export function isUnspentAnalysisStop(error: unknown, invoked: boolean): boolean {
+  return isCapacityWaitFailure(error) || (!invoked && error instanceof SyntheticPoolExhaustedError);
+}
+
+export function resultFailure(result: AnalysisResult | AgentExecutionResult): Error {
+  const error = new Error(result.error || 'Physical agent execution failed');
+  const resultError = result as typeof result & { errorName?: string; errorCode?: string };
+  if (resultError.errorName) error.name = resultError.errorName;
+  if (resultError.errorCode) (error as Error & { code?: string }).code = resultError.errorCode;
+  return error;
 }
 
 /**

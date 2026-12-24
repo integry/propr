@@ -110,6 +110,10 @@ export interface AgentCliVersionState {
   configuredVersion: string | null;
   /** The CLI version runs use right now; null when no image is in use yet. */
   effectiveVersion: string | null;
+  /** Verified CLI for catalog compatibility on this agent's local Docker runtime. */
+  localCatalogVersion?: string;
+  /** Version proof usable for Claude review sizing, absent for operator-mutable image tags. */
+  reviewCliVersion?: string;
   status: 'ready' | 'preparing' | 'failed';
   error?: string;
   /** The next automatic attempt: a backoff retry or the end of a circuit cooldown. */

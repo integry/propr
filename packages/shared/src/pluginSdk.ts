@@ -82,6 +82,8 @@ export const PLUGIN_PROPR_OPERATIONS = {
   getPullRequest: 'pull_requests.read',
   getIssue: 'issues.read',
   getTask: 'tasks.read',
+  getLinkedWork: 'tasks.read',
+  followUpLinkedWork: 'tasks.followup',
   listEvents: 'events.read',
   createIssue: 'issues.create',
   createTask: 'tasks.create',
@@ -103,6 +105,10 @@ export interface PluginTaskSummary {
   taskId: string; repository: string; kind: string; issueNumber: number | null; prNumber: number | null;
   state: string | null; model: string | null; createdAt: string;
 }
+export type PluginLinkedWorkKind = 'issue' | 'pull_request';
+/** No raw task data, logs, branch names or provider credentials leave the status boundary. */
+export interface PluginLinkedWorkStatus { state: 'open' | 'closed' | 'queued' | 'active' | 'completed' | 'failed' | 'cancelled' | 'none' | 'ambiguous' }
+export interface PluginLinkedFollowupResult { state: 'queued' | 'recorded' | 'duplicate' | 'unavailable' | 'ambiguous' | 'unknown' }
 export interface PluginCreatedIssue { repository: string; number: number; url: string }
 export interface PluginCreatedTask { repository: string; issueNumber: number; jobId: string }
 export interface PluginCreatedComment { repository: string; number: number; id: number; url: string }
@@ -118,6 +124,10 @@ export interface PluginProprClient {
   getPullRequest(repository: string, number: number): Promise<PluginPullRequestSummary>;
   getIssue(repository: string, number: number): Promise<PluginIssueSummary>;
   getTask(taskId: string): Promise<PluginTaskSummary>;
+  /** Safe status for an exact, previously linked issue or pull request. */
+  getLinkedWork(repository: string, kind: PluginLinkedWorkKind, number: number): Promise<PluginLinkedWorkStatus>;
+  /** Ordinary prose only. A source comment creates at most one follow-up per installation. */
+  followUpLinkedWork(repository: string, kind: PluginLinkedWorkKind, number: number, body: string, sourceId: string): Promise<PluginLinkedFollowupResult>;
   listEvents(input: PluginListEventsInput): Promise<RepositoryEvent[]>;
   createIssue(repository: string, issue: { title: string; body?: string; labels?: string[] }): Promise<PluginCreatedIssue>;
   /** Start an ordinary one-shot task for an issue. Handlers never interact with a running task. */
@@ -160,6 +170,25 @@ export interface PluginHttpResponse {
 /** `fetch`-like outbound HTTPS, limited to the manifest's `outboundHosts` and the hosts of its `outboundHostsFromSettings` URLs. */
 export type PluginHttpFetch = (url: string, init?: PluginHttpRequestInit) => Promise<PluginHttpResponse>;
 
+/** A bounded atomic pair update changes two distinct keys. Undefined keeps a key unchanged. */
+export type PluginStateChange = { kind: 'set'; value: PluginJsonValue } | { kind: 'delete' } | undefined;
+export type PluginStatePair = readonly [PluginJsonValue | undefined, PluginJsonValue | undefined];
+export type PluginStatePairChanges = readonly [PluginStateChange, PluginStateChange];
+
+/** Runtime check for handlers written in JavaScript as well as TypeScript. */
+export function checkedPluginStatePairChanges(value: unknown): PluginStatePairChanges | undefined {
+  if (value === undefined) return undefined;
+  // Refuse asynchronous callbacks without leaking a rejected promise into the process.
+  if (value instanceof Promise) void value.catch(() => undefined);
+  if (!Array.isArray(value) || value.length !== 2 || !value.every(change => change === undefined ||
+    (change && typeof change === 'object' && Object.getPrototypeOf(change) === Object.prototype &&
+      ((change.kind === 'delete' && Object.keys(change).length === 1) ||
+       (change.kind === 'set' && Object.hasOwn(change, 'value') && Object.keys(change).length === 2))))) {
+    throw new PluginSdkError('invalid_input', 'A pair update returns two explicit set/delete changes or undefined; it must not await anything');
+  }
+  return value as unknown as PluginStatePairChanges;
+}
+
 /** A small key-value store scoped to the installation; deleted on uninstall. */
 export interface PluginStateStore {
   get<T extends PluginJsonValue = PluginJsonValue>(key: string): Promise<T | undefined>;
@@ -174,6 +203,9 @@ export interface PluginStateStore {
    * the value stored afterwards.
    */
   update(key: string, change: (current: PluginJsonValue | undefined) => PluginJsonValue | undefined): Promise<PluginJsonValue | undefined>;
+  /** Read two distinct keys and apply at most two explicit changes in one installation-scoped transaction.
+   * The callback is synchronous. Deletes and writes all commit or roll back together under the same state limits. */
+  updatePair(keys: readonly [string,string], change: (current: PluginStatePair) => PluginStatePairChanges | undefined): Promise<void>;
   /** Keys in order, optionally only those starting with `prefix`. */
   keys(prefix?: string): Promise<string[]>;
 }

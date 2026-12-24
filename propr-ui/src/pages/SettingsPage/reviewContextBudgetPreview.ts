@@ -1,4 +1,5 @@
 import {
+  claude56MinimumVersion, configuredClaudeCliVersion, meetsClaudeCliMinimum,
   resolveReviewInputCapacity,
   resolveReviewInputCeiling,
   type InstanceCatalogAgent,
@@ -8,7 +9,7 @@ import {
 import type { AgentConfig } from '../../api/proprApi';
 import { getModelLabel } from './modelSelectionHelpers';
 
-export type ReviewBudgetPreviewAgent = Pick<AgentConfig, 'alias' | 'type' | 'enabled' | 'supportedModels' | 'defaultModel' | 'envVars'>;
+export type ReviewBudgetPreviewAgent = Pick<AgentConfig, 'alias' | 'type' | 'enabled' | 'supportedModels' | 'defaultModel' | 'envVars' | 'cliVersion' | 'cliVersionType' | 'cliVersionResolved'> & { verifiedCliVersion?: string };
 
 export interface ReviewerBudgetPreview {
   key: string;
@@ -35,7 +36,10 @@ function splitModelValue(value: string): { alias: string; model: string } | null
 }
 
 function buildPreview(agent: ReviewBudgetPreviewAgent, model: string, settings: ReviewBudgetPreviewSettings): ReviewerBudgetPreview {
-  const capacity = resolveReviewInputCapacity({ agentType: agent.type, model, runtimeEnv: agent.envVars });
+  const minimum = agent.type === 'claude' ? claude56MinimumVersion(model) : undefined;
+  const verifiedCliVersion = minimum && meetsClaudeCliMinimum(configuredClaudeCliVersion(agent), minimum) === false
+    ? undefined : agent.verifiedCliVersion;
+  const capacity = resolveReviewInputCapacity({ agentType: agent.type, model, runtimeEnv: agent.envVars, verifiedCliVersion });
   return {
     key: `${agent.alias}:${model}`,
     label: getModelLabel(agent.alias, model),
@@ -62,7 +66,7 @@ export function resolveConfiguredReviewerPreview(
   if (!alias) {
     return { status: 'unknown', reason: 'The review model is chosen automatically when a review runs.' };
   }
-  if (catalogAgents.some(agent => agent.alias === alias && agent.kind === 'synthetic')) {
+  if (catalogAgents.some(agent => agent.alias === alias && agent.kind && agent.kind !== 'direct')) {
     return { status: 'unknown', reason: 'This routed model picks a physical reviewer when a review runs; each reviewer uses its own budget.' };
   }
   const agent = agents.find(candidate => candidate.alias === alias);

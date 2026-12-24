@@ -1,7 +1,7 @@
 import test, { mock, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { PluginSdkError, type PluginEventInput, type PluginHandlerInput, type PluginHandlerModule, type PluginContext } from '@propr/shared';
+import { defaultPluginSettings, PluginSdkError, type PluginEventInput, type PluginHandlerInput, type PluginHandlerModule, type PluginContext } from '@propr/shared';
 
 /**
  * The official `webhooks` plugin end to end against SQLite: installed through
@@ -18,6 +18,7 @@ const { changeOutboundWebhookEndpoint } = await import('../src/plugins/outboundW
 const { PluginError, PluginStore } = await import('../src/plugins/pluginStore.js');
 const { PluginDispatcher } = await import('../src/plugins/pluginDispatcher.js');
 const { runPluginHandler } = await import('../src/plugins/pluginHandlerRunner.js');
+const { handlerSettings } = await import('../src/plugins/pluginContext.js');
 const { listPluginActivity, retryPluginDelivery } = await import('../src/plugins/pluginDeliveries.js');
 const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
 const { down: rollbackDestinations } = await import('../src/db/migrations/20261219170000_create_plugin_webhook_destinations.js');
@@ -158,6 +159,34 @@ test('the real ctx.http signs each delivery with the target secret and reaches o
   assert.equal(s.sent.length, 1, 'none of the refused requests was sent');
 });
 
+test('Activity distinguishes a filtered PR event from an actual webhook delivery, without masking endpoint failures', async t => {
+  const s = await setup(t);
+  await s.store.install('1', ID);
+  await changeOutboundWebhookEndpoint(s.store, '1', {
+    type: 'create', input: { url: 'https://hooks.public.example/events', events: ['pull_request.opened'], repositories: [], signingSecret: SECRET },
+  });
+  await s.store.setEnabled('1', ID, true);
+  const dispatcher = new PluginDispatcher({ ...s.options, notify: async () => undefined });
+  t.after(() => dispatcher.stop());
+  const dispatch = async (type: 'opened' | 'closed', pr: number) => {
+    await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type, entityId: pr, prNumber: pr, payload: {} }, { publish: false });
+    assert.equal(await drain(dispatcher), 1);
+    return listPluginActivity(s.database, ID);
+  };
+  s.answerWith({ status: 410 });
+  assert.equal((await dispatch('opened', 1)).deliveries[0].status, 'failed');
+  const activity = await dispatch('closed', 1);
+  const [skipped] = activity.deliveries;
+  assert.equal(skipped.status, 'skipped'); assert.equal(skipped.error, null); assert.equal(skipped.nextAttemptAt, null);
+  assert.match(skipped.logs[0].message, /No webhook endpoint matched this event/);
+  assert.equal(activity.health.consecutiveFailures, 1, 'a filtered event says nothing about endpoint health');
+  assert.equal(s.sent.length, 1, 'closing the PR caused no second HTTP request');
+  s.answerWith({ status: 204 });
+  const next = await dispatch('opened', 2);
+  assert.equal(next.deliveries[0].status, 'succeeded'); assert.equal(next.health.consecutiveFailures, 0);
+  assert.equal(s.sent.length, 2, 'the cursor advanced and the next matching PR reached the endpoint');
+});
+
 test('through the dispatcher, a 429 with Retry-After is retried after the delay and a permanent error fails the delivery at once', async t => {
   const s = await setup(t);
   await enabled(s);
@@ -286,6 +315,202 @@ test('fresh endpoint management is bounded, admin-only, sealed and independent o
   assert.deepEqual(await s.database('plugin_secrets').select(), []);
 });
 
+// Before the runner-event expansion, all three 1.0.0 slots persisted twelve
+// default subscriptions even when the administrator never opened their forms.
+async function installPreRunnerWebhooks(s: Awaited<ReturnType<typeof setup>>) {
+  const old = structuredClone(manifest);
+  old.version = '1.0.0';
+  const events = old.contributes.subscriptions.map(sub => sub.on).filter(event => !event.startsWith('runner.'));
+  assert.equal(events.length, 12);
+  for (const slot of [1, 2, 3]) {
+    const prop = old.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array');
+    prop.default = [...events];
+  }
+  const oldStore = new PluginStore(s.database, ENVIRONMENT, async () => [old]);
+  oldStore.hostLookup = s.store.hostLookup;
+  await oldStore.install('1', ID);
+  // Reproduce the historical writer which persisted these defaults at install.
+  await s.database('plugin_installations').where({ plugin_id: ID }).update({ settings: JSON.stringify(defaultPluginSettings(old.settings)) });
+  return { oldStore, events };
+}
+const { up: normalizeUnusedSlots } = await import('../src/db/migrations/20261223000000_normalize_unused_webhook_slots.js');
+
+test('new installs and removed numbered endpoints inherit changing defaults without phantom rows', async t => {
+  const s = await setup(t);
+  await s.store.install('1', ID);
+  const detail = async () => s.store.get('1', ID);
+  assert.deepEqual((await detail()).outboundWebhookEndpoints!.endpoints, []);
+  assert.deepEqual((await detail()).installation!.settings, {});
+
+  // Simulate a later manifest expanding the defaults, without publishing an
+  // invalid catalog event: runner.connected already exists, but is opt-in.
+  const future = structuredClone(manifest);
+  for (const slot of [1, 2, 3]) {
+    const prop = future.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array' && Array.isArray(prop.default));
+    assert.ok(!prop.default.includes('runner.connected'));
+    prop.default.push('runner.connected');
+  }
+  const updated = new PluginStore(s.database, ENVIRONMENT, async () => [future]);
+  const untouched = await updated.get('1', ID);
+  assert.deepEqual(untouched.outboundWebhookEndpoints!.endpoints, [], 'an untouched fresh install stays empty after defaults change');
+  assert.deepEqual(handlerSettings(future, untouched.installation!), defaultPluginSettings(future.settings), 'missing selectors inherit all runtime defaults');
+
+  // Set a genuine legacy URL plus event and repository drafts in another slot.
+  // Editing or removing the first slot must never alter the unrelated draft.
+  await s.store.updateSettings('1', ID, { target1Url: 'https://hooks.public.example/legacy', target2Events: [], target2Repositories: ['acme/api'] });
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'edit', endpointId: 'target-1', input: {
+    url: 'https://hooks.public.example/legacy', events: ['task.failed'], repositories: [], signingSecret: SECRET,
+  } });
+  assert.deepEqual((await detail()).installation!.settings.target2Events, []);
+  await changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId: 'target-1' });
+  assert.deepEqual((await detail()).installation!.settings, { target2Events: [], target2Repositories: ['acme/api'] });
+
+  const view = await updated.get('1', ID);
+  assert.deepEqual(view.outboundWebhookEndpoints!.endpoints.map(endpoint => endpoint.id), ['target-2']);
+  assert.deepEqual(view.outboundWebhookEndpoints!.endpoints[0].events, []);
+  assert.deepEqual(view.outboundWebhookEndpoints!.endpoints[0].repositories, ['acme/api']);
+  await changeOutboundWebhookEndpoint(updated, '1', { type: 'remove', endpointId: 'target-2' });
+  assert.deepEqual((await updated.get('1', ID)).outboundWebhookEndpoints!.endpoints, []);
+});
+
+test('upgrading an untouched twelve-event install restores the empty detail view and all admission capacity', async t => {
+  const s = await setup(t);
+  await installPreRunnerWebhooks(s);
+  const detail = async () => (await s.store.get('1', ID)).outboundWebhookEndpoints!;
+  assert.deepEqual((await detail()).endpoints.map(endpoint => endpoint.events.length), [12, 12, 12]);
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual((await detail()).endpoints, []);
+  const create = (i: number) => changeOutboundWebhookEndpoint(s.store, '1', { type: 'create', input: {
+    url: `https://hooks.public.example/actual-${i}`, events: ['task.failed'], repositories: [], signingSecret: SECRET,
+  } });
+  const { limit } = await detail();
+  for (let i = 0; i < limit; i++) await create(i);
+  await assert.rejects(create(limit), refused(409, /Add up to/));
+  assert.equal((await detail()).endpoints.length, limit);
+});
+
+const historicalFifteenEvents = [
+  'pull_request.opened', 'pull_request.review_scored', 'pull_request.ultrafix_ended', 'pull_request.merged', 'pull_request.closed',
+  'task.queued', 'task.started', 'task.completed', 'task.failed', 'task.cancelled', 'epic_queue.blocked', 'epic_queue.completed',
+  'runner.disconnected', 'runner.at_limit', 'runner.provision_failed',
+];
+async function historical1_1Install(s: Awaited<ReturnType<typeof setup>>, version = '1.1.0') {
+  const historical = structuredClone(manifest);
+  historical.version = version;
+  for (const slot of [1, 2, 3]) {
+    const prop = historical.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array');
+    prop.default = [...historicalFifteenEvents];
+  }
+  const store = new PluginStore(s.database, ENVIRONMENT, async () => [historical]);
+  store.hostLookup = s.store.hostLookup;
+  await store.install('1', ID);
+  await s.database('plugin_installations').where({ plugin_id: ID }).update({ settings: JSON.stringify(defaultPluginSettings(historical.settings)) });
+  const future = structuredClone(historical);
+  for (const slot of [1, 2, 3]) {
+    const prop = future.settings.properties[`target${slot}Events`];
+    assert.ok(prop.type === 'array' && Array.isArray(prop.default));
+    prop.default.push('runner.connected');
+  }
+  return { store, future: new PluginStore(s.database, ENVIRONMENT, async () => [future]) };
+}
+
+test('already installed 1.1.0 defaults are normalized before future manifest expansion; unknown versions are not guessed', async t => {
+  const s = await setup(t);
+  const { store, future } = await historical1_1Install(s);
+  assert.deepEqual((await store.get('1', ID)).outboundWebhookEndpoints!.endpoints, []);
+  assert.equal((await future.get('1', ID)).outboundWebhookEndpoints!.endpoints.length, 3);
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual((await future.get('1', ID)).outboundWebhookEndpoints!.endpoints, []);
+  await store.uninstall('1', ID, ID);
+  const unknown = await historical1_1Install(s, '1.2.0');
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal((await unknown.future.get('1', ID)).outboundWebhookEndpoints!.endpoints.length, 3);
+});
+
+test('explicit pre-fix removal clears earlier intent, but later selector or credential edits are preserved', async t => {
+  const s = await setup(t);
+  const { store, future } = await historical1_1Install(s);
+  const eventDefaults = { target1Events: historicalFifteenEvents, target2Events: historicalFifteenEvents, target3Events: historicalFifteenEvents };
+  await store.updateSettings('1', ID, { ...eventDefaults, target1Url: 'https://hooks.public.example/one', target2Url: 'https://hooks.public.example/two', target3Url: 'https://hooks.public.example/three' });
+  for (const slot of [1, 2, 3]) await changeOutboundWebhookEndpoint(store, '1', { type: 'remove', endpointId: `target-${slot}` });
+  // Reproduce the historical removal writer: it persisted the fifteen defaults
+  // rather than deleting the selector. The real removal audit remains intact.
+  await s.database('plugin_installations').where({ plugin_id: ID }).update({ settings: JSON.stringify(eventDefaults) });
+  await store.setConnection('1', ID, 'target-2-secret', SECRET);
+  await store.setConnection('1', ID, 'target-2-secret', null);
+  await store.updateSettings('1', ID, { ...eventDefaults, target3Events: [] });
+  await store.updateSettings('1', ID, eventDefaults);
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual((await future.get('1', ID)).outboundWebhookEndpoints!.endpoints.map(endpoint => endpoint.id), ['target-2', 'target-3']);
+});
+
+test('old-shaped selections explicitly restored by an admin and partial slots survive; unrelated old defaults disappear', async t => {
+  const s = await setup(t);
+  const { oldStore, events } = await installPreRunnerWebhooks(s);
+  const defaults = { target1Events: events, target2Events: events, target3Events: events };
+  await oldStore.updateSettings('1', ID, { ...defaults, target1Events: ['task.failed'] });
+  await oldStore.updateSettings('1', ID, defaults);
+  await oldStore.setConnection('1', ID, 'target-2-secret', SECRET);
+  const secrets = () => s.database('plugin_secrets').where({ plugin_id: ID }).select();
+  const saved = await secrets();
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  const { endpoints } = (await s.store.get('1', ID)).outboundWebhookEndpoints!;
+  assert.deepEqual(endpoints.map(e => [e.id, e.events, e.hasSigningSecret]), [['target-1', events, false], ['target-2', events, true]]);
+  assert.deepEqual(await secrets(), saved);
+});
+
+test('cleanup beside a pending delivery preserves its receipt, retry, cursor, ciphertext and destination IDs', async t => {
+  const s = await setup(t);
+  const { oldStore, events } = await installPreRunnerWebhooks(s);
+  await oldStore.updateSettings('1', ID, { target1Events: events, target2Events: events, target3Events: events,
+    target1Url: 'https://hooks.public.example/ok', target2Url: 'https://hooks.second.example/retry' });
+  for (const id of ['target-1-secret', 'target-2-secret']) await oldStore.setConnection('1', ID, id, SECRET);
+  await oldStore.setEnabled('1', ID, true);
+  const clock = { now: Date.now() };
+  const dispatcher = new PluginDispatcher({ ...s.options, now: () => clock.now, timeoutMs: 5_000, pauseAfterFailures: 100, notify: async () => undefined });
+  await appendRepositoryEvent(s.database, { repository: 'acme/api', domain: 'pull_request', type: 'merged', entityId: 12, prNumber: 12, payload: {} }, { publish: false });
+  s.hostAnswers['hooks.second.example'] = { status: 429, headers: { 'retry-after': '90' } };
+  assert.equal(await drain(dispatcher), 1);
+  const tables = ['plugin_dispatch', 'plugin_delivery_cursors', 'plugin_deliveries', 'plugin_state', 'plugin_secrets', 'plugin_audit'];
+  const snapshot = () => Promise.all(tables.map(table => s.database(table).where({ plugin_id: ID }).select()));
+  const before = await snapshot();
+  assert.ok(before[3].length, 'target 1 acceptance is checkpointed');
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual((await s.store.get('1', ID)).outboundWebhookEndpoints!.endpoints.map(endpoint => endpoint.id), ['target-1', 'target-2']);
+  s.sent.length = 0;
+  delete s.hostAnswers['hooks.second.example'];
+  clock.now += 90_000;
+  assert.equal(await drain(dispatcher), 1);
+  assert.deepEqual(s.sent.map(send => send.host), ['hooks.second.example'], 'only the failed recipient is retried');
+});
+
+test('URL-only, repository-only and explicitly empty event drafts are not placeholders', async t => {
+  const s = await setup(t);
+  const { oldStore } = await installPreRunnerWebhooks(s);
+  await oldStore.updateSettings('1', ID, { target1Url: 'https://hooks.public.example/draft', target2Repositories: ['acme/api'], target3Events: [] });
+  const before = (await s.store.get('1', ID)).outboundWebhookEndpoints;
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal(before?.endpoints.length, 3);
+  assert.deepEqual((await s.store.get('1', ID)).outboundWebhookEndpoints, before);
+});
+
+test('missing or ambiguous provenance never discards an old-shaped event-only draft', async t => {
+  const s = await setup(t);
+  await installPreRunnerWebhooks(s);
+  await s.database('plugin_audit').insert({ plugin_id: ID, action: 'update_settings', actor: '1', at: Date.now(), detail: '{}' });
+  const read = async () => (await s.store.get('1', ID)).outboundWebhookEndpoints!.endpoints;
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal((await read()).length, 3);
+  await s.database('plugin_audit').where({ plugin_id: ID }).delete();
+  await s.database.transaction(trx => normalizeUnusedSlots(trx));
+  assert.equal((await read()).length, 3);
+});
+
 test('legacy slots and receipts stay byte-for-byte; added endpoints get only future events and retain stable IDs on retry', async t => {
   const s = await setup(t);
   const targetOne = 'https://hooks.public.example/propr';
@@ -377,6 +602,84 @@ test('real dispatcher keeps journal cursors and pending deliveries when a manage
   assert.deepEqual(s.sent.map(send => send.host).sort(), [primary, next].sort());
   assert.ok(s.sent.every(send => JSON.parse(send.body).pullRequest.number === 14));
 });
+
+for (const scenario of ['accepted endpoint deselected', 'accepted endpoint removed', 'accepted endpoint retained', 'nothing accepted', 'refused remaining endpoint'] as const) {
+  test(`Activity settles a retry with accurate receipt history (${scenario})`, async t => {
+    const s = await setup(t);
+    await s.store.install('1', ID);
+    const primary = 'hooks.public.example', secondary = 'hooks.second.example';
+    const create = (host: string) => changeOutboundWebhookEndpoint(s.store, '1', {
+      type: 'create', input: { url: `https://${host}/events`, events: ['pull_request.opened'], repositories: [], signingSecret: SECRET },
+    });
+    const first = (await create(primary)).outboundWebhookEndpoints!.endpoints[0].id;
+    const second = (await create(secondary)).outboundWebhookEndpoints!.endpoints.find(row => row.url.includes(secondary))!.id;
+    await s.store.setEnabled('1', ID, true);
+    const clock = { now: 1_800_000_000_000 };
+    const dispatcher = new PluginDispatcher({ ...s.options, now: () => clock.now, notify: async () => undefined });
+    t.after(() => dispatcher.stop());
+    const append = (type: 'opened' | 'closed', n: number) => appendRepositoryEvent(s.database, {
+      repository: 'acme/api', domain: 'pull_request', type, entityId: n, prNumber: n, payload: {},
+    }, { publish: false });
+    const selectClosed = (endpointId: string, host: string) => changeOutboundWebhookEndpoint(s.store, '1', {
+      type: 'edit', endpointId, input: { url: `https://${host}/events`, events: ['pull_request.closed'], repositories: [] },
+    });
+    const remove = (endpointId: string) => changeOutboundWebhookEndpoint(s.store, '1', { type: 'remove', endpointId });
+    const progress = (deliveryId: string) => s.database('plugin_state').where({ plugin_id: ID, state_key: `progress:${deliveryId}` }).first('value');
+    const rateLimit = { status: 429, headers: { 'retry-after': '5' } };
+    s.hostAnswers[secondary] = rateLimit;
+    if (scenario === 'nothing accepted') s.hostAnswers[primary] = rateLimit;
+    await append('opened', 1);
+    assert.equal(await drain(dispatcher), 1);
+    const [retrying] = (await listPluginActivity(s.database, ID)).deliveries;
+    assert.equal(retrying.status, 'retrying');
+    assert.deepEqual(s.sent.map(request => request.host).sort(), [primary, secondary].sort());
+    assert.deepEqual(JSON.parse((await progress(retrying.deliveryId))!.value).sent, scenario === 'nothing accepted' ? [] : [first]);
+
+    if (scenario === 'accepted endpoint removed') {
+      await remove(first);
+      await selectClosed(second, secondary);
+    } else {
+      if (scenario !== 'accepted endpoint retained') await selectClosed(first, primary);
+      if (scenario !== 'refused remaining endpoint') await remove(second);
+      else s.hostAnswers[secondary] = { status: 410 };
+    }
+    const before = s.sent.length;
+    clock.now += 6_000;
+    assert.equal(await drain(dispatcher), 1);
+    const activity = await listPluginActivity(s.database, ID);
+    const [settled] = activity.deliveries;
+    assert.equal(settled.deliveryId, retrying.deliveryId);
+    assert.equal(settled.attempt, 2);
+    assert.equal(settled.nextAttemptAt, null);
+    if (scenario === 'refused remaining endpoint') {
+      assert.equal(settled.status, 'failed');
+      assert.deepEqual(s.sent.slice(before).map(request => request.host), [secondary]);
+      assert.deepEqual(JSON.parse((await progress(retrying.deliveryId))!.value).sent, [first], 'the deselected accepted endpoint receipt survives a remaining permanent refusal');
+      await remove(second);
+      await retryPluginDelivery(s.database, ID, String(settled.id), '1', clock.now);
+      assert.equal(await drain(dispatcher), 1);
+      const [manual] = (await listPluginActivity(s.database, ID)).deliveries;
+      assert.equal(manual.status, 'succeeded');
+      assert.match(manual.logs[0].message, /already delivered on an earlier attempt/);
+      assert.equal(s.sent.length, before + 1);
+    } else {
+      assert.equal(settled.status, scenario === 'nothing accepted' ? 'skipped' : 'succeeded');
+      assert.match(settled.logs[0].message, scenario === 'nothing accepted' ? /No webhook endpoint matched/ : /already delivered on an earlier attempt/);
+      assert.equal(activity.health.consecutiveFailures, scenario === 'nothing accepted' ? 1 : 0);
+      assert.equal(s.sent.length, before, 'retry makes no additional request');
+    }
+    assert.equal(await progress(retrying.deliveryId), undefined, 'settled delivery clears its receipts');
+    assert.equal(await drain(dispatcher), 0);
+    s.hostAnswers[primary] = { status: 204 };
+    s.hostAnswers[secondary] = { status: 204 };
+    await append(scenario === 'accepted endpoint retained' ? 'opened' : 'closed', 2);
+    assert.equal(await drain(dispatcher), 1);
+    const next = s.sent.slice(scenario === 'refused remaining endpoint' ? before + 1 : before);
+    assert.deepEqual(next.map(request => request.host), [scenario === 'accepted endpoint removed' ? secondary : primary]);
+    assert.equal(JSON.parse(next[0].body).pullRequest.number, 2, 'the cursor advanced to the next selected event');
+    assert.equal((await listPluginActivity(s.database, ID)).health.consecutiveFailures, 0);
+  });
+}
 
 /** Pause one functional delivery before the final authorization but after taking the handler's settings snapshot. */
 function pauseEndpointLookup(s: Awaited<ReturnType<typeof setup>>, targetHost: string) {

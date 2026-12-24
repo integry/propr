@@ -1,3 +1,4 @@
+import { receiveDiscordCommand } from './discordCommandIntake.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Knex } from 'knex';
@@ -48,7 +49,7 @@ export interface PluginWebhookReceiverOptions {
 
 /** `body` is the request body exactly as transmitted: not decompressed, so a signature over the sent bytes verifies. */
 export interface PluginWebhookRequestInput { key: string; name: string; headers: IncomingHttpHeaders; body: Buffer }
-export interface PluginWebhookReply { status: number; contentType: 'application/json' | 'text/plain'; body: string; retryAfterSeconds?: number }
+export interface PluginWebhookReply { status: number; contentType: 'application/json' | 'text/plain'; body: string; retryAfterSeconds?: number; afterFlush?: () => Promise<void> }
 
 const json = (status: number, value: Record<string, unknown>, extra: Partial<PluginWebhookReply> = {}): PluginWebhookReply => ({ status, contentType: 'application/json', body: JSON.stringify(value), ...extra });
 const NOT_FOUND = json(404, { error: 'Not found' });
@@ -123,10 +124,10 @@ export class PluginWebhookReceiver {
 
   async receive(request: PluginWebhookRequestInput): Promise<PluginWebhookReply> {
     const { database } = this.options;
+    const receivedAt = this.now();
     const resolved = await resolvePluginWebhook(database, request.key, request.name, await (this.options.catalog ?? officialPluginCatalog)());
     if (!resolved) return NOT_FOUND;
     const { target, webhook } = resolved;
-    const receivedAt = this.now();
     const secret = await this.secret(target.pluginId, webhook.verification.connection).catch(() => null);
     if (!secret) return this.reject(resolved, 'no_secret');
     const verdict = verifyPluginWebhook({ verification: webhook.verification, secret, headers: request.headers, body: request.body, now: receivedAt });
@@ -134,6 +135,11 @@ export class PluginWebhookReceiver {
     // Verified over the bytes as sent; only now is a compressed body decoded (bounded), before any id is taken or plugin code runs.
     const decoded = await decodePluginWebhookBody(request.body, request.headers);
     if (!decoded.ok) return UNDECODABLE[decoded.status];
+
+    if (webhook.verification.scheme === 'discord-ed25519') {
+      if (target.pluginId !== 'discord' || webhook.name !== 'interactions') return NOT_FOUND;
+      return receiveDiscordCommand(database, target, decoded.body, {received:receivedAt,now:this.now});
+    }
 
     // The delivery id is checked and taken before any plugin code runs (the respond function included): a replay runs nothing.
     const derived = this.deliveryId(webhook, request.headers);

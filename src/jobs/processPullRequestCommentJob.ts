@@ -19,7 +19,7 @@ import {
 } from './prCommentJobHelpers.js';
 import { localizeContentImages } from './issueJobHelpers.js';
 import { hasUnverifiedPRCommentAttempt, assertVerifiedPRCommentAttempt } from './prCommentLaunchEvidence.js';
-import { eligibleCiComments, omitWithdrawnCiReports, pullRequestJobAllowed } from './prCommentLabelGate.js';
+import { eligibleCiComments, omitWithdrawnCiReports, pullRequestJobEligibility } from './prCommentLabelGate.js';
 import { isUnresolvedPRCommentModel, rethrowPRCommentModelAdmissionError } from './prCommentModelAdmissionError.js';
 import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
@@ -239,10 +239,14 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     const prCommentsForValidation = allCommentsForValidation.filter(c => !('diff_hunk' in c));
     const existingComments = await validateAndFilterComments(candidates, allCommentsForValidation, pullRequestNumber, correlatedLogger);
     if (existingComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
-    const { eligible: validatedComments, withdrawnIds: withdrawnCiIds } = await eligibleCiComments(existingComments, prData.data.labels, prCommentsForValidation, botUsername);
-    if (!validatedComments.length) return { skip: true, reason: 'missing_required_label' };
-    // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
-    if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
+    const ci = await eligibleCiComments(existingComments, prData.data.labels, prCommentsForValidation, botUsername);
+    if (!ci.eligible.length) return { skip: true, reason: 'missing_required_label' };
+    // A processing label opts the PR in. Filter withdrawn provider requests before
+    // evaluating unrelated explicit commands so neither policy widens the other.
+    const gate = await pullRequestJobEligibility(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: ci.eligible, correlationId: context.correlationId });
+    if (!gate.allowed) return { skip: true, reason: 'missing_required_label' };
+    const validatedComments = gate.eligible;
+    const withdrawnCiIds = gate.withdrawnIds || ci.withdrawnIds ? new Set([...(gate.withdrawnIds ?? []), ...(ci.withdrawnIds ?? [])]) : undefined;
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
     const llm = resolveRunModel(context, prData.data.labels, unprocessedComments);
@@ -415,7 +419,7 @@ async function executeProcessing(params: AutomaticCiExecuteParams, executionSign
         // agent defers here, before the starting comment, worktree and handoff exist.
         const { resolvePRCommentAdmissionAgent } = await import('./prCommentAgentUtils.js');
         const executionAgent = await resolvePRCommentAdmissionAgent(llm, correlatedLogger, state.unprocessedComments, job.data.ultrafixMeta);
-        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent]);
+        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent], { taskId });
         await admitAgentCapacity(job);
 
         await markSelectedUltrafixFindings(

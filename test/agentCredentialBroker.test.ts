@@ -21,6 +21,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 });
 
 const { CredentialBroker } = await import('../packages/core/src/agents/credentials/broker.ts');
+const { isLegacyOpenCodeStoreFile } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
 const { providerCredentialManifests, refreshableCredentialPaths } = await import('../packages/core/src/agents/credentials/providerManifests.ts');
 const { withCredentialStoreLock, credentialStoreLockPath, inspectCredentialStoreLock, CredentialStoreLockTimeoutError } = await import('../packages/core/src/agents/credentials/credentialStoreLock.ts');
 const {
@@ -551,6 +552,29 @@ test('large OpenCode 1.x history never travels with its login files', async () =
     assert.deepEqual(fs.readFileSync(target), closed);
 });
 
+for (const suffix of ['-wal', '-journal']) test(`OpenCode 1.x history is recognised when opening it changes only the ctime of its ${suffix} file`, t => {
+    const root = makeStore({
+        'opencode.db': loginDatabase('legacy', { legacy: true, empty: true }),
+    });
+    const target = path.join(root, 'opencode.db');
+    const close = suffix === '-wal' ? openHistoryInWal(target) : () => {};
+    if (suffix === '-journal') fs.writeFileSync(target + suffix, Buffer.alloc(512));
+    try {
+        const lstat = fs.lstatSync;
+        let field: 'ctimeMs' | 'mtimeMs' = 'ctimeMs';
+        let reads = 0;
+        t.mock.method(fs, 'lstatSync', (file: fs.PathLike) => {
+            const stat = lstat(file);
+            if (file === target + suffix) stat[field] += ++reads;
+            return stat;
+        });
+        assert.equal(isLegacyOpenCodeStoreFile(root, 'opencode.db'), true);
+        assert.equal(reads, 2);
+        field = 'mtimeMs';
+        assert.equal(isLegacyOpenCodeStoreFile(root, 'opencode.db'), false);
+    } finally { close(); }
+});
+
 test('open OpenCode 1.x history also leaves the config-tree fallback login available', () => {
     const root = makeStore({
         'opencode.json': '{}',
@@ -748,6 +772,45 @@ test('explicit per-run refuses a store the worker cannot write instead of mounti
         access.mock.restore();
     }
     assert.equal(fs.readFileSync(path.join(codexRoot, 'auth.json'), 'utf8'), 'codex-v1');
+});
+
+test('same-name runs receive independent opaque staging directories', async () => {
+    const target = '/home/node/.codex';
+    const spec = specWith([{ provider: 'codex', source: makeStore({ 'auth.json': 'fixture' }), target }]);
+    const first = stageAgentRunCredentials(spec, { environment: brokerEnvironment })!;
+    const second = stageAgentRunCredentials(spec, { environment: brokerEnvironment })!;
+    try {
+        assert.notEqual(first.stagingDir, second.stagingDir);
+        for (const run of [first, second]) {
+            assert.equal(path.dirname(run.stagingDir), runRoot);
+            assert.match(path.basename(run.stagingDir), /^run-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+            assert.equal(stagedSource(run.spec, target), path.join(run.stagingDir, 'codex-config'));
+            assert.ok(fs.statSync(path.join(run.stagingDir, STAGING_LEASE_FILE)).isFile());
+        }
+        await first.complete();
+        assert.equal(fs.existsSync(first.stagingDir), false);
+        assert.ok(fs.existsSync(path.join(second.stagingDir, STAGING_LEASE_FILE)));
+        assert.equal(fs.readFileSync(path.join(stagedSource(second.spec, target), 'auth.json'), 'utf8'), 'fixture');
+    } finally {
+        await Promise.all([first.complete(), second.complete()]);
+    }
+    assert.equal(fs.existsSync(second.stagingDir), false);
+});
+
+test('sweeping still reclaims abandoned legacy-named staging directories', () => {
+    const root = fs.mkdtempSync(path.join(scratch, 'legacy-sweep-'));
+    const legacy = path.join(root, 'codex-issue-1-abc-012345abcdef');
+    const lease = path.join(legacy, STAGING_LEASE_FILE);
+    fs.mkdirSync(legacy);
+    fs.writeFileSync(lease, 'fixture');
+    const now = Date.now();
+    const ancient = (now - 2 * STALE_STAGING_LEASE_MS) / 1000;
+    fs.utimesSync(legacy, ancient, ancient);
+    sweepStaleStaging(root, now);
+    assert.ok(fs.existsSync(legacy), 'the fresh legacy lease is respected');
+    fs.utimesSync(lease, ancient, ancient);
+    sweepStaleStaging(root, now);
+    assert.equal(fs.existsSync(legacy), false);
 });
 
 test('a failed write-back keeps the staged copy with its refreshed token instead of deleting it', async () => {

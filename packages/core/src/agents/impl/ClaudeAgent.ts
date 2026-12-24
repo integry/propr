@@ -1,3 +1,4 @@
+import { verifiedClaudeExecutionVersion } from '../claudeExecutionVersion.js';
 import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 /** Claude Agent Implementation. */
@@ -5,14 +6,7 @@ import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAcce
 import logger from '../../utils/logger.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
 import { noteClaudeRunAuthOutcome, withClaudeRunLogin } from '../credentials/agentAuthFailures.js';
-import {
-    Agent,
-    AgentConfig,
-    AgentTaskOptions,
-    AgentExecutionResult,
-    AnalysisResult,
-    AnalyzeOptions
-} from '../types.js';
+import type { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions } from '../types.js';
 import { assertNativeGoalRuntime, resolveNativeGoalLaunch, runAgent } from '../runtime/registry.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
 import {
@@ -118,8 +112,11 @@ export class ClaudeAgent implements Agent {
         this.timeoutMs = parseInt(process.env.CLAUDE_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
     }
 
+    readonly verifiedCliVersionForModel = (model?: string) => verifiedClaudeExecutionVersion(this.config, model);
+
     /** Executes a task that modifies files in the worktree. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
+        await this.verifiedCliVersionForModel(options.model || this.config.defaultModel);
         const { result, login } = await withClaudeRunLogin(this.config,
             () => executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared)));
         await noteClaudeRunAuthOutcome(this.config, result, login);
@@ -315,6 +312,7 @@ export class ClaudeAgent implements Agent {
 
     /** Runs a lightweight, read-only analysis for planning, summarization, and PR reviews. */
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
+        await this.verifiedCliVersionForModel(options?.model || this.config.defaultModel);
         const { result, login } = await withClaudeRunLogin(this.config, () => this.runAnalysis(prompt, options));
         await noteClaudeRunAuthOutcome(this.config, result, login);
         return result;

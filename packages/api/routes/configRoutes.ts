@@ -7,9 +7,11 @@ import * as configManager from '@propr/core';
 import { DEFAULT_INSTRUCTIONS, DEFAULT_ULTRAFIX_STALL_LIMIT, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
 import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore, loadPersistedSettingsRecord } from './configHelpers.js';
 import { createIndexingRoutes } from './configRoutesIndexing.js';
+import { createModelCatalogRoutes } from './configModelCatalog.js';
 import { createDotWakeEmailRoutes } from './configDotWakeEmail.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
 import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesAgents.js';
+import { createProviderAccountGroupRoutes } from './configProviderAccountGroups.js';
 import { createSyntheticAgentConfigRoutes } from './configRoutesSyntheticAgents.js';
 import { agentNetworkSettingsResponse, agentWatchdogSettingsResponse, followupRequiresAssignmentResponse, reviewContextBudgetSettingsResponse, saveSettingsWithRollback, tokenOutlierSettingsResponse } from './configRoutesSettings.js';
 import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
@@ -54,12 +56,8 @@ function normalizeStringEntries(values: string[]): string[] {
   return normalized;
 }
 
-function success<T>(value: T): ValidationResult<T> {
-  return { ok: true, value };
-}
-function failure<T>(error: string): ValidationResult<T> {
-  return { ok: false, error };
-}
+function success<T>(value: T): ValidationResult<T> { return { ok: true, value }; }
+function failure<T>(error: string): ValidationResult<T> { return { ok: false, error }; }
 function parseNormalizedStringArrayResult(value: unknown, fieldName: string): ValidationResult<string[]> {
   const validated = validateStringArray(value, fieldName);
   return typeof validated === 'string' ? failure(validated) : success(normalizeStringEntries(validated));
@@ -405,9 +403,11 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   return {
     getFollowupKeywords, postFollowupKeywords, getFollowupIgnoreKeywords, postFollowupIgnoreKeywords, getRepos, postRepos, getSettings, postSettings,
     getPrLabel, postPrLabel, getAiPrimaryTag, postAiPrimaryTag, getPrimaryProcessingLabels, postPrimaryProcessingLabels,
+    ...createProviderAccountGroupRoutes(redisClient, database, publishConfigUpdate),
     getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, patchAgentRuntime: agentsRoutes.patchAgentRuntime, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
     postSyntheticAgents: syntheticAgentRoutes.postSyntheticAgents,
     ...createDotWakeEmailRoutes(),
+    ...createModelCatalogRoutes(),
     getSummarizationSettings,
     postSummarizationSettings: indexingRoutes.postSummarizationSettings, getRepositoriesIndexingStatus: indexingRoutes.getRepositoriesIndexingStatus,
     triggerIndexing: indexingRoutes.triggerIndexing, triggerReindexAll: indexingRoutes.triggerReindexAll, stopIndexing: indexingRoutes.stopIndexing,

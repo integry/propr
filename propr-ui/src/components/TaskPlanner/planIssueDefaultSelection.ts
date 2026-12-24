@@ -1,4 +1,4 @@
-import type { InstanceCatalogAgent } from '@propr/shared';
+import { reservedAccountAlias, type InstanceCatalogAgent } from '@propr/shared';
 import { PlanIssue } from '../../api/planIssuesApi';
 
 export interface PlanIssueDefaultSelection {
@@ -18,6 +18,7 @@ export function resolvePlanIssueDefaultSelection(
   const configuredAgent = defaultAgentAlias
     ? enabledAgents.find(agent => agent.alias === defaultAgentAlias)
     : undefined;
+  if (!configuredAgent && defaultAgentAlias && reservedAccountAlias(defaultAgentAlias)) return { agentAlias: defaultAgentAlias, modelName: null };
   const fallbackAgents = enabledAgents.filter(agent => agent.type !== 'dot');
   const fallbackAgent = fallbackAgents.find(agent => agent.alias === 'default') ?? fallbackAgents[0];
   const selectedAgent = configuredAgent ?? fallbackAgent;

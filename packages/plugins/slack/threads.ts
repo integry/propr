@@ -53,3 +53,23 @@ export async function forgetThread(ctx: PluginContext, repository: string, numbe
   const key = threadKey(repository, number, kind);
   if (key.length <= KEY_LIMIT) await ctx.state.delete(key);
 }
+
+/** Inverse of the server-written map. Mixed repositories or multiple PRs must never pick an arbitrary task. */
+export async function linkedThreadTarget(ctx: PluginContext, repository: string, channel: string, ts: string) {
+  const keys = await ctx.state.keys(THREAD_PREFIX);
+  if (keys.length > MAX_THREADS) return null;
+  const matches = (await Promise.all(keys.map(async key => {
+    const ref = await ctx.state.get(key);
+    return isThread(ref) && ref.c === channel && ref.t === ts ? key.slice(THREAD_PREFIX.length) : null;
+  }))).filter((key): key is string => key !== null);
+  const prs: number[] = [], issues: number[] = [];
+  for (const key of matches) {
+    const parsed = /^([^#!]+)([#!])([1-9][0-9]*)$/.exec(key);
+    if (!parsed || parsed[1] !== repository.toLowerCase() || !Number.isSafeInteger(Number(parsed[3]))) return null;
+    (parsed[2] === '#' ? prs : issues).push(Number(parsed[3]));
+  }
+  if (prs.length > 1 || issues.length > 1) return null;
+  // One issue and one PR is normal: deliverAppNotification deliberately continues an issue's thread with its PR.
+  if (prs.length) return { repository, kind: 'pull_request' as const, number: prs[0] };
+  return issues.length ? { repository, kind: 'issue' as const, number: issues[0] } : null;
+}

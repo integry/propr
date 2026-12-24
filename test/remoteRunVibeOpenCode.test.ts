@@ -115,9 +115,10 @@ test('Fly Machines and Sprites accept all six agents and refuse unknown types', 
 test('Sprites run the Dockerfile.agent pins of OpenCode and Vibe and refuse any other CLI version', () => {
     const dockerfile = fs.readFileSync('Dockerfile.agent', 'utf8');
     const pins = readSpritesCliPins();
-    for (const name of ['OPENCODE_CLI_VERSION', 'VIBE_CLI_VERSION', 'VIBE_PYTHON_VERSION', 'UV_VERSION'] as const) {
+    for (const name of ['OPENCODE_CLI_VERSION', 'VIBE_CLI_VERSION', 'VIBE_PYTHON_VERSION'] as const) {
         assert.match(dockerfile, new RegExp(`^ARG ${name}=${pins[name].replaceAll('.', '\\.')}$`, 'm'), name);
     }
+    assert.match(dockerfile, new RegExp(`^FROM --platform=\\$\\{AGENT_PLATFORM\\} ghcr\\.io/astral-sh/uv:${pins.UV_VERSION.replaceAll('.', '\\.')}@sha256:[a-f0-9]{64} AS uv-pinned$`, 'm'));
     assert.equal(spritesProvidedCliVersion('opencode', pins), pins.OPENCODE_CLI_VERSION);
     assert.equal(spritesProvidedCliVersion('vibe', pins), pins.VIBE_CLI_VERSION);
     assert.equal(spritesCliVersionRefusal({ type: 'vibe' }, pins), undefined);

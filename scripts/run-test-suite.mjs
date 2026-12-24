@@ -239,11 +239,23 @@ export function selectShardUnits(units, shard) {
     return units.filter((_unit, position) => position % shard.count === shard.index - 1);
 }
 
-export function planRun({ requestedFiles = [], shard = null, root = ROOT } = {}) {
+export function planRun({ requestedFiles = [], shard = null, root = ROOT, relocatedFile } = {}) {
     if (shard && requestedFiles.length > 0) {
         throw new Error('Sharding applies to full-suite discovery and cannot be combined with explicit test files');
     }
-    const testFiles = discoverTestFiles(requestedFiles, root);
+    const discoveredFiles = discoverTestFiles(requestedFiles, root);
+    let testFiles = discoveredFiles;
+    if (relocatedFile !== undefined) {
+        if (shard || requestedFiles.length > 0) {
+            throw new Error('A relocated test file is only supported in unsharded full-suite discovery');
+        }
+        // Require an exact repository-relative discovered file, so a stale
+        // nightly configuration cannot silently change the test inventory.
+        testFiles = discoveredFiles.filter(file => relative(root, file).replaceAll('\\', '/') !== relocatedFile);
+        if (testFiles.length !== discoveredFiles.length - 1) {
+            throw new Error('PROPR_TEST_SUITE_RELOCATED_FILE must identify one discovered test file');
+        }
+    }
     const nativeWorkspaces = requestedFiles.length === 0 ? discoverNativeWorkspaceTests(root) : [];
     const allUnits = buildRunUnits(testFiles, nativeWorkspaces, root);
     if (allUnits.length === 0) throw new Error('No non-live test files matched');
@@ -503,7 +515,14 @@ export async function runSuite(argv = process.argv.slice(2), env = process.env) 
         return 0;
     }
 
-    const plan = planRun({ requestedFiles: options.files, shard: resolveShard(options.shard, env) });
+    // Relocation belongs to this discovery pass only. A unit may launch a new
+    // runner with explicit files or a shard; it must not inherit our exclusion.
+    const { PROPR_TEST_SUITE_RELOCATED_FILE: relocatedFile, ...unitEnv } = env;
+    const plan = planRun({
+        requestedFiles: options.files,
+        shard: resolveShard(options.shard, env),
+        relocatedFile,
+    });
     if (options.list) {
         console.log(JSON.stringify(buildManifest(plan), null, 2));
         return 0;
@@ -556,7 +575,7 @@ export async function runSuite(argv = process.argv.slice(2), env = process.env) 
                 cwd: ROOT,
                 env: {
                     PROPR_DESKTOP_TEST_FSYNC: 'off',
-                    ...env,
+                    ...unitEnv,
                     NODE_ENV: 'test',
                     DATA_DIR: testDataDirectory,
                 },

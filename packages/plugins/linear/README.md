@@ -128,3 +128,35 @@ Use a Linear workspace you can experiment in and a test repository.
 - Rate limiting: https://linear.app/developers/rate-limiting
 - MCP server (`https://mcp.linear.app/mcp`, read-only `/mcp/readonly`, API key
   as Bearer): https://linear.app/docs/mcp
+
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+The signed event must also explicitly prove the trigger label was added; a partial event does not qualify just because the ticket currently has the label.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
+## Optional: follow up on a linked ticket
+
+Grants control who can invoke commands. Everyone who can see the ticket can see the
+status or acknowledgment. Accepted follow-up instructions may also be posted on
+the linked GitHub PR, including in a public repository. Do not send confidential
+ticket-only information as a command.
+
+For each repository opt in by granting **request work status** or **submit
+follow-ups** to specific Linear user UUIDs (comma-separated); leaving a list
+empty grants no one that action. Use user IDs, not names or email addresses.
+Approve the new ProPR `tasks.read` and `tasks.followup` permissions on upgrade.
+Enable **Comments** in addition to Issues on the same signed team webhook; the
+existing provider Read and Create comments permissions suffice.
+
+On an issue previously handed off by this installation, add a new comment
+starting with the literal `@ProPR status` or `@ProPR Also cover the mobile
+flow`. Do not tag another Linear user. The existing linked repository and
+GitHub issue determine the target; a moved ticket must still map uniquely to
+that repository. Replies contain only fixed status or acknowledgment text.
+Normal discussion, edits, app actors and retries do not start extra work.

@@ -1,11 +1,13 @@
 import {
-  PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
+  cappedText, PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
   type PluginContext, type PluginJsonValue, type PluginSettingValues, type PluginWebhookInput, type PluginWebhookRequest, type PluginWebhookResponse,
 } from '@propr/shared';
+import { contextualMention } from './contextualMentions.js';
 import { SlackApiError, deliveryFailure, permalink, postMessage, userGroupMembers } from './api.js';
 import { slackEscape } from './format.js';
-import { deleteMention, mentionExpired, readMention, writeMention } from './mentionRecords.js';
+import { deleteMention, mentionExpired, readMention, reserveMention, writeMention } from './mentionRecords.js';
 import { findThread, rememberThread } from './threads.js';
+import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
 
 /**
  * Slack app mode, inbound: the Events API request URL is the plugin's
@@ -14,7 +16,7 @@ import { findThread, rememberThread } from './threads.js';
  * minutes) before any of this runs; `slackChallenge` answers the URL
  * verification challenge at once.
  *
- * An `app_mention` from an allowed person, in a channel Repository channels
+ * A top-level `app_mention` from an allowed person, in a channel Repository channels
  * maps to exactly one repository, creates one GitHub issue there: the title
  * is the first line of the request, the body the request quoted, with a link
  * back to the Slack message, and its only label the Trigger label, so ProPR
@@ -22,7 +24,8 @@ import { findThread, rememberThread } from './threads.js';
  * is untrusted: it is the issue's title and body and nothing else. It never
  * chooses the repository (the channel does), the labels or the model. The
  * reply in the thread links the issue; the issue's pull request is then
- * posted in the same thread.
+ * posted in the same thread. Thread replies instead need per-repository actor grants
+ * and an existing unambiguous link; they can read status or send a prose follow-up.
  */
 
 export const SLACK_APP_SETTINGS = {
@@ -108,7 +111,7 @@ export function slackPlainText(raw: string, botUserId: string | null): string {
 /** The issue title: the first non-empty line, whitespace collapsed, without `<` and `>`, at most `MENTION_LIMITS.titleChars`. */
 export function issueTitle(plain: string): string {
   const line = plain.split('\n').map(l => l.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()).find(Boolean) ?? '';
-  return line.length > MENTION_LIMITS.titleChars ? `${line.slice(0, MENTION_LIMITS.titleChars - 1).trimEnd()}…` : line;
+  return line.length > MENTION_LIMITS.titleChars ? `${cappedText(line, MENTION_LIMITS.titleChars - 1).trimEnd()}…` : line;
 }
 
 /**
@@ -117,11 +120,10 @@ export function issueTitle(plain: string): string {
  * reads), and `@` mentions broken with a word joiner so nobody is notified.
  */
 export function quotedRequest(plain: string): string {
-  const capped = plain.length > MENTION_LIMITS.textChars ? `${plain.slice(0, MENTION_LIMITS.textChars)}…` : plain;
+  const capped = plain.length > MENTION_LIMITS.textChars ? `${cappedText(plain, MENTION_LIMITS.textChars)}…` : plain;
   return capped
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, '$1@⁠')
-    .split('\n').map(line => (line ? `> ${line}` : '>')).join('\n');
+    .split('\n').map(line => (line ? `> ${neutralizeGitHubMentions(line)}` : '>')).join('\n');
 }
 
 export function issueBody(plain: string, link: string | null): string {
@@ -138,11 +140,11 @@ export function issueBody(plain: string, link: string | null): string {
 
 interface SlackEnvelope {
   type?: unknown; event_id?: unknown; team_id?: unknown;
-  authorizations?: { user_id?: unknown; is_bot?: unknown }[];
+  authorizations?: { team_id?: unknown; user_id?: unknown; is_bot?: unknown }[];
   event?: { type?: unknown; user?: unknown; bot_id?: unknown; subtype?: unknown; text?: unknown; ts?: unknown; thread_ts?: unknown; channel?: unknown };
 }
 
-export type MentionOutcome = 'created' | 'duplicate' | 'refused' | 'ignored';
+export type MentionOutcome = 'created' | 'duplicate' | 'refused' | 'ignored' | 'status' | 'followup' | 'help';
 export interface MentionResult { [key: string]: PluginJsonValue; outcome: MentionOutcome; reason: string | null; repository: string | null; issue: number | null }
 const result = (outcome: MentionOutcome, reason: string | null, repository: string | null = null, issue: number | null = null): MentionResult => ({ outcome, reason, repository, issue });
 
@@ -198,14 +200,15 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
   if (!event || event.type !== 'app_mention') return result('ignored', 'not_a_mention');
 
   const authorizations = Array.isArray(envelope.authorizations) ? envelope.authorizations : [];
-  const bot = (authorizations.find(a => a?.is_bot === true) ?? authorizations[0])?.user_id;
-  const botUserId = typeof bot === 'string' && SLACK_USER_ID.test(bot) ? bot : null;
+  const identities = new Set(authorizations.filter(a => a?.is_bot === true && a.team_id === envelope.team_id && typeof a.user_id === 'string' && SLACK_USER_ID.test(a.user_id)).map(a => a.user_id as string));
+  const botUserId = identities.size === 1 ? [...identities][0] : null;
   const user = typeof event.user === 'string' ? event.user.toUpperCase() : '';
   // A bot's message (this app's own included), an edit or any other subtype is never a request; nothing is replied.
   if (event.bot_id !== undefined || event.subtype !== undefined || !SLACK_USER_ID.test(user) || user === botUserId) return result('ignored', 'bot_message');
   const channel = typeof event.channel === 'string' ? event.channel.toUpperCase() : '';
   const ts = typeof event.ts === 'string' ? event.ts : '';
   if (!SLACK_CHANNEL_ID.test(channel) || !MESSAGE_TS.test(ts)) return result('ignored', 'not_a_message');
+  if (event.thread_ts !== undefined && (typeof event.thread_ts !== 'string' || !MESSAGE_TS.test(event.thread_ts))) return result('ignored', 'invalid_thread');
   const threadTs = typeof event.thread_ts === 'string' && MESSAGE_TS.test(event.thread_ts) ? event.thread_ts : ts;
   const message = `${channel}:${ts}`;
   // Too old for a retry of a mention ProPR could have handled: its record may be gone, so it must not reach creation. Nothing is replied.
@@ -214,19 +217,11 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
     return result('ignored', 'expired');
   }
 
+  // An app_mention can also be quoted, addressed to another person, or mentioned in passing.
+  if (event.thread_ts !== undefined && (!botUserId || /^\s*<@([A-Z0-9]+)(?:\|[^>\n]*)?>(?=\s|$)/.exec(typeof event.text === 'string' ? event.text : '')?.[1] !== botUserId)) return result('ignored', 'not_addressed');
   const seen = await readMention(ctx, message);
-  if (seen) {
-    // The same Slack message again (a retry of the event): no second issue. A reply the first attempt did not get to is posted now.
-    if (seen.s === 'created' && seen.r && seen.n) {
-      // The first attempt may have stopped before the issue's thread was stored: store it before the reply promises updates here.
-      // A thread stored since (a new one after the first was deleted) is kept.
-      if (!(await findThread(ctx, seen.r, null, seen.n))) await rememberThread(ctx, seen.r, seen.n, 'issue', channel, threadTs);
-      if (await reply(ctx, channel, threadTs, createdReply(seen.r, seen.n, seen.u, triggerLabel(ctx.settings)), 'the reply with the issue link')) await writeMention(ctx, { ...seen, s: 'replied' });
-    }
-    return result('duplicate', seen.s, seen.r ?? null, seen.n ?? null);
-  }
-
-  if (!(await allowed(ctx, user))) {
+  if (seen && seen.s !== 'created' && seen.s !== 'executing') return result('duplicate', seen.s, seen.r ?? null, seen.n ?? null);
+  if (event.thread_ts === undefined && !(await allowed(ctx, user))) {
     await reply(ctx, channel, threadTs, `Sorry <@${user}>, only people on this workspace's ProPR allow-list can start tasks from Slack. Ask your ProPR administrator if you need access.`, 'the refusal');
     await writeMention(ctx, { m: message, s: 'refused' });
     ctx.log.info('Refused a mention from a user who is not on the allow-list');
@@ -240,7 +235,21 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
     return result('ignored', repositories.length ? 'ambiguous_channel' : 'unmapped_channel');
   }
   const [repository] = repositories;
-  const plain = slackPlainText(typeof event.text === 'string' ? event.text : '', botUserId);
+  if (seen?.s === 'created') {
+    // Never replay an issue link after a channel was remapped or a person's start grant was revoked.
+    if (seen.r?.toLowerCase() !== repository.toLowerCase() || event.thread_ts !== undefined) return result('duplicate', 'mapping_changed');
+    if (seen.n) {
+      if (!(await findThread(ctx, repository, null, seen.n))) await rememberThread(ctx, repository, seen.n, 'issue', channel, threadTs);
+      if (await reply(ctx, channel, threadTs, createdReply(repository, seen.n, seen.u, triggerLabel(ctx.settings)), 'the issue link')) await writeMention(ctx, { ...seen, s: 'replied' });
+    }
+    return result('duplicate', seen.s, repository, seen.n ?? null);
+  }
+  let plain = slackPlainText(typeof event.text === 'string' ? event.text : '', botUserId);
+  const team = text(envelope.team_id);
+  if (event.thread_ts !== undefined && !/^T[A-Z0-9]{1,30}$/.test(team)) return result('ignored', 'invalid_workspace');
+  if (event.thread_ts === undefined) plain = plain.replace(/^start\s+/i, '').trim();
+  const handled = await contextualMention(ctx, { repository, channel, user, ts, thread: event.thread_ts === undefined ? null : threadTs, team, plain });
+  if (handled) return result(handled.outcome, null);
   const title = issueTitle(plain);
   if (!title) {
     await reply(ctx, channel, threadTs, 'Mention me with what you want done, for example: `@ProPR Fix the redirect after login`. The first line becomes the issue title.', 'the reply');
@@ -250,7 +259,9 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
   const label = triggerLabel(ctx.settings);
   const link = await permalink(ctx, channel, ts);
 
-  if (!(await writeMention(ctx, { m: message, s: 'pending', r: repository }))) {
+  const reserved = await reserveMention(ctx, message, repository);
+  if (reserved === 'duplicate') return result('duplicate', 'pending');
+  if (reserved === 'full') {
     // No room to remember this mention without forgetting one that still stands for an issue: it is taken in later instead.
     ctx.log.warn('Too many recent Slack mentions are remembered to take in another one now; it is retried later');
     throw new PluginDeliveryError('Too many recent Slack mentions to take in another one now; it is retried later', { retryAfterMs: 10 * 60_000 });

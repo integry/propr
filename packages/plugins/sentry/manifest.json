@@ -19,7 +19,7 @@
       "name": "auth-token",
       "label": "Internal integration token",
       "required": true,
-      "help": "The token of a Sentry internal integration (Settings, Developer Settings, Custom Integrations, Create New Integration, Internal Integration). Give it Project: Read and Issue & Event: Read & Write. ProPR sends it only to the Sentry URL below, as a Bearer token; the handlers never see it.",
+      "help": "The token of a Sentry internal integration (Settings, Developer Settings, Custom Integrations, Create New Integration, Internal Integration). Use Project: Read and Issue & Event: Read (Read & Write for sync-back). Organization: Read is optional for loading project choices; manual mapping does not need it. ProPR sends it only to the Sentry URL below, as a Bearer token; the handlers never see it.",
       "helpUrl": "https://docs.sentry.io/organization/integrations/integration-platform/internal-integration/"
     },
     {
@@ -64,7 +64,7 @@
         },
         "optionsFrom": "projectOptions",
         "label": "Repository projects",
-        "help": "Map a repository (owner/repo) to the Sentry project whose errors go there, by project slug (or numeric id). Choices are loaded from Sentry once the organization and token are set. A project mapped to several repositories hands over nothing. Errors of unmapped projects are ignored."
+        "help": "Map a repository (owner/repo) to the Sentry project whose errors go there, by project slug (or numeric id). Without Organization: Read, enter the slug or numeric ID yourself. With it, ProPR can list projects to choose from. A project mapped to several repositories hands over nothing. Errors of unmapped projects are ignored."
       },
       "githubLabel": {
         "type": "string",

@@ -1,3 +1,4 @@
+import { localCatalogSample } from './catalogImageVersions.js';
 import { agentCliVersionWarnings, describeAgentCliVersionStates, findReasoningLevelCliVersionWarnings, logger, type AgentCliVersionState, type AgentConfig } from '@propr/core';
 import { redactAgentConfigsSecrets } from '@propr/shared';
 import type { AgentConfigStore, AgentRegistrySync, ApplyAgentsUpdateResult } from './configRoutesAgentsTypes.js';
@@ -31,10 +32,14 @@ export async function loadAgentCliVersionStates(
         : registry.inspectAgentImageAvailability?.();
       await settleWithin(check, AGENT_IMAGE_INSPECTION_WAIT_MS);
     }
-    return describeAgentCliVersionStates(agents, {
+    const states = describeAgentCliVersionStates(agents, {
       getAgentByAlias: registry.getAgentByAlias.bind(registry),
       getOperationalStatus: registry.getOperationalStatus.bind(registry),
     });
+    return Promise.all(states.map(async state => {
+      const config = agents.find(agent => agent.id === state.agentId);
+      return { ...state, ...(config && await localCatalogSample(config, registry)) };
+    }));
   } catch (error) {
     logger.warn({ error: (error as Error).message }, 'Could not determine agent CLI versions in effect');
     return [];

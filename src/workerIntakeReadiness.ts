@@ -1,8 +1,9 @@
+import { anyListedRunnerReady } from '../packages/core/src/services/providerAccountReadiness.js';
 import type { Redis } from 'ioredis';
 import { DelayedError, type Job } from 'bullmq';
 import {
     AgentRegistry, DURABLE_ISSUE_JOB, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
-    loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRunnerList, selectedAgentRunner,
+    loadAgents, loadSettings, loadRoutableAgents as loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRunnerList, selectedAgentRunner,
     type AgentConfig, type AgentIntakeReadiness, type JobResult, type ListedAgentRunner,
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
@@ -107,15 +108,7 @@ export async function evaluateWorkerIntakeReadiness(deps: WorkerIntakeReadinessD
  * Whether any runner an agent lists can take its work, checked in list order and
  * skipping runners that refuse (disabled, a failing provider plugin, revoked).
  */
-export async function anyListedRunnerReady(
-    listed: readonly Pick<ListedAgentRunner, 'runner' | 'refusal'>[], ready: (runnerId: string) => Promise<boolean>,
-): Promise<boolean> {
-    for (const entry of listed) {
-        if (entry.refusal) continue;
-        if (await ready(entry.runner.id)) return true;
-    }
-    return false;
-}
+export { anyListedRunnerReady };
 
 export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promise<AgentIntakeReadiness> {
     const [configs, settings, syntheticAgents] = await Promise.all([loadAgents(), loadSettings(), loadSyntheticAgents()]);

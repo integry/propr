@@ -1,3 +1,4 @@
+import { createProviderAccountFingerprint } from './providerAccountFingerprint.js';
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
 import { guardUsageResult, changedUsageResults, type UsageReadGuard } from './accountUsageReadGuard.js';
 import { readUsageConfigSnapshot } from './accountUsageConfigSnapshot.js';
@@ -17,7 +18,7 @@ import { isCanonicalAgentTankProvider, parseAgentTankStatus, supportsAgentTankUs
 type Settings = Awaited<ReturnType<typeof loadAgentTankSettings>>;
 import type { BundledUsageProof } from './agentTankBundledProof.js';
 
-interface Source { guard?: UsageReadGuard; claudeFile?: ClaudeUsageFile; account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; credentialProbe?: string; credentialProof?: BundledUsageProof; unverified?: boolean; legacyAgy: boolean }
+interface Source { guard?: UsageReadGuard; claudeFile?: ClaudeUsageFile; account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; credentialIdentity?: string; credentialProbe?: string; credentialProof?: BundledUsageProof; unverified?: boolean; legacyAgy: boolean }
 interface ReadOptions {
   refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean;
   retryPartial?: (sample: UsageSample) => boolean;
@@ -78,7 +79,7 @@ async function resolveSources(settings: Settings, alias?: string): Promise<Sourc
       settings.mode, settings.mode === 'external' ? settings.url : '',
       ...(credential ? [credential.scope] : unverified ? ['unverified-credential'] : []),
       ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);
-    return { guard, account, agent, settings, claudeFile: credential?.claudeFile, credentialRoot, credentialProbe: credential?.probe, credentialProof: credential?.proof, unverified, legacyAgy };
+    return { guard, account, agent, settings, claudeFile: credential?.claudeFile, credentialRoot, credentialIdentity: credential?.scope, credentialProbe: credential?.probe, credentialProof: credential?.proof, unverified, legacyAgy };
   });
 }
 
@@ -205,6 +206,17 @@ async function readSource(source: Source, options: ReadOptions): Promise<Account
   catch { return { account: source.account, state: 'error' }; }
 }
 
+// Read-boundary provenance, never serialized with status or ledger records.
+const verifiedBundledReads = new WeakMap<AccountUsage, string>();
+export function verifiedBundledUsageScope(usage: AccountUsage): string | undefined {
+  return verifiedBundledReads.has(usage) ? usage.account.scope : undefined;
+}
+
+export function verifiedBundledUsageIdentity(usage: AccountUsage): string | undefined {
+  const identity = verifiedBundledReads.get(usage);
+  return identity && createProviderAccountFingerprint()?.('tank-proof', identity);
+}
+
 export async function readAccountUsageForAlias(alias: string, options: ReadOptions = {}): Promise<AccountUsage | undefined> {
   const start = performance.now();
   const settings = await loadAgentTankSettings({ fresh: true });
@@ -216,7 +228,9 @@ export async function readAccountUsageForAlias(alias: string, options: ReadOptio
   const result = await readSource(source, { ...options, waitMs: Math.max(0, waitMs - (performance.now() - start)) });
   // A concurrent account edit must not release a sample for its former credentials to an admission reader.
   const [current] = await resolveSources(await loadAgentTankSettings({ fresh: true }), alias);
-  return current?.account.scope === result.account.scope ? result : current && unknownUsage(current);
+  if (!current || current.account.scope !== result.account.scope) return current && unknownUsage(current);
+  if (current.settings.mode === 'bundled' && current.guard && current.credentialIdentity && !current.unverified && !result.identityUnverified) verifiedBundledReads.set(result, current.credentialIdentity);
+  return result;
 }
 
 function usageViewScope(account: UsageAccount, unverified?: boolean): string {

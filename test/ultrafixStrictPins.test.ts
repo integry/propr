@@ -101,7 +101,7 @@ test('strict startup only accepts positive reviewer and fixer model matches', as
     const { AgentRegistry, resolveLlmLabel } = await import('@propr/core');
     const agents = [
         { config: { id: 'r', alias: 'read', type: 'codex', enabled: true, defaultModel: 'model-r', supportedModels: ['model-r'] } },
-        { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, defaultModel: 'model-f', supportedModels: ['model-f', 'claude-opus-5-5'] } },
+        { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, defaultModel: 'model-f', supportedModels: ['model-f', 'claude-opus-5-6'] } },
     ];
     t.mock.method(AgentRegistry, 'getInstance', () => ({
         ensureInitialized: async () => {}, getAllAgents: () => agents,
@@ -118,7 +118,7 @@ test('strict startup only accepts positive reviewer and fixer model matches', as
     await assert.rejects(resolveLoopPins('read:model-r', 'work:unknown', log), /Pinned agent unavailable/);
     const pins = await resolveLoopPins('read-model-r', 'work-opus', log);
     assert.equal(pins.reviewer.model, 'model-r');
-    assert.equal(pins.fixer.model, 'claude-opus-5-5');
+    assert.equal(pins.fixer.model, 'claude-opus-5-6');
     assert.equal((await resolveLoopPins('read', 'work', log)).fixer.model, 'model-f');
     assert.equal((await resolveLoopPins('read', 'work-pro-model-p', log)).fixer.agentId, 'm');
     await assert.rejects(resolveLoopPins('read-opus', 'work:model-f', log), /Pinned agent unavailable/);

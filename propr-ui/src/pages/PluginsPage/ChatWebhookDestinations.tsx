@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { CHAT_WEBHOOK_NAME_MAX, type ChatWebhookDestinationInput, type ChatWebhookDestinationList } from '@propr/shared';
 import { PluginDestinationList } from './PluginDestinationList';
 import { buttonClass, inputClass, primaryButtonClass } from './pluginUi';
@@ -47,10 +47,16 @@ export function ChatWebhookDestinations({ list, actions, mappings }: { list: Cha
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const removeButton = useRef<HTMLButtonElement | null>(null);
   useEffect(() => { if (confirming) removeButton.current?.focus(); }, [confirming]);
-  const focusAdd = () => requestAnimationFrame(() => {
-    if (!addButton.current?.disabled) addButton.current?.focus();
-    else Object.values(refs.current).find(button => button && !button.disabled)?.focus();
-  });
+  // Restore focus after the render that clears `busy` and closes the form, so
+  // the add button is no longer disabled when focus lands on it.
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (actions.busy || adding || confirming || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    if (addButton.current && !addButton.current.disabled) addButton.current.focus();
+    else Object.values(refs.current).find(button => button?.isConnected && !button.disabled)?.focus();
+  }, [actions.busy, adding, confirming]);
+  const focusAdd = () => { restoreFocus.current = true; };
   const closeForm = () => { setAdding(false); actions.clearError(); focusAdd(); };
   const routeCount = (id: string) => mappings && typeof mappings === 'object' && !Array.isArray(mappings)
     ? Object.values(mappings).filter(value => typeof value === 'string' && value.trim().toLowerCase() === id).length : 0;

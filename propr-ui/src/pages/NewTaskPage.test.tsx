@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import NewTaskPage from './NewTaskPage';
+import { getInstanceCatalog } from '../api/proprApi';
 import { API_BASE_URL } from '../api/apiClient';
 import * as submissions from '../api/taskSubmissions';
 import * as planner from '../api/plannerApi';
@@ -368,4 +369,20 @@ it('restores an older draft that selected extensions without showing extension c
   await waitFor(() => expect(screen.getByLabelText('Prompt')).toHaveValue('Saved request'));
   expect(screen.queryByText(/extension/i)).toBeNull();
   expect(screen.queryByLabelText(/MCP write/i)).toBeNull();
+});
+
+it('requires a deliberate replacement when the configured automatic account default is missing', async () => {
+  vi.mocked(getInstanceCatalog).mockResolvedValueOnce({ repositories: [{ name: 'acme/billing', enabled: true }],
+    agents: [{ alias: 'weekend', enabled: true, supportedModels: ['gpt-6-luna'], defaultModel: 'gpt-6-luna' }],
+    defaultAgentAlias: 'accounts-codex' });
+  renderPage();
+  const select = screen.getByLabelText('Agent');
+  await waitFor(() => expect(select).toHaveValue('accounts-codex'));
+  expect(screen.getByRole('option', { name: /Codex accounts.*unavailable/ })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Run task' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Plan first' })).toBeDisabled();
+  expect(submissions.submitTask).not.toHaveBeenCalled();
+  fireEvent.change(select, { target: { value: 'weekend' } });
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Run task' })).toBeEnabled());
+  expect(screen.getByLabelText('Model')).toHaveValue('gpt-6-luna');
 });

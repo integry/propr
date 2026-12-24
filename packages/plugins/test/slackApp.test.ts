@@ -10,6 +10,9 @@ import { PLUGINS_ROOT, getOfficialPlugin, loadPluginHandlers } from '../src/inde
 import { createTestPluginContext, type ScriptedHttpResponse } from '../testing/index.js';
 import { NOTIFICATION_KINDS } from '../_shared/notifications.js';
 import { issueTitle, quotedRequest, slackPlainText } from '../slack/mentions.js';
+import { explicitProprCommand } from '../slack/cliCommandIntent.js';
+import { CLI_COMMAND_SHAPES } from '../slack/cliCommandShapes.js';
+import { COMMAND_LEASE_MS, beginCommand, mentionKey, moveCommand, readMention } from '../slack/mentionRecords.js';
 import { MAX_THREADS, findThread, rememberThread } from '../slack/threads.js';
 import { CHAT_FIXTURE_EVENTS, CHAT_FIXTURE_SETTINGS, eventInput } from './fixtures/chatEvents.js';
 
@@ -48,7 +51,7 @@ async function kit(values: PluginSettingValues = APP_SETTINGS, options: KitOptio
     pluginId: 'slack', settings: settings(values), grantedPermissions: manifest.permissions, outboundHosts: manifest.outboundHosts,
     connections: options.connections ?? manifest.connections.map(c => c.name), connectionDefinitions: manifest.connections,
     secrets: { 'default-webhook': 'https://hooks.slack.com/services/T0001/B0001/aaaaaaaaaaaaaaaaaaaaaaaa' }, state: options.state,
-    propr: { createIssue: options.createIssue ?? (repository => { issues += 1; return { repository, number: issues, url: `https://github.com/${repository}/issues/${issues}` }; }) },
+    propr: { getLinkedWork: async () => ({ state: 'active' }), followUpLinkedWork: async () => ({ state: 'queued' }), createIssue: options.createIssue ?? (repository => { issues += 1; return { repository, number: issues, url: `https://github.com/${repository}/issues/${issues}` }; }) },
   });
   let posts = 0;
   k.respond('https://slack.com/api/chat.postMessage', () => { posts += 1; return { ...WEB.postMessage, json: { ...(WEB.postMessage.json as object), ts: `1763302400.00${1000 + posts}` } }; });
@@ -85,7 +88,7 @@ test('the manifest adds the app mode: the Events API webhook verified with slack
   }]);
   assert.deepEqual(manifest.connections.filter(c => !c.name.startsWith('webhook') && c.name !== 'default-webhook').map(c => [c.name, c.type]), [['bot-token', 'token'], ['signing-secret', 'signing_secret']]);
   assert.deepEqual(manifest.outboundHosts, ['slack.com']);
-  assert.deepEqual(manifest.permissions, ['events.read', 'issues.create']);
+  assert.deepEqual(manifest.permissions, ['events.read', 'issues.create', 'tasks.read', 'tasks.followup']);
   const mode = manifest.settings.properties.mode;
   assert.ok(mode.type === 'string');
   assert.deepEqual([mode.enum, mode.default], [['incoming-webhook', 'app'], 'incoming-webhook'], 'incoming-webhook stays the default mode');
@@ -102,6 +105,17 @@ test('the URL verification challenge is answered at once; other requests go to t
   // Delivered to the handler anyway, the challenge creates nothing.
   assert.deepEqual(await k.onSlackEvent(webhookInput('urlVerification'), k.ctx), { outcome: 'ignored', reason: 'not_an_event', repository: null, issue: null });
   assert.equal(k.requests.length + k.calls.length, 0);
+});
+
+test('an app mention with an all-emoji title creates an issue without a split surrogate', async () => {
+  const k = await kit();
+  const input = webhookInput('mention');
+  const body = JSON.parse(input.body);
+  body.event.text = `<@${EVENTS.botUserId}> ${'🙂'.repeat(60)}`;
+  await k.onSlackEvent({ ...input, body: JSON.stringify(body) }, k.ctx);
+  const [, issue] = k.issues()[0].args as [string, { title: string; body: string }];
+  assert.equal(issue.title, '🙂'.repeat(49) + '…');
+  assert.ok(issue.body.includes('> ' + '🙂'.repeat(60)));
 });
 
 test('a mention from an allowed user in a mapped channel creates one issue with the trigger label and replies in the thread; retries create no second issue', async () => {
@@ -139,15 +153,98 @@ test('a mention from an allowed user in a mapped channel creates one issue with 
   assert.equal(k.posted().length, 1, 'no second reply');
 });
 
-test('a mention inside a thread replies in that thread, and a member of the allowed user group may start tasks', async () => {
+test('italic Slack user mentions stay inert in the created GitHub issue body', async () => {
   const k = await kit();
-  assert.equal((await k.onSlackEvent(webhookInput('mentionInThread'), k.ctx)).outcome, 'created');
+  const input = webhookInput('mention');
+  const envelope = JSON.parse(input.body);
+  envelope.event.text = '<@' + EVENTS.botUserId + '> Ask _<@U0123|sample-user>_ or contact dev_ops_@example.test, _helpdesk_@example.test and _help.desk+alerts_@mail.example.test';
+  await k.onSlackEvent({ ...input, body: JSON.stringify(envelope) }, k.ctx);
+  const issue = k.issues()[0].args[1] as { body: string };
+  assert.ok(issue.body.includes('> Ask _@\u2060sample-user_ or contact dev_ops_@example.test, _helpdesk_@example.test and _help.desk+alerts_@mail.example.test'));
+});
+
+test('unlinked or ungranted thread replies never open a new issue; top-level group membership still permits new issues', async () => {
+  const k = await kit();
+  assert.equal((await k.onSlackEvent(webhookInput('mentionInThread'), k.ctx)).outcome, 'refused');
   assert.equal(k.posted()[0].thread_ts, '1763301500.000050');
-  assert.equal((await findThread(k.ctx, 'acme/api', null, 101))?.thread.t, '1763301500.000050');
+  assert.equal(await findThread(k.ctx, 'acme/api', null, 101), null);
   assert.equal((await k.onSlackEvent(webhookInput('groupMember'), k.ctx)).outcome, 'created');
-  const lookup = k.requests.find(r => r.url.includes('usergroups.users.list'));
-  assert.equal(lookup?.url, 'https://slack.com/api/usergroups.users.list?usergroup=S0ADMINS');
-  assert.equal(k.issues().length, 2);
+  assert.equal(k.issues().length, 1);
+});
+
+const THREAD = '1763301500.000050';
+const threadInput = (body: string) => {
+  const input = webhookInput('mentionInThread'); const envelope = JSON.parse(input.body);
+  envelope.event.text = `<@${EVENTS.botUserId}> ${body}`;
+  return { ...input, body: JSON.stringify(envelope) };
+};
+const grants = (status: string, followup: string) => ({ ...APP_SETTINGS, allowedUsers: [], allowedUserGroup: '',
+  repositoryStatusUsers: { 'acme/api': status }, repositoryFollowupUsers: { 'acme/api': followup } });
+
+test('linked thread prose reaches existing work once, without a task ID or top-level start grant; status permission is independent', async () => {
+  const writer = await kit(grants('', 'U0ALLOWED'));
+  await rememberThread(writer.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+  await rememberThread(writer.ctx, 'acme/api', 120, 'pull_request', 'C0APICHAN', THREAD);
+  const instruction = threadInput('Also cover the mobile flow');
+  assert.equal((await writer.onSlackEvent(instruction, writer.ctx)).outcome, 'followup');
+  assert.equal((await writer.onSlackEvent(instruction, writer.ctx)).outcome, 'duplicate');
+  assert.deepEqual(writer.calls.map(call => [call.operation, call.args]), [['followUpLinkedWork', ['acme/api', 'pull_request', 120, 'Also cover the mobile flow', 'slack:T0ACME:C0APICHAN:1763301650.000200']]]);
+  assert.match(String(writer.posted()[0].text), /queued/);
+  assert.equal(writer.posted()[0].thread_ts, THREAD);
+  const reader = await kit(grants('U0ALLOWED', ''));
+  await rememberThread(reader.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+  assert.equal((await reader.onSlackEvent(threadInput('status'), reader.ctx)).outcome, 'status');
+  assert.deepEqual(reader.calls.map(call => call.operation), ['getLinkedWork']);
+});
+
+test('refuses unmapped, multi-target, remapped, unauthorized or command-like thread replies without reading or mutating work', async () => {
+  for (const scenario of ['unknown', 'twoPRs', 'foreign', 'readOnly', 'writeOnly', 'slash', 'syntax', 'closedGrant']) {
+    const k = await kit(grants(scenario === 'writeOnly' ? '' : 'U0ALLOWED', scenario === 'readOnly' ? '' : 'U0ALLOWED'));
+    if (scenario !== 'unknown') await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    if (scenario === 'twoPRs') for (const n of [120, 121]) await rememberThread(k.ctx, 'acme/api', n, 'pull_request', 'C0APICHAN', THREAD);
+    if (scenario === 'foreign') await rememberThread(k.ctx, 'acme/other', 11, 'issue', 'C0APICHAN', THREAD);
+    if (scenario === 'closedGrant') k.ctx.settings.repositoryFollowupUsers = { 'acme/api': 'U0ALLOWED, *' };
+    const input = scenario === 'writeOnly' ? 'status' : scenario === 'slash' ? 'Text\n/deploy' : scenario === 'syntax' ? 'task delete 12' : 'Also add tests';
+    assert.equal((await k.onSlackEvent(threadInput(input), k.ctx)).outcome, 'refused', scenario);
+    assert.equal(k.calls.length, 0, scenario);
+  }
+});
+
+test('concurrent signed-event redeliveries share a backend source ID and send one contextual acknowledgment', async () => {
+  const k = await kit(grants('', 'U0ALLOWED'));
+  await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+  const input = threadInput('Include a mobile check');
+  const results = await Promise.allSettled([0, 1, 2].map(() => k.onSlackEvent(input, k.ctx)));
+  assert.equal(results.filter(x => x.status === 'fulfilled' && x.value.outcome === 'followup').length, 1);
+  assert.equal(k.calls.length, 1, 'a concurrent replay cannot run ahead and post an unconfirmed outcome');
+  for (const x of results) if (x.status === 'rejected') assert.equal(x.reason.retryAfterMs, COMMAND_LEASE_MS);
+  assert.equal((await k.onSlackEvent(input, k.ctx)).outcome, 'duplicate');
+  assert.match(String(k.posted()[0].text), /queued/);
+  assert.equal(k.posted().length, 1);
+  assert.deepEqual([...new Set(k.calls.map(c => c.args[4]))], ['slack:T0ACME:C0APICHAN:1763301650.000200']);
+});
+
+test('a lost Slack response never posts a second acknowledgment; a confirmed rate refusal can retry', async () => {
+  for (const status of [503, 429]) {
+    const k = await kit(grants('U0ALLOWED', ''));
+    await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    const input = threadInput('status');
+    k.respond('https://slack.com/api/chat.postMessage', { status, headers: { 'Retry-After': '4' }, body: '' });
+    await assert.rejects(k.onSlackEvent(input, k.ctx), deliveryError(error => {
+      assert.equal(error.permanent, status !== 429);
+      if (status === 429) assert.equal(error.retryAfterMs, 4000);
+    }));
+    k.respond('https://slack.com/api/chat.postMessage', WEB.postMessage);
+    assert.equal((await k.onSlackEvent(input, k.ctx)).outcome, status === 429 ? 'status' : 'duplicate');
+    assert.equal(k.posted().length, status === 429 ? 2 : 1);
+  }
+});
+
+test('a simultaneous retry of one top-level request reserves only one issue', async () => {
+  const k = await kit();
+  const events = await Promise.all([0, 1, 2].map(() => k.onSlackEvent(webhookInput('mention'), k.ctx)));
+  assert.equal(events.filter(x => x.outcome === 'created').length, 1);
+  assert.equal(k.issues().length, 1);
 });
 
 test('a non-allowed user, an unmapped channel, a bot message or an empty mention creates nothing', async () => {
@@ -374,4 +471,65 @@ test('no message contains code, logs, prompt text, tool output or credentials (s
     for (const word of ['Traceback', 'xoxb-', 'diff --git', 'prompt', 'Users land on']) assert.equal(sent.includes(word), false, `${word} in ${sent}`);
   }
   assert.equal(JSON.stringify({ logs: k.logs, results, state: [...k.state] }).includes(SENTINEL), false, 'nor the log lines, results or state');
+});
+
+test('top-level command intent uses complete registered CLI paths and bounded positional syntax, not bare family prefixes', () => {
+  for (const [command, [required, slots]] of Object.entries(CLI_COMMAND_SHAPES)) {
+    assert.equal(explicitProprCommand('propr ' + command), true, command);
+    assert.equal(explicitProprCommand('propr help ' + command), true, command);
+    if (command === 'help') continue;
+    if (required) {
+      const invocation = ['propr', command, ...Array(required).fill('"example value"')].join(' ');
+      assert.equal(explicitProprCommand(invocation), true, invocation);
+    }
+    const prose = ['propr', command, ...Array(slots + 1).fill('example-prose')].join(' ');
+    assert.equal(explicitProprCommand(prose), false, prose);
+  }
+  for (const phrase of ['propr integration fails', 'propr task list UI needs pagination', 'propr repo status badge is wrong', 'propr plan create button is broken',
+    'propr help with onboarding', 'propr task list UI breaks --json', 'propr - integration fails', 'propr __proto__', 'propr constructor']) {
+    assert.equal(explicitProprCommand(phrase), false, phrase);
+  }
+  for (const command of ['propr plugin list', 'propr plan list', 'propr todo list', 'propr help plugin', 'propr logout', 'propr task delete 12',
+    'propr task followup 12 "Add tests"', 'propr repo status owner/repo', 'propr task list --json', 'propr -p owner/repo task list', 'propr help runner status']) {
+    assert.equal(explicitProprCommand(command), true, command);
+  }
+});
+
+test('a linked commands message must directly address the uniquely authorized workspace bot before any work or reply', async () => {
+  for (const variant of ['quote', 'third-person', 'wrong-bot', 'missing', 'wrong-team', 'ambiguous', 'code']) {
+    const k = await kit(grants('U0ALLOWED', 'U0ALLOWED'));
+    await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    const input = threadInput('status?'), body = JSON.parse(input.body);
+    if (variant === 'quote') body.event.text = '> ' + body.event.text;
+    if (variant === 'third-person') body.event.text = 'You can ask ' + body.event.text;
+    if (variant === 'code') body.event.text = '`' + body.event.text + '`';
+    if (variant === 'wrong-bot') body.event.text = '<@U0OTHER> ' + body.event.text;
+    if (variant === 'missing') body.authorizations = [];
+    if (variant === 'wrong-team') body.authorizations[0].team_id = 'T0OTHER';
+    if (variant === 'ambiguous') body.authorizations.push({ ...body.authorizations[0], user_id: 'U0OTHER' });
+    assert.equal((await k.onSlackEvent({ ...input, body: JSON.stringify(body) }, k.ctx)).outcome, 'ignored', variant);
+    assert.equal(k.calls.length + k.requests.length, 0, variant);
+  }
+  for (const [phrase, expected] of [['status?', 'status'], ['what is the status?', 'status'], ['help!', 'help'], ['> status', 'refused'], ['`status`', 'refused'], ['status?! task', 'refused'], ['Can you add a regression test?', 'followup']]) {
+    const k = await kit(grants('U0ALLOWED', 'U0ALLOWED'));
+    await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    assert.equal((await k.onSlackEvent(threadInput(phrase), k.ctx)).outcome, expected, phrase);
+    assert.equal(k.calls.filter(c => c.operation === 'followUpLinkedWork').length, Number(expected === 'followup'), phrase);
+  }
+});
+
+test('a stalled command can be recovered before posting and cannot be acknowledged by its old owner', async () => {
+  const k = await kit(grants('U0ALLOWED', ''));
+  const m = 'C0APICHAN:1763301650.000200', r = 'acme/api';
+  await rememberThread(k.ctx, r, 101, 'issue', 'C0APICHAN', THREAD);
+  assert.equal(await beginCommand(k.ctx, m, r, 'first'), 'acquired');
+  assert.equal(await beginCommand(k.ctx, m, r, 'other'), 'busy');
+  const stalled = await readMention(k.ctx, m);
+  await k.ctx.state.set(mentionKey(m), [{ ...stalled, at: Date.now() - COMMAND_LEASE_MS - 1 }] as unknown as PluginJsonValue);
+  assert.equal(await beginCommand(k.ctx, m, 'acme/other', 'foreign'), 'duplicate');
+  assert.equal((await k.onSlackEvent(threadInput('status'), k.ctx)).outcome, 'status');
+  assert.equal(await moveCommand(k.ctx, m, 'first', 'executing', 'release'), false);
+  assert.equal(await moveCommand(k.ctx, m, 'first', 'executing', 'posting'), false);
+  assert.equal(k.calls.length, 1);
+  assert.equal(k.posted().length, 1);
 });

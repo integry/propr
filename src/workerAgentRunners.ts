@@ -13,10 +13,8 @@ import { FlyMachinesRuntime, PLUGIN_PROVIDER_AGENT_RUNTIME, SpritesRuntime, agen
 export async function startWorkerAgentRunners(): Promise<() => Promise<void>> {
     await loadAgentRunnerDefinitions();
     const stopRunnerUptime = startRunnerUptimeTracking(agentRunners);
-    if (process.env.PROPR_SPRITES_TOKEN || process.env.SPRITES_TOKEN) {
-        const runtime = getAgentRuntime({ runtime: 'sprites' });
-        if (runtime instanceof SpritesRuntime) void runtime.initialize();
-    }
+    const sprites = getAgentRuntime({ runtime: 'sprites' });
+    if (sprites instanceof SpritesRuntime) void sprites.initialize();
     if (process.env.PROPR_FLY_APP) {
         const runtime = getAgentRuntime({ runtime: 'fly-machines' });
         if (runtime instanceof FlyMachinesRuntime) void runtime.initialize().catch(() => {});

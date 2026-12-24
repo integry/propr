@@ -1,4 +1,4 @@
-import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, resolveLlmLabel, ReviewModelResolutionError } from '@propr/core';
+import { loadAgents, loadRoutableAgents, loadMonitoredReposRaw, resolveLlmLabel, ReviewModelResolutionError } from '@propr/core';
 import type { Knex } from 'knex';
 import { McpError } from './config.js';
 import type { McpPolicy, McpPrincipal } from './policy.js';
@@ -353,7 +353,7 @@ export interface ModelChoice { agentAlias: string; model: string }
 
 /** The enabled agent/model pairs `list_models` already exposes. */
 export async function enabledModelChoices(): Promise<ModelChoice[]> {
-  const [agents, synthetic] = await Promise.all([loadAgents(), loadSyntheticAgents()]);
+  const [agents, synthetic] = await Promise.all([loadAgents(), loadRoutableAgents()]);
   const choices: ModelChoice[] = [];
   for (const agent of agents.filter(agent => agent.enabled)) {
     for (const model of agent.supportedModels) choices.push({ agentAlias: agent.alias, model });

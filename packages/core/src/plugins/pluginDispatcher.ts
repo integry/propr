@@ -10,7 +10,7 @@ import { listRepositoryEvents, subscribeRepositoryEventAppends } from '../servic
 import { officialPluginCatalog } from './pluginCatalog.js';
 import { effectivePluginPermissions, type PluginInstallationTarget } from './pluginContext.js';
 import { runPluginHandler, type RunPluginHandlerOptions } from './pluginHandlerRunner.js';
-import { claimPluginDeliveryAttempt, isSkippedNamedChatAttempt, skippedNamedChatAttempt } from './pluginDeliveryClaims.js';
+import { claimPluginDeliveryAttempt, isSkippedDeliveryAttempt, skippedNamedChatAttempt } from './pluginDeliveryClaims.js';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
 import {
   attemptOutcome, clipError, journalHead, notifyAdministratorsOfDegradedPlugin, owedNoticesWith, pluginDeliveryId, pluginPauseAfterFailures, restartPluginDispatch, sendPendingDegradedNotices, storedLogs,
@@ -442,7 +442,7 @@ export class PluginDispatcher {
     }
     const now = this.now();
     // A permanent failure is not retried; a handler's Retry-After replaces the scheduled wait (the attempt still counts).
-    const { status, nextAttemptAt } = isSkippedNamedChatAttempt(installation.target, row, run)
+    const { status, nextAttemptAt } = isSkippedDeliveryAttempt(installation.target, row, run)
       ? { status: 'skipped' as const, nextAttemptAt: null } : attemptOutcome(run, attempt, { delays: this.delays, now, final: manual });
     const health: { notice: boolean; paused: boolean } = { notice: false, paused: false };
     await this.database.transaction(async trx => {

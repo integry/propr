@@ -117,7 +117,7 @@ export const PLUGIN_EVENT_ENVELOPE_FIELDS = {
 
 /** The handler SDK surface. Lists are sorted where order carries no meaning. */
 export const PLUGIN_SDK_CONTEXT_MEMBERS = ['pluginId', 'settings', 'repositories', 'propr', 'http', 'state', 'log', 'signal'] as const;
-export const PLUGIN_SDK_STATE_METHODS = ['get', 'set', 'delete', 'update', 'keys'] as const;
+export const PLUGIN_SDK_STATE_METHODS = ['get', 'set', 'delete', 'update', 'keys', 'updatePair'] as const;
 export const PLUGIN_SDK_LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 /** Fields of each handler input envelope, by `kind`; `?` marks an optional field. */
 export const PLUGIN_SDK_INPUT_FIELDS = {

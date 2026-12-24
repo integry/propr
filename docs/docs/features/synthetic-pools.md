@@ -27,6 +27,23 @@ The member picker contains only configured direct agents and their supported phy
 
 Backend validation is authoritative. A rejected save keeps the editor and unsaved values open and associates a validation message with its nested model/member field when the response contains a field path.
 
+### Automatic accounts for one provider
+
+Under **Coding agents → Direct agents → Account switching**, enable automatic selection for the provider.
+Choose the provider’s **accounts (automatic)** option and the exact model in the repository or task selector. Codex, Claude, Antigravity, Grok, OpenCode, Vibe and Pi can be enabled separately. Dot has its own connected-worker routing.
+Upgrade the server and all workers and apply the database migration before enabling a group.
+Native rotation uses the instance’s existing private credential trust root (first configured `PROPR_CREDENTIAL_ENCRYPTION_KEY`, `SYSTEM_TASK_SECRET`, or `SESSION_SECRET`), with at least 32 characters and no example placeholder. Keep it identical across the API and workers. A missing or invalid root makes automatic account selection unavailable; named account pins still work. Drain grouped tasks before rotating the root: saved account bindings cannot silently resume under a different key.
+Enabling a group does not change any existing repository, agent default, or direct account pin.
+It creates no editable synthetic pool. Keep using Synthetic Pools for cross-agent/model fallback.
+
+Automatic routing considers only enabled accounts of that provider with the exact selected model, a ready runner, and a distinct, verifiable local execution credential context. With bundled Agent Tank, fresh applicable subscription windows influence rotation for Codex, Claude, Grok and Antigravity. Known exhausted accounts are skipped. When some measured accounts have over 10% remaining across their applicable windows, measured accounts below that threshold are deprioritized; accounts with unknown quota still take turns. If all measured accounts are low, rotation includes all non-exhausted eligible accounts. Antigravity's distinct model groups and Grok's weekly/monthly windows remain separate; unrelated model limits do not block a run.
+OpenCode, Vibe and Pi currently use ordinary round robin; OpenCode Go usage does not describe every OpenCode model or credential. Missing, stale, unavailable or unverified usage is also ordinary round robin, not a claim that quota remains. Manually disable an exhausted or otherwise unavailable physical account. An external alias-only Agent Tank reading cannot prove that the local execution credential owns the reported quota.
+Capacity is charged and credentials are handled under the chosen physical account; a running call is not replayed with another account. Task history records the chosen account alongside the group.
+Disabling rotation hides the group for new work; change saved group selectors to a physical account first. Profiles with custom environment overrides are excluded because they can override which credentials execute. Accounts with ambiguous custom provider or credential configuration remain available as explicit direct selections, not automatic rotation members. For Vibe and Pi, configured local credentials must identify the selected provider; OpenCode needs a supported login store or an explicitly supported free model. Shared credential homes, aliases and symlinks are not extra account slots. Different login stores may still be the same subscription: ProPR can identify matching local credential inputs, not prove distinct provider billing accounts.
+If a verified active CLI is below the catalog minimum for the model, that account is excluded. Readiness is not a paid provider entitlement probe.
+Persistent tasks keep the selected account across worker restarts and retries; a changed credential context, removed account, or known exhausted bound account does not silently replace it. A new task may choose another eligible account before its initial invocation. To retry with another account after work has started, start a new task after disabling the unavailable account; a started task is not automatically replayed.
+Native goals and explicit Playground account picks remain direct.
+
 ### Same-provider round robin
 
 Create two direct Codex agents, such as `codex-account-a` and `codex-account-b`, using separate credential directories. Add both with the same physical model to one enabled virtual model, give both priority 100, and choose **Round robin**. Successful calls rotate between the two accounts using a cursor shared by the workers.

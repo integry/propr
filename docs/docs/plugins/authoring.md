@@ -734,7 +734,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `category` | `string`; **required**; one of `messaging`, `issue-tracking`, `observability`, `deployment`, `context`, `other` | Catalog category. |
 | `homepage` | `string`; **required**; at most 2048 characters; an https:// URL | An `https://` URL with more information, usually the plugin folder on GitHub. |
 | `icon` | `string`; **required**; at most 256 characters; matches `^(?!\/)[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*$`; matches `\.(svg\|png)$` | Path of an `.svg` or `.png` file inside the plugin folder. |
-| `permissions` | `string[]`; default `[]`; at most 12 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send`, `runners.provision` | What the handlers may do through `ctx.propr`, from a closed list. Ask for the fewest: the administrator approves each one, and an upgrade that asks for more waits for approval. |
+| `permissions` | `string[]`; default `[]`; at most 13 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `tasks.followup`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send`, `runners.provision` | What the handlers may do through `ctx.propr`, from a closed list. Ask for the fewest: the administrator approves each one, and an upgrade that asks for more waits for approval. |
 | `connections` | `object[]`; default `[]`; at most 16 entries | Named credentials the administrator provides. Handlers never read them; ProPR injects them. |
 | `settings` | `object`; default `{"type":"object","properties":{},"required":[]}` | The settings form, as a JSON Schema subset. Values are validated on save and passed to handlers as `ctx.settings`. |
 | `outboundHosts` | `string[]`; default `[]`; at most 32 entries; each at most 253 characters | Host names the handlers may call with `ctx.http`, such as `api.example.com`. No scheme, port, path, wildcard or IP address. |
@@ -876,7 +876,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.commands[].needsWrite` | `boolean`; default `false` | The command may use the write servers it names: it runs only when an administrator allowed it and the commenter has write permission. |
 | `contributes.commands[].shared` | `boolean`; default `false` | A name several plugins may offer, such as `/deploy`. |
 | `contributes.commands[].specific` | `string[]`; default `[]`; at most 32 entries; each matches `^[a-z][a-z0-9-]{0,31}$` | Of a shared command: this plugin's own commands that perform the same operation. |
-| `contributes.commands[].permissions` | `string[]`; default `[]`; at most 12 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send`, `runners.provision` | Permissions the command uses; each must be one the plugin requests. |
+| `contributes.commands[].permissions` | `string[]`; default `[]`; at most 13 entries; each one of `events.read`, `tasks.read`, `tasks.create`, `tasks.followup`, `issues.read`, `issues.create`, `issues.comment`, `pull_requests.read`, `pull_requests.comment`, `labels.write`, `repositories.read`, `notifications.send`, `runners.provision` | Permissions the command uses; each must be one the plugin requests. |
 | `contributes.commands[].promptSettings` | `object[]`; default `[]`; at most 16 entries | Of a `prompt` command: plugin settings whose saved values (or defaults) the task instruction states. The comment's argument cannot change them. |
 | `contributes.commands[].promptSettings[].setting` | `string`; **required**; matches `^[A-Za-z][A-Za-z0-9_]{0,47}$` | The plugin setting to state. A repository map states the entry of the comment's repository. |
 | `contributes.commands[].promptSettings[].on` | `string`; not empty; at most 500 characters | Of a boolean setting: the sentence stated when it is on. Without it, the instruction states `<label>: on`. |
@@ -906,6 +906,8 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.webhooks[].verification{scheme=hmac-sha256}.prefix` | `string`; not empty; at most 32 characters; matches `^[\x20-\x7e]+$` | Text before the signature or token, such as `sha256=` or `Bearer `. |
 | `contributes.webhooks[].verification{scheme=hmac-sha256}.encoding` | `string`; default `"hex"`; one of `hex`, `base64` | Encoding of the HMAC: `hex` or `base64`. |
 | `contributes.webhooks[].verification{scheme=hmac-sha256}.connection` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | The `signing_secret` connection holding the secret. |
+| `contributes.webhooks[].verification{scheme=discord-ed25519}.scheme` | `"discord-ed25519"`; **required** | `hmac-sha256`, `slack-v0` or `token-header`. See [Webhook verification](#webhook-verification). |
+| `contributes.webhooks[].verification{scheme=discord-ed25519}.connection` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | The `signing_secret` connection holding the secret. |
 | `contributes.webhooks[].verification{scheme=slack-v0}.scheme` | `"slack-v0"`; **required** | `hmac-sha256`, `slack-v0` or `token-header`. See [Webhook verification](#webhook-verification). |
 | `contributes.webhooks[].verification{scheme=slack-v0}.connection` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | The `signing_secret` connection holding the secret. |
 | `contributes.webhooks[].verification{scheme=token-header}.scheme` | `"token-header"`; **required** | `hmac-sha256`, `slack-v0` or `token-header`. See [Webhook verification](#webhook-verification). |
@@ -945,6 +947,7 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `events.read` | Receive ProPR task, pull request and automation events |
 | `tasks.read` | Read tasks and their status |
 | `tasks.create` | Start tasks |
+| `tasks.followup` | Send follow-up instructions to existing linked work |
 | `issues.read` | Read issues of the repositories it is enabled for |
 | `issues.create` | Create issues |
 | `issues.comment` | Comment on issues |
@@ -961,7 +964,7 @@ Most entries per list (`PLUGIN_LIMITS`); `text` is the longest free text such as
 
 | Limit | Value |
 | --- | --- |
-| `permissions` | 12 |
+| `permissions` | 13 |
 | `connections` | 16 |
 | `settings` | 64 |
 | `outboundHosts` | 32 |
@@ -984,13 +987,15 @@ Most entries per list (`PLUGIN_LIMITS`); `text` is the longest free text such as
 
 Generated from `packages/shared/src/pluginSdk.ts` and `pluginContract.ts`. Every item is part of the compatibility contract: it is only ever added to.
 
-`ctx` members: `pluginId`, `settings`, `repositories`, `propr`, `http`, `state`, `log`, `signal`. `ctx.state` methods: `get`, `set`, `delete`, `update`, `keys`. `ctx.log` levels: `debug`, `info`, `warn`, `error`.
+`ctx` members: `pluginId`, `settings`, `repositories`, `propr`, `http`, `state`, `log`, `signal`. `ctx.state` methods: `get`, `set`, `delete`, `update`, `keys`, `updatePair`. `ctx.log` levels: `debug`, `info`, `warn`, `error`.
 
 | Operation | Permission |
 | --- | --- |
 | `ctx.propr.getPullRequest` | `pull_requests.read` |
 | `ctx.propr.getIssue` | `issues.read` |
 | `ctx.propr.getTask` | `tasks.read` |
+| `ctx.propr.getLinkedWork` | `tasks.read` |
+| `ctx.propr.followUpLinkedWork` | `tasks.followup` |
 | `ctx.propr.listEvents` | `events.read` |
 | `ctx.propr.createIssue` | `issues.create` |
 | `ctx.propr.createTask` | `tasks.create` |
@@ -1017,7 +1022,7 @@ Handler inputs (a `?` marks an optional field):
 
 `PluginSdkError` codes: `permission_denied`, `repository_not_allowed`, `not_found`, `invalid_input`, `host_not_allowed`, `insecure_url`, `private_address`, `connection_unavailable`, `response_too_large`, `http_failed`, `state_limit`, `unavailable`.
 
-Runtime exports of the SDK module: `PLUGIN_CONNECTION_CHECK_REASON_CHARS`, `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`, `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginConnectionCheckResult`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
+Runtime exports of the SDK module: `PLUGIN_CONNECTION_CHECK_REASON_CHARS`, `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`, `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `checkedPluginStatePairChanges`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginConnectionCheckResult`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
 
 Limits:
 

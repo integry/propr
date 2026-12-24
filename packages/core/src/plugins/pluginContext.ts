@@ -1,3 +1,4 @@
+import { jiraApiHttp } from './jiraApiHttp.js';
 import type { PluginCredentialBinding } from './pluginCredentialGeneration.js';
 import type { Knex } from 'knex';
 import {
@@ -10,6 +11,7 @@ import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { redactExtensionOutput } from '../extensions/extensionOutput.js';
 import { basicCredentials, createPluginHttp, scrubCredentialValues, secretUrlCredentials, type PluginHttpTransport } from './pluginHttp.js';
 import { githubPluginProprBackend } from './pluginProprBackend.js';
+import { contextualAuthorization, interactiveInbound } from './pluginInteractiveAuthorization.js';
 import { pluginActor, scopedProprClient, type PluginProprBackend, type PluginProprCallOutcome, type PluginProprCallRecord, type PluginProprCallScope } from './pluginProprClient.js';
 import { chatWebhookPolicy, currentChatWebhookRoute } from './chatWebhookDestinations.js';
 import { authorizeOutboundWebhookEvent } from './pluginWebhookDestinations.js';
@@ -73,6 +75,11 @@ export function withoutSecretInputs(state: PluginContext['state'], secrets: read
     get: (key => state.get(key)) as PluginContext['state']['get'],
     set: async (key, value) => { refuse(key, value); return state.set(key, value); },
     update: (key, change) => state.update(key, current => { const next = change(current); if (next !== undefined) refuse(key, next); return next; }),
+    updatePair: (keys, change) => state.updatePair(keys, current => {
+      const next = change(current);
+      if (next !== undefined) { refuse(keys[0], next[0]); refuse(keys[1], next[1]); }
+      return next;
+    }),
     delete: key => state.delete(key),
     keys: prefix => state.keys(prefix),
   };
@@ -265,7 +272,8 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   const installation: PluginStateWriteGuard = { installedAt: record.installedAt, signal };
   /** Refuses once this run's installation was uninstalled (or replaced by a reinstall), disabled or restricted, or the run ended. */
   const allowDisabled = deps.allowDisabled === true;
-  const authorize = installationAuthorizer(deps.database, pluginId, manifest, installation, allowDisabled);
+  const authorize = contextualAuthorization(target, handler, deps.database,
+    installationAuthorizer(deps.database, pluginId, manifest, installation, allowDisabled));
   const outboundEndpoints = deps.outboundEndpoints ?? [];
   const chatSecretPolicy = chatWebhookPolicy(manifest);
   const chatDestinations = chatSecretPolicy ? deps.chatDestinations ?? [] : [];
@@ -278,6 +286,11 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   const outboundHosts = pluginOutboundHosts(manifest, settings);
   const legacyEndpoints = deps.outboundWebhookEvent ? OUTBOUND_WEBHOOK_LEGACY_SLOTS.map(slot => legacyWebhookEndpoint(settings, slot)) : [];
   const authorizeChat = chatRouteAuthorization(deps, target, settings, authorize.request);
+  const httpForConnection = pluginId === 'jira' ? jiraApiHttp(settings, async () => {
+    const current = await deps.database('plugin_installations').where({ plugin_id: pluginId, installed_at: record.installedAt }).first<{ settings: string }>('settings');
+    if (!current) throw new PluginSdkError('unavailable', 'Jira is no longer installed');
+    return JSON.parse(current.settings);
+  }) : () => createPluginHttp;
   const http = (connection?: string): PluginHttpFetch => {
     let credential: (() => Promise<string>) | undefined;
     let credentialUse: 'bearer' | 'raw' | 'basic' | 'signature' | 'url' = 'bearer';
@@ -311,10 +324,11 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
       };
     }
     const authorizeManaged = deliveryAuthorization(authorizeOutbound, authorizeNamedChat);
-    const fetch = createPluginHttp({
+    const createHttp = httpForConnection(connection);
+    const fetch = createHttp({
       outboundHosts: destination ? [pluginHttpsUrlHost(destination.url) ?? ''] : outboundHosts,
       credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
-      authorize: deliveryAuthorization(authorizeManaged, credential ? authorize.request : undefined),
+      authorize: deliveryAuthorization(authorizeManaged, credential || interactiveInbound(target, handler) ? authorize.request : undefined),
       recheckAuthorizationOnPreparationFailure: Boolean(authorizeManaged),
       onDecision: ({ host, allowed, reason }) => {
         if (authorizeOutbound && reason === 'not_found') { write('debug', `Skipped webhook endpoint at ${host} because it no longer selects the event`); return; }
@@ -346,7 +360,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     // still be installed and enabled, and to still grant the call's permission on its repository.
     propr: liveMethods(scopedProprClient({
       pluginId, deliveryScope: deps.deliveryScope, grantedPermissions: effectivePluginPermissions(manifest, record), repositories: record.repositories,
-      backend: deps.backend ?? githubPluginProprBackend({ database: deps.database, signal, authorize: authorize.call }), record: recordCall,
+      backend: deps.backend ?? githubPluginProprBackend({ database: deps.database, signal, authorize: authorize.call, installation: { pluginId, installedAt: record.installedAt } }), record: recordCall,
       onRecordFailure: (call, error) => logger.error({ pluginId, handler, operation: call.operation, callId: call.callId, outcome: call.outcome, error: error instanceof Error ? error.message : String(error) }, '[plugins] Could not record the outcome of an attempted handler call'),
       authorize: authorize.call,
     })),

@@ -1,0 +1,28 @@
+# Managed GitHub Dependabot: refresh the production base-image digests, rather
+# than independently upgrading their tags (agent Node/uv versions are shared
+# with runtime checks and Sprite provisioning). No automerge or release action.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/docker"
+      - "/docs"
+      - "/packages/api"
+      - "/propr-ui"
+    exclude-paths:
+      - "**/*.yml"
+      - "**/*.yaml"
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: node
+      - dependency-name: astral-sh/uv
+      - dependency-name: ghcr.io/astral-sh/uv
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+    open-pull-requests-limit: 5

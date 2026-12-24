@@ -38,7 +38,13 @@ Jira Data Center and Jira Server are not supported: the site URL must be on
    `pull_requests.read`.
 3. **Site.** In **Settings**, set **Jira site URL** to your site, such as
    `https://acme.atlassian.net`, and save. A URL on any other host is refused
-   when you save.
+   when you save. For an [API token created with scopes](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/),
+   choose **scoped** under **API token type** before saving. Use a short-lived
+   token (for example seven days for a pilot). Jira documents `read:jira-work`
+   and `write:jira-work` as classic scope groups; when the token picker exposes
+   granular scopes, use the [granular scoped-token checklist](#granular-scoped-token-checklist)
+   below. Limit the account’s project access separately. The API token account
+   does not need Jira administrator access to run this integration.
 4. **Connect.** Under **Connections**, enter the account's email, a colon and
    the token in **Account email and API token**, such as
    `ada@example.com:ATATT3x…`. A value without the email is refused.
@@ -46,24 +52,101 @@ Jira Data Center and Jira Server are not supported: the site URL must be on
    In Jira, as a Jira administrator, open **Settings → System → WebHooks →
    Create a WebHook**. Paste the URL, enter a long random **Secret**, tick
    **Issue: created** and **Issue: updated**, and optionally narrow it with JQL
-   such as `project in (ENG, DES) AND labels = propr`. Save, and enter the same
-   secret in ProPR under **Webhook secret**. See
+   such as `project = TEST` for a disposable project. ProPR checks the trigger
+   label itself. Save, and enter the same secret in ProPR under **Webhook secret**. See
    [Jira webhooks](https://developer.atlassian.com/cloud/jira/platform/webhooks/).
 6. **Map.** In **Settings**, map each repository to a Jira project in
    **Repository projects** (the choices are loaded from Jira) and save. Then
    choose the status moves, whose choices come from the mapped projects'
    workflows, keep or narrow **Comment on the ticket when**, and save.
-7. **Enable** the plugin, and limit it to the mapped repositories if you like.
+7. **Enable** the plugin, limiting its scope to the mapped repositories.
 
 If the choices cannot be loaded, the form says why next to the field, for
 example "Jira is not connected yet…". You can still type a value: a project key
 such as `ENG` works in **Repository projects**.
 
+### Granular scoped-token checklist
+
+For Jira Cloud's scoped token picker, the following set of granular REST API
+scopes was used in a dedicated seven-day token pilot on Jira plugin 1.1.0.
+It covers project and status discovery, issue readback, comments and workflow
+transitions, based on the scopes documented for those operations in the
+[Jira Cloud REST API v3 reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/).
+These token scopes do not give the account access to projects it cannot browse;
+limit its project permissions independently. Do not give the integration a site
+administrator token just to load choices or receive a webhook.
+
+<details>
+<summary>Show the 26 granular scopes used in the pilot</summary>
+
+```text
+read:issue-meta:jira
+read:issue-security-level:jira
+read:issue.vote:jira
+read:issue.changelog:jira
+read:avatar:jira
+read:issue:jira
+read:status:jira
+read:user:jira
+read:field-configuration:jira
+read:comment:jira
+read:comment.property:jira
+read:group:jira
+read:project:jira
+read:project-role:jira
+write:comment:jira
+read:issue.transition:jira
+write:issue:jira
+write:issue.property:jira
+read:issue-type:jira
+read:project.property:jira
+read:application-role:jira
+read:issue-type-hierarchy:jira
+read:project-category:jira
+read:project-version:jira
+read:project.component:jira
+read:issue-status:jira
+```
+
+</details>
+
+### Try a ticket hand-off without starting an agent
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A labelled fixture Jira issue sends a signed issue webhook, ProPR reads the mapped project using the scoped token, and creates one GitHub issue.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">Jira Cloud</span><span className="propr-flow__detail">Test project · label propr</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Signed webhook · scoped read</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">One fixture issue</span></div>
+  </div>
+</div>
+
+1. Use a disposable Jira project and GitHub repository. Create the scoped token with the checklist above and confirm **API token type** is **scoped** under ProPR **Settings**. Save your actual `*.atlassian.net` site URL, and enter the token and its account email under **Connections**, never into a screenshot or log.
+2. As a Jira administrator, create the signed webhook for **Issue: created** and **Issue: updated**, with JQL scoped to the test project (`project = TEST`, replacing `TEST` with its key) and the secret configured in ProPR. The webhook administration account can differ from the scoped API token account.
+3. Confirm project and status choices load. Map the disposable repository to that project and restrict the plugin's repository scope. Keep **Jira trigger label** as `propr`, set **Move the ticket when the pull request opens to** to an available status such as `In Progress`, and enable open/close comments.
+4. For this pilot, create a GitHub label such as `plugin-validation` and enter it as the plugin's **GitHub trigger label**. Confirm it is not configured as a ProPR work trigger. Keep the repo monitored with automatic agent work, automatic review, CI fixes and other PR follow-ups disabled. Enable the plugin, then add `propr` to one harmless Jira ticket. Verify one GitHub issue and no agent task.
+5. Manually open a draft PR from a branch named `<issue-number>/plugin-validation` (for example `17/plugin-validation` for GitHub issue 17). Confirm the configured status move and opening comment in Jira. Close without merging; confirm the closing comment and check the matching ProPR **Activity** deliveries. Verify no duplicate issue or comments.
+6. Disable test delivery, remove the Jira webhook and revoke the test token when no longer needed. Close the fixture issue/ticket and remove the branch. Restore only settings changed for the pilot.
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A draft GitHub pull request is identified by its issue-numbered branch, ProPR syncs back to Jira through the scoped API, and Jira shows the configured status and comments.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">Issue-numbered draft PR</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Scoped comment + transition</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">Jira Cloud</span><span className="propr-flow__detail">In Progress · open and close comments</span></div>
+  </div>
+</div>
+
+**Verified pilot:** Jira 1.1.0 scoped mode loaded the test project's choices, accepted signed issue webhooks, created one linked GitHub issue, and synced a manually opened/closed draft PR to the configured Jira status with the expected comments. There were no duplicate issues or agent runs. This does not establish support for all Jira workflows or merge events.
+
 ## Settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| **Jira site URL** | none (required) | Your Jira Cloud site. Only `*.atlassian.net` hosts are accepted; the plugin calls Jira's REST API on this host only. |
+| **Jira site URL** | none (required) | Your Jira Cloud site. Keep the `*.atlassian.net` site URL in both modes; it identifies tickets and their browser links. |
+| **API token type** | `classic` (existing installations unchanged) | Classic sends Basic credentials directly to your site. Scoped looks up the site’s cloud ID without credentials and sends Basic only to `https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3/`. |
 | **Repository projects** | none | Repository (`owner/repo`) → Jira project (chosen from Jira and saved as its key, or typed as a key or project id). |
 | **Jira trigger label** | `propr` | The Jira label that hands a ticket over when it is added, compared without letter case. |
 | **GitHub trigger label** | `AI` | The label the created GitHub issue gets: ProPR's trigger label for the repository. It is the only label. |
@@ -158,8 +241,11 @@ the comment and later events go ahead.
 ## Limits
 
 - Jira Cloud only (`*.atlassian.net`).
-- Classic API tokens only: scoped API tokens are called through
-  `api.atlassian.com`, which the plugin does not use.
+- No fallback between token types. If scoped setup fails, verify that
+  [your site's tenant-info endpoint](https://support.atlassian.com/jira/kb/retrieve-my-atlassian-sites-cloud-id/)
+  (`https://<site>.atlassian.net/_edge/tenant_info`) returns its cloud ID.
+  ProPR discovers it automatically; no URL or ID needs to be copied. An
+  HTTP 403 can also indicate missing token scopes or project permissions.
 - The plugin reads at most 250 projects for the choices, and statuses of at
   most 20 mapped projects.
 - ProPR remembers several hundred handed-over tickets at once, each for a year;
@@ -184,3 +270,28 @@ the comment and later events go ahead.
 | `… project is not mapped to a repository` | Add the ticket's project to **Repository projects**. |
 | `Map a repository to a Jira project … and save first` | Save the project mapping, then choose **Reload choices** on the status settings. |
 | A delivery is refused with 401 | The webhook secret in ProPR does not match the one in Jira. |
+
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+The signed event must also explicitly prove the trigger label was added; a partial event does not qualify just because the ticket currently has the label.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
+### Follow up without a task ID
+
+Grants determine who may invoke commands, not who may see the reply. Anyone who can view the ticket can view its status or acknowledgment. Accepted follow-up instructions may be posted on the linked GitHub PR, including in a public repository; do not send confidential ticket-only content as a command.
+
+Comment commands are supported only in verified Jira Software projects; Service Management internal notes and unverified project types are excluded. Existing label intake is unchanged.
+
+To opt in, set separate **Who may request work status** and **Who may submit
+follow-ups** account IDs for each repository. An empty list grants no access.
+Subscribe the signed webhook to new comments in the mapped project or team,
+then type a new comment on a linked ticket, for example `@ProPR status` or
+`@ProPR Also test the mobile layout`. Use the literal prefix, not a person
+mention. ProPR answers on that ticket; it does not open a new issue. On upgrade,
+approve the requested ProPR task permissions before testing.

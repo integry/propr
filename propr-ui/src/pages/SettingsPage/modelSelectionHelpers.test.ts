@@ -1,19 +1,34 @@
 import { describe, expect, it } from 'vitest';
-import { buildAllModelOptions, buildContextAnalysisOptions, buildSelectableModels, buildPlanGenerationOptions, buildPrReviewOptions, buildSummarizationOptions } from './modelSelectionHelpers';
+import { buildImplementationAgentOptions, buildAllModelOptions, buildContextAnalysisOptions, buildSelectableModels, buildPlanGenerationOptions, buildPrReviewOptions, buildSummarizationOptions } from './modelSelectionHelpers';
 
 describe('Claude model recommendations', () => {
-  it('recommends Sonnet 5.5 instead of legacy Sonnet releases', () => {
+  it('recommends Sonnet 5.6 instead of legacy Sonnet releases', () => {
     const agents = [{
       alias: 'claude',
       enabled: true,
-      supportedModels: ['claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-4-6'],
+      supportedModels: ['claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-sonnet-4-6'],
     }];
 
     for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
-      expect(options.find(option => option.value === 'claude:claude-sonnet-5-5')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'claude:claude-sonnet-5-6')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'claude:claude-sonnet-5-5')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'claude:claude-sonnet-5')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'claude:claude-sonnet-4-6')?.isRecommended).toBe(false);
-      expect(options[0]?.value).toBe('claude:claude-sonnet-5-5');
+      expect(options[0]?.value).toBe('claude:claude-sonnet-5-6');
+    }
+  });
+
+  it('recommends Opus 5.6 instead of the legacy Opus 5.5 for planning and review', () => {
+    const agents = [{
+      alias: 'claude',
+      enabled: true,
+      supportedModels: ['claude-opus-5-5', 'claude-opus-5-6'],
+    }];
+
+    for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
+      expect(options.find(option => option.value === 'claude:claude-opus-5-6')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'claude:claude-opus-5-5')?.isRecommended).toBe(false);
+      expect(options[0]?.value).toBe('claude:claude-opus-5-6');
     }
   });
 
@@ -97,4 +112,20 @@ describe('Vibe GLM selection', () => {
     }
     expect(models.some(model => model.id.startsWith('devstral'))).toBe(false);
   });
+});
+
+it('lists a stable group target beside direct pins, without guessing from a physical alias', () => {
+  const agents = [
+    { type: 'codex', kind: 'direct', alias: 'weekend', enabled: true, supportedModels: ['gpt-6.3-astra'] },
+    { type: 'codex', kind: 'provider_group', alias: 'accounts-codex', enabled: true, supportedModels: ['gpt-6.3-astra', 'gpt-6-luna'] },
+    { type: 'claude', kind: 'direct', alias: 'accounts-claude', enabled: true, supportedModels: [] },
+  ];
+  expect(buildImplementationAgentOptions(agents)).toEqual(expect.arrayContaining([
+    { value: 'accounts-codex', label: 'Codex accounts (automatic)', isRecommended: false },
+    { value: 'accounts-claude', label: 'accounts-claude', isRecommended: true },
+  ]));
+  const options = buildAllModelOptions(agents);
+  expect(options).toHaveLength(3);
+  expect(options.map(o => o.value)).toEqual(['weekend:gpt-6.3-astra', 'accounts-codex:gpt-6.3-astra', 'accounts-codex:gpt-6-luna']);
+  expect(options[2].label).toMatch(/^Codex accounts \(automatic\) - GPT-6 Luna$/);
 });

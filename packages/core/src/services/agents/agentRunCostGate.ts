@@ -1,7 +1,7 @@
 import type { SyntheticAgentConfig } from '@propr/shared';
 import { getConfig } from '../../config/configManager.js';
 import { loadAgents, type AgentConfig } from '../../config/configManagerAgents.js';
-import { loadSyntheticAgents } from '../../config/configManagerSyntheticAgents.js';
+import { loadRoutableAgents } from '../../config/providerAccountGroups.js';
 import logger from '../../utils/logger.js';
 import type { SubscriptionTelemetryState, SyntheticUsageSnapshotProvider } from '../syntheticRoutingTypes.js';
 import type { TokenOutlierPause } from '../../utils/tokenOutlierAlert.js';
@@ -202,7 +202,7 @@ export async function evaluateProviderCapacity(
     now = Date.now,
     snapshotProvider = defaultSnapshotProvider(),
     loadAgents: loadDirectAgents = loadAgents,
-    loadSyntheticAgents: loadSynthetic = () => loadSyntheticAgents(),
+    loadSyntheticAgents: loadSynthetic = () => loadRoutableAgents(),
     loadDefaultAgentAlias = loadConfiguredDefaultAgentAlias,
   } = deps;
   const fallbackProvider = agentAlias ?? 'the default agent';

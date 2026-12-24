@@ -131,7 +131,7 @@ export function createGitHubRoutes(deps: GitHubRoutesDeps) {
 
   async function importTasks(req: Request, res: Response): Promise<void> {
     try {
-      const { taskDescription, repository } = req.body;
+      const { taskDescription, repository } = req.body ?? {};
       if (!taskDescription || !repository) {
         res.status(400).json({ error: 'Both taskDescription and repository are required' });
         return;
