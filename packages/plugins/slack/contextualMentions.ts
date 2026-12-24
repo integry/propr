@@ -1,6 +1,7 @@
 import { PluginDeliveryError, slackRepositoryGrantUsers, type PluginContext, type PluginSettingValues } from '@propr/shared';
 import { classifyLinkedCommand, LINKED_WORK_HELP, runLinkedWorkCommand, type LinkedWorkGrants, type LinkedWorkResult } from '../_shared/linkedWorkCommands.js';
 import { SlackApiError, deliveryFailure, postMessage } from './api.js';
+import { explicitProprCommand } from './cliCommandIntent.js';
 import { beginCommand, COMMAND_LEASE_MS, moveCommand } from './mentionRecords.js';
 import { linkedThreadTarget } from './threads.js';
 
@@ -19,26 +20,6 @@ async function execute(ctx: PluginContext, input: { repository: string; channel:
   const target = await linkedThreadTarget(ctx, repository, channel, thread);
   if (!target) return { outcome: 'refused', text: 'This thread does not identify one linked item. Use its ProPR thread or start a new channel message.' };
   return runLinkedWorkCommand(ctx, target, plain, `slack:${team}:${channel}:${ts}`, grants);
-}
-
-// A bare executable name also occurs in ordinary bug reports. Reserve only
-// recognizable syntax after it; this table does not dispatch or parse CLI arguments.
-const CLI_SUBCOMMANDS = new Set([
-  'task list', 'task inspect', 'task get', 'task stop', 'task delete', 'task followup', 'task import', 'task revert',
-  'pr readiness', 'repo list', 'repo add', 'repo remove', 'repo toggle', 'repo index', 'repo status',
-  'goal capabilities', 'goal create', 'goal list', 'goal attention', 'goal inspect', 'goal input', 'goal continue',
-  'goal inputs', 'goal wait', 'goal model', 'goal pause', 'goal resume', 'goal cancel',
-  'runner list', 'runner add', 'runner token', 'runner set', 'runner limit', 'runner rate', 'runner enable',
-  'runner disable', 'runner revoke', 'runner release', 'runner run', 'runner join', 'runner status', 'runner install',
-  'config list', 'config get', 'config profile', 'config use', 'config set', 'deploy fly',
-]);
-
-function explicitProprCommand(plain: string): boolean {
-  const [name, family, action] = plain.trim().split(/\s+/);
-  if (name !== 'propr') return false;
-  if (!family || /^-{1,2}[a-z]/i.test(family)) return true;
-  if (family === 'help') return !action || [...CLI_SUBCOMMANDS].some(command => command.startsWith(`${action} `));
-  return (!action && family === 'status') || CLI_SUBCOMMANDS.has(`${family} ${action}`);
 }
 
 /** A new channel message is not a linked-work command prompt. Keep exact

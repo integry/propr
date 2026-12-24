@@ -137,7 +137,7 @@ function signedMention(text: string, index: number, user = 'U0ALLOWED', inThread
 test('signed top-level prose beginning with a CLI-family word creates exactly one issue per message', async t => {
   const s = await setup(t);
   const requests = ['Deploy script fails', 'Status badge wrong', 'Cancel button does nothing', 'PR review fails', 'Task status button is wrong', 'Runner configuration disappears', 'Help with the onboarding flow', 'ProPR integration fails',
-    'Status\nBadge shows stale values.', 'Help\nThe onboarding flow fails on submit.', 'propr integration fails', 'propr task status button is wrong', 'propr help with onboarding', 'propr status\nBadge is wrong.', 'propr - integration fails'];
+    'Status\nBadge shows stale values.', 'Help\nThe onboarding flow fails on submit.', 'propr integration fails', 'propr task status button is wrong', 'propr help with onboarding', 'propr status\nBadge is wrong.', 'propr - integration fails', 'propr task list UI needs pagination', 'propr repo status badge is wrong', 'propr goal create button is broken', 'propr task list UI breaks --json'];
   for (const [index, request] of requests.entries()) {
     const event = signedMention(request, index);
     for (let retry = 0; retry < 2; retry++) {
@@ -159,7 +159,7 @@ test('signed top-level explicit commands and unauthorized prose start no work; l
   const s = await setup(t);
   await s.f.store.updateSettings('1', 'slack', { mode: 'app', repositoryChannels: { 'owner/allowed': 'C0APICHAN' }, allowedUsers: ['U0ALLOWED'], repositoryStatusUsers: { 'owner/allowed': 'U0ALLOWED' }, repositoryFollowupUsers: { 'owner/allowed': 'U0ALLOWED' } });
   await pluginStateStore(s.f.database, 'slack').set('thread:owner/allowed!11', { c: 'C0APICHAN', t: '1763301500.000050', at: EVENTS.receivedAt });
-  const commands = ['/deploy production', '/unknown', 'propr-cli task delete 12', 'propr task delete 12', 'propr --help', 'propr status', 'propr repo list', 'propr help task', 'help', '?', 'status?', 'status\nupdate', 'what is the status?', 'any updates?'];
+  const commands = ['/deploy production', '/unknown', 'propr-cli task delete 12', 'propr task delete 12', 'propr --help', 'propr status', 'propr repo list', 'propr help task', 'propr plugin list', 'propr plan list', 'propr todo list', 'propr help plugin', 'propr logout', 'propr task delete', 'propr goal create "Improve dashboard"', 'propr task followup 12 "Add tests"', 'propr repo status owner/repo', 'propr task list --json', 'propr -p owner/repo task list', 'propr help runner status', 'help', '?', 'status?', 'status\nupdate', 'what is the status?', 'any updates?'];
   for (const [index, input] of commands.entries()) {
     const event = signedMention(input, index);
     assert.equal((await s.send(event.body, headers(event))).status, 202);
