@@ -5,7 +5,9 @@
 # Build from the monorepo root:
 #   docker build -f docker/Dockerfile.app.prod -t propr/app .
 
-ARG UV_VERSION=0.8.17
+# An explicit version (or full UV_IMAGE reference) overrides the pinned default.
+ARG UV_VERSION
+ARG UV_IMAGE=${UV_VERSION:+ghcr.io/astral-sh/uv:${UV_VERSION}}
 
 # --- Stage 0: Web UI bundle ---------------------------------------------------
 # The all-in-one entry (node dist/src/allInOne.js, the launcher's `minimal`
@@ -14,7 +16,7 @@ ARG UV_VERSION=0.8.17
 # using the propr/ui image. Mirrors propr-ui/Dockerfile's build stage, without
 # a VITE_API_BASE_URL: the served bundle always calls its own origin and the
 # API generates /config.js at runtime.
-FROM node:24-slim AS ui-builder
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS ui-builder
 
 WORKDIR /app
 
@@ -40,10 +42,11 @@ RUN npm run build --workspace=packages/shared \
     && npm run build --workspace=propr-ui
 
 
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
+FROM ghcr.io/astral-sh/uv:0.8.17@sha256:e4644cb5bd56fdc2c5ea3ee0525d9d21eed1603bccd6a21f887a938be7e85be1 AS uv-pinned
+FROM ${UV_IMAGE:-uv-pinned} AS uv-bin
 
 # --- Stage 1: builder ---------------------------------------------------------
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 WORKDIR /build
 
@@ -131,7 +134,7 @@ RUN mkdir -p /runtime-plugins \
 
 
 # --- Stage 2: runtime ---------------------------------------------------------
-FROM node:24-alpine AS runtime
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 COPY --from=uv-bin /uv /usr/local/bin/uv
 
 WORKDIR /usr/src/app
