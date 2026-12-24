@@ -32,7 +32,7 @@ export type PluginCategory = typeof PLUGIN_CATEGORIES[number];
 /** What a plugin's handlers may do. A closed set: anything not listed here cannot be requested. */
 export const PLUGIN_PERMISSIONS = [
   'events.read',
-  'tasks.read', 'tasks.create',
+  'tasks.read', 'tasks.create', 'tasks.followup',
   'issues.read', 'issues.create', 'issues.comment',
   'pull_requests.read', 'pull_requests.comment',
   'labels.write',
@@ -45,6 +45,7 @@ export const PLUGIN_PERMISSION_DESCRIPTIONS: Record<PluginPermission, string> = 
   'events.read': 'Receive ProPR task, pull request and automation events',
   'tasks.read': 'Read tasks and their status',
   'tasks.create': 'Start tasks',
+  'tasks.followup': 'Send follow-up instructions to existing linked work',
   'issues.read': 'Read issues of the repositories it is enabled for',
   'issues.create': 'Create issues',
   'issues.comment': 'Comment on issues',
