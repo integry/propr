@@ -82,7 +82,7 @@ test('a delayed mixed batch drops only automatic CI fixes when ownership changed
 });
 
 test('external plugin prose requires current processing label even after queue handoff or mixed-batch restore', async () => {
-    const { db } = await import('@propr/core');
+    const { db, enableConfigReadCache, invalidateConfigReadCache, hasValidTriggerLabel } = await import('@propr/core');
     const { pullRequestJobEligibility, omitWithdrawnCiReports } = await import('../src/jobs/prCommentLabelGate.js');
     await setPersistedConfig(db, 'primary_processing_labels', ['tracked']);
     await setPersistedConfig(db, 'pr_label', 'propr');
@@ -102,7 +102,11 @@ test('external plugin prose requires current processing label even after queue h
     assert.equal(withdrawn.allowed, true);
     assert.deepEqual(withdrawn.eligible, [manual]);
     assert.deepEqual(omitWithdrawnCiReports([recovered, manual], withdrawn.withdrawnIds), [manual]);
+    enableConfigReadCache(); invalidateConfigReadCache();
+    assert.equal(await hasValidTriggerLabel([{ name: 'tracked' }]), true, 'prime ordinary worker cache');
     await setPersistedConfig(db, 'primary_processing_labels', ['new-label']);
+    assert.equal(await hasValidTriggerLabel([{ name: 'new-label' }]), false, 'ordinary cache is deliberately stale');
     assert.equal(await gate(['tracked']), false, 'fresh policy even when local cache or primary labels are stale');
-    assert.equal(await gate(['new-label']), true);
+    assert.equal(await gate(['new-label']), true, 'positive current label evidence wins over stale cache');
+    invalidateConfigReadCache();
 });
