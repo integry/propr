@@ -19544,6 +19544,7 @@ components:
                               - events.read
                               - tasks.read
                               - tasks.create
+                              - tasks.followup
                               - issues.read
                               - issues.create
                               - issues.comment
@@ -19897,6 +19898,7 @@ components:
                           - events.read
                           - tasks.read
                           - tasks.create
+                          - tasks.followup
                           - issues.read
                           - issues.create
                           - issues.comment
@@ -20036,6 +20038,7 @@ components:
                   - events.read
                   - tasks.read
                   - tasks.create
+                  - tasks.followup
                   - issues.read
                   - issues.create
                   - issues.comment
@@ -20675,6 +20678,7 @@ components:
                           - events.read
                           - tasks.read
                           - tasks.create
+                          - tasks.followup
                           - issues.read
                           - issues.create
                           - issues.comment
@@ -21028,6 +21032,7 @@ components:
                       - events.read
                       - tasks.read
                       - tasks.create
+                      - tasks.followup
                       - issues.read
                       - issues.create
                       - issues.comment
@@ -21167,6 +21172,7 @@ components:
               - events.read
               - tasks.read
               - tasks.create
+              - tasks.followup
               - issues.read
               - issues.create
               - issues.comment

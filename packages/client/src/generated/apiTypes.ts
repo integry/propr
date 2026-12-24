@@ -1987,7 +1987,7 @@ export interface PluginDetailResponse {
       category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
       homepage: string;
       permissions: Array<{
-        name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
+        name: "events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
         description: string;
       }>;
       connections: Array<{
@@ -2097,7 +2097,7 @@ export interface PluginDetailResponse {
       };
       /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
       repositories: string[] | null;
-      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
       /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
       acknowledgements: {
         [key: string]: {
@@ -2141,7 +2141,7 @@ export interface PluginDetailResponse {
     }>;
     /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
     needsApproval: boolean;
-    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     pendingAcknowledgements: {
       server: string;
       package: string;
@@ -2363,7 +2363,7 @@ export interface PluginView {
     category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
     homepage: string;
     permissions: Array<{
-      name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
+      name: "events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
       description: string;
     }>;
     connections: Array<{
@@ -2473,7 +2473,7 @@ export interface PluginView {
     };
     /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
     repositories: string[] | null;
-    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
     acknowledgements: {
       [key: string]: {
@@ -2517,7 +2517,7 @@ export interface PluginView {
   }>;
   /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
   needsApproval: boolean;
-  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
+  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
   pendingAcknowledgements: {
     server: string;
     package: string;

@@ -65,6 +65,7 @@
         "events.read",
         "tasks.read",
         "tasks.create",
+        "tasks.followup",
         "issues.read",
         "issues.create",
         "issues.comment",
@@ -76,7 +77,7 @@
         "runners.provision"
       ],
       "bounds": {
-        "maxItems": 12
+        "maxItems": 13
       }
     },
     "connections": {
@@ -795,6 +796,7 @@
         "events.read",
         "tasks.read",
         "tasks.create",
+        "tasks.followup",
         "issues.read",
         "issues.create",
         "issues.comment",
@@ -806,7 +808,7 @@
         "runners.provision"
       ],
       "bounds": {
-        "maxItems": 12
+        "maxItems": 13
       }
     },
     "contributes.commands[].promptSettings": {
@@ -1568,6 +1570,8 @@
       "getPullRequest": "pull_requests.read",
       "getIssue": "issues.read",
       "getTask": "tasks.read",
+      "getLinkedWork": "tasks.read",
+      "followUpLinkedWork": "tasks.followup",
       "listEvents": "events.read",
       "createIssue": "issues.create",
       "createTask": "tasks.create",
@@ -1790,6 +1794,9 @@
       "PluginIssueSummary.updatedAt": "string",
       "PluginIssueSummary.url": "string",
       "PluginJsonValue": "string | number | boolean | null | PluginJsonValue[] | { [key: string]: PluginJsonValue }",
+      "PluginLinkedFollowupResult.state": "'queued' | 'recorded' | 'duplicate' | 'unavailable' | 'ambiguous' | 'unknown'",
+      "PluginLinkedWorkKind": "'issue' | 'pull_request'",
+      "PluginLinkedWorkStatus.state": "'open' | 'closed' | 'queued' | 'active' | 'completed' | 'failed' | 'cancelled' | 'none' | 'ambiguous'",
       "PluginListEventsInput.afterSeq?": "number",
       "PluginListEventsInput.domains?": "RepositoryEventDomain[]",
       "PluginListEventsInput.limit?": "number",
@@ -1801,7 +1808,9 @@
       "PluginProprClient.commentOnPullRequest": "(repository: string, number: number, body: string) => Promise<PluginCreatedComment>",
       "PluginProprClient.createIssue": "(repository: string, issue: { title: string; body?: string; labels?: string[] }) => Promise<PluginCreatedIssue>",
       "PluginProprClient.createTask": "(repository: string, issueNumber: number) => Promise<PluginCreatedTask>",
+      "PluginProprClient.followUpLinkedWork": "(repository: string, kind: PluginLinkedWorkKind, number: number, body: string, sourceId: string) => Promise<PluginLinkedFollowupResult>",
       "PluginProprClient.getIssue": "(repository: string, number: number) => Promise<PluginIssueSummary>",
+      "PluginProprClient.getLinkedWork": "(repository: string, kind: PluginLinkedWorkKind, number: number) => Promise<PluginLinkedWorkStatus>",
       "PluginProprClient.getPullRequest": "(repository: string, number: number) => Promise<PluginPullRequestSummary>",
       "PluginProprClient.getTask": "(taskId: string) => Promise<PluginTaskSummary>",
       "PluginProprClient.listEvents": "(input: PluginListEventsInput) => Promise<RepositoryEvent[]>",
