@@ -613,6 +613,10 @@ function checkConnectionReferences(manifest: z.infer<typeof pluginManifestObject
   manifest.contributes.webhooks.forEach((webhook, index) => {
     const at = ['contributes', 'webhooks', index];
     expect(webhook.verification.connection, 'signing_secret', [...at, 'verification', 'connection'], `Webhook ${webhook.name}`);
+    if (webhook.verification.scheme === 'discord-ed25519' &&
+        (manifest.id !== 'discord' || webhook.name !== 'interactions' || webhook.handler !== 'onDiscordCommand' || webhook.respond || webhook.deliveryIdHeader)) {
+      issue('Discord interaction verification is reserved for the official Discord interactions command handler', at);
+    }
     const verified = pluginWebhookVerificationHeaders(webhook.verification);
     for (const header of [...verified, ...(webhook.deliveryIdHeader ? [webhook.deliveryIdHeader] : [])].filter(h => RESERVED_WEBHOOK_HEADERS.includes(h))) issue(`Webhook ${webhook.name} cannot use header ${header}`, at);
     if (webhook.deliveryIdHeader && PLUGIN_WEBHOOK_CREDENTIAL_HEADERS.includes(webhook.deliveryIdHeader)) issue(`Webhook ${webhook.name} cannot use the credential header ${webhook.deliveryIdHeader} as its delivery id`, [...at, 'deliveryIdHeader']);

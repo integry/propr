@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DISCORD_THREAD_FLOOR, discordDeliveryId, discordThreadKey, type StoredDiscordCommand } from '@propr/shared';
+import { DISCORD_THREAD_FLOOR, parsePluginManifest, discordDeliveryId, discordThreadKey, type StoredDiscordCommand } from '@propr/shared';
 import { getOfficialPlugin } from '../src/index.js';
 import { createTestPluginContext } from '../testing/index.js';
 import { makeRoomForThread } from '../discord/threads.js';
@@ -67,4 +67,12 @@ test('retiring old links leaves a floor preventing those threads from becoming s
   const next = String(first + 201n); assert.ok(await makeRoomForThread(k.ctx, discordThreadKey(app, guild, parent, next), next));
   assert.equal(k.state.get(DISCORD_THREAD_FLOOR), channel); assert.ok(!k.state.has(route));
   assert.equal(await makeRoomForThread(k.ctx, route, channel), false);
+});
+
+test('Discord interaction credentials and acknowledgement path cannot be exposed to a generic webhook handler', () => {
+  const {manifest}=getOfficialPlugin('discord',{includeDevelopment:false})!;
+  const webhook=manifest.contributes.webhooks[0];
+  for(const other of [{...manifest,id:'generic-plugin'}, {...manifest,contributes:{...manifest.contributes,webhooks:[{...webhook,handler:'genericHandler'}]}}]) {
+    const result=parsePluginManifest(other);assert.equal(result.ok,false);if(!result.ok) assert.match(result.errors.join(' '),/reserved for the official Discord/);
+  }
 });
