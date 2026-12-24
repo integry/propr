@@ -1,3 +1,4 @@
+import { jobDataForStorage } from './agentCapacitySnapshot.js';
 import { logger } from '@propr/core';
 import type { Logger } from 'pino';
 import fs from 'fs-extra';
@@ -435,10 +436,7 @@ interface UpdateTaskTitleOptions {
 export async function updateTaskTitleForPR(options: UpdateTaskTitleOptions): Promise<void> {
     const { taskId, jobData, stateManager, correlatedLogger, linkedIssueNumber } = options;
 
-    // Admission pins are worker-only; never copy a verified account scope into task history.
-    const { agentCapacitySelections, ...historyJobData } = jobData;
-    const historySelections = agentCapacitySelections?.map(({ accountScope: _scope, ...selection }) => selection);
-    const safeJobData = { ...historyJobData, ...(historySelections ? { agentCapacitySelections: historySelections } : {}) };
+    const safeJobData = jobDataForStorage(jobData, 'history');
     // Add linkedIssueNumber to jobData for DB storage
     const jobDataWithIssue = linkedIssueNumber
         ? { ...safeJobData, issueNumber: linkedIssueNumber }

@@ -1,3 +1,4 @@
+import { jobDataForStorage } from '../jobs/agentCapacitySnapshot.js';
 import type { Knex } from 'knex';
 import type { IssueJobData } from '@propr/core';
 import type { ReplacementCause, ReplacementSkipReason } from './policy.js';
@@ -173,7 +174,7 @@ const TRANSIENT_JOB_FIELDS = ['issuePayload', 'repoPayload', 'isRetryFromRateLim
 
 /** The queue payload a replacement re-runs: agent/model selection and per-task overrides. */
 export function replayJobData(data: ReplayJobData): ReplayJobData {
-    const replay: Record<string, unknown> = { ...data };
+    const replay: Record<string, unknown> = { ...jobDataForStorage(data, 'replacement') };
     for (const field of TRANSIENT_JOB_FIELDS) delete replay[field];
     // Repository workflow policy and capacity deferrals are resolved again by every run.
     for (const field of Object.keys(replay)) {
