@@ -232,3 +232,13 @@ test('reauthenticating the same home while the final runner readiness probe is p
   await assert.rejects(session.analyze('hello'), /confirmed quota/);
   assert.deepEqual(f.calls, []);
 });
+
+test('registry default cannot choose a different account if the selected automatic group disappears', async () => {
+  const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+  const registry = AgentRegistry.getInstance();
+  const previous = registry.getDefaultAgentAlias();
+  try {
+    registry.setDefaultAgentAlias('accounts-codex');
+    assert.throws(() => registry.getDefaultAgent(), /Default account group.*unavailable/);
+  } finally { registry.setDefaultAgentAlias(previous); }
+});

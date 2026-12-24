@@ -1,3 +1,4 @@
+import { reservedAccountAlias } from '@propr/shared';
 import { refreshInstalledCatalog } from '../config/modelCatalogStore.js';
 import logger from '../utils/logger.js';
 import { Agent, AgentConfig } from './types.js';
@@ -253,6 +254,7 @@ export class AgentRegistry {
         if (this.defaultAgentAlias) {
             const configuredAgent = this.agentsByAlias.get(this.defaultAgentAlias);
             if (configuredAgent) return configuredAgent;
+            if (reservedAccountAlias(this.defaultAgentAlias)) throw new Error(`Default account group "${this.defaultAgentAlias}" is unavailable. Select another default to run work.`);
         }
 
         // Then try to get agent with 'default' alias

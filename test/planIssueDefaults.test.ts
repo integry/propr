@@ -28,6 +28,11 @@ describe('getPlanIssueDefaultSelection', () => {
         );
     });
 
+    test('retains the configured automatic group when no structurally eligible models remain', () => {
+        assert.deepStrictEqual(getPlanIssueDefaultSelection(agents, 'accounts-codex', 'claude-prod'),
+            { agent_alias: 'accounts-codex', model_name: null });
+    });
+
     test('falls back to the registry default agent and its first valid model when configured default is unavailable', () => {
         assert.deepStrictEqual(
             getPlanIssueDefaultSelection([

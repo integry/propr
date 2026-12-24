@@ -1,3 +1,4 @@
+import { reservedAccountAlias } from '@propr/shared';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { Agent } from '../agents/types.js';
 import { loadSettings } from './configManager.js';
@@ -37,6 +38,7 @@ export async function resolvePlanIssueDefaultSelection(
 
         if (configuredAlias) {
             const configuredAgent = registry.getAgentByAlias(configuredAlias);
+            if (!configuredAgent?.config.enabled && reservedAccountAlias(configuredAlias)) return { agent_alias: configuredAlias, model_name: explicitModel };
             if (configuredAgent?.config.enabled) {
                 resolvedAgent = configuredAgent;
             }

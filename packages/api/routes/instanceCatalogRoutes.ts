@@ -1,3 +1,4 @@
+import { reservedAccountAlias } from '@propr/shared';
 import type { Request, Response } from 'express';
 import {
   getRepositoriesIndexingStatus,
@@ -129,7 +130,7 @@ export function createInstanceCatalogRoutes({ services: overrides }: InstanceCat
       const response: InstanceCatalogResponse = {
         agents: catalogAgents,
         repositories: repositories.filter(repository => repository.enabled).map(catalogRepository),
-        ...(defaultAgentAlias && catalogAgents.some(agent => agent.alias === defaultAgentAlias)
+        ...(defaultAgentAlias && (reservedAccountAlias(defaultAgentAlias) || catalogAgents.some(agent => agent.alias === defaultAgentAlias))
           ? { defaultAgentAlias }
           : {}),
         // Lets the planner name the model behind its "Default" choice without an admin settings read.
