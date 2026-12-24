@@ -7,6 +7,9 @@ import knex from 'knex';
 import { persistedUsageAgents, up } from './helpers/accountUsageSnapshots.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
+const originalCredentialRoot = process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY;
+const fixtureCredentialRoot = 'synthetic-bundled-usage-proof-instance-root';
+process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY = fixtureCredentialRoot;
 const root = await mkdtemp(path.join(tmpdir(), 'propr-usage-switch-'));
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);
@@ -56,11 +59,11 @@ async function eventually(check: () => boolean | Promise<boolean>) {
 test('a same-directory Claude login hides its previous quota, ignores an old probe, and keeps independent Codex data', async () => {
   const previous = await readAccountUsageForAlias('claude');
   assert.equal(previous?.sample?.windows[0].used_percent, 65);
-  const { createHash } = await import('node:crypto');
+  const { createProviderAccountFingerprint } = await import('../packages/core/src/services/providerAccountFingerprint.js');
   const { usageCredentialIdentity } = await import('../packages/core/src/services/accountUsageCredentialIdentity.js');
   const identity = await usageCredentialIdentity(agents[0], agents[0].configPath);
   assert.ok(previous);
-  assert.equal(verifiedBundledUsageIdentity(previous), createHash('sha256').update(identity.scope).digest('hex'), 'native routing proof describes the same fixture login as the bundled probe');
+  assert.equal(verifiedBundledUsageIdentity(previous), createProviderAccountFingerprint({ PROPR_CREDENTIAL_ENCRYPTION_KEY: fixtureCredentialRoot })!('tank-proof', identity.scope), 'native routing proof describes the same fixture login as the bundled probe');
   assert.equal((await readAccountUsageForAlias('codex'))?.sample?.windows[0].used_percent, 42);
 
   // An ordinary access-token rotation does not change the already pinned account.
@@ -343,4 +346,8 @@ test('a Docker identity mismatch clears the old sample and its history without a
   }
 });
 
-after(async () => { await db.destroy(); await rm(root, { force: true, recursive: true }); });
+after(async () => {
+  if (originalCredentialRoot === undefined) delete process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY;
+  else process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY = originalCredentialRoot;
+  await db.destroy(); await rm(root, { force: true, recursive: true });
+});

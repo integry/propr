@@ -63,7 +63,7 @@ export async function inspectProviderAccountUsage(member: Pick<SyntheticModelMem
     agent: Agent, options: { provider: SyntheticUsageSnapshotProvider; readContext: ContextReader; wait: SyntheticUsageWait }): Promise<NativeUsageAdmission> {
   const { provider, readContext, wait } = options;
   const initial = await readContext(agent.config, member.model);
-  if (!initial) return { refusal: 'physical credential context unavailable' };
+  if (!initial) return { refusal: 'physical credential context unavailable (check shared private credential root and login)' };
   let headroom: number | undefined;
   if (initial.mayUseTankQuota && QUOTA_AWARE_ACCOUNT_PROVIDERS.includes(agent.config.type as AccountGroupProvider)) {
     const snapshot = await optionalQuotaSnapshot(provider, member.directAgentAlias, wait);

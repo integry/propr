@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { createHash } from 'node:crypto';
+import type { ProviderAccountFingerprint } from '../../services/providerAccountFingerprint.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -202,10 +202,9 @@ export function mergeOpenCodeLogin(incoming: Buffer, current?: Buffer): Buffer {
     return snapshot([...retained, ...rows]);
 }
 
-/** The uniquely selected active provider login. `secret` is raw credential material: callers must derive
- * a slow digest from it and never store, log or return it.
+/** Only a digest of a uniquely selected active provider login, never rows, labels or secrets.
  * Null means a recognized store has no such provider; undefined means invalid or ambiguous. */
-export function managedOpenCodeProviderCredential(input: Buffer, provider: string): { secret: string; configuration?: string } | null | undefined {
+export function managedOpenCodeProviderCredentialContext(input: Buffer, provider: string, fingerprint: ProviderAccountFingerprint): { digest: string; configuration?: string } | null | undefined {
     const rows = readRows(input, true);
     if (!rows) return undefined;
     const matches = rows.filter(row => row.integration_id === provider && row.active !== 0);
@@ -213,10 +212,10 @@ export function managedOpenCodeProviderCredential(input: Buffer, provider: strin
     const contexts = matches.map(row => {
         const entry = JSON.parse(row.value) as Record<string, unknown>, secret = openCodeEntrySecret(entry);
         if (!secret) return undefined;
-        const ids = ['account_id', 'accountId', 'workspace_id', 'workspaceId'].map(key => entry[key]).filter(value => typeof value === 'string' && value.trim());
+        const ids = ['account_id', 'accountId', 'workspace_id', 'workspaceId'].flatMap(key => { const value = entry[key]; return typeof value === 'string' && value.trim() ? [value.trim()] : []; });
         return {
-            secret,
-            ...(ids.length ? { configuration: createHash('sha256').update(JSON.stringify(ids)).digest('hex') } : {}),
+            digest: fingerprint('credential', secret),
+            ...(ids.length ? { configuration: fingerprint('configuration', JSON.stringify(ids)) } : {}),
         };
     });
     if (contexts.some(value => !value)) return undefined;

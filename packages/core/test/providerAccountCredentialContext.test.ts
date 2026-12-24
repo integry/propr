@@ -1,6 +1,5 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, scryptSync } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,8 +22,9 @@ function fixture(t: TestContext) {
     const set = (agent: AgentConfig, name: string, value: unknown) => { const target = path.join(agent.configPath, name); mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, typeof value === 'string' ? value : JSON.stringify(value)); };
     return { base, build, set };
 }
-const opts = { env: {}, settings: async () => ({}), tank: async () => ({ scope: 'fixture-probe-proof' }) };
-const context = (agent: AgentConfig, model: string, override: Parameters<typeof providerAccountCredentialContext>[2] = {}) => providerAccountCredentialContext(agent, model, { ...opts, ...override });
+const FIXTURE_ROOT = 'synthetic-instance-private-root-for-account-fixtures';
+const opts = { env: { PROPR_CREDENTIAL_ENCRYPTION_KEY: FIXTURE_ROOT }, settings: async () => ({}), tank: async () => ({ scope: 'fixture-probe-proof' }) };
+const context = (agent: AgentConfig, model: string, override: Parameters<typeof providerAccountCredentialContext>[2] = {}) => providerAccountCredentialContext(agent, model, { ...opts, ...override, env: { ...opts.env, ...override.env } });
 
 test('Vibe deduplicates identical keys across homes, honors global API key and VIBE_CONFIG_PATH, and rejects custom provider routing', async t => {
     const f = fixture(t), a = f.build('vibe-a', 'vibe', vibe), b = f.build('vibe-b', 'vibe', vibe);
@@ -75,6 +75,8 @@ test('OpenCode free aliases share one identity; actual data credential wins, and
     const compact = mergeOpenCodeLogin(raw.serialize()); raw.close();
     writeFileSync(path.join(env.HOST_OPENCODE_DATA_DIR, 'opencode.db'), compact);
     const database = await context(a, free, { env }); assert.ok(database); assert.notEqual(database.scope, key.scope);
+    f.set(b, 'xdg-data/opencode/auth.json', { opencode: { type: 'api', key: 'fake-db-key' } });
+    const legacyPeer = await context(b, free); assert.ok(legacyPeer); assert.equal(legacyPeer.accountKey, database.accountKey); assert.equal(legacyPeer.scope, database.scope, 'managed and legacy equivalent selected credentials use the same keyed fingerprint');
     writeFileSync(accountFile, JSON.stringify({ account_id: 'ignored-legacy-account' }));
     assert.equal((await context(a, free, { env }))?.scope, database.scope, 'managed database remains authoritative');
     writeFileSync(path.join(env.HOST_OPENCODE_DATA_DIR, 'opencode.db'), 'invalid fixture database');
@@ -141,18 +143,31 @@ test('workspace or selected account changes invalidate binding even with same lo
     auth('two'); assert.notEqual((await context(oc, free, { env }))?.scope, original.scope);
 });
 
-test('account keys derive from a memory-hard credential digest, identically for every OpenCode credential source', async t => {
-    const f = fixture(t), secret = 'fake-derived-key';
-    const expected = (provider: string) => createHash('sha256').update(JSON.stringify([provider,
-        scryptSync('propr-account-credential-v1\0' + secret, 'propr-usage-probe-token', 32).toString('hex')])).digest('hex');
-    const agent = f.build('vibe', 'vibe', vibe);
-    const mistral = await context(agent, vibe, { env: { MISTRAL_API_KEY: secret } });
-    assert.equal(mistral?.accountKey, expected('mistral'));
+
+test('native identity requires a valid stable shared private root and cannot be reproduced without it', async t => {
+    const f = fixture(t), agent = f.build('vibe-key-root', 'vibe', vibe);
+    f.set(agent, '.env', 'MISTRAL_API_KEY=synthetic-fixture-key');
+    const a = await context(agent, vibe); assert.ok(a);
+    const same = await providerAccountCredentialContext(agent, vibe, { ...opts, env: { SESSION_SECRET: FIXTURE_ROOT } });
+    assert.deepEqual(same, a, 'the same configured key yields the same binding across independent reads');
+    const precedence = await providerAccountCredentialContext(agent, vibe, { ...opts, env: { PROPR_CREDENTIAL_ENCRYPTION_KEY: FIXTURE_ROOT, SYSTEM_TASK_SECRET: 'irrelevant-secondary-fixture-secret-long-enough', SESSION_SECRET: 'irrelevant-third-fixture-secret-long-enough' } });
+    assert.deepEqual(precedence, a);
+    const rotated = await providerAccountCredentialContext(agent, vibe, { ...opts, env: { SYSTEM_TASK_SECRET: 'different-instance-private-key-fixture-1234567' } });
+    assert.ok(rotated); assert.notEqual(rotated.scope, a.scope); assert.notEqual(rotated.accountKey, a.accountKey);
+    for (const env of [{}, { SESSION_SECRET: 'short' }, { PROPR_CREDENTIAL_ENCRYPTION_KEY: 'generate-a-strong-secret-here', SESSION_SECRET: FIXTURE_ROOT }, { SYSTEM_TASK_SECRET: 'your-secret-key-here-change-in-production', SESSION_SECRET: FIXTURE_ROOT }]) {
+        assert.equal(await providerAccountCredentialContext(agent, vibe, { ...opts, env }), undefined);
+    }
+    assert.doesNotMatch(JSON.stringify(a), /synthetic-fixture-key|synthetic-instance-private-root/);
+});
+
+test('equivalent literal and stored OpenCode keys match without returning the secret', async t => {
+    const f = fixture(t), secret = 'fixture-source-independent-key';
     const configured = f.build('config/.config/opencode', 'opencode', free), stored = f.build('stored/.config/opencode', 'opencode', free);
     f.set(configured, 'opencode.json', { provider: { opencode: { options: { apiKey: secret } } } });
     f.set(stored, 'xdg-data/opencode/auth.json', { opencode: { type: 'api', key: secret } });
-    for (const result of [await context(configured, free), await context(stored, free)]) {
-        assert.equal(result?.accountKey, expected('opencode'));
-        assert.doesNotMatch(JSON.stringify(result), /fake-derived-key/);
-    }
+    const literal = await context(configured, free), legacy = await context(stored, free);
+    assert.ok(literal && legacy);
+    assert.equal(literal.accountKey, legacy.accountKey);
+    assert.equal(literal.scope, legacy.scope);
+    assert.doesNotMatch(JSON.stringify([literal, legacy]), /fixture-source-independent-key/);
 });

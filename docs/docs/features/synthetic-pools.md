@@ -32,6 +32,7 @@ Backend validation is authoritative. A rejected save keeps the editor and unsave
 Under **Coding agents → Direct agents → Account switching**, enable automatic selection for the provider.
 Choose the provider’s **accounts (automatic)** option and the exact model in the repository or task selector. Codex, Claude, Antigravity, Grok, OpenCode, Vibe and Pi can be enabled separately. Dot has its own connected-worker routing.
 Upgrade the server and all workers and apply the database migration before enabling a group.
+Native rotation uses the instance’s existing private credential trust root (first configured `PROPR_CREDENTIAL_ENCRYPTION_KEY`, `SYSTEM_TASK_SECRET`, or `SESSION_SECRET`), with at least 32 characters and no example placeholder. Keep it identical across the API and workers. A missing or invalid root makes automatic account selection unavailable; named account pins still work. Drain grouped tasks before rotating the root: saved account bindings cannot silently resume under a different key.
 Enabling a group does not change any existing repository, agent default, or direct account pin.
 It creates no editable synthetic pool. Keep using Synthetic Pools for cross-agent/model fallback.
 

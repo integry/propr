@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createProviderAccountFingerprint } from './providerAccountFingerprint.js';
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
 import { guardUsageResult, changedUsageResults, type UsageReadGuard } from './accountUsageReadGuard.js';
 import { readUsageConfigSnapshot } from './accountUsageConfigSnapshot.js';
@@ -214,7 +214,7 @@ export function verifiedBundledUsageScope(usage: AccountUsage): string | undefin
 
 export function verifiedBundledUsageIdentity(usage: AccountUsage): string | undefined {
   const identity = verifiedBundledReads.get(usage);
-  return identity && createHash('sha256').update(identity).digest('hex');
+  return identity && createProviderAccountFingerprint()?.('tank-proof', identity);
 }
 
 export async function readAccountUsageForAlias(alias: string, options: ReadOptions = {}): Promise<AccountUsage | undefined> {
