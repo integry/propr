@@ -40,7 +40,12 @@ const CALLBACK_TIMEOUT_MS = 10_000;
 // Allow the bounded setup, browser launch, navigation and protocol checks to
 // finish, with cleanup headroom. The old 25s test timer could cancel before
 // Playwright's own default 30s launch/navigation deadline, with no phase error.
-const BROWSER_CASE_TIMEOUT_MS = 70_000;
+// The no-script case includes three navigations and outcomes. Budget each
+// case separately so the later no-script phases can report their own timeout.
+// 70s + 98s + three 1s synthetic checks remains below the unchanged 180s
+// suite-runner file deadline, with 9s for module startup/cleanup.
+const KEYBOARD_CASE_TIMEOUT_MS = 70_000;
+const NO_SCRIPT_CASE_TIMEOUT_MS = 98_000;
 
 async function phase<T>(t: TestContext, name: string, timeout: number, run: () => Promise<T>): Promise<T> {
   const started = Date.now();
@@ -206,7 +211,7 @@ async function assertCallback(page: Page, clientOrigin: string, outcome: 'code' 
   assert.equal(params.get('error'), outcome === 'error' ? 'access_denied' : null);
 }
 
-test('Dot consent shows pending with keyboard approval and follows only the registered callback', { timeout: BROWSER_CASE_TIMEOUT_MS }, async t => {
+test('Dot consent shows pending with keyboard approval and follows only the registered callback', { timeout: KEYBOARD_CASE_TIMEOUT_MS }, async t => {
   const received = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   t.after(() => release.resolve());
@@ -273,7 +278,7 @@ test('Dot consent shows pending with keyboard approval and follows only the regi
   assert.equal(f.repositoryLookups(), 0);
 });
 
-test('Dot consent works without script and explains a consumed authorization without listing repositories', { timeout: BROWSER_CASE_TIMEOUT_MS }, async t => {
+test('Dot consent works without script and explains a consumed authorization without listing repositories', { timeout: NO_SCRIPT_CASE_TIMEOUT_MS }, async t => {
   const f = await phase(t, 'fixture setup', FIXTURE_TIMEOUT_MS, () => fixture(t));
   const browser = await phase(t, 'browser launch', LAUNCH_TIMEOUT_MS + 1_000, () => launch(t));
   const page = await phase(t, 'no-script browser context', CONTEXT_TIMEOUT_MS, () => openFixturePage(browser, f.origins, { javaScriptEnabled: false }));
@@ -289,9 +294,11 @@ test('Dot consent works without script and explains a consumed authorization wit
     });
   }
 
-  const expired = await f.consent();
-  await phase(t, 'consumed consent navigation', NAVIGATION_TIMEOUT_MS, () => openConsent(page, expired));
-  assert.equal(await f.expire(expired), 1);
+  await phase(t, 'consumed consent navigation and expiry', NAVIGATION_TIMEOUT_MS, async () => {
+    const expired = await f.consent();
+    await openConsent(page, expired);
+    assert.equal(await f.expire(expired), 1);
+  });
   await phase(t, 'consumed consent refusal', CALLBACK_TIMEOUT_MS, async () => {
     const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/mcp/consent'));
     await page.getByRole('button', { name: 'Allow Dot worker access' }).click({ noWaitAfter: true });
