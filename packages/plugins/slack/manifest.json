@@ -2,14 +2,16 @@
   "manifestVersion": 1,
   "id": "slack",
   "name": "Slack",
-  "description": "Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Slack, through incoming webhooks or, with your own Slack app, in one thread per pull request. In app mode, mentioning the bot in a channel mapped to a repository creates a GitHub issue with the trigger label, so ProPR starts a task. Messages never contain code, logs or prompt text.",
-  "version": "1.2.0",
+  "description": "Send ProPR updates to Slack through incoming webhooks or a Slack app. In app mode, authorized people can mention the bot in a mapped channel to start work, or reply in a linked thread to check status or add instructions. Status and follow-up access are granted separately per repository. Notifications and status replies do not contain code, logs or prompts.",
+  "version": "1.3.0",
   "category": "messaging",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/slack",
   "icon": "icon.svg",
   "permissions": [
     "events.read",
-    "issues.create"
+    "issues.create",
+    "tasks.read",
+    "tasks.followup"
   ],
   "connections": [
     {
@@ -147,7 +149,7 @@
         "minimum": 1,
         "maximum": 10,
         "label": "Review threshold",
-        "help": "Threshold on the 1–10 review scale. Leave empty to use the review's own goal, or 8 for an ordinary review."
+        "help": "Threshold on the 1\u201310 review scale. Leave empty to use the review's own goal, or 8 for an ordinary review."
       },
       "proprUrl": {
         "type": "string",
@@ -171,7 +173,7 @@
           "type": "string"
         },
         "label": "Repository channels (app mode)",
-        "help": "Map a repository (owner/repo) to a Slack channel ID such as C0123ABCDEF (in Slack: channel details, at the bottom). App mode posts the repository's updates there, and a mention of the bot in that channel creates an issue in that repository. A channel mapped to several repositories starts nothing."
+        "help": "Map a repository (owner/repo) to a Slack channel ID such as C0123ABCDEF (in Slack: channel details, at the bottom). App mode posts the repository's updates there, and a mention of the bot in that channel creates an issue in that repository. A channel mapped to several repositories starts nothing. Threaded replies target linked work, never create new issues."
       },
       "defaultChannel": {
         "type": "string",
@@ -200,6 +202,24 @@
         "maxLength": 50,
         "label": "Trigger label",
         "help": "The label put on issues created from Slack: ProPR's trigger label for the repository (AI unless your instance uses another). It is the only label they get."
+      },
+      "repositoryStatusUsers": {
+        "type": "object",
+        "format": "repository-map",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "label": "Status readers per repository (Slack user IDs)",
+        "help": "Map owner/repo to a comma-separated list of Slack member IDs (U\u2026 or W\u2026) allowed to ask for the status of linked work. Empty means nobody. Channel membership and the start-task allow-list do not grant this access."
+      },
+      "repositoryFollowupUsers": {
+        "type": "object",
+        "format": "repository-map",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "label": "Follow-up writers per repository (Slack user IDs)",
+        "help": "Map owner/repo to a comma-separated list of Slack member IDs (U\u2026 or W\u2026) allowed to add instructions to linked work. Empty means nobody. Channel membership and the start-task allow-list do not grant this access."
       }
     },
     "required": []

@@ -78,25 +78,40 @@ export async function readMention(ctx: PluginContext, message: string): Promise<
  * refused and ignored records are dropped; a record that stands for an issue
  * is never dropped. Replacing an unfinished record always succeeds.
  */
-export async function writeMention(ctx: PluginContext, record: Omit<MentionRecord, 'at'>): Promise<boolean> {
-  const now = Date.now();
-  const current = await load(ctx, record.m);
-  const previous = current.find(entry => entry.m === record.m);
-  const next = { ...record, at: now } as MentionRecord;
+function replaceInShard(current: MentionRecord[], next: MentionRecord): MentionRecord[] | undefined {
+  const previous = current.find(entry => entry.m === next.m);
   if (next.u !== undefined && next.u.length > URL_CHARS) delete next.u;
-  const list = [...current.filter(entry => entry.m !== record.m && !expired(entry, now)), next];
+  const list = [...current.filter(entry => entry.m !== next.m && !expired(entry, next.at)), next];
   while (!fits(list)) {
     const spare = list.findIndex(entry => entry !== next && !holdsIssue(entry.s));
     if (spare < 0) break;
     list.splice(spare, 1);
   }
-  // An unfinished record's room was counted when it was admitted: its update is written however full the list is.
-  if (!fits(list) && !(previous && holdsIssue(previous.s) && holdsIssue(next.s))) return false;
-  await ctx.state.set(mentionKey(record.m), list as unknown as PluginJsonValue);
-  return true;
+  return fits(list) || (previous && holdsIssue(previous.s) && holdsIssue(next.s)) ? list : undefined;
 }
-
+function records(value: PluginJsonValue | undefined): MentionRecord[] {
+  return Array.isArray(value) ? (value as unknown as MentionRecord[]).filter(entry => entry && typeof entry.m === 'string') : [];
+}
+export async function reserveMention(ctx: PluginContext, message: string, repository: string): Promise<'reserved' | 'duplicate' | 'full'> {
+  let result: 'reserved' | 'duplicate' | 'full' = 'full';
+  await ctx.state.update(mentionKey(message), value => {
+    const current = records(value);
+    if (current.some(entry => entry.m === message)) { result = 'duplicate'; return undefined; }
+    const next = replaceInShard(current, { m: message, r: repository, s: 'pending', at: Date.now() });
+    result = next ? 'reserved' : 'full';
+    return next as unknown as PluginJsonValue | undefined;
+  });
+  return result;
+}
+export async function writeMention(ctx: PluginContext, record: Omit<MentionRecord, 'at'>): Promise<boolean> {
+  let stored = false;
+  await ctx.state.update(mentionKey(record.m), value => {
+    const next = replaceInShard(records(value), { ...record, at: Date.now() });
+    stored = !!next;
+    return next as unknown as PluginJsonValue | undefined;
+  });
+  return stored;
+}
 export async function deleteMention(ctx: PluginContext, message: string): Promise<void> {
-  const current = await load(ctx, message);
-  if (current.some(entry => entry.m === message)) await ctx.state.set(mentionKey(message), current.filter(entry => entry.m !== message) as unknown as PluginJsonValue);
+  await ctx.state.update(mentionKey(message), value => records(value).filter(entry => entry.m !== message) as unknown as PluginJsonValue);
 }

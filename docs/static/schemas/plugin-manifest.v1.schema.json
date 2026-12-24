@@ -56,7 +56,7 @@
     },
     "permissions": {
       "default": [],
-      "maxItems": 12,
+      "maxItems": 13,
       "type": "array",
       "items": {
         "type": "string",
@@ -64,6 +64,7 @@
           "events.read",
           "tasks.read",
           "tasks.create",
+          "tasks.followup",
           "issues.read",
           "issues.create",
           "issues.comment",
@@ -904,7 +905,7 @@
               },
               "permissions": {
                 "default": [],
-                "maxItems": 12,
+                "maxItems": 13,
                 "type": "array",
                 "items": {
                   "type": "string",
@@ -912,6 +913,7 @@
                     "events.read",
                     "tasks.read",
                     "tasks.create",
+                    "tasks.followup",
                     "issues.read",
                     "issues.create",
                     "issues.comment",

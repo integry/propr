@@ -30,7 +30,7 @@ The full reference (events, message format, threads, mentions, retries) is
    **Add New Webhook to Workspace**, pick a channel and copy the URL
    (`https://hooks.slack.com/services/T…/B…/…`).
 2. In ProPR, open **Plugins**, choose **Slack** and install it (permissions:
-   `events.read`, `issues.create`; the second is used only by app mode's mentions).
+   `events.read`, `issues.create`, `tasks.read`, `tasks.followup`; contextual actions also require per-repository grants).
 3. Under **Connections**, paste the URL into **Default webhook URL**. It must be
    on `hooks.slack.com` or `hooks.slack-gov.com`, under `/services/`. ProPR stores it sealed and never shows it again; the
    handler never sees it.
@@ -114,6 +114,17 @@ settings:
 
 `chat.getPermalink` (the link back to the Slack message in the issue) needs no
 scope. Token rotation must stay off: the plugin stores one long-lived bot token.
+
+### Follow up in the thread
+
+Use a new top-level mention to start work in a mapped channel. In its ProPR thread, no task ID is needed:
+
+- `@ProPR status` replies with the linked work’s state, not prompts or logs.
+- `@ProPR Also cover the mobile flow` adds instructions to existing work. It does **not** create a second GitHub issue.
+
+Under **Status readers per repository** and **Follow-up writers per repository**, map each repository to the Slack member IDs allowed that action, separated by commas. These grants are independent: a reader cannot request a follow-up unless also listed as a writer. Neither channel membership nor **Who may start tasks** grants either permission. Leave both blank to disable contextual actions. Review the plugin’s requested ProPR permissions when upgrading; no extra Slack OAuth scope is needed beyond app mentions and posting. Incoming-webhook delivery alone cannot receive commands.
+
+If the thread has no linked item, is stale after a channel remap, or maps to several pull requests, ProPR refuses instead of guessing. Use the intended work’s own thread or open ProPR. ProPR ignores ordinary conversation, bot messages and edits. Slash commands, service administration and CLI passthrough are not supported.
 
 ## How mentions become tasks
 
