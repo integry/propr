@@ -42,8 +42,8 @@ const CALLBACK_TIMEOUT_MS = 10_000;
 // Playwright's own default 30s launch/navigation deadline, with no phase error.
 // The no-script case includes three navigations and outcomes. Budget each
 // case separately so the later no-script phases can report their own timeout.
-// 70s + 98s + three 1s synthetic checks remains below the unchanged 180s
-// suite-runner file deadline, with 9s for module startup/cleanup.
+// 70s + 98s + four 1s synthetic checks remains below the unchanged 180s
+// suite-runner file deadline, with 8s for module startup/cleanup.
 const KEYBOARD_CASE_TIMEOUT_MS = 70_000;
 const NO_SCRIPT_CASE_TIMEOUT_MS = 98_000;
 
@@ -183,9 +183,19 @@ async function fixture(t: TestContext, beforePost?: () => Promise<void>) {
     expire: async (url: string) => db('mcp_records').where({ kind: 'pending', id: digest(new URL(url).searchParams.get('request')!) }).delete() };
 }
 
+function consentBrowserExecutable(environment: NodeJS.ProcessEnv, systemChromiumExists: () => boolean): string | undefined {
+  // The CI install/preflight prepares the exact Playwright browser revision.
+  // Leave executablePath unset so Playwright launches its managed headless
+  // shell, and fails clearly if that installation is missing. Do not silently
+  // substitute an unrelated system or host-configured Chromium on CI.
+  if (environment.CI === 'true' || environment.GITHUB_ACTIONS === 'true') return undefined;
+  return environment.CHROMIUM_PATH || (systemChromiumExists() ? '/usr/bin/chromium' : undefined);
+}
+
 async function launch(t: TestContext) {
-  const executablePath = process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : chromium.executablePath());
-  assert.ok(existsSync(executablePath), 'Install Chromium with npx playwright install --with-deps chromium or set CHROMIUM_PATH');
+  const executablePath = consentBrowserExecutable(process.env, () => existsSync('/usr/bin/chromium'));
+  if (executablePath) assert.ok(existsSync(executablePath), 'Chromium executable not found: check CHROMIUM_PATH');
+  t.diagnostic(`Dot consent: ${executablePath ? 'local Chromium executable' : 'managed Playwright Chromium'}`);
   const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'], timeout: LAUNCH_TIMEOUT_MS });
   t.after(() => browser.close());
   return browser;
@@ -310,6 +320,15 @@ test('Dot consent works without script and explains a consumed authorization wit
     assert.doesNotMatch(await page.locator('main').innerText(), /select.*repositories?/i);
   });
   assert.equal(f.repositoryLookups(), 0);
+});
+
+test('Dot consent uses the pinned managed browser in CI and preserves explicit local overrides', { timeout: 1_000 }, () => {
+  const noSystemProbe = () => assert.fail('CI and explicit overrides must not probe the system Chromium');
+  assert.equal(consentBrowserExecutable({ CI: 'true' }, noSystemProbe), undefined);
+  assert.equal(consentBrowserExecutable({ GITHUB_ACTIONS: 'true', CHROMIUM_PATH: '/wrong/host/chromium' }, noSystemProbe), undefined);
+  assert.equal(consentBrowserExecutable({ CI: 'false', CHROMIUM_PATH: '/local/chromium' }, noSystemProbe), '/local/chromium');
+  assert.equal(consentBrowserExecutable({}, () => true), '/usr/bin/chromium');
+  assert.equal(consentBrowserExecutable({}, () => false), undefined);
 });
 
 test('held consent observations release the POST even when keyboard completion waits for navigation', { timeout: 1_000 }, async () => {
