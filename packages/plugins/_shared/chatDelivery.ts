@@ -72,6 +72,12 @@ const transientStatus = (status: number) => status === 408 || status === 425 || 
 
 export interface ChatDeliveryResult { [key: string]: PluginJsonValue; event: string; kind: string | null; destination: string | null; skipped: string | null }
 
+/** No transport was attempted. Keep the Activity explanation and the machine-readable result in sync across delivery modes. */
+export function filteredChatNotification(ctx: PluginContext, event: string, kind: string | null, skipped: 'not_selected' | 'muted'): ChatDeliveryResult {
+  ctx.log.info(skipped === 'muted' ? 'No message sent on this attempt: this repository is muted.' : 'No message sent on this attempt: this notification was not selected.');
+  return { event, kind, destination: null, skipped };
+}
+
 /**
  * Post one subscribed event to its destination, or nothing when the `events`
  * setting does not select it or its repository is muted. A rate limit or a
@@ -84,9 +90,9 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
   const { event } = input;
   const name = eventName(event);
   const notification = buildNotification(event, ctx.settings);
-  if (!notification) return { event: name, kind: null, destination: null, skipped: 'not_selected' };
+  if (!notification) return filteredChatNotification(ctx, name, null, 'not_selected');
   const resolution = resolveDestination(service, ctx.settings, event.repository);
-  if ('muted' in resolution) return { event: name, kind: notification.kind, destination: null, skipped: 'muted' };
+  if ('muted' in resolution) return filteredChatNotification(ctx, name, notification.kind, 'muted');
   if ('unavailable' in resolution) {
     ctx.log.info('Skipped: the named webhook for this repository is unavailable. Select another destination or mute this repository');
     return { event: name, kind: notification.kind, destination: null, skipped: 'destination_unavailable' };

@@ -68,5 +68,6 @@ export function isSkippedDeliveryAttempt(target: PluginInstallationTarget, row: 
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   if (target.pluginId === 'webhooks' && row.handler === 'deliver') return Array.isArray(result.delivered) && result.delivered.length === 0;
   if (!isChatNotification(target, row)) return false;
-  return result.skipped === 'destination_unavailable' || result.skipped === 'destination_changed' || result.skipped === 'destination_added_later';
+  return result.skipped === 'not_selected' || result.skipped === 'muted'
+    || result.skipped === 'destination_unavailable' || result.skipped === 'destination_changed' || result.skipped === 'destination_added_later';
 }
