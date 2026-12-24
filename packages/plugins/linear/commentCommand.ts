@@ -1,6 +1,6 @@
 import type { PluginContext } from '@propr/shared';
 import { commandBody, commandTimeOk, executeTrackerCommand, ignoredCommand, recordOf, type CommandResult } from '../_shared/trackerCommand.js';
-import { LinearApiError, commentOnTicket, deliveryFailure, getTicket } from './api.js';
+import { LinearApiError, commentOnTicket, deliveryFailure, getCommandTicket } from './api.js';
 import { ticketRepository } from './settings.js';
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -25,8 +25,8 @@ export async function linearCommentCommand(body: unknown, received: number, ctx:
     return await executeTrackerCommand(ctx, {
       id: issue, author, text, source: `linear:${org}:${issue}:${comment}`,
       currentRepository: async () => {
-        const ticket = await getTicket(ctx, issue);
-        return ticket.id !== issue ? null : ticketRepository(ctx.settings, {
+        const ticket = await getCommandTicket(ctx, issue);
+        return ticket?.id !== issue ? null : ticketRepository(ctx.settings, {
           teamId: ticket.team?.id ?? null, teamKey: ticket.team?.key ?? null, projectId: ticket.project?.id ?? null,
         }).repository;
       },

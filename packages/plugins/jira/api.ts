@@ -111,7 +111,7 @@ export interface JiraTicket {
   id: string; key: string;
   fields: {
     summary?: unknown; description?: unknown; labels?: unknown;
-    project?: { id?: unknown; key?: unknown } | null;
+    project?: { id?: unknown; key?: unknown; projectTypeKey?: unknown } | null;
     status?: { name?: unknown } | null;
   };
 }
@@ -121,6 +121,26 @@ export async function getTicket(ctx: PluginContext, id: string): Promise<JiraTic
   const issue = await jiraRequest<JiraTicket>(ctx, 'GET', `issue/${checkedId(id)}?fields=summary,description,labels,project,status`);
   if (!issue || typeof issue !== 'object' || !issue.fields || typeof issue.fields !== 'object') throw new JiraApiError('NOT_FOUND', true);
   return issue;
+}
+
+// Contextual commands need only the project, never the description or comments.
+// A Service Management internal note can lack a visibility flag. Confirm Software
+// from Jira itself, rather than treating an omitted field as a public project.
+export async function getCommandTicket(ctx: PluginContext, id: string): Promise<JiraTicket | null> {
+  const issue = await jiraRequest<JiraTicket>(ctx, 'GET', `issue/${checkedId(id)}?fields=project`);
+  if (issue?.id !== id) return null;
+  const project = issue.fields?.project;
+  if (!project || typeof project.id !== 'string' || !ISSUE_ID.test(project.id)) return null;
+  if (project.projectTypeKey !== undefined) return project.projectTypeKey === 'software' ? issue : null;
+  try {
+    // The existing scoped-token gateway already supports this Browse-projects operation.
+    const result = await jiraRequest<{ values?: { id?: unknown; key?: unknown; projectTypeKey?: unknown }[] }>(ctx, 'GET', `project/search?id=${project.id}&maxResults=1`);
+    const current = result?.values?.length === 1 ? result.values[0] : null;
+    return current?.id === project.id && current.key === project.key && current.projectTypeKey === 'software' ? issue : null;
+  } catch (error) {
+    if (error instanceof JiraApiError && ['FORBIDDEN', 'NOT_FOUND'].includes(error.code)) return null;
+    throw error;
+  }
 }
 
 /** Comment on the ticket (permission: Add comments). `body` is an ADF document of ProPR's own text. */

@@ -2,7 +2,7 @@ import type { PluginContext } from '@propr/shared';
 import { commandBody, commandTimeOk, executeTrackerCommand, ignoredCommand, recordOf, type CommandResult } from '../_shared/trackerCommand.js';
 import { uniqueTicketWithKey } from '../_shared/trackerRecords.js';
 import { adfComment } from './adf.js';
-import { JiraApiError, commentOnTicket, deliveryFailure, getTicket, jiraSite, siteTicketId, ticketOnSite } from './api.js';
+import { JiraApiError, commentOnTicket, deliveryFailure, getCommandTicket, jiraSite, siteTicketId, ticketOnSite } from './api.js';
 import { ticketRepository } from './settings.js';
 
 const NUMBER = /^\d{1,18}$/;
@@ -69,8 +69,8 @@ export async function jiraCommentCommand(body: unknown, received: number, ctx: P
     return await executeTrackerCommand(ctx, {
       id: key, source: `jira:${key}:${commentId}`, author: authorId, text,
       currentRepository: async () => {
-        const ticket = await getTicket(ctx, issueId);
-        return ticket.id !== issueId || (!numeric && ticket.key !== ref) ? null : ticketRepository(ctx.settings, { id: str(ticket.fields.project?.id), key: str(ticket.fields.project?.key) }).repository;
+        const ticket = await getCommandTicket(ctx, issueId);
+        return !ticket || (!numeric && ticket.key !== ref) ? null : ticketRepository(ctx.settings, { id: str(ticket.fields.project?.id), key: str(ticket.fields.project?.key) }).repository;
       },
       rateLimited: error => error instanceof JiraApiError && error.code === 'RATE_LIMITED',
       reply: message => commentOnTicket(ctx, issueId, adfComment(message, null)),

@@ -234,6 +234,8 @@ Jira Browse and Add comments permissions suffice. In the **same signed
 webhook**, subscribe to **Comment created** for the test project. Retain the
 existing issue events if you use label handoff.
 
+Only Jira Software projects support these comment commands. Service Management internal notes and unverified project types are excluded. This does not change existing label-based intake.
+
 On a Jira Software ticket previously handed off by this installation:
 
 - Type the literal prefix in a **new plain-text comment**: `@ProPR status` or

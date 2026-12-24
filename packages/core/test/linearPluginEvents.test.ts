@@ -37,7 +37,7 @@ function linearTransport() {
     requests.push(request);
     const { query } = JSON.parse(request.body?.toString() ?? '{}') as { query: string };
     if (query.includes('commentCreate')) return { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ data: { commentCreate: { success: true } } })) };
-    const json = query.includes('query ProprTicket(') ? GQL.tickets.mapped : query.includes('ProprTeams') ? GQL.teams : { errors: [{ extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }] };
+    const json = (query.includes('query ProprTicket(') || query.includes('query ProprTicketRouting(')) ? GQL.tickets.mapped : query.includes('ProprTeams') ? GQL.teams : { errors: [{ extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }] };
     return { status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(json)) };
   };
   return { transport, requests };

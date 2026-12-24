@@ -45,6 +45,7 @@ function jiraTransport() {
     const json = route.startsWith(`/rest/api/3/issue/${HOOKS.ids.tickets.mapped}?`) ? REST.tickets.mapped
       : route.startsWith('/rest/api/3/project/search?startAt=0&') ? REST.projects[0]
         : route.startsWith('/rest/api/3/project/search?startAt=2&') ? REST.projects[1] : null;
+    if (route === '/rest/api/3/project/search?id=10000&maxResults=1') return { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ values: [{ id: '10000', key: 'ENG', projectTypeKey: 'software' }] })) };
     if (request.method === 'POST' && route === `/rest/api/3/issue/${HOOKS.ids.tickets.mapped}/comment`) return { status: 201, headers: {}, body: Buffer.from('{"id":"9001"}') };
     return json ? { status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(json)) } : { status: 404, headers: {}, body: Buffer.from('{}') };
   };

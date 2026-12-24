@@ -94,6 +94,13 @@ export async function getTicket(ctx: PluginContext, id: string): Promise<LinearT
   return { ...data.issue, labels: Array.isArray(data.issue.labels?.nodes) ? data.issue.labels!.nodes : [] };
 }
 
+/** Contextual commands read only the fields needed to revalidate their handoff. */
+export async function getCommandTicket(ctx: PluginContext, id: string) {
+  type Routing = { id: string; team?: { id: string; key: string }; project?: { id: string } };
+  const query = 'query ProprTicketRouting($id: String!) { issue(id: $id) { id team { id key } project { id } } }';
+  return (await linearGraphql<{ issue: Routing | null }>(ctx, query, { id })).issue;
+}
+
 const COMMENT = `mutation ProprComment($issueId: String!, $body: String!) { commentCreate(input: { issueId: $issueId, body: $body }) { success } }`;
 /** Comment on the ticket (permission: create comments). `body` is ProPR's own text. */
 export async function commentOnTicket(ctx: PluginContext, issueId: string, body: string): Promise<void> {
