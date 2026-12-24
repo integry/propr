@@ -402,3 +402,25 @@ test('execution detail rows persisted as raw agy stream envelopes render as text
     { type: 'thought', content: 'Step 2 is complete.', timestamp: '2026-12-11T10:00:02Z' },
   ]);
 });
+
+test('only typed lifecycle envelopes are consumed: authored JSON, tool results and unknown fields survive', async () => {
+  const { parseExecutionDetailsRows } = await import('../routes/liveDetailsExecutionParser.js');
+  const timestamp = '2026-12-01T10:00:00Z';
+  const empty = '{"content":[]}';
+  const base = { event_timestamp: timestamp, is_error: false, tool_name: null, tool_input: null, metadata: null };
+  const rows = [
+    { ...base, event_type: 'system', content: empty },
+    { ...base, event_type: 'assistant', content: JSON.stringify({ content: [{ type: 'text', text: empty }] }) },
+    { ...base, event_type: 'user', content: JSON.stringify({ content: [{ type: 'tool_result', tool_use_id: 'tool', content: empty }] }) },
+    { ...base, event_type: 'result', content: '{"content":[],"recordCount":0}' },
+    { ...base, event_type: 'result', content: '{"content":[{"type":"text","text":"distinct terminal answer"}]}' },
+    { ...base, event_type: 'result', content: empty },
+    { ...base, event_type: 'result', content: empty, is_error: true },
+  ];
+  const events = parseExecutionDetailsRows(rows).events;
+  assert.deepEqual(events.map(event => [event.type, event.content ?? event.result]), [
+    ['thought', empty], ['tool_result', empty], ['thought', rows[3].content],
+    ['thought', rows[4].content], ['tool_result', 'Execution error'],
+  ]);
+  assert.equal(events.at(-1)?.isError, true);
+});
