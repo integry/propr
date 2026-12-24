@@ -103,7 +103,7 @@ for (const id of IDS) {
     assert.equal(manifest.category, 'messaging');
     // Slack also has an app mode (test/slackApp.test.ts): a bot token for slack.com, a signing secret and issue creation.
     const app = id === 'slack';
-    assert.deepEqual(manifest.permissions, app ? ['events.read', 'issues.create'] : ['events.read']);
+    assert.deepEqual(manifest.permissions, app ? ['events.read', 'issues.create', 'tasks.read', 'tasks.followup'] : ['events.read']);
     assert.deepEqual(manifest.outboundHosts, app ? ['slack.com'] : [], 'the only hosts are those of the webhook URLs (and the Slack Web API)');
     assert.deepEqual(manifest.connections.map(c => [c.name, c.type]), [...DESTINATIONS.map(name => [name, 'token']), ...(app ? [['bot-token', 'token'], ['signing-secret', 'signing_secret']] : [])]);
     for (const connection of manifest.connections.filter(c => (DESTINATIONS as readonly string[]).includes(c.name))) assert.ok(connection.type === 'token' && connection.secretUrl, `${connection.name} is a secret URL connection`);

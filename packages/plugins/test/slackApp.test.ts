@@ -217,6 +217,22 @@ test('concurrent signed-event redeliveries share a backend source ID and send on
   assert.deepEqual([...new Set(k.calls.map(c => c.args[4]))], ['slack:T0ACME:C0APICHAN:1763301650.000200']);
 });
 
+test('a lost Slack response never posts a second acknowledgment; a confirmed rate refusal can retry', async () => {
+  for (const status of [503, 429]) {
+    const k = await kit(grants('U0ALLOWED', ''));
+    await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    const input = threadInput('status');
+    k.respond('https://slack.com/api/chat.postMessage', { status, headers: { 'Retry-After': '4' }, body: '' });
+    await assert.rejects(k.onSlackEvent(input, k.ctx), deliveryError(error => {
+      assert.equal(error.permanent, status !== 429);
+      if (status === 429) assert.equal(error.retryAfterMs, 4000);
+    }));
+    k.respond('https://slack.com/api/chat.postMessage', WEB.postMessage);
+    assert.equal((await k.onSlackEvent(input, k.ctx)).outcome, status === 429 ? 'status' : 'duplicate');
+    assert.equal(k.posted().length, status === 429 ? 2 : 1);
+  }
+});
+
 test('a simultaneous retry of one top-level request reserves only one issue', async () => {
   const k = await kit();
   const events = await Promise.all([0, 1, 2].map(() => k.onSlackEvent(webhookInput('mention'), k.ctx)));

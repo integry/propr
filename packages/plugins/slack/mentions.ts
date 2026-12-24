@@ -2,7 +2,7 @@ import {
   cappedText, PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
   type PluginContext, type PluginJsonValue, type PluginSettingValues, type PluginWebhookInput, type PluginWebhookRequest, type PluginWebhookResponse,
 } from '@propr/shared';
-import { contextualMention } from './contextualMentions.js';
+import { acknowledgeContext, contextualMention } from './contextualMentions.js';
 import { SlackApiError, deliveryFailure, permalink, postMessage, userGroupMembers } from './api.js';
 import { slackEscape } from './format.js';
 import { deleteMention, mentionExpired, readMention, reserveMention, writeMention } from './mentionRecords.js';
@@ -16,7 +16,7 @@ import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
  * minutes) before any of this runs; `slackChallenge` answers the URL
  * verification challenge at once.
  *
- * An `app_mention` from an allowed person, in a channel Repository channels
+ * A top-level `app_mention` from an allowed person, in a channel Repository channels
  * maps to exactly one repository, creates one GitHub issue there: the title
  * is the first line of the request, the body the request quoted, with a link
  * back to the Slack message, and its only label the Trigger label, so ProPR
@@ -24,7 +24,8 @@ import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
  * is untrusted: it is the issue's title and body and nothing else. It never
  * chooses the repository (the channel does), the labels or the model. The
  * reply in the thread links the issue; the issue's pull request is then
- * posted in the same thread.
+ * posted in the same thread. Thread replies instead need per-repository actor grants
+ * and an existing unambiguous link; they can read status or send a prose follow-up.
  */
 
 export const SLACK_APP_SETTINGS = {
@@ -247,19 +248,8 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
   if (event.thread_ts === undefined) plain = plain.replace(/^start\s+/i, '').trim();
   const handled = await contextualMention(ctx, { repository, channel, user, ts, thread: event.thread_ts === undefined ? null : threadTs, team, plain });
   if (handled) {
-    // The operation has its own durable source-id receipt. Concurrent redeliveries may reach it,
-    // but claim the provider acknowledgement once, rather than posting one answer per delivery.
-    const notice = await reserveMention(ctx, message, repository);
-    if (notice === 'duplicate') return result('duplicate', 'acknowledging');
-    if (notice === 'full') throw new PluginDeliveryError('Too many recent mentions to acknowledge this reply now', { retryAfterMs: 600_000 });
-    try {
-      await reply(ctx, channel, threadTs, handled.text, 'the contextual reply');
-    } catch (error) {
-      // Retry the reply, not the work: the same signed source ID will recover its dispatch receipt.
-      await deleteMention(ctx, message);
-      throw error;
-    }
-    await writeMention(ctx, { m: message, s: 'replied' });
+    const ack = await acknowledgeContext(ctx, { message, repository, channel, thread: threadTs }, handled);
+    if (ack === 'duplicate') return result('duplicate', 'acknowledging');
     return result(handled.outcome, null);
   }
   const title = issueTitle(plain);

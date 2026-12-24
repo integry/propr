@@ -28,9 +28,8 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    on **Incoming Webhooks**, choose **Add New Webhook to Workspace** and pick the
    channel. Copy the webhook URL: `https://hooks.slack.com/services/T…/B…/…`.
    See [Sending messages using incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks).
-2. In ProPR, open **Plugins**, choose **Slack** and install it. It asks for two
-   permissions: `events.read`, and `issues.create`, which only app mode's
-   mentions use.
+2. In ProPR, open **Plugins**, choose **Slack** and install it. It asks for `events.read`, `issues.create`, `tasks.read` and `tasks.followup`.
+   Inbound writes additionally require a verified mention and actor grants.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
    accepts only `https://hooks.slack.com/services/…` (or
    `https://hooks.slack-gov.com/services/…` for GovSlack), stores it sealed and
@@ -87,7 +86,8 @@ bot token and signing secret.
 
 To use only mentions and not send outbound updates, clear **Events to post**.
 Save the bot token and signing secret, map a channel to one included repository,
-and add allowed users or a user group. No incoming-webhook URL is needed.
+and grant at least one action: a start-task user/group or a status reader or
+follow-up writer for that repository. No incoming-webhook URL is needed.
 For outbound app delivery, a bot token and a channel route are enough; add the
 signing secret to receive signed mentions. Without a Default channel, deselect
 runner events and scope or mute repositories without a channel mapping.

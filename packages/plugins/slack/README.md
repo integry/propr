@@ -75,8 +75,8 @@ The full reference (events, message format, threads, mentions, retries) is
    Slack verifies the URL only once ProPR is enabled with the signing secret.
 
 For mentions only, clear **Events to post** and set the bot token, signing
-secret, one unambiguous included repository/channel map, and allowed users or a
-user group. No incoming-webhook URL is needed. For app notifications without a
+secret, one unambiguous included repository/channel map, and at least one authorized
+start-task user/group or repository-specific status reader/follow-up writer. No incoming-webhook URL is needed. For app notifications without a
 Default channel, deselect runner events and scope or mute unmapped repositories.
 
 ### Slack app manifest
