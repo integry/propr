@@ -1,5 +1,7 @@
 import type { PluginContext, PluginJsonValue, PluginWebhookInput } from '@propr/shared';
+import { trackerCommandsEnabled } from '../_shared/trackerCommand.js';
 import { githubTriggerLabel, handOffTicket } from '../_shared/trackerIssue.js';
+import { jiraCommentCommand } from './commentCommand.js';
 import { adfToMarkdown } from './adf.js';
 import { deliveryFailure, getTicket, jiraSite, siteTicketId, type JiraTicket } from './api.js';
 import { JIRA_SETTINGS, jiraTriggerLabel, ticketRepository } from './settings.js';
@@ -32,7 +34,7 @@ const ISSUE_ID = /^\d{1,18}$/;
 const KEY = /^[A-Z][A-Z0-9_]{0,254}-\d{1,18}$/;
 const EVENTS = new Set(['jira:issue_created', 'jira:issue_updated']);
 
-export type IntakeOutcome = 'created' | 'duplicate' | 'ignored';
+export type IntakeOutcome = 'created' | 'duplicate' | 'ignored' | 'command';
 export interface IntakeResult { [key: string]: PluginJsonValue; outcome: IntakeOutcome; reason: string | null; ticket: string | null; repository: string | null; issue: number | null }
 const result = (outcome: IntakeOutcome, reason: string | null, extra: Partial<IntakeResult> = {}): IntakeResult => ({ outcome, reason, ticket: null, repository: null, issue: null, ...extra });
 
@@ -76,6 +78,7 @@ export async function handleJiraWebhook(input: PluginWebhookInput, ctx: PluginCo
   let payload: JiraPayload;
   try { payload = JSON.parse(input.body) as JiraPayload; } catch { return result('ignored', 'not_json'); }
   if (!payload || typeof payload !== 'object') return result('ignored', 'not_json');
+  if (payload.webhookEvent === 'comment_created' && trackerCommandsEnabled(ctx.settings)) return jiraCommentCommand(payload, input.receivedAt, ctx);
   if (!EVENTS.has(String(payload.webhookEvent))) return result('ignored', 'not_an_issue_event');
   const id = str(payload.issue?.id);
   if (!id || !ISSUE_ID.test(id)) return result('ignored', 'no_issue_id');

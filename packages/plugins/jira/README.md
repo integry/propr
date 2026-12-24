@@ -207,3 +207,25 @@ Use a Jira Cloud site you can experiment in and a test repository.
 - Rovo MCP server and its API token authentication:
   https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/,
   https://support.atlassian.com/atlassian-rovo-mcp-server/docs/configuring-authentication-via-api-token/
+
+## Optional: follow up on a linked ticket
+
+Leave the two **Who may…** ticket-command settings empty to leave this off.
+For each repository that should accept commands, grant **request work status**
+and/or **submit follow-ups** to specific Atlassian account IDs (comma-separated).
+Use stable account IDs, not account names or email addresses. Approve the new
+ProPR permissions `tasks.read` and `tasks.followup` on upgrade; the existing
+Jira Browse and Add comments permissions suffice. In the **same signed
+webhook**, subscribe to **Comment created** for the test project. Retain the
+existing issue events if you use label handoff.
+
+On a Jira Software ticket previously handed off by this installation:
+
+- Type the literal prefix in a **new plain-text comment**: `@ProPR status` or
+  `@ProPR Also cover the mobile flow`. Do not select a Jira user's mention.
+- The current project must still map uniquely to the recorded repository.
+  ProPR replies on the ticket, without creating another GitHub issue; it never
+  takes the target from a ticket title, a link, or command text.
+- Edits, quotations, app actors and restricted/internal comments do nothing.
+  Missing or ambiguous work cannot start a second task. Replies contain fixed
+  status or acknowledgment text, never task instructions or logs.

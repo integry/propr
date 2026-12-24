@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { PluginPermission } from '@propr/shared';
+export type Options = { grant?: 'none' | 'status' | 'followup' | 'both'; permissions?: PluginPermission[]; mapped?: boolean; linked?: boolean; repositories?: string[]; active?: 'active' | 'ambiguous' };
+export function assertTrackerComments(name: string, setup: (options?: Options) => {
+  fire(payload: unknown, delivery?: number): Promise<unknown>; calls: {operation:string;args:unknown[]}[]; acks:string[]; seen:Set<string>; requests:unknown[];
+}, event: (text?: string) => unknown) {
+  test(`${name}: an authorized ticket comment reads only its linked issue, posts safe status once, and never opens anything`, async () => {
+    const k = setup({ grant: 'status' });
+    const e = event('@ProPR status');
+    await k.fire(e); await k.fire(e, 2);
+    assert.ok(k.calls.every(c => c.operation === 'getLinkedWork'));
+    assert.deepEqual(k.calls[0].args, ['example/service', 'issue', 37]);
+    assert.equal(k.acks.length, 1); assert.match(k.acks[0], /in progress/);
+  });
+  test(`${name}: one stable follow-up on duplicate deliveries, separate from status access`, async () => {
+    const k = setup({ grant: 'followup' });
+    const e = event('@ProPR Also check mobile');
+    await Promise.all([k.fire(e, 1), k.fire(e, 2)]);
+    assert.ok(k.calls.every(c => c.operation === 'followUpLinkedWork'));
+    assert.deepEqual(k.calls[0].args.slice(0, 4), ['example/service', 'issue', 37, 'Also check mobile']);
+    assert.equal(k.seen.size, 1); assert.equal(k.acks.length, 1);
+    assert.doesNotMatch(k.acks[0], /mobile/);
+  });
+  test(`${name}: independent per-action grants and no dangerous alternate commands`, async () => {
+    for (const [grant, input] of [['status', '@ProPR Add a regression test'], ['followup', '@ProPR status'], ['both', '@ProPR /deploy main']] as const) {
+      const k = setup({ grant });
+      await k.fire(event(input));
+      assert.equal(k.calls.length, 0); assert.equal(k.acks.length, 1); assert.doesNotMatch(k.acks[0], /regression|main/);
+    }
+  });
+  test(`${name}: default-off, unlinked, revoked repository, changed mapping, normal discussion and quote stay inert`, async () => {
+    for (const o of [{ grant: 'none' }, { linked: false }, { repositories: [] }, { mapped: false }] as const) {
+      const k = setup({ ...o, repositories: 'repositories' in o ? [...o.repositories] : undefined });
+      await k.fire(event('@ProPR Add a test')); assert.equal(k.calls.length, 0); assert.equal(k.acks.length, 0);
+    }
+    const k = setup();
+    for (const text of ['Ordinary discussion', '> @ProPR status', 'FYI @ProPR status', '`@ProPR status`']) await k.fire(event(text));
+    assert.equal(k.calls.length, 0); assert.equal(k.requests.length, 0);
+  });
+  test(`${name}: ambiguous backend or unapproved installation permission neither starts nor leaks work`, async () => {
+    const k = setup({ active: 'ambiguous' });
+    await k.fire(event()); assert.match(k.acks[0], /More than one/); assert.equal(k.seen.size, 0);
+    const old = setup({ permissions: ['issues.read', 'issues.create', 'events.read', 'pull_requests.read'] });
+    await old.fire(event('@ProPR Also check mobile')); assert.equal(old.calls.length, 0); assert.equal(old.seen.size, 0);
+  });
+}

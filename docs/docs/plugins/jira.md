@@ -194,3 +194,13 @@ the comment and later events go ahead.
 | `… project is not mapped to a repository` | Add the ticket's project to **Repository projects**. |
 | `Map a repository to a Jira project … and save first` | Save the project mapping, then choose **Reload choices** on the status settings. |
 | A delivery is refused with 401 | The webhook secret in ProPR does not match the one in Jira. |
+
+### Follow up without a task ID
+
+To opt in, set separate **Who may request work status** and **Who may submit
+follow-ups** account IDs for each repository. An empty list grants no access.
+Subscribe the signed webhook to new comments in the mapped project or team,
+then type a new comment on a linked ticket, for example `@ProPR status` or
+`@ProPR Also test the mobile layout`. Use the literal prefix, not a person
+mention. ProPR answers on that ticket; it does not open a new issue. On upgrade,
+approve the requested ProPR task permissions before testing.
