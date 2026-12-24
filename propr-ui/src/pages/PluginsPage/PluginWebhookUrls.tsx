@@ -8,10 +8,11 @@ type Endpoint = PluginWebhooksView['webhooks'][number];
 const SCHEME_LABELS: Record<Endpoint['scheme'], string> = {
   'hmac-sha256': 'HMAC-SHA256 signature',
   'slack-v0': 'Slack signing secret',
+  'discord-ed25519': 'Discord Ed25519 public key',
   'token-header': 'Secret token header',
 };
 const REASONS: Record<string, string> = {
-  missing_signature: 'no signature', bad_signature: 'wrong signature', stale_timestamp: 'stale timestamp', no_secret: 'signing secret not set',
+  missing_signature: 'no signature', bad_signature: 'wrong signature', stale_timestamp: 'stale timestamp', no_secret: 'verification credential not set',
 };
 
 function CopyUrl({ endpoint }: { endpoint: Endpoint }) {
@@ -76,7 +77,7 @@ export function PluginWebhookUrls({ pluginId, installed }: { pluginId: string; i
     <section aria-labelledby="plugin-webhooks" data-testid="plugin-webhooks" className="space-y-3 rounded-md border border-slate-200 p-3">
       <div className="space-y-1">
         <h3 id="plugin-webhooks" className="font-medium text-slate-900">Webhook URLs</h3>
-        <p className="text-xs text-slate-600">Give each service its URL. ProPR checks every request against the signing secret before the plugin sees it. Keep the URLs private.</p>
+        <p className="text-xs text-slate-600">Give each service its URL. ProPR verifies each request’s signature or token before the plugin sees it. Keep the URLs private.</p>
       </div>
       {error && <p role="alert" className="rounded-md bg-red-50 p-2 text-sm text-red-800 [overflow-wrap:anywhere]">{error}</p>}
       {!webhooks && !error && <p className="text-sm text-slate-500">Loading webhook URLs…</p>}

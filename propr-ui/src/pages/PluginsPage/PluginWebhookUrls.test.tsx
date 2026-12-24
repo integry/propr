@@ -87,6 +87,17 @@ describe('Plugin webhook URLs', () => {
     expect(within(region()).getByRole('status')).toHaveTextContent('Webhook URL copied.');
   });
 
+  it('labels Discord interactions with their public-key verification scheme, not a signing secret', async () => {
+    const view = urls(OLD_KEY);
+    view.webhooks.push({ name: 'interactions', description: 'Discord interactions', scheme: 'discord-ed25519', path: '/api/hooks/interactions', url: 'https://propr.example.com/api/hooks/interactions' });
+    vi.mocked(getPluginWebhooks).mockResolvedValue(view);
+    await open();
+    expect(await screen.findByRole('textbox', { name: 'URL of webhook interactions' })).toHaveValue('https://propr.example.com/api/hooks/interactions');
+    const discord = within(region()).getAllByTestId('plugin-webhook').find(item => item.textContent?.includes('Discord interactions'));
+    expect(discord).toHaveTextContent('Discord Ed25519 public key');
+    expect(region()).toHaveTextContent('verifies each request’s signature or token');
+  });
+
   it.each(['denied', 'unavailable'])('selects the URL for manual copy when the clipboard is %s', async mode => {
     if (mode === 'denied') writeText.mockRejectedValueOnce(new Error('Clipboard denied'));
     else Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
