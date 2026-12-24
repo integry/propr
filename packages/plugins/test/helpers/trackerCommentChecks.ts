@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PluginPermission } from '@propr/shared';
-export type Options = { grant?: 'none' | 'status' | 'followup' | 'both'; permissions?: PluginPermission[]; mapped?: boolean; linked?: boolean; repositories?: string[]; active?: 'active' | 'ambiguous' };
+export type Options = { beforeFollowup?: () => Promise<void>; grant?: 'none' | 'status' | 'followup' | 'both'; permissions?: PluginPermission[]; mapped?: boolean; linked?: boolean; repositories?: string[]; active?: 'active' | 'ambiguous' };
 export function assertTrackerComments(name: string, setup: (options?: Options) => {
   fire(payload: unknown, delivery?: number): Promise<unknown>; calls: {operation:string;args:unknown[]}[]; acks:string[]; seen:Set<string>; requests:unknown[];
 }, event: (text?: string) => unknown) {
@@ -18,12 +18,26 @@ export function assertTrackerComments(name: string, setup: (options?: Options) =
     const e = event('@ProPR Also check mobile');
     const concurrent = await Promise.allSettled([k.fire(e, 1), k.fire(e, 2)]);
     assert.ok(concurrent.some(r => r.status === 'fulfilled'));
-    for (const r of concurrent) if (r.status === 'rejected') assert.match(String(r.reason), /Another delivery is posting/);
+    for (const r of concurrent) if (r.status === 'rejected') assert.match(String(r.reason), /Another delivery is processing/);
     await k.fire(e, 3); // A conflicting delivery can now retry safely.
     assert.ok(k.calls.every(c => c.operation === 'followUpLinkedWork'));
     assert.deepEqual(k.calls[0].args.slice(0, 4), ['example/service', 'issue', 37, 'Also check mobile']);
-    assert.equal(k.seen.size, 1); assert.equal(k.acks.length, 1);
+    assert.equal(k.calls.length, 1); assert.equal(k.seen.size, 1); assert.equal(k.acks.length, 1); assert.match(k.acks[0], /queued/i);
     assert.doesNotMatch(k.acks[0], /mobile/);
+  });
+  test(`${name}: another delivery cannot query a provisional backend result while the first follow-up is still dispatching`, async () => {
+    let entered!: () => void, release!: () => void;
+    const pending = new Promise<void>(r => { entered = r; }), wait = new Promise<void>(r => { release = r; });
+    const k = setup({ beforeFollowup: async () => { entered(); await wait; } });
+    const e = event('@ProPR Check the mobile flow');
+    const first = k.fire(e, 1);
+    try {
+      await pending;
+      await assert.rejects(() => k.fire(e, 2), /Another delivery is processing/);
+      assert.equal(k.calls.length, 1); assert.equal(k.acks.length, 0);
+    } finally { release(); await first; }
+    await k.fire(e, 3);
+    assert.equal(k.calls.length, 1); assert.equal(k.acks.length, 1); assert.match(k.acks[0], /queued/i);
   });
   test(`${name}: independent per-action grants and no dangerous alternate commands`, async () => {
     for (const [grant, input] of [['status', '@ProPR Add a regression test'], ['followup', '@ProPR status'], ['both', '@ProPR /deploy main']] as const) {

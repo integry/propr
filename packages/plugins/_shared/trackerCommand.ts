@@ -1,6 +1,6 @@
 import type { PluginContext, PluginSettingValues } from '@propr/shared';
 import { runLinkedWorkCommand } from './linkedWorkCommands.js';
-import { admitReply, postReply } from './trackerReply.js';
+import { dispatchTrackerReply } from './trackerReply.js';
 import { readTicket } from './trackerRecords.js';
 
 const MINUTE = 60_000;
@@ -47,8 +47,10 @@ export async function executeTrackerCommand(ctx: PluginContext, command: Tracker
   if (!grants.allowStatus && !grants.allowFollowup) return ignoredCommand('not_authorized');
   const current = await command.currentRepository();
   if (!current || current.toLowerCase() !== ticket.r.toLowerCase()) return ignoredCommand('mapping_changed');
-  if (!await admitReply(ctx, command.source)) return { outcome: 'command', reason: 'duplicate', ticket: null, repository: null, issue: null };
-  const response = await runLinkedWorkCommand(ctx, { repository: ticket.r, kind: 'issue', number: ticket.n! }, command.text, command.source, grants);
-  await postReply(ctx, { source: command.source, send: () => command.reply(response.text), rateLimited: command.rateLimited });
-  return { outcome: 'command', reason: response.outcome, ticket: null, repository: null, issue: null };
+  const reason = await dispatchTrackerReply(ctx, { source: command.source,
+    // A cached acknowledgment is never sent after the actor's current grant or linked target changed.
+    scope: JSON.stringify([ticket.r, ticket.n, grants.allowStatus, grants.allowFollowup]),
+    run: () => runLinkedWorkCommand(ctx, { repository: ticket.r, kind: 'issue', number: ticket.n! }, command.text, command.source, grants),
+    send: command.reply, rateLimited: command.rateLimited });
+  return { outcome: 'command', reason, ticket: null, repository: null, issue: null };
 }

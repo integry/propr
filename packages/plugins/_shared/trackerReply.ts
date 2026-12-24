@@ -1,55 +1,77 @@
+import { randomUUID } from 'node:crypto';
 import { PluginDeliveryError, type PluginContext, type PluginJsonValue } from '@propr/shared';
+import type { LinkedWorkResult } from './linkedWorkCommands.js';
 
-/** Successful, pending, sending or unconfirmed provider acknowledgement, independent
- * of the task receipt. A pending action can be retried against the idempotent backend.
- * Only an explicit provider rate-limit response is safe to replay after sending. */
-type Phase = 'ready' | 'sending' | 'done' | 'unknown';
-type Receipt = { at: number; phase: Phase };
+type Phase = 'dispatch' | 'posting' | 'retry' | 'done' | 'unknown';
+type Receipt = { at: number; phase: Phase; owner?: string; scope?: string; reply?: LinkedWorkResult };
+type Book = Record<string, Receipt>;
 const TTL = 32 * 60_000;
+const OWNER_MS = 60_000; // exceeds the official webhook handler timeout
 const uncertain = () => new PluginDeliveryError('The provider may have received the acknowledgment. Check the linked ticket; it will not be posted again.', { permanent: true });
-function records(current: unknown, now: number): Record<string, Receipt> {
+const inProgress = () => new PluginDeliveryError('Another delivery is processing this ticket command.', { retryAfterMs: 2000 });
+
+function active(current: unknown, now: number): Book {
   const values = !current || typeof current !== 'object' || Array.isArray(current) ? {} : current;
   return Object.fromEntries(Object.entries(values).flatMap(([key, value]) => {
     const receipt = value as Receipt | null;
     return receipt && Number.isFinite(receipt.at) && receipt.at > now - TTL ? [[key, receipt]] : [];
   }));
 }
-type Action = 'admit' | 'take' | 'done' | 'release' | 'unknown';
-async function advance(ctx: PluginContext, key: string, action: Action): Promise<boolean> {
-  let proceed = false;
-  await ctx.state.update('ticket-command-replies', current => {
-    proceed = false;
-    const now = Date.now();
-    const existing = records(current, now);
-    const previous = existing[key];
-    if (action === 'admit' || action === 'take') {
-      if (previous?.phase === 'done') return undefined;
-      if (previous?.phase === 'unknown') throw uncertain();
-      if (previous?.phase === 'sending') {
-        if (now - previous.at > 60_000) throw uncertain();
-        throw new PluginDeliveryError('Another delivery is posting the ticket acknowledgment.', { retryAfterMs: 2000 });
-      }
-      proceed = true;
-      if (action === 'admit' && previous) return undefined;
-    }
-    const phase: Phase = action === 'admit' || action === 'release' ? 'ready' : action === 'take' ? 'sending' : action;
-    const next = { ...existing, [key]: { at: now, phase } };
-    // Leave room for every admitted receipt to become 'sending' or 'unknown'.
-    const reservedBytes = Buffer.byteLength(JSON.stringify(next)) + Object.values(next).reduce((n, r) => n + (7 - r.phase.length), 0);
-    if (reservedBytes > 15 * 1024) throw new PluginDeliveryError('Ticket command receipts are temporarily full. Retry later.', { retryAfterMs: 60_000 });
-    return next as unknown as PluginJsonValue;
-  });
-  return proceed;
+// Reserve the largest fixed-copy reply + ownership marker at admission. A full
+// journal rejects new commands before dispatch and does not evict live entries.
+function cost(book: Book): number {
+  return Object.entries(book).reduce((sum, [key, r]) => {
+    const max = ['done', 'unknown'].includes(r.phase) ? r : { ...r, owner: '0'.repeat(36), phase: 'dispatch', reply: { outcome: 'duplicate', text: 'X'.repeat(256) } };
+    return sum + Buffer.byteLength(JSON.stringify(key) + ':' + JSON.stringify(max)) + 1;
+  }, 2);
 }
-export const admitReply = (ctx: PluginContext, source: string) => advance(ctx, source, 'admit');
-export async function postReply(ctx: PluginContext, request: {
-  source: string; send(): Promise<void>; rateLimited(error: unknown): boolean;
-}): Promise<void> {
-  if (!await advance(ctx, request.source, 'take')) return;
-  try { await request.send(); }
+interface Request {
+  source: string; scope: string; run(): Promise<LinkedWorkResult>;
+  send(text: string): Promise<void>; rateLimited(error: unknown): boolean;
+}
+async function claim(ctx: PluginContext, request: Request, owner: string): Promise<false | { reply?: LinkedWorkResult }> {
+  let claimed: false | { reply?: LinkedWorkResult } = false;
+  await ctx.state.update('ticket-command-replies', current => {
+    claimed = false;
+    const now = Date.now(), book = active(current, now), old = book[request.source];
+    if (old?.phase === 'done' || (old?.scope && old.scope !== request.scope)) return undefined;
+    if (old?.phase === 'unknown' || (old?.phase === 'posting' && now - old.at >= OWNER_MS)) throw uncertain();
+    if (old?.phase === 'posting' || (old?.phase === 'dispatch' && old.owner && now - old.at < OWNER_MS)) throw inProgress();
+    claimed = { reply: old?.reply };
+    book[request.source] = { phase: 'dispatch', at: now, owner, scope: request.scope, ...(old?.reply && { reply: old.reply }) };
+    if (cost(book) > 15 * 1024) throw new PluginDeliveryError('Ticket command receipts are temporarily full. Retry later.', { retryAfterMs: 60_000 });
+    return book as unknown as PluginJsonValue;
+  });
+  return claimed;
+}
+async function transition(ctx: PluginContext, request: Request, owner: string, phase: Phase, reply?: LinkedWorkResult): Promise<boolean> {
+  let committed = false;
+  await ctx.state.update('ticket-command-replies', current => {
+    committed = false;
+    const now = Date.now(), book = active(current, now), old = book[request.source];
+    if (old?.owner !== owner) return undefined;
+    committed = true;
+    book[request.source] = { at: now, phase, scope: request.scope, ...(phase === 'posting' && { owner }),
+      ...(reply && (phase === 'retry' || phase === 'posting') && { reply }) };
+    return book as unknown as PluginJsonValue;
+  });
+  return committed;
+}
+export async function dispatchTrackerReply(ctx: PluginContext, request: Request): Promise<string> {
+  const owner = randomUUID();
+  const admitted = await claim(ctx, request, owner);
+  if (!admitted) return 'duplicate';
+  let reply: LinkedWorkResult;
+  try { reply = admitted.reply ?? await request.run(); }
+  catch (error) { await transition(ctx, request, owner, 'retry'); throw error; }
+  // An expired dispatch owner cannot publish an acknowledgment after another
+  // handler took over. Only fixed-copy command outcomes are stored; never prose.
+  if (!await transition(ctx, request, owner, 'posting', reply)) return 'duplicate';
+  try { await request.send(reply.text); }
   catch (error) {
-    if (request.rateLimited(error)) { await advance(ctx, request.source, 'release'); throw error; }
-    await advance(ctx, request.source, 'unknown'); throw uncertain();
+    if (request.rateLimited(error)) { await transition(ctx, request, owner, 'retry', reply); throw error; }
+    await transition(ctx, request, owner, 'unknown'); throw uncertain();
   }
-  await advance(ctx, request.source, 'done');
+  await transition(ctx, request, owner, 'done');
+  return reply.outcome;
 }

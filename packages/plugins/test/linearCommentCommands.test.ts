@@ -29,7 +29,8 @@ function setup(options: Options = {}) {
     state: options.linked === false ? {} : { [ticketKey(id)]: [{ t: id, k: 'ENG-7', r: repo, s: 'created', n: 37, at: Date.now() }] },
     propr: {
       getLinkedWork: () => ({ state: options.active ?? 'active' }),
-      followUpLinkedWork: (_r, _k, _n, _body, source) => {
+      followUpLinkedWork: async (_r, _k, _n, _body, source) => {
+        await options.beforeFollowup?.();
         if (seen.has(source)) return { state: 'duplicate' };
         seen.add(source); return { state: 'queued' };
       },
@@ -73,7 +74,7 @@ test('Linear retries an explicitly throttled GraphQL acknowledgment without dupl
   k.respond((_url, init) => JSON.stringify(init.json).includes('commentCreate'), () =>
     ++n === 1 ? { status: 429, headers: { 'retry-after': '3' } } : { json: { data: { commentCreate: { success: true } } } });
   await assert.rejects(() => k.fire(e), /RATELIMITED/);
-  await k.fire(e, 2); await k.fire(e, 3); assert.equal(n, 2);
+  await k.fire(e, 2); await k.fire(e, 3); assert.equal(n, 2); assert.equal(k.calls.length, 1);
 });
 test('Linear reserves space for the acknowledgment before ever touching work', async () => {
   const k = setup(); const data: Record<string, PluginJsonValue> = {};
