@@ -1,5 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -120,6 +121,57 @@ test('the receiver answers the URL verification challenge, refuses unsigned or s
   assert.equal(JSON.stringify(deliveries).includes('Users land on'), false, 'the request text is not in Activity');
 });
 
+
+/** Sign a fresh event with the local synthetic fixture secret; no live Slack calls. */
+function signedMention(text: string, index: number, user = 'U0ALLOWED', inThread = false): SignedRequest {
+  const request = EVENTS.requests[inThread ? 'mentionInThread' : 'mention'];
+  const envelope = JSON.parse(request.body);
+  envelope.event_id = `EvTEST${index}`;
+  envelope.event.user = user;
+  envelope.event.ts = `1763301599.${String(200 + index).padStart(6, '0')}`;
+  envelope.event.text = envelope.event.text.replace(/>.*$/s, '> ' + text);
+  const body = JSON.stringify(envelope);
+  return { timestamp: request.timestamp, body, signature: 'v0=' + createHmac('sha256', EVENTS.signingSecret).update(`v0:${request.timestamp}:${body}`).digest('hex') };
+}
+
+test('signed top-level prose beginning with a CLI-family word creates exactly one issue per message', async t => {
+  const s = await setup(t);
+  const titles = ['Deploy script fails', 'Status badge wrong', 'Cancel button does nothing', 'PR review fails', 'Task status button is wrong', 'Runner configuration disappears', 'Help with the onboarding flow', 'ProPR integration fails'];
+  for (const [index, title] of titles.entries()) {
+    const event = signedMention(title, index);
+    for (let retry = 0; retry < 2; retry++) {
+      assert.equal((await s.send(event.body, headers(event))).status, 202);
+      await s.runner.idle();
+    }
+  }
+  assert.deepEqual(s.f.calls.map(c => [c.operation, (c.args[1] as { title: string }).title]), titles.map(title => ['createIssue', title]));
+  const posts = s.slack.requests.filter(r => r.url.pathname === '/api/chat.postMessage');
+  assert.equal(posts.length, titles.length, 'only one issue link per signed message including its retry');
+  assert.ok(posts.every(p => JSON.parse(p.body!.toString()).text.includes('Created issue')));
+});
+
+test('signed top-level explicit commands and unauthorized prose start no work; linked threads stay fail closed', async t => {
+  const s = await setup(t);
+  await s.f.store.updateSettings('1', 'slack', { mode: 'app', repositoryChannels: { 'owner/allowed': 'C0APICHAN' }, allowedUsers: ['U0ALLOWED'], repositoryStatusUsers: { 'owner/allowed': 'U0ALLOWED' }, repositoryFollowupUsers: { 'owner/allowed': 'U0ALLOWED' } });
+  await pluginStateStore(s.f.database, 'slack').set('thread:owner/allowed!11', { c: 'C0APICHAN', t: '1763301500.000050', at: EVENTS.receivedAt });
+  const commands = ['/deploy production', '/unknown', 'propr-cli task delete 12', 'propr task delete 12', 'help', '?', 'status?', 'what is the status?', 'any updates?'];
+  for (const [index, input] of commands.entries()) {
+    const event = signedMention(input, index);
+    assert.equal((await s.send(event.body, headers(event))).status, 202);
+    await s.runner.idle();
+  }
+  const unauthorized = signedMention('Deploy script fails', 50, 'U0STRANGER');
+  assert.equal((await s.send(unauthorized.body, headers(unauthorized))).status, 202);
+  await s.runner.idle();
+  const thread = signedMention('task delete 12', 51, 'U0ALLOWED', true);
+  assert.equal((await s.send(thread.body, headers(thread))).status, 202);
+  await s.runner.idle();
+  assert.deepEqual(s.f.calls, [], 'no issue or linked-task mutation/read from these messages');
+  const posts = s.slack.requests.filter(r => r.url.pathname === '/api/chat.postMessage');
+  assert.equal(posts.length, commands.length + 2, 'each signed command/prose refusal receives a reply');
+  assert.match(JSON.parse(posts.at(-2)!.body!.toString()).text, /allow-list/);
+  assert.match(JSON.parse(posts.at(-1)!.body!.toString()).text, /Unsupported ProPR command/);
+});
 
 test('a signed Slack thread mention adds instructions only with a grant on its mapped repository', async t => {
   const s = await setup(t);
