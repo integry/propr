@@ -7,7 +7,7 @@ test('postSummarizationSettings trims model-specific aliases before saving', asy
   const configManager = await import('@propr/core');
   const { createIndexingRoutes } = await import('../routes/configRoutesIndexing.js');
   await configManager.runMigrations();
-  await configManager.db('system_configs').whereIn('key', ['agents', 'summarization', 'summarization_runtime_state']).delete();
+  await configManager.db('system_configs').whereIn('key', ['agents', 'summarization', 'summarization_runtime_state', 'provider_account_groups']).delete();
   await configManager.db('system_configs').insert({
     key: 'agents',
     value: JSON.stringify([
@@ -17,7 +17,7 @@ test('postSummarizationSettings trims model-specific aliases before saving', asy
         type: 'codex',
         enabled: true,
         dockerImage: '',
-        configPath: '',
+        configPath: '/fixture/primary',
         supportedModels: ['gpt-5.5'],
         defaultModel: 'gpt-5.5',
       },
@@ -27,7 +27,7 @@ test('postSummarizationSettings trims model-specific aliases before saving', asy
         type: 'codex',
         enabled: true,
         dockerImage: '',
-        configPath: '',
+        configPath: '/fixture/fallback',
         supportedModels: ['gpt-5.4'],
         defaultModel: 'gpt-5.4',
       },
@@ -75,6 +75,18 @@ test('postSummarizationSettings trims model-specific aliases before saving', asy
     assert.equal(res.body?.agent_alias, 'codex:gpt-5.5');
     assert.equal(res.body?.fallback_agent_alias, 'fallback:gpt-5.4');
     assert.deepEqual(published, ['summarization_settings_update']);
+    await configManager.saveProviderAccountGroups(['codex']);
+    const saveSelection = async (agent_alias: string) => {
+      res.statusCode = 200;
+      await routes.postSummarizationSettings({ body: { enabled: true, agent_alias, custom_prompt: '' } } as never, res as never);
+      return res.statusCode;
+    };
+    assert.equal(await saveSelection('accounts-codex:gpt-5.4'), 200);
+    assert.equal((await configManager.loadSummarizationSettings()).agent_alias, 'accounts-codex:gpt-5.4');
+    assert.equal(await saveSelection('accounts-codex:not-supported'), 400);
+    await configManager.saveProviderAccountGroups([]);
+    assert.equal(await saveSelection('accounts-codex:gpt-5.4'), 400);
+
   } finally {
     await configManager.closeConnection();
   }

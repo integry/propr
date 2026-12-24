@@ -260,3 +260,20 @@ test('known active CLI version below model minimum is excluded without requiring
   assert.equal(await accountModelCompatible(agent, f.model, '2.1.354', async () => '2.1.354'), true);
   assert.equal(await accountModelCompatible(agent, f.model, '2.1.354', async () => undefined), true);
 });
+
+test('enabling and disabling a native provider group leaves existing cross-agent synthetic routing intact', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { saveSyntheticAgents } = await import('../src/config/configManagerSyntheticAgents.js');
+  const f = await fixture();
+  const pool = { id: randomUUID(), alias: 'my-cross-agent', enabled: true, defaultModel: 'balanced', models: [{
+    id: 'balanced', enabled: true, strategy: 'round_robin' as const, members: [f.a, f.foreign].map(account =>
+      ({ id: randomUUID(), directAgentAlias: account.alias, model: f.model, enabled: true, priority: 1 })),
+  }] };
+  const expected = await saveSyntheticAgents([pool], f.db);
+  const rotate = () => f.router().begin({ requestedAgentAlias: 'my-cross-agent', requestedModel: 'balanced' }).select();
+  const before = await rotate(); await f.start(); const during = await rotate();
+  assert.notEqual(before.physicalAgent.config.type, during.physicalAgent.config.type);
+  assert.deepEqual(await loadSyntheticAgents(f.db), expected);
+  await saveProviderAccountGroups([], f.db); assert.equal((await rotate()).physicalAgentAlias, before.physicalAgentAlias);
+  assert.deepEqual(await loadSyntheticAgents(f.db), expected);
+});
