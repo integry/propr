@@ -1,6 +1,7 @@
+import { DISCORD_AWAITING_ACK, prepareDiscordAttempt } from './discordCommandIntake.js';
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
-import { PLUGIN_DELIVERY_RETRY_DELAYS_MS, PLUGIN_HANDLER_TIMEOUT_MS, type CommandTarget, type PluginCommandInput, type PluginHandlerRun } from '@propr/shared';
+import { PLUGIN_DELIVERY_RETRY_DELAYS_MS, PLUGIN_HANDLER_TIMEOUT_MS, type CommandTarget, type PluginManifest, type PluginHandlerRun } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { officialPluginCatalog } from './pluginCatalog.js';
 import { runPluginHandler, type RunPluginHandlerOptions } from './pluginHandlerRunner.js';
@@ -103,6 +104,18 @@ const DEFAULT_BATCH = 20;
 const lower = (value: string) => value.toLowerCase();
 type Row = PluginDeliveryRow & { command_input?: string | null };
 
+function discordDeliveryProblem(row: Row, now: number) {
+  if (row.plugin_id !== 'discord' || row.event_type !== 'discord.interaction') return null;
+  if (row.handler === DISCORD_AWAITING_ACK) return 'No timely Discord acknowledgement; no work started';
+  return now - Number(row.created_at) > 24 * 3_600_000 ? 'Expired Discord command: submit a new request' : null;
+}
+
+function currentHandler(manifest: PluginManifest, row: Row, input: StoredCommandInput | null) {
+  if (row.plugin_id === 'discord' && row.event_type === 'discord.interaction') return true; // prepareDiscordAttempt checks the declared signed webhook.
+  const command = manifest.contributes.commands.find(c => c.name === input?.command);
+  return command?.kind === 'handler' && command.handler === row.handler;
+}
+
 /** Attempts the due command deliveries of every installation. Several runners may run: each attempt is claimed by one write. */
 export class PluginCommandRunner {
   readonly owner = `commands-${process.pid}-${randomUUID()}`;
@@ -163,8 +176,8 @@ export class PluginCommandRunner {
   }
 
   private async fail(row: Row, error: string): Promise<void> {
-    await this.options.database('plugin_deliveries').where({ id: row.id, status: row.status, attempt: row.attempt })
-      .update({ status: 'failed', next_attempt_at: null, finished_at: this.now(), error });
+    await this.options.database('plugin_deliveries').where({ id: row.id, status: row.status, attempt: row.attempt, handler: row.handler })
+      .update({ status: 'failed', next_attempt_at: null, finished_at: this.now(), error, ...(row.event_type === 'discord.interaction' ? { command_input: null } : {}) });
   }
 
   /** Whether the installation pauses its deliveries (after repeated failures): the command waits for a Resume. */
@@ -173,28 +186,40 @@ export class PluginCommandRunner {
     return row?.paused_at !== null && row?.paused_at !== undefined;
   }
 
-  private async attempt(row: Row): Promise<boolean> {
+  private async prepare(row: Row) {
     const { database } = this.options;
     const input = parseInput(row.command_input);
-    if (!input || !row.handler) { await this.fail(row, 'Not delivered: the command delivery record is incomplete'); return false; }
+    const discord = row.plugin_id === 'discord' && row.event_type === 'discord.interaction';
+    const problem = discordDeliveryProblem(row, this.now());
+    if (problem) { await this.fail(row, problem); return null; }
+    if ((!discord && !input) || !row.handler) { await this.fail(row, 'Not delivered: the command delivery record is incomplete'); return null; }
     const installed = await database('plugin_installations').where({ plugin_id: row.plugin_id }).first() as PluginInstallationRow | undefined;
-    if (!installed || !installed.enabled) { await this.fail(row, 'Not delivered: the plugin was disabled'); return false; }
+    if (!installed || !installed.enabled) { await this.fail(row, 'Not delivered: the plugin was disabled'); return null; }
     const manifest = (await (this.options.catalog ?? officialPluginCatalog)()).find(m => m.id === row.plugin_id);
-    const command = manifest?.contributes.commands.find(c => c.name === input.command);
-    if (!manifest || command?.kind !== 'handler' || command.handler !== row.handler) { await this.fail(row, 'Not delivered: the plugin no longer has this command'); return false; }
+    if (!manifest || !currentHandler(manifest,row,input)) { await this.fail(row, 'Not delivered: the plugin no longer has this command'); return null; }
     const record = installationRecord(installed);
-    if (record.repositories?.length && !record.repositories.map(lower).includes(lower(input.repository))) {
-      await this.fail(row, "Not delivered: the repository is outside the plugin's repository limit"); return false;
+    if (record.repositories?.length && !record.repositories.map(lower).includes(lower(input?.repository ?? row.repository))) {
+      await this.fail(row, "Not delivered: the repository is outside the plugin's repository limit"); return null;
     }
-    if (await this.paused(row.plugin_id)) return false;
+    if (await this.paused(row.plugin_id)) return null;
     const attempt = Number(row.attempt) + 1;
+    const handlerInput = discord ? prepareDiscordAttempt(row, { pluginId: row.plugin_id, record, manifest }, attempt) :
+      input && { kind: 'command' as const, ...input, deliveryId: row.delivery_id, attempt };
+    if (!handlerInput) { await this.fail(row, 'Not delivered: command access or installation changed'); return null; }
+    return { target: { pluginId: row.plugin_id, manifest, record }, handler: row.handler, handlerInput, attempt, discord };
+  }
+
+  private async attempt(row: Row): Promise<boolean> {
+    const prepared = await this.prepare(row);
+    if (!prepared) return false;
+    const { target, handler, handlerInput, attempt, discord } = prepared;
+    const { database } = this.options;
     const claimed = await database('plugin_deliveries').where({ id: row.id, status: row.status, attempt: row.attempt })
       .update({ status: 'running', attempt, started_at: this.now(), finished_at: null });
     if (claimed !== 1) return false;
-    const handlerInput: PluginCommandInput = { kind: 'command', ...input, deliveryId: row.delivery_id, attempt };
     let run: PluginHandlerRun;
     try {
-      run = await (this.options.run ?? runPluginHandler)({ pluginId: row.plugin_id, manifest, record }, row.handler, handlerInput, { ...this.options, database });
+      run = await (this.options.run ?? runPluginHandler)(target, handler, handlerInput, { ...this.options, database });
     } catch (error) {
       run = { outcome: 'failed', timedOut: false, durationMs: 0, error: error instanceof Error ? error.message : 'The handler failed', logs: [] };
     }
@@ -202,7 +227,8 @@ export class PluginCommandRunner {
     const { status, nextAttemptAt } = attemptOutcome(run, attempt, { delays: this.delays, now });
     // Only while the record is still this attempt's: a restart (enabled again) or an uninstall since then wins.
     await database('plugin_deliveries').where({ id: row.id, status: 'running', attempt }).update({
-      status, finished_at: now, duration_ms: run.durationMs, timed_out: run.timedOut, error: clipError(run.error), logs: storedLogs(run.logs),
+      status, finished_at: now, duration_ms: run.durationMs, timed_out: run.timedOut, error: discord && run.error ? 'Discord command delivery failed' : clipError(run.error), logs: discord ? '[]' : storedLogs(run.logs),
+      ...(discord && status !== 'retrying' ? { command_input: null } : {}),
       next_attempt_at: nextAttemptAt,
     });
     return true;

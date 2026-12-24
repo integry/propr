@@ -86,7 +86,7 @@ export function filteredChatNotification(ctx: PluginContext, event: string, kind
  * webhook URL, or a bad destination map marks the delivery failed with a
  * readable message.
  */
-export async function deliverChatNotification(service: ChatService, input: PluginEventInput, ctx: PluginContext): Promise<ChatDeliveryResult> {
+export async function deliverChatNotification(service: ChatService, input: PluginEventInput, ctx: PluginContext, onSent?: (response: import('@propr/shared').PluginHttpResponse) => Promise<void>): Promise<ChatDeliveryResult> {
   const { event } = input;
   const name = eventName(event);
   const notification = buildNotification(event, ctx.settings);
@@ -104,9 +104,11 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
   }
   const body = JSON.stringify(service.render(notification));
 
+  let completedResponse: import('@propr/shared').PluginHttpResponse | undefined;
   let status: number; let retryAfter: string | undefined; let text = '';
   try {
     const response = await ctx.http(destination.connection)(PLUGIN_CONNECTION_URL, { method: 'POST', body, headers: { 'content-type': 'application/json' } });
+    if (response.ok) completedResponse = response;
     status = response.status; retryAfter = response.headers['retry-after'];
     if (!response.ok) text = (await response.text()).slice(0, 2_000);
   } catch (error) {
@@ -123,6 +125,7 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
     throw new PluginDeliveryError(`${service.name} could not be reached for ${destination.label}: ${sdk ? sdk.message : 'the request failed'}`);
   }
   if (status >= 200 && status < 300) {
+    if (completedResponse && onSent) await onSent(completedResponse);
     ctx.log.info(`Posted ${notification.kind} to ${destination.label}`, { destination: destination.connection, status });
     return { event: name, kind: notification.kind, destination: destination.connection, skipped: null };
   }

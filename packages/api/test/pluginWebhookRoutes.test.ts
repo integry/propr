@@ -199,3 +199,24 @@ test('plugin webhook route: verified requests are queued, oversized bodies and u
     assert.equal(lines.some(line => line.includes(sentinel)), false, `${sentinel} was logged`);
   }
 });
+
+test('only an HTTP acknowledgement flushed to an open connection releases staged work',async t=>{
+  const {createPluginWebhookHandlers}=await import('../routes/pluginWebhookRoutes.js');
+  const app=express();const flushed:string[]=[];
+  let entered!:()=>void,letGo!:()=>void,closed!:()=>void;
+  const arrived=new Promise<void>(r=>{entered=r;});const hold=new Promise<void>(r=>{letGo=r;});const disconnected=new Promise<void>(r=>{closed=r;});
+  app.use((req,res,next)=>{if(req.path.endsWith('/abort'))res.once('close',closed);next();});
+  app.post('/api/plugins/:installationKey/hooks/:webhookName',...createPluginWebhookHandlers(()=>({
+    receive:async req=>{
+      if(req.name==='abort'){entered();await hold;}
+      return {status:200,contentType:'application/json',body:'{}',afterFlush:async()=>{flushed.push(req.name);}};
+    }
+  })));
+  const server=app.listen(0,'127.0.0.1');await new Promise<void>(r=>server.once('listening',r));t.after(()=>new Promise<void>(r=>server.close(()=>r())));
+  const base='http://127.0.0.1:'+(server.address() as AddressInfo).port+'/api/plugins/test/hooks';
+  const options={method:'POST',headers:{'content-type':'application/json'},body:'{}'};
+  assert.equal((await fetch(base+'/ok',options)).status,200);assert.deepEqual(flushed,['ok']);
+  const cancel=new AbortController();const interrupted=fetch(base+'/abort',{...options,signal:cancel.signal}).catch(()=>undefined);
+  await arrived;cancel.abort();await disconnected;letGo();await interrupted;await new Promise<void>(r=>setImmediate(r));
+  assert.deepEqual(flushed,['ok'],'a closed socket does not release work');
+});

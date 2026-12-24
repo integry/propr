@@ -2054,7 +2054,7 @@ export interface PluginDetailResponse {
           name: string;
           description: string;
           /** How ProPR verifies the webhook's requests. */
-          scheme: "hmac-sha256" | "slack-v0" | "token-header";
+          scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
         }>;
         /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
         runnerProviders: Array<{
@@ -2430,7 +2430,7 @@ export interface PluginView {
         name: string;
         description: string;
         /** How ProPR verifies the webhook's requests. */
-        scheme: "hmac-sha256" | "slack-v0" | "token-header";
+        scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
       }>;
       /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
       runnerProviders: Array<{
@@ -2616,7 +2616,7 @@ export interface PluginWebhooksResponse {
   webhooks: Array<{
     name: string;
     description: string;
-    scheme: "hmac-sha256" | "slack-v0" | "token-header";
+    scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
     /** `/api/plugins/<installation key>/hooks/<name>`. The key is unguessable: treat the URL as a secret. */
     path: string;
     /** The full URL; null when the instance has no public base URL. */

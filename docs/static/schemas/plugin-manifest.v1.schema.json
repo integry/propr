@@ -1098,6 +1098,24 @@
                     "properties": {
                       "scheme": {
                         "type": "string",
+                        "const": "discord-ed25519"
+                      },
+                      "connection": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]{0,47}$"
+                      }
+                    },
+                    "required": [
+                      "scheme",
+                      "connection"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "scheme": {
+                        "type": "string",
                         "const": "slack-v0"
                       },
                       "connection": {
