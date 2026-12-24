@@ -363,7 +363,7 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
         {agent.type === 'dot' ? <span className="coding-agent-path text-[11px] text-slate-500">External worker</span> : <code className="coding-agent-path min-w-0 truncate font-mono text-[11px] text-slate-500" title={agent.configPath}>
           {agent.configPath}
         </code>}
-        <div className="coding-agent-status min-w-0">
+        <div className="coding-agent-status flex min-w-0 items-center">
           <AgentHeaderStatus enabled={agent.enabled} type={agent.type} health={health} />
         </div>
       </div>
