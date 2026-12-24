@@ -1,4 +1,4 @@
-import { prepareDiscordAttempt } from './discordCommandIntake.js';
+import { DISCORD_AWAITING_ACK, prepareDiscordAttempt } from './discordCommandIntake.js';
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { PLUGIN_DELIVERY_RETRY_DELAYS_MS, PLUGIN_HANDLER_TIMEOUT_MS, type CommandTarget, type PluginManifest, type PluginHandlerRun } from '@propr/shared';
@@ -104,7 +104,11 @@ const DEFAULT_BATCH = 20;
 const lower = (value: string) => value.toLowerCase();
 type Row = PluginDeliveryRow & { command_input?: string | null };
 
-const staleDiscord = (row: Row, now: number) => row.plugin_id === 'discord' && row.event_type === 'discord.interaction' && now - Number(row.created_at) > 24 * 3_600_000;
+function discordDeliveryProblem(row: Row, now: number) {
+  if (row.plugin_id !== 'discord' || row.event_type !== 'discord.interaction') return null;
+  if (row.handler === DISCORD_AWAITING_ACK) return 'No timely Discord acknowledgement; no work started';
+  return now - Number(row.created_at) > 24 * 3_600_000 ? 'Expired Discord command: submit a new request' : null;
+}
 
 function currentHandler(manifest: PluginManifest, row: Row, input: StoredCommandInput | null) {
   if (row.plugin_id === 'discord' && row.event_type === 'discord.interaction') return true; // prepareDiscordAttempt checks the declared signed webhook.
@@ -172,7 +176,7 @@ export class PluginCommandRunner {
   }
 
   private async fail(row: Row, error: string): Promise<void> {
-    await this.options.database('plugin_deliveries').where({ id: row.id, status: row.status, attempt: row.attempt })
+    await this.options.database('plugin_deliveries').where({ id: row.id, status: row.status, attempt: row.attempt, handler: row.handler })
       .update({ status: 'failed', next_attempt_at: null, finished_at: this.now(), error, ...(row.event_type === 'discord.interaction' ? { command_input: null } : {}) });
   }
 
@@ -186,7 +190,8 @@ export class PluginCommandRunner {
     const { database } = this.options;
     const input = parseInput(row.command_input);
     const discord = row.plugin_id === 'discord' && row.event_type === 'discord.interaction';
-    if (staleDiscord(row,this.now())) { await this.fail(row, 'Expired Discord command: submit a new request'); return null; }
+    const problem = discordDeliveryProblem(row, this.now());
+    if (problem) { await this.fail(row, problem); return null; }
     if ((!discord && !input) || !row.handler) { await this.fail(row, 'Not delivered: the command delivery record is incomplete'); return null; }
     const installed = await database('plugin_installations').where({ plugin_id: row.plugin_id }).first() as PluginInstallationRow | undefined;
     if (!installed || !installed.enabled) { await this.fail(row, 'Not delivered: the plugin was disabled'); return null; }

@@ -38,6 +38,11 @@ export function createPluginWebhookHandlers(receiver: () => PluginWebhookReceive
   const send = (res: express.Response, reply: PluginWebhookReply) => {
     res.status(reply.status).set({ 'Cache-Control': 'no-store', 'Content-Type': reply.contentType, 'X-Content-Type-Options': 'nosniff' });
     if (reply.retryAfterSeconds) res.set('Retry-After', String(reply.retryAfterSeconds));
+    if (reply.afterFlush) {
+      // Neither a closed socket nor an unsent response may release a Discord command.
+      const activate = reply.afterFlush;
+      res.once('finish', () => { void activate().catch(() => undefined); }); // the durable staging record fails closed
+    }
     res.send(reply.body);
   };
   const handle: RequestHandler = async (req, res) => {

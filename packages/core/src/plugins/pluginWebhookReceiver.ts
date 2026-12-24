@@ -49,7 +49,7 @@ export interface PluginWebhookReceiverOptions {
 
 /** `body` is the request body exactly as transmitted: not decompressed, so a signature over the sent bytes verifies. */
 export interface PluginWebhookRequestInput { key: string; name: string; headers: IncomingHttpHeaders; body: Buffer }
-export interface PluginWebhookReply { status: number; contentType: 'application/json' | 'text/plain'; body: string; retryAfterSeconds?: number }
+export interface PluginWebhookReply { status: number; contentType: 'application/json' | 'text/plain'; body: string; retryAfterSeconds?: number; afterFlush?: () => Promise<void> }
 
 const json = (status: number, value: Record<string, unknown>, extra: Partial<PluginWebhookReply> = {}): PluginWebhookReply => ({ status, contentType: 'application/json', body: JSON.stringify(value), ...extra });
 const NOT_FOUND = json(404, { error: 'Not found' });

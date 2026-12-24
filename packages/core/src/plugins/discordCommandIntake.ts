@@ -4,6 +4,20 @@ import { installationRecord, type PluginInstallationRow } from './pluginState.js
 import type { PluginInstallationTarget } from './pluginContext.js';
 import type { PluginWebhookReply } from './pluginWebhookReceiver.js';
 
+export const DISCORD_AWAITING_ACK = 'awaitDiscordAck';
+/** No interaction token survives the request. Until the ACK is flushed, the worker can only expire this staging record, never execute it. */
+function stagedReply(db: Knex, deliveryId: string, deadline: number, now: () => number): PluginWebhookReply {
+  return {
+    ...ephemeral('Received. Look for the result in this thread; no new work is confirmed yet.'),
+    afterFlush: async () => {
+      const confirmed = now();
+      if (confirmed >= deadline) return;
+      await db('plugin_deliveries').where({plugin_id:'discord', delivery_id:deliveryId, status:'pending', handler:DISCORD_AWAITING_ACK})
+        .update({handler:'onDiscordCommand',next_attempt_at:confirmed});
+    },
+  };
+}
+
 const response = (status: number, data: unknown): PluginWebhookReply => ({ status, contentType: 'application/json', body: JSON.stringify(data) });
 const ephemeral = (content: string) => response(200, { type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
 const refused = () => ephemeral('No work started. This command, thread or account is not authorized here.');
@@ -68,17 +82,18 @@ export async function receiveDiscordCommand(db: Knex, target: PluginInstallation
     if (paused) return ephemeral('ProPR deliveries are paused; no work started.');
     const deliveryId = discordDeliveryId(r.id);
     const rows = trx('plugin_deliveries');
-    if (await rows.clone().where({ plugin_id: 'discord', delivery_id: deliveryId }).first('id')) return ephemeral('This command was already received.');
+    const prior = await rows.clone().where({ plugin_id: 'discord', delivery_id: deliveryId }).first('handler');
+    if (prior) return prior.handler === DISCORD_AWAITING_ACK ? stagedReply(db, deliveryId, deadline, now) : ephemeral('This command was already received.');
     const count = await rows.clone().where({ plugin_id: 'discord', kind: 'command' }).whereIn('status', ['pending', 'running', 'retrying']).count({ n: 'id' }).first();
     if (Number(count?.n) >= PLUGIN_WEBHOOK_LIMITS.pending) return response(503, { error: 'Command inbox full' });
     if (now() >= deadline) return tooLate();
-    const added = await rows.insert({      
+    const added = await rows.insert({
 plugin_id: 'discord', delivery_id: deliveryId, kind: 'command', repository, event_seq: link?.number ?? 0,
-      event_type: 'discord.interaction', handler: 'onDiscordCommand', status: 'pending', attempt: 0, created_at: received, next_attempt_at: received,
-      command_input: JSON.stringify(job), logs: '[]'    
+      event_type: 'discord.interaction', handler: DISCORD_AWAITING_ACK, status: 'pending', attempt: 0, created_at: received, next_attempt_at: deadline + 250,
+      command_input: JSON.stringify(job), logs: '[]'
 }).onConflict(['plugin_id', 'delivery_id']).ignore().returning('id');
     if (now() >= deadline) { if (added.length) await trx('plugin_deliveries').where({ plugin_id: 'discord', delivery_id: deliveryId }).delete(); return tooLate(); }
-    return ephemeral(added.length ? 'Received. ProPR will reply in this thread. No new work is confirmed yet.' : 'This command was already received.');
+    return stagedReply(db, deliveryId, deadline, now);
   });
 }
 

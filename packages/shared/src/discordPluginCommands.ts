@@ -11,6 +11,11 @@ const subcommand = z.union([
 ]);
 const command = z.object({
   type: z.literal(2), id: snowflake, application_id: snowflake, guild_id: snowflake,
+  app_permissions: z.string().refine(bits => {
+    if (!/^\d{1,20}$/.test(bits)) return false;
+    const required = (1n << 10n) | (1n << 38n); // VIEW_CHANNEL and SEND_MESSAGES_IN_THREADS
+    return (BigInt(bits) & required) === required || (BigInt(bits) & 8n) !== 0n;
+  }),
   context: z.literal(0).optional(), version: z.literal(1), channel_id: snowflake,
   channel: z.object({ id: snowflake, type: z.union([z.literal(11), z.literal(12)]), parent_id: snowflake }),
   authorizing_integration_owners: z.object({ "0": snowflake }),
