@@ -62,6 +62,26 @@ hosted MCP server serves sentry.io organizations only.
    agent**, sign in to Sentry so the agent can read the issue through Sentry's
    MCP server.
 
+### Try one synthetic error (no agent run)
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A new synthetic issue in the test Sentry project sends a signed webhook to ProPR, which verifies the mapped project and creates one unlabeled GitHub issue.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">Sentry</span><span className="propr-flow__detail">One new synthetic error</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Verify webhook and map project</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">One issue · no start label</span></div>
+  </div>
+</div>
+
+1. Create a dedicated project in your test organization (for example a Node.js project). For EU-hosted Sentry set **Sentry URL** to `https://de.sentry.io`. Create the internal integration with `project:read` and issue/event access (`event:read`; add `event:write` for sync-back). Configure its **issue** webhook and Client Secret as above.
+2. Map only the test project to the disposable GitHub repository and limit the plugin to that repository. If project discovery returns `403` with no `org:read` permission, enter the project slug manually in **Repository projects** rather than widening access. Keep **Start a task automatically** off; disable optional resolve/comment-on-merge for this intake-only test if not needed.
+3. Enable the plugin. Use the test project's SDK setup instructions to send one harmless synthetic exception that creates a new Sentry issue. Use only fixture text, no customer information, tokens or request data.
+4. Check that the Sentry issue link and expected error summary appear in a single GitHub issue. In ProPR **Activity**, confirm successful intake, no trigger label and no queued agent task. Later events for the same issue must not create another GitHub issue.
+5. Disable the plugin; remove the test integration webhook and token, and resolve or archive the test error and close the fixture GitHub issue.
+
+**Verified pilot:** EU-hosted project intake worked with `project:read`, `event:read` and `event:write`, without organization read permission. Manual slug mapping succeeded when project discovery returned `403`. One synthetic issue produced one GitHub issue; no agent started. Merge resolution and agent MCP were not live-tested in this pilot.
+
 ## The issue ProPR creates
 
 The title is the Sentry short id and the error title, such as

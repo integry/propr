@@ -45,6 +45,25 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    **None** to mute a repository). Runner events always use Default, and an
    unmapped repository with no Default can produce failed deliveries.
 
+### Try one notification in a test channel
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A disposable GitHub draft PR opens, ProPR selects the configured repository and event, and a Slack incoming webhook posts to a dedicated test channel.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">Open a draft pull request</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR · Slack</span><span className="propr-flow__detail">One repository · one event</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">Slack</span><span className="propr-flow__detail">Dedicated test channel</span></div>
+  </div>
+</div>
+
+1. Create a dedicated test channel and add an incoming webhook for **that channel only** using the Slack setup above. No bot token, event subscription, slash command or incoming mention integration is required for this mode.
+2. In ProPR, keep **Delivery mode** at **Incoming webhook**. Save the webhook as Default for this isolated test, or as a named destination mapped to the test repository. Limit the plugin to that repository and select only the pull-request-opened event (deselect runner events and all others).
+3. Open one harmless draft PR in the enabled test repository, with automatic agent work and PR follow-ups disabled. Check for one message with the PR link in the dedicated Slack channel, and a successful delivery in ProPR **Activity**.
+4. Close the draft without merging. Disable the plugin or remove the test destination, then revoke the temporary webhook in Slack. No credentials should appear in screenshots or in the channel.
+
+**Verified pilot:** the incoming webhook posted the PR-open notification to the intended channel. This validates outbound messaging only, not Slack app mode, bot mentions, or thread grouping.
+
 ### The webhook URL is a secret
 
 Anyone with the URL can post to the channel, so ProPR treats it as a credential.
