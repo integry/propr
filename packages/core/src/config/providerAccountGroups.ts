@@ -5,6 +5,7 @@ import { DEFAULT_CONFIG_PATHS, resolveAgentTankCredentialPath } from './agentCon
 import type { Knex } from 'knex';
 import { isAccountGroupProvider, providerAccountAlias, reservedAccountAlias, type AccountGroupProvider, type SyntheticAgentConfig } from '@propr/shared';
 import { db } from '../db/connection.js';
+import logger from '../utils/logger.js';
 import { getConfigWithClient, saveConfig } from './configStore.js';
 import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import type { AgentConfig } from './configManagerAgents.js';
@@ -80,8 +81,16 @@ export function projectProviderAccountGroups(providers: AccountGroupProvider[], 
 
 /** Read-only projection. Editing/exporting synthetic pools only ever returns the operator's own entries. */
 export async function loadRoutableAgents(client: Client = db): Promise<SyntheticAgentConfig[]> {
-  const [pools, providers] = await Promise.all([loadSyntheticAgents(client), loadProviderAccountGroups(client)]);
-  if (!providers.length) return pools;
-  const accounts = await getConfigWithClient<Account[]>('agents', [], client, true);
-  return [...pools, ...projectProviderAccountGroups(providers, accounts, pools)];
+  const pools = await loadSyntheticAgents(client);
+  try {
+    const providers = await loadProviderAccountGroups(client);
+    if (!providers.length) return pools;
+    const accounts = await getConfigWithClient<Account[]>('agents', [], client, true);
+    return [...pools, ...projectProviderAccountGroups(providers, accounts, pools)];
+  } catch {
+    // Unavailable/invalid feature configuration revokes native facades only. An explicit
+    // group request still fails closed, without taking existing physical and cross-agent routes down.
+    logger.warn('Native provider account groups unavailable; retaining configured synthetic pools');
+    return pools;
+  }
 }

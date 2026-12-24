@@ -47,6 +47,12 @@ describe('instance catalog planner model', () => {
     assert.equal(body.defaultAgentAlias, 'codex-primary');
   });
 
+  test('retains the configured group alias even when group membership is empty', async () => {
+    const body = await catalogFor({ default_agent_alias: 'accounts-codex' });
+    assert.equal(body.defaultAgentAlias, 'accounts-codex');
+    assert.equal('defaultAgentAlias' in await catalogFor({ default_agent_alias: 'missing-other-agent' }), false);
+  });
+
   test('omits the field when no override is configured', async () => {
     assert.equal('plannerGenerationModel' in await catalogFor({ planner_generation_model: '' }), false);
     assert.equal('plannerGenerationModel' in await catalogFor({}), false);

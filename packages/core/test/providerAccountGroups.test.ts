@@ -242,3 +242,12 @@ test('registry default cannot choose a different account if the selected automat
     assert.throws(() => registry.getDefaultAgent(), /Default account group.*unavailable/);
   } finally { registry.setDefaultAgentAlias(previous); }
 });
+
+test('malformed group configuration disables automatic routing without disabling direct accounts', async () => {
+  const f = await fixture(); await f.start();
+  await saveConfig('provider_account_groups', ['unknown-provider'], f.db);
+  assert.deepEqual(await loadRoutableAgents(f.db), []);
+  await assert.rejects(f.group().select(), /Agent not found/);
+  const pinned = f.router().begin({ requestedAgentAlias: 'codex-tg', requestedModel: f.model });
+  assert.equal((await pinned.select()).physicalAgentAlias, 'codex-tg');
+});
