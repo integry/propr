@@ -74,3 +74,21 @@ test('unflushed or late Discord ACKs never authorize work; a sweeper discards th
   await worker.pass();const [record]=await f.rows();assert.equal(record.status,'failed');assert.match(record.error,/acknowledgement/);assert.equal(record.command_input,null);
   await ack.afterFlush();await worker.pass();assert.equal(dispatched,0);
 });
+
+test('real signed start and follow-up bind one issue, invoke typed operations under the installed authority, suppress replays and keep routing stable',async t=>{
+  const f=await fixture(t);const replies:string[]=[];
+  const worker=new PluginCommandRunner({...f.options,now:()=>now,lookup:async()=>[{address:'93.184.216.34',family:4}],transport:async req=>{
+    assert.equal(req.url.href,'https://discord.com/api/v10/channels/'+thread+'/messages');
+    assert.equal(req.headers.authorization,'Bot a-disposable-token');replies.push(String(req.body));
+    return {status:200,headers:{},body:Buffer.from('{}')};
+  }});
+  for(const [offset,action] of ['start','followup','status'].entries()){
+    const request=incoming(action,offset+100);const ack=await f.send(request);assert.ok(ack.afterFlush,'authorized '+action);
+    await ack.afterFlush();assert.equal(await worker.pass(),1);
+    const record=await f.rows().where({delivery_id:discordDeliveryId(request.id)}).first();assert.equal(record.status,'succeeded',JSON.stringify(record));assert.equal(record.command_input,null);
+    const replay=await f.send(request);assert.ok(!replay.afterFlush);assert.equal(await worker.pass(),0);
+  }
+  assert.deepEqual(f.calls.map(c=>c.operation),['createIssue','followUpLinkedWork','getLinkedWork']);
+  assert.deepEqual(f.calls[0].args,[repo,{title:'Please add pagination.',body:'> Please add pagination.\n\n<!-- propr-plugin:discord -->',labels:['propr']}]);
+  assert.ok(replies[0].includes("issues/11"));assert.match(replies[1],/Instructions recorded/);assert.match(replies[2],/in progress/);
+});
