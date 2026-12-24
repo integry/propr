@@ -82,3 +82,52 @@ test('a remaining single account has no group checkbox but the previously enable
   await expect(orphan).toHaveCount(0);
   await expect(scope.getByText(/Automatic routing for Codex is still enabled/)).toBeVisible();
 });
+
+for(const width of [320,390]) test(`collapsed group capacity and Dot setup status stay truthful at ${width}px`,async({page},testInfo)=>{
+  await page.setViewportSize({width,height:900});
+  const codex=direct('codex','codex');
+  const sameHome={...direct('codex','codex-duplicate'),configPath:codex.configPath};
+  const items=[sameHome,direct('pi','pi-two'),direct('dot','dot'),codex,direct('pi','pi-one')];
+  await mockConfiguration(page,items,(route,{pathname})=>{
+    if(pathname==='/api/config/provider-account-groups') return route.fulfill({json:{providers:['codex'],coverage:{codex:{accountIds:[codex.id],models:{[codex.supportedModels[0]]:1}}}}});
+    if(pathname==='/api/config/agents/model-catalog') return route.fulfill({json:{check:'current', available:null, installed:{revision:'fixture',changedAt:null,source:'bundled',agents:{}}}});
+    if(pathname.endsWith('/health')){
+      const agentId=pathname.split('/')[3];
+      return route.fulfill({json:agentId==='dot'
+        ?{agentId,status:'error',errorCode:'runtime_unavailable',dotSetupStatus:'worker_not_configured',error:'private fixture runtime error'}
+        :{agentId,status:'ready'}});
+    }
+  });
+  await page.goto('/ai-agents');
+  await page.getByRole('button',{name:'Configuration',exact:true}).click();
+  const scope=page.getByTestId('ai-agents-mobile-configuration-scroll');
+  const codexGroup=scope.getByRole('region',{name:'Codex account group'});
+  const header=codexGroup.getByRole('button',{name:/Codex accounts/});
+  await expect(header).toContainText("2 accounts · 2 health-ready");
+  await expect(header.getByText('1 configured candidate',{exact:true})).toBeVisible();
+  await expect(header).not.toContainText('2 configured candidates');
+  await expect(header).toHaveAttribute('aria-expanded','false');
+  const dot=scope.locator('.coding-agent-card').filter({has:page.getByRole('button',{name:'More actions for dot'})});
+  const badge=dot.locator('.coding-agent-status').getByRole('status');
+  await expect(badge).toHaveText('Needs setup');
+  await expect(badge).not.toHaveAttribute('title',/private fixture runtime error/);
+  await expect(dot.getByText('Dot worker setup',{exact:true})).toBeHidden();
+  await expect(dot.getByText('Pending work',{exact:true})).toBeHidden();
+  await expect(dot.getByText('Connected Dots',{exact:true})).toBeHidden();
+  const pi=scope.getByRole('region',{name:'Pi account group'});
+  await expect(pi.getByRole('button',{name:/Pi accounts/})).toBeVisible();
+  for(const provider of [codexGroup,pi]){
+    const summary=provider.getByRole('button',{name:/accounts/});
+    const label=provider.getByTestId('provider-group-name');
+    expect(await label.evaluate(el=>el.clientHeight<=parseFloat(getComputedStyle(el).lineHeight)+1 && el.scrollWidth<=el.clientWidth+1)).toBe(true);
+    const checkbox=provider.getByRole('checkbox',{name:/account switching/});
+    const switchBox=await checkbox.locator('..').boundingBox();
+    const groupBox=await summary.boundingBox();
+    expect(switchBox!.height).toBeGreaterThanOrEqual(35);
+    if(width===320) expect(switchBox!.y).toBeGreaterThanOrEqual(groupBox!.y+groupBox!.height-1);
+    else expect(switchBox!.x).toBeGreaterThanOrEqual(groupBox!.x+groupBox!.width-1);
+    expect(await provider.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+  }
+  expect(await scope.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+  await scope.screenshot({path:testInfo.outputPath('truthful-compact-status.png')});
+});

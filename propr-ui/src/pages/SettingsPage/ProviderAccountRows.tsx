@@ -1,3 +1,4 @@
+import './ProviderAccountRows.css';
 import { useId, useState, type ReactNode } from 'react';
 import { QUOTA_AWARE_ACCOUNT_PROVIDERS, isAccountGroupProvider, providerAccountAlias } from '@propr/shared';
 import { accountProviderName } from '../../utils/accountGroupLabel';
@@ -24,7 +25,7 @@ function GroupSwitch({ provider, agents, groups, saving }: { provider: Switching
   const enabled = groups.providers?.includes(provider) ?? false;
   const enough = agents.filter(a => a.enabled && a.supportedModels.length > 0).length >= 2;
   const blocked = !enabled && !enough;
-  return <label title="Use a separate automatic routing target for these accounts. Existing direct account selections stay pinned." className="inline-flex min-w-0 max-w-[9rem] items-center gap-1.5 text-xs text-slate-700">
+  return <label title="Use a separate automatic routing target for these accounts. Existing direct account selections stay pinned." className="provider-account-group-switch inline-flex min-h-9 min-w-0 max-w-[9rem] cursor-pointer items-center gap-1.5 text-xs text-slate-700">
     <input type="checkbox" className="h-4 w-4 shrink-0 accent-teal-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
       aria-label={`${accountProviderName(provider)} account switching: Use as one agent`}
       checked={enabled} disabled={!groups.providers || !!groups.busy || !!groups.error || saving || blocked}
@@ -87,18 +88,26 @@ function RoutingDetails({ provider, agents, groups, saving }: { provider: Switch
   </div>;
 }
 
+function candidateCount(provider: AgentConfig['type'], groups: ProviderAccountGroups | undefined, saving: boolean) {
+  if (!isAccountGroupProvider(provider) || saving || groups?.busy || groups?.error || !groups?.providers?.includes(provider)) return undefined;
+  return groups.coverage?.[provider]?.accountIds.length;
+}
+
 function GroupHeader({ provider, agents, expanded, id, onToggle, groups, saving, health }: ProviderSection & {
   expanded: boolean; id: string; onToggle: () => void; groups?: ProviderAccountGroups; saving: boolean; health: Health;
 }) {
   const ready = agents.filter(a => a.enabled && health(a)?.status === 'ready').length;
-  return <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-t-md bg-slate-50 px-2 py-1.5">
+  const candidates = candidateCount(provider, groups, saving);
+  return <div className="provider-account-group-header grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-t-md bg-slate-50 px-2 py-1.5">
     <button type="button" aria-expanded={expanded} aria-controls={id} onClick={onToggle}
       className="flex min-h-9 min-w-0 items-center gap-2 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500">
       <ChevronDown aria-hidden="true" size={14} className={expanded ? 'shrink-0' : 'shrink-0 -rotate-90'} />
       <span aria-hidden="true" className="shrink-0"><ProviderLogo provider={provider} /></span>
       <span className="min-w-0">
-        <span className="block break-words text-sm font-semibold text-slate-900">{accountProviderName(provider)} accounts</span>
-        <span className="block text-xs text-slate-600">{agents.length} configured · {ready} ready</span>
+        <span data-testid="provider-group-name" className="block break-words text-sm font-semibold text-slate-900">{accountProviderName(provider)} accounts</span>
+        <span className="block text-xs text-slate-600">{agents.length} accounts · {ready} health-ready</span>
+        {candidates !== undefined && <span className="block text-xs text-slate-600"
+          title="Configured candidates before execution-time credential and quota checks.">{candidates} configured {candidates === 1 ? 'candidate' : 'candidates'}</span>}
       </span>
     </button>
     {groups?.owner && isAccountGroupProvider(provider) && <GroupSwitch provider={provider} agents={agents} groups={groups} saving={saving} />}
@@ -118,7 +127,7 @@ function ProviderAccounts({ provider, agents, groups, saving, health, card }: Pr
   const automaticProvider = enabledRoute(provider, groups);
   const error = groups?.error && groups.errorProvider === provider;
   return <section aria-label={grouped ? `${accountProviderName(provider)} account group` : undefined}
-    className={grouped ? 'my-2 min-w-0 rounded-md border border-slate-200' : 'min-w-0 pt-3 first:pt-0'}>
+    className={grouped ? 'provider-account-group my-2 min-w-0 rounded-md border border-slate-200' : 'min-w-0 pt-3 first:pt-0'}>
     {grouped && <GroupHeader {...{provider,agents,groups,saving,health,expanded,id}} onToggle={() => setExpanded(current => !current)} />}
     {!grouped && automaticProvider && groups && <RetainedRouteNotice provider={automaticProvider} groups={groups} saving={saving} />}
     {error && groups && <div className="px-2"><GroupError groups={groups} /></div>}

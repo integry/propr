@@ -110,15 +110,23 @@ for (const width of [1440, 390, 320]) {
 
       // Once both panels close, reopening just email loads current settings;
       // there is still no queue poll or unnecessary connection disclosure.
-      if (mobile) { await emailSummary.tap(); await connectedSummary.tap(); await emailSummary.tap(); }
+      if (mobile) { await emailSummary.tap(); await connectedSummary.tap(); }
       else {
         await page.keyboard.press('Enter');
         await connectedSummary.focus(); await page.keyboard.press('Enter');
+      }
+      // Native details toggle events can be coalesced. Wait for both React panels
+      // to close, not just for the browser to hide their content, before reopening.
+      await expect(connected.getByText('No Dots connected.', { exact: false })).toHaveCount(0);
+      await expect(email.getByText('No SMTP sender configured on the server.')).toHaveCount(0);
+      expect(emailRequests).toEqual(['GET']);
+      if (mobile) await emailSummary.tap();
+      else {
         await page.keyboard.press('Tab'); await expect(emailSummary).toBeFocused(); await page.keyboard.press('Enter');
       }
       await expect(connected).toHaveJSProperty('open', false);
+      await expect.poll(() => emailRequests).toEqual(['GET', 'GET']);
       await expect(email.getByText('No SMTP sender configured on the server.')).toBeVisible();
-      expect(emailRequests).toEqual(['GET', 'GET']);
       expect(healthChecks).toEqual(['ordinary', 'fresh']);
     });
   });

@@ -39,7 +39,7 @@ test('switches only the requested provider, preserves direct account selections 
   await pin.click();
   const selected = page.getByRole('button', { name: /^second: / });
   await switching.click(); await expect(switching).toBeChecked();
-  await expect(group.getByRole('button', { name: /Codex accounts.*2 configured.*2 ready/ })).toBeVisible();
+  await expect(group.getByRole('button', { name: /Codex accounts.*2 accounts.*2 health-ready/ })).toBeVisible();
   await expect(scope.getByRole('checkbox', { name: /Claude account switching/ })).not.toBeChecked();
   const claude = scope.getByRole('region', {name:'Claude account group'});
   await claude.getByRole('button', {name:/Claude accounts/}).click();
@@ -112,17 +112,17 @@ test('uses server eligibility when accounts are excluded, coverage is absent, or
   });
   await page.setViewportSize({ width: 1280, height: 900 }); await page.goto('/ai-agents');
   const group = page.getByRole('region', { name: 'Codex account group' });
-  await expect(group.getByRole('button', { name: /3 configured.*ready/ })).toBeVisible();
+  await expect(group.getByRole('button', { name: /3 accounts.*health-ready/ })).toBeVisible();
   await group.getByRole('button', { name: /Codex accounts/ }).click();
   await group.getByText('Model coverage (1)', { exact: true }).click();
   await expect(group.getByRole('listitem')).toContainText('1 of 1 configured candidates');
   await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toHaveCount(0);
   await expect(group.getByText(/Some accounts are excluded/)).toBeVisible();
   coverage = { codex: { accountIds: [], models: {} } }; await page.reload();
-  await group.getByRole('button', { name: /3 configured/ }).click();
+  await group.getByRole('button', { name: /3 accounts/ }).click();
   await expect(group.getByText('No model is eligible for automatic routing.')).toBeVisible();
   coverage = undefined; await page.reload();
-  await group.getByRole('button', { name: /3 configured/ }).click();
+  await group.getByRole('button', { name: /3 accounts/ }).click();
   await expect(group.getByText(/Account eligibility is unavailable/)).toBeVisible();
   await expect(group.locator('summary').filter({ hasText: /Model coverage/ })).toHaveCount(0);
 });
@@ -203,7 +203,7 @@ test('all seven physical providers can opt into native groups, with truthful quo
     const scope = width<768 ? page.getByTestId('ai-agents-mobile-configuration-scroll') : desktop;
     for (const type of groupTypes) {
       const group = scope.getByRole('region',{name:`${labels[type]} account group`});
-      const disclosure = group.getByRole('button',{name: new RegExp(`${labels[type]} accounts.*2 configured.*2 ready`)});
+      const disclosure = group.getByRole('button',{name: new RegExp(`${labels[type]} accounts.*2 accounts.*2 health-ready`)});
       if (await disclosure.getAttribute('aria-expanded')==='false') await disclosure.click();
       await expect(group.getByText(`accounts-${type}`,{exact:true})).toBeVisible();
       const tracked = QUOTA_AWARE_ACCOUNT_PROVIDERS.some(p=>p===type);
