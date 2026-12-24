@@ -416,5 +416,12 @@ test('completed Antigravity run shows its reported check outcome, not its empty 
     })));
     const { events } = await readLiveDetails(createRedis('completed'), database);
     assert.deepEqual(events.map(({ type, content }) => [type, content]), [['thought', answer]]);
+
+    // A genuinely empty terminal result must not promote the task-wide Redis
+    // narration (which can belong to a different attempt) into this overview.
+    await database('llm_execution_details').where({ execution_id: executionId, event_type: 'assistant' }).delete();
+    assert.deepEqual((await readLiveDetails(createRedis('completed'), database)).events, []);
+    const projected = await projectTaskLiveDetails(createRedis('completed'), database, TASK_ID, { sessionId: SESSION });
+    assert.deepEqual(projected?.events, []);
   } finally { await database.destroy(); }
 });
