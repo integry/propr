@@ -17,7 +17,7 @@ function kit() {
   const k = createTestPluginContext({
 settings, pluginId: 'discord', repositories: [repository], grantedPermissions: manifest.permissions, outboundHosts: manifest.outboundHosts, connectionDefinitions: manifest.connections,
     secrets: { 'default-webhook': secretURL }, propr: { getLinkedWork: () => ({ state: 'active' }), followUpLinkedWork: () => ({ state: 'queued' }), createIssue: () => ({ repository, number: 31, url: 'https://github.com/acme/api/issues/31' }) }
-});
+  });
   k.respond(secretURL, { status: 200, json: { id: channel, channel_id: parent } }); k.respond(url, { status: 200, json: { id } });
   return k;
 }

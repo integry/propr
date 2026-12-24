@@ -16,7 +16,7 @@ function incoming(action = 'status', offset = 0) {
     version: 1, type: 2, app_permissions: String((1n<<10n)|(1n<<38n)), application_id: app, guild_id: guild, authorizing_integration_owners: { 0: guild }, context: 0, channel_id: thread, channel: { type: 11, id: thread, parent_id: parent },
     id: (((BigInt(now) - 1420070400000n) << 22n) + BigInt(offset)).toString(), token: 'fixture-transient-token', member: { user: { id: actor, username: 'private profile' } },
     data: { name: 'propr', type: 1, options: [{ type: 1, name: action, ...(action === 'status' ? {} : { options: [{ type: 3, name: 'instructions', value: 'Please add pagination.' }] }) }] }
-};
+  };
 }
 async function fixture(t: TestContext) {
   const keys = generateKeyPairSync('ed25519');
@@ -54,7 +54,7 @@ test('real signed Discord ingress commits one token-free command before ACK and 
       assert.equal(req.headers.authorization, 'Bot a-disposable-token'); replies.push(String(req.body));
       return { status: 200, headers: {}, body: Buffer.from('{}') };
     }
-});
+  });
   assert.equal(await worker.pass(), 1); const [done] = await f.rows(); assert.equal(done.status, 'succeeded'); assert.equal(done.command_input, null);
   assert.equal(f.calls[0].operation, 'getLinkedWork'); assert.equal(replies.length, 1); assert.match(replies[0], /in progress/);
 });

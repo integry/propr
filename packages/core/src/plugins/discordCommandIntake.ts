@@ -88,10 +88,10 @@ export async function receiveDiscordCommand(db: Knex, target: PluginInstallation
     if (Number(count?.n) >= PLUGIN_WEBHOOK_LIMITS.pending) return response(503, { error: 'Command inbox full' });
     if (now() >= deadline) return tooLate();
     const added = await rows.insert({
-plugin_id: 'discord', delivery_id: deliveryId, kind: 'command', repository, event_seq: link?.number ?? 0,
+      plugin_id: 'discord', delivery_id: deliveryId, kind: 'command', repository, event_seq: link?.number ?? 0,
       event_type: 'discord.interaction', handler: DISCORD_AWAITING_ACK, status: 'pending', attempt: 0, created_at: received, next_attempt_at: deadline + 250,
       command_input: JSON.stringify(job), logs: '[]'
-}).onConflict(['plugin_id', 'delivery_id']).ignore().returning('id');
+    }).onConflict(['plugin_id', 'delivery_id']).ignore().returning('id');
     if (now() >= deadline) { if (added.length) await trx('plugin_deliveries').where({ plugin_id: 'discord', delivery_id: deliveryId }).delete(); return tooLate(); }
     return stagedReply(db, deliveryId, deadline, now);
   });
