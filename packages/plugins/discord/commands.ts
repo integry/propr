@@ -6,7 +6,7 @@ import { deliverChatNotification } from '../_shared/chatDelivery.js';
 import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
 import { classifyLinkedCommand, runLinkedWorkCommand } from '../_shared/linkedWorkCommands.js';
 import { makeRoomForThread } from './threads.js';
-import { postThreadResult } from './replies.js';
+import { postThreadResult, reserveDiscordReply, recordDiscordReply } from './replies.js';
 import { DISCORD } from './format.js';
 
 const keyFor = (job: StoredDiscordCommand) => discordThreadKey(job.request.app, job.request.guild, job.request.parent, job.request.channel);
@@ -40,26 +40,14 @@ export async function notifyDiscord(input: PluginEventInput, ctx: PluginContext)
 async function startWork(ctx: PluginContext, job: StoredDiscordCommand): Promise<string> {
   const { repository, request: r } = job;
   const key = keyFor(job);
-  if (classifyLinkedCommand(r.text) !== 'followup') throw permanent('Use plain instructions to start work');
   const label = ctx.settings.discordTriggerLabel ?? 'propr';
-  if (typeof label !== 'string' || !label.trim() || label.length > 50) throw permanent('Configure a valid issue intake label');
-  if (!await makeRoomForThread(ctx, key, r.channel)) throw permanent('Use a new Discord thread: this one is retired or capacity has been reached');
-  // A concurrent second start cannot bind this thread. A stopped/uncertain issue creation is never blindly repeated.
-  let reserved = false;
-  const existing = await ctx.state.update(key, old => {
-    if (old !== undefined) return undefined;
-    reserved = true; return { starting: r.id };
-  });
-  if (!reserved) {
-    const linked = validLink(existing);
-    if (linked?.repository === repository) return `This thread is linked to ${repository}#${linked.number}. Use /propr followup.`;
-    throw permanent('This thread has a pending start; verify the original issue before starting again');
-  }
+  if (typeof label !== 'string') throw permanent('Configure a valid issue intake label');
+  // start is already atomically reserved with its reply capacity.
   const safeText = neutralizeGitHubMentions(r.text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const created = await ctx.propr.createIssue(repository, { title: neutralizeGitHubMentions(r.text.split('\n')[0]).slice(0, 200), body: safeText.split('\n').map(line => '> ' + line).join('\n'), labels: [label] });
   if (created.repository.toLowerCase() !== repository || !Number.isSafeInteger(created.number) || created.number <= 0) throw permanent('The issue creation outcome could not be verified');
   const bound = await ctx.state.update(key, old => old && typeof old === 'object' && !Array.isArray(old) && old.starting === r.id ?
-    { kind: 'issue', repository, number: created.number } : undefined);
+    { kind: 'issue', repository, number: created.number, replies:old.replies ?? {} } : undefined);
   if (validLink(bound)?.number !== created.number) throw permanent('The issue was created but the thread binding changed');
   return `Created https://github.com/${repository}/issues/${created.number}. Follow up here with /propr followup.`;
 }
@@ -70,16 +58,26 @@ export async function handleDiscordCommand(input: PluginWebhookInput, ctx: Plugi
   const { request: r, repository, link } = job;
   if (input.deliveryId !== discordDeliveryId(r.id) || discordCommandRepository(ctx.settings, r) !== repository ||
     (ctx.repositories && !ctx.repositories.some(x => x.toLowerCase() === repository))) return { outcome: 'refused' };
-  let message: string;
-  if (r.action === 'start' && link === null) message = await startWork(ctx, job);
-  else {
-    const current = validLink(await ctx.state.get(keyFor(job)));
-    if (!link || !current || current.repository !== repository || link.repository !== repository || current.kind !== link.kind || current.number !== link.number) return { outcome: 'unlinked' };
-    if (r.action === 'start') return { outcome: 'refused' };
-    const result = await runLinkedWorkCommand(ctx, current, r.action === 'status' ? 'status' : r.text,
-      `discord:${r.app}:${r.guild}:${r.id}`, { allowStatus: r.action === 'status', allowFollowup: r.action === 'followup' });
-    message = result.text;
+  const key=keyFor(job);
+  if(r.action==='start' && link===null) {
+    if(classifyLinkedCommand(r.text)!=='followup')throw permanent('Use plain instructions to start work');
+    const label=ctx.settings.discordTriggerLabel??'propr';
+    if(typeof label!=='string'||!label.trim()||label.length>50)throw permanent('Configure a valid issue intake label');
+    if(!await makeRoomForThread(ctx,key,r.channel)) throw permanent('Use a new Discord thread: this one is retired or capacity has been reached');
+  } else {
+    const current=validLink(await ctx.state.get(key));
+    if(!link||!current||current.repository!==repository||link.repository!==repository||current.kind!==link.kind||current.number!==link.number) return {outcome:'unlinked'};
+    if(r.action==='start') return {outcome:'refused'};
   }
-  await postThreadResult(ctx, job, keyFor(job), message);
+  const receipt=await reserveDiscordReply(ctx,job,key);
+  if(receipt.state==='sent') return {outcome:'handled'};
+  let message:string;
+  if(receipt.state==='ready') message=receipt.message;
+  else {
+    message = r.action==='start' ? await startWork(ctx,job) : (await runLinkedWorkCommand(ctx,link!,r.action==='status'?'status':r.text,
+      `discord:${r.app}:${r.guild}:${r.id}`,{allowStatus:r.action==='status',allowFollowup:r.action==='followup'})).text;
+    await recordDiscordReply(ctx,job,key,message);
+  }
+  await postThreadResult(ctx,job,key,message);
   return { outcome: 'handled' };
 }

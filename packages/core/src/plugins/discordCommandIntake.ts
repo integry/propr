@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import { DISCORD_THREAD_FLOOR, PLUGIN_WEBHOOK_LIMITS, validDiscordId, discordCommandRepository, discordDeliveryId, discordThreadKey, discordWorkLink, parseDiscordCommand, storedDiscordCommand, type PluginWebhookInput, type StoredDiscordCommand } from '@propr/shared';
+import { DISCORD_THREAD_FLOOR, PLUGIN_WEBHOOK_LIMITS, validDiscordId, discordCommandRepository, discordReplyCapacity, discordDeliveryId, discordThreadKey, discordWorkLink, parseDiscordCommand, storedDiscordCommand, type PluginWebhookInput, type StoredDiscordCommand } from '@propr/shared';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
 import type { PluginInstallationTarget } from './pluginContext.js';
 import type { PluginWebhookReply } from './pluginWebhookReceiver.js';
@@ -38,13 +38,15 @@ export function discordCommandAllowed(target: PluginInstallationTarget, job: Sto
 async function currentLink(trx: Knex.Transaction, r: StoredDiscordCommand['request']) {
   const row = await trx('plugin_state').where({ plugin_id: 'discord', state_key: discordThreadKey(r.app, r.guild, r.parent, r.channel) }).first('value');
   if (!row) return null;
-  const parsed = discordWorkLink.safeParse(json(row.value));
+  const value=json(row.value);
+  const parsed = discordWorkLink.safeParse(value);
+  if(parsed.success && !discordReplyCapacity(value,r.id)) return 'full' as const;
   // An existing reservation/invalid link is occupied and cannot be rebound.
   return parsed.success ? parsed.data : 'occupied' as const;
 }
 
 function acceptsLink(link: Awaited<ReturnType<typeof currentLink>>, r: StoredDiscordCommand['request'], repository: string) {
-  return link !== 'occupied' && (r.action === 'start' ? link === null : link?.repository === repository);
+  return link !== 'occupied' && link !== 'full' && (r.action === 'start' ? link === null : link?.repository === repository);
 }
 
 async function retiredStart(trx: Knex.Transaction, channel: string) {
@@ -74,6 +76,7 @@ export async function receiveDiscordCommand(db: Knex, target: PluginInstallation
     if (!repository) return refused();
     if (!await trx('plugin_secrets').where({ plugin_id: 'discord', connection_name: 'discord-bot' }).first('plugin_id')) return refused();
     const link = await currentLink(trx, r);
+    if(link==='full')return ephemeral('This thread’s reply capacity is full. No work started; try again later.');
     if (link === 'occupied' || !acceptsLink(link, r, repository)) return refused();
     if (r.action === 'start' && await retiredStart(trx, r.channel)) return refused();
     const job = { request: r, repository, link, installedAt: record.installedAt, updatedAt: record.updatedAt };

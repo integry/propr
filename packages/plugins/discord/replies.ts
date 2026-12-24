@@ -1,45 +1,69 @@
-import { PluginDeliveryError, parsePluginRetryAfter, type PluginContext, type PluginJsonValue, type StoredDiscordCommand } from '@propr/shared';
+import { PluginDeliveryError, parsePluginRetryAfter, recentDiscordReplies, discordWorkLink, type PluginContext, type PluginJsonValue, type StoredDiscordCommand } from '@propr/shared';
 
-type Entry = 'posting' | 'sent';
-type Entries = Record<string, Entry>;
-const object = (v: PluginJsonValue | undefined): v is Record<string, PluginJsonValue> => !!v && typeof v === 'object' && !Array.isArray(v);
+const object = (v: PluginJsonValue | undefined): v is Record<string,PluginJsonValue> => !!v && typeof v === 'object' && !Array.isArray(v);
 const permanent = (s: string) => new PluginDeliveryError(s, { permanent: true });
-/** Keep per-interaction receipts beyond Discord's short nonce dedup window. The host expires jobs after 24 h. */
-function recent(value: PluginJsonValue | undefined, id: string): Entries {
-  const cutoff = BigInt(id) - (BigInt(48 * 3_600_000) << 22n);
-  return Object.fromEntries(Object.entries(object(value) ? value : {}).filter(([k, v]) => /^\d{17,20}$/.test(k) && BigInt(k) > cutoff && (v === 'posting' || v === 'sent'))) as Entries;
+const EXECUTING = 'executing:' + ' '.repeat(512);
+type Reservation = { state: 'execute' | 'sent' } | {state:'ready'; message:string};
+
+function matches(old:PluginJsonValue|undefined,job:StoredDiscordCommand) {
+  if (!object(old) || old.repository !== job.repository) return false;
+  const link=discordWorkLink.safeParse(old);
+  if(job.link === null) return job.request.action==='start' && (old.starting===job.request.id || link.success);
+  return link.success && job.link.kind===link.data.kind && job.link.number===link.data.number;
 }
 
-export async function postThreadResult(ctx: PluginContext, job: StoredDiscordCommand, key: string, content: string) {
-  const { channel, id } = job.request;
-  let outcome: 'send' | 'sent' | 'uncertain' | 'blocked' = 'blocked';
-  await ctx.state.update(key, old => {
-    if (!object(old) || old.repository !== job.repository) return undefined;
-    const entries = recent(old.replies, id);
-    if (entries[id] === 'sent') { outcome = 'sent'; return undefined; }
-    if (entries[id] === 'posting') { outcome = 'uncertain'; return undefined; }
-    if (Object.keys(entries).length >= 256) return undefined;
-    outcome = 'send'; return { ...old, replies: { ...entries, [id]: 'posting' } };
+/** Reserve capacity before effect. A stopped executing attempt has an unknown outcome and cannot be replayed. */
+export async function reserveDiscordReply(ctx:PluginContext,job:StoredDiscordCommand,key:string):Promise<Reservation> {
+  const {id,action}=job.request;
+  let result:Reservation | undefined;
+  let uncertain=false;
+  await ctx.state.update(key,old=>{
+    const fresh=old===undefined && action==='start' && job.link===null;
+    if(!fresh && !matches(old,job)) return undefined;
+    const record = fresh ? {starting:id,repository:job.repository} : old as Record<string,PluginJsonValue>;
+    const replies=recentDiscordReplies(record.replies,id);
+    const previous=replies[id];
+    if(previous==='sent') {result={state:'sent'};return undefined;}
+    if(previous?.startsWith('ready:')) {result={state:'ready',message:previous.slice(6)};return undefined;}
+    if(previous!==undefined || (!fresh && action==='start')) {uncertain=true;return undefined;}
+    if(Object.keys(replies).length>=256) return undefined;
+    result={state:'execute'};
+    // Allocate the maximum possible response up front, including per-key and aggregate state limits.
+    return {...record,replies:{...replies,[id]:EXECUTING}};
   });
-  // The synchronous state callback updates this value inside an atomic transaction.
-  switch (outcome as string) {
-    case 'sent': return;
-    case 'uncertain': throw permanent('The previous reply outcome is uncertain; check the thread before requesting status again');
-    case 'send': break;
-    default: throw permanent('Thread mapping or reply capacity changed; check the plugin Activity');
-  }
-  const finish = async (sent: boolean) => ctx.state.update(key, old => {
-    if (!object(old) || !object(old.replies) || old.replies[id] !== 'posting') return undefined;
-    const entries = { ...old.replies }; if (sent) entries[id] = 'sent'; else delete entries[id];
-    return { ...old, replies: entries };
+  if(!result) throw permanent(uncertain?'The previous command or reply outcome is uncertain; check the thread before requesting again':'Thread mapping or reply capacity changed; no new work started');
+  return result;
+}
+
+export async function recordDiscordReply(ctx:PluginContext,job:StoredDiscordCommand,key:string,message:string) {
+  if(Buffer.byteLength(message)>512) throw permanent('The command result exceeds the reserved reply capacity');
+  let recorded=false;
+  await ctx.state.update(key,old=>{
+    if(!matches(old,job)||!object(old)||!object(old.replies)||old.replies[job.request.id]!==EXECUTING) return undefined;
+    recorded=true;return {...old,replies:{...old.replies,[job.request.id]:'ready:'+message}};
   });
-  const result = await ctx.http('discord-bot')(`https://discord.com/api/v10/channels/${channel}/messages`, {
-    method: 'POST', json: { content, allowed_mentions: { parse: [] }, nonce: id, enforce_nonce: true },
+  if(!recorded) throw permanent('Command outcome could not be recorded; check the thread and Activity before requesting again');
+}
+
+export async function postThreadResult(ctx:PluginContext,job:StoredDiscordCommand,key:string,message:string) {
+  const {id,channel}=job.request;
+  let reserved=false;
+  await ctx.state.update(key,old=>{
+    if(!matches(old,job)||!object(old)||!object(old.replies)||old.replies[id]!=='ready:'+message) return undefined;
+    reserved=true;return {...old,replies:{...old.replies,[id]:'posting:'+message}};
   });
-  if (result.ok) { await finish(true); return; }
-  if (result.status === 429) {
+  if(!reserved) throw permanent('The reply outcome is uncertain; check the thread before requesting again');
+  const finish=async(sent:boolean)=>ctx.state.update(key,old=>{
+    if(!object(old)||!object(old.replies)||old.replies[id]!=='posting:'+message)return undefined;
+    return {...old,replies:{...old.replies,[id]:sent?'sent':'ready:'+message}};
+  });
+  const result=await ctx.http('discord-bot')(`https://discord.com/api/v10/channels/${channel}/messages`,{
+    method:'POST',json:{content:message,allowed_mentions:{parse:[]},nonce:id,enforce_nonce:true},
+  });
+  if(result.ok){await finish(true);return;}
+  if(result.status===429){
     await finish(false);
-    throw new PluginDeliveryError('Discord rate limited the thread reply', { retryAfterMs: parsePluginRetryAfter(result.headers['retry-after']) });
+    throw new PluginDeliveryError('Discord rate limited the thread reply',{retryAfterMs:parsePluginRetryAfter(result.headers['retry-after'])});
   }
   throw permanent('Discord did not confirm the command result. Check the thread before asking again');
 }

@@ -92,3 +92,23 @@ test('real signed start and follow-up bind one issue, invoke typed operations un
   assert.deepEqual(f.calls[0].args,[repo,{title:'Please add pagination.',body:'> Please add pagination.\n\n<!-- propr-plugin:discord -->',labels:['propr']}]);
   assert.ok(replies[0].includes("issues/11"));assert.match(replies[1],/Instructions recorded/);assert.match(replies[2],/in progress/);
 });
+test('full reply capacity refuses fresh mutations at ingress and worker admission',async t=>{
+  const f=await fixture(t); await f.bind(); const one=incoming('followup',1000), two=incoming('followup',1001);
+  const receipts=Object.fromEntries(Array.from({length:256},(_,i)=>[String(BigInt(one.id)-BigInt(i+1)),'sent']));
+  const key=discordThreadKey(app,guild,parent,thread);
+  const full=JSON.stringify({kind:'pull_request',repository:repo,number:12,replies:receipts});
+  const first=await f.send(one); assert.ok(first.afterFlush);await first.afterFlush(); // already queued before capacity changed
+  await f.database('plugin_state').where({plugin_id:'discord',state_key:key}).update({value:full,bytes:full.length});
+  const second=await f.send(two);assert.match(second.body,/capacity is full/);assert.ok(!second.afterFlush);
+  const worker=new PluginCommandRunner({...f.options,now:()=>now,lookup:async()=>[{address:'93.184.216.34',family:4}],transport:async()=>{throw Error('must not send')}});
+  assert.equal(await worker.pass(),1);assert.equal(f.calls.length,0);assert.equal((await f.rows())[0].status,'failed');
+});
+test('disable and re-enable scrubs pending Discord input without scrubbing unrelated command data',async t=>{
+  const f=await fixture(t);await f.bind();const ack=await f.send(incoming('followup'));assert.ok(ack.afterFlush);await ack.afterFlush();
+  const old=await f.rows().first();assert.match(old.command_input,/Please add pagination/);
+  const unrelated={...old,delivery_id:'unrelated-command',event_type:'command.example',handler:'example',command_input:'ordinary command'};delete unrelated.id;
+  await f.database('plugin_deliveries').insert(unrelated);
+  await f.store.setEnabled('1','discord',false);await f.store.setEnabled('1','discord',true);
+  const done=await f.rows().where({delivery_id:old.delivery_id}).first(); assert.equal(done.status,'failed'); assert.equal(done.command_input,null);
+  assert.equal((await f.rows().where({delivery_id:'unrelated-command'}).first()).command_input,'ordinary command');
+});

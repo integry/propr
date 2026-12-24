@@ -193,8 +193,9 @@ export async function restartPluginDispatch(trx: Knex, pluginId: string, install
   }).onConflict('plugin_id').merge();
   // Degraded notifications still owed (`degraded_notice`, not merged) are kept: they are sent once they can be.
   // Deliveries that never finished would otherwise run after the restart: they belong to before it.
-  await trx('plugin_deliveries').where({ plugin_id: pluginId }).whereIn('status', ['pending', 'running', 'retrying'])
-    .update({ status: 'failed', manual: false, next_attempt_at: null, error: 'Not delivered: the plugin was disabled' });
+  const unfinished=trx('plugin_deliveries').where({plugin_id:pluginId}).whereIn('status',['pending','running','retrying']);
+  if(pluginId==='discord') await unfinished.clone().where({kind:'command', event_type:'discord.interaction'}).update({command_input:null});
+  await unfinished.update({ status: 'failed', manual: false, next_attempt_at: null, error: 'Not delivered: the plugin was disabled' });
 }
 
 /** Delete the dispatch state and delivery records of an installation (uninstall). */

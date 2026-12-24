@@ -34,6 +34,15 @@ export const storedDiscordCommand = z.strictObject({
   request: discordCommandSchema, repository: z.string().regex(PLUGIN_REPOSITORY_PATTERN), link: discordWorkLink.nullable(), installedAt: z.number(), updatedAt: z.number(),
 });
 export type StoredDiscordCommand = z.infer<typeof storedDiscordCommand>;
+/** A reply reservation remains protected longer than the 24-hour command job life. */
+export function recentDiscordReplies(value:unknown, id:string): Record<string,string> {
+  const cutoff=BigInt(id)-(BigInt(48*3_600_000)<<22n);
+  return Object.fromEntries(entries(value).filter(([key,v])=>validDiscordId(key)&&BigInt(key)>cutoff&&typeof v==='string')) as Record<string,string>;
+}
+export function discordReplyCapacity(value:unknown,id:string) {
+  const replies=entries(value).find(([key])=>key==='replies')?.[1];
+  return Object.keys(recentDiscordReplies(replies,id)).length<256;
+}
 export const DISCORD_THREAD_FLOOR = 'discord-oldest-retired-thread';
 export const discordThreadKey = (app: string, guild: string, parent: string, channel: string) => `discord-thread:${app}:${guild}:${parent}:${channel}`;
 export const discordDeliveryId = (id: string) => `discord-interaction:${id}`;
