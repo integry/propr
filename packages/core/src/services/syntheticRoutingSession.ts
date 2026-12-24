@@ -93,6 +93,7 @@ export class SyntheticRoutingSession {
     return this.service.begin({
       requestedAgentAlias: this.requestedAgentAlias,
       requestedModel: this.requestedModel,
+      taskId: this.taskId,
       requiredTokens: this.requiredTokens,
       physicalAgentEligibility: this.physicalAgentEligibility,
       rejectDotFor: this.rejectDotFor,

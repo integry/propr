@@ -285,3 +285,10 @@ test('revoking account routing while the final quota read is pending prevents ph
   await assert.rejects(run.analyze('hello'), /no longer available/);
   assert.deepEqual(f.calls, []);
 });
+
+test('subcalls forked from an existing durable task retain its physical account binding', async () => {
+  const f = await fixture(); await f.start(); await f.db('tasks').insert({ task_id: 'forked' });
+  const first = f.group(undefined, f.model, 'forked'); const selected = await first.select();
+  assert.equal((await first.fork().select()).physicalAgentAlias, selected.physicalAgentAlias);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+});
