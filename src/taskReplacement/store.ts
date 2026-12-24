@@ -350,8 +350,7 @@ export function createTaskReplacementStore(database: Knex): TaskReplacementStore
             };
             const request: ReplacementRequestRecord = {
                 ...(original.replacementRequest ?? { requestedAt: timestamp }),
-                cause,
-                dispatch,
+                cause, dispatch,
             };
             return database.transaction(async trx => {
                 const claimed = await trx('tasks')

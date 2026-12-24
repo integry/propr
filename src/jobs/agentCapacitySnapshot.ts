@@ -6,6 +6,10 @@ export function jobDataForStorage<T extends AgentCapacityDeferralData>(data: T, 
     if (!agentCapacitySelections) return rest;
     const visible = agentCapacitySelections
         .filter(row => purpose !== 'replacement' || !row.accountScope)
-        .map(({ accountScope: _privateScope, ...selection }) => selection);
+        .map(row => {
+            const selection = { ...row };
+            delete selection.accountScope;
+            return selection;
+        });
     return visible.length ? { ...rest, agentCapacitySelections: visible } : rest;
 }
