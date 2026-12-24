@@ -432,7 +432,13 @@ reservation. Grants expire after twelve hours.
 The existing task network policy is preserved; restricted runs additionally
 capture the effective allowlist and instance-only private-address permissions in the immutable grant. Every gateway request and its DNS re-resolution must pass that captured policy. Catalog identity never overrides a restricted run’s hostname or private-address rules. Core retains per-run request/response accounting, connection reservations and resolution/denial telemetry as a `network.extensions` task event after deactivating the grant and before deleting its row. Telemetry and cleanup failures are logged without replacing the run outcome. The Core API gateway derives its container-reachable address from the existing
 `PROPR_AGENT_MCP_URL` (or `PROPR_INTERNAL_API_URL`) setting and must itself
-be reachable under that policy; library items do not open internal
+be reachable under that policy. On open Docker issue runs with no API-only
+network or explicit route, the default bridge cannot resolve Compose’s `api`
+alias. If configured, ProPR uses its public HTTPS `API_PUBLIC_URL` in place
+of that bundled alias. For a local-only instance, configure a
+`PROPR_AGENT_MCP_URL` reachable from the task network. A connected OAuth
+account and a staged skill do not verify that the agent reached the gateway.
+Library items do not open internal
 network destinations or relax enforced egress restrictions.
 
 Provider launch arguments contain gateway URLs and environment **names** only.
