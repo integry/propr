@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Automatic provider account selection**: opt in separately for Codex or Claude to rotate new tasks across healthy accounts with the selected model and verified quota. Existing account pins and cross-agent synthetic pools are unchanged.
+
 - **Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Claude model catalog
   (`llm-claude-opus56`, `llm-claude-sonnet56`, 1M context). Opus 5.6 is now the
   default Claude model and the target of the plain `opus` alias; Sonnet 5.6 is

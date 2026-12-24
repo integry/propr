@@ -11,6 +11,10 @@ ProPR runs coding work through configurable agents. Each agent is a CLI tool tha
 
 The canonical catalog lives in `packages/shared/src/modelDefinitions.ts`. The tables below reflect that file; if they ever disagree, the source file wins. Custom model IDs can also be added per agent in the Web UI (**AI Agents**) or with `propr agent add`.
 
+## Use multiple accounts for the same model
+
+If you have two Codex accounts, open **Coding agents → Direct agents → Account switching** and turn on **Codex**. In the repository or task model selector, choose **Codex accounts (automatic)** and the exact model. New runs take turns between eligible accounts; selecting a named account still pins work to that account. Claude can be enabled separately. For prerequisites, usage limits and unavailable accounts, see [automatic provider accounts](./synthetic-pools.md#automatic-accounts-for-one-provider). Use [synthetic pools](./synthetic-pools.md) when you want to route across different agents or models.
+
 ## Update the model list
 
 Open **Coding agents** to see whether a newer model catalog is available and when it last changed. This check reads only a small manifest from the official `https://catalog.propr.dev/models/v1/` feed. An administrator with permission to manage agents can apply the advertised revision, then edit an agent and select its new models. Applying does not switch accounts, select a default, grant provider access, update a CLI, or rebuild the image. Without network access, ProPR keeps the last installed list (or the list shipped with ProPR).
