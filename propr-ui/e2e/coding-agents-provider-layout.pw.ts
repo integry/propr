@@ -44,6 +44,10 @@ for(const width of [1440,390]) test(`provider groups are sorted, collapsed and o
   await expect(claude.getByRole('checkbox',{name:/Claude account switching/})).toBeDisabled();
   const groupDisclosure=codex.getByRole('button',{name:/Codex accounts/});
   await expect(groupDisclosure).toHaveAttribute('aria-expanded','false');
+  const controlBox = (await switchbox.locator('..').boundingBox())!;
+  const disclosureBox = (await groupDisclosure.boundingBox())!;
+  if (width === 1440) expect(controlBox.x).toBeGreaterThanOrEqual(disclosureBox.x + disclosureBox.width - 1);
+  else expect(controlBox.y).toBeGreaterThanOrEqual(disclosureBox.y + disclosureBox.height - 1);
   await expect(codex.getByRole('button',{name:'More actions for codex-tg',includeHidden:true})).toBeHidden();
   await expect(scope.getByText('Dot worker setup',{exact:true})).toBeHidden();
   await scope.screenshot({path:testInfo.outputPath('providers-collapsed.png')});
@@ -124,8 +128,7 @@ for(const width of [320,390]) test(`collapsed group capacity and Dot setup statu
     const switchBox=await checkbox.locator('..').boundingBox();
     const groupBox=await summary.boundingBox();
     expect(switchBox!.height).toBeGreaterThanOrEqual(35);
-    if(width===320) expect(switchBox!.y).toBeGreaterThanOrEqual(groupBox!.y+groupBox!.height-1);
-    else expect(switchBox!.x).toBeGreaterThanOrEqual(groupBox!.x+groupBox!.width-1);
+    expect(switchBox!.y).toBeGreaterThanOrEqual(groupBox!.y+groupBox!.height-1);
     expect(await provider.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
   }
   expect(await scope.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
