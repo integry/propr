@@ -19,7 +19,7 @@ import {
 } from './prCommentJobHelpers.js';
 import { localizeContentImages } from './issueJobHelpers.js';
 import { hasUnverifiedPRCommentAttempt, assertVerifiedPRCommentAttempt } from './prCommentLaunchEvidence.js';
-import { eligibleCiComments, omitWithdrawnCiReports, pullRequestJobAllowed } from './prCommentLabelGate.js';
+import { eligibleCiComments, omitWithdrawnCiReports, pullRequestJobEligibility } from './prCommentLabelGate.js';
 import { isUnresolvedPRCommentModel, rethrowPRCommentModelAdmissionError } from './prCommentModelAdmissionError.js';
 import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
@@ -132,7 +132,7 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
         job.data.llm = modelOverride;
     }
     const { branchName: jobBranchName, llm: jobLlm, llmOverride } = job.data;
-    const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand, requiresProcessingLabel: job.data.requiresProcessingLabel };
+    const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
     return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, llmOverride, modelOverrideRequests, llmWithoutOverride, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
 }
 
@@ -223,10 +223,14 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     const prCommentsForValidation = allCommentsForValidation.filter(c => !('diff_hunk' in c));
     const existingComments = await validateAndFilterComments(commentsToProcess, allCommentsForValidation, pullRequestNumber, correlatedLogger);
     if (existingComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
-    const { eligible: validatedComments, withdrawnIds: withdrawnCiIds } = await eligibleCiComments(existingComments, prData.data.labels, prCommentsForValidation, botUsername);
-    if (!validatedComments.length) return { skip: true, reason: 'missing_required_label' };
-    // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
-    if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
+    const ci = await eligibleCiComments(existingComments, prData.data.labels, prCommentsForValidation, botUsername);
+    if (!ci.eligible.length) return { skip: true, reason: 'missing_required_label' };
+    // A processing label opts the PR in. Filter withdrawn provider requests before
+    // evaluating unrelated explicit commands so neither policy widens the other.
+    const gate = await pullRequestJobEligibility(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: ci.eligible, correlationId: context.correlationId });
+    if (!gate.allowed) return { skip: true, reason: 'missing_required_label' };
+    const validatedComments = gate.eligible;
+    const withdrawnCiIds = gate.withdrawnIds || ci.withdrawnIds ? new Set([...(gate.withdrawnIds ?? []), ...(ci.withdrawnIds ?? [])]) : undefined;
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
     const llm = resolveRunModel(context, prData.data.labels, unprocessedComments);

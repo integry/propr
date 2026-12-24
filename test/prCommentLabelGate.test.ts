@@ -81,17 +81,28 @@ test('a delayed mixed batch drops only automatic CI fixes when ownership changed
     }
 });
 
-test('external plugin prose requires current processing label even if it matches a trigger keyword or command mode', async () => {
+test('external plugin prose requires current processing label even after queue handoff or mixed-batch restore', async () => {
     const { db } = await import('@propr/core');
+    const { pullRequestJobEligibility, omitWithdrawnCiReports } = await import('../src/jobs/prCommentLabelGate.js');
     await setPersistedConfig(db, 'primary_processing_labels', ['tracked']);
     await setPersistedConfig(db, 'pr_label', 'propr');
     await setPersistedConfig(db, 'ai_primary_tag', 'AI');
-    const data = { requiresProcessingLabel: true };
-    assert.equal(await allowed(['tracked'], data), true);
-    assert.equal(await allowed(['propr'], data), true);
-    assert.equal(await allowed([], data, '@propr please fix this'), false);
-    assert.equal(await allowed([], { ...data, commandMode: 'review' }), false);
+    // Simulate the durable comments restored by a new drain job with no original job metadata.
+    const external = { ...comment('@propr please fix this'), author: 'plugin:slack', requiresProcessingLabel: true as const };
+    const recovered = JSON.parse(JSON.stringify(external)) as typeof external;
+    const gate = (labels: string[], data = {}, comments = [recovered]) =>
+        pullRequestJobAllowed(labels.map(name => ({ name })), PRIMARY, { data, comments, correlationId: 'c' });
+    assert.equal(await gate(['tracked']), true);
+    assert.equal(await gate(['propr']), true);
+    assert.equal(await gate([]), false);
+    assert.equal(await gate([], { commandMode: 'review' }), false);
+    const manual = { ...comment('/review'), id: 2 };
+    assert.equal(await gate([], { commandMode: 'review' }, [recovered, manual as typeof recovered]), true);
+    const withdrawn = await pullRequestJobEligibility([], PRIMARY, { data: { commandMode: 'review' }, comments: [recovered, manual], correlationId: 'mixed' });
+    assert.equal(withdrawn.allowed, true);
+    assert.deepEqual(withdrawn.eligible, [manual]);
+    assert.deepEqual(omitWithdrawnCiReports([recovered, manual], withdrawn.withdrawnIds), [manual]);
     await setPersistedConfig(db, 'primary_processing_labels', ['new-label']);
-    assert.equal(await allowed(['tracked'], data), false, 'fresh policy even when local cache or primary labels are stale');
-    assert.equal(await allowed(['new-label'], data), true);
+    assert.equal(await gate(['tracked']), false, 'fresh policy even when local cache or primary labels are stale');
+    assert.equal(await gate(['new-label']), true);
 });

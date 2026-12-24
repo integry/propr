@@ -58,7 +58,7 @@ export interface PRJobContext {
     isBatchJob: boolean;
     commentsToProcess: UnprocessedComment[];
     /** The job's command, for the processing-label gate; absent counts as a plain follow-up. */
-    jobRequest?: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand' | 'requiresProcessingLabel'>;
+    jobRequest?: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand'>;
 }
 
 interface ProcessingState {
