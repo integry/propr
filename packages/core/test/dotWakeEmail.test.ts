@@ -16,6 +16,8 @@ import { up, down } from '../src/db/migrations/20261221000000_add_dot_wake_email
 import { up as routes, down as removeRoutes } from '../src/db/migrations/20261222000000_add_dot_worker_wake_routes.js';
 import { type WakeDirectory } from '../src/agents/dot/dotWakeRoutes.js';
 
+import { up as routing } from '../src/db/migrations/20261223000000_add_dot_repo_worker_routing.js';
+
 const recipient = 'unit@dotmail.com';
 const relay = { DOT_WAKE_SMTP_HOST: 'mail.example.test', DOT_WAKE_FROM: 'notices@example.test',
     DOT_WAKE_SMTP_USER: 'fixture', DOT_WAKE_SMTP_PASSWORD: 'fake-password' };
@@ -25,7 +27,7 @@ async function fixture(t: TestContext) {
     const db = knex(config), peer = knex(config);
     await peer.raw('PRAGMA busy_timeout = 10'); await db.raw('PRAGMA busy_timeout = 10');
     t.after(async () => { await Promise.all([db.destroy(), peer.destroy()]); await rm(dir, { recursive: true, force: true }); });
-    for (const migration of [work, plan, merge, defaults, reviews, up, routes]) await migration(db);
+    for (const migration of [work, plan, merge, defaults, reviews, up, routes, routing]) await migration(db);
     const now = 1_798_000_000_000, sent: string[] = [];
     const queue = new DotAgentQueue(db, () => now);
     const enqueue = (id: string, expiry = now + 3_600_000) => queue.enqueue({
@@ -38,7 +40,7 @@ async function fixture(t: TestContext) {
 }
 test('real queue: opt-in, no retroactive or duplicate notices; an external wake never claims an assignment', async t => {
     const { db, enqueue, enable, sent, options, count, queue } = await fixture(t);
-    assert.deepEqual(await getDotWakeSettings(db, {}, emptyDirectory), { enabled: false, sender: null, recipient: '', relayConfigured: false, workers: [] });
+    assert.deepEqual(await getDotWakeSettings(db, {}, emptyDirectory), { enabled: false, sender: null, recipient: '', relayConfigured: false, workers: [], repositories: [], repoRouting: {} });
     await enqueue('before'); await enable(); assert.equal(await count(), 0);
     await enqueue('before'); assert.equal(await count(), 0);
     await enqueue('new'); await enqueue('new');
@@ -113,7 +115,7 @@ test('per-worker shared queue: stable identities, one wake per burst, fair selec
     const { a, b, directory } = workers();
     await enqueue('old');
     await saveDotWakeSettings(db, a, relay, directory); await saveDotWakeSettings(db, b, relay, directory);
-    assert.deepEqual((await getDotWakeSettings(db, relay, directory)).workers, [a, b]);
+    assert.deepEqual((await getDotWakeSettings(db, relay, directory)).workers, [a, b].map(w => ({ ...w, lastCheckedAt: null })));
     await assert.rejects(saveDotWakeSettings(db, { recipient, enabled: true }, relay, directory), /Disable connected/);
     const send = { ...options, directory };
     assert.equal(await dispatchDotWake(db, send), 'idle');
@@ -170,4 +172,40 @@ test('editing a worker to a new mailbox does not inherit the previous mailbox’
     await saveDotWakeSettings(db, changed, relay, directory);
     await enqueue('again'); assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 300_000 }), 'sent');
     assert.deepEqual(sent, [a.recipient, changed.recipient]);
+});
+
+test('repo-specific mail survives another repo’s cooldown, never wakes an unselected Dot, preserves single-address fallback', async t => {
+    const { db, now, options, sent, queue, enqueue, enable } = await fixture(t);
+    const { a, b, registry } = workers(), second = 'example/second';
+    const directory: WakeDirectory = { registrations: async () => registry, repositories: async () => ['example/private', second] };
+    await saveDotWakeSettings(db, a, relay, directory); await saveDotWakeSettings(db, b, relay, directory);
+    const ref = ({ connectionId, generation }: typeof a) => ({ connectionId, generation });
+    await saveDotWakeSettings(db, { repository: 'example/private', connections: [ref(b)] }, relay, directory);
+    await saveDotWakeSettings(db, { repository: second, connections: [ref(a)] }, relay, directory);
+    await enqueue('1-first'); await queue.enqueue({ id: '2-second', repository: second, kind: 'execute', prompt: 'fixture', model: 'dot', expiresAt: now + 3_600_000 });
+    assert.equal(await dispatchDotWake(db, { ...options, directory }), 'sent');
+    assert.equal(await dispatchDotWake(db, { ...options, directory }), 'idle');
+    assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 300_000 }), 'sent');
+    assert.deepEqual(sent, [b.recipient, a.recipient]);
+    await saveDotWakeSettings(db, { ...a, enabled: false }, relay, directory); await saveDotWakeSettings(db, { ...b, enabled: false }, relay, directory);
+    await enable(); await enqueue('pinned');
+    assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 600_000 }), 'idle');
+    await saveDotWakeSettings(db, { repository: 'example/private', connections: [] }, relay, directory);
+    await enqueue('unpinned'); assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 600_001 }), 'sent');
+    assert.deepEqual(sent, [b.recipient, a.recipient, recipient]);
+});
+
+test('fallback-only mailbox stays queued until its recipient can claim the repository turn', async t => {
+    const { db, now, options, sent, queue, enqueue, count } = await fixture(t);
+    const { a, b, directory } = workers();
+    const ref = ({ connectionId, generation }: typeof a) => ({ connectionId, generation });
+    await saveDotWakeSettings(db, a, relay, directory);
+    await saveDotWakeSettings(db, { repository: 'example/private', connections: [ref(a), ref(b)] }, relay, directory);
+    await db('dot_repo_worker_cursor').insert({ repository: 'example/private', last_id: a.connectionId, last_generation: a.generation, claimed_at: now });
+    await enqueue('pending');
+    assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 10_000 }), 'idle');
+    assert.equal(await count(), 1); assert.deepEqual(sent, []);
+    assert.equal(await dispatchDotWake(db, { ...options, directory, now: () => now + 30_000 }), 'sent');
+    assert.deepEqual(sent, [a.recipient]);
+    assert.equal((await queue.read('pending'))?.state, 'pending');
 });

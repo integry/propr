@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { closeConnection, DotCheckoutStore, type DotCheckoutPin } from '@propr/core';
+import { activeDotOAuthRegistrations, closeConnection, DotCheckoutStore, saveDotWakeSettings, type DotCheckoutPin } from '@propr/core';
 import { admin, call, fixture, repo, tool, toolValue } from './dotWorkerOAuth.fixture.js';
 
 after(closeConnection);
@@ -151,6 +151,12 @@ test('text tools require the current worker grant, monitored repository, execute
   } finally { deadline.abort(); release.resolve(); }
   reject(await inFlight);
   reject(await tool(f, token, LIST, fence));
+  // This part tests replacement of a lease by the SAME grant. Explicitly pin
+  // the repository to that grant instead of relying on the old first-poller policy.
+  const ownerId = (await f.workerOAuth.verifyAccessToken(token)).extra.grantId;
+  const owner = (await activeDotOAuthRegistrations(f.database)).find(r => r.id === ownerId)!;
+  await saveDotWakeSettings(f.database, { repository: repo, connections: [{ connectionId: owner.id, generation: owner.generation }] });
+  assert.deepEqual(toolValue(await tool(f, other.access_token, 'claim_dot_work', { repository: repo })), { assignment: null });
   const { assignment } = toolValue(await tool(f, token, 'claim_dot_work'));
   assert.equal(assignment.id, fence.id);
   assert.notEqual(assignment.lease, fence.lease);
@@ -222,4 +228,42 @@ test('large tracked assets do not block bounded text fallback, but the archive s
   } });
   assert.equal(binary.status, 404);
   assert.equal(await binary.text(), '');
+});
+
+
+test('an expired unpinned checkout lease rotates to the next Dot without conveying old checkout or completion authority', async t => {
+  const { f, token, activate } = await checkoutFixture(t);
+  const { pin, fence } = await activate();
+  const { access_token: other } = await f.connect();
+  await f.database('dot_agent_work').where({ id: pin.id }).update({ lease_expires_at: Date.now() - 1 });
+  assert.deepEqual(toolValue(await tool(f, token, 'claim_dot_work', { repository: repo })), { assignment: null });
+  const { assignment } = toolValue(await tool(f, other, 'claim_dot_work', { repository: repo }));
+  assert.equal(assignment.id, pin.id);
+  assert.notEqual(assignment.lease, fence.lease);
+  const successor = { ...fence, lease: assignment.lease };
+  assert.equal((await tool(f, other, LIST, successor)).json.result.isError, undefined);
+  reject(await tool(f, token, LIST, fence));
+  reject(await tool(f, token, LIST, successor));
+  reject(await tool(f, other, LIST, fence));
+  const result = { status: 'succeeded', summary: 'Synthetic fixture' };
+  const { repository, id, lease } = fence;
+  assert.deepEqual(toolValue(await tool(f, token, 'complete_dot_work', { repository, id, lease, result })), { accepted: false });
+  assert.deepEqual(toolValue(await tool(f, token, 'complete_dot_work', { repository, id, lease: successor.lease, result })), { accepted: false });
+  assert.deepEqual(toolValue(await tool(f, other, 'complete_dot_work', { repository, id, lease: successor.lease, result })), { accepted: true });
+});
+
+test('an unresponsive next Dot cannot indefinitely reserve an expired checkout lease', async t => {
+  const { f, token, activate } = await checkoutFixture(t);
+  const { pin, fence } = await activate(); await f.connect();
+  await f.database('dot_agent_work').where({ id: pin.id }).update({ lease_expires_at: Date.now() - 1 });
+  assert.deepEqual(toolValue(await tool(f, token, 'claim_dot_work', { repository: repo })), { assignment: null });
+  // Age the arbitration window, not the original work deadline. No sleeps or
+  // changes to the immutable pinned checkout; the silent grant never polls.
+  const before = Date.now() - 31_000;
+  await f.database('dot_repo_worker_cursor').where({ repository: repo }).update({ claimed_at: before });
+  await f.database('dot_agent_work').where({ id: pin.id }).update({ enqueued_at: before });
+  const { assignment } = toolValue(await tool(f, token, 'claim_dot_work', { repository: repo }));
+  assert.equal(assignment.id, fence.id); assert.notEqual(assignment.lease, fence.lease);
+  assert.equal((await tool(f, token, LIST, { ...fence, lease: assignment.lease })).json.result.isError, undefined);
+  reject(await tool(f, token, LIST, fence));
 });

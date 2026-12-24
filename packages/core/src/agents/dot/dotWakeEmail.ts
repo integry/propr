@@ -1,8 +1,10 @@
 import type { Knex } from 'knex';
+import { getDotRoutingSettings, saveDotRepoRoute, type DotRoutingSettings } from './dotRepoRoutingSettings.js';
 import { isSqliteContentionError } from '../../db/sqliteRetry.js';
 import { dotWakeRelayFrom, normalizeDotWakeRecipient, sendDotWakeEmail } from './dotWakeTransport.js';
 
-import { chooseWorker, recordWakeAttempt, readWorkerRoutes, ROUTES, wakeDirectory, writeWorkerRoute, type WakeDirectory, type WakeWorker } from './dotWakeRoutes.js';
+import { allowedMailWorkers, selectWakeBatch } from './dotWakeBatch.js';
+import { recordWakeAttempt, readWorkerRoutes, ROUTES, wakeDirectory, writeWorkerRoute, type WakeDirectory } from './dotWakeRoutes.js';
 
 const SETTINGS = 'dot_wake_settings';
 const PENDING = 'dot_wake_pending';
@@ -11,18 +13,20 @@ const COOLDOWN_MS = 5 * 60_000;
 const CHECK_MS = 10_000;
 
 type SettingsRow = { id: number; enabled: number; recipient: string; next_attempt_at: number; revision: number };
-export interface DotWakeSettings { enabled: boolean; recipient: string; sender: string | null; relayConfigured: boolean; workers: WakeWorker[] }
+export interface DotWakeSettings extends DotRoutingSettings { enabled: boolean; recipient: string; sender: string | null; relayConfigured: boolean }
 
 /** Private administrator surface. The SMTP user and password never leave the transport. */
 export async function getDotWakeSettings(db: Knex, env = process.env, directory = wakeDirectory): Promise<DotWakeSettings> {
+    if (!db.isTransaction) return db.transaction(tx => getDotWakeSettings(tx, env, directory));
     const row = await db<SettingsRow>(SETTINGS).where(SINGLETON).first('enabled', 'recipient');
     const sender = dotWakeRelayFrom(env);
-    return { enabled: Boolean(row?.enabled), recipient: row?.recipient ?? '', sender, relayConfigured: sender !== null, workers: await readWorkerRoutes(db, directory) };
+    return { enabled: Boolean(row?.enabled), recipient: row?.recipient ?? '', sender, relayConfigured: sender !== null, ...await getDotRoutingSettings(db, directory) };
 }
 
 export async function saveDotWakeSettings(db: Knex, input: unknown, env = process.env, directory = wakeDirectory): Promise<void> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Expected wake preferences.');
     const value = input as Record<string, unknown>, scoped = 'connectionId' in value;
+    if ('repository' in value) return saveDotRepoRoute(db, value, directory);
     const allowed = scoped ? ['enabled', 'recipient', 'connectionId', 'generation', 'label'] : ['enabled', 'recipient'];
     if (Object.keys(value).some(k => !allowed.includes(k)) || typeof value.enabled !== 'boolean'
         || typeof value.recipient !== 'string') throw new TypeError('Expected enabled and recipient.');
@@ -71,17 +75,18 @@ export async function dispatchDotWake(db: Knex, options: DispatchOptions = {}): 
             next_attempt_at: now + COOLDOWN_MS,
         }).returning(['enabled', 'recipient', 'revision']);
         if (!row) return null;
-        const live = tx(PENDING).join('dot_agent_work as work', 'work.id', `${PENDING}.work_id`)
-            .whereIn('work.state', ['pending', 'awaiting']).where('work.work_expires_at', '>', now);
-        const worker = row.enabled ? undefined : await chooseWorker(tx, directory);
-        if (!row.enabled) live.whereRaw('work.repository IN (SELECT value FROM json_each(?))',
-            [JSON.stringify(worker ? await directory.repositories(tx) : [])]);
-        const work = await live.first('work.id', 'work.repository');
-        await tx(PENDING).del();
-        if (!work) {
+        const batch = await selectWakeBatch(tx, directory, !!row.enabled, now);
+        if (batch === 'deferred') {
+            // No SMTP reservation yet: retain the wake for the next dispatch tick.
             await tx(SETTINGS).where(SINGLETON).update({ next_attempt_at: 0 });
             return null;
         }
+        if (!batch) {
+            await tx(PENDING).del();
+            await tx(SETTINGS).where(SINGLETON).update({ next_attempt_at: 0 });
+            return null;
+        }
+        const { worker, work } = batch;
         // Coalescing by mailbox is independent of worker identity and shared across API replicas.
         // Include legacy sends so opting into scoped mode cannot give that same mailbox priority.
         await recordWakeAttempt(tx, worker?.recipient ?? row.recipient, now);
@@ -95,12 +100,12 @@ export async function dispatchDotWake(db: Knex, options: DispatchOptions = {}): 
     // Cancel a prepared handoff if settings changed. Mail already accepted by SMTP cannot be recalled.
     const current = await db.transaction(async tx => {
         if (!await tx(SETTINGS).where({ ...SINGLETON, enabled: reserved.worker ? 0 : 1, revision: reserved.revision }).first('id')) return false;
-        if (!reserved.worker) return true;
+        if (!reserved.worker) return !await tx('dot_repo_worker_routes').where({ repository: reserved.work.repository }).first('repository');
         const { connectionId, generation, recipient } = reserved.worker;
         if (!(await directory.repositories(tx)).includes(reserved.work.repository)) return false;
         if (!await tx('dot_agent_work').where({ id: reserved.work.id }).whereIn('state', ['pending', 'awaiting'])
             .where('work_expires_at', '>', clock()).first('id')) return false;
-        return (await readWorkerRoutes(tx, directory)).some(w => w.enabled && w.connectionId === connectionId
+        return (await allowedMailWorkers(tx, reserved.work.repository, await readWorkerRoutes(tx, directory))).some(w => w.enabled && w.connectionId === connectionId
             && w.generation === generation && w.recipient === recipient);
     });
     if (!current) return 'idle';

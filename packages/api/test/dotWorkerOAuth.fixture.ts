@@ -14,6 +14,9 @@ import { up as addPlan } from '../../core/src/db/migrations/20261216010000_add_d
 import { up as addMerge } from '../../core/src/db/migrations/20261216020000_add_dot_merge_snapshot.js';
 import { up as addDefaults } from '../../core/src/db/migrations/20261216030000_add_dot_subagent_defaults.js';
 import { up as addReviewWindow } from '../../core/src/db/migrations/20261217233000_add_dot_review_claim_window.js';
+import { up as addWake } from '../../core/src/db/migrations/20261221000000_add_dot_wake_email.js';
+import { up as addWakeRoutes } from '../../core/src/db/migrations/20261222000000_add_dot_worker_wake_routes.js';
+import { up as addRouting } from '../../core/src/db/migrations/20261223000000_add_dot_repo_worker_routing.js';
 import { configureDemoMode } from '../demoMode.js';
 import type { GitHubUser } from '../authTypes.js';
 import { DOT_WORKER_MCP_PATH, DOT_WORKER_SCOPE, type McpConfig } from '../mcp/config.js';
@@ -39,7 +42,7 @@ export const secondAdmin: GitHubUser = {
 };
 export type Tokens = { access_token: string; refresh_token: string; scope: string; expires_in: number };
 
-export async function fixture(t: TestContext, extraEnv = {}) {
+export async function fixture(t: TestContext, extraEnv = {}, filename = ':memory:') {
   const key = randomBytes(32);
   const config: McpConfig = { origin, instanceId: 'fixture-dot-oauth', resource: ordinary, encryptionKey: key };
   const environment = { MCP_ENABLED: 'true', MCP_CONNECT_TRUST: 'false', MCP_PUBLIC_ORIGIN: origin,
@@ -48,7 +51,7 @@ export async function fixture(t: TestContext, extraEnv = {}) {
   Object.assign(process.env, environment);
   configureDemoMode(false);
   invalidateMcpConfigCache();
-  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  const database = knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true });
   const marked = new Map<string, { value: string; expiresAt: number }>();
   const redis = {
     isReady: true,
@@ -92,7 +95,7 @@ export async function fixture(t: TestContext, extraEnv = {}) {
   await createMcpAdmin(database);
   await createAccessLog(database);
   await createWork(database);
-  for (const up of [addPlan, addMerge, addDefaults, addReviewWindow]) await up(database);
+  for (const up of [addPlan, addMerge, addDefaults, addReviewWindow, addWake, addWakeRoutes, addRouting]) await up(database);
   await database('instance_members').insert([admin, secondAdmin].map(user => ({
     github_user_id: user.id, github_username: user.username, role: 'admin', source: 'local',
   })));

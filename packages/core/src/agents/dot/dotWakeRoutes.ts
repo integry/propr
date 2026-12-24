@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import type { Knex } from 'knex';
 import type { ActiveDotOAuthRegistration } from './dotOAuthRegistration.js';
 
+export function nextRegistered(ids: string[], lastId?: string): string | undefined {
+    if (!lastId) return undefined; // first turn: first eligible poll, no delay
+    const sorted = [...ids].sort();
+    return sorted.find(id => id > lastId) ?? sorted[0];
+}
+
 export const ROUTES = 'dot_worker_wake_routes';
 export type WakeDirectory = {
     registrations: (db: Knex) => Promise<ActiveDotOAuthRegistration[]>;
@@ -55,8 +61,10 @@ export async function recordWakeAttempt(tx: Knex.Transaction, recipient: string,
 }
 
 /** One live compatible worker per burst. A wake is a hint, not an assignment. */
-export async function chooseWorker(tx: Knex.Transaction, directory: WakeDirectory): Promise<WakeWorker | undefined> {
-    const active = (await readWorkerRoutes(tx, directory)).filter(w => w.enabled);
+export async function chooseWorker(tx: Knex.Transaction, roster: WakeWorker[], preferred?: string): Promise<WakeWorker | undefined> {
+    const active = roster.filter(w => w.enabled);
+    const next = active.find(w => w.connectionId === preferred);
+    if (next) return next;
     if (!active.length) return;
     // Keep history across revocation, newly consented grants and address edits, without retaining
     // raw former mailboxes or using the mailbox as identity. At most 32 active grants are ranked.

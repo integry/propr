@@ -4306,7 +4306,7 @@ paths:
   /api/config/agents/dot/wake-email:
     get:
       operationId: getDotWakeEmail
-      summary: Read Dot email wake-up settings
+      summary: Read Dot routing and email wake-up settings
       description: Requires the `instance.manage_agents` instance permission.
       tags:
         - Agents
@@ -4331,9 +4331,9 @@ paths:
       x-legacy-error: true
     put:
       operationId: putDotWakeEmail
-      summary: Save Dot email wake-up settings
+      summary: Save Dot routing or email wake-up settings
       description: |-
-        Does not send an email or change polling or queued work.
+        Optional wake preferences never send mail directly. Repository selection applies to new claims, not existing leases.
 
         Requires the `instance.manage_agents` instance permission.
       tags:
@@ -4351,7 +4351,7 @@ paths:
         "204":
           description: Settings saved.
         "400":
-          description: The settings are invalid or the SMTP relay is not configured.
+          description: The settings or repository selection are invalid, stale, or cannot be enabled.
           content:
             application/json:
               schema:
@@ -15381,6 +15381,34 @@ components:
         recipient:
           type: string
           description: A single Dot email address, or an empty string when disabled.
+        repositories:
+          type: array
+          items:
+            type: string
+          description: Enabled monitored repositories.
+        repoRouting:
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties:
+            maxItems: 32
+            type: array
+            items:
+              type: object
+              properties:
+                connectionId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                generation:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              required:
+                - connectionId
+                - generation
+              additionalProperties: false
+          description: Explicit pins per repository, including inactive connections. Missing or empty means use all eligible connections.
         workers:
           type: array
           items:
@@ -15402,12 +15430,20 @@ components:
               label:
                 type: string
                 maxLength: 80
+              lastCheckedAt:
+                anyOf:
+                  - type: string
+                    format: date-time
+                    pattern: ^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$
+                  - type: "null"
+                description: Most recent successful work check on this registration, not a live availability signal.
             required:
               - enabled
               - recipient
               - connectionId
               - generation
               - label
+              - lastCheckedAt
             additionalProperties: false
           description: Currently eligible Dot worker connections; names and email addresses do not authorize a worker.
         relayConfigured:
@@ -15421,6 +15457,8 @@ components:
       required:
         - enabled
         - recipient
+        - repositories
+        - repoRouting
         - workers
         - relayConfigured
         - sender
@@ -15464,7 +15502,52 @@ components:
             - generation
             - label
           additionalProperties: false
-      description: Change the optional Dot email wake-up preferences.
+        - type: object
+          properties:
+            repository:
+              type: string
+              maxLength: 255
+            connections:
+              maxItems: 32
+              type: array
+              items:
+                type: object
+                properties:
+                  connectionId:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  generation:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                required:
+                  - connectionId
+                  - generation
+                additionalProperties: false
+            expectedConnections:
+              maxItems: 32
+              type: array
+              items:
+                type: object
+                properties:
+                  connectionId:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  generation:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                required:
+                  - connectionId
+                  - generation
+                additionalProperties: false
+          required:
+            - repository
+            - connections
+          additionalProperties: false
+      description: Set a repository route, name a worker, or change optional email wake-up preferences.
     EpicQueueActionError:
       type: object
       properties:

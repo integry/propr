@@ -1021,6 +1021,7 @@ export { noteUsageCredentialChange, usageAccountConfigurationChanged } from './s
 export { changedUsageResults, withheldUsageRow } from './services/accountUsageReadGuard.js';
 export { accountUsageViewRevision, usageSnapshotAccountScopes } from './services/accountUsageIdentity.js';
 
+export { RoutedDotQueue } from './agents/dot/dotClaimRouting.js';
 export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type DotWakeSettings } from './agents/dot/dotWakeEmail.js';
 
 export { dotWorkerRepositoryPattern, monitoredDotWorkerRepositories } from './agents/dot/dotWorkerRepositories.js';

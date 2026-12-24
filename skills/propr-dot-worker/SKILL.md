@@ -22,6 +22,10 @@ Use the connected ProPR **Dot worker** MCP, not ProPR's general-purpose operator
 
 If the worker connection is missing, denied, expired, or authenticated to another instance, stop and ask the operator to reconnect to the intended instance. Do not switch to a general token, a GitHub integration or another destination to work around the grant. Credentials belong in the connection, not in chat or tool arguments. A lease belongs only in the worker calls that require it; do not echo it in user updates, source, or logs.
 
+## Identify this Dot without claiming
+
+If the operator asks which ProPR connection this is, call `get_dot_worker_instructions` and return `workerIdentity.displayName` (or “unnamed”) and `workerIdentity.shortId`. An older server may provide only `workerConnectionId`. Names and codes are for matching the connection under Coding agents → Dot → Connected Dots; they do not authorize a claim. Do not fetch work just to identify a Dot. Repository routing is server-side: a null claim can mean another eligible connection currently has the turn. Do not change repository or retry aggressively to override routing.
+
 ## Claim only what the client can handle
 
 For the baseline foreground OAuth loop, call `claim_dot_work` with these arguments:

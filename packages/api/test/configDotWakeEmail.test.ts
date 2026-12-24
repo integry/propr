@@ -8,16 +8,15 @@ import { configureDemoMode, DEMO_VIEWER_PERMISSIONS, resetConfiguredDemoMode } f
 import { registerRouteEntries } from '../routeRegistry.js';
 import { createDotWakeEmailRoutes } from '../routes/configDotWakeEmail.js';
 
-import { csrf, fixture } from './dotWorkerOAuth.fixture.js';
-import { up as wake } from '../../core/src/db/migrations/20261221000000_add_dot_wake_email.js';
-import { up as routes } from '../../core/src/db/migrations/20261222000000_add_dot_worker_wake_routes.js';
+import { csrf, fixture, repo } from './dotWorkerOAuth.fixture.js';
+
 
 after(closeConnection);
 
 test('Dot wake settings remain private and the write route only saves preferences', async t => {
   const credential = 'TEST-RELAY-CREDENTIAL';
   const unexpected = () => assert.fail('unrelated route called');
-  const settings = { workers: [], enabled: false, recipient: 'dot@example.test', sender: 'relay@example.test', relayConfigured: true };
+  const settings = { workers: [], repositories: [], repoRouting: {}, enabled: false, recipient: 'dot@example.test', sender: 'relay@example.test', relayConfigured: true };
   const writes: unknown[] = [];
   let reads = 0;
   const routes = createDotWakeEmailRoutes({
@@ -78,23 +77,29 @@ test('Dot wake settings remain private and the write route only saves preference
     assert.equal(failed.status, status);
     assert.doesNotMatch(await failed.text(), /TEST-RELAY-CREDENTIAL/);
   }
+  const route = { repository: repo, connections: [], expectedConnections: [] };
+  assert.equal((await send('agent-manager', 'PUT', route)).status, 204);
   assert.equal(reads, 1);
-  assert.deepEqual(writes, [preferences]);
+  assert.deepEqual(writes, [preferences, route]);
 });
 
 test('private roster follows real consent, refresh and Connected apps revocation without sending mail', async t => {
   const f = await fixture(t);
-  await wake(f.database); await routes(f.database);
   const a = await f.connect(), b = await f.connect();
   const id = (await f.workerOAuth.verifyAccessToken(a.access_token)).extra.grantId;
   const otherId = (await f.workerOAuth.verifyAccessToken(b.access_token)).extra.grantId;
   assert.notEqual(id, otherId);
   const list = async () => (await getDotWakeSettings(f.database, {})).workers;
   const original = (await list()).find(w => w.connectionId === id)!;
-  await saveDotWakeSettings(f.database, { ...original, label: 'Fixture Dot', recipient: 'fixture@dotmail.com' }, {});
+  const pin = { connectionId: original.connectionId, generation: original.generation };
+  await saveDotWakeSettings(f.database, { repository: repo, connections: [pin], expectedConnections: [] }, {});
+  const { lastCheckedAt, ...preferences } = original;
+  assert.equal(lastCheckedAt, null);
+  await saveDotWakeSettings(f.database, { ...preferences, label: 'Fixture Dot', recipient: 'fixture@dotmail.com' }, {});
   assert.equal((await f.refresh(a)).status, 200);
   assert.deepEqual((await list()).find(w => w.connectionId === id), { ...original, label: 'Fixture Dot', recipient: 'fixture@dotmail.com' });
   assert.equal((await f.posted('/mcp/apps/revoke', { csrf, grant: id })).status, 302);
   assert.deepEqual((await list()).map(w => w.connectionId), [otherId]);
-  await assert.rejects(saveDotWakeSettings(f.database, original, {}), /no longer active/);
+  assert.deepEqual((await getDotWakeSettings(f.database, {})).repoRouting[repo], [pin]);
+  await assert.rejects(saveDotWakeSettings(f.database, preferences, {}), /no longer active/);
 });
