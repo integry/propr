@@ -30,16 +30,20 @@ test('switches only the requested provider, preserves direct account selections 
   });
   await page.setViewportSize({ width: 1440, height: 900 }); await page.goto('/ai-agents');
   const scope = page.getByTestId('ai-agents-configuration-pane');
-  const switching = scope.getByRole('checkbox', { name: 'Codex account switching' });
+  const switching = scope.getByRole('checkbox', { name: /Codex account switching/ });
   await expect(switching).not.toBeChecked();
+  const group = scope.getByRole('region', { name: 'Codex account group' });
+  await expect(group.getByRole('button', { name: /Codex accounts/ })).toHaveAttribute('aria-expanded', 'false');
+  await group.getByRole('button', { name: /Codex accounts/ }).click();
   const pin = scope.getByRole('button', { name: /Select .* from second in Playground/ }).last();
   await pin.click();
   const selected = page.getByRole('button', { name: /^second: / });
   await switching.click(); await expect(switching).toBeChecked();
-  const group = scope.getByRole('region', { name: 'Codex account group' });
-  await expect(group.getByRole('button', { name: /Codex accounts.*2 configured.*2 eligible.*2 health-ready/ })).toBeVisible();
-  await expect(scope.getByRole('checkbox', { name: 'Claude account switching' })).not.toBeChecked();
-  await expect(scope.getByRole('button', { name: 'More actions for codex-lookalike' })).toBeVisible();
+  await expect(group.getByRole('button', { name: /Codex accounts.*2 configured.*2 ready/ })).toBeVisible();
+  await expect(scope.getByRole('checkbox', { name: /Claude account switching/ })).not.toBeChecked();
+  const claude = scope.getByRole('region', {name:'Claude account group'});
+  await claude.getByRole('button', {name:/Claude accounts/}).click();
+  await expect(claude.getByRole('button', { name: 'More actions for codex-lookalike' })).toBeVisible();
   await expect(selected).toBeVisible();
   for (const width of [320, 390, 459, 460, 1280, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -54,17 +58,24 @@ test('switches only the requested provider, preserves direct account selections 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   }
   await group.getByText('Model coverage (2)', { exact: true }).click();
-  await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toContainText('1 of 2 eligible accounts');
+  await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toContainText('1 of 2 configured candidates');
   await group.getByRole('button', { name: 'Show usage for second' }).click();
   await expect(group.getByRole('region', { name: 'second quota / usage' })).toContainText('Usage tracking is disabled');
+  const disclosure = group.getByRole('button', { name: /Codex accounts/ });
+  await disclosure.press('Enter');
+  await expect(group.getByRole('region', {name:'second quota / usage'})).toBeHidden();
+  await expect(switching).toBeChecked();
+  await disclosure.press('Enter');
+  await expect(group.getByRole('region', {name:'second quota / usage'})).toBeVisible();
+  await expect(group.getByText('Model coverage (2)', {exact:true}).locator('..')).toHaveJSProperty('open',true);
   fail = true; await switching.click();
   await expect(scope.getByRole('alert').filter({ hasText: 'Concurrent configuration change' })).toBeVisible();
   await expect(switching).toBeDisabled();
   fail = false; await scope.getByRole('button', { name: 'Reload settings' }).click();
   await expect(switching).toBeEnabled(); await expect(switching).toBeChecked();
-  await switching.click(); await expect(switching).not.toBeChecked(); await expect(group).toHaveCount(0); await expect(selected).toBeVisible();
+  await switching.click(); await expect(switching).not.toBeChecked(); await expect(group).toBeVisible(); await expect(selected).toBeVisible();
   await scope.getByRole('button', { name: 'Synthetic Pools', exact: true }).click();
-  await expect(scope.getByText('Account switching', { exact: true })).toHaveCount(0);
+  await expect(scope.getByRole('region', {name:'Codex account group'})).toHaveCount(0);
   expect(puts).toHaveLength(3); expect(unexpectedWrites).toEqual([]);
 });
 
@@ -79,13 +90,14 @@ test('a late group save does not discard an open physical account edit', async (
     if (pathname.endsWith('/health')) return route.fulfill({ json: { status: 'ready' } });
   });
   await page.setViewportSize({ width: 1280, height: 900 }); await page.goto('/ai-agents');
-  await page.getByRole('checkbox', { name: 'Codex account switching' }).click();
+  await page.getByRole('region', {name:'Codex account group'}).getByRole('button', {name:/Codex accounts/}).click();
+  await page.getByRole('checkbox', { name: /Codex account switching/ }).click();
   await page.getByRole('button', { name: 'More actions for second' }).click();
   await page.getByRole('menuitem', { name: 'Edit agent' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit agent' });
   const path = editor.getByLabel('Config path');
   await path.fill('~/fixture-pending-edit'); confirmed();
-  await expect(page.getByRole('checkbox', { name: 'Codex account switching', includeHidden: true }).last()).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: /Codex account switching/, includeHidden: true }).last()).toBeChecked();
   await expect(path).toHaveValue('~/fixture-pending-edit');
   await editor.getByRole('button', { name: 'Cancel' }).click();
   expect(directWrites).toBe(0);
@@ -100,17 +112,17 @@ test('uses server eligibility when accounts are excluded, coverage is absent, or
   });
   await page.setViewportSize({ width: 1280, height: 900 }); await page.goto('/ai-agents');
   const group = page.getByRole('region', { name: 'Codex account group' });
-  await expect(group.getByRole('button', { name: /3 configured.*1 eligible.*1 health-ready/ })).toBeVisible();
+  await expect(group.getByRole('button', { name: /3 configured.*ready/ })).toBeVisible();
   await group.getByRole('button', { name: /Codex accounts/ }).click();
   await group.getByText('Model coverage (1)', { exact: true }).click();
-  await expect(group.getByRole('listitem')).toContainText('1 of 1 eligible accounts');
+  await expect(group.getByRole('listitem')).toContainText('1 of 1 configured candidates');
   await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toHaveCount(0);
   await expect(group.getByText(/Some accounts are excluded/)).toBeVisible();
   coverage = { codex: { accountIds: [], models: {} } }; await page.reload();
-  await group.getByRole('button', { name: /3 configured.*0 eligible/ }).click();
+  await group.getByRole('button', { name: /3 configured/ }).click();
   await expect(group.getByText('No model is eligible for automatic routing.')).toBeVisible();
   coverage = undefined; await page.reload();
-  await group.getByRole('button', { name: /Eligibility not checked/ }).click();
+  await group.getByRole('button', { name: /3 configured/ }).click();
   await expect(group.getByText(/Account eligibility is unavailable/)).toBeVisible();
   await expect(group.locator('summary').filter({ hasText: /Model coverage/ })).toHaveCount(0);
 });
@@ -172,14 +184,16 @@ test('all seven physical providers can opt into native groups, with truthful quo
   });
   await page.setViewportSize({width:1440,height:900}); await page.goto('/ai-agents');
   const desktop = page.getByTestId('ai-agents-configuration-pane');
+  await desktop.getByRole('region',{name:'Grok account group'}).getByRole('button',{name:/Grok accounts/}).click();
   const pin = desktop.getByRole('button',{name:/Select .* from grok-two in Playground/});
   await desktop.getByRole('button',{name:'Expand grok-two models'}).click(); await pin.click();
   const selected = page.getByRole('button',{name:/^grok-two: /});
   for (const type of groupTypes) {
-    const checkbox = desktop.getByRole('checkbox',{name:`${labels[type]} account switching`});
+    const checkbox = desktop.getByRole('checkbox',{name:new RegExp(`${labels[type]} account switching`)});
     await expect(checkbox).not.toBeChecked(); await checkbox.click(); await expect(checkbox).toBeChecked();
   }
   await expect(desktop.getByRole('checkbox',{name:'Dot account switching'})).toHaveCount(0);
+  await desktop.getByRole('region',{name:'Dot account group'}).getByRole('button',{name:/Dot accounts/}).click();
   await expect(desktop.getByText(/Dot uses Connected Dots repository routing/)).toBeVisible();
   expect(writes).toEqual([...groupTypes]); expect(wrongWrites).toBe(0);
   await expect(selected).toBeVisible();
@@ -189,11 +203,11 @@ test('all seven physical providers can opt into native groups, with truthful quo
     const scope = width<768 ? page.getByTestId('ai-agents-mobile-configuration-scroll') : desktop;
     for (const type of groupTypes) {
       const group = scope.getByRole('region',{name:`${labels[type]} account group`});
-      const disclosure = group.getByRole('button',{name: new RegExp(`${labels[type]} accounts.*2 configured.*2 eligible`)});
+      const disclosure = group.getByRole('button',{name: new RegExp(`${labels[type]} accounts.*2 configured.*2 ready`)});
       if (await disclosure.getAttribute('aria-expanded')==='false') await disclosure.click();
       await expect(group.getByText(`accounts-${type}`,{exact:true})).toBeVisible();
       const tracked = QUOTA_AWARE_ACCOUNT_PROVIDERS.some(p=>p===type);
-      await expect(disclosure).toContainText(tracked?'Quota-aware rotation':'Round robin');
+      await expect(group.getByText(tracked?/Verified remaining quota is preferred/:/Accounts take turns without quota weighting/)).toBeVisible();
       await expect(group.getByRole('button',{name:`More actions for ${type}-two`})).toBeVisible();
       if (type==='pi'||type==='vibe') {
         await expect(group.getByText(/Quota unknown · Agent Tank/)).toHaveCount(2);
@@ -205,11 +219,11 @@ test('all seven physical providers can opt into native groups, with truthful quo
     }
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   }
-  await desktop.getByRole('checkbox',{name:'Grok account switching'}).click();
-  await expect(desktop.getByRole('region',{name:'Grok account group'})).toHaveCount(0);
+  await desktop.getByRole('checkbox',{name:/Grok account switching/}).click();
+  await expect(desktop.getByRole('region',{name:'Grok account group'})).toBeVisible();
   await expect(desktop.getByRole('region',{name:'Antigravity account group'})).toBeVisible();
   await expect(selected).toBeVisible();
   await desktop.getByRole('button',{name:'Synthetic Pools',exact:true}).click();
-  await expect(desktop.getByText('Account switching',{exact:true})).toHaveCount(0);
+  await expect(desktop.getByRole('region',{name:'Antigravity account group'})).toHaveCount(0);
   expect(wrongWrites).toBe(0);
 });

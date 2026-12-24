@@ -41,6 +41,7 @@ for (const width of [1440, 390, 320]) {
       });
       await page.goto('/ai-agents');
       if (mobile) await page.getByRole('button', { name: 'Configuration', exact: true }).tap();
+      await page.getByRole('button', { name: 'Expand dot configuration and models' }).click();
       const disclosures = mobile ? page.locator('details:visible')
         : page.getByTestId('ai-agents-configuration-pane').locator('details');
       const pending = disclosures.filter({ has: page.getByText('Pending work', { exact: true }) });
