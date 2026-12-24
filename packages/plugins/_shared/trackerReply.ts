@@ -27,6 +27,7 @@ function cost(book: Book): number {
 }
 interface Request {
   source: string; scope: string; run(): Promise<LinkedWorkResult>;
+  checkBeforeWrite: boolean;
   validate(): Promise<boolean>;
   send(text: string): Promise<void>; rateLimited(error: unknown): boolean;
 }
@@ -63,7 +64,13 @@ export async function dispatchTrackerReply(ctx: PluginContext, request: Request)
   const admitted = await claim(ctx, request, owner);
   if (!admitted) return 'duplicate';
   let reply: LinkedWorkResult;
-  try { reply = admitted.reply ?? await request.run(); }
+  try {
+    if (!admitted.reply && request.checkBeforeWrite && !await request.validate()) {
+      await transition(ctx, request, owner, 'done');
+      return 'mapping_changed';
+    }
+    reply = admitted.reply ?? await request.run();
+  }
   catch (error) { await transition(ctx, request, owner, 'retry'); throw error; }
   // Recheck the provider ticket's current routing after the backend completes.
   // No response may be written to a ticket which changed audience or mapping.

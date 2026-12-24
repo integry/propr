@@ -55,6 +55,13 @@ export function assertTrackerComments(name: string, setup: (options?: Options) =
     assert.ok(moved);
     assert.equal(k.calls.length, 1); assert.equal(k.acks.length, 0);
   });
+  test(`${name}: a move during receipt admission fails closed before dispatching follow-up instructions`, async () => {
+    let reads = 0;
+    const k = setup({ changedAudience: () => ++reads > 1 });
+    const e = event('@ProPR Check mobile');
+    await k.fire(e); await k.fire(e, 2);
+    assert.ok(reads >= 2); assert.equal(k.calls.length, 0); assert.equal(k.acks.length, 0);
+  });
   test(`${name}: independent per-action grants and no dangerous alternate commands`, async () => {
     for (const [grant, input] of [['status', '@ProPR Add a regression test'], ['followup', '@ProPR status'], ['both', '@ProPR /deploy main']] as const) {
       const k = setup({ grant });

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { PluginContext, PluginSettingValues } from '@propr/shared';
-import { runLinkedWorkCommand } from './linkedWorkCommands.js';
+import { classifyLinkedCommand, runLinkedWorkCommand } from './linkedWorkCommands.js';
 import { dispatchTrackerReply } from './trackerReply.js';
 import { readTicket } from './trackerRecords.js';
 
@@ -51,6 +51,7 @@ export async function executeTrackerCommand(ctx: PluginContext, command: Tracker
   const reason = await dispatchTrackerReply(ctx, { source: command.source,
     // A cached acknowledgment is never sent after the actor's current grant or linked target changed.
     scope: createHash('sha256').update(JSON.stringify([ticket.r, ticket.n, grants.allowStatus, grants.allowFollowup, current.audience])).digest('hex'),
+    checkBeforeWrite: grants.allowFollowup && classifyLinkedCommand(command.text) === 'followup',
     run: () => runLinkedWorkCommand(ctx, { repository: ticket.r, kind: 'issue', number: ticket.n! }, command.text, command.source, grants),
     validate: async () => {
       const fresh = await command.currentRoute();
