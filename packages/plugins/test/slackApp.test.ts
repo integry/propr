@@ -10,6 +10,8 @@ import { PLUGINS_ROOT, getOfficialPlugin, loadPluginHandlers } from '../src/inde
 import { createTestPluginContext, type ScriptedHttpResponse } from '../testing/index.js';
 import { NOTIFICATION_KINDS } from '../_shared/notifications.js';
 import { issueTitle, quotedRequest, slackPlainText } from '../slack/mentions.js';
+import { explicitProprCommand } from '../slack/cliCommandIntent.js';
+import { CLI_COMMAND_SHAPES } from '../slack/cliCommandShapes.js';
 import { COMMAND_LEASE_MS, beginCommand, mentionKey, moveCommand, readMention } from '../slack/mentionRecords.js';
 import { MAX_THREADS, findThread, rememberThread } from '../slack/threads.js';
 import { CHAT_FIXTURE_EVENTS, CHAT_FIXTURE_SETTINGS, eventInput } from './fixtures/chatEvents.js';
@@ -469,6 +471,28 @@ test('no message contains code, logs, prompt text, tool output or credentials (s
     for (const word of ['Traceback', 'xoxb-', 'diff --git', 'prompt', 'Users land on']) assert.equal(sent.includes(word), false, `${word} in ${sent}`);
   }
   assert.equal(JSON.stringify({ logs: k.logs, results, state: [...k.state] }).includes(SENTINEL), false, 'nor the log lines, results or state');
+});
+
+test('top-level command intent uses complete registered CLI paths and bounded positional syntax, not bare family prefixes', () => {
+  for (const [command, [required, slots]] of Object.entries(CLI_COMMAND_SHAPES)) {
+    assert.equal(explicitProprCommand('propr ' + command), true, command);
+    assert.equal(explicitProprCommand('propr help ' + command), true, command);
+    if (command === 'help') continue;
+    if (required) {
+      const invocation = ['propr', command, ...Array(required).fill('"example value"')].join(' ');
+      assert.equal(explicitProprCommand(invocation), true, invocation);
+    }
+    const prose = ['propr', command, ...Array(slots + 1).fill('example-prose')].join(' ');
+    assert.equal(explicitProprCommand(prose), false, prose);
+  }
+  for (const phrase of ['propr integration fails', 'propr task list UI needs pagination', 'propr repo status badge is wrong', 'propr plan create button is broken',
+    'propr help with onboarding', 'propr task list UI breaks --json', 'propr - integration fails', 'propr __proto__', 'propr constructor']) {
+    assert.equal(explicitProprCommand(phrase), false, phrase);
+  }
+  for (const command of ['propr plugin list', 'propr plan list', 'propr todo list', 'propr help plugin', 'propr logout', 'propr task delete 12',
+    'propr task followup 12 "Add tests"', 'propr repo status owner/repo', 'propr task list --json', 'propr -p owner/repo task list', 'propr help runner status']) {
+    assert.equal(explicitProprCommand(command), true, command);
+  }
 });
 
 test('a linked commands message must directly address the uniquely authorized workspace bot before any work or reply', async () => {
