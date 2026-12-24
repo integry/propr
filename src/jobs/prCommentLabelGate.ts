@@ -15,8 +15,13 @@ const EXPLICIT_COMMANDS = new Set(['review', 'fix', 'validate', 'ultrafix']);
 export async function pullRequestJobAllowed(
     labels: Array<{ name: string }>,
     primaryProcessingLabels: string[],
-    request: { data: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand'>; comments: UnprocessedComment[]; correlationId: string },
+    request: { data: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand' | 'requiresProcessingLabel'>; comments: UnprocessedComment[]; correlationId: string },
 ): Promise<boolean> {
+    // A provider-authorized prose handoff never receives the unlabeled-PR command/keyword exemptions.
+    if (request.data.requiresProcessingLabel) {
+        const { hasValidTriggerLabel } = await import('@propr/core');
+        return hasValidTriggerLabel(labels, { fresh: true });
+    }
     if (labels.some(label => primaryProcessingLabels.includes(label.name))) return true;
     // A plugin command was resolved at intake against the enabled plugins: an explicit request too.
     if (request.data.ultrafixMeta || request.data.pluginCommand || EXPLICIT_COMMANDS.has(request.data.commandMode ?? 'default')) return true;

@@ -97,6 +97,7 @@ export type CommentEventType = 'issue_comment' | 'pull_request_review_comment';
 export interface CommentEventConfig {
     /** Final authorization check for an already-posted scoped prose follow-up. */
     beforeSubmission?: () => Promise<void>;
+    requiresProcessingLabel?: true;
     redisClient: Redis;
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN?: string;
@@ -119,7 +120,7 @@ interface PRJobData extends CommentJobData {
 
 interface CommentContext { eventType: CommentEventType; prNumber: number; owner: string; repo: string }
 interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string }
-interface EnqueueCommentOptions { beforeSubmission?: () => Promise<void>; previewHeadSha?: string; startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
+interface EnqueueCommentOptions { requiresProcessingLabel?: true; beforeSubmission?: () => Promise<void>; previewHeadSha?: string; startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
 type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'ciRequestOrigin' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
@@ -1137,7 +1138,7 @@ export async function dispatchPostedFollowup(
     }
     // Explicit prose submissions preserve their existing direct-queue behavior.
     return enqueueNewCommentJob(comment, comment.user.login, eventContext, {
-        payload, redisClient: config.redisClient, correlationId, jobId: config.jobId, onSubmissionAttempt: config.onSubmissionAttempt, beforeSubmission: config.beforeSubmission,
+        payload, redisClient: config.redisClient, correlationId, jobId: config.jobId, onSubmissionAttempt: config.onSubmissionAttempt, beforeSubmission: config.beforeSubmission, requiresProcessingLabel: config.requiresProcessingLabel,
         PR_FOLLOWUP_TRIGGER_KEYWORDS: [], prefetchedPRData: { branchName: branchName ?? '', prLabels: [] },
     });
 }
@@ -1551,6 +1552,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         } : {}),
         ...(llmOverride ? { llmOverride } : {}),
         ...(ultrafixMeta ? { ultrafixMeta } : {}),
+        ...(options.requiresProcessingLabel ? { requiresProcessingLabel: true as const } : {}),
         ...(options.previewHeadSha ? { previewHeadSha: options.previewHeadSha, commandCommentUpdatedAt: comment.updated_at } : {}),
         ...options.startup,
         ...(pluginCommand ? { pluginCommand } : {}),

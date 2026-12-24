@@ -132,7 +132,7 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
         job.data.llm = modelOverride;
     }
     const { branchName: jobBranchName, llm: jobLlm, llmOverride } = job.data;
-    const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
+    const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand, requiresProcessingLabel: job.data.requiresProcessingLabel };
     return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, llmOverride, modelOverrideRequests, llmWithoutOverride, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
 }
 

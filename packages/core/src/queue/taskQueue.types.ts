@@ -187,6 +187,8 @@ export interface AutoResolveContext {
 }
 
 export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
+    /** Scoped external plugin prose requires a processing label at execution; no keyword or command bypass. */
+    requiresProcessingLabel?: true;
     /** Verified goal parent from the triggering comment; scope alone grants no authority. */
     agentAdmissionParent?: string;
     /** Stable GitHub user ID when a verified triggering recipient is known. */

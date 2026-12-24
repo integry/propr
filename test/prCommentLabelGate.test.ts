@@ -80,3 +80,18 @@ test('a delayed mixed batch drops only automatic CI fixes when ownership changed
         assert.deepEqual(omitWithdrawnCiReports(live, allowed.withdrawnIds).map(c => c.id).sort(), [13, 14, 16, 17, 18, 19]);
     }
 });
+
+test('external plugin prose requires current processing label even if it matches a trigger keyword or command mode', async () => {
+    const { db } = await import('@propr/core');
+    await setPersistedConfig(db, 'primary_processing_labels', ['tracked']);
+    await setPersistedConfig(db, 'pr_label', 'propr');
+    await setPersistedConfig(db, 'ai_primary_tag', 'AI');
+    const data = { requiresProcessingLabel: true };
+    assert.equal(await allowed(['tracked'], data), true);
+    assert.equal(await allowed(['propr'], data), true);
+    assert.equal(await allowed([], data, '@propr please fix this'), false);
+    assert.equal(await allowed([], { ...data, commandMode: 'review' }), false);
+    await setPersistedConfig(db, 'primary_processing_labels', ['new-label']);
+    assert.equal(await allowed(['tracked'], data), false, 'fresh policy even when local cache or primary labels are stale');
+    assert.equal(await allowed(['new-label'], data), true);
+});

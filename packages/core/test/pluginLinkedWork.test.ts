@@ -98,21 +98,22 @@ test('real issue dispatch journals only an open, live, unpublished issue; report
 });
 test('PR follow-ups use registered prose and synthetic attribution; assigned or forked or closed PRs cannot be dispatched', async t => {
   const db = await setup(t); await task(db, 'a', 'completed', { pr_number: 8 });
-  let fork = false, open = true, assigned = false, allowed = true, revokeAfterPost = false, posted = 0, queued = 0;
+  let fork = false, open = true, assigned = false, allowed = true, revokeAfterPost = false, removeBeforePost = false, removeAfterPost = false, labels = [{ name: 'AI' }], posted = 0, queued = 0;
   const auth = async () => { if (!allowed) throw new Error('revoked'); };
   const deps: LinkedDispatchDeps = { installation, database: db, authorize: auth, assignedOnly: async () => true,
+    hasProcessingLabel: async (actual, options) => { assert.equal(options?.fresh, true); return Boolean(actual?.some(label => typeof label !== 'string' && label.name === 'AI')); },
     redis: async () => ({ zrangebyscore: async () => ['w|ready'] }) as unknown as Redis,
     request: async <T>(_t: unknown, route: string, args: Record<string, unknown>) => {
       if (route.startsWith('GET') && route.includes('/issues/')) return { state: 'open', number: 7 } as T;
-      if (route.startsWith('GET')) return { state: open ? 'open' : 'closed', number: 8, head: { ref: 'branch', repo: { full_name: fork ? 'fork/Repo' : repository } }, base: { ref: 'main', repo: { full_name: repository } }, assignees: assigned ? [{}] : [] } as T;
+      if (route.startsWith('GET')) return { state: open ? 'open' : 'closed', number: 8, head: { ref: 'branch', repo: { full_name: fork ? 'fork/Repo' : repository } }, base: { ref: 'main', repo: { full_name: repository } }, assignees: assigned ? [{}] : [], labels } as T;
       assert.equal(args.issue_number, 8); assert.match(String(args.body), /^Follow-up from plugin:slack:\n\n> Please add tests/);
-      assert.match(String(args.body), /registration$/); posted++; if (revokeAfterPost) allowed = false; return { id: 89, created_at: 'date', updated_at: 'date' } as T;
+      assert.match(String(args.body), /registration$/); posted++; if (removeAfterPost) labels = []; if (revokeAfterPost) allowed = false; return { id: 89, created_at: 'date', updated_at: 'date' } as T;
     },
     postedFollowups: async () => ({
-      prepareApiFollowup: async (_r, context, body) => { assert.equal(context.prNumber, 8); return body + ' registration'; },
+      prepareApiFollowup: async (_r, context, body) => { assert.equal(context.prNumber, 8); if (removeBeforePost) labels = []; return body + ' registration'; },
       dispatchPostedFollowup: async (input, _cid, config) => {
         assert.equal(input.userId, 'plugin:slack'); assert.equal(input.comment.user.login, 'plugin:slack');
-        assert.equal(config.jobId, 'pr-plugin-followup-89'); assert.ok(config.beforeSubmission); await config.beforeSubmission(); queued++;
+        assert.equal(config.jobId, 'pr-plugin-followup-89'); assert.ok(config.requiresProcessingLabel); assert.ok(config.beforeSubmission); await config.beforeSubmission(); queued++;
         return { state: 'queued', message: 'queued' };
       },
     }) };
@@ -120,11 +121,22 @@ test('PR follow-ups use registered prose and synthetic attribution; assigned or 
   open = false; assert.equal((await api.followUpLinkedWork(mutation)).state, 'unavailable');
   open = true; fork = true; assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'fork' })).state, 'unavailable');
   fork = false; assigned = true; assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'assignee' })).state, 'unavailable');
-  assigned = false; assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'ok' })).state, 'queued');
+  assigned = false;
+  labels = []; assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'unlabelled' })).state, 'unavailable');
+  assert.equal(posted, 0);
+  labels = [{ name: 'review' }]; assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'explicit-review-created-pr' })).state, 'unavailable');
+  labels = [{ name: 'AI' }]; removeBeforePost = true;
+  assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'withdraw-before-post' })).state, 'unavailable');
+  assert.equal(posted, 0);
+  removeBeforePost = false; labels = [{ name: 'AI' }]; removeAfterPost = true;
+  assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'withdraw-after-post' })).state, 'unknown');
+  assert.equal(posted, 1); assert.equal(queued, 0);
+  removeAfterPost = false; labels = [{ name: 'AI' }];
+  assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'ok' })).state, 'queued');
   revokeAfterPost = true;
   assert.equal((await api.followUpLinkedWork({ ...mutation, sourceId: 'revoked-after-post' })).state, 'unknown');
   allowed = false; await assert.rejects(api.followUpLinkedWork({ ...mutation, sourceId: 'no' }), /revoked/);
-  assert.equal(posted, 2); assert.equal(queued, 1);
+  assert.equal(posted, 3); assert.equal(queued, 1);
 });
 test('interactive invocation rejects changed actor ACL even if database timestamp did not change; no stale outbound ack', async t => {
   const db = await setup(t);
