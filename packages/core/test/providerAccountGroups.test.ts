@@ -224,3 +224,11 @@ test('removing a group during a final runner probe cannot launch its old handle'
   await assert.rejects(pending.analyze('hello'), /no longer available/);
   assert.deepEqual(f.calls, []);
 });
+
+test('reauthenticating the same home while the final runner readiness probe is pending cannot start a call', async () => {
+  const f = await fixture(); await f.start();
+  const session = f.group(); const selection = await session.select();
+  f.onReady(async () => { f.scopes.set(selection.physicalAgentAlias, 'different-login-same-home'); });
+  await assert.rejects(session.analyze('hello'), /confirmed quota/);
+  assert.deepEqual(f.calls, []);
+});

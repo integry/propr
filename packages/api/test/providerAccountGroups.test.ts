@@ -25,20 +25,27 @@ test('operator opt-in is per provider; both endpoints guard access and do not wr
     if (provider) await handlers.putProviderAccountGroup(req, res); else await handlers.getProviderAccountGroups(req, res);
     return { status, body };
   }
-  assert.deepEqual(await call(), { status: 200, body: { providers: [] } });
+  assert.deepEqual(await call(), { status: 200, body: { providers: [], coverage: {} } });
   assert.equal((await call('pi', true)).status, 400);
   assert.equal((await call('codex','yes')).status, 400);
   const rows = ['a','b'].map(alias => ({ id: alias, alias, type: 'codex', enabled: true, configPath: '/fixture/a', supportedModels: ['m'] }));
   await saveConfig('agents', rows, db);
   assert.equal((await call('codex', true)).status, 409);
   rows[1].configPath = '/fixture/b'; await saveConfig('agents', rows, db);
-  assert.deepEqual(await call('codex', true), { status: 200, body: { providers: ['codex'] } });
-  assert.deepEqual(await call('codex', true), { status: 200, body: { providers: ['codex'] } });
+  assert.deepEqual(await call('codex', true), { status: 200, body: { providers: ['codex'], coverage: { codex: { accountIds: ['a','b'], models: { m: 2 } } } } });
+  assert.deepEqual(await call('codex', true), { status: 200, body: { providers: ['codex'], coverage: { codex: { accountIds: ['a','b'], models: { m: 2 } } } } });
   assert.deepEqual(published, ['synthetic_agents_update']);
+  await saveConfig('agents', [...rows, { ...rows[0], id: 'excluded', alias: 'z-env', supportedModels: ['impossible'], envVars: { A: 'B' } },
+    { ...rows[0], id: 'duplicate', alias: 'z-copy', supportedModels: ['duplicate-only'] }], db);
+  assert.deepEqual((await call()).body, { providers: ['codex'], coverage: { codex: { accountIds: ['a','b'], models: { m: 2 } } } });
+  await saveConfig('agents', [], db);
+  assert.deepEqual((await call()).body, { providers: ['codex'], coverage: { codex: { accountIds: [], models: {} } } });
+  await saveConfig('agents', rows, db);
+
   await saveConfig('settings', { default_agent_alias: 'accounts-codex' }, db);
   assert.equal((await call('codex', false)).status, 409);
   await saveConfig('settings', { default_agent_alias: 'a' }, db);
-  assert.deepEqual(await call('codex', false), { status: 200, body: { providers: [] } });
+  assert.deepEqual(await call('codex', false), { status: 200, body: { providers: [], coverage: {} } });
   rows[0].alias = 'accounts-codex'; await saveConfig('agents', rows, db);
   assert.equal((await call('codex', true)).status, 409);
   assert.deepEqual(await loadProviderAccountGroups(db), []);

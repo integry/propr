@@ -1,16 +1,33 @@
 import type { Request, Response } from 'express';
 import type { RedisClientType } from 'redis';
 import type { Knex } from 'knex';
-import { AgentRegistry, loadProviderAccountGroups, saveProviderAccountGroups, loadSyntheticAgents, eligibleGroupAccounts, getConfigWithClient, type AgentConfig } from '@propr/core';
-import { isAccountGroupProvider, providerAccountAlias } from '@propr/shared';
+import { AgentRegistry, loadProviderAccountGroups, saveProviderAccountGroups, loadSyntheticAgents, projectProviderAccountGroups, eligibleGroupAccounts, getConfigWithClient, type AgentConfig } from '@propr/core';
+import { isAccountGroupProvider, providerAccountAlias, type AccountGroupProvider } from '@propr/shared';
 import { SETTINGS_CONFIG_LOCK_KEY, withConfigLock } from './configHelpers.js';
 import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
+
+// Use the very same projection as the scheduler; no filesystem paths, login identity or quota in this response.
+async function describeGroups(trx: Knex.Transaction, providers?: AccountGroupProvider[]) {
+  providers ??= await loadProviderAccountGroups(trx);
+  if (!providers.length) return { providers, coverage: {} };
+  const [accounts, pools] = await Promise.all([getConfigWithClient<AgentConfig[]>('agents', [], trx, true), loadSyntheticAgents(trx)]);
+  const routes = projectProviderAccountGroups(providers, accounts, pools);
+  const coverage = Object.fromEntries(providers.map(provider => {
+    const models = routes.find(route => route.providerAccountType === provider)?.models ?? [];
+    const aliases = new Set(models.flatMap(model => model.members.map(member => member.directAgentAlias)));
+    return [provider, {
+      accountIds: accounts.filter(account => aliases.has(account.alias)).map(account => account.id),
+      models: Object.fromEntries(models.map(model => [model.id, model.members.length])),
+    }];
+  }));
+  return { providers, coverage };
+}
 
 export function createProviderAccountGroupRoutes(redis: RedisClientType, database: Pick<Knex, 'transaction'>, publish: (subtype: string) => Promise<void>,
   refresh = () => AgentRegistry.getInstance().refresh()) {
   return {
     async getProviderAccountGroups(_req: Request, res: Response) {
-      res.json({ providers: await database.transaction(trx => loadProviderAccountGroups(trx)) });
+      res.json(await database.transaction(trx => describeGroups(trx)));
     },
     async putProviderAccountGroup(req: Request, res: Response) {
       const provider = req.params.provider;
@@ -21,7 +38,7 @@ export function createProviderAccountGroupRoutes(redis: RedisClientType, databas
       }
       const result = await withConfigLock(redis, SETTINGS_CONFIG_LOCK_KEY, async lock => {
         const previous = await database.transaction(trx => loadProviderAccountGroups(trx));
-        if (previous.includes(provider) === enabled) return { status: 200, body: { providers: previous } };
+        if (previous.includes(provider) === enabled) return { status: 200, body: await database.transaction(trx => describeGroups(trx, previous)) };
         if (enabled) {
           const [accounts, pools] = await database.transaction(trx => Promise.all([getConfigWithClient<AgentConfig[]>('agents', [], trx, true), loadSyntheticAgents(trx)]));
           if ([...accounts, ...pools].some(row => row.alias === providerAccountAlias(provider) || row.id === `provider-accounts/${provider}`)) {
@@ -43,7 +60,7 @@ export function createProviderAccountGroupRoutes(redis: RedisClientType, databas
           publish: async () => { await publish('synthetic_agents_update'); await refresh(); },
           lock, publicationContext: 'provider_account_groups_update',
           committedErrorMessage: 'Account group was saved, but registry refresh failed. Reload before continuing.',
-          successBody: { providers },
+          successBody: await database.transaction(trx => describeGroups(trx, providers)),
         });
       });
       res.status(result.status).json(result.body);

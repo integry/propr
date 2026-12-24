@@ -78,13 +78,13 @@ export class SyntheticRoutingService {
   }
 
   async confirmAccountGroupSelection(s: SyntheticPhysicalSelection): Promise<void> {
+    if (!await this.accountReady(s.physicalAgent)) throw new Error('Selected provider account no longer has confirmed quota or runner availability.');
     const member = await this.currentAccountMember(s);
+    // Inspect the current login *after* potentially slow runner probes, immediately before dispatch.
     const usage = await inspectSubscriptionLimits(member, this.usageProvider, 'probe', s.physicalModel);
-    if ('refusal' in usage || usage.accountScope !== s.physicalAccountScope || !await this.accountReady(s.physicalAgent)) {
+    if ('refusal' in usage || usage.accountScope !== s.physicalAccountScope || this.getDirectAgent(s.physicalAgentAlias) !== s.physicalAgent) {
       throw new Error('Selected provider account no longer has confirmed quota or runner availability.');
     }
-    // A settings update or registry refresh can race a readiness probe.
-    await this.currentAccountMember(s);
   }
 
   confirmReviewAgent(s: SyntheticPhysicalSelection, input: string | PrepareAnalysis, options: AnalyzeOptions): void { confirmReviewAgent(s, input, options, this.getDirectAgent); }

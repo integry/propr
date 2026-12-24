@@ -21955,10 +21955,51 @@ components:
             enum:
               - codex
               - claude
+        coverage:
+          type: object
+          properties:
+            codex:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+            claude:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+          additionalProperties: false
       required:
         - providers
+        - coverage
       additionalProperties: false
-      description: Enabled native account groups.
+      description: Enabled native groups and structural model coverage, not live quota.
     ProviderRunnerSettingsRequest:
       type: object
       properties:

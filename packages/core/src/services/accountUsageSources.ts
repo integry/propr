@@ -205,6 +205,12 @@ async function readSource(source: Source, options: ReadOptions): Promise<Account
   catch { return { account: source.account, state: 'error' }; }
 }
 
+// Read-boundary provenance, never serialized with status or ledger records.
+const verifiedBundledReads = new WeakSet<AccountUsage>();
+export function verifiedBundledUsageScope(usage: AccountUsage): string | undefined {
+  return verifiedBundledReads.has(usage) ? usage.account.scope : undefined;
+}
+
 export async function readAccountUsageForAlias(alias: string, options: ReadOptions = {}): Promise<AccountUsage | undefined> {
   const start = performance.now();
   const settings = await loadAgentTankSettings({ fresh: true });
@@ -216,7 +222,9 @@ export async function readAccountUsageForAlias(alias: string, options: ReadOptio
   const result = await readSource(source, { ...options, waitMs: Math.max(0, waitMs - (performance.now() - start)) });
   // A concurrent account edit must not release a sample for its former credentials to an admission reader.
   const [current] = await resolveSources(await loadAgentTankSettings({ fresh: true }), alias);
-  return current?.account.scope === result.account.scope ? result : current && unknownUsage(current);
+  if (!current || current.account.scope !== result.account.scope) return current && unknownUsage(current);
+  if (current.settings.mode === 'bundled' && current.guard && !current.unverified && !result.identityUnverified) verifiedBundledReads.add(result);
+  return result;
 }
 
 function usageViewScope(account: UsageAccount, unverified?: boolean): string {

@@ -36,7 +36,7 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     try {
       const settings = await this.loadSettings();
       if (!settings.enabled) return { state: 'disabled', ...NOT_FRESH };
-      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, wait, settings.mode === 'bundled');
+      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, wait);
     } catch {
       logger.warn({ directAgentAlias }, 'Account-specific subscription usage unavailable');
       return { state: 'error', ...NOT_FRESH };
@@ -48,8 +48,8 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return Number.isFinite(age) && age >= -5_000 && age <= this.freshnessMs;
   }
 
-  private async accountReading(alias: string, limits: SyntheticUsageLimits | undefined, wait: SyntheticUsageWait, verifiedLogin: boolean): Promise<SyntheticUsageReading> {
-    const { readAccountUsageForAlias } = await import('./accountUsageSources.js');
+  private async accountReading(alias: string, limits: SyntheticUsageLimits | undefined, wait: SyntheticUsageWait): Promise<SyntheticUsageReading> {
+    const { readAccountUsageForAlias, verifiedBundledUsageScope } = await import('./accountUsageSources.js');
     const project = (sample: UsageSample) => this.project(alias, { name: alias, usage: {}, windows: sample.windows }, new Date(sample.measuredAt));
     const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs,
       ...(this.refresh && wait === 'brief' ? { waitMs: 2_000 } : {}),
@@ -67,7 +67,8 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
       return { state: usage.state === 'fresh' ? 'unknown' : usage.state, ...NOT_FRESH };
     }
     if (!this.isFresh(new Date(usage.sample.measuredAt))) return { state: retained ? 'error' : 'stale', ...NOT_FRESH };
-    return { state: usage.state, snapshot: { ...project(usage.sample), ...(verifiedLogin && !usage.identityUnverified ? { accountScope: usage.account.scope } : {}) } };
+    const accountScope = verifiedBundledUsageScope(usage);
+    return { state: usage.state, snapshot: { ...project(usage.sample), ...(accountScope ? { accountScope } : {}) } };
   }
 
   private async legacyReading(alias: string, fetch: (alias: string) => Promise<AgentStatusResponse>): Promise<SyntheticUsageReading> {

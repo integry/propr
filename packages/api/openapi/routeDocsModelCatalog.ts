@@ -12,7 +12,9 @@ const state = component('ModelCatalogStatus', z.object({
   available: z.object({ revision, changedAt: z.string() }).nullable(),
   check: z.enum(['current','available','unavailable']),
 }).strict(), 'Catalog available to coding-agent model selectors. No account selections are changed.');
-const providers = component('ProviderAccountGroups', z.object({ providers: z.array(z.enum(['codex', 'claude'])) }).strict(), 'Enabled native account groups.');
+const coverage = z.object({ accountIds: z.array(z.string()), models: z.record(z.string(), z.number().int().nonnegative()) }).strict();
+const providers = component('ProviderAccountGroups', z.object({ providers: z.array(z.enum(['codex', 'claude'])),
+  coverage: z.object({ codex: coverage.optional(), claude: coverage.optional() }).strict() }).strict(), 'Enabled native groups and structural model coverage, not live quota.');
 const toggle = component('ProviderAccountGroupToggle', z.object({ enabled: z.boolean() }).strict(), 'Opt in or out for this provider only.');
 export const MODEL_CATALOG_ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   'GET /api/config/provider-account-groups': {

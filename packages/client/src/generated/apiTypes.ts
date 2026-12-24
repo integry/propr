@@ -2747,9 +2747,23 @@ export interface ProviderAccountGroupToggle {
   enabled: boolean;
 }
 
-/** Enabled native account groups. */
+/** Enabled native groups and structural model coverage, not live quota. */
 export interface ProviderAccountGroups {
   providers: Array<"codex" | "claude">;
+  coverage: {
+    codex?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    claude?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+  };
 }
 
 /** The full settings of a provider-backed runner, replacing its current ones; validated as on creation. */
