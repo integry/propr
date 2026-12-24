@@ -44,7 +44,7 @@ export function useProviderAccountGroups(owner: string | null, revision = "") {
       void request();
     }
   }, [revision, owner, snapshot.owner, snapshot.busy, request]);
-  const current = owner === snapshot.owner ? { ...snapshot, coverage: seenRevision.current === revision ? snapshot.coverage : undefined } : { owner };
+  const current: Snapshot = owner === snapshot.owner ? { ...snapshot, coverage: seenRevision.current === revision ? snapshot.coverage : undefined } : { owner };
   const enabled = Boolean(owner && !current.busy && !current.error && current.providers);
   return { ...current, reload: () => request(), set: (provider: SwitchingProvider, value: boolean) => {
     if (enabled) void request({ provider, enabled: value });
