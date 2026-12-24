@@ -16,21 +16,65 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 
 ## Setup
 
+For an isolated smoke test, skip to the [private-channel walkthrough](#test-one-notification-in-a-private-channel)
+and leave the plugin off until the test repository and single event are configured.
+
 1. In Discord, open the channel's **Edit Channel** › **Integrations** ›
-   **Webhooks**, choose **New Webhook**, name it (for example *ProPR*) and
+   **Webhooks**, choose **Create Webhook** (or **New Webhook**), name it (for example *ProPR*) and
    **Copy Webhook URL**: `https://discord.com/api/webhooks/<id>/<token>`. See
    [Intro to Webhooks](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks).
 2. In ProPR, open **Plugins**, choose **Discord** and install it. It asks for one
    permission, `events.read`.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
-   stores it sealed and never shows it again. It is required to enable the
-   plugin; the other webhook URLs are optional.
+   stores it sealed and never shows it again. Use Default for the single-channel
+   setup below; additional destinations are optional.
 4. Under **Connections**, choose **Add webhook URL** to add another channel's
    webhook. Give it a name, then select that name in **Repository destinations**
    for each repository that should use it.
-5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
+5. Before enabling, set the plugin's repository limit to the intended
+   repositories and narrow **Events to post** as needed. Runner events ignore
+   repository limits and concern the whole instance: deselect them unless the
+   Default channel is intended to receive those alerts. Set **ProPR address**
    so messages link to the task.
-6. **Enable** the plugin.
+6. **Enable** the plugin only after checking the repository and event scope.
+
+### Test one notification in a private channel
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="Opening a draft PR in the test repository should produce one Discord embed with its link. Closing the same PR should leave the channel unchanged.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">Open the draft</span><span className="propr-flow__detail">One test repository</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">Check the channel</span><span className="propr-flow__detail">One embed linking to the PR</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">Close the draft</span><span className="propr-flow__detail">No second message</span></div>
+  </div>
+</div>
+
+1. **Prepare the channel.** Create an invite-only Discord test server. In its
+   **#general** channel, open **Edit Channel → Integrations → Webhooks**,
+   choose **Create Webhook** (or **New Webhook**) and give it a name. Install
+   Discord in ProPR (permission: `events.read`) and keep it off. Copy the
+   webhook URL directly into **Default webhook URL** and save. Don't paste
+   the URL in chat, a GitHub issue, or a screenshot.
+2. **Limit the test.** Before enabling the plugin, limit it to one disposable
+   repository with automatic agent work and PR follow-ups turned off. Under
+   **Events to post**, select only `pull_request.opened`, then enable the
+   plugin. Leave *all* runner events off: those apply to the entire instance,
+   even when a repository limit is set.
+3. **Check both outcomes.** Open a harmless draft PR in that repository. Look for
+   exactly one embed in **#general**, follow its link back to the same PR, and
+   check the opened event in plugin **Activity**. Close the draft without
+   merging. The channel should still contain only the original embed.
+4. **Clean up.** Disable the test plugin, **Clear** its saved webhook URL, and
+   delete the webhook in Discord under **Edit Channel → Integrations → Webhooks**.
+   The channel and repository can be reused without leaving a posting credential active.
+
+**What the live test proved:** With plugin v1.1.0, Discord received one embed for
+the opened PR, with the correct link; ProPR recorded a successful delivery in
+701 ms. Closing the PR produced no second message, although **Activity** marked
+the close event **Succeeded**. On affected builds, that status alone doesn't
+prove a message was sent; check the receiving channel. This is a posting-only
+webhook: it doesn't read replies, receive commands, or start agent work.
 
 ### The webhook URL is a secret
 
@@ -175,7 +219,8 @@ CI cannot reach Discord, so the handler is tested against hand-written
 fixtures of the service's payload format and error answers
 (`packages/plugins/discord/fixtures/`). The plugin's
 [README](https://github.com/integry/propr/blob/main/packages/plugins/discord/README.md)
-has a manual smoke-test checklist to run against a real channel.
+has a manual smoke-test checklist. To see the setup and both expected results,
+use the [private-channel walkthrough](#test-one-notification-in-a-private-channel).
 
 ## Vendor documentation
 
