@@ -86,9 +86,20 @@ test('the authoring guide must keep its generated blocks', () => {
 test('the catalog lists official plugins only, with category and a one-line description', () => {
   const { plugins } = checkPlugins();
   const page = catalogPage(plugins);
-  assert.match(page, /\| \[Slack\]\(\.\/slack\.md\) \(`slack`\) \| Messaging \| Posts short ProPR notifications/);
-  assert.match(page, /\| \[Sentry\]\(\.\/sentry\.md\) \(`sentry`\) \| Observability \| Turns Sentry errors into GitHub issues for ProPR\. \|/);
+  assert.match(page, /\| \[Slack\]\(\.\/slack\.md\) \(`slack`\) \| Messaging \| [^\n]+ \|/);
+  assert.match(page, /\| \[Sentry\]\(\.\/sentry\.md\) \(`sentry`\) \| Observability \| [^\n]+ \|/);
   assert.doesNotMatch(page, /example-pack/);
+
+  // The actual manifest descriptions change as features ship. Test the first-sentence
+  // contract precisely against controlled text rather than freezing production copy.
+  const slack = plugins.find(plugin => plugin.id === 'slack');
+  assert.ok(slack);
+  const fixture = { ...slack, manifest: { ...slack.manifest, description: 'Sends fixture notifications. Details not in the summary.' } };
+  const development = { ...fixture, id: 'fixture-development', development: true };
+  const fixturePage = catalogPage([fixture, development]);
+  assert.match(fixturePage, /\| \[Slack\]\(\.\/slack\.md\) \(`slack`\) \| Messaging \| Sends fixture notifications\. \|/);
+  assert.match(fixturePage, /- \[Slack\]\(\.\/slack\.md\): Sends fixture notifications\./);
+  assert.doesNotMatch(fixturePage, /Details not in the summary|fixture-development/);
   assert.equal(firstSentence('Hands tickets to ProPR. Then more.'), 'Hands tickets to ProPR.');
   assert.equal(firstSentence('Sends events (e.g. merges) to hooks.example.com. Done.'), 'Sends events (e.g. merges) to hooks.example.com.');
   assert.equal(firstSentence('No full stop'), 'No full stop');
