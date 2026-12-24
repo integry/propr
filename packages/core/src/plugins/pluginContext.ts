@@ -11,6 +11,7 @@ import type { ExtensionLookup } from '../extensions/endpointPolicy.js';
 import { redactExtensionOutput } from '../extensions/extensionOutput.js';
 import { basicCredentials, createPluginHttp, scrubCredentialValues, secretUrlCredentials, type PluginHttpTransport } from './pluginHttp.js';
 import { githubPluginProprBackend } from './pluginProprBackend.js';
+import { contextualAuthorization, interactiveInbound } from './pluginInteractiveAuthorization.js';
 import { pluginActor, scopedProprClient, type PluginProprBackend, type PluginProprCallOutcome, type PluginProprCallRecord, type PluginProprCallScope } from './pluginProprClient.js';
 import { chatWebhookPolicy, currentChatWebhookRoute } from './chatWebhookDestinations.js';
 import { authorizeOutboundWebhookEvent } from './pluginWebhookDestinations.js';
@@ -266,7 +267,8 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   const installation: PluginStateWriteGuard = { installedAt: record.installedAt, signal };
   /** Refuses once this run's installation was uninstalled (or replaced by a reinstall), disabled or restricted, or the run ended. */
   const allowDisabled = deps.allowDisabled === true;
-  const authorize = installationAuthorizer(deps.database, pluginId, manifest, installation, allowDisabled);
+  const authorize = contextualAuthorization(target, handler, deps.database,
+    installationAuthorizer(deps.database, pluginId, manifest, installation, allowDisabled));
   const outboundEndpoints = deps.outboundEndpoints ?? [];
   const chatSecretPolicy = chatWebhookPolicy(manifest);
   const chatDestinations = chatSecretPolicy ? deps.chatDestinations ?? [] : [];
@@ -321,7 +323,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     const fetch = createHttp({
       outboundHosts: destination ? [pluginHttpsUrlHost(destination.url) ?? ''] : outboundHosts,
       credential, credentialUse, secretUrl, lookup: deps.lookup, transport: deps.transport, signal,
-      authorize: deliveryAuthorization(authorizeManaged, credential ? authorize.request : undefined),
+      authorize: deliveryAuthorization(authorizeManaged, credential || interactiveInbound(target, handler) ? authorize.request : undefined),
       recheckAuthorizationOnPreparationFailure: Boolean(authorizeManaged),
       onDecision: ({ host, allowed, reason }) => {
         if (authorizeOutbound && reason === 'not_found') { write('debug', `Skipped webhook endpoint at ${host} because it no longer selects the event`); return; }
@@ -353,7 +355,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     // still be installed and enabled, and to still grant the call's permission on its repository.
     propr: liveMethods(scopedProprClient({
       pluginId, deliveryScope: deps.deliveryScope, grantedPermissions: effectivePluginPermissions(manifest, record), repositories: record.repositories,
-      backend: deps.backend ?? githubPluginProprBackend({ database: deps.database, signal, authorize: authorize.call }), record: recordCall,
+      backend: deps.backend ?? githubPluginProprBackend({ database: deps.database, signal, authorize: authorize.call, installation: { pluginId, installedAt: record.installedAt } }), record: recordCall,
       onRecordFailure: (call, error) => logger.error({ pluginId, handler, operation: call.operation, callId: call.callId, outcome: call.outcome, error: error instanceof Error ? error.message : String(error) }, '[plugins] Could not record the outcome of an attempted handler call'),
       authorize: authorize.call,
     })),

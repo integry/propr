@@ -261,6 +261,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 }
 
 export interface UnprocessedComment {
+    /** Scoped external prose requires a processing label at execution, including after handoff or batching. */
+    requiresProcessingLabel?: true;
     /** Trusted per-comment provenance. Explicit API submissions can quote or reproduce a CI report. */
     ciRequestOrigin?: 'automatic' | 'explicit_api';
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */

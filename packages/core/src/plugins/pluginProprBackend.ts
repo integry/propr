@@ -1,3 +1,4 @@
+import { linkedPluginWork } from './pluginLinkedWorkDispatch.js';
 import type { Knex } from 'knex';
 import { PLUGIN_PROPR_OPERATIONS, PluginSdkError, type PluginIssueSummary, type PluginProprOperation, type PluginPullRequestSummary, type PluginTaskSummary, type RepositoryEventDomain } from '@propr/shared';
 import { listRepositoryEvents } from '../services/repositoryEventJournal.js';
@@ -15,6 +16,7 @@ export interface PluginGitHubClient {
   request(route: string, parameters: Record<string, unknown>): Promise<{ data: unknown }>;
 }
 export interface GitHubPluginBackendOptions {
+  installation?: { pluginId: string; installedAt: number };
   database: Knex;
   /** The ProPR GitHub App client; defaults to the configured one. */
   github?: () => Promise<PluginGitHubClient>;
@@ -120,6 +122,8 @@ export function githubPluginProprBackend(options: GitHubPluginBackendOptions): P
     return issue;
   };
   return {
+    ...linkedPluginWork({ database, installation: options.installation, authorize: (t, op) => authorized(scope(op, t.repository)),
+      request: (t, route, params, op) => request(route, params, scope(op, t.repository)) }),
     async getIssue(repository, number) {
       return issueSummary(repository, await issueOfKind(repository, number, 'issue', 'getIssue'));
     },

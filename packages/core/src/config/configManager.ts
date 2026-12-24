@@ -330,8 +330,8 @@ export async function savePrLabel(prLabel: string): Promise<boolean> {
     return true;
 }
 
-export async function loadAiPrimaryTag(): Promise<string> {
-    const tag = await getConfig<string>('ai_primary_tag', 'AI');
+export async function loadAiPrimaryTag(options?: ConfigReadOptions): Promise<string> {
+    const tag = await getConfig<string>('ai_primary_tag', 'AI', options);
     logger.debug({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
     return tag;
 }
@@ -342,9 +342,9 @@ export async function saveAiPrimaryTag(aiPrimaryTag: string): Promise<boolean> {
     return true;
 }
 
-export async function loadPrimaryProcessingLabels(): Promise<string[]> {
-    const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null);
-    const labels = configuredLabels ?? [await loadAiPrimaryTag()];
+export async function loadPrimaryProcessingLabels(options?: ConfigReadOptions): Promise<string[]> {
+    const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null, options);
+    const labels = configuredLabels ?? [await loadAiPrimaryTag(options)];
     logger.debug({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
     return labels;
 }
@@ -361,11 +361,11 @@ export async function savePrimaryProcessingLabels(primaryLabels: string[] | stri
  * Combines the primary processing labels, the PR label, and the AI primary tag
  * into a deduplicated list of non-empty strings.
  */
-export async function loadValidTriggerLabels(): Promise<string[]> {
+export async function loadValidTriggerLabels(options?: ConfigReadOptions): Promise<string[]> {
     const [primaryLabels, prLabel, aiPrimaryTag] = await Promise.all([
-        loadPrimaryProcessingLabels(),
-        loadPrLabel(),
-        loadAiPrimaryTag(),
+        loadPrimaryProcessingLabels(options),
+        loadPrLabel(options),
+        loadAiPrimaryTag(options),
     ]);
 
     const candidates = [...(Array.isArray(primaryLabels) ? primaryLabels : []), prLabel, aiPrimaryTag];
@@ -383,7 +383,7 @@ export async function loadValidTriggerLabels(): Promise<string[]> {
  * Matching is case-sensitive, mirroring how GitHub labels are compared elsewhere.
  * Accepts label objects (`{ name }`) or plain strings; null/undefined yields false.
  */
-export async function hasValidTriggerLabel(labels: Array<{ name: string } | string> | null | undefined): Promise<boolean> {
+export async function hasValidTriggerLabel(labels: Array<{ name: string } | string> | null | undefined, options?: ConfigReadOptions): Promise<boolean> {
     if (!labels || !Array.isArray(labels) || labels.length === 0) return false;
 
     const labelNames = labels
@@ -391,7 +391,7 @@ export async function hasValidTriggerLabel(labels: Array<{ name: string } | stri
         .filter((name): name is string => typeof name === 'string' && name.length > 0);
     if (labelNames.length === 0) return false;
 
-    const triggerLabels = await loadValidTriggerLabels();
+    const triggerLabels = await loadValidTriggerLabels(options);
     return labelNames.some(name => triggerLabels.includes(name));
 }
 

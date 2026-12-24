@@ -138,7 +138,7 @@ export interface CommitMessageOptions {
 export function buildCommitMessage(options: CommitMessageOptions): string {
     const { changesSummary, unprocessedComments, pullRequestNumber, claudeResult, llm, authorsText } = options;
     const publishableSummary = sanitizeAgentReport(changesSummary);
-    const commentReferences = unprocessedComments.map(c => `Comment by: @${c.author} (ID: ${c.id})`).join('\n');
+    const commentReferences = unprocessedComments.map(c => `Comment by: ${c.author.startsWith('plugin:') ? c.author : '@' + c.author} (ID: ${c.id})`).join('\n');
     const terminationReason = resolveAgentTerminationReason(claudeResult);
     const partialExecutionNote = terminationReason ? `\n\nPartial execution: ${describeAgentTermination(terminationReason)}` : '';
     const modelId = claudeResult.model || llm || getDefaultModel();

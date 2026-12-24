@@ -28,9 +28,8 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    on **Incoming Webhooks**, choose **Add New Webhook to Workspace** and pick the
    channel. Copy the webhook URL: `https://hooks.slack.com/services/T…/B…/…`.
    See [Sending messages using incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks).
-2. In ProPR, open **Plugins**, choose **Slack** and install it. It asks for two
-   permissions: `events.read`, and `issues.create`, which only app mode's
-   mentions use.
+2. In ProPR, open **Plugins**, choose **Slack** and install it. It asks for `events.read`, `issues.create`, `tasks.read` and `tasks.followup`.
+   Inbound writes additionally require a verified mention and actor grants.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
    accepts only `https://hooks.slack.com/services/…` (or
    `https://hooks.slack-gov.com/services/…` for GovSlack), stores it sealed and
@@ -106,7 +105,8 @@ bot token and signing secret.
 
 To use only mentions and not send outbound updates, clear **Events to post**.
 Save the bot token and signing secret, map a channel to one included repository,
-and add allowed users or a user group. No incoming-webhook URL is needed.
+and grant at least one action: a start-task user/group or a status reader or
+follow-up writer for that repository. No incoming-webhook URL is needed.
 For outbound app delivery, a bot token and a channel route are enough; add the
 signing secret to receive signed mentions. Without a Default channel, deselect
 runner events and scope or mute repositories without a channel mapping.
@@ -175,7 +175,20 @@ first message was deleted (`thread_not_found`), a new thread is started.
 **Repository destinations** keeps one meaning in app mode: `none` posts nothing
 for the repository. The message format is the same in both modes.
 
+### Follow up in the thread
+
+Use a new top-level mention to start work in a mapped channel. In its ProPR thread, no task ID is needed:
+
+- `@ProPR status` replies with the linked work’s state, not prompts or logs.
+- `@ProPR Also cover the mobile flow` adds instructions to existing work. It does **not** create a second GitHub issue.
+
+Under **Status readers per repository** and **Follow-up writers per repository**, map each repository to the Slack member IDs allowed that action, separated by commas. These grants are independent: a reader cannot request a follow-up unless also listed as a writer. Neither channel membership nor **Who may start tasks** grants either permission. Leave both blank to disable contextual actions. Review the plugin’s requested ProPR permissions when upgrading; no extra Slack OAuth scope is needed beyond app mentions and posting. Incoming-webhook delivery alone cannot receive commands.
+
+If the thread has no linked item, is stale after a channel remap, or maps to several pull requests, ProPR refuses instead of guessing. Use the intended work’s own thread or open ProPR. ProPR ignores ordinary conversation, bot messages and edits. Slash commands, service administration and CLI passthrough are not supported.
+
 ### Mentions start tasks
+
+A new channel message is a work description, so a title such as `@ProPR Deploy script fails` starts an issue. Exact help/status queries and recognizable `propr` command syntax instead receive a help reply. Complete command paths and their declared positional arguments are recognized (quoted arguments count as one). Extra free text remains a work description, including unquoted variadic arguments; prefix a message with an explicit slash command or `propr-cli` if you intend an unsupported command rather than a new issue. Neither form executes the CLI.
 
 A mention such as
 
@@ -197,6 +210,8 @@ issue in `acme/api`:
 
 The bot replies in the thread with the issue link, and the issue's pull
 request is then posted in the same thread.
+
+In a linked thread, address the bot at the start of your message. Quoting an example or mentioning the bot in passing does not invoke it. A status reply is visible to everyone who can read the thread. Follow-up instructions can appear on the linked GitHub item, potentially in a public repository; do not send Slack-only information.
 
 Nothing is created when:
 
@@ -366,6 +381,8 @@ expects an answer within three seconds
 | **Repository channels (app mode)** (`repositoryChannels`) | `owner/repo` → Slack channel ID (`C0123ABCDEF`). Updates go there; mentions there create issues in that repository. |
 | **Default channel (app mode)** (`defaultChannel`) | Channel ID for repositories not listed. Mentions in it start nothing unless it is also mapped. |
 | **Who may start tasks: Slack user IDs** (`allowedUsers`) | Member IDs (`U…`, `W…`) whose mentions create issues. |
+| **Status readers per repository** (`repositoryStatusUsers`) | Map a repository to the Slack member IDs allowed to request status in linked threads. |
+| **Follow-up writers per repository** (`repositoryFollowupUsers`) | Map a repository to the Slack member IDs allowed to send follow-up instructions. |
 | **Who may start tasks: Slack user group ID** (`allowedUserGroup`) | A user group (`S…`) whose members may also start tasks; needs `usergroups:read`. |
 | **Trigger label** (`triggerLabel`) | The only label of issues created from Slack; ProPR's trigger label (`AI` by default). |
 

@@ -58,6 +58,8 @@ export function recordingBackend() {
   const calls: { operation: string; args: unknown[] }[] = [];
   const record = <T>(operation: string, result: T) => async (...args: unknown[]) => { calls.push({ operation, args }); return result; };
   const backend: PluginProprBackend = {
+    getLinkedWork: record('getLinkedWork', { state: 'active' }),
+    followUpLinkedWork: record('followUpLinkedWork', { state: 'recorded' }),
     getPullRequest: record('getPullRequest', { repository: 'owner/allowed', number: 7, title: 'PR', state: 'open', url: 'https://github.com/owner/allowed/pull/7', labels: [], author: 'octo', createdAt: '', updatedAt: '', draft: false, merged: false, headRef: 'h', baseRef: 'main', headSha: 'abc' }),
     getIssue: record('getIssue', { repository: 'owner/allowed', number: 3, title: 'Issue', state: 'open', url: 'https://github.com/owner/allowed/issues/3', labels: ['bug'], author: 'octo', createdAt: '', updatedAt: '' }),
     getTask: async (taskId: string) => {

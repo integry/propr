@@ -29,8 +29,8 @@ import {
  */
 
 /** A handled mention. `s`: `pending` while the issue is being created (a retry then cannot tell whether it was, and creates nothing), `created` once it was, `replied` once the thread reply was posted, `refused` or `ignored` when no issue was to be created and the reply (if any) was posted. */
-export type MentionStatus = 'pending' | 'created' | 'replied' | 'refused' | 'ignored';
-export interface MentionRecord { m: string; s: MentionStatus; at: number; r?: string; n?: number; u?: string }
+export type MentionStatus = 'pending' | 'created' | 'replied' | 'refused' | 'ignored' | 'executing' | 'posting';
+export interface MentionRecord { m: string; s: MentionStatus; at: number; r?: string; n?: number; u?: string; owner?: string }
 
 /** How long after a Slack message was posted a mention in it is taken in. Slack retries a failed event within minutes. */
 export const MENTION_ACCEPT_MS = 60 * 60_000;
@@ -43,7 +43,7 @@ const MENTION_BYTES = 12 * 1024;
 /** The longest issue link kept; a longer one is not stored (the reply then names the issue without a link). */
 const URL_CHARS = 200;
 
-const holdsIssue = (status: MentionStatus) => status === 'pending' || status === 'created' || status === 'replied';
+const holdsIssue = (status: MentionStatus) => status === 'pending' || status === 'created' || status === 'replied' || status === 'executing' || status === 'posting';
 /** The Slack message time of `<channel>:<ts>`, in milliseconds; 0 when unreadable. */
 const messageTime = (message: string) => { const ms = Number(message.slice(message.indexOf(':') + 1)) * 1000; return Number.isFinite(ms) ? ms : 0; };
 
@@ -78,25 +78,69 @@ export async function readMention(ctx: PluginContext, message: string): Promise<
  * refused and ignored records are dropped; a record that stands for an issue
  * is never dropped. Replacing an unfinished record always succeeds.
  */
-export async function writeMention(ctx: PluginContext, record: Omit<MentionRecord, 'at'>): Promise<boolean> {
-  const now = Date.now();
-  const current = await load(ctx, record.m);
-  const previous = current.find(entry => entry.m === record.m);
-  const next = { ...record, at: now } as MentionRecord;
+function replaceInShard(current: MentionRecord[], next: MentionRecord): MentionRecord[] | undefined {
+  const previous = current.find(entry => entry.m === next.m);
   if (next.u !== undefined && next.u.length > URL_CHARS) delete next.u;
-  const list = [...current.filter(entry => entry.m !== record.m && !expired(entry, now)), next];
+  const list = [...current.filter(entry => entry.m !== next.m && !expired(entry, next.at)), next];
   while (!fits(list)) {
     const spare = list.findIndex(entry => entry !== next && !holdsIssue(entry.s));
     if (spare < 0) break;
     list.splice(spare, 1);
   }
-  // An unfinished record's room was counted when it was admitted: its update is written however full the list is.
-  if (!fits(list) && !(previous && holdsIssue(previous.s) && holdsIssue(next.s))) return false;
-  await ctx.state.set(mentionKey(record.m), list as unknown as PluginJsonValue);
-  return true;
+  return fits(list) || (previous && holdsIssue(previous.s) && holdsIssue(next.s)) ? list : undefined;
+}
+function records(value: PluginJsonValue | undefined): MentionRecord[] {
+  return Array.isArray(value) ? (value as unknown as MentionRecord[]).filter(entry => entry && typeof entry.m === 'string') : [];
+}
+export async function reserveMention(ctx: PluginContext, message: string, repository: string): Promise<'reserved' | 'duplicate' | 'full'> {
+  let result: 'reserved' | 'duplicate' | 'full' = 'full';
+  await ctx.state.update(mentionKey(message), value => {
+    const current = records(value);
+    if (current.some(entry => entry.m === message)) { result = 'duplicate'; return undefined; }
+    const next = replaceInShard(current, { m: message, r: repository, s: 'pending', at: Date.now() });
+    result = next ? 'reserved' : 'full';
+    return next as unknown as PluginJsonValue | undefined;
+  });
+  return result;
+}
+export async function writeMention(ctx: PluginContext, record: Omit<MentionRecord, 'at'>): Promise<boolean> {
+  let stored = false;
+  await ctx.state.update(mentionKey(record.m), value => {
+    const next = replaceInShard(records(value), { ...record, at: Date.now() });
+    stored = !!next;
+    return next as unknown as PluginJsonValue | undefined;
+  });
+  return stored;
+}
+export async function deleteMention(ctx: PluginContext, message: string): Promise<void> {
+  await ctx.state.update(mentionKey(message), value => records(value).filter(entry => entry.m !== message) as unknown as PluginJsonValue);
 }
 
-export async function deleteMention(ctx: PluginContext, message: string): Promise<void> {
-  const current = await load(ctx, message);
-  if (current.some(entry => entry.m === message)) await ctx.state.set(mentionKey(message), current.filter(entry => entry.m !== message) as unknown as PluginJsonValue);
+/** A dead handler may be replaced before (never after) the provider post was reserved.
+ * A per-invocation token fences an older owner returning after its lease expired. */
+export const COMMAND_LEASE_MS = PLUGIN_HANDLER_TIMEOUT_MS + 10_000;
+export async function beginCommand(ctx: PluginContext, m: string, r: string, owner: string): Promise<'acquired' | 'busy' | 'duplicate' | 'full'> {
+  let decision: 'acquired' | 'busy' | 'duplicate' | 'full' = 'full';
+  await ctx.state.update(mentionKey(m), value => {
+    const current = records(value), now = Date.now(), previous = current.find(x => x.m === m);
+    if (previous && (previous.s !== 'executing' || previous.r !== r)) { decision = 'duplicate'; return undefined; }
+    if (previous && now - previous.at < COMMAND_LEASE_MS) { decision = 'busy'; return undefined; }
+    const next = replaceInShard(current, { m, r, owner, at: now, s: 'executing' });
+    decision = next ? 'acquired' : 'full';
+    return next as unknown as PluginJsonValue | undefined;
+  });
+  return decision;
+}
+export async function moveCommand(ctx: PluginContext, m: string, owner: string, from: 'executing' | 'posting', to: 'posting' | 'replied' | 'release'): Promise<boolean> {
+  let moved = false;
+  await ctx.state.update(mentionKey(m), value => {
+    moved = false;
+    const current = records(value), previous = current.find(x => x.m === m);
+    if (previous?.owner !== owner || previous.s !== from) return undefined;
+    moved = true;
+    if (to === 'release') return current.filter(x => x.m !== m) as unknown as PluginJsonValue;
+    const next = to === 'replied' ? { m, s: to, at: Date.now() } : { ...previous, s: to, at: Date.now() };
+    return current.map(x => x.m === m ? next : x) as unknown as PluginJsonValue;
+  });
+  return moved;
 }

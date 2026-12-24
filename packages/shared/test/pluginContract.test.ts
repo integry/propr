@@ -403,7 +403,7 @@ const filterVariants = (node: ManifestSchemaNode) => {
 test('the manifest contract records the length, entry-count and value limits of the schema', () => {
   const snapshot = readJson(SNAPSHOT);
   assert.deepEqual(snapshot.manifest.name.bounds, { minLength: 1, maxLength: 80 });
-  assert.deepEqual(snapshot.manifest.permissions.bounds, { maxItems: 12 });
+  assert.deepEqual(snapshot.manifest.permissions.bounds, { maxItems: 13 });
   // `items.` is a limit on each entry of a list.
   assert.deepEqual(snapshot.manifest.outboundHosts.bounds, { maxItems: 32, 'items.maxLength': 253 });
   assert.deepEqual(snapshot.manifest[NUMERIC].bounds, { exclusiveMinimum: 0, maximum: 500 });
@@ -426,7 +426,7 @@ test('adding or tightening a manifest limit within a manifest version is a break
   assert.deepEqual(comparePluginContract(readJson(SNAPSHOT), tightened).breaking, [
     `manifest: field name length is now limited to at least 2 instead of at least 1 ${bump}`,
     `manifest: field name length is now limited to at most 40 instead of at most 80 ${bump}`,
-    `manifest: field permissions entry count is now limited to at most 5 instead of at most 12 ${bump}`,
+    `manifest: field permissions entry count is now limited to at most 5 instead of at most 13 ${bump}`,
     // Both keywords of a side apply: an exclusive limit at the old inclusive one no longer accepts that value.
     `manifest: field ${NUMERIC} value is now limited to less than 500 instead of at most 500 ${bump}`,
     `manifest: field ${NUMBER_DEFAULT} value is now limited to at least 0 ${bump}`,
@@ -452,7 +452,7 @@ test('loosening or lifting a manifest limit is compatible and recorded as an add
   assert.deepEqual(breaking, []);
   for (const message of [
     'manifest: field name length is no longer limited to at least 1', 'manifest: field name length is now limited to at most 120 instead of at most 80',
-    'manifest: field permissions entry count is now limited to at most 20 instead of at most 12', 'manifest: field outboundHosts[] length is no longer limited to at most 253',
+    'manifest: field permissions entry count is now limited to at most 20 instead of at most 13', 'manifest: field outboundHosts[] length is no longer limited to at most 253',
     `manifest: field ${NUMERIC} value is now limited to at least 0 instead of more than 0`, `manifest: field ${FILTER}[] length is no longer limited to at most 500`,
   ]) assert.ok(additions.includes(message), `expected "${message}" in\n${additions.join('\n')}`);
   // A second string variant without a limit lifts the length limit of the whole union, whichever variant comes first.

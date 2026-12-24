@@ -82,6 +82,8 @@ export const PLUGIN_PROPR_OPERATIONS = {
   getPullRequest: 'pull_requests.read',
   getIssue: 'issues.read',
   getTask: 'tasks.read',
+  getLinkedWork: 'tasks.read',
+  followUpLinkedWork: 'tasks.followup',
   listEvents: 'events.read',
   createIssue: 'issues.create',
   createTask: 'tasks.create',
@@ -103,6 +105,10 @@ export interface PluginTaskSummary {
   taskId: string; repository: string; kind: string; issueNumber: number | null; prNumber: number | null;
   state: string | null; model: string | null; createdAt: string;
 }
+export type PluginLinkedWorkKind = 'issue' | 'pull_request';
+/** No raw task data, logs, branch names or provider credentials leave the status boundary. */
+export interface PluginLinkedWorkStatus { state: 'open' | 'closed' | 'queued' | 'active' | 'completed' | 'failed' | 'cancelled' | 'none' | 'ambiguous' }
+export interface PluginLinkedFollowupResult { state: 'queued' | 'recorded' | 'duplicate' | 'unavailable' | 'ambiguous' | 'unknown' }
 export interface PluginCreatedIssue { repository: string; number: number; url: string }
 export interface PluginCreatedTask { repository: string; issueNumber: number; jobId: string }
 export interface PluginCreatedComment { repository: string; number: number; id: number; url: string }
@@ -118,6 +124,10 @@ export interface PluginProprClient {
   getPullRequest(repository: string, number: number): Promise<PluginPullRequestSummary>;
   getIssue(repository: string, number: number): Promise<PluginIssueSummary>;
   getTask(taskId: string): Promise<PluginTaskSummary>;
+  /** Safe status for an exact, previously linked issue or pull request. */
+  getLinkedWork(repository: string, kind: PluginLinkedWorkKind, number: number): Promise<PluginLinkedWorkStatus>;
+  /** Ordinary prose only. A source comment creates at most one follow-up per installation. */
+  followUpLinkedWork(repository: string, kind: PluginLinkedWorkKind, number: number, body: string, sourceId: string): Promise<PluginLinkedFollowupResult>;
   listEvents(input: PluginListEventsInput): Promise<RepositoryEvent[]>;
   createIssue(repository: string, issue: { title: string; body?: string; labels?: string[] }): Promise<PluginCreatedIssue>;
   /** Start an ordinary one-shot task for an issue. Handlers never interact with a running task. */

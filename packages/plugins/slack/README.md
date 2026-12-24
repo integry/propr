@@ -30,7 +30,7 @@ The full reference (events, message format, threads, mentions, retries) is
    **Add New Webhook to Workspace**, pick a channel and copy the URL
    (`https://hooks.slack.com/services/T…/B…/…`).
 2. In ProPR, open **Plugins**, choose **Slack** and install it (permissions:
-   `events.read`, `issues.create`; the second is used only by app mode's mentions).
+   `events.read`, `issues.create`, `tasks.read`, `tasks.followup`; contextual actions also require per-repository grants).
 3. Under **Connections**, paste the URL into **Default webhook URL**. It must be
    on `hooks.slack.com` or `hooks.slack-gov.com`, under `/services/`. ProPR stores it sealed and never shows it again; the
    handler never sees it.
@@ -75,8 +75,8 @@ The full reference (events, message format, threads, mentions, retries) is
    Slack verifies the URL only once ProPR is enabled with the signing secret.
 
 For mentions only, clear **Events to post** and set the bot token, signing
-secret, one unambiguous included repository/channel map, and allowed users or a
-user group. No incoming-webhook URL is needed. For app notifications without a
+secret, one unambiguous included repository/channel map, and at least one authorized
+start-task user/group or repository-specific status reader/follow-up writer. No incoming-webhook URL is needed. For app notifications without a
 Default channel, deselect runner events and scope or mute unmapped repositories.
 
 ### Slack app manifest
@@ -115,7 +115,20 @@ settings:
 `chat.getPermalink` (the link back to the Slack message in the issue) needs no
 scope. Token rotation must stay off: the plugin stores one long-lived bot token.
 
+### Follow up in the thread
+
+Use a new top-level mention to start work in a mapped channel. In its ProPR thread, no task ID is needed:
+
+- `@ProPR status` replies with the linked work’s state, not prompts or logs.
+- `@ProPR Also cover the mobile flow` adds instructions to existing work. It does **not** create a second GitHub issue.
+
+Under **Status readers per repository** and **Follow-up writers per repository**, map each repository to the Slack member IDs allowed that action, separated by commas. These grants are independent: a reader cannot request a follow-up unless also listed as a writer. Neither channel membership nor **Who may start tasks** grants either permission. Leave both blank to disable contextual actions. Review the plugin’s requested ProPR permissions when upgrading; no extra Slack OAuth scope is needed beyond app mentions and posting. Incoming-webhook delivery alone cannot receive commands.
+
+If the thread has no linked item, is stale after a channel remap, or maps to several pull requests, ProPR refuses instead of guessing. Use the intended work’s own thread or open ProPR. ProPR ignores ordinary conversation, bot messages and edits. Slash commands, service administration and CLI passthrough are not supported.
+
 ## How mentions become tasks
+
+A new channel message is a work description, so a title such as `@ProPR Deploy script fails` starts an issue. Exact help/status queries and recognizable `propr` command syntax instead receive a help reply. Complete command paths and their declared positional arguments are recognized (quoted arguments count as one). Extra free text remains a work description, including unquoted variadic arguments; prefix a message with an explicit slash command or `propr-cli` if you intend an unsupported command rather than a new issue. Neither form executes the CLI.
 
 - ProPR verifies each Events API request before the plugin sees it: the
   `X-Slack-Signature` must be `v0=` + the HMAC-SHA256, keyed with the signing
@@ -245,3 +258,5 @@ Checked while implementing (November 2026):
 - [`usergroups.users.list` (scope `usergroups:read`)](https://docs.slack.dev/reference/methods/usergroups.users.list)
 - [App manifests](https://docs.slack.dev/reference/app-manifest)
 - [Tokens (bot tokens)](https://docs.slack.dev/authentication/tokens)
+
+**Who sees a reply:** Status replies are visible to everyone who can read the Slack thread. Only address the bot at the start of a message to issue a thread command. Follow-up instructions can appear on the linked GitHub item, potentially in a public repository; do not send Slack-only information.

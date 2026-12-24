@@ -168,6 +168,11 @@ test('Slack app outbound and signed-mention-only setups are independent of the w
   await assert.rejects(enabled(true), refused(409, /exactly one included repository/));
   await configure({ mode: 'incoming-webhook', events: [], repositoryChannels: channelMap, allowedUsers: ['oops'] });
   await assert.rejects(enabled(true), refused(409, /Slack user or user group/));
+  await configure({ mode: 'app', events: [], repositoryChannels: channelMap, repositoryStatusUsers: { 'acme/other': 'U123USER' } });
+  await assert.rejects(enabled(true), refused(409, /Slack user or user group/), 'grant in unrelated repository does not enable inbound access');
+  await configure({ mode: 'app', events: [], repositoryChannels: channelMap, repositoryStatusUsers: { 'acme/routed': 'U123USER' } });
+  assert.equal((await enabled(true)).installation?.enabled, true, 'read-only thread access needs no task-creation grant');
+  await enabled(false);
   await configure({ mode: 'app', events: [], repositoryChannels: channelMap, allowedUserGroup: 'S123ALLOWED' });
   assert.equal((await enabled(true)).installation?.enabled, true, 'mentions-only is also ready in app mode');
   await enabled(false);

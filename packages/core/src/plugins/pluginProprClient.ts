@@ -1,3 +1,5 @@
+import type { LinkedMutation, WorkTarget } from './pluginLinkedWork.js';
+import type { PluginLinkedFollowupResult, PluginLinkedWorkStatus } from '@propr/shared';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   PLUGIN_PROPR_LIMITS, PLUGIN_PROPR_OPERATIONS, PLUGIN_REPOSITORY_PATTERN, PluginSdkError, REPOSITORY_EVENT_DOMAINS,
@@ -16,6 +18,8 @@ export interface PluginProprBackend {
   getIssue(repository: string, number: number): Promise<PluginIssueSummary>;
   /** Null when there is no such task. */
   getTask(taskId: string): Promise<PluginTaskSummary | null>;
+  getLinkedWork(target: WorkTarget): Promise<PluginLinkedWorkStatus>;
+  followUpLinkedWork(mutation: LinkedMutation): Promise<PluginLinkedFollowupResult>;
   listEvents(input: Required<Pick<PluginListEventsInput, 'repository' | 'limit'>> & PluginListEventsInput): Promise<RepositoryEvent[]>;
   createIssue(repository: string, issue: { title: string; body: string; labels: string[] }): Promise<PluginCreatedIssue>;
   /** Queue an ordinary task for an issue; `requestedBy` is recorded on the task. */
@@ -47,7 +51,7 @@ export interface PluginProprCallRecord {
 }
 
 /** Operations that change something outside ProPR's audit trail (GitHub, the task queue): recorded as attempted before they are dispatched. */
-export const PLUGIN_PROPR_MUTATIONS: ReadonlySet<PluginProprOperation> = new Set(['createIssue', 'createTask', 'commentOnPullRequest', 'commentOnIssue', 'addLabel', 'removeLabel']);
+export const PLUGIN_PROPR_MUTATIONS: ReadonlySet<PluginProprOperation> = new Set(['followUpLinkedWork', 'createIssue', 'createTask', 'commentOnPullRequest', 'commentOnIssue', 'addLabel', 'removeLabel']);
 
 export interface ScopedProprOptions {
   pluginId: string;
@@ -102,6 +106,16 @@ function labels(value: unknown): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > PLUGIN_PROPR_LIMITS.labels) throw new PluginSdkError('invalid_input', `labels must be a list of at most ${PLUGIN_PROPR_LIMITS.labels}`);
   return value.map(label => text(label, 'A label', PLUGIN_PROPR_LIMITS.labelChars));
+}
+
+function linkedKind(value: unknown): WorkTarget['kind'] {
+  if (value !== 'issue' && value !== 'pull_request') throw new PluginSdkError('invalid_input', 'Expected an issue or pull request');
+  return value;
+}
+function linkedProse(input: unknown): string {
+  const value = text(input, 'instructions', 8192).trim();
+  if (value.startsWith('/') || value.includes('<!--')) throw new PluginSdkError('invalid_input', 'Use plain follow-up instructions, not a command or control marker');
+  return value;
 }
 
 function eventQuery(input: PluginListEventsInput): Pick<PluginListEventsInput, 'afterSeq' | 'domains'> {
@@ -187,6 +201,11 @@ export function scopedProprClient(options: ScopedProprOptions): PluginProprClien
   return {
     getPullRequest: (repo, number) => call('getPullRequest', () => ({ repository: repository(repo), number: positive(number, 'number') }),
       t => backend.getPullRequest(t.repository!, t.number!)),
+    getLinkedWork: (repo, kind, number) => call('getLinkedWork', () => ({ repository: repository(repo), number: positive(number, 'number') }),
+      t => backend.getLinkedWork({ repository: t.repository!, kind: linkedKind(kind), number: t.number! })),
+    followUpLinkedWork: (...[repo, kind, number, prose, source]) => call('followUpLinkedWork', () => ({ repository: repository(repo), number: positive(number, 'number') }),
+      t => backend.followUpLinkedWork({ target: { repository: t.repository!, kind: linkedKind(kind), number: t.number! }, body: linkedProse(prose),
+        actor: pluginActor(pluginId), sourceId: createHash('sha256').update(JSON.stringify([pluginId, text(source, 'sourceId', 512)])).digest('hex') })),
     getIssue: (repo, number) => call('getIssue', () => ({ repository: repository(repo), number: positive(number, 'number') }),
       t => backend.getIssue(t.repository!, t.number!)),
     getTask: taskId => call('getTask', () => ({ taskId: text(taskId, 'taskId', 255) }), async t => {
