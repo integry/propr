@@ -435,10 +435,14 @@ interface UpdateTaskTitleOptions {
 export async function updateTaskTitleForPR(options: UpdateTaskTitleOptions): Promise<void> {
     const { taskId, jobData, stateManager, correlatedLogger, linkedIssueNumber } = options;
 
+    // Admission pins are worker-only; never copy a verified account scope into task history.
+    const { agentCapacitySelections, ...historyJobData } = jobData;
+    const historySelections = agentCapacitySelections?.map(({ accountScope: _scope, ...selection }) => selection);
+    const safeJobData = { ...historyJobData, ...(historySelections ? { agentCapacitySelections: historySelections } : {}) };
     // Add linkedIssueNumber to jobData for DB storage
     const jobDataWithIssue = linkedIssueNumber
-        ? { ...jobData, issueNumber: linkedIssueNumber }
-        : jobData;
+        ? { ...safeJobData, issueNumber: linkedIssueNumber }
+        : safeJobData;
 
     try {
         await db('tasks').where({ task_id: taskId }).update({ initial_job_data: JSON.stringify(jobDataWithIssue) });
