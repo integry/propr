@@ -21955,6 +21955,11 @@ components:
             enum:
               - codex
               - claude
+              - antigravity
+              - grok
+              - opencode
+              - vibe
+              - pi
         coverage:
           type: object
           properties:
@@ -21977,6 +21982,96 @@ components:
                 - models
               additionalProperties: false
             claude:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+            antigravity:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+            grok:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+            opencode:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+            vibe:
+              type: object
+              properties:
+                accountIds:
+                  type: array
+                  items:
+                    type: string
+                models:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+              required:
+                - accountIds
+                - models
+              additionalProperties: false
+            pi:
               type: object
               properties:
                 accountIds:

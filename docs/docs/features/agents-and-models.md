@@ -13,7 +13,7 @@ The canonical catalog lives in `packages/shared/src/modelDefinitions.ts`. The ta
 
 ## Use multiple accounts for the same model
 
-If you have two Codex accounts, open **Coding agents → Direct agents → Account switching** and turn on **Codex**. In the repository or task model selector, choose **Codex accounts (automatic)** and the exact model. New runs take turns between eligible accounts; selecting a named account still pins work to that account. Claude can be enabled separately. For prerequisites, usage limits and unavailable accounts, see [automatic provider accounts](./synthetic-pools.md#automatic-accounts-for-one-provider). Use [synthetic pools](./synthetic-pools.md) when you want to route across different agents or models.
+If you have two Codex accounts, open **Coding agents → Direct agents → Account switching** and turn on **Codex**. In the repository or task model selector, choose **Codex accounts (automatic)** and the exact model. New runs take turns between eligible accounts; selecting a named account still pins work to that account. Each supported physical coding-agent provider can be enabled separately. Account switching uses trustworthy quota when available and ordinary round robin otherwise. For prerequisites, usage limits and unavailable accounts, see [automatic provider accounts](./synthetic-pools.md#automatic-accounts-for-one-provider). Use [synthetic pools](./synthetic-pools.md) when you want to route across different agents or models.
 
 ## Update the model list
 

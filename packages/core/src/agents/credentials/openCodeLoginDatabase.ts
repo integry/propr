@@ -1,4 +1,5 @@
 import type { Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -199,6 +200,26 @@ export function mergeOpenCodeLogin(incoming: Buffer, current?: Buffer): Buffer {
     const retained = previous.filter(row => !providers.has(row.integration_id));
     if (rows.some(row => retained.some(other => other.id === row.id))) throw new Error('OpenCode login identity conflict. Use a new managed agent.');
     return snapshot([...retained, ...rows]);
+}
+
+/** Only a digest of a uniquely selected active provider login, never rows, labels or secrets.
+ * Null means a recognized store has no such provider; undefined means invalid or ambiguous. */
+export function managedOpenCodeProviderCredentialContext(input: Buffer, provider: string): { digest: string; configuration?: string } | null | undefined {
+    const rows = readRows(input, true);
+    if (!rows) return undefined;
+    const matches = rows.filter(row => row.integration_id === provider && row.active !== 0);
+    if (!matches.length) return null;
+    const contexts = matches.map(row => {
+        const entry = JSON.parse(row.value) as Record<string, unknown>, secret = openCodeEntrySecret(entry);
+        if (!secret) return undefined;
+        const ids = ['account_id', 'accountId', 'workspace_id', 'workspaceId'].map(key => entry[key]).filter(value => typeof value === 'string' && value.trim());
+        return {
+digest: createHash('sha256').update('propr-account-credential-v1\0').update(secret).digest('hex'),
+            ...(ids.length ? { configuration: createHash('sha256').update(JSON.stringify(ids)).digest('hex') } : {})
+};
+    });
+    if (contexts.some(value => !value)) return undefined;
+    return new Set(contexts.map(value => JSON.stringify(value))).size === 1 ? contexts[0] : undefined;
 }
 
 export function isManagedOpenCodeLogin(input: Buffer): boolean {

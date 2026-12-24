@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { realpathSync } from 'node:fs';
-import { DEFAULT_CONFIG_PATHS, resolveAgentTankCredentialPath } from './agentConfigPaths.js';
+import { DEFAULT_CONFIG_PATHS, resolveAgentTankCredentialPath, resolveConfigPath, resolveVibeExecutionConfigPath } from './agentConfigPaths.js';
 import type { Knex } from 'knex';
 import { isAccountGroupProvider, providerAccountAlias, reservedAccountAlias, type AccountGroupProvider, type SyntheticAgentConfig } from '@propr/shared';
 import { db } from '../db/connection.js';
@@ -37,7 +37,9 @@ function accountHome(account: Account): string | undefined {
   // Never authorize one credential with telemetry collected for a different one.
   if (Object.keys(account.envVars ?? {}).length) return;
   try {
-    const raw = resolveAgentTankCredentialPath(account.type, account.configPath || DEFAULT_CONFIG_PATHS[account.type]);
+    const configured = account.configPath || DEFAULT_CONFIG_PATHS[account.type];
+    const raw = account.type === 'vibe' ? resolveVibeExecutionConfigPath({ ...account, configPath: configured })
+      : resolveAgentTankCredentialPath(account.type, configured) ?? resolveConfigPath(configured);
     if (!raw) return;
     const absolute = path.resolve(raw);
     try { return realpathSync.native(absolute); }
@@ -57,7 +59,7 @@ export function eligibleGroupAccounts(accounts: Account[], provider: AccountGrou
 }
 
 export function accountGroupMemberId(account: Account, model: string) {
-  return createHash('sha256').update(JSON.stringify([account.type, account.id, account.alias, accountHome(account), account.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker', model])).digest('hex');
+  return createHash('sha256').update(JSON.stringify([account.type, account.id, account.alias, account.configPath, accountHome(account), account.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker', model])).digest('hex');
 }
 export function projectProviderAccountGroups(providers: AccountGroupProvider[], accounts: Account[], pools: SyntheticAgentConfig[]): AccountGroupRoute[] {
   return providers.flatMap(provider => {
@@ -69,7 +71,6 @@ export function projectProviderAccountGroups(providers: AccountGroupProvider[], 
       id: model, enabled: true, strategy: 'round_robin' as const,
       members: members.filter(account => account.supportedModels.includes(model)).map(account => ({
         id: accountGroupMemberId(account, model), directAgentAlias: account.alias, model, enabled: true, priority: 100,
-        usageLimits: { sessionMaxPercent: 100, weeklyMaxPercent: 100 },
       })),
     }));
     if (!models.length) return [];

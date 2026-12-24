@@ -4,7 +4,7 @@ import type { AgentAdmissionNestingError } from '../agents/agentRunNesting.js';
 
 export interface CapacityCandidate {
   member: SyntheticModelMember;
-  headroom: number;
+  headroom?: number;
 }
 
 /**
@@ -73,8 +73,8 @@ export async function chooseMemberWithCapacity<T extends CapacityCandidate>(opti
   const candidates = withRoom.length ? withRoom : tier;
   const capacityNote = withRoom.length && withRoom.length < tier.length ? ', skipped members at their agent ceiling' : '';
   if (options.strategy === 'usage_based') {
-    const chosen = [...candidates].sort((a, b) => b.headroom - a.headroom || a.member.id.localeCompare(b.member.id))[0];
-    return { chosen, selectionReason: `usage_based: priority ${highestPriority}, normalized headroom ${chosen.headroom.toFixed(4)}${capacityNote}` };
+    const chosen = [...candidates].sort((a, b) => (b.headroom ?? 0) - (a.headroom ?? 0) || a.member.id.localeCompare(b.member.id))[0];
+    return { chosen, selectionReason: `usage_based: priority ${highestPriority}, normalized headroom ${(chosen.headroom ?? 0).toFixed(4)}${capacityNote}` };
   }
   const cursor = await options.nextCursor();
   return { chosen: candidates[cursor % candidates.length], selectionReason: `round_robin: priority ${highestPriority}, cursor ${cursor}${capacityNote}` };

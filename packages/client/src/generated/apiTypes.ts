@@ -2749,7 +2749,7 @@ export interface ProviderAccountGroupToggle {
 
 /** Enabled native groups and structural model coverage, not live quota. */
 export interface ProviderAccountGroups {
-  providers: Array<"codex" | "claude">;
+  providers: Array<"codex" | "claude" | "antigravity" | "grok" | "opencode" | "vibe" | "pi">;
   coverage: {
     codex?: {
       accountIds: string[];
@@ -2758,6 +2758,36 @@ export interface ProviderAccountGroups {
       };
     };
     claude?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    antigravity?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    grok?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    opencode?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    vibe?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    pi?: {
       accountIds: string[];
       models: {
         [key: string]: number;

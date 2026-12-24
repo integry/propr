@@ -36,6 +36,8 @@ async function fixture() {
   const used = new Map<string, number | undefined>(accounts.map(account => [account.alias, 40]));
   const scopes = new Map(accounts.map(row => [row.alias, 'verified-' + row.id]));
   const calls: string[] = [];
+  const accountKeys = new Map(accounts.map(row => [row.alias, row.id]));
+  const quotaProof = new Map(accounts.map(row => [row.alias, 'tank-' + row.id]));
   let fail = false, deny = '', busy = '', wrong = '';
   const physical = new Map(accounts.map(config => [config.alias, {
     config,
@@ -48,15 +50,16 @@ async function fixture() {
   const router = () => new SyntheticRoutingService({
     database: db, loadSyntheticConfigs: () => loadRoutableAgents(db), getDirectAgent: alias => physical.get(alias),
     accountReady: async agent => { await readyHook?.(); return agent.config.alias !== deny; }, aliasCapacity: async alias => alias !== busy,
+    accountCredentialContext: async config => { const scope = scopes.get(config.alias); return scope ? { scope, accountKey: accountKeys.get(config.alias)!, mayUseTankQuota: true, tankIdentity: 'tank-' + config.id } : undefined; },
     usageSnapshotProvider: { getSnapshot: async alias => { await usageHook?.(); return used.get(alias) === undefined ? null : {
-      accountScope: scopes.get(alias), directAgentAlias: alias === wrong ? 'foreign' : alias, sessionPercent: used.get(alias), weeklyPercent: 10, capturedAt: new Date(),
+      accountScope: scopes.get(alias), tankIdentity: quotaProof.get(alias), directAgentAlias: alias === wrong ? 'foreign' : alias, sessionPercent: used.get(alias), weeklyPercent: 10, capturedAt: new Date(),
     }; } },
   });
   const group = (pinnedMemberId?: string, requestedModel = model, taskId?: string) => router().begin({
     requestedAgentAlias: 'accounts-codex', requestedModel, requiredTokens: 0, pinnedMemberId, deferOnCapacity: true, taskId,
   });
   const start = () => saveProviderAccountGroups(['codex'], db);
-  return { onUsage: (hook: () => Promise<void>) => { usageHook = hook; }, onReady: (hook: () => Promise<void>) => { readyHook = hook; }, db, accounts, a, b, foreign, used, scopes, group, start, save, model, calls, router,
+  return { onUsage: (hook: () => Promise<void>) => { usageHook = hook; }, onReady: (hook: () => Promise<void>) => { readyHook = hook; }, db, accounts, a, b, foreign, used, scopes, accountKeys, quotaProof, group, start, save, model, calls, router,
     fail: () => { fail = true; }, deny: (alias: string) => { deny = alias; }, busy: (alias: string) => { busy = alias; }, wrong: (alias: string) => { wrong = alias; } };
 }
 
@@ -95,9 +98,10 @@ test('account-wide headroom, fresh alias, health, exact model and capacity are i
   const low = await Promise.all([f.group().select(), f.group().select()]);
   assert.equal(new Set(low.map(s => s.physicalAgentAlias)).size, 2);
   f.used.set('codex', 100); f.used.set('codex-tg', undefined);
-  await assert.rejects(f.group().select(), /usage cap reached/);
-  f.used.set('codex-tg', 12); f.wrong('codex-tg');
-  await assert.rejects(f.group().select(), /another account/);
+  assert.equal((await f.group().select()).physicalAgentAlias, 'codex-tg', 'unknown quota is eligible');
+  f.used.set('codex-tg', 100); f.wrong('codex-tg');
+  assert.equal((await f.group().select()).physicalAgentAlias, 'codex-tg', 'mismatched quota is ignored, not applied to execution credential');
+  f.used.set('codex-tg', 12);
   f.wrong(''); f.deny('codex-tg');
   await assert.rejects(f.group().select(), /not ready/);
   f.deny(''); f.busy('codex-tg');
@@ -169,7 +173,7 @@ test('ordered placement can use a ready second runner without launching work on 
   assert.equal(await anyListedRunnerReady(listed, async () => false), false);
 });
 
-test('a different sign-in on an unchanged credential path cannot resume a running task; alias-only telemetry cannot authorize a group', async () => {
+test('a different sign-in on an unchanged credential path cannot resume a running task; quota does not substitute for execution identity', async () => {
   const f = await fixture(); await f.start(); f.used.set('codex-tg', 100);
   await f.db('tasks').insert({ task_id: 'T-3' });
   const start = () => f.group(undefined, f.model, 'T-3');
@@ -178,7 +182,7 @@ test('a different sign-in on an unchanged credential path cannot resume a runnin
   await assert.rejects(first.analyze('hello'), /confirmed quota/);
   await assert.rejects(start().select(), /bound provider account/);
   f.scopes.delete('codex');
-  await assert.rejects(f.group().select(), /identity unavailable/);
+  await assert.rejects(f.group().select(), /credential context unavailable/);
   assert.deepEqual(f.calls, []);
 });
 test('a matching exhausted model window vetoes only the corresponding model, never substitutes for global windows', async () => {
@@ -311,7 +315,8 @@ test('native preflight reuses an existing task binding and waits for its own quo
     assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
     assert.ok(!data.agentCapacitySelections);
     f.busy(''); f.used.set(alias, undefined);
-    await assert.rejects(checkQueuedSubscriptionUsage(job, [{ agentAlias: 'accounts-codex', model: f.model }], { ...options.usage, taskId: options.taskId }), { name: 'SubscriptionUsageWaitError', message: 'Waiting for fresh subscription usage: ' + alias });
+    await checkQueuedSubscriptionUsage(job, [{ agentAlias: 'accounts-codex', model: f.model }], { ...options.usage, taskId: options.taskId });
+    assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1, 'unknown quota keeps the bound account without rotating');
     f.used.set(alias, 30); f.scopes.set(alias, 'different-login');
     await assert.rejects(checkJobAgentCapacity(job, [{ agentAlias: 'accounts-codex', model: f.model }], options), /bound provider account login changed/);
     f.scopes.set(alias, selected.physicalAccountScope!);
@@ -350,6 +355,11 @@ test('unbound preflight may charge a different ready account, but never a change
   const old = { ...request, pinnedMemberId: first.memberId, pinnedAccountScope: first.physicalAccountScope, pinnedDirectAlias: first.physicalAgentAlias };
   f.used.set(first.physicalAgentAlias, 100);
   await registry.begin(old).assertSubscriptionUsageAvailable();
+  const { checkQueuedSubscriptionUsage } = await import('../../../src/jobs/subscriptionUsageDeferral.js');
+  await checkQueuedSubscriptionUsage({ data: { agentCapacitySelections: [{ requestedAlias: request.requestedAgentAlias, requestedModel: request.requestedModel,
+    directAlias: first.physicalAgentAlias, memberId: first.memberId, accountScope: first.physicalAccountScope }] } },
+    [{ agentAlias: request.requestedAgentAlias, model: request.requestedModel }],
+    { taskId: request.taskId, loadConfigs: () => loadRoutableAgents(f.db), getRegistry: async () => ({ beginRoutingSession: registry.begin.bind(registry) }) });
   const next = await registry.begin(old).select(); assert.notEqual(next.physicalAgentAlias, first.physicalAgentAlias);
   assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
   f.used.set(first.physicalAgentAlias, 20); f.scopes.set(first.physicalAgentAlias, 'changed-login');
@@ -357,4 +367,67 @@ test('unbound preflight may charge a different ready account, but never a change
   f.used.set(next.physicalAgentAlias, 100);
   await assert.rejects(registry.begin(old).select(), /No eligible provider account with verified identity/);
   assert.equal(Number((await f.db('provider_account_task_bindings').count({ n: 'task_id' }).first())!.n), 0);
+});
+
+test('all physical provider groups project exact models and rotate when quota is unavailable, including stale monitoring', async () => {
+  const { GROUPABLE_ACCOUNT_PROVIDERS } = await import('@propr/shared');
+  for (const provider of GROUPABLE_ACCOUNT_PROVIDERS) {
+    const f = await fixture();
+    const model = provider === 'antigravity' ? 'antigravity-gemini-4-neon' : provider === 'pi' ? 'pi-anthropic/claude-opus-5-6' : 'custom-model';
+    for (const account of [f.a, f.b]) { account.type = provider; account.supportedModels = [model]; account.defaultModel = model; }
+    f.foreign.type = 'dot'; f.used.clear(); await f.save(); await saveProviderAccountGroups([provider], f.db);
+    const begin = () => f.router().begin({ requestedAgentAlias: `accounts-${provider}`, requestedModel: model, requiredTokens: 0 });
+    assert.deepEqual((await loadRoutableAgents(f.db))[0].models.map(row => row.id), [model]);
+    await begin().assertSubscriptionUsageAvailable(); assert.equal(await f.db('synthetic_routing_cursors').first(), undefined);
+    const selected = await Promise.all(Array.from({ length: 4 }, () => begin().select()));
+    assert.equal(selected.filter(s => s.physicalAgentAlias === f.a.alias).length, 2, provider);
+    assert.equal(selected.filter(s => s.physicalAgentAlias === f.b.alias).length, 2, provider);
+    assert.ok(selected.every(s => s.selectionReason.includes('quota unknown')), provider);
+    f.a.enabled = false; await f.save();
+    assert.equal((await begin().select()).physicalAgentAlias, f.b.alias, provider);
+  }
+});
+test('measured ample and unknown rotate fairly; low measured waits only when measured ample exists', async () => {
+  const f = await fixture(); await f.start(); f.used.set('codex-tg', undefined);
+  const selected = await Promise.all(Array.from({length: 6}, () => f.group().select()));
+  assert.equal(selected.filter(row => row.physicalAgentAlias === 'codex').length, 3);
+  f.used.set('codex', 99);
+  assert.equal(new Set((await Promise.all([f.group().select(), f.group().select()])).map(row => row.physicalAgentAlias)).size, 2);
+});
+test('matching copied login contexts cannot earn extra turns or bypass a known exhausted quota', async () => {
+  const f = await fixture(); await f.start(); f.accountKeys.set('codex-tg', f.accountKeys.get('codex')!);
+  const selected = await Promise.all(Array.from({length: 4}, () => f.group().select()));
+  assert.equal(new Set(selected.map(row => row.physicalAgentAlias)).size, 1);
+  f.used.set('codex', undefined); f.used.set('codex-tg', 100);
+  await assert.rejects(f.group().assertSubscriptionUsageAvailable(), /usage cap reached/);
+  await assert.rejects(f.group().select(), /matching credential context usage cap reached/);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 4);
+});
+test('known caps refuse native preflight before a cursor or task binding is consumed', async () => {
+  const f = await fixture(); await f.start(); f.used.set('codex', 100); f.used.set('codex-tg', 100);
+  await assert.rejects(f.group().assertSubscriptionUsageAvailable(), /usage cap reached/);
+  assert.equal(await f.db('synthetic_routing_cursors').first(), undefined);
+});
+
+test('expanded native provider labels preserve exact namespaced and long model IDs and fail closed when disabled', async t => {
+  const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+  const { resolveLlmLabel } = await import('../src/config/modelLabelResolution.js');
+  const { queuedModelLabel } = await import('../src/services/taskPlanning/epicQueueModelLabel.js');
+  const { GROUPABLE_ACCOUNT_PROVIDERS } = await import('@propr/shared');
+  const registry = AgentRegistry.getInstance();
+  let entry: Agent | undefined;
+  t.mock.method(registry, 'ensureInitialized', async () => undefined);
+  t.mock.method(registry, 'getAgentByAlias', (alias: string) => entry?.config.alias === alias ? entry : undefined);
+  t.mock.method(registry, 'getAllAgents', () => entry ? [entry] : []);
+  for (const type of GROUPABLE_ACCOUNT_PROVIDERS) {
+    const alias = `accounts-${type}`, model = `${type}-namespace/provider:custom-${'abc'.repeat(30)}`;
+    entry = { config: { id: `provider-accounts/${type}`, alias, type, enabled: true, supportedModels: [model], defaultModel: model } } as Agent;
+    const label = await queuedModelLabel({ agent_alias: alias, model_name: model });
+    assert.ok(label?.startsWith('llm-' + alias + '~'));
+    assert.deepEqual(await resolveLlmLabel(label!.slice(4)), { agentAlias: alias, model });
+    assert.deepEqual(await resolveLlmLabel(alias + ':' + model), { agentAlias: alias, model });
+    entry = undefined;
+    await assert.rejects(resolveLlmLabel(label!.slice(4)));
+    assert.equal(await queuedModelLabel({ agent_alias: alias, model_name: model }), null);
+  }
 });

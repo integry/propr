@@ -511,7 +511,8 @@ test('native provider task retry waits for the bound account before repository a
     const usage = new Map(agents.map(a => [a.config.alias, 40]));
     const router = () => new SyntheticRoutingService({
 database: db, loadSyntheticConfigs: async () => groups, getDirectAgent: alias => agents.find(a => a.config.alias === alias) as never, accountReady: async () => true,
-        aliasCapacity: agentAliasHasCapacity, usageSnapshotProvider: { getSnapshot: async alias => ({ accountScope: 'verified-' + alias, directAgentAlias: alias, sessionPercent: usage.get(alias), weeklyPercent: 10, capturedAt: new Date() }) }
+        aliasCapacity: agentAliasHasCapacity, accountCredentialContext: async config => ({ scope: 'verified-' + config.alias, accountKey: config.alias, mayUseTankQuota: true, tankIdentity: 'tank-' + config.alias }),
+        usageSnapshotProvider: { getSnapshot: async alias => ({ accountScope: 'verified-' + alias, tankIdentity: 'tank-' + alias, directAgentAlias: alias, sessionPercent: usage.get(alias), weeklyPercent: 10, capturedAt: new Date() }) }
 });
     const original = await router().begin({ requestedAgentAlias: 'accounts-codex', requestedModel: model, taskId }).select();
     const alias = original.physicalAgentAlias;

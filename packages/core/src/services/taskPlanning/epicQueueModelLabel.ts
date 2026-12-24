@@ -2,7 +2,7 @@
 export async function queuedModelLabel(selection: { agent_alias: string; model_name: string }): Promise<string | null> {
   const { AgentRegistry } = await import('../../agents/AgentRegistry.js');
   const { catalogModel } = await import('../../config/modelCatalogView.js');
-  const { agentSupportsSavedModel, buildAgentModelLlmLabel, buildDynamicLlmLabel, currentAntigravityModel, currentOpenCodeModel, currentPiModel } = await import('@propr/shared');
+  const { agentSupportsSavedModel, buildAgentModelLlmLabel, buildDynamicLlmLabel, currentAntigravityModel, currentOpenCodeModel, currentPiModel, reservedAccountAlias } = await import('@propr/shared');
   const { toProprOpenCodeModelId } = await import('../../agents/impl/openCodeUtils.js');
   const registry = AgentRegistry.getInstance();
   await registry.ensureInitialized();
@@ -11,7 +11,7 @@ export async function queuedModelLabel(selection: { agent_alias: string; model_n
   const modelInfo = catalogModel(modelName);
   // The account group is an explicit routing choice. Missing/disabled group or model
   // is not permission to bill a different direct account, including during queue repair.
-  if (/^accounts-(?:codex|claude)$/.test(selection.agent_alias)) {
+  if (reservedAccountAlias(selection.agent_alias)) {
     const group = registry.getAgentByAlias(selection.agent_alias);
     return group?.config.enabled && group.config.supportedModels.includes(selection.model_name)
       ? buildDynamicLlmLabel(selection.agent_alias, selection.model_name) : null;

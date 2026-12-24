@@ -2,7 +2,7 @@ import type { Knex } from 'knex';
 import { AgentCapacityError } from '../agents/agentCapacity.js';
 import type { SyntheticModelMember } from '@propr/shared';
 
-type Candidate = { member: SyntheticModelMember; headroom: number; accountScope?: string };
+type Candidate = { member: SyntheticModelMember; headroom?: number; accountScope?: string };
 const bindings = 'provider_account_task_bindings';
 export function providerAccountBindingKey(group: string, model: string) { return JSON.stringify([group, model]); }
 export async function savedAccountBinding(db: Knex, taskId: string | undefined, route: string): Promise<{ memberId: string; accountScope: string } | undefined> {
@@ -42,11 +42,11 @@ export async function pickProviderAccount<T extends Candidate>(db: Knex, route: 
         return { chosen, selectionReason: 'resumed previously bound provider account' };
       }
     }
-    const ample = candidates.filter(item => item.headroom > 0.1);
-    const rotation = ample.length ? ample : candidates;
+    const ample = candidates.filter(item => item.headroom !== undefined && item.headroom > 0.1);
+    const rotation = ample.length ? candidates.filter(item => item.headroom === undefined || item.headroom > 0.1) : candidates;
     const pick = pinnedId ? candidates.find(row => row.member.id === pinnedId) ?? rotation[0]
       : rotation[(await advanceRoutingCursor(trx, route)) % rotation.length];
     if (durableTaskId && !selection.preflightOnly) await trx(bindings).where({ task_id: durableTaskId, route_key: route }).update({ member_id: pick.member.id, scope_key: pick.accountScope });
-    return { chosen: pick, selectionReason: pinnedId ? 'reused account selection before execution' : 'eligible account rotation by remaining quota' };
+    return { chosen: pick, selectionReason: pinnedId ? 'reused account selection before execution' : (pick.headroom === undefined ? 'eligible account rotation (quota unknown)' : 'eligible account rotation by remaining quota') };
   });
 }

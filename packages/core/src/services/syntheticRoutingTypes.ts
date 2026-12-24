@@ -1,4 +1,4 @@
-import { reservedAccountAlias } from '@propr/shared';
+import { reservedAccountAlias, type AgentTankUsageWindow } from '@propr/shared';
 import type { Knex } from 'knex';
 import { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, type SyntheticAgentConfig, type SyntheticUsageLimits } from '@propr/shared';
 import type { Agent, AgentExecutionResult, AnalysisResult } from '../agents/types.js';
@@ -8,7 +8,11 @@ export interface SyntheticUsageSnapshot {
   capturedAt: Date;
   /** Internal verified account scope; never render, log, or include in routing metadata. */
   accountScope?: string;
+  /** Private proof tying a bundled usage sample to its independently bound execution login. */
+  tankIdentity?: string;
   exhaustedModels?: string[];
+  /** Full normalized quota windows (native groups only); legacy pool cap semantics stay unchanged. */
+  windows?: AgentTankUsageWindow[];
   sessionPercent?: number;
   weeklyPercent?: number;
   /** When the session window resets, from the countdown Agent Tank reported at `capturedAt`. */
@@ -101,6 +105,7 @@ export interface SyntheticRoutingServiceOptions {
   getDirectAgent: (alias: string) => Agent | undefined;
   usageSnapshotProvider?: SyntheticUsageSnapshotProvider;
   accountReady?: (agent: Agent) => Promise<boolean>;
+  accountCredentialContext?: (agent: Agent['config'], model: string) => Promise<import('./providerAccountCredentialContext.js').ProviderAccountCredentialContext | undefined>;
   now?: () => Date;
   /** Whether a direct agent alias has room under its per-agent ceiling (advisory). */
   aliasCapacity?: (directAgentAlias: string) => Promise<boolean>;

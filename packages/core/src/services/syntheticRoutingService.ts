@@ -15,6 +15,7 @@ import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './s
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
 import { advanceRoutingCursor, pickProviderAccount, providerAccountBindingKey, savedAccountBinding } from './providerAccountTaskBindings.js';
+import { inspectProviderAccountUsage } from './providerAccountQuota.js';
 import { accountModelCompatible, providerAccountReady } from './providerAccountReadiness.js';
 import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCapacitySelection.js';
 
@@ -26,8 +27,8 @@ export { estimateTaskRequiredTokens } from './syntheticTaskTokens.js';
 interface EligibleMember extends CapacityCandidate {
   member: SyntheticModelMember;
   agent: Agent;
-  headroom: number;
   accountScope?: string;
+  accountKey?: string;
 }
 
 function matchesAccountMember(agent: Agent, model: string, memberId: string, type: string): boolean {
@@ -41,10 +42,12 @@ export class SyntheticRoutingService {
   private readonly loadConfigs: () => Promise<SyntheticAgentConfig[]>;
   private readonly getDirectAgent: (alias: string) => Agent | undefined;
   private readonly usageProvider: SyntheticUsageSnapshotProvider;
+  private readonly accountCredentialContext: NonNullable<SyntheticRoutingServiceOptions['accountCredentialContext']>;
   private readonly accountReady: (agent: Agent) => Promise<boolean>;
   private readonly aliasCapacity: (directAgentAlias: string) => Promise<boolean>;
 
   constructor(options: SyntheticRoutingServiceOptions) {
+    this.accountCredentialContext = options.accountCredentialContext ?? (async (...args) => (await import('./providerAccountCredentialContext.js')).providerAccountCredentialContext(...args));
     this.accountReady = options.accountReady ?? providerAccountReady;
     this.aliasCapacity = options.aliasCapacity ?? (alias => agentAliasHasCapacity(alias));
     this.database = options.database ?? db;
@@ -89,7 +92,7 @@ export class SyntheticRoutingService {
     if (!await accountModelCompatible(s.physicalAgent, s.physicalModel)) throw new Error('Selected model requires a newer CLI on the selected account.');
     const member = await this.currentAccountMember(s);
     // Inspect the current login *after* potentially slow runner probes, immediately before dispatch.
-    const usage = await inspectSubscriptionLimits(member, this.usageProvider, 'probe', s.physicalModel);
+    const usage = await inspectProviderAccountUsage(member, s.physicalAgent, { provider: this.usageProvider, readContext: this.accountCredentialContext, wait: 'probe' });
     if ('refusal' in usage || usage.accountScope !== s.physicalAccountScope || this.getDirectAgent(s.physicalAgentAlias) !== s.physicalAgent) {
       throw new Error('Selected provider account no longer has confirmed quota or runner availability.');
     }
@@ -138,7 +141,7 @@ export class SyntheticRoutingService {
     session: SyntheticRoutingSession,
     usageWait: SyntheticUsageWait,
     groupType?: string,
-  ): Promise<{ diagnostic: SyntheticMemberDiagnostic; eligible?: EligibleMember }> {
+  ): Promise<{ diagnostic: SyntheticMemberDiagnostic; eligible?: EligibleMember; exhaustedAccountKey?: string }> {
     const reject = (reason: string, telemetryState?: SubscriptionTelemetryState) => ({
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: false, reason,
         ...(telemetryState ? { telemetryState } : {}) },
@@ -154,14 +157,40 @@ export class SyntheticRoutingService {
     const hardLimit = getModelHardLimit(`${member.directAgentAlias}:${member.model}`);
     if (session.requiredTokens > hardLimit) return reject(`context window ${hardLimit} is below required ${session.requiredTokens} tokens`);
 
-    if (groupType && !await accountModelCompatible(agent, member.model)) return reject('selected model requires a newer CLI on this account');
-    if (groupType && !await this.accountReady(agent)) return reject('direct account or runner is not ready');
-    const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWait, groupType ? member.model : undefined);
+    if (groupType) return this.inspectNativeMember(member, agent, usageWait);
+    const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWait);
     if ('refusal' in usage) return reject(usage.refusal, usage.state);
     return {
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: true, reason: 'eligible' },
-      eligible: { member, agent, headroom: usage.headroom, accountScope: usage.accountScope },
+      eligible: { member, agent, headroom: usage.headroom },
     };
+  }
+
+  private async inspectNativeMember(member: SyntheticModelMember, agent: Agent, wait: SyntheticUsageWait) {
+    const diagnostic = { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model };
+    const reject = (reason: string) => ({ diagnostic: { ...diagnostic, eligible: false, reason } });
+    if (!await accountModelCompatible(agent, member.model)) return reject('selected model requires a newer CLI on this account');
+    if (!await this.accountReady(agent)) return reject('direct account or runner is not ready');
+    const usage = await inspectProviderAccountUsage(member, agent, { provider: this.usageProvider, readContext: this.accountCredentialContext, wait });
+    if ('refusal' in usage) return { ...reject(usage.refusal), ...(usage.exhausted ? { exhaustedAccountKey: usage.accountKey } : {}) };
+    return { diagnostic: { ...diagnostic, eligible: true, reason: usage.headroom === undefined ? 'eligible (quota unknown)' : 'eligible' }, eligible: { member, agent, ...usage } };
+  }
+
+  private deduplicateAccounts<T extends { diagnostic: SyntheticMemberDiagnostic; eligible?: EligibleMember; exhaustedAccountKey?: string }>(items: T[], pinned?: string): T[] {
+    const exhausted = new Set(items.flatMap(item => item.exhaustedAccountKey ?? []));
+    const selected = new Map<string, T>();
+    for (const item of items) {
+      const key = item.eligible?.accountKey;
+      if (!key || exhausted.has(key)) continue;
+      const previous = selected.get(key);
+      if (!previous || item.eligible?.member.id === pinned) selected.set(key, item);
+    }
+    return items.map(item => {
+      const key = item.eligible?.accountKey;
+      if (!key || selected.get(key) === item) return item;
+      return { ...item, eligible: undefined, diagnostic: { ...item.diagnostic, eligible: false,
+        reason: exhausted.has(key) ? 'matching credential context usage cap reached' : 'duplicate credential context' } };
+    });
   }
 
   private async accountConstraint(synthetic: { agent: SyntheticAgentConfig; model: SyntheticModelConfig }, session: SyntheticRoutingSession) {
@@ -186,14 +215,18 @@ export class SyntheticRoutingService {
   async assertSubscriptionUsageAvailable(session: SyntheticRoutingSession): Promise<void> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
     this.assertDotPolicy(session.requestedAgentAlias, synthetic, session.rejectDotFor);
-    if (!synthetic?.agent.enabled || !synthetic.model.enabled || !synthetic.model.members.some(member => member.enabled && member.usageLimits)) return;
+    if (!synthetic?.agent.enabled || !synthetic.model.enabled || !(isProviderAccountRoute(synthetic.agent) || synthetic.model.members.some(member => member.enabled && member.usageLimits))) return;
     const bound = await this.accountConstraint(synthetic, session);
     const members = this.routeMembers(synthetic, bound);
-    const inspected = await Promise.all(members.map(member => this.inspectMember(member, session, 'brief', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)));
+    const inspected = this.deduplicateAccounts(await Promise.all(members.map(member => this.inspectMember(member, session, 'brief', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined))), session.pinnedMember);
     if (bound && inspected.some(item => item.eligible && item.eligible.accountScope !== bound.accountScope)) throw new Error('The task’s bound provider account login changed. No other account will resume it.');
-    assertSubscriptionTelemetryReady(inspected.map(item => !bound && item.eligible && !this.preflightPinCompatible(item.eligible, session) ?
-      { ...item.diagnostic, eligible: false, reason: 'previously selected account identity changed' } : item.diagnostic));
-    if (bound && !inspected.some(item => item.eligible)) throw new Error('The task’s bound provider account is not eligible. No other account will resume it.');
+    const diagnostics = inspected.map(item => !bound && item.eligible && !this.preflightPinCompatible(item.eligible, session) ?
+      { ...item.diagnostic, eligible: false, reason: 'previously selected account identity changed' } : item.diagnostic);
+    if (bound && !diagnostics.some(item => item.eligible)) throw new Error('The task’s bound provider account is not eligible. No other account will resume it.');
+    if (isProviderAccountRoute(synthetic.agent) && !diagnostics.some(item => item.eligible)) {
+      throw new SyntheticPoolExhaustedError(synthetic.agent.alias, synthetic.model.id, session.callId, diagnostics);
+    }
+    assertSubscriptionTelemetryReady(diagnostics);
   }
 
   private async nextCursor(key: string): Promise<number> {
@@ -250,7 +283,7 @@ export class SyntheticRoutingService {
     // Unlike queue preflight, selection and mid-call failover cannot defer the job.
     const binding = await this.accountConstraint(synthetic, session);
     const members = this.routeMembers(synthetic, binding);
-    const inspected = await Promise.all(members.map(member => this.inspectMember(member, session, 'probe', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)));
+    const inspected = this.deduplicateAccounts(await Promise.all(members.map(member => this.inspectMember(member, session, 'probe', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined))), session.pinnedMember);
     const diagnostics = inspected.map(item => item.diagnostic);
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     if (eligible.length === 0) {
@@ -299,13 +332,13 @@ export class SyntheticRoutingService {
 
     if (!synthetic.agent.enabled || !synthetic.model.enabled) return false;
 
-    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'brief', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined)));
+    const inspected = this.deduplicateAccounts(await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'brief', isProviderAccountRoute(synthetic.agent) ? synthetic.agent.providerAccountType : undefined))));
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     const candidates = [...eligible].sort((a, b) => {
       const priority = b.member.priority - a.member.priority;
       if (priority !== 0) return priority;
       if (synthetic.model.strategy === 'usage_based') {
-        const headroom = b.headroom - a.headroom;
+        const headroom = (b.headroom ?? 0) - (a.headroom ?? 0);
         if (headroom !== 0) return headroom;
       }
       return a.member.id.localeCompare(b.member.id);

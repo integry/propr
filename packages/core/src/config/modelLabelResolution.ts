@@ -4,7 +4,7 @@ import { loadRoutableAgents } from './providerAccountGroups.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { buildDynamicLlmLabel, GROUPABLE_ACCOUNT_PROVIDERS, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { resolveDotLabel } from './dotModelLabelResolution.js';
 import { resolveHashedVibeLabel } from './hashedVibeLabel.js';
 import { catalogModel, catalogModelList } from './modelCatalogView.js';
@@ -304,16 +304,19 @@ export class UnknownAgentAliasError extends Error {
 function resolveAccountGroupSelector(label: string, registry: AgentRegistry): LlmLabelResolution | undefined {
     // Never let a stored automatic-account selector fall through to the generic default
     // account after rotation is disabled or its exact chosen model is removed.
-    const groupPin = /^(accounts-(?:codex|claude))(?:(:|~|-)(.*))?$/i.exec(label);
+    const groupPin = new RegExp(`^(accounts-(?:${GROUPABLE_ACCOUNT_PROVIDERS.join('|')}))(?:(:|~|-)(.*))?$`, 'i').exec(label);
     // A longer, pre-existing physical alias can own a hyphenated label of its own.
     const physicalPrefix = groupPin?.[2] === '-' && registry.getAllAgents().some(({ config }) =>
         config.alias.length > groupPin[1].length && (label === config.alias || label.startsWith(config.alias + '-')));
     if (!groupPin || physicalPrefix) return;
     const account = registry.getAgentByAlias(groupPin[1].toLowerCase());
     if (!account?.config.enabled) throw new UnknownAgentAliasError(groupPin[1]);
-    const match = groupPin[2] === '-' ? resolveAgentPrefixedLabel(label, label.toLowerCase(), [account], true)
-        : groupPin[2] ? resolveExplicitModelOnAgent(account, groupPin[3])
-        : { agentAlias: account.config.alias, model: account.config.defaultModel ?? '' };
+    const exact = groupPin[2] === '~' || groupPin[2] === ':' ? account.config.supportedModels.find(model =>
+        model === groupPin[3] || (groupPin[2] === '~' && buildDynamicLlmLabel(account.config.alias, model).slice(4) === label)) : undefined;
+    const match = exact ? { agentAlias: account.config.alias, model: exact }
+        : groupPin[2] === '-' ? resolveAgentPrefixedLabel(label, label.toLowerCase(), [account], true)
+        : !groupPin[2] ? { agentAlias: account.config.alias, model: account.config.defaultModel ?? '' }
+        : account.config.id !== `provider-accounts/${groupPin[1].toLowerCase().slice('accounts-'.length)}` ? resolveExplicitModelOnAgent(account, groupPin[3]) : null;
     if (!match || !account.config.supportedModels.includes(match.model)) throw new ReviewModelResolutionError([label]);
     return match;
 }
@@ -487,11 +490,7 @@ async function resolveReviewModels(requestedLabels: string[]): Promise<ReviewAss
         if (!defaultAgent) {
             throw new NoDefaultModelConfiguredError();
         }
-        return [{
-            agentAlias: defaultAgent.config.alias,
-            model: defaultModel,
-            displayLabel: getReviewDisplayLabel(defaultModel),
-        }];
+        return [{ agentAlias: defaultAgent.config.alias, model: defaultModel, displayLabel: getReviewDisplayLabel(defaultModel) }];
     }
 
     const registry = AgentRegistry.getInstance();

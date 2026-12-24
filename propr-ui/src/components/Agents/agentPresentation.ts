@@ -1,5 +1,5 @@
 import { accountGroupLabel, savedSelectionLabel } from '../../utils/accountGroupLabel';
-import { nextCronOccurrence, validateAutomationSchedule, type AutomationAutonomyMode, type AutomationRunState, type InstanceCatalogAgent } from '@propr/shared';
+import { reservedAccountAlias, nextCronOccurrence, validateAutomationSchedule, type AutomationAutonomyMode, type AutomationRunState, type InstanceCatalogAgent } from '@propr/shared';
 import type { AutomationDefinitionRecord } from '../../api/automationDefinitionsApi';
 import { AGENT_DISPLAY, type AgentType } from '../../config/modelDefinitions';
 import { formatModelName } from '../../utils/modelDisplay';
@@ -218,7 +218,7 @@ export const agentDisplayName = (alias: string, agents: readonly InstanceCatalog
   const group = agent && accountGroupLabel(agent);
   if (group) return group;
   if (agent?.kind === 'synthetic') return `${humanizeAlias(alias)} (pool)`;
-  if (!agent?.type) return !agent && (alias === 'accounts-claude' || alias === 'accounts-codex') ? `${savedSelectionLabel(alias)} (unavailable)` : humanizeAlias(alias);
+  if (!agent?.type) return !agent && reservedAccountAlias(alias) ? `${savedSelectionLabel(alias)} (unavailable)` : humanizeAlias(alias);
   const shared = agents.filter(candidate => candidate.type === agent.type).length > 1;
   return shared ? `${agentTypeLabel(agent.type)} · ${humanizeAlias(alias)}` : agentTypeLabel(agent.type);
 };
@@ -230,7 +230,7 @@ export const agentDisplayName = (alias: string, agents: readonly InstanceCatalog
  * run and bill the job; null when the instance has no default agent.
  */
 export const defaultRunner = (agents: readonly InstanceCatalogAgent[], configuredAlias: string | null): { label: string; provider: string } | null => {
-  if (configuredAlias && (configuredAlias === 'accounts-claude' || configuredAlias === 'accounts-codex') && !agents.some(agent => agent.alias === configuredAlias)) return { label: `${savedSelectionLabel(configuredAlias)} (unavailable)`, provider: configuredAlias };
+  if (configuredAlias && reservedAccountAlias(configuredAlias) && !agents.some(agent => agent.alias === configuredAlias)) return { label: `${savedSelectionLabel(configuredAlias)} (unavailable)`, provider: configuredAlias };
   const agent = (configuredAlias ? agents.find(candidate => candidate.alias === configuredAlias) : undefined)
     ?? agents.find(candidate => candidate.alias === 'default');
   if (!agent) return null;

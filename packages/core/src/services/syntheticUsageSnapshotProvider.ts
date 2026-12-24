@@ -49,7 +49,7 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
   }
 
   private async accountReading(alias: string, limits: SyntheticUsageLimits | undefined, wait: SyntheticUsageWait): Promise<SyntheticUsageReading> {
-    const { readAccountUsageForAlias, verifiedBundledUsageScope } = await import('./accountUsageSources.js');
+    const { readAccountUsageForAlias, verifiedBundledUsageScope, verifiedBundledUsageIdentity } = await import('./accountUsageSources.js');
     const project = (sample: UsageSample) => this.project(alias, { name: alias, usage: {}, windows: sample.windows }, new Date(sample.measuredAt));
     const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs,
       ...(this.refresh && wait === 'brief' ? { waitMs: 2_000 } : {}),
@@ -68,7 +68,9 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     }
     if (!this.isFresh(new Date(usage.sample.measuredAt))) return { state: retained ? 'error' : 'stale', ...NOT_FRESH };
     const accountScope = verifiedBundledUsageScope(usage);
-    return { state: usage.state, snapshot: { ...project(usage.sample), ...(accountScope ? { accountScope } : {}) } };
+    const snapshot = { ...project(usage.sample), ...(accountScope ? { accountScope } : {}) };
+    Object.defineProperties(snapshot, { windows: { value: usage.sample.windows }, tankIdentity: { value: verifiedBundledUsageIdentity(usage) } });
+    return { state: usage.state, snapshot };
   }
 
   private async legacyReading(alias: string, fetch: (alias: string) => Promise<AgentStatusResponse>): Promise<SyntheticUsageReading> {

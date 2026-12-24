@@ -1,3 +1,4 @@
+import { unavailableAccountName } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, Layers3, Search, X } from 'lucide-react';
@@ -55,7 +56,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const selectedOptions = useMemo(() => selectedModels
     .map((selection): AgentModelOption => options.find(option => isSameAgentModel(option, selection)) ?? {
       ...selection,
-      agentAlias: selection.agentId === 'provider-accounts/codex' ? 'Codex accounts' : selection.agentId === 'provider-accounts/claude' ? 'Claude accounts' : 'Unavailable account',
+      agentAlias: unavailableAccountName(selection.agentId),
       modelName: `${formatModelName(selection.modelId)} (unavailable)`,
     }), [options, selectedModels]);
 

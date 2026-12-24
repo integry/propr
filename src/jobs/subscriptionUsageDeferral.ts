@@ -32,8 +32,8 @@ export async function checkQueuedSubscriptionUsage(
     const loadConfigs = options.loadConfigs ?? (await import('@propr/core')).loadRoutableAgents;
     // Some small worker fixtures do not load the package's configuration API.
     if (!loadConfigs) return;
-    const capped = new Set((await loadConfigs()).filter(config => config.enabled && config.models.some(model =>
-        model.enabled && model.members.some(member => member.enabled && member.usageLimits))).map(config => config.alias));
+    const capped = new Set((await loadConfigs()).filter(config => config.enabled && ('providerAccountType' in config || config.models.some(model =>
+        model.enabled && model.members.some(member => member.enabled && member.usageLimits)))).map(config => config.alias));
     if (!capped.size) return;
     const requests = (typeof requested === 'function' ? await requested() : requested).filter(request => capped.has(request.agentAlias));
     if (!requests.length) return;
