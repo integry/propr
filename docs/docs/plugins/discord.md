@@ -16,6 +16,9 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 
 ## Setup
 
+For an isolated smoke test, skip to the [private-channel walkthrough](#test-one-notification-in-a-private-channel)
+and leave the plugin off until the test repository and single event are configured.
+
 1. In Discord, open the channel's **Edit Channel** › **Integrations** ›
    **Webhooks**, choose **Create Webhook** (or **New Webhook**), name it (for example *ProPR*) and
    **Copy Webhook URL**: `https://discord.com/api/webhooks/<id>/<token>`. See
@@ -28,9 +31,12 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 4. Under **Connections**, choose **Add webhook URL** to add another channel's
    webhook. Give it a name, then select that name in **Repository destinations**
    for each repository that should use it.
-5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
+5. Before enabling, set the plugin's repository limit to the intended
+   repositories and narrow **Events to post** as needed. Runner events ignore
+   repository limits and concern the whole instance: deselect them unless the
+   Default channel is intended to receive those alerts. Set **ProPR address**
    so messages link to the task.
-6. **Enable** the plugin.
+6. **Enable** the plugin only after checking the repository and event scope.
 
 ### Test one notification in a private channel
 
@@ -45,9 +51,11 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 </div>
 
 1. **Prepare the channel.** Create an invite-only Discord test server. In its
-   **#general** channel, create a named webhook using the [setup above](#setup).
-   Copy its URL directly into **Default webhook URL** in ProPR and save. Don't
-   paste the URL in chat, a GitHub issue, or a screenshot.
+   **#general** channel, open **Edit Channel → Integrations → Webhooks**,
+   choose **Create Webhook** (or **New Webhook**) and give it a name. Install
+   Discord in ProPR (permission: `events.read`) and keep it off. Copy the
+   webhook URL directly into **Default webhook URL** and save. Don't paste
+   the URL in chat, a GitHub issue, or a screenshot.
 2. **Limit the test.** Before enabling the plugin, limit it to one disposable
    repository with automatic agent work and PR follow-ups turned off. Under
    **Events to post**, select only `pull_request.opened`, then enable the
