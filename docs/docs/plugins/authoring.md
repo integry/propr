@@ -906,6 +906,8 @@ Current `manifestVersion`: `1`. Versions ProPR reads: `1`.
 | `contributes.webhooks[].verification{scheme=hmac-sha256}.prefix` | `string`; not empty; at most 32 characters; matches `^[\x20-\x7e]+$` | Text before the signature or token, such as `sha256=` or `Bearer `. |
 | `contributes.webhooks[].verification{scheme=hmac-sha256}.encoding` | `string`; default `"hex"`; one of `hex`, `base64` | Encoding of the HMAC: `hex` or `base64`. |
 | `contributes.webhooks[].verification{scheme=hmac-sha256}.connection` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | The `signing_secret` connection holding the secret. |
+| `contributes.webhooks[].verification{scheme=discord-ed25519}.scheme` | `"discord-ed25519"`; **required** | `hmac-sha256`, `slack-v0` or `token-header`. See [Webhook verification](#webhook-verification). |
+| `contributes.webhooks[].verification{scheme=discord-ed25519}.connection` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | The `signing_secret` connection holding the secret. |
 | `contributes.webhooks[].verification{scheme=slack-v0}.scheme` | `"slack-v0"`; **required** | `hmac-sha256`, `slack-v0` or `token-header`. See [Webhook verification](#webhook-verification). |
 | `contributes.webhooks[].verification{scheme=slack-v0}.connection` | `string`; **required**; matches `^[a-z][a-z0-9_-]{0,47}$` | The `signing_secret` connection holding the secret. |
 | `contributes.webhooks[].verification{scheme=token-header}.scheme` | `"token-header"`; **required** | `hmac-sha256`, `slack-v0` or `token-header`. See [Webhook verification](#webhook-verification). |

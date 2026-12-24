@@ -466,7 +466,7 @@ const RESERVED_WEBHOOK_HEADERS = ['host', 'content-length', 'content-type', 'coo
  */
 export const PLUGIN_WEBHOOK_CREDENTIAL_HEADERS: readonly string[] = ['authorization', 'proxy-authorization'];
 /** Inbound webhook verification schemes; ProPR verifies a request before any plugin code runs. */
-export const PLUGIN_WEBHOOK_SCHEMES = ['hmac-sha256', 'slack-v0', 'token-header'] as const;
+export const PLUGIN_WEBHOOK_SCHEMES = ['hmac-sha256', 'slack-v0', 'token-header', 'discord-ed25519'] as const;
 export type PluginWebhookScheme = typeof PLUGIN_WEBHOOK_SCHEMES[number];
 /**
  * How ProPR verifies an inbound webhook, with a `signing_secret` connection:
@@ -476,6 +476,7 @@ export type PluginWebhookScheme = typeof PLUGIN_WEBHOOK_SCHEMES[number];
  */
 export const pluginWebhookVerificationSchema = z.discriminatedUnion('scheme', [
   z.strictObject({ scheme: z.literal('hmac-sha256'), header: pluginHeaderNameSchema, prefix: headerPrefixSchema.optional(), encoding: z.enum(['hex', 'base64']).default('hex'), connection: keySchema }),
+  z.strictObject({ scheme: z.literal('discord-ed25519'), connection: keySchema }),
   z.strictObject({ scheme: z.literal('slack-v0'), connection: keySchema }),
   z.strictObject({ scheme: z.literal('token-header'), header: pluginHeaderNameSchema, prefix: headerPrefixSchema.optional(), connection: keySchema }),
 ]);
@@ -496,6 +497,7 @@ export const pluginWebhookSchema = z.strictObject({
 export type PluginWebhook = z.infer<typeof pluginWebhookSchema>;
 /** The headers a webhook's verification reads: never stored, logged or handed to the handler. */
 export function pluginWebhookVerificationHeaders(verification: PluginWebhookVerification): string[] {
+  if (verification.scheme === 'discord-ed25519') return ['x-signature-ed25519', 'x-signature-timestamp'];
   return verification.scheme === 'slack-v0' ? ['x-slack-signature', 'x-slack-request-timestamp'] : [verification.header];
 }
 

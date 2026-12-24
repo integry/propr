@@ -922,6 +922,14 @@
       "type": "string",
       "required": true
     },
+    "contributes.webhooks[].verification{scheme=discord-ed25519}.scheme": {
+      "type": "\"discord-ed25519\"",
+      "required": true
+    },
+    "contributes.webhooks[].verification{scheme=discord-ed25519}.connection": {
+      "type": "string",
+      "required": true
+    },
     "contributes.webhooks[].verification{scheme=slack-v0}.scheme": {
       "type": "\"slack-v0\"",
       "required": true

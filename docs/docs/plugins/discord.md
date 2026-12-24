@@ -9,7 +9,7 @@ The **Discord** plugin (`discord`) posts short ProPR notifications to Discord
 channels as embeds, through [channel webhooks](https://docs.discord.com/developers/resources/webhook#execute-webhook).
 
 It is an official [plugin](../features/plugins.md) built only on the plugin
-interface: a manifest, one [handler](../features/plugins.md#handlers) and
+interface: a manifest, [handlers](../features/plugins.md#handlers) and
 [event subscriptions](../features/plugins.md#event-subscriptions). The Slack,
 Discord and Microsoft Teams plugins share their event selection, wording and
 delivery rules (`packages/plugins/_shared/`); only the message format differs.
@@ -20,8 +20,7 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    **Webhooks**, choose **New Webhook**, name it (for example *ProPR*) and
    **Copy Webhook URL**: `https://discord.com/api/webhooks/<id>/<token>`. See
    [Intro to Webhooks](https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks).
-2. In ProPR, open **Plugins**, choose **Discord** and install it. It asks for one
-   permission, `events.read`.
+2. In ProPR, open **Plugins**, choose **Discord** and install it. Notifications use `events.read`. The optional app also declares `tasks.read`, `tasks.followup` and `issues.create`; upgrading an existing installation must not silently grant them.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
    stores it sealed and never shows it again. It is required to enable the
    plugin; the other webhook URLs are optional.
@@ -31,6 +30,22 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
    so messages link to the task.
 6. **Enable** the plugin.
+
+## Optional: commands in a Discord thread
+
+The notification webhook alone cannot accept commands. Ordinary messages, user roles and server membership do not authorize any ProPR work.
+
+1. In the Discord Developer Portal create a dedicated application with **Guild Install**. Install it to your test server with the `applications.commands` and `bot` scopes. Give the bot **View Channel** and **Send Messages in Threads** in the intended channel only. Do not grant Administrator or privileged Gateway intents. In private threads, add the bot. People also need the usual Discord permission to use application commands.
+2. In ProPR → Plugins → Discord, save the **application public key** and **bot token** in their separate connection fields. Enable **Discord thread commands**, set the numeric application and server IDs, and map each repository to one distinct parent text channel. Use Discord Developer Mode → Copy ID. Enter exact user IDs separately for **status**, **follow-ups** and **start** under each repository. There are no wildcard or inherited grants. Grant only the corresponding ProPR action permissions.
+3. For each notification webhook on which you want to open PR threads, save its original webhook URL with `?wait=true` (or `&wait=true` if it already has a query). With this option Discord returns the created message ID: ProPR can then bind its own “PR opened” notification to that exact pull request. Ordinary notifications still work without it. Leave **PR opened** selected. Older messages are not retroactively bound.
+4. Save the private **interactions** webhook URL from ProPR as the application's **Interactions Endpoint URL** in Discord. The signed PING returns PONG. Register the [guild slash command](https://github.com/integry/propr/blob/main/packages/plugins/discord/fixtures/application-command.json) once with the official [Create Guild Application Command](https://docs.discord.com/developers/interactions/application-commands#create-guild-application-command) endpoint: POST that JSON to `/api/v10/applications/{application_id}/guilds/{guild_id}/commands`. Use a protected operator token; do not paste it in chat, logs or source. Do not bulk overwrite the guild’s other commands.
+5. On a new ProPR “PR opened” embed, select **Create Thread**. Inside it, use **/propr status** or **/propr followup instructions:…**. In a new unlinked thread in a mapped channel, **/propr start instructions:…** creates a labeled issue and binds it to the thread. Set **Issue label for new work** to match your repository intake. Merely sending text does nothing. Status may be visible to others in the thread; no source code, task prompts, credentials or logs are included in responses.
+
+ProPR retains up to 200 recent thread bindings. When old links retire, use a fresh thread for new work; retired threads never become new start targets. Commands not processed within 24 hours expire.
+
+A private “Received” only acknowledges intake, not successful execution. Look for the bot’s thread reply and plugin Activity. A duplicate interaction does not enqueue a second delivery. If a start’s outcome is uncertain, check the repository and Activity before creating more work. Disable thread commands or revoke a grant to stop queued commands; outbound notifications remain available.
+
+[Discord interactions](https://docs.discord.com/developers/interactions/receiving-and-responding) · [Discord threads](https://docs.discord.com/developers/topics/threads)
 
 ### The webhook URL is a secret
 

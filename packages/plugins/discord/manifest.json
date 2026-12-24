@@ -2,13 +2,16 @@
   "manifestVersion": 1,
   "id": "discord",
   "name": "Discord",
-  "description": "Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Discord channels as embeds through channel webhooks. Messages link to the pull request, the issue and the task; they never contain code, logs or prompt text.",
-  "version": "1.1.0",
+  "description": "Send ProPR notifications to Discord. Optionally authorize specific people to check status, follow up, or start work in repository-linked threads.",
+  "version": "1.2.0",
   "category": "messaging",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/discord",
   "icon": "icon.svg",
   "permissions": [
-    "events.read"
+    "events.read",
+    "tasks.read",
+    "tasks.followup",
+    "issues.create"
   ],
   "connections": [
     {
@@ -87,6 +90,24 @@
           "/api/v10/webhooks/"
         ]
       }
+    },
+    {
+      "type": "signing_secret",
+      "name": "discord-public-key",
+      "label": "Discord application public key",
+      "helpUrl": "https://discord.com/developers/applications",
+      "help": "Copy the public key from General Information in the Discord Developer Portal. ProPR verifies signed interactions locally."
+    },
+    {
+      "type": "token",
+      "name": "discord-bot",
+      "label": "Discord bot token (thread replies)",
+      "helpUrl": "https://discord.com/developers/applications",
+      "authorization": "raw",
+      "prefixes": [
+        "Bot "
+      ],
+      "help": "Enter Bot followed by a space and your bot token. ProPR uses it only on discord.com to post results in the invoking thread."
     }
   ],
   "settings": {
@@ -151,6 +172,67 @@
         },
         "label": "Repository destinations",
         "help": "Choose a named webhook for a repository (owner/repo), or choose None to post nothing for that repository. Repositories not listed use the default webhook."
+      },
+      "discordCommands": {
+        "type": "boolean",
+        "label": "Enable Discord thread commands",
+        "default": false,
+        "help": "Incoming commands are off by default. Set an application, a server, a parent channel and an explicit per-action user grant before enabling."
+      },
+      "discordAppId": {
+        "type": "string",
+        "label": "Discord application ID",
+        "maxLength": 20,
+        "help": "Paste the numeric ID, not a display name."
+      },
+      "discordGuildId": {
+        "type": "string",
+        "label": "Discord server ID",
+        "maxLength": 20,
+        "help": "Paste the numeric ID, not a display name."
+      },
+      "discordRepositoryChannels": {
+        "type": "object",
+        "format": "repository-map",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "label": "Command channels",
+        "help": "Enter the parent text channel ID for each repository. One parent may route to only one repository."
+      },
+      "discordStatusUsers": {
+        "type": "object",
+        "format": "repository-map",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "label": "Who can check status",
+        "help": "Enter Discord user IDs, separated by commas. An empty list grants no access."
+      },
+      "discordFollowupUsers": {
+        "type": "object",
+        "format": "repository-map",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "label": "Who can send follow-ups",
+        "help": "These Discord user IDs may send instructions to work already linked to this thread."
+      },
+      "discordStartUsers": {
+        "type": "object",
+        "format": "repository-map",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "label": "Who can start work",
+        "help": "These Discord user IDs may explicitly start a new issue in an unlinked thread."
+      },
+      "discordTriggerLabel": {
+        "type": "string",
+        "maxLength": 50,
+        "default": "propr",
+        "label": "Issue label for new work",
+        "help": "Match the selected repository’s ProPR issue intake label."
       }
     },
     "required": []
@@ -205,6 +287,20 @@
         "on": "runner.provision_failed",
         "handler": "notify"
       }
+    ],
+    "webhooks": [
+      {
+        "name": "interactions",
+        "handler": "onDiscordCommand",
+        "description": "Guild-only Discord application commands in repository-linked threads",
+        "verification": {
+          "scheme": "discord-ed25519",
+          "connection": "discord-public-key"
+        }
+      }
     ]
-  }
+  },
+  "outboundHosts": [
+    "discord.com"
+  ]
 }

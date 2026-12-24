@@ -1,0 +1,66 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { discordDeliveryId, discordThreadKey } from '@propr/shared';
+import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
+import { PluginWebhookReceiver } from '../src/plugins/pluginWebhookReceiver.js';
+import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
+import { pluginWebhookEndpoints } from '../src/plugins/pluginWebhooks.js';
+import { PluginCommandRunner } from '../src/plugins/pluginCommandDeliveries.js';
+
+const app = '123456789012345678', guild = '223456789012345678', parent = '323456789012345678', thread = '423456789012345678', actor = '523456789012345678';
+const repo = 'owner/allowed', now = 1762992000000;
+const settings = { discordCommands: true, discordAppId: app, discordGuildId: guild, discordRepositoryChannels: { [repo]: parent }, discordStartUsers: { [repo]: actor }, discordStatusUsers: { [repo]: actor }, discordFollowupUsers: { [repo]: actor } };
+function incoming(action = 'status', offset = 0) {
+  return {    
+version: 1, type: 2, application_id: app, guild_id: guild, authorizing_integration_owners: { 0: guild }, context: 0, channel_id: thread, channel: { type: 11, id: thread, parent_id: parent },
+    id: (((BigInt(now) - 1420070400000n) << 22n) + BigInt(offset)).toString(), token: 'fixture-transient-token', member: { user: { id: actor, username: 'private profile' } },
+    data: { name: 'propr', type: 1, options: [{ type: 1, name: action, ...(action === 'status' ? {} : { options: [{ type: 3, name: 'instructions', value: 'Please add pagination.' }] }) }] }  
+};
+}
+async function fixture(t: TestContext) {
+  const keys = generateKeyPairSync('ed25519');
+  const pub = keys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+  const f = await pluginHandlerFixture(t, { official: true, pluginId: 'discord', settings, connections: { 'discord-public-key': pub, 'discord-bot': 'Bot a-disposable-token', 'default-webhook': 'https://discord.com/api/webhooks/123456789012345678/empty-test-only' } });
+  const runner = new PluginWebhookRunner({ ...f.options, now: () => now }); t.after(() => runner.stop());
+  const receiver = new PluginWebhookReceiver({ ...f.options, runner, now: () => now });
+  const hooks = await pluginWebhookEndpoints(f.database, 'discord', { manifest: f.manifest, origin: null });
+  const key = hooks.webhooks[0].path.split('/')[3];
+  async function send(envelope: object, opts: { tamper?: boolean; age?: number ;} = {}) {
+    const timestamp = String(now / 1000 - (opts.age ?? 0)); const body = JSON.stringify(envelope);
+    const signature = sign(null, Buffer.from(timestamp + body), keys.privateKey).toString('hex');
+    return receiver.receive({ name: 'interactions', key, headers: { 'content-type': 'application/json', 'x-signature-timestamp': timestamp, 'x-signature-ed25519': signature }, body: Buffer.from(body + (opts.tamper ? ' ' : '')) });
+  }
+  async function bind() {
+    const value = JSON.stringify({ kind: 'pull_request', repository: repo, number: 12 });
+    await f.database('plugin_state').insert({ plugin_id: 'discord', state_key: discordThreadKey(app, guild, parent, thread), value, bytes: value.length, updated_at: now });
+  }
+  return { ...f, send, bind, rows: () => f.database('plugin_deliveries').where({ plugin_id: 'discord' }) };
+}
+test('real signed Discord ingress commits one token-free command before ACK and a separate runner can recover it', async t => {
+  const f = await fixture(t); await f.bind(); const payload = incoming();
+  assert.deepEqual(JSON.parse((await f.send({ type: 1, application_id: app })).body), { type: 1 });
+  assert.equal((await f.send(payload, { tamper: true })).status, 401); assert.equal((await f.send(payload, { age: 310 })).status, 401);
+  assert.equal((await f.rows()).length, 0);
+  assert.match((await f.send(payload)).body, /Received/); assert.match((await f.send(payload)).body, /already received/);
+  const [record] = await f.rows(); assert.equal(record.delivery_id, discordDeliveryId(payload.id)); assert.equal(record.status, 'pending');
+  assert.doesNotMatch(record.command_input, /fixture-transient-token|private profile/);
+  const replies: string[] = [];
+  const worker = new PluginCommandRunner({    
+...f.options, now: () => now, lookup: async () => [{ address: '93.184.216.34', family: 4 }], transport: async req => {
+      assert.equal(req.url.href, 'https://discord.com/api/v10/channels/' + thread + '/messages');
+      assert.equal(req.headers.authorization, 'Bot a-disposable-token'); replies.push(String(req.body));
+      return { status: 200, headers: {}, body: Buffer.from('{}') };
+    }  
+});
+  assert.equal(await worker.pass(), 1); const [done] = await f.rows(); assert.equal(done.status, 'succeeded'); assert.equal(done.command_input, null);
+  assert.equal(f.calls[0].operation, 'getLinkedWork'); assert.equal(replies.length, 1); assert.match(replies[0], /in progress/);
+});
+test('guild, application, actor, thread, grant and deadline checks reject without durable work', async t => {
+  const f = await fixture(t); const good = incoming('start');
+  for (const payload of [{ ...good, guild_id: parent }, { ...good, application_id: thread }, { ...good, context: 1 }, { ...good, member: { user: { id: actor, bot: true } } }, { ...good, member: { user: { id: app } } }, { ...good, channel: { ...good.channel, type: 0 } }, { ...good, channel: { ...good.channel, parent_id: actor } }, incoming('status'), { ...good, authorizing_integration_owners: { '1': actor } }]) assert.match((await f.send(payload)).body, /not authorized/);
+  const expired = { ...good, id: ((BigInt(now - 3001) - 1420070400000n) << 22n).toString() }; assert.equal((await f.send(expired)).status, 503); assert.equal((await f.rows()).length, 0);
+  assert.match((await f.send(good)).body, /Received/); await f.store.updateSettings('1', 'discord', { ...settings, discordStartUsers: {} });
+  let calls = 0; const worker = new PluginCommandRunner({ ...f.options, now: () => now, run: async () => { calls++; throw Error('must not dispatch'); } });
+  await worker.pass(); assert.equal(calls, 0); assert.equal((await f.rows())[0].status, 'failed');
+});
