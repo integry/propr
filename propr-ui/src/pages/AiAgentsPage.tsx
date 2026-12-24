@@ -43,7 +43,7 @@ const AiAgentsPage: React.FC = () => {
   const user = useCurrentUser();
   const catalogOwner = !isDemoMode && userHasPermission(user, 'instance.manage_agents') ? user?.id ?? null : null;
   const catalog = useModelCatalog(catalogOwner);
-  const accountGroups = useProviderAccountGroups(catalogOwner);
+  const accountGroups = useProviderAccountGroups(catalogOwner, JSON.stringify([agents, catalog.status?.installed.revision]));
   const cliVersions = useCliVersionStates();
   const { update: updateCliVersions } = cliVersions;
   const agentsReloadRequiredRef = useRef(false);

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { InstanceCatalogResponse } from '@propr/shared';
+import { reservedAccountAlias, type InstanceCatalogResponse } from '@propr/shared';
 import { getInstanceCatalog } from '../../api/proprApi';
 
 /**
@@ -9,6 +9,7 @@ import { getInstanceCatalog } from '../../api/proprApi';
  */
 export function resolveInstanceDefaultModel(catalog: Pick<InstanceCatalogResponse, 'agents' | 'defaultAgentAlias' | 'plannerGenerationModel'>): string | null {
   if (catalog.plannerGenerationModel?.trim()) return catalog.plannerGenerationModel.trim();
+  if (catalog.defaultAgentAlias && reservedAccountAlias(catalog.defaultAgentAlias) && !catalog.agents.some(agent => agent.alias === catalog.defaultAgentAlias && agent.enabled)) return catalog.defaultAgentAlias;
   const agent = catalog.agents.find(candidate => candidate.alias === catalog.defaultAgentAlias)
     ?? catalog.agents.find(candidate => candidate.alias === 'default');
   const model = agent?.defaultModel?.trim();

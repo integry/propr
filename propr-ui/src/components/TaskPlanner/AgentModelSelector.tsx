@@ -1,3 +1,4 @@
+import { accountGroupLabel, savedSelectionLabel } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import React, { useMemo, useState, useEffect } from 'react';
 import type { InstanceCatalogAgent } from '@propr/shared';
@@ -88,7 +89,7 @@ export const AgentModelSelector: React.FC<AgentModelSelectorProps> = ({
         pairs.push({
           agent_alias: agent.alias,
           model_name: modelId,
-          displayName: `${agent.alias} / ${modelInfo?.name || formatModelName(modelId)}`
+          displayName: `${accountGroupLabel(agent) ?? agent.alias} / ${modelInfo?.name || formatModelName(modelId)}`
         });
       });
     });
@@ -143,7 +144,7 @@ export const AgentModelSelector: React.FC<AgentModelSelectorProps> = ({
     onMultiModelChange?.([]);
   };
 
-  if (enabledAgents.length === 0) {
+  if (enabledAgents.length === 0 && !selectedAgent && selectedModels.length === 0) {
     return (
       <div className={`text-sm text-gray-500 italic ${className}`}>
         No agents configured
@@ -159,7 +160,7 @@ export const AgentModelSelector: React.FC<AgentModelSelectorProps> = ({
         disabled={disabled}
         className={className}
         selectedModels={selectedModels}
-        allAgentModelPairs={allAgentModelPairs}
+        allAgentModelPairs={[...allAgentModelPairs, ...selectedModels.filter(p => !allAgentModelPairs.some(a => a.agent_alias === p.agent_alias && a.model_name === p.model_name)).map(p => ({ ...p, displayName: `${savedSelectionLabel(`${p.agent_alias}:${p.model_name}`)} (unavailable)` }))]}
         multiDropdownOpen={multiDropdownOpen}
         setMultiDropdownOpen={setMultiDropdownOpen}
         onMultiModelToggle={handleMultiModelToggle}

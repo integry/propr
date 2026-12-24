@@ -1,3 +1,4 @@
+import { formatModelName } from '../../utils/modelDisplay';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, Layers3, Search, X } from 'lucide-react';
 import { ProviderLogo } from '../ui/ProviderLogo';
@@ -52,8 +53,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   }, [options, search]);
 
   const selectedOptions = useMemo(() => selectedModels
-    .map(selection => options.find(option => isSameAgentModel(option, selection)))
-    .filter((option): option is AgentModelOption => Boolean(option)), [options, selectedModels]);
+    .map((selection): AgentModelOption => options.find(option => isSameAgentModel(option, selection)) ?? {
+      ...selection,
+      agentAlias: selection.agentId === 'provider-accounts/codex' ? 'Codex accounts' : selection.agentId === 'provider-accounts/claude' ? 'Claude accounts' : 'Unavailable account',
+      modelName: `${formatModelName(selection.modelId)} (unavailable)`,
+    }), [options, selectedModels]);
 
   const activeOption = isOpen && filteredOptions.length > 0
     ? filteredOptions[Math.min(activeOptionIndex, filteredOptions.length - 1)]

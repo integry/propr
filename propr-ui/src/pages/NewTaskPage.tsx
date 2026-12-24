@@ -1,3 +1,5 @@
+import { reservedAccountAlias } from '@propr/shared';
+import { accountGroupLabel, savedSelectionLabel } from '../utils/accountGroupLabel';
 import { formatModelName } from '../utils/modelDisplay';
 import { resolvePlanIssueDefaultSelection } from '../components/TaskPlanner/planIssueDefaultSelection';
 import TextareaAutosize from 'react-textarea-autosize';
@@ -49,6 +51,14 @@ export default function NewTaskPage() {
   return <NewTaskLauncher key={scope} scope={scope} />;
 }
 
+function isInvalidRouting(catalog: InstanceCatalogResponse | undefined, alias: string, model: string) {
+  if (!catalog) return false;
+  const target = alias || catalog.defaultAgentAlias;
+  const selection = catalog.agents.find(agent => agent.alias === target && agent.enabled);
+  if (!alias) return Boolean(target && reservedAccountAlias(target) && !selection);
+  return !selection || Boolean(model && !selection.supportedModels.includes(model));
+}
+
 function useNewTaskLauncher(scope: string) {
   useDocumentTitle('New Task');
   const navigate = useNavigate();
@@ -78,7 +88,7 @@ function useNewTaskLauncher(scope: string) {
   // An explicit agent without a chosen model runs the model the launcher shows for it.
   const agentModel = selection?.defaultModel ?? selection?.supportedModels[0];
   const routedModel = model || (agentAlias ? agentModel : undefined);
-  const invalidRouting = Boolean(agentAlias && catalog && (!selection || (model && !selection.supportedModels.includes(model))));
+  const invalidRouting = isInvalidRouting(catalog, agentAlias, model);
   const extensions = useTaskExtensionChoices({ repository, agentAlias, model: routedModel, ready, demo: isDemoMode, invalidRouting });
   const { setExtensionAllowWrite, setDisableExtensions, extensionChoices } = extensions;
 
@@ -121,7 +131,7 @@ function useNewTaskLauncher(scope: string) {
   }, [snapshot, result, navigate, scope, activeStorageKey]);
 
   const run = async () => {
-    if (submitting.current || processingFiles || isDemoMode) return;
+    if (submitting.current || processingFiles || isDemoMode || (invalidRouting && !snapshot)) return;
     submitting.current = true; setBusy(true); setError(null);
     const current = snapshot || { key: crypto.randomUUID(), payload: { repository, instruction, ...(agentAlias ? { agentAlias } : {}), ...(routedModel ? { model: routedModel } : {}), todoIds, ...extensionChoices }, files };
     try {
@@ -180,7 +190,7 @@ function useNewTaskLauncher(scope: string) {
     finally { submitting.current = false; setBusy(false); }
   };
   const planFirst = async () => {
-    if (submitting.current || processingFiles || isDemoMode) return;
+    if (submitting.current || processingFiles || isDemoMode || (invalidRouting && !snapshot)) return;
     if (!files.length) { navigate('/studio/new', { state: { initialRepository: repository, initialPrompt: instruction, todoIds } }); return; }
     submitting.current = true; setBusy(true); setError(null);
     try {
@@ -225,13 +235,13 @@ function shownRouting({ agentAlias, model, catalog, selection, agentModel: selec
 }
 
 function TaskRoutingOptions(state: LauncherState) {
-  const { agentAlias, setAgent, model, setModel, catalog, selection, invalidRouting, locked, isDemoMode } = state;
+  const { agentAlias, setAgent, model, setModel, catalog, invalidRouting, locked, isDemoMode } = state;
   const [optionsOpen, setOptionsOpen] = useState(invalidRouting);
   const shown = shownRouting(state);
   return <details className="min-w-0 [overflow-wrap:anywhere] border-y border-slate-200 py-4" open={invalidRouting || undefined} onToggle={event => setOptionsOpen(event.currentTarget.open)}>
     <summary className="cursor-pointer text-sm font-medium text-slate-700">Advanced Options {!optionsOpen && <span className="ml-2 font-normal text-slate-500">{shown.agent || shown.placeholder}{shown.model && ` · ${formatModelName(shown.model)}`}</span>}</summary>
     <fieldset disabled={locked || isDemoMode} className="mt-4 grid min-w-0 grid-cols-1 gap-4 disabled:opacity-60 sm:grid-cols-2">
-      <label className="min-w-0 text-sm text-slate-700">Agent<select aria-label="Agent" value={shown.agent} disabled={!shown.agent} onChange={event => { setAgent(event.target.value); setModel(''); }} className="mt-1 min-h-11 w-full min-w-0 max-w-full rounded border border-slate-300 p-2">{!shown.agent && <option value="">{shown.placeholder}</option>}{invalidRouting && !selection && <option value={agentAlias}>{agentAlias} (unavailable)</option>}{catalog?.agents.map(agent => <option key={agent.alias} value={agent.alias}>{agent.alias}</option>)}</select></label>
+      <label className="min-w-0 text-sm text-slate-700">Agent<select aria-label="Agent" value={shown.agent} disabled={!shown.agent} onChange={event => { setAgent(event.target.value); setModel(''); }} className="mt-1 min-h-11 w-full min-w-0 max-w-full rounded border border-slate-300 p-2">{!shown.agent && <option value="">{shown.placeholder}</option>}{invalidRouting && !shown.agentSelection && <option value={shown.agent} disabled>{savedSelectionLabel(shown.agent)} (unavailable)</option>}{catalog?.agents.map(agent => <option key={agent.alias} value={agent.alias}>{accountGroupLabel(agent) ?? agent.alias}</option>)}</select></label>
       <label className="min-w-0 text-sm text-slate-700">Model<select aria-label="Model" value={shown.model} disabled={!shown.agentSelection} onChange={event => { if (!agentAlias) setAgent(shown.agent); setModel(event.target.value); }} className="mt-1 min-h-11 w-full min-w-0 max-w-full rounded border border-slate-300 p-2">{!shown.model && <option value="">{shown.agentSelection ? 'No models available' : shown.placeholder}</option>}{shown.modelUnavailable && <option value={shown.model}>{formatModelName(shown.model)}{model ? ' (unavailable)' : ''}</option>}{shown.agentSelection?.supportedModels.map(model => <option key={model} value={model}>{formatModelName(model)}</option>)}</select></label>
       <TaskExtensionsOptions preview={state.extensionsPreview} allowWrite={state.extensionAllowWrite} onAllowWriteChange={state.setExtensionAllowWrite}
         disableExtensions={state.disableExtensions} onDisableExtensionsChange={state.setDisableExtensions} />

@@ -122,3 +122,12 @@ describe('ModelSelector keyboard navigation', () => {
     expect(screen.queryByRole('listbox', { name: 'Available models' })).not.toBeInTheDocument();
   });
 });
+
+it('shows and permits explicit removal of an unavailable saved group instead of another account', () => {
+  const change = vi.fn();
+  render(<ModelSelector options={options} selectedModels={[{agentId:'provider-accounts/codex',modelId:'gpt-6.3-astra'}]} onSelectedModelsChange={change} onClear={vi.fn()} />);
+  const stale = screen.getByRole('button', {name: /Codex accounts: .*unavailable/ });
+  expect(change).not.toHaveBeenCalled();
+  fireEvent.click(stale);
+  expect(change).toHaveBeenCalledWith([]);
+});

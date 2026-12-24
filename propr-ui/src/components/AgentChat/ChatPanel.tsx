@@ -58,7 +58,7 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
     return pool ? syntheticModelMayRouteToDot(pool, modelId, alias => agents.find(agent => agent.alias === alias)) : false;
   });
   const runtimeBlocked = unsupportedRuntimes.length > 0;
-  const invocationBlocked = runtimeBlocked || dotBlocked;
+
   const { messages, input, setInput, isLoading } = session;
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -91,14 +91,13 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
     return options;
   }, [agents, syntheticAgents]);
 
-  // Keep selections limited to combinations exposed by the Playground. If an
-  // agent is disabled or removed, fall back to the first available option.
+  const unavailable = selectedModels.some(selection => !agentModelOptions.some(option => isSameAgentModel(selection, option)));
+  const invocationBlocked = runtimeBlocked || dotBlocked || unavailable;
+
+  // Only preselect on an empty selection. Explicit pins must never be replaced when a provider disappears.
   useEffect(() => {
-    const availableSelections = selectedModels.filter(selection =>
-      agentModelOptions.some(option => isSameAgentModel(selection, option))
-    );
-    const nextSelections = availableSelections.length > 0
-      ? availableSelections
+    const nextSelections = selectedModels.length > 0
+      ? selectedModels
       : agentModelOptions.length > 0
         ? [{
             agentId: agentModelOptions[0].agentId,
@@ -166,6 +165,8 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
       {dotBlocked && <RuntimeCapabilityNote className="mx-3 sm:mx-4">
         {DOT_PLAYGROUND_REFUSAL}
       </RuntimeCapabilityNote>}
+
+      {unavailable && <RuntimeCapabilityNote className="mx-3 sm:mx-4">Selected account or model is unavailable in Playground. Remove that selection and choose a supported account to continue.</RuntimeCapabilityNote>}
 
       {runtimeBlocked && <RuntimeCapabilityNote className="mx-3 sm:mx-4">
         Unavailable on {runtimeNames(unsupportedRuntimes)}. Playground analysis without a repository needs a bind-mounted workspace.

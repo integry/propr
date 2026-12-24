@@ -1,3 +1,5 @@
+import { reservedAccountAlias } from '@propr/shared';
+import { accountGroupLabel, savedSelectionLabel } from '../../utils/accountGroupLabel';
 import React, { useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Sparkles, ChevronDown, Check } from 'lucide-react';
@@ -98,7 +100,7 @@ const buildModelOptions = (defaultOption: ModelMenuOption, enabledAgents: Return
       agentType: agent.type,
       modelId,
       label: modelDisplayName(modelId),
-      secondary: agent.alias,
+      secondary: accountGroupLabel(agent) ?? agent.alias,
     }))
   ).filter(option => !isSameAsDefault(option.value, resolvedDefault)),
 ];
@@ -161,6 +163,33 @@ function PlannerModelTriggerLogo({ selectedParts, defaultOption, enabledAgents, 
     className={`w-4 h-4 flex-shrink-0 ${disabled ? 'opacity-40 grayscale' : ''}`} />;
 }
 
+function missingGroupSelection(value: string | null | undefined, enabledAgents: ReturnType<typeof useAgentsLoader>): boolean {
+  if (!value) return false;
+  const [alias, ...rest] = value.split(':');
+  if (!reservedAccountAlias(alias)) return false;
+  const model = rest.join(':');
+  return !enabledAgents.some(agent => agent.alias === alias && (!model || agent.supportedModels.includes(model)));
+}
+
+function buildPlannerSelection(generationModel: string | null, defaultModel: string | null | undefined,
+  instanceDefaultModel: string | null | undefined, enabledAgents: ReturnType<typeof useAgentsLoader>) {
+  const { option: defaultOption, name: defaultName, resolved: resolvedDefault } = buildDefaultOption(defaultModel, instanceDefaultModel);
+  const missing = (value: string | null | undefined) => missingGroupSelection(value, enabledAgents);
+  const effective = generationModel || resolvedDefault;
+  if (!enabledAgents.length && !missing(effective)) return null;
+  const options = buildModelOptions(defaultOption, enabledAgents, resolvedDefault);
+  if (resolvedDefault && missing(resolvedDefault)) defaultOption.label = `${savedSelectionLabel(resolvedDefault)} (unavailable default)`;
+  if (generationModel && missing(generationModel) && generationModel !== resolvedDefault) options.splice(1, 0, {
+    value: generationModel, agent: generationModel.split(':')[0], label: `${savedSelectionLabel(generationModel)} (unavailable)`,
+  });
+  const selectedValue = toSelectedValue(generationModel, resolvedDefault);
+  const selectedParts = selectedValue ? splitModelValue(selectedValue) : null;
+  const buttonAgent = plannerTriggerAgent(selectedParts, defaultOption);
+  const buttonLabel = effective && missing(effective) ? `${savedSelectionLabel(effective)} (unavailable)`
+    : getButtonLabel(selectedParts?.model ?? null, defaultName, !defaultModel && instanceDefaultModel === undefined);
+  return { defaultOption, options, selectedValue, selectedParts, buttonAgent, buttonLabel };
+}
+
 /**
  * Plan generation / refinement model picker. The "use the default" choice always names the
  * model it resolves to — "Claude Opus 5.5 (Default)" — so nobody has to guess which model
@@ -187,19 +216,10 @@ export const ModelSelector: React.FC<{
   const listboxId = useId();
   const enabledAgents = agents.filter(agent => agent.enabled);
 
-  if (enabledAgents.length === 0) {
-    return null;
-  }
-
-  const { option: defaultOption, name: defaultName, resolved: resolvedDefault } = buildDefaultOption(defaultModel, instanceDefaultModel);
-  const options = buildModelOptions(defaultOption, enabledAgents, resolvedDefault);
-
-  // Picking the default model explicitly still reads as the default row.
-  const selectedValue = toSelectedValue(generationModel, resolvedDefault);
-  const selectedParts = selectedValue ? splitModelValue(selectedValue) : null;
-  const buttonAgent = plannerTriggerAgent(selectedParts, defaultOption);
+  const selection = buildPlannerSelection(generationModel, defaultModel, instanceDefaultModel, enabledAgents);
+  if (!selection) return null;
+  const { defaultOption, options, selectedValue, selectedParts, buttonAgent, buttonLabel } = selection;
   const layout = fullWidth ? FULL_WIDTH_LAYOUT : INLINE_LAYOUT;
-  const buttonLabel = getButtonLabel(selectedParts?.model ?? null, defaultName, !defaultModel && instanceDefaultModel === undefined);
 
   const choose = (value: string) => {
     close();

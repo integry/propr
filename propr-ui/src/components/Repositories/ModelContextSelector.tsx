@@ -1,3 +1,4 @@
+import UnavailableSelectionOption from '../ui/UnavailableSelectionOption';
 import { accountGroupLabel } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import React from 'react';
@@ -139,7 +140,8 @@ const ModelContextSelector: React.FC<ModelContextSelectorProps> = ({
           }`}
         >
           <option value="">Use configured context model</option>
-          {catalogAgents.length > 0
+          {agents !== undefined && <UnavailableSelectionOption value={normalizedSelectedModel} options={catalogAgents.flatMap(agent => agent.supportedModels.map(model => ({ value: `${agent.alias}:${model}` })))} />}
+          {agents !== undefined
             ? catalogAgents.map(agent => (
                 <optgroup
                   key={agent.id || agent.alias}

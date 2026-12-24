@@ -1,3 +1,4 @@
+import UnavailableSelectionOption from '../../components/ui/UnavailableSelectionOption';
 import React, { useRef } from 'react';
 import {
   REVIEW_CONTEXT_BUDGET_PERCENT_MAX,
@@ -85,6 +86,7 @@ const ReviewContextSettings: React.FC<ReviewContextSettingsProps> = ({
           className={SETTINGS_CONTROL}
         >
           <option value="">Use fast analysis model</option>
+          <UnavailableSelectionOption value={settings.pr_review_context_model} options={options} />
           {options.map(option => (
             <option key={option.value} value={option.value}>
               {option.label}{option.isRecommended ? ' (recommended)' : ''}

@@ -1,16 +1,16 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { readAccountGroups, saveAccountGroup, type SwitchingProvider } from '../../api/providerAccountGroupsApi';
+import { readAccountGroups, saveAccountGroup, type SwitchingProvider, type GroupSettings } from '../../api/providerAccountGroupsApi';
 
-interface Snapshot {
+interface Snapshot extends Partial<GroupSettings> {
   owner: string | null;
-  providers?: string[];
   busy?: 'load' | SwitchingProvider;
   error?: string;
 }
 
 /** One owner and request across both responsive layouts. Never overwrite another provider's setting. */
-export function useProviderAccountGroups(owner: string | null) {
+export function useProviderAccountGroups(owner: string | null, revision = "") {
   const active = useRef<AbortController | null>(null);
+  const seenRevision = useRef(revision);
   const [snapshot, setSnapshot] = useState<Snapshot>({ owner: null });
   const request = useCallback(async (change?: { provider: SwitchingProvider; enabled: boolean }) => {
     if (!owner || active.current) return;
@@ -18,11 +18,11 @@ export function useProviderAccountGroups(owner: string | null) {
     active.current = run;
     setSnapshot(prev => ({ owner, providers: prev.owner === owner ? prev.providers : undefined, busy: change?.provider ?? 'load' }));
     try {
-      const providers = change
+      const settings = change
         ? await saveAccountGroup(change.provider, change.enabled, run.signal)
         : await readAccountGroups(run.signal);
-      if (change && providers.includes(change.provider) !== change.enabled) throw new Error('The server did not confirm the change.');
-      if (!run.signal.aborted) setSnapshot({ owner, providers });
+      if (change && settings.providers.includes(change.provider) !== change.enabled) throw new Error('The server did not confirm the change.');
+      if (!run.signal.aborted) setSnapshot({ owner, ...settings });
     } catch (error) {
       // If a write reached the server but its response was lost, don't issue a second
       // write based on stale state. A read is safe; don't revert any physical account.
@@ -38,7 +38,13 @@ export function useProviderAccountGroups(owner: string | null) {
     void request();
     return () => { active.current?.abort(); active.current = null; };
   }, [request]);
-  const current = owner === snapshot.owner ? snapshot : { owner };
+  useEffect(() => {
+    if (seenRevision.current !== revision && !active.current && owner && snapshot.owner === owner) {
+      seenRevision.current = revision;
+      void request();
+    }
+  }, [revision, owner, snapshot.owner, snapshot.busy, request]);
+  const current = owner === snapshot.owner ? { ...snapshot, coverage: seenRevision.current === revision ? snapshot.coverage : undefined } : { owner };
   const enabled = Boolean(owner && !current.busy && !current.error && current.providers);
   return { ...current, reload: () => request(), set: (provider: SwitchingProvider, value: boolean) => {
     if (enabled) void request({ provider, enabled: value });

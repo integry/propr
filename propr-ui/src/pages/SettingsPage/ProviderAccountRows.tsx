@@ -4,7 +4,7 @@ import { getModelDisplayName } from '../../utils/modelDisplay';
 import { useCatalogInventory } from './CatalogInventoryContext';
 import { ChevronDown } from 'lucide-react';
 import type { AgentConfig } from '../../api/proprApi';
-import type { SwitchingProvider } from '../../api/providerAccountGroupsApi';
+import type { SwitchingProvider, GroupCoverage } from '../../api/providerAccountGroupsApi';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import { useAgentHealth } from './useAgentHealth';
 import AgentQuotaUsage from './AgentQuotaUsage';
@@ -30,6 +30,7 @@ function AccountSwitches({ agents, groups, saving }: { agents: AgentConfig[]; gr
       </label>; })}
     </div>
     {groups.busy && <p role="status" className="mt-2 text-slate-600">{groups.busy === 'load' ? 'Checking settings…' : 'Saving account switching…'}</p>}
+    {!groups.busy && !groups.error && groups.providers?.length ? <button type="button" className="mt-2 text-teal-700 underline" disabled={saving} onClick={groups.reload}>Refresh account eligibility</button> : null}
     {groups.error && <div role="alert" className="mt-2 break-words text-amber-800">Could not confirm account switching: {groups.error}{' '}
       <button type="button" className="font-medium underline" onClick={groups.reload}>Reload settings</button></div>}
   </section>;
@@ -48,41 +49,41 @@ function Member({ agent, children }: { agent: AgentConfig; children: ReactNode }
   </div>;
 }
 
-function ModelCoverage({ provider, agents }: { provider: SwitchingProvider; agents: AgentConfig[] }) {
+function ModelCoverage({ provider, coverage }: { provider: SwitchingProvider; coverage: GroupCoverage }) {
   const inventory = useCatalogInventory().agents?.[provider];
-  const enabled = agents.filter(a => a.enabled);
-  const counts = new Map<string, number>();
-  for (const agent of enabled) for (const model of new Set(agent.supportedModels)) counts.set(model, (counts.get(model) ?? 0) + 1);
-  if (!counts.size) return <p className="text-xs text-amber-800">No enabled account has a model configured.</p>;
+  const counts = Object.entries(coverage.models);
+  if (!counts.length) return <p className="text-xs text-amber-800">No model is eligible for automatic routing.</p>;
   return <details className="my-2 rounded-md border border-slate-200 px-2 py-1 text-xs">
-    <summary className="cursor-pointer py-1 font-medium">Model coverage ({counts.size})</summary>
+    <summary className="cursor-pointer py-1 font-medium">Model coverage ({counts.length})</summary>
     <ul className="my-1 space-y-1">
-      {[...counts].map(([model, count]) => <li key={model} className="flex flex-wrap justify-between gap-x-2">
+      {counts.map(([model, count]) => <li key={model} className="flex flex-wrap justify-between gap-x-2">
         <span className="min-w-0 break-words">{inventory?.find(row => row.id === model)?.name ?? getModelDisplayName(model)}</span>
-        <span className="text-slate-600">{count} of {enabled.length} enabled accounts</span>
+        <span className="text-slate-600">{count} of {coverage.accountIds.length} eligible accounts</span>
       </li>)}
     </ul>
   </details>;
 }
 
-function Group({ provider, agents, health, card }: {
-  provider: SwitchingProvider; agents: AgentConfig[]; health: ReturnType<typeof useAgentHealth>['health'];
+function Group({ provider, agents, coverage, health, card }: {
+  provider: SwitchingProvider; agents: AgentConfig[]; coverage?: GroupCoverage; health: ReturnType<typeof useAgentHealth>['health'];
   card: (agent: AgentConfig) => ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const id = useId();
-  const ready = agents.filter(a => a.enabled && health(a)?.status === 'ready').length;
+  const ready = agents.filter(a => coverage?.accountIds.includes(a.id) && health(a)?.status === 'ready').length;
   return <section aria-label={`${providers[provider]} account group`} className="my-2 min-w-0 rounded-md border border-slate-200">
     <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}
       className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-slate-50 p-2 text-left">
       <ChevronDown aria-hidden="true" size={14} className={expanded ? '' : '-rotate-90'} />
       <span aria-hidden="true"><ProviderLogo provider={provider} /></span>
       <span className="text-sm font-semibold">{providers[provider]} accounts</span>
-      <span className="text-xs text-slate-600">{agents.length} configured · {ready} ready</span>
+      <span className="text-xs text-slate-600">{agents.length} configured · {coverage ? `${coverage.accountIds.length} eligible · ${ready} health-ready` : 'Eligibility not checked'}</span>
     </button>
     <div id={id} hidden={!expanded} className="min-w-0 px-2 pb-2">
       <p className="my-2 text-xs leading-relaxed text-slate-600">Choose <strong>{providers[provider]} accounts (automatic)</strong> in task settings, or use the alias <code>{providerAccountAlias(provider)}</code>. The accounts take turns. Each needs a ready runner, the exact model and fresh session and weekly usage from bundled Agent Tank. Accounts above 10% remaining are preferred.</p>
-      {expanded && <ModelCoverage provider={provider} agents={agents} />}
+      {expanded && coverage && <ModelCoverage provider={provider} coverage={coverage} />}
+      {expanded && coverage && agents.some(a => !coverage.accountIds.includes(a.id)) && <p className="text-xs text-amber-800">Some accounts are excluded. Check that they are enabled, have models, use distinct credential homes and have no environment overrides.</p>}
+      {expanded && !coverage && <p className="text-xs text-amber-800">Account eligibility is unavailable. Reload settings to check.</p>}
       {expanded && agents.map(a => <Member key={a.id} agent={a}>{card(a)}</Member>)}
     </div>
   </section>;
@@ -102,7 +103,10 @@ export default function ProviderAccountRows({ agents, groups, saving, health, ca
       }
       if (rendered.has(provider)) return null;
       rendered.add(provider);
-      return <Group key={`group:${provider}`} provider={provider} agents={agents.filter(a => a.type === provider)} health={health} card={card} />;
+      return <Group key={`group:${provider}`} provider={provider} agents={agents.filter(a => a.type === provider)} coverage={saving || groups.busy || groups.error ? undefined : groups.coverage?.[provider]} health={health} card={card} />;
     })}
+    {GROUPABLE_ACCOUNT_PROVIDERS.filter(p => groups?.providers?.includes(p) && !rendered.has(p)).map(provider =>
+      <Group key={`group:${provider}`} provider={provider} agents={[]} coverage={saving || groups?.busy || groups?.error ? undefined : groups?.coverage?.[provider]} health={health} card={card} />
+    )}
   </>;
 }

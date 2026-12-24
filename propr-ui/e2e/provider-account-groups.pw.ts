@@ -12,15 +12,17 @@ const agents = [
 
 test('switches only the requested provider, preserves direct account selections and synthetic pools', async ({ page }) => {
   let stored: string[] = [], fail = false;
+  const codexCoverage = { accountIds: ['primary', 'second'], models: { 'gpt-6.3-astra': 2, 'gpt-6-luna': 1 } };
+  const settings = () => ({ providers: stored, coverage: stored.includes('codex') ? { codex: codexCoverage } : {} });
   const puts: string[] = [], unexpectedWrites: string[] = [];
   await mockConfiguration(page, agents, (route, { pathname }) => {
     const method = route.request().method();
-    if (pathname === '/api/config/provider-account-groups') return route.fulfill({ json: { providers: stored } });
+    if (pathname === '/api/config/provider-account-groups') return route.fulfill({ json: settings() });
     if (pathname === '/api/config/provider-account-groups/codex' && method === 'PUT') {
       puts.push(pathname);
       if (fail) return route.fulfill({ status: 409, json: { error: 'Concurrent configuration change' } });
       stored = route.request().postDataJSON().enabled ? ['codex'] : [];
-      return route.fulfill({ json: { providers: stored } });
+      return route.fulfill({ json: settings() });
     }
     if (pathname.endsWith('/health')) return route.fulfill({ json: { status: 'ready' } });
     if (pathname.startsWith('/api/config/') && method !== 'GET') unexpectedWrites.push(pathname);
@@ -35,7 +37,7 @@ test('switches only the requested provider, preserves direct account selections 
   const selected = page.getByRole('button', { name: /^second: / });
   await switching.click(); await expect(switching).toBeChecked();
   const group = scope.getByRole('region', { name: 'Codex account group' });
-  await expect(group.getByRole('button', { name: /Codex accounts.*2 configured.*2 ready/ })).toBeVisible();
+  await expect(group.getByRole('button', { name: /Codex accounts.*2 configured.*2 eligible.*2 health-ready/ })).toBeVisible();
   await expect(scope.getByRole('checkbox', { name: 'Claude account switching' })).not.toBeChecked();
   await expect(scope.getByRole('button', { name: 'More actions for codex-lookalike' })).toBeVisible();
   await expect(selected).toBeVisible();
@@ -52,7 +54,7 @@ test('switches only the requested provider, preserves direct account selections 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   }
   await group.getByText('Model coverage (2)', { exact: true }).click();
-  await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toContainText('1 of 2 enabled accounts');
+  await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toContainText('1 of 2 eligible accounts');
   await group.getByRole('button', { name: 'Show usage for second' }).click();
   await expect(group.getByRole('region', { name: 'second quota / usage' })).toContainText('Usage tracking is disabled');
   fail = true; await switching.click();
@@ -87,4 +89,55 @@ test('a late group save does not discard an open physical account edit', async (
   await expect(path).toHaveValue('~/fixture-pending-edit');
   await editor.getByRole('button', { name: 'Cancel' }).click();
   expect(directWrites).toBe(0);
+});
+
+test('uses server eligibility when accounts are excluded, coverage is absent, or no account remains', async ({page}) => {
+  const fixtures = [...agents, { ...agents[0], id: 'excluded', alias: 'excluded' }];
+  let coverage: unknown = { codex: { accountIds: ['primary'], models: { 'gpt-6.3-astra': 1 } } };
+  await mockConfiguration(page, fixtures, (route, { pathname }) => {
+    if (pathname === '/api/config/provider-account-groups') return route.fulfill({ json: { providers: ['codex'], coverage } });
+    if (pathname.endsWith('/health')) return route.fulfill({ json: { status: 'ready' } });
+  });
+  await page.setViewportSize({ width: 1280, height: 900 }); await page.goto('/ai-agents');
+  const group = page.getByRole('region', { name: 'Codex account group' });
+  await expect(group.getByRole('button', { name: /3 configured.*1 eligible.*1 health-ready/ })).toBeVisible();
+  await group.getByRole('button', { name: /Codex accounts/ }).click();
+  await group.getByText('Model coverage (1)', { exact: true }).click();
+  await expect(group.getByRole('listitem')).toContainText('1 of 1 eligible accounts');
+  await expect(group.getByRole('listitem').filter({ hasText: 'GPT-6 Luna' })).toHaveCount(0);
+  await expect(group.getByText(/Some accounts are excluded/)).toBeVisible();
+  coverage = { codex: { accountIds: [], models: {} } }; await page.reload();
+  await group.getByRole('button', { name: /3 configured.*0 eligible/ }).click();
+  await expect(group.getByText('No model is eligible for automatic routing.')).toBeVisible();
+  coverage = undefined; await page.reload();
+  await group.getByRole('button', { name: /Eligibility not checked/ }).click();
+  await expect(group.getByText(/Account eligibility is unavailable/)).toBeVisible();
+  await expect(group.getByText(/Model coverage/)).toHaveCount(0);
+});
+
+test('saved group routing remains visible when the group disappears, without writing settings', async ({page}) => {
+  const { installSettingsFixture } = await import('./settings-layout.fixture');
+  const model = 'accounts-codex:gpt-6.3-astra';
+  const settings = { worker_concurrency: 2, default_agent_alias: 'accounts-codex', planner_context_model: model,
+    planner_generation_model: model, pr_review_model: model, analysis_model_fast: model, pr_review_context_model: model,
+    pr_review_context_enabled: true, github_user_whitelist: [] };
+  let writes = 0;
+  await page.setViewportSize({width: 1440, height: 900});
+  await installSettingsFixture(page);
+  await page.route('**/api/config/settings', route => route.request().method() === 'POST'
+    ? (writes++, route.fulfill({ json: { settings, success: true } })) : route.fulfill({ json: settings }));
+  await page.route('**/api/config/agents', route => route.fulfill({ json: { agents: [agents[1]] } }));
+  await page.route('**/api/config/summarization', route => route.fulfill({ json: { enabled: true, agent_alias: model, fallback_agent_alias: model } }));
+  await page.route('**/api/instance/catalog', route => route.fulfill({ json: { agents: [agents[1]], repositories: [] } }));
+  await page.goto('/settings');
+  for (const [label, value] of [
+    ['Default implementation agent', 'accounts-codex'], ['Plan context analysis model', model],
+    ['Plan generation model', model], ['Default PR review model', model],
+    ['Fast analysis model', model], ['Context scout model', model],
+    ['Summarization model', model], ['Summarization fallback model', model],
+  ]) {
+    const select = page.getByLabel(label, { exact: true }); await expect(select).toHaveValue(value);
+    await expect(select.locator('option:checked')).toContainText('unavailable');
+  }
+  expect(writes).toBe(0);
 });
