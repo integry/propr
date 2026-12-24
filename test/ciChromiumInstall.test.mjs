@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, test } from 'node:test';
+import { parse } from 'yaml';
 
 const REPOSITORY = fileURLToPath(new URL('..', import.meta.url));
 const INSTALL = join(REPOSITORY, 'scripts', 'ci-install-chromium.sh');
@@ -429,10 +430,37 @@ describe('Chromium install steps in workflows', () => {
         for (const expected of [
             'pr-build-check.yml: Install Chromium for PWA Smoke Test',
             'pr-test-on-label.yml: Install Chromium for browser tests',
+            'docker-images.yml: Install Chromium for browser tests',
             'desktop-release-guard.yml: Install real Chromium',
             'desktop-release-guard.yml: Install Chromium for packaged Linux x64 browser approval',
         ]) {
             assert.ok(installs.includes(expected), `${expected} is checked`);
+        }
+    });
+
+    test('all full-suite jobs install pinned Chromium after dependencies and before testing', () => {
+        const fullSuite = /(?:npm run test:(?:full(?::prepared)?|server)(?=\s|$|[;&|])|node scripts\/run-test-suite\.mjs\s*(?:$|\n))/;
+        const browserInstall = 'npm exec --workspace propr-ui -- playwright install chromium';
+        const jobsChecked = [];
+        for (const file of readdirSync(WORKFLOWS).filter(name => /\.ya?ml$/.test(name))) {
+            const workflow = parse(readFileSync(join(WORKFLOWS, file), 'utf8'));
+            for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+                const steps = job.steps ?? [];
+                const suiteIndex = steps.findIndex(step => fullSuite.test(step.run ?? ''));
+                if (suiteIndex === -1) continue;
+                const label = `${file}:${jobName}`;
+                jobsChecked.push(label);
+                const installIndex = steps.findIndex(step => step.run === 'npm ci' && !step['working-directory']);
+                const browserIndex = steps.findIndex(step => step.run === browserInstall || step.run === './.propr/setup.sh');
+                assert.ok(installIndex >= 0 && installIndex < browserIndex && browserIndex < suiteIndex,
+                    `${label} installs the pinned Chromium after npm ci and before the full suite`);
+                const browser = steps[browserIndex];
+                assert.equal(browser.if, undefined, `${label} does not conditionally skip Chromium installation`);
+                assert.equal(browser['continue-on-error'], undefined, `${label} does not ignore Chromium installation failures`);
+            }
+        }
+        for (const expected of ['pr-test-on-label.yml:shard', 'test-nightly.yml:full-tests', 'docker-images.yml:validate-release']) {
+            assert.ok(jobsChecked.includes(expected), `${expected} is checked`);
         }
     });
 
