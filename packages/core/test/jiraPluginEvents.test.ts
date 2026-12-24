@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import { PLUGINS_ROOT, loadPluginHandlers } from '../../plugins/src/index.js';
+import { assertSignedTrackerCommands } from './helpers/trackerSignedCommands.js';
 import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { pluginWebhookEndpoints, verifyPluginWebhook } from '../src/plugins/pluginWebhooks.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
@@ -193,4 +194,20 @@ test('a scoped webhook hands off with the real site link, then sync-back comment
   assert.equal(write.url.href, `https://api.atlassian.com/ex/jira/${CLOUD_ID}/rest/api/3/issue/${HOOKS.ids.tickets.mapped}/comment`);
   assert.equal(write.headers.authorization, `Basic ${Buffer.from(CREDENTIAL).toString('base64')}`);
   assert.ok(!JSON.stringify(sync).includes(API_TOKEN));
+});
+
+test('signed Jira comments route status and follow-up to the original handoff and acknowledge each once', async t => {
+  const s = await setup(t, { scoped: true });
+  const author = 'atlassian:abc123';
+  const acl = { 'owner/allowed': author };
+  await s.f.store.updateSettings('1', 'jira', { siteUrl: SITE, tokenMode: 'scoped', repositoryProjects: { 'owner/allowed': 'ENG' },
+    labelStartPolicy: 'project-editors', repositoryStatusAuthors: acl, repositoryFollowupAuthors: acl });
+  const label = HOOKS.requests.labelAdded;
+  await assertSignedTrackerCommands(t, s, { provider: 'jira', secret: HOOKS.webhookSecret, receivedAt: HOOKS.receivedAt,
+    label: { body: label.body, headers: headers(label) },
+    comment: (now, index, text) => ({ webhookEvent: 'comment_created', comment: { id: String(701 + index), created: new Date(now).toISOString(),
+      self: SITE + '/rest/api/3/issue/ENG-123/comment/' + (701 + index), author: { accountType: 'atlassian', accountId: author }, body: text } }),
+    headers: (sig, identifier) => headers({ signature: 'sha256=' + sig, identifier, body: '' }),
+    replies: () => s.jira.requests.filter(r => r.method === 'POST' && r.url.pathname.endsWith('/comment')).map(r => r.body!.toString()),
+  });
 });

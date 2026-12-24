@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import { PLUGINS_ROOT, loadPluginHandlers } from '../../plugins/src/index.js';
+import { assertSignedTrackerCommands } from './helpers/trackerSignedCommands.js';
 import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { pluginWebhookEndpoints, verifyPluginWebhook } from '../src/plugins/pluginWebhooks.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
@@ -35,6 +36,7 @@ function linearTransport() {
   const transport: PluginHttpTransport = async request => {
     requests.push(request);
     const { query } = JSON.parse(request.body?.toString() ?? '{}') as { query: string };
+    if (query.includes('commentCreate')) return { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ data: { commentCreate: { success: true } } })) };
     const json = query.includes('query ProprTicket(') ? GQL.tickets.mapped : query.includes('ProprTeams') ? GQL.teams : { errors: [{ extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } }] };
     return { status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(json)) };
   };
@@ -124,4 +126,22 @@ test('setting choices load through optionsFrom while the plugin is disabled, wit
   assert.equal(unset.linear.requests.length, 0);
   await unset.f.store.uninstall('1', 'linear', 'linear');
   assert.deepEqual(await refused('repositoryTeams', unset.runOptions, unset.f.database), [409, 'Install the plugin first']);
+});
+
+test('signed Linear comments route status and follow-up to the original handoff and acknowledge each once', async t => {
+  const s = await setup(t);
+  const author = '4abb3968-05c7-46d4-b953-84974b3dc235';
+  const acl = { 'owner/allowed': author };
+  const label = HOOKS.requests.labelAdded;
+  const ticket = JSON.parse(label.body).data;
+  await s.f.store.updateSettings('1', 'linear', { repositoryTeams: { 'owner/allowed': ticket.teamId }, labelStartPolicy: 'project-editors',
+    repositoryStatusAuthors: acl, repositoryFollowupAuthors: acl });
+  await assertSignedTrackerCommands(t, s, { provider: 'linear', secret: HOOKS.signingSecret, receivedAt: HOOKS.receivedAt,
+    label: { body: label.body, headers: headers(label) },
+    comment: (now, index, text) => ({ type: 'Comment', action: 'create', organizationId: '37c9ef29-764b-4ff4-a412-09712cc2504e',
+      webhookTimestamp: now, actor: { type: 'user', id: author }, data: { id: '36a339c4-d040-4e56-a355-799c40d44e5' + index,
+        issueId: ticket.id, userId: author, createdAt: new Date(now).toISOString(), body: text } }),
+    headers: (signature, delivery) => headers({ signature, delivery, body: '' }, { 'linear-event': 'Comment' }),
+    replies: () => s.linear.requests.filter(r => r.body?.toString().includes('commentCreate')).map(r => r.body!.toString()),
+  });
 });
