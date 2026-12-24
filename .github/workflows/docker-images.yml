@@ -114,6 +114,12 @@ jobs:
           npm run typecheck
           npm run build
 
+      # Browser-backed server tests use the locked Playwright Chromium, just
+      # as the PR test shards do. A cold release runner needs it as well.
+      - name: Install Chromium for browser tests
+        timeout-minutes: 10
+        run: npm exec --workspace propr-ui -- playwright install chromium
+
       - name: Start isolated Redis
         run: ./scripts/ci-redis.sh start
 
