@@ -60,8 +60,13 @@ test('OpenCode free aliases share one identity; actual data credential wins, and
     const f = fixture(t), a = f.build('a/.config/opencode', 'opencode', free), b = f.build('b/.config/opencode', 'opencode', free);
     const one = await context(a, free); assert.ok(one); assert.equal(one.mayUseTankQuota, false); assert.equal(one.accountKey, (await context(b, free))?.accountKey);
     const env = { HOST_OPENCODE_DATA_DIR: path.join(f.base, 'shared-data') }; mkdirSync(env.HOST_OPENCODE_DATA_DIR);
+    const accountFile = path.join(env.HOST_OPENCODE_DATA_DIR, 'account.json');
+    writeFileSync(accountFile, JSON.stringify({ account_id: 'fixture-workspace-a' }));
+    assert.equal(await context(a, free, { env }), undefined, 'account-only legacy context is not anonymous');
     writeFileSync(path.join(env.HOST_OPENCODE_DATA_DIR, 'auth.json'), JSON.stringify({ opencode: { type: 'api', key: 'fake-opencode-key' } }));
     const key = await context(a, free, { env }); assert.ok(key); assert.notEqual(key.accountKey, one.accountKey); assert.equal(key.accountKey, (await context(b, free, { env }))?.accountKey);
+    writeFileSync(accountFile, JSON.stringify({ account_id: 'fixture-workspace-b' }));
+    const changed = await context(a, free, { env }); assert.ok(changed); assert.notEqual(changed.scope, key.scope); assert.equal(changed.accountKey, key.accountKey);
     // Compact a genuine fixture row through the broker's existing validated login format.
     const Database = createRequire(import.meta.url)('better-sqlite3'); const raw = new Database(':memory:');
     raw.exec('CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, connector_id TEXT, method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER); CREATE TABLE machine (id TEXT PRIMARY KEY); CREATE TABLE session_v2 (id TEXT PRIMARY KEY)');
@@ -69,6 +74,8 @@ test('OpenCode free aliases share one identity; actual data credential wins, and
     const compact = mergeOpenCodeLogin(raw.serialize()); raw.close();
     writeFileSync(path.join(env.HOST_OPENCODE_DATA_DIR, 'opencode.db'), compact);
     const database = await context(a, free, { env }); assert.ok(database); assert.notEqual(database.scope, key.scope);
+    writeFileSync(accountFile, JSON.stringify({ account_id: 'ignored-legacy-account' }));
+    assert.equal((await context(a, free, { env }))?.scope, database.scope, 'managed database remains authoritative');
     writeFileSync(path.join(env.HOST_OPENCODE_DATA_DIR, 'opencode.db'), 'invalid fixture database');
     assert.equal(await context(a, free, { env }), undefined);
     f.set(a, 'opencode.json', { provider: { opencode: { options: { apiKey: '{env:SECRET}' } } } });

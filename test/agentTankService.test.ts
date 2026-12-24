@@ -60,6 +60,9 @@ let ledgerRead: Array<{ alias: string; refresh?: boolean; waitMs?: number }> = [
 await mock.module('../packages/core/src/services/accountUsageSources.js', {
     namedExports: {
         readAccountUsageForDisplay: async () => undefined,
+        // Alias-only fixture data is useful to existing quota consumers but is not a verified native-account login.
+        verifiedBundledUsageScope: () => undefined,
+        verifiedBundledUsageIdentity: () => undefined,
         readAccountUsageForAlias: async (alias: string, options: { refresh?: boolean; waitMs?: number }) => {
             ledgerRead.push({ alias, ...options });
             return ledgerRows[alias];
@@ -235,6 +238,9 @@ test('alias-specific capacity uses the canonical sample for the exact custom ali
     assert.equal(snapshot?.capturedAt.getTime(), measuredAt);
     assert.equal(snapshot?.sessionPercent, 7);
     assert.equal(snapshot?.weeklyPercent, 13);
+    assert.equal(snapshot?.tankIdentity, undefined);
+    assert.equal(snapshot?.windows?.length, 2);
+    assert.doesNotMatch(JSON.stringify(snapshot), /tankIdentity|windows/);
     assert.equal(snapshot?.sessionResetsAt?.getTime(), resetAt);
     assert.equal(await provider.getSnapshot('claude'), null);
 });

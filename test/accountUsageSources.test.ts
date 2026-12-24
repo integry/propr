@@ -110,6 +110,7 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   const externalSample = await staleSettings.getSnapshot('alpha');
   assert.equal(externalSample?.directAgentAlias, 'alpha');
   assert.equal(externalSample?.accountScope, undefined, 'an external sample must never prove a native group login');
+  assert.equal(externalSample?.tankIdentity, undefined, 'external telemetry cannot authorize a native group quota');
 
   const costGate = new AliasSpecificAgentTankSnapshotProvider(undefined, 3_600_000, undefined, { refresh: false });
   const manual = (await readAccountUsageForDisplay(settings, false))!;

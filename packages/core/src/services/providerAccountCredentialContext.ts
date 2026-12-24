@@ -155,10 +155,21 @@ type OpenCodeCredential = { digest: string; configuration?: string };
 function openCodeLegacyDigest(root: string | undefined, prefix: '' | 'xdg-data/opencode/', provider: string): OpenCodeCredential | undefined {
     if (!root) return undefined;
     const entry = json(root, prefix + 'auth.json')[provider];
-    if (entry === undefined) return undefined;
+    // Legacy execution stages both auth.json and account.json. An account-only
+    // store is not an anonymous free login; with a verified credential, also
+    // fence changes in the bounded account metadata (never expose its bytes).
+    const account = file(root, prefix + 'account.json');
+    const metadata = account?.length ? record(parseJsonc(account.toString('utf8'))) : undefined;
+    if (account?.length && !metadata) throw new Error('OpenCode account metadata cannot be verified');
+    const populated = configured(metadata);
+    if (entry === undefined) {
+        if (populated) throw new Error('OpenCode account metadata has no verified selected credential');
+        return undefined;
+    }
     const secret = openCodeEntrySecret(entry);
     if (!secret) throw new Error('OpenCode login cannot be verified');
-    return { digest: digestSecret(secret), configuration: selectedAccount(record(entry)) };
+    const selected = selectedAccount(record(entry));
+    return { digest: digestSecret(secret), configuration: populated && account ? hash(JSON.stringify([selected, hash(account)])) : selected };
 }
 
 function openCodeStoreDigest(root: string | undefined, prefix: '' | 'xdg-data/opencode/', provider: string): OpenCodeCredential | null | undefined {

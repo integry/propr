@@ -42,7 +42,7 @@ const probe = async (agent: AgentConfig) => {
 };
 await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { namedExports: { probeBundledUsageAccount: probe } });
 await mock.module('../packages/core/src/services/agentTankService.js', { namedExports: { getAllStatuses: async () => ({}) } });
-const { readAccountUsageForAlias, readAccountUsageForDisplay } = await import('../packages/core/src/services/accountUsageSources.js');
+const { readAccountUsageForAlias, readAccountUsageForDisplay, verifiedBundledUsageIdentity } = await import('../packages/core/src/services/accountUsageSources.js');
 const { noteUsageCredentialChange } = await import('../packages/core/src/services/accountUsageCredentialIdentity.js');
 
 async function eventually(check: () => boolean | Promise<boolean>) {
@@ -56,6 +56,11 @@ async function eventually(check: () => boolean | Promise<boolean>) {
 test('a same-directory Claude login hides its previous quota, ignores an old probe, and keeps independent Codex data', async () => {
   const previous = await readAccountUsageForAlias('claude');
   assert.equal(previous?.sample?.windows[0].used_percent, 65);
+  const { createHash } = await import('node:crypto');
+  const { usageCredentialIdentity } = await import('../packages/core/src/services/accountUsageCredentialIdentity.js');
+  const identity = await usageCredentialIdentity(agents[0], agents[0].configPath);
+  assert.ok(previous);
+  assert.equal(verifiedBundledUsageIdentity(previous), createHash('sha256').update(identity.scope).digest('hex'), 'native routing proof describes the same fixture login as the bundled probe');
   assert.equal((await readAccountUsageForAlias('codex'))?.sample?.windows[0].used_percent, 42);
 
   // An ordinary access-token rotation does not change the already pinned account.
