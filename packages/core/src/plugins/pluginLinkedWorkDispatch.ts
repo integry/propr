@@ -24,7 +24,7 @@ export interface LinkedDispatchDeps {
 const unavailable = (): PluginLinkedFollowupResult => ({ state: 'unavailable' });
 const pointers = (target: WorkTarget) => { const [owner, repo] = target.repository.split('/'); return { owner, repo }; };
 const getRedis = async () => (await import('../queue/taskQueue.js')).getIssueQueueRedis();
-const processingLabel = async (labels: Pull['labels']) => (await import('../config/configManager.js')).hasValidTriggerLabel(labels, { fresh: true });
+const processingLabel: typeof import('../config/configManager.js').hasValidTriggerLabel = async (labels, options) => (await import('../config/configManager.js')).hasValidTriggerLabel(labels, options);
 const assignedOnly = async () => (await import('../config/configManagerAssignment.js')).loadFollowupRequiresAssignment();
 const latest = (deps: LinkedDispatchDeps, t: WorkTarget) => deps.authorize(t, 'followUpLinkedWork');
 

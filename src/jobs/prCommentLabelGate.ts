@@ -18,8 +18,8 @@ export async function pullRequestJobEligibility(
     labels: Array<{ name: string }>, primaryProcessingLabels: string[], request: LabelGateRequest,
 ): Promise<{ allowed: boolean; eligible: UnprocessedComment[]; withdrawnIds?: ReadonlySet<number> }> {
     const external = await eligiblePluginProseComments(request.comments, labels);
-    const allowed = !(external.withdrawnIds && !external.eligible.length) &&
-        await unrestrictedJobAllowed(labels, primaryProcessingLabels, { ...request, comments: external.eligible });
+    const allowed = external.currentLabel === true || (!(external.withdrawnIds && !external.eligible.length) &&
+        await unrestrictedJobAllowed(labels, primaryProcessingLabels, { ...request, comments: external.eligible }));
     return { ...external, allowed };
 }
 
@@ -37,11 +37,11 @@ async function unrestrictedJobAllowed(labels: Array<{ name: string }>, primaryPr
 
 /** Filter only provider prose. Per-comment provenance survives durable batching and
  * handoff (unlike command/job metadata); synthetic plugin authors are never GitHub usernames. */
-export async function eligiblePluginProseComments(comments: UnprocessedComment[], labels: { name: string }[]): Promise<{ eligible: UnprocessedComment[]; withdrawnIds?: ReadonlySet<number> }> {
+export async function eligiblePluginProseComments(comments: UnprocessedComment[], labels: { name: string }[]): Promise<{ eligible: UnprocessedComment[]; withdrawnIds?: ReadonlySet<number>; currentLabel?: true }> {
     const restricted = new Set(comments.filter(comment => comment.requiresProcessingLabel || comment.author.startsWith('plugin:')).map(comment => comment.id));
     if (!restricted.size) return { eligible: comments };
     const { hasValidTriggerLabel } = await import('@propr/core');
-    if (await hasValidTriggerLabel(labels, { fresh: true })) return { eligible: comments };
+    if (await hasValidTriggerLabel(labels, { fresh: true })) return { eligible: comments, currentLabel: true };
     return { eligible: comments.filter(comment => !restricted.has(comment.id)), withdrawnIds: restricted };
 }
 
