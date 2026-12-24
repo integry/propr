@@ -1,3 +1,4 @@
+import { accountGroupLabel } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import { describePiModel } from './piAgentFieldsUtils';
 import { AgentConfig } from '../../api/proprApi';
@@ -83,7 +84,7 @@ function buildSortedModelOptions(agents: ModelSelectionAgent[], recommendedAlias
   return agents.flatMap(agent =>
     agent.supportedModels.map(model => ({
       value: `${agent.alias}:${model}`,
-      label: getModelLabel(agent.alias, model),
+      label: getModelLabel(accountGroupLabel(agent) ?? agent.alias, model),
       enabled: agent.enabled,
       isRecommended: isRecommendedFor(model, recommendedAliases)
     }))
@@ -98,7 +99,7 @@ export function buildAllModelOptions(agents: ModelSelectionAgent[]): ModelOption
   return agents.flatMap(agent =>
     agent.supportedModels.map(model => ({
       value: `${agent.alias}:${model}`,
-      label: getModelLabel(agent.alias, model),
+      label: getModelLabel(accountGroupLabel(agent) ?? agent.alias, model),
       enabled: agent.enabled
     }))
   );
@@ -215,8 +216,8 @@ export function incompatibleDraftModel(
 export function buildImplementationAgentOptions(enabledAgents: ModelSelectionAgent[]): AgentOption[] {
   return enabledAgents.map(agent => ({
     value: agent.alias,
-    label: agent.alias,
-    isRecommended: RECOMMENDED_IMPLEMENTATION_ALIASES.some(alias =>
+    label: accountGroupLabel(agent) ?? agent.alias,
+    isRecommended: !accountGroupLabel(agent) && RECOMMENDED_IMPLEMENTATION_ALIASES.some(alias =>
       agent.alias.toLowerCase().includes(alias.toLowerCase())
     )
   })).sort((a, b) => {

@@ -1,3 +1,4 @@
+import { accountGroupLabel } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import React from 'react';
 import { Cpu, Layers } from 'lucide-react';
@@ -142,7 +143,7 @@ const ModelContextSelector: React.FC<ModelContextSelectorProps> = ({
             ? catalogAgents.map(agent => (
                 <optgroup
                   key={agent.id || agent.alias}
-                  label={agent.kind === 'synthetic' ? `${agent.alias} (Synthetic pool)` : agent.alias}
+                  label={agent.kind === 'synthetic' ? `${agent.alias} (Synthetic pool)` : accountGroupLabel(agent) ?? agent.alias}
                 >
                   {agent.supportedModels.map(modelId => (
                     <option key={modelId} value={`${agent.alias}:${modelId}`}>

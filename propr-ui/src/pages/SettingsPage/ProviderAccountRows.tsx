@@ -1,0 +1,108 @@
+import { Fragment, useId, useState, type ReactNode } from 'react';
+import { GROUPABLE_ACCOUNT_PROVIDERS, isAccountGroupProvider, providerAccountAlias } from '@propr/shared';
+import { getModelDisplayName } from '../../utils/modelDisplay';
+import { useCatalogInventory } from './CatalogInventoryContext';
+import { ChevronDown } from 'lucide-react';
+import type { AgentConfig } from '../../api/proprApi';
+import type { SwitchingProvider } from '../../api/providerAccountGroupsApi';
+import { ProviderLogo } from '../../components/ui/ProviderLogo';
+import { useAgentHealth } from './useAgentHealth';
+import AgentQuotaUsage from './AgentQuotaUsage';
+import type { ProviderAccountGroups } from './useProviderAccountGroups';
+
+const providers = { codex: 'Codex', claude: 'Claude' } as const;
+
+function AccountSwitches({ agents, groups, saving }: { agents: AgentConfig[]; groups: ProviderAccountGroups; saving: boolean }) {
+  const supported = GROUPABLE_ACCOUNT_PROVIDERS.filter(p =>
+    agents.filter(a => a.type === p).length > 1 || groups.providers?.includes(p));
+  if (!supported.length) return null;
+  return <section aria-label="Account switching" className="mb-3 rounded-md border border-slate-200 bg-white p-3 text-xs">
+    <h3 className="font-semibold text-slate-900">Account switching</h3>
+    <p className="mt-1 leading-relaxed text-slate-600">Route a task across accounts of one provider. Existing account selections stay pinned. Use Synthetic Pools to mix providers.</p>
+    <div className="mt-2 flex flex-wrap gap-2">
+      {supported.map(p => {
+        const enough = agents.filter(a => a.type === p && a.enabled && a.supportedModels.length > 0).length >= 2;
+        const blocked = !groups.providers?.includes(p) && !enough;
+        return <label key={p} className="inline-flex min-h-8 items-center gap-2 rounded-md border border-slate-200 px-2">
+        <input type="checkbox" checked={groups.providers?.includes(p) ?? false}
+          disabled={!groups.providers || !!groups.busy || !!groups.error || saving || blocked} onChange={e => groups.set(p, e.target.checked)} />
+        <span>{providers[p]} account switching{blocked && <small className="block text-slate-600">Enable two accounts with models first</small>}</span>
+      </label>; })}
+    </div>
+    {groups.busy && <p role="status" className="mt-2 text-slate-600">{groups.busy === 'load' ? 'Checking settings…' : 'Saving account switching…'}</p>}
+    {groups.error && <div role="alert" className="mt-2 break-words text-amber-800">Could not confirm account switching: {groups.error}{' '}
+      <button type="button" className="font-medium underline" onClick={groups.reload}>Reload settings</button></div>}
+  </section>;
+}
+
+function Member({ agent, children }: { agent: AgentConfig; children: ReactNode }) {
+  const id = useId();
+  const [quota, setQuota] = useState(false);
+  return <div className="min-w-0">
+    {children}
+    <button type="button" className="mb-2 max-w-full break-all rounded px-2 py-1 text-xs text-teal-800 hover:bg-teal-50"
+      aria-expanded={quota} aria-controls={quota ? id : undefined} onClick={() => setQuota(!quota)}>
+      {quota ? 'Hide' : 'Show'} usage for {agent.alias}
+    </button>
+    {quota && <AgentQuotaUsage id={id} agent={agent} />}
+  </div>;
+}
+
+function ModelCoverage({ provider, agents }: { provider: SwitchingProvider; agents: AgentConfig[] }) {
+  const inventory = useCatalogInventory().agents?.[provider];
+  const enabled = agents.filter(a => a.enabled);
+  const counts = new Map<string, number>();
+  for (const agent of enabled) for (const model of new Set(agent.supportedModels)) counts.set(model, (counts.get(model) ?? 0) + 1);
+  if (!counts.size) return <p className="text-xs text-amber-800">No enabled account has a model configured.</p>;
+  return <details className="my-2 rounded-md border border-slate-200 px-2 py-1 text-xs">
+    <summary className="cursor-pointer py-1 font-medium">Model coverage ({counts.size})</summary>
+    <ul className="my-1 space-y-1">
+      {[...counts].map(([model, count]) => <li key={model} className="flex flex-wrap justify-between gap-x-2">
+        <span className="min-w-0 break-words">{inventory?.find(row => row.id === model)?.name ?? getModelDisplayName(model)}</span>
+        <span className="text-slate-600">{count} of {enabled.length} enabled accounts</span>
+      </li>)}
+    </ul>
+  </details>;
+}
+
+function Group({ provider, agents, health, card }: {
+  provider: SwitchingProvider; agents: AgentConfig[]; health: ReturnType<typeof useAgentHealth>['health'];
+  card: (agent: AgentConfig) => ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  const ready = agents.filter(a => a.enabled && health(a)?.status === 'ready').length;
+  return <section aria-label={`${providers[provider]} account group`} className="my-2 min-w-0 rounded-md border border-slate-200">
+    <button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}
+      className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-slate-50 p-2 text-left">
+      <ChevronDown aria-hidden="true" size={14} className={expanded ? '' : '-rotate-90'} />
+      <span aria-hidden="true"><ProviderLogo provider={provider} /></span>
+      <span className="text-sm font-semibold">{providers[provider]} accounts</span>
+      <span className="text-xs text-slate-600">{agents.length} configured · {ready} ready</span>
+    </button>
+    <div id={id} hidden={!expanded} className="min-w-0 px-2 pb-2">
+      <p className="my-2 text-xs leading-relaxed text-slate-600">Choose <strong>{providers[provider]} accounts (automatic)</strong> in task settings, or use the alias <code>{providerAccountAlias(provider)}</code>. The accounts take turns. Each needs a ready runner, the exact model and fresh session and weekly usage from Agent Tank. Accounts above 10% remaining are preferred.</p>
+      {expanded && <ModelCoverage provider={provider} agents={agents} />}
+      {expanded && agents.map(a => <Member key={a.id} agent={a}>{card(a)}</Member>)}
+    </div>
+  </section>;
+}
+
+export default function ProviderAccountRows({ agents, groups, saving, health, card }: {
+  agents: AgentConfig[]; groups?: ProviderAccountGroups; saving: boolean;
+  health: ReturnType<typeof useAgentHealth>['health']; card: (agent: AgentConfig) => ReactNode;
+}) {
+  const rendered = new Set<string>();
+  return <>
+    {groups?.owner && <AccountSwitches agents={agents} groups={groups} saving={saving} />}
+    {agents.map(agent => {
+      const provider = agent.type;
+      if (!isAccountGroupProvider(provider) || !groups?.providers?.includes(provider)) {
+        return <Fragment key={agent.id}>{card(agent)}</Fragment>;
+      }
+      if (rendered.has(provider)) return null;
+      rendered.add(provider);
+      return <Group key={`group:${provider}`} provider={provider} agents={agents.filter(a => a.type === provider)} health={health} card={card} />;
+    })}
+  </>;
+}

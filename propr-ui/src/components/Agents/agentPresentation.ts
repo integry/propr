@@ -1,3 +1,4 @@
+import { accountGroupLabel } from '../../utils/accountGroupLabel';
 import { nextCronOccurrence, validateAutomationSchedule, type AutomationAutonomyMode, type AutomationRunState, type InstanceCatalogAgent } from '@propr/shared';
 import type { AutomationDefinitionRecord } from '../../api/automationDefinitionsApi';
 import { AGENT_DISPLAY, type AgentType } from '../../config/modelDefinitions';
@@ -214,6 +215,8 @@ export const agentTypeLabel = (type: string): string => AGENT_DISPLAY[type as Ag
  */
 export const agentDisplayName = (alias: string, agents: readonly InstanceCatalogAgent[]): string => {
   const agent = agents.find(candidate => candidate.alias === alias);
+  const group = agent && accountGroupLabel(agent);
+  if (group) return group;
   if (agent?.kind === 'synthetic') return `${humanizeAlias(alias)} (pool)`;
   if (!agent?.type) return humanizeAlias(alias);
   const shared = agents.filter(candidate => candidate.type === agent.type).length > 1;

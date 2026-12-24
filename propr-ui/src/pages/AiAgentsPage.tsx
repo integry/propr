@@ -3,13 +3,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageSquare, Settings } from 'lucide-react';
 import type { SyntheticAgentConfig } from '@propr/shared';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import {
-  getAgents,
-  saveAgents,
-  getSyntheticAgents,
-  saveSyntheticAgents,
-  AgentConfig
-} from '../api/proprApi';
+import { getAgents, saveAgents, getSyntheticAgents, saveSyntheticAgents, type AgentConfig } from '../api/proprApi';
 import { AgentsList } from './SettingsPage/AgentsListSection';
 import { useAgentListEditor } from './SettingsPage/useAgentListEditor';
 import { useAgentHealth } from './SettingsPage/useAgentHealth';
@@ -25,6 +19,7 @@ import AiAgentsDesktopWorkspace from './AiAgentsDesktopWorkspace';
 import { PageHeading } from '../components/ui/PageHeading';
 
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
+import { useProviderAccountGroups } from './SettingsPage/useProviderAccountGroups';
 import { useModelCatalog } from './SettingsPage/useModelCatalog';
 import { ModelCatalogPanel } from './SettingsPage/ModelCatalogPanel';
 import { CatalogInventoryContext } from './SettingsPage/CatalogInventoryContext';
@@ -48,6 +43,7 @@ const AiAgentsPage: React.FC = () => {
   const user = useCurrentUser();
   const catalogOwner = !isDemoMode && userHasPermission(user, 'instance.manage_agents') ? user?.id ?? null : null;
   const catalog = useModelCatalog(catalogOwner);
+  const accountGroups = useProviderAccountGroups(catalogOwner);
   const cliVersions = useCliVersionStates();
   const { update: updateCliVersions } = cliVersions;
   const agentsReloadRequiredRef = useRef(false);
@@ -287,6 +283,7 @@ const AiAgentsPage: React.FC = () => {
       {configView === 'direct' ? <AgentsList
         agents={agents}
         agentHealth={agentHealth}
+        accountGroups={accountGroups}
         loading={agentsLoading}
         saving={agentsSaving}
         error={agentsError}
