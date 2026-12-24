@@ -128,6 +128,8 @@ If the thread has no linked item, is stale after a channel remap, or maps to sev
 
 ## How mentions become tasks
 
+A new channel message is a work description, so a title such as `@ProPR Deploy script fails` starts an issue. Exact help/status queries and recognizable `propr` command syntax instead receive a help reply. Complete command paths and their declared positional arguments are recognized (quoted arguments count as one). Extra free text remains a work description, including unquoted variadic arguments; prefix a message with an explicit slash command or `propr-cli` if you intend an unsupported command rather than a new issue. Neither form executes the CLI.
+
 - ProPR verifies each Events API request before the plugin sees it: the
   `X-Slack-Signature` must be `v0=` + the HMAC-SHA256, keyed with the signing
   secret, of `v0:<X-Slack-Request-Timestamp>:<raw body>`, and the timestamp

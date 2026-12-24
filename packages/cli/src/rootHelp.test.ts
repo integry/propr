@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { renderSlackCliCommandShapes } from "./slackCommandShapes.js";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -24,6 +26,11 @@ function helpText(command: Command): string {
   command.outputHelp();
   return text;
 }
+
+test("Slack's inert command syntax snapshot follows the registered CLI tree", () => {
+  const snapshot = readFileSync(new URL("../../plugins/slack/cliCommandShapes.ts", import.meta.url), "utf8");
+  assert.equal(snapshot, renderSlackCliCommandShapes(cliProgram), "regenerate with node --import tsx packages/cli/scripts/generate-slack-command-shapes.ts");
+});
 
 test("every registered top-level command belongs to a Command Groups entry", () => {
   assert.deepEqual(ungroupedCommands(cliProgram), [], "add the command to COMMAND_GROUPS in src/rootHelp.ts");

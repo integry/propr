@@ -1,6 +1,7 @@
 import { PluginDeliveryError, slackRepositoryGrantUsers, type PluginContext, type PluginSettingValues } from '@propr/shared';
 import { classifyLinkedCommand, LINKED_WORK_HELP, runLinkedWorkCommand, type LinkedWorkGrants, type LinkedWorkResult } from '../_shared/linkedWorkCommands.js';
 import { SlackApiError, deliveryFailure, postMessage } from './api.js';
+import { explicitProprCommand } from './cliCommandIntent.js';
 import { beginCommand, COMMAND_LEASE_MS, moveCommand } from './mentionRecords.js';
 import { linkedThreadTarget } from './threads.js';
 
@@ -11,7 +12,7 @@ export function linkedGrants(settings: PluginSettingValues, repo: string, user: 
 async function execute(ctx: PluginContext, input: { repository: string; channel: string; user: string; ts: string; thread: string | null; team: string; plain: string }): Promise<LinkedWorkResult> {
   const { repository, channel, user, ts, thread, team, plain } = input;
   if (thread === null) {
-    // Top-level prose retains legacy issue creation. Never silently turn a query, typo in a CLI family, or slash command into new work.
+    // Top-level prose retains legacy issue creation. Only a query or explicit command syntax belongs here.
     return { outcome: 'help', text: `${LINKED_WORK_HELP} To start new work, describe it in a new channel message.` };
   }
   const grants = linkedGrants(ctx.settings, repository, user);
@@ -21,11 +22,23 @@ async function execute(ctx: PluginContext, input: { repository: string; channel:
   return runLinkedWorkCommand(ctx, target, plain, `slack:${team}:${channel}:${ts}`, grants);
 }
 
+/** A new channel message is not a linked-work command prompt. Keep exact
+ * help/status queries and explicit command syntax out of issue creation, but
+ * don't reserve bare words such as "deploy" or "task" that commonly begin issue titles.
+ */
+function isTopLevelCommand(plain: string): boolean {
+  const firstLine = plain.split('\n', 1)[0].trim();
+  const command = classifyLinkedCommand(plain);
+  return command === 'help' || command === 'status'
+    || /^\//.test(firstLine) || /^propr-cli(?:\s|$)/i.test(firstLine)
+    || explicitProprCommand(plain);
+}
+
 /** Claim before reading or mutating: a simultaneous replay must not reply with an
  * uncertain result before the original delivery can post its confirmed outcome. */
 export async function contextualMention(ctx: PluginContext, input: Parameters<typeof execute>[1]): Promise<LinkedWorkResult | null> {
   const { channel, ts, repository, thread, plain } = input;
-  if (thread === null && (!plain || classifyLinkedCommand(plain.split('\n', 1)[0]) === 'followup')) return null;
+  if (thread === null && (!plain || !isTopLevelCommand(plain))) return null;
   const message = channel + ':' + ts, owner = globalThis.crypto.randomUUID();
   const notice = await beginCommand(ctx, message, repository, owner);
   const duplicate: LinkedWorkResult = { outcome: 'duplicate', text: '' };
