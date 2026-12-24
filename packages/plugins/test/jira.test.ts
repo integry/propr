@@ -32,6 +32,7 @@ const REST = fixture<{
 const SITE = 'https://acme.atlassian.net';
 const API = `${SITE}/rest/api/3/`;
 const BASE_SETTINGS: PluginSettingValues = {
+  labelStartPolicy: 'project-editors',
   siteUrl: SITE, repositoryProjects: { 'acme/api': 'ENG', 'acme/onboarding': HOOKS.ids.projects.DES },
   openedState: 'In Review', mergedState: 'Done',
 };
@@ -411,7 +412,7 @@ test('the configure form\'s choices: projects (paged) and the mapped projects\' 
   assert.deepEqual(await byKey.options('stateOptions')(input('mergedState'), byKey.ctx), { options: [
     { value: 'Done', label: 'Done (DES, ENG)' }, { value: 'In Review', label: 'In Review (ENG)' }, { value: 'To Do', label: 'To Do (DES, ENG)' },
   ] });
-  const unmapped = await kit({ siteUrl: SITE });
+  const unmapped = await kit({ labelStartPolicy: 'project-editors', siteUrl: SITE });
   await assert.rejects(unmapped.options('stateOptions')(input('openedState'), unmapped.ctx), /Map a repository to a Jira project under Repository projects and save first/);
   const unset = await kit(BASE_SETTINGS, { connections: ['webhook-secret'] });
   await assert.rejects(unset.options('projectOptions')(input('repositoryProjects'), unset.ctx), (error: unknown) => error instanceof PluginDeliveryError
@@ -437,4 +438,23 @@ test('no ticket text is sent anywhere but into the GitHub issue, and nothing fro
   for (const marker of ['SENTINEL-TICKET-TEXT', 'Add dark mode', sentinel]) assert.equal(logs.includes(marker), false, `${marker} logged`);
   assert.match(String((k.issues()[0].args[1] as { body: string }).body), /SENTINEL-TICKET-TEXT/);
   assert.ok(k.requests.every(r => r.url.startsWith(`${SITE}/rest/api/3/`)), 'only the configured site is called');
+});
+
+test('label start author uses signed human actor and correct tenant; comment or project membership alone cannot start work', async () => {
+  const accountId = '712020:59990854-8e55-4f20-a990-4a14b31e6706';
+  const base = webhook('labelAdded');
+  const body = JSON.parse(base.body);
+  for (const [user, grants, self, expected] of [
+    [{ accountType: 'atlassian', accountId }, { 'acme/api': accountId }, body.issue.self, true],
+    [{ accountType: 'atlassian', accountId }, undefined, body.issue.self, false],
+    [{ accountType: 'atlassian', accountId }, { 'acme/api': '' }, body.issue.self, false],
+    [{ accountType: 'app', accountId }, { 'acme/api': accountId }, body.issue.self, false],
+    [null, { 'acme/api': accountId }, body.issue.self, false],
+    [{ accountType: 'atlassian', accountId }, { 'acme/other': accountId }, body.issue.self, false],
+    [{ accountType: 'atlassian', accountId }, { 'acme/api': accountId }, undefined, false],
+  ] as const) {
+    const k = await kit({ ...BASE_SETTINGS, labelStartPolicy: 'listed-users', repositoryFollowupAuthors: { 'acme/api': accountId }, ...(grants && { repositoryStartAuthors: { ...grants } }) });
+    await k.onJiraWebhook({ ...base, body: JSON.stringify({ ...body, user, issue: { ...body.issue, self } }) }, k.ctx);
+    assert.equal(k.issues().length, Number(expected));
+  }
 });

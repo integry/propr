@@ -1,4 +1,5 @@
 import type { PluginContext, PluginJsonValue, PluginWebhookInput } from '@propr/shared';
+import { labelStartAllowed, jiraActor } from '../_shared/trackerStart.js';
 import { trackerCommandsEnabled } from '../_shared/trackerCommand.js';
 import { githubTriggerLabel, handOffTicket } from '../_shared/trackerIssue.js';
 import { jiraCommentCommand } from './commentCommand.js';
@@ -40,6 +41,7 @@ const result = (outcome: IntakeOutcome, reason: string | null, extra: Partial<In
 
 interface ChangeItem { field?: unknown; fieldId?: unknown; fromString?: unknown; toString?: unknown }
 interface JiraPayload {
+  user?: unknown;
   webhookEvent?: unknown;
   issue?: { id?: unknown; key?: unknown; self?: unknown; fields?: { project?: { id?: unknown; key?: unknown } | null; labels?: unknown } | null };
   changelog?: { items?: unknown };
@@ -85,6 +87,7 @@ export async function handleJiraWebhook(input: PluginWebhookInput, ctx: PluginCo
   const site = jiraSite(ctx.settings);
   const from = originOf(payload.issue?.self);
   if (site && from && from !== site) return result('ignored', 'other_site');
+  if (ctx.settings.labelStartPolicy !== 'project-editors' && (!site || from !== site)) return result('ignored', 'other_site');
   const label = jiraTriggerLabel(ctx.settings);
   const added = triggerAdded(payload, label);
   if (!added.added) return result('ignored', added.reason);
@@ -104,6 +107,7 @@ export async function handleJiraWebhook(input: PluginWebhookInput, ctx: PluginCo
     return result('ignored', mapping.problem, { ticket: reference });
   }
   // getTicket answered, so the site is set: the ticket is recorded as that site's.
+  if (!labelStartAllowed(ctx.settings, mapping.repository, jiraActor(payload.user))) return result('ignored', 'start_not_authorized');
   const handed = await handOffTicket(ctx, {
     id: siteTicketId(site!, id), reference, url: `${site}/browse/${reference}`,
     title: typeof ticket.fields.summary === 'string' ? ticket.fields.summary : '',

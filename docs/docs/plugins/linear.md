@@ -165,6 +165,16 @@ events go ahead.
 | `Ignored a Linear webhook whose webhookTimestamp is more than a minute…` | Check the ProPR server's clock. |
 | A delivery is refused with 401 | The signing secret in ProPR does not match the webhook's in Linear. |
 
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
 ### Follow up without a task ID
 
 To opt in, set separate **Who may request work status** and **Who may submit

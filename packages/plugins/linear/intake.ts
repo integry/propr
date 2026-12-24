@@ -1,4 +1,5 @@
 import type { PluginContext, PluginJsonValue, PluginWebhookInput } from '@propr/shared';
+import { labelStartAllowed, linearActor } from '../_shared/trackerStart.js';
 import { trackerCommandsEnabled } from '../_shared/trackerCommand.js';
 import { githubTriggerLabel, handOffTicket } from '../_shared/trackerIssue.js';
 import { linearCommentCommand } from './commentCommand.js';
@@ -32,6 +33,7 @@ export interface IntakeResult { [key: string]: PluginJsonValue; outcome: IntakeO
 const result = (outcome: IntakeOutcome, reason: string | null, extra: Partial<IntakeResult> = {}): IntakeResult => ({ outcome, reason, ticket: null, repository: null, issue: null, ...extra });
 
 interface LinearPayload {
+  actor?: unknown;
   action?: unknown; type?: unknown; webhookTimestamp?: unknown;
   data?: { id?: unknown; teamId?: unknown; projectId?: unknown; labelIds?: unknown };
   updatedFrom?: { labelIds?: unknown };
@@ -92,6 +94,7 @@ export async function handleLinearWebhook(input: PluginWebhookInput, ctx: Plugin
     ctx.log.info(`Ticket ${reference} has the trigger label but its ${mapping.problem === 'ambiguous' ? 'team or project is mapped to several repositories' : 'team and project are not mapped to a repository'}; nothing was created`, { ticket: reference });
     return result('ignored', mapping.problem, { ticket: reference });
   }
+  if (!labelStartAllowed(ctx.settings, mapping.repository, linearActor(payload.actor))) return result('ignored', 'start_not_authorized');
   const handed = await handOffTicket(ctx, {
     id, reference, url: typeof ticket.url === 'string' && TICKET_URL.test(ticket.url) ? ticket.url : null,
     title: typeof ticket.title === 'string' ? ticket.title : '', description: typeof ticket.description === 'string' ? ticket.description : '',

@@ -208,6 +208,16 @@ Use a Jira Cloud site you can experiment in and a test repository.
   https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/,
   https://support.atlassian.com/atlassian-rovo-mcp-server/docs/configuring-authentication-via-api-token/
 
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
 ## Optional: follow up on a linked ticket
 
 Leave the two **Who may…** ticket-command settings empty to leave this off.

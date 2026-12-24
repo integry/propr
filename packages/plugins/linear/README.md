@@ -129,6 +129,16 @@ Use a Linear workspace you can experiment in and a test repository.
 - MCP server (`https://mcp.linear.app/mcp`, read-only `/mcp/readonly`, API key
   as Bearer): https://linear.app/docs/mcp
 
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
 ## Optional: follow up on a linked ticket
 
 For each repository opt in by granting **request work status** or **submit

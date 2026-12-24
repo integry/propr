@@ -55,7 +55,7 @@ async function setup(t: TestContext, options: { enabled?: boolean; apiToken?: bo
   const connections: Record<string, string> = { 'webhook-secret': HOOKS.webhookSecret, ...(options.apiToken === false ? {} : { 'api-token': CREDENTIAL }) };
   const f = await pluginHandlerFixture(t, {
     pluginId: 'jira', official: true, repositories: null, connections, enabled: options.enabled, hostLookup: lookup,
-    settings: { siteUrl: SITE, ...(options.scoped && { tokenMode: 'scoped' }), repositoryProjects: { 'owner/allowed': 'ENG' } },
+    settings: { labelStartPolicy: 'project-editors', siteUrl: SITE, ...(options.scoped && { tokenMode: 'scoped' }), repositoryProjects: { 'owner/allowed': 'ENG' } },
   });
   const jira = jiraTransport();
   const handlers = (id: string) => loadPluginHandlers(id, { includeDevelopment: false });

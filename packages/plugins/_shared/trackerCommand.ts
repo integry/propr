@@ -18,7 +18,7 @@ export const commandBody = (text: unknown): string | null => {
 export const trackerCommandsEnabled = (settings: PluginSettingValues): boolean =>
   ['repositoryStatusAuthors', 'repositoryFollowupAuthors'].some(key => Object.values(recordOf(settings[key])).some(v => typeof v === 'string' && v.trim()));
 
-function allowed(settings: PluginSettingValues, permission: string, repository: string, author: string): boolean {
+export function trackerActorAllowed(settings: PluginSettingValues, permission: string, repository: string, author: string): boolean {
   const values = Object.entries(recordOf(settings[permission]))
     .filter(([key]) => key.toLowerCase() === repository.toLowerCase());
   if (values.length !== 1 || typeof values[0][1] !== 'string') return false;
@@ -55,8 +55,8 @@ export async function executeTrackerCommand(ctx: PluginContext, command: Tracker
   if (!ticket || ticket.s !== 'created' || !Number.isSafeInteger(ticket.n) || ticket.n! < 1) return ignoredCommand('not_linked');
   if (ctx.repositories !== null && !ctx.repositories.some(repo => repo.toLowerCase() === ticket.r.toLowerCase())) return ignoredCommand('repository_out_of_scope');
   const grants = {
-    allowStatus: allowed(ctx.settings, 'repositoryStatusAuthors', ticket.r, command.author),
-    allowFollowup: allowed(ctx.settings, 'repositoryFollowupAuthors', ticket.r, command.author),
+    allowStatus: trackerActorAllowed(ctx.settings, 'repositoryStatusAuthors', ticket.r, command.author),
+    allowFollowup: trackerActorAllowed(ctx.settings, 'repositoryFollowupAuthors', ticket.r, command.author),
   };
   if (!grants.allowStatus && !grants.allowFollowup) return ignoredCommand('not_authorized');
   const current = await command.currentRepository();

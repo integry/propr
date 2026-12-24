@@ -45,7 +45,7 @@ const lookup = async (host: string) => (host === 'api.linear.app' ? [{ address: 
 async function setup(t: TestContext, options: { enabled?: boolean; apiKey?: boolean } = {}) {
   const connections: Record<string, string> = { 'webhook-secret': HOOKS.signingSecret, ...(options.apiKey === false ? {} : { 'api-key': API_KEY }) };
   const f = await pluginHandlerFixture(t, { pluginId: 'linear', official: true, repositories: null, connections, enabled: options.enabled });
-  await f.store.updateSettings('1', 'linear', { repositoryTeams: { 'owner/allowed': '3f1c2a9e-1b2c-4d5e-8f90-aaaaaaaaaaaa' } });
+  await f.store.updateSettings('1', 'linear', { labelStartPolicy: 'project-editors', repositoryTeams: { 'owner/allowed': '3f1c2a9e-1b2c-4d5e-8f90-aaaaaaaaaaaa' } });
   const linear = linearTransport();
   const handlers = (id: string) => loadPluginHandlers(id, { includeDevelopment: false });
   const runOptions = { ...f.options, handlers, transport: linear.transport, lookup };
