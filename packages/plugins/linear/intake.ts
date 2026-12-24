@@ -1,5 +1,7 @@
 import type { PluginContext, PluginJsonValue, PluginWebhookInput } from '@propr/shared';
+import { trackerCommandsEnabled } from '../_shared/trackerCommand.js';
 import { githubTriggerLabel, handOffTicket } from '../_shared/trackerIssue.js';
+import { linearCommentCommand } from './commentCommand.js';
 import { deliveryFailure, getTicket, type LinearTicket } from './api.js';
 import { LINEAR_SETTINGS, linearTriggerLabel, teamsMappedByKey, ticketRepository } from './settings.js';
 
@@ -25,7 +27,7 @@ const ID = /^[A-Za-z0-9-]{1,64}$/;
 const REFERENCE = /^[A-Z][A-Z0-9_]{0,9}-\d{1,9}$/;
 const TICKET_URL = /^https:\/\/linear\.app\/[A-Za-z0-9._~%/-]{1,400}$/;
 
-export type IntakeOutcome = 'created' | 'duplicate' | 'ignored';
+export type IntakeOutcome = 'created' | 'duplicate' | 'ignored' | 'command';
 export interface IntakeResult { [key: string]: PluginJsonValue; outcome: IntakeOutcome; reason: string | null; ticket: string | null; repository: string | null; issue: number | null }
 const result = (outcome: IntakeOutcome, reason: string | null, extra: Partial<IntakeResult> = {}): IntakeResult => ({ outcome, reason, ticket: null, repository: null, issue: null, ...extra });
 
@@ -70,6 +72,7 @@ export async function handleLinearWebhook(input: PluginWebhookInput, ctx: Plugin
     ctx.log.warn('Ignored a Linear webhook whose webhookTimestamp is more than a minute from when ProPR received it');
     return result('ignored', 'stale');
   }
+  if (payload.type === 'Comment' && trackerCommandsEnabled(ctx.settings)) return linearCommentCommand(payload, input.receivedAt, ctx);
   if (payload.type !== 'Issue') return result('ignored', 'not_an_issue');
   const id = idOrNull(payload.data?.id);
   if (!id) return result('ignored', 'no_issue_id');

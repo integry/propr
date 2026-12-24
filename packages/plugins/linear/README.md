@@ -128,3 +128,19 @@ Use a Linear workspace you can experiment in and a test repository.
 - Rate limiting: https://linear.app/developers/rate-limiting
 - MCP server (`https://mcp.linear.app/mcp`, read-only `/mcp/readonly`, API key
   as Bearer): https://linear.app/docs/mcp
+
+## Optional: follow up on a linked ticket
+
+For each repository opt in by granting **request work status** or **submit
+follow-ups** to specific Linear user UUIDs (comma-separated); leaving a list
+empty grants no one that action. Use user IDs, not names or email addresses.
+Approve the new ProPR `tasks.read` and `tasks.followup` permissions on upgrade.
+Enable **Comments** in addition to Issues on the same signed team webhook; the
+existing provider Read and Create comments permissions suffice.
+
+On an issue previously handed off by this installation, add a new comment
+starting with the literal `@ProPR status` or `@ProPR Also cover the mobile
+flow`. Do not tag another Linear user. The existing linked repository and
+GitHub issue determine the target; a moved ticket must still map uniquely to
+that repository. Replies contain only fixed status or acknowledgment text.
+Normal discussion, edits, app actors and retries do not start extra work.
