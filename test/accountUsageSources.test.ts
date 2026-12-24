@@ -105,6 +105,13 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   assert.equal(captured.account_scope, a!.account.scope);
   const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
   const routed = await new AliasSpecificAgentTankSnapshotProvider().getReading('alpha');
+  // The reader's cached settings can still say bundled after an editor switched the actual source to external.
+  const staleSettings = new AliasSpecificAgentTankSnapshotProvider(undefined, 3_600_000, undefined, { refresh: false, loadSettings: async () => ({ enabled: true, mode: 'bundled' }) });
+  const externalSample = await staleSettings.getSnapshot('alpha');
+  assert.equal(externalSample?.directAgentAlias, 'alpha');
+  assert.equal(externalSample?.accountScope, undefined, 'an external sample must never prove a native group login');
+  assert.equal(externalSample?.tankIdentity, undefined, 'external telemetry cannot authorize a native group quota');
+
   const costGate = new AliasSpecificAgentTankSnapshotProvider(undefined, 3_600_000, undefined, { refresh: false });
   const manual = (await readAccountUsageForDisplay(settings, false))!;
   assert.equal(manual.alpha.windows?.[0].used_percent, captured.percent_used);

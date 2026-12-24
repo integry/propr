@@ -1,10 +1,10 @@
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
-import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
+import { loadRoutableAgents } from './providerAccountGroups.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
+import { buildDynamicLlmLabel, GROUPABLE_ACCOUNT_PROVIDERS, OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { resolveDotLabel } from './dotModelLabelResolution.js';
 import { resolveHashedVibeLabel } from './hashedVibeLabel.js';
 import { catalogModel, catalogModelList } from './modelCatalogView.js';
@@ -301,6 +301,26 @@ export class UnknownAgentAliasError extends Error {
     }
 }
 
+function resolveAccountGroupSelector(label: string, registry: AgentRegistry): LlmLabelResolution | undefined {
+    // Never let a stored automatic-account selector fall through to the generic default
+    // account after rotation is disabled or its exact chosen model is removed.
+    const groupPin = new RegExp(`^(accounts-(?:${GROUPABLE_ACCOUNT_PROVIDERS.join('|')}))(?:(:|~|-)(.*))?$`, 'i').exec(label);
+    // A longer, pre-existing physical alias can own a hyphenated label of its own.
+    const physicalPrefix = groupPin?.[2] === '-' && registry.getAllAgents().some(({ config }) =>
+        config.alias.length > groupPin[1].length && (label === config.alias || label.startsWith(config.alias + '-')));
+    if (!groupPin || physicalPrefix) return;
+    const account = registry.getAgentByAlias(groupPin[1].toLowerCase());
+    if (!account?.config.enabled) throw new UnknownAgentAliasError(groupPin[1]);
+    const exact = groupPin[2] === '~' || groupPin[2] === ':' ? account.config.supportedModels.find(model =>
+        model === groupPin[3] || (groupPin[2] === '~' && buildDynamicLlmLabel(account.config.alias, model).slice(4) === label)) : undefined;
+    const match = exact ? { agentAlias: account.config.alias, model: exact }
+        : groupPin[2] === '-' ? resolveAgentPrefixedLabel(label, label.toLowerCase(), [account], true)
+        : !groupPin[2] ? { agentAlias: account.config.alias, model: account.config.defaultModel ?? '' }
+        : account.config.id !== `provider-accounts/${groupPin[1].toLowerCase().slice('accounts-'.length)}` ? resolveExplicitModelOnAgent(account, groupPin[3]) : null;
+    if (!match || !account.config.supportedModels.includes(match.model)) throw new ReviewModelResolutionError([label]);
+    return match;
+}
+
 /**
  * Resolves an LLM label (e.g., "gemini-pro", "claude-opus", "codex") to an agent alias and model.
  *
@@ -326,7 +346,7 @@ async function resolveLlmLabel(label: string, options: {
 } = {}): Promise<LlmLabelResolution> {
     const needsConfiguredAgent = options.requireConfiguredAgent
         && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
-        && (await loadSyntheticAgents()).length === 0;
+        && (await loadRoutableAgents()).length === 0;
     const unknownAgent = () => new UnknownAgentAliasError(label.split(':', 1)[0]);
     // Stock Dot is projected after a worker connects; it need not have a
     // persisted agent row. Keep the existing guard before initializing the
@@ -334,6 +354,8 @@ async function resolveLlmLabel(label: string, options: {
     if (needsConfiguredAgent && !/^dot(?:$|[-:~])/i.test(label)) throw unknownAgent();
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
+    const group = resolveAccountGroupSelector(label, registry);
+    if (group) return group;
     const dot = await resolveDotLabel(label, registry);
     if (dot === null) throw new ReviewModelResolutionError([label]);
     if (dot) return dot;
@@ -367,7 +389,7 @@ function resolveRegistryLabel(
     requireModelMatch = false,
     requireSelectedVibeModel = false,
 ): LlmLabelResolution {
-    const agents = registry.getAllAgents();
+    const agents = registry.getAllAgents().filter(agent => !('syntheticConfig' in agent && agent.syntheticConfig && typeof agent.syntheticConfig === 'object' && 'providerAccountType' in agent.syntheticConfig));
     const exactMatch = resolveBySupportedModelId(label, agents)
         ?? resolveExplicitAgentModelLabel(label, agents, requireSelectedVibeModel);
     if (exactMatch) return exactMatch;
@@ -468,11 +490,7 @@ async function resolveReviewModels(requestedLabels: string[]): Promise<ReviewAss
         if (!defaultAgent) {
             throw new NoDefaultModelConfiguredError();
         }
-        return [{
-            agentAlias: defaultAgent.config.alias,
-            model: defaultModel,
-            displayLabel: getReviewDisplayLabel(defaultModel),
-        }];
+        return [{ agentAlias: defaultAgent.config.alias, model: defaultModel, displayLabel: getReviewDisplayLabel(defaultModel) }];
     }
 
     const registry = AgentRegistry.getInstance();

@@ -11,7 +11,7 @@ import {
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
 } from '@propr/shared';
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData, RunnerStatusService } from '@propr/core';
-import { readGitHubTokenScopes, type EpicExternalBlocker, type EpicExecutionQueue, readIssueDispatchMode, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue, gateWaitingPlanStart } from '@propr/core';
+import { readGitHubTokenScopes, type EpicExternalBlocker, type EpicExecutionQueue, readIssueDispatchMode, loadAgents, loadRoutableAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue, gateWaitingPlanStart } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 import { establishPlanEpic } from '../routes/planIssueEpicQueue.js';
@@ -199,7 +199,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     return ok({ repositories: accessible.slice(args.offset, args.offset + args.limit), nextOffset: args.offset + args.limit < accessible.length ? args.offset + args.limit : null });
   } });
   tools.push({ name: 'list_models', description: 'List enabled agents and their actual supported models.', scope: 'read', readOnly: true, schema: z.object({}).strict(), run: async () => {
-    const [agents, synthetic] = await Promise.all([loadAgents(), loadSyntheticAgents()]);
+    const [agents, synthetic] = await Promise.all([loadAgents(), loadRoutableAgents()]);
     return ok({ agents: [...agents.filter(agent => agent.enabled).map(agent => ({ id: agent.id, alias: agent.alias, models: agent.supportedModels, defaultModel: agent.defaultModel })),
       ...synthetic.filter(agent => agent.enabled).map(agent => ({ id: agent.id, alias: agent.alias, models: agent.models.filter(model => model.enabled).map(model => model.id), defaultModel: agent.defaultModel }))] });
   } });
@@ -658,7 +658,7 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
   // Reject comparisons before any claims or GitHub calls.
   planEpicDispatch({ issues: args.issues, planOrder: args.issues, useEpic: args.useEpic,
     epicExecution: args.epicExecution, epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length, maxParallel: args.maxParallel });
-  const [agents, synthetic] = await Promise.all([loadAgents(), loadSyntheticAgents()]);
+  const [agents, synthetic] = await Promise.all([loadAgents(), loadRoutableAgents()]);
   for (const model of args.models) {
     const supported = agents.some(agent => agent.enabled && agent.alias === model.agent_alias && agentSupportsSavedModel(agent, model.model_name))
       || synthetic.some(agent => agent.enabled && agent.alias === model.agent_alias && agent.models.some(choice => choice.enabled && choice.id === model.model_name));

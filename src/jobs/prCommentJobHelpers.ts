@@ -1,3 +1,4 @@
+import { jobDataForStorage } from './agentCapacitySnapshot.js';
 import { logger } from '@propr/core';
 import type { Logger } from 'pino';
 import fs from 'fs-extra';
@@ -435,10 +436,11 @@ interface UpdateTaskTitleOptions {
 export async function updateTaskTitleForPR(options: UpdateTaskTitleOptions): Promise<void> {
     const { taskId, jobData, stateManager, correlatedLogger, linkedIssueNumber } = options;
 
+    const safeJobData = jobDataForStorage(jobData, 'history');
     // Add linkedIssueNumber to jobData for DB storage
     const jobDataWithIssue = linkedIssueNumber
-        ? { ...jobData, issueNumber: linkedIssueNumber }
-        : jobData;
+        ? { ...safeJobData, issueNumber: linkedIssueNumber }
+        : safeJobData;
 
     try {
         await db('tasks').where({ task_id: taskId }).update({ initial_job_data: JSON.stringify(jobDataWithIssue) });

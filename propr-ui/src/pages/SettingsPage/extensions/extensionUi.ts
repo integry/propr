@@ -34,7 +34,7 @@ export interface ExtensionChoices {
   /** Agent and repository choices could not be loaded. */
   unavailable: boolean;
 }
-const usableAgent = (agent: InstanceCatalogResponse['agents'][number]) => agent.enabled && agent.kind !== 'synthetic'
+const usableAgent = (agent: InstanceCatalogResponse['agents'][number]) => agent.enabled && (!agent.kind || agent.kind === 'direct')
   && (agent.type === 'claude' || agent.type === 'codex') && /^[A-Za-z0-9_-]{1,100}$/.test(agent.alias);
 export function extensionChoices(catalog: InstanceCatalogResponse, unavailable = false): ExtensionChoices {
   const agents = catalog.agents.filter(usableAgent);

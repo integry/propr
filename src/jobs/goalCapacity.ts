@@ -33,7 +33,7 @@ export async function checkGoalAgentCapacity(job: Job<GoalJobData>): Promise<voi
     const agent = registry.getAgentById(goal.agent_id) || registry.getAgentByAlias(goal.agent_alias);
     if (!agent) return; // Preparation reports a missing agent after the claim, as before.
     try {
-        await checkJobAgentCapacity(job, [{ agentAlias: agent.config.alias }], { registry });
+        await checkJobAgentCapacity(job, [{ agentAlias: agent.config.alias }], { registry, taskId: job.data.taskId });
         await admitAgentCapacity(job);
     } catch (error) {
         if (!isAgentCapacityRefusal(error)) return;

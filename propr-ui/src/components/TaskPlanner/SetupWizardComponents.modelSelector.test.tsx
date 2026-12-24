@@ -120,3 +120,15 @@ describe('ModelSelector', () => {
     expect(trigger).not.toHaveTextContent(/^Default$/);
   });
 });
+
+it('retains the missing automatic account default and explicit group selection in the planner menu', async () => {
+  const change = vi.fn();
+  vi.mocked(getInstanceCatalog).mockResolvedValue({ agents, repositories: [], defaultAgentAlias: 'accounts-codex' });
+  expect(resolveInstanceDefaultModel({ agents, defaultAgentAlias: 'accounts-codex' })).toBe('accounts-codex');
+  const { rerender } = render(<ModelSelector agents={agents} generationModel={null} onModelChange={change} />);
+  const trigger = screen.getByTestId('planner-model-selector');
+  await waitFor(() => expect(trigger).toHaveTextContent('Codex accounts (automatic) (unavailable)'));
+  rerender(<ModelSelector agents={agents} generationModel="accounts-claude:claude-opus-5-5" onModelChange={change} />);
+  expect(trigger).toHaveTextContent('Claude accounts (automatic) - Claude Opus 5.5 (unavailable)');
+  expect(change).not.toHaveBeenCalled();
+});

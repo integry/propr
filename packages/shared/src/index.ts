@@ -782,3 +782,5 @@ export * from './pluginDestinationLimits.js';
 export * from './pluginWebhookDestinations.js';
 export * from './pluginChatWebhookDestinations.js';
 export * from './slackPluginSetup.js';
+
+export * from './providerAccountGroups.js';

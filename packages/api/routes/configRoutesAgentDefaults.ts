@@ -1,5 +1,5 @@
 import type * as configManager from '@propr/core';
-import { db } from '@propr/core';
+import { db, isGroupDefaultSelector, loadProviderAccountGroups, projectProviderAccountGroups } from '@propr/core';
 import { validateExecutableSyntheticDefault } from '@propr/shared';
 import { ConfigRouteError, loadPersistedSettingsRecord } from './configHelpers.js';
 
@@ -22,6 +22,15 @@ export async function validateDefaultAgentSetting(
     : typeof currentSettings.default_agent_alias === 'string'
       ? currentSettings.default_agent_alias.trim()
       : '';
-  const defaultError = validateExecutableSyntheticDefault(effectiveDefault, syntheticAgents, directAgents);
+  const groupDefault = isGroupDefaultSelector(effectiveDefault, directAgents, syntheticAgents);
+  const groups = groupDefault ? projectProviderAccountGroups(await loadProviderAccountGroups(), directAgents, syntheticAgents) : [];
+  if (groupDefault && !groups.some(group => group.alias === effectiveDefault)) throw new ConfigRouteError(409, { error: 'Selected provider account group is not available.' });
+  const defaultError = validateExecutableSyntheticDefault(effectiveDefault, [...syntheticAgents, ...groups], directAgents);
   if (defaultError) throw new ConfigRouteError(409, { error: defaultError });
+}
+
+export async function providerGroupsForDefault(current: string | undefined, previous: configManager.AgentConfig[], next: configManager.AgentConfig[], pools: import('@propr/shared').SyntheticAgentConfig[]) {
+  if (!current || !isGroupDefaultSelector(current, previous, pools)) return [];
+  const groups = projectProviderAccountGroups(await loadProviderAccountGroups(), next, pools);
+  return groups.some(group => group.alias === current) ? groups : undefined;
 }

@@ -2,14 +2,14 @@
  * Additional context generation from external repositories.
  */
 
+import { reservedAccountAlias } from '@propr/shared';
 import logger from '../../utils/logger.js';
 import type { ContextRepository } from '../planning/planningTypes.js';
 import { ensureRepoCloned } from '../../git/repoManager.js';
 import { getGitHubInstallationToken } from '../../auth/githubAuth.js';
 import { generateContext } from './generateContext.js';
-import { findRelevantFiles, type RelevantFile } from '../relevanceService.js';
+import { findRelevantFiles, type RelevanceOptions, type RelevantFile } from '../relevanceService.js';
 import { getAgentRegistry } from '../../agents/AgentRegistry.js';
-import type { Agent } from '../../agents/types.js';
 
 /**
  * Options for generating additional context from external repositories
@@ -244,15 +244,15 @@ async function rankRepoFiles(params: {
   }
 
   try {
-    const agent = fastRelevance ? undefined : await resolveRelevanceAgent(contextModel, correlationId);
+    const target = fastRelevance ? {} : await resolveRelevanceTarget(contextModel, correlationId);
     const relevanceResult = await findRelevantFiles(repoPath, prompt, {
       correlationId,
       repoName: repo.repository,
       branch: repo.branch,
-      agent,
       modelId: contextModel,
-      useLLMKeywords: !fastRelevance,
-      useSummaryScoring: !fastRelevance,
+      ...target,
+      useLLMKeywords: !!target.agent,
+      useSummaryScoring: !!target.agent,
       keywordTimeoutMs: fastRelevance ? 3000 : undefined,
       maxResults: 1000,
       minScore: 1
@@ -279,19 +279,28 @@ async function rankRepoFiles(params: {
   }
 }
 
-async function resolveRelevanceAgent(contextModel: string | undefined, correlationId: string | undefined): Promise<Agent | undefined> {
+async function resolveRelevanceTarget(
+  contextModel: string | undefined, correlationId: string | undefined
+): Promise<Pick<RelevanceOptions, 'agent' | 'routingSession' | 'modelId'>> {
   try {
     const registry = getAgentRegistry();
     await registry.ensureInitialized();
-    if (contextModel?.includes(':')) {
-      const agentAlias = contextModel.split(':')[0];
-      return registry.getAgentByAlias(agentAlias) ?? registry.getDefaultAgent();
+    const [alias] = (contextModel ?? '').split(':', 1);
+    if (reservedAccountAlias(alias)) {
+      const agent = registry.getAgentByAlias(alias);
+      const modelId = contextModel === alias ? agent?.config.defaultModel : contextModel?.slice(alias.length + 1);
+      if (!agent?.config.enabled || !modelId || !agent.config.supportedModels.includes(modelId)) {
+        throw new Error(`Account group selection is unavailable: ${contextModel}`);
+      }
+      // Keyword and summary calls share the logical model, not necessarily
+      // the group's default. Otherwise keyword extraction reads global settings.
+      return { agent, modelId, routingSession: registry.beginRoutingSession({ requestedAgentAlias: alias, requestedModel: modelId }) };
     }
-    return registry.getDefaultAgent();
+    return { agent: (contextModel?.includes(':') ? registry.getAgentByAlias(alias) : undefined) ?? registry.getDefaultAgent() };
   } catch (error) {
     const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
     correlatedLogger.warn({ error: (error as Error).message }, 'Failed to resolve relevance agent for additional context repository');
-    return undefined;
+    return {}; // No model calls: keep local git/path ranking for this repository.
   }
 }
 

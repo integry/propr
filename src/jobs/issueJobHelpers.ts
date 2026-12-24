@@ -1,3 +1,4 @@
+import { jobDataForStorage } from './agentCapacitySnapshot.js';
 import { initialPullRequestStatusBlock, initialPullRequestTitle, pullRequestStatusBlockReserve, withPullRequestStatusBlock, writePullRequestBody } from '../github/pullRequestBodyWriter.js';
 import type { Logger } from 'pino';
 import {
@@ -126,7 +127,7 @@ export async function updateTaskTitleInStorage(
     try {
         await db('tasks')
             .where({ task_id: taskId })
-            .update({ initial_job_data: JSON.stringify(issueRef) });
+            .update({ initial_job_data: JSON.stringify(jobDataForStorage(issueRef, 'history')) });
         correlatedLogger.info({ taskId, title: issueRef.title }, 'Updated task with title/subtitle in DB');
     } catch (dbError) {
         correlatedLogger.warn({ taskId, error: (dbError as Error).message }, 'Failed to update task with title/subtitle in DB');

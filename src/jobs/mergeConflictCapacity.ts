@@ -25,7 +25,7 @@ export async function checkMergeConflictAgentCapacity(job: Job<MergeConflictJobD
         }
     }
     try {
-        const context = await checkJobAgentCapacity(job, [request]);
+        const context = await checkJobAgentCapacity(job, [request], { taskId: options.taskId });
         await admitAgentCapacity(job);
         return context;
     } catch (error) {

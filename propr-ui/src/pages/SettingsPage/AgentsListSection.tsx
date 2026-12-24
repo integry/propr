@@ -2,6 +2,8 @@ import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapa
 import React from 'react';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import Alert from './Alert';
+import ProviderAccountRows from './ProviderAccountRows';
+import type { ProviderAccountGroups } from './useProviderAccountGroups';
 import { agentRuntimeIds } from './agentCredentialSetupUtils';
 import AgentCard from './AgentCard';
 import { useAgentHealth } from './useAgentHealth';
@@ -36,6 +38,7 @@ interface AgentsListSectionProps {
   onAddClick?: () => void;
   onSelectModel?: (agentId: string, modelId: string) => void;
   readOnly?: boolean;
+  accountGroups?: ProviderAccountGroups;
   agentHealth?: ReturnType<typeof useAgentHealth>;
   cliVersionStateFor?: (agentId: string) => AgentCliVersionState | undefined;
   cliVersionBecameReady?: ReadonlySet<string>;
@@ -78,6 +81,7 @@ export const AgentsList: React.FC<AgentListProps> = ({
   onSelectModel,
   readOnly = false,
   agentHealth,
+  accountGroups,
   cliVersionStateFor,
   cliVersionBecameReady,
   editor,
@@ -107,7 +111,7 @@ export const AgentsList: React.FC<AgentListProps> = ({
         <p className="text-gray-600">Loading agents...</p>
       ) : (
         <div>
-          {agents.map(agent => (
+          <ProviderAccountRows agents={agents} groups={accountGroups} saving={saving} health={health} card={agent => (
             <AgentCard
               key={agent.id}
               agent={agent}
@@ -125,7 +129,7 @@ export const AgentsList: React.FC<AgentListProps> = ({
               cliVersionState={cliVersionStateFor?.(agent.id)}
               cliVersionBecameReady={cliVersionBecameReady?.has(agent.id)}
             />
-          ))}
+          )} />
           {agents.length === 0 && (
             <div className="text-center py-12 px-4">
               <div className="flex justify-center mb-4">

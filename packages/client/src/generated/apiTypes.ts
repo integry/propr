@@ -2742,6 +2742,60 @@ export interface ProprUpdateStatus {
   } | null;
 }
 
+/** Opt in or out for this provider only. */
+export interface ProviderAccountGroupToggle {
+  enabled: boolean;
+}
+
+/** Enabled native groups and structural model coverage, not live quota. */
+export interface ProviderAccountGroups {
+  providers: Array<"codex" | "claude" | "antigravity" | "grok" | "opencode" | "vibe" | "pi">;
+  coverage: {
+    codex?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    claude?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    antigravity?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    grok?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    opencode?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    vibe?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    pi?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+  };
+}
+
 /** The full settings of a provider-backed runner, replacing its current ones; validated as on creation. */
 export interface ProviderRunnerSettingsRequest {
   /** Must be the runner's plugin when given: the plugin and provider cannot be changed. */

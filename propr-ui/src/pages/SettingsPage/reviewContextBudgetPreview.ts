@@ -66,7 +66,7 @@ export function resolveConfiguredReviewerPreview(
   if (!alias) {
     return { status: 'unknown', reason: 'The review model is chosen automatically when a review runs.' };
   }
-  if (catalogAgents.some(agent => agent.alias === alias && agent.kind === 'synthetic')) {
+  if (catalogAgents.some(agent => agent.alias === alias && agent.kind && agent.kind !== 'direct')) {
     return { status: 'unknown', reason: 'This routed model picks a physical reviewer when a review runs; each reviewer uses its own budget.' };
   }
   const agent = agents.find(candidate => candidate.alias === alias);

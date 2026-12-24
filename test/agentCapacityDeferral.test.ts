@@ -496,3 +496,51 @@ test('three claimed issues pass the pre-check together: the third records one ph
         await core.closeStateManager();
     }
 });
+
+test('native provider task retry waits for the bound account before repository admission without selecting its free sibling', integration(), async () => {
+    const knex = (await import('knex')).default;
+    const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    const { up: bindings } = await import('../packages/core/src/db/migrations/20261224010000_provider_account_task_bindings.js');
+    const { up: cursors } = await import('../packages/core/src/db/migrations/20260830000000_create_synthetic_routing_cursors.js');
+    const { projectProviderAccountGroups } = await import('../packages/core/src/config/providerAccountGroups.js');
+    const { SyntheticRoutingService } = await import('../packages/core/src/services/syntheticRoutingService.js');
+    await db.schema.createTable('tasks', t => t.string('task_id').primary()); await bindings(db); await cursors(db);
+    const taskId = 'native-retry-' + run; await db('tasks').insert({ task_id: taskId });
+    const model = 'gpt-6.2-sol'; const agents = ['local-llama', 'remote-llama'].map(alias => ({ config: { id: 'id-' + alias, alias, type: 'codex', enabled: true, configPath: 'fixture/' + alias, dockerImage: 'fixture', supportedModels: [model], defaultModel: model } }));
+    const groups = projectProviderAccountGroups(['codex'], agents.map(a => a.config) as never, []);
+    const usage = new Map(agents.map(a => [a.config.alias, 40]));
+    const router = () => new SyntheticRoutingService({
+database: db, loadSyntheticConfigs: async () => groups, getDirectAgent: alias => agents.find(a => a.config.alias === alias) as never, accountReady: async () => true,
+        aliasCapacity: agentAliasHasCapacity, accountCredentialContext: async config => ({ scope: 'verified-' + config.alias, accountKey: config.alias, mayUseTankQuota: true, tankIdentity: 'tank-' + config.alias }),
+        usageSnapshotProvider: { getSnapshot: async alias => ({ accountScope: 'verified-' + alias, tankIdentity: 'tank-' + alias, directAgentAlias: alias, sessionPercent: usage.get(alias), weeklyPercent: 10, capturedAt: new Date() }) }
+});
+    const original = await router().begin({ requestedAgentAlias: 'accounts-codex', requestedModel: model, taskId }).select();
+    const alias = original.physicalAgentAlias;
+    const held = await holder(alias);
+    const name = 'native-bound-capacity-' + run; queues.push(name);
+    const queue = new Queue(name, { connection: redis! }), workerConnection = redis!.duplicate();
+    const { tasks, stateManager } = timeline();
+    const admitted: string[] = [];
+    const worker = new Worker(name, job => deferCapacityJob(job, async () => {
+        const routing = router(); const registry = { beginRoutingSession: routing.begin.bind(routing) };
+        try {
+            const capacity = await checkJobAgentCapacity(job, [{ agentAlias: 'accounts-codex', model }], { taskId, registry, usage: { loadConfigs: async () => groups, getRegistry: async () => registry } });
+            await admitAgentCapacity(job); admitted.push(capacity!.reservations[0].directAlias);
+        } catch (error) {
+            assert.ok(isAgentCapacityRefusal(error)); await persistAgentCapacityDeferral({ job, error, taskId, stateManager: stateManager as never, correlatedLogger: log }); throw error;
+        }
+    }), { connection: workerConnection });
+    try {
+        const job = await queue.add('job', {}, { jobId: taskId, attempts: 1 });
+        await until(async () => await job.getState() === 'delayed');
+        const delayed = (await queue.getJob(taskId))!;
+        assert.equal(delayed.attemptsMade, 0); assert.deepEqual(delayed.data.agentCapacityAliases, [alias]); assert.deepEqual(admitted, []);
+        assert.match(tasks.get(taskId)!.history.at(-1)!.reason!, new RegExp(alias)); assert.equal((await db('synthetic_routing_cursors').first()).cursor, 1);
+        await held.finish();
+        if (await delayed.getState() === 'delayed') await delayed.promote().catch(() => undefined);
+        await until(async () => await job.getState() === 'completed');
+        assert.deepEqual(admitted, [alias]); assert.equal((await db('synthetic_routing_cursors').first()).cursor, 1);
+    } finally {
+        await held.finish().catch(() => { }); await worker.close(); workerConnection.disconnect(); await queue.close(); await db.destroy();
+    }
+});

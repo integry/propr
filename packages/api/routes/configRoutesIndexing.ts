@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
 import { publishIndexingStatus } from '@propr/core';
-import { agentSupportsSavedModel } from '@propr/shared';
+import { agentSupportsSavedModel, reservedAccountAlias } from '@propr/shared';
 import { cancelDelayedReindex, queueIndexingJob, queueResummarizationForAllRepos, scheduleDelayedReindex, stopIndexingJob } from './indexingQueueHelpers.js';
 import { validateIndexingInput, validateStopIndexingInput } from './indexingRouteHelpers.js';
 import type { AgentConfig } from '@propr/core';
@@ -193,7 +193,16 @@ export function createIndexingRoutes(deps: IndexingRoutesDeps) {
     const enabledAgents = new Map((await configManager.loadAgents({ fresh: true }))
       .filter(agent => agent.enabled)
       .map(agent => [agent.alias, agent]));
+    const groups = settings.some(s => reservedAccountAlias(s.alias) && !enabledAgents.has(s.alias))
+      ? (await configManager.loadRoutableAgents()).filter(configManager.isProviderAccountRoute) : [];
     for (const setting of settings) {
+      const group = groups.find(item => item.alias === setting.alias);
+      if (group) {
+        if (setting.model && !group.models.some(model => model.enabled && model.id === setting.model)) {
+          return `summarization model '${setting.model}' is not supported by agent '${setting.alias}'`;
+        }
+        continue;
+      }
       const agent = enabledAgents.get(setting.alias);
       if (!agent) return `summarization agent alias '${setting.alias}' must resolve to an enabled agent`;
       const modelError = validateSummarizationModelSetting(setting, agent);
