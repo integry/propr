@@ -9,6 +9,13 @@ export async function queuedModelLabel(selection: { agent_alias: string; model_n
   // A queued retired Antigravity, OpenCode or Pi model dispatches with the model it now runs on.
   const modelName = currentPiModel(currentOpenCodeModel(currentAntigravityModel(selection.model_name)));
   const modelInfo = catalogModel(modelName);
+  // The account group is an explicit routing choice. Missing/disabled group or model
+  // is not permission to bill a different direct account, including during queue repair.
+  if (/^accounts-(?:codex|claude)$/.test(selection.agent_alias)) {
+    const group = registry.getAgentByAlias(selection.agent_alias);
+    return group?.config.enabled && group.config.supportedModels.includes(selection.model_name)
+      ? buildDynamicLlmLabel(selection.agent_alias, selection.model_name) : null;
+  }
   const agent = registry.getAgentByAlias(selection.agent_alias) ?? registry.getAllAgents().find(candidate =>
     candidate.config.supportedModels.some(model => model.toLowerCase() === modelName.toLowerCase()
       || (candidate.config.type === 'opencode' && model.toLowerCase() === toProprOpenCodeModelId(modelName).toLowerCase()))

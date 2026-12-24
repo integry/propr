@@ -1,3 +1,4 @@
+import { reservedAccountAlias } from './providerAccountGroups.js';
 // GitHub's hard limit on label name length
 export const MAX_GITHUB_LABEL_LENGTH = 50;
 const MAX_LABEL_HASH_INPUT_LENGTH = 4096;
@@ -52,7 +53,7 @@ export function buildAgentModelLlmLabel(
     model: { id: string; githubLabel: string }
 ): string {
     const effectiveAlias = agentAlias || agentType;
-    if (agentType === 'dot' && effectiveAlias.toLowerCase() !== 'dot') {
+    if (reservedAccountAlias(effectiveAlias) || (agentType === 'dot' && effectiveAlias.toLowerCase() !== 'dot')) {
         return buildDynamicLlmLabel(effectiveAlias, model.id);
     }
 

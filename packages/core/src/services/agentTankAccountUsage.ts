@@ -153,5 +153,5 @@ export function accountUsageWindows(status: AgentStatusResponse, capturedAt: Dat
       percent: window.used_percent, resetsAt: window.resets_at ? new Date(window.resets_at) : undefined,
     } : undefined;
   }
-  return { session: pick(['session', 'five_hour']), weekly: pick(['weekly']) };
+  return { session: pick(['session', 'five_hour']), weekly: pick(['weekly']), exhaustedModels: windows.filter(w => w.model && w.used_percent !== null && w.used_percent >= 100).map(w => w.model!) };
 }

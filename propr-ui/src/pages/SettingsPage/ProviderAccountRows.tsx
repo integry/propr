@@ -81,7 +81,7 @@ function Group({ provider, agents, health, card }: {
       <span className="text-xs text-slate-600">{agents.length} configured · {ready} ready</span>
     </button>
     <div id={id} hidden={!expanded} className="min-w-0 px-2 pb-2">
-      <p className="my-2 text-xs leading-relaxed text-slate-600">Choose <strong>{providers[provider]} accounts (automatic)</strong> in task settings, or use the alias <code>{providerAccountAlias(provider)}</code>. The accounts take turns. Each needs a ready runner, the exact model and fresh session and weekly usage from Agent Tank. Accounts above 10% remaining are preferred.</p>
+      <p className="my-2 text-xs leading-relaxed text-slate-600">Choose <strong>{providers[provider]} accounts (automatic)</strong> in task settings, or use the alias <code>{providerAccountAlias(provider)}</code>. The accounts take turns. Each needs a ready runner, the exact model and fresh session and weekly usage from bundled Agent Tank. Accounts above 10% remaining are preferred.</p>
       {expanded && <ModelCoverage provider={provider} agents={agents} />}
       {expanded && agents.map(a => <Member key={a.id} agent={a}>{card(a)}</Member>)}
     </div>

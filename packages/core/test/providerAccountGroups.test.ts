@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, symlink, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { after, afterEach, test } from 'node:test';
+import knex, { type Knex } from 'knex';
+import { db as globalDb } from '../src/db/connection.js';
+import { up as migrateCursors } from '../src/db/migrations/20260830000000_create_synthetic_routing_cursors.js';
+import { up as migrateConfig } from '../src/db/migrations/20251217000000_add_system_configs.js';
+import { loadProviderAccountGroups, loadRoutableAgents, projectProviderAccountGroups, saveProviderAccountGroups } from '../src/config/providerAccountGroups.js';
+import { loadSyntheticAgents } from '../src/config/configManagerSyntheticAgents.js';
+import { saveConfig } from '../src/config/configStore.js';
+import { SyntheticRoutingService } from '../src/services/syntheticRoutingService.js';
+import type { Agent, AgentConfig, AgentTaskOptions } from '../src/agents/types.js';
+
+const databases: Knex[] = [];
+afterEach(async () => { await Promise.all(databases.splice(0).map(db => db.destroy())); });
+after(() => globalDb.destroy());
+async function fixture() {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  databases.push(db);
+  await db.schema.createTable('tasks', t => t.string('task_id').primary());
+  await (await import('../src/db/migrations/20261224010000_provider_account_task_bindings.js')).up(db);
+  await migrateCursors(db);
+  await migrateConfig(db);
+  const model = 'gpt-6.2-sol';
+  const base = (alias: string, type: AgentConfig['type'] = 'codex'): AgentConfig => ({
+    id: 'id-' + alias, alias, type, enabled: true, configPath: 'fixture/' + alias,
+    dockerImage: 'fixture', supportedModels: [model], defaultModel: model,
+  });
+  const a = base('codex'), b = base('codex-tg'), foreign = base('codex-imposter', 'claude');
+  b.supportedModels.push('gpt-private');
+  const accounts = [b, foreign, a];
+  const save = () => saveConfig('agents', accounts, db);
+  await save();
+  const used = new Map<string, number | undefined>(accounts.map(account => [account.alias, 40]));
+  const scopes = new Map(accounts.map(row => [row.alias, 'verified-' + row.id]));
+  const calls: string[] = [];
+  let fail = false, deny = '', busy = '', wrong = '';
+  const physical = new Map(accounts.map(config => [config.alias, {
+    config,
+    healthCheck: async () => true,
+    analyze: async () => { calls.push(config.alias); return { success: !fail, response: '', modelUsed: model, executionTimeMs: 1 }; },
+    executeTask: async () => { calls.push(config.alias); return { success: !fail, logs: 'provider error', modifiedFiles: [], modelUsed: model, executionTimeMs: 1 }; },
+  } satisfies Agent]));
+  let readyHook: (() => Promise<void>) | undefined;
+  const router = () => new SyntheticRoutingService({
+    database: db, loadSyntheticConfigs: () => loadRoutableAgents(db), getDirectAgent: alias => physical.get(alias),
+    accountReady: async agent => { await readyHook?.(); return agent.config.alias !== deny; }, aliasCapacity: async alias => alias !== busy,
+    usageSnapshotProvider: { getSnapshot: async alias => used.get(alias) === undefined ? null : {
+      accountScope: scopes.get(alias), directAgentAlias: alias === wrong ? 'foreign' : alias, sessionPercent: used.get(alias), weeklyPercent: 10, capturedAt: new Date(),
+    } },
+  });
+  const group = (pinnedMemberId?: string, requestedModel = model, taskId?: string) => router().begin({
+    requestedAgentAlias: 'accounts-codex', requestedModel, requiredTokens: 0, pinnedMemberId, deferOnCapacity: true, taskId,
+  });
+  const start = () => saveProviderAccountGroups(['codex'], db);
+  return { onReady: (hook: () => Promise<void>) => { readyHook = hook; }, db, accounts, a, b, foreign, used, scopes, group, start, save, model, calls, router,
+    fail: () => { fail = true; }, deny: (alias: string) => { deny = alias; }, busy: (alias: string) => { busy = alias; }, wrong: (alias: string) => { wrong = alias; } };
+}
+
+test('off by default; native opt-in projects exact-model membership without writing a synthetic agent', async () => {
+  const f = await fixture();
+  assert.deepEqual(await loadProviderAccountGroups(f.db), []);
+  assert.deepEqual(await loadRoutableAgents(f.db), []);
+  await f.start();
+  const [route] = await loadRoutableAgents(f.db);
+  assert.equal(route.alias, 'accounts-codex');
+  assert.deepEqual(route.models.find(m => m.id === 'gpt-private')?.members.map(m => m.directAgentAlias), ['codex-tg']);
+  assert.deepEqual(await loadSyntheticAgents(f.db), []);
+  assert.equal((await f.group(undefined, 'gpt-private').select()).physicalAgentAlias, 'codex-tg');
+  const collision = { ...f.foreign, alias: 'accounts-codex' };
+  assert.deepEqual(projectProviderAccountGroups(['codex'], [...f.accounts, collision], []), []);
+});
+
+test('workers share a durable fair cursor; a pinned re-entry reuses its member without a second advance', async () => {
+  const f = await fixture(); await f.start();
+  const selections = await Promise.all(Array.from({ length: 10 }, () => f.group().select()));
+  assert.equal(selections.filter(s => s.physicalAgentAlias === 'codex').length, 5);
+  assert.equal(selections.filter(s => s.physicalAgentAlias === 'codex-tg').length, 5);
+  const first = selections[0];
+  assert.equal((await f.group(first.memberId).select()).memberId, first.memberId);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 10);
+  f.busy(first.physicalAgentAlias);
+  assert.notEqual((await f.group(first.memberId).select()).memberId, first.memberId);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 10);
+});
+
+test('account-wide headroom, fresh alias, health, exact model and capacity are independent gates', async () => {
+  const f = await fixture(); await f.start();
+  f.used.set('codex', 95);
+  for (let i = 0; i < 3; i++) assert.equal((await f.group().select()).physicalAgentAlias, 'codex-tg');
+  f.used.set('codex-tg', 99);
+  const low = await Promise.all([f.group().select(), f.group().select()]);
+  assert.equal(new Set(low.map(s => s.physicalAgentAlias)).size, 2);
+  f.used.set('codex', 100); f.used.set('codex-tg', undefined);
+  await assert.rejects(f.group().select(), /usage cap reached/);
+  f.used.set('codex-tg', 12); f.wrong('codex-tg');
+  await assert.rejects(f.group().select(), /another account/);
+  f.wrong(''); f.deny('codex-tg');
+  await assert.rejects(f.group().select(), /not ready/);
+  f.deny(''); f.busy('codex-tg');
+  await assert.rejects(f.group().select(), { name: 'AgentCapacityError' });
+});
+
+test('direct pins and physical failures never replay under a different credential; disabling before start refuses', async () => {
+  const f = await fixture(); await f.start(); f.fail();
+  const direct = f.router().begin({ requestedAgentAlias: 'codex-tg', requestedModel: f.model });
+  assert.equal((await direct.select()).physicalAgentAlias, 'codex-tg');
+  const run = f.group(); const selection = await run.select();
+  assert.equal((await run.executeTask({ worktreePath: '/fixture', prompt: 'fixture' } as AgentTaskOptions)).success, false);
+  assert.deepEqual(f.calls, [selection.physicalAgentAlias]);
+  const pending = f.group(); await pending.select(); await saveProviderAccountGroups([], f.db);
+  await assert.rejects(pending.analyze('hello'), /no longer available/);
+  assert.equal(f.calls.length, 1);
+  await f.start();
+  const nearingReset = f.group(); const prior = await nearingReset.select();
+  f.used.set(prior.physicalAgentAlias, 100);
+  await assert.rejects(nearingReset.analyze('hello'), /no longer has confirmed quota/);
+  assert.equal(f.calls.length, 1);
+  await saveProviderAccountGroups([], f.db);
+  await assert.rejects(f.group().select(), /Agent not found/);
+});
+
+test('one task remains bound across process retries and concurrent claims; no cursor step on repeat', async () => {
+  const f = await fixture(); await f.start(); await f.db('tasks').insert({ task_id: 'T-1' });
+  const request = () => f.group(undefined, f.model, 'T-1');
+  const claims = await Promise.all(Array.from({ length: 10 }, () => request().select()));
+  assert.equal(new Set(claims.map(s => s.memberId)).size, 1);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+  const alias = claims[0].physicalAgentAlias;
+  f.busy(alias);
+  await assert.rejects(request().select(), { name: 'AgentCapacityError' });
+  f.busy(''); f.used.set(alias, 100);
+  await assert.rejects(request().select(), /bound provider account/);
+  assert.equal((await f.db('synthetic_routing_cursors').first()).cursor, 1);
+});
+
+test('duplicate credential homes do not receive extra turns, including symlinks; no credential reads are needed', async t => {
+  const f = await fixture();
+  const root = await mkdtemp(path.join(tmpdir(), 'propr-group-home-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const base = path.join(root, 'first'); await mkdir(base);
+  const alias = path.join(root, 'alias'); await symlink(base, alias);
+  const shared = { ...f.a, id: 'alias-of-a', alias: 'codex-x', configPath: alias };
+  f.a.configPath = base;
+  const [g] = projectProviderAccountGroups(['codex'], [...f.accounts, shared], []);
+  assert.deepEqual(g.models.find(m => m.id === f.model)?.members.map(m => m.directAgentAlias), ['codex', 'codex-tg']);
+  shared.configPath = path.join(root, 'other'); shared.envVars = { HOME: root };
+  assert.deepEqual(projectProviderAccountGroups(['codex'], [shared], []), []);
+});
+test('editing credential binding in place cannot charge the new account’s quota to an old registry object', async () => {
+  const f = await fixture(); await f.start(); f.used.set('codex-tg', 100);
+  await f.db('tasks').insert({ task_id: 'T-2' });
+  const session = f.group(undefined, f.model, 'T-2'); await session.select();
+  f.accounts[f.accounts.indexOf(f.a)] = { ...f.a, configPath: 'fixture/new-home' }; await f.save();
+  await assert.rejects(session.analyze('hello'), /no longer available/);
+  await assert.rejects(f.group(undefined, f.model, 'T-2').select(), /identity or exact model changed/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('ordered placement can use a ready second runner without launching work on the first', async () => {
+  const { anyListedRunnerReady } = await import('../src/services/providerAccountReadiness.js');
+  const listed = ['refused', 'offline', 'docker'].map(id => ({ runner: { id }, refusal: id === 'refused' ? 'disabled' : undefined })) as Parameters<typeof anyListedRunnerReady>[0];
+  const probes: string[] = [];
+  assert.equal(await anyListedRunnerReady(listed, async id => { probes.push(id); if (id === 'offline') throw new Error('offline'); return true; }), true);
+  assert.deepEqual(probes, ['offline', 'docker']);
+  assert.equal(await anyListedRunnerReady(listed, async () => false), false);
+});
+
+test('a different sign-in on an unchanged credential path cannot resume a running task; alias-only telemetry cannot authorize a group', async () => {
+  const f = await fixture(); await f.start(); f.used.set('codex-tg', 100);
+  await f.db('tasks').insert({ task_id: 'T-3' });
+  const start = () => f.group(undefined, f.model, 'T-3');
+  const first = start(); await first.select();
+  f.scopes.set('codex', 'different-account');
+  await assert.rejects(first.analyze('hello'), /confirmed quota/);
+  await assert.rejects(start().select(), /bound provider account/);
+  f.scopes.delete('codex');
+  await assert.rejects(f.group().select(), /identity unavailable/);
+  assert.deepEqual(f.calls, []);
+});
+test('a matching exhausted model window vetoes only the corresponding model, never substitutes for global windows', async () => {
+  const { inspectSubscriptionLimits } = await import('../src/services/syntheticSubscriptionReadiness.js');
+  const req = { directAgentAlias: 'claude-one', usageLimits: { sessionMaxPercent: 100, weeklyMaxPercent: 100 } };
+  const usage = { getSnapshot: async () => ({ directAgentAlias: 'claude-one', capturedAt: new Date(), accountScope: 'verified',
+    sessionPercent: 40, weeklyPercent: 30, exhaustedModels: ['Sonnet'] }) };
+  assert.deepEqual(await inspectSubscriptionLimits(req, usage, 'brief', 'claude-sonnet-5-6'), { refusal: 'model-specific usage cap reached' });
+  assert.equal((await inspectSubscriptionLimits(req, usage, 'brief', 'claude-opus-5-6') as {headroom: number}).headroom, .6);
+});
+
+test('queued epic label round-trips to the named group (including truncated custom models); a removed group/model refuses', async t => {
+  const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+  const { resolveLlmLabel } = await import('../src/config/modelLabelResolution.js');
+  const { queuedModelLabel } = await import('../src/services/taskPlanning/epicQueueModelLabel.js');
+  const f = await fixture();
+  const long = 'gpt-custom-model-' + 'abc'.repeat(30);
+  const config = { ...f.a, alias: 'accounts-codex', supportedModels: [f.model, long], defaultModel: f.model };
+  const entry = { config } as Agent, original = { config: f.a } as Agent;
+  let exists = true;
+  const registry = AgentRegistry.getInstance();
+  t.mock.method(registry, 'ensureInitialized', async () => undefined);
+  t.mock.method(registry, 'getAgentByAlias', (alias: string) => alias === config.alias && exists ? entry : alias === f.a.alias ? original : undefined);
+  t.mock.method(registry, 'getAllAgents', () => exists ? [original, entry] : [original]);
+  for (const model_name of [f.model, long]) {
+    const gitLabel = await queuedModelLabel({ agent_alias: config.alias, model_name });
+    assert.ok(gitLabel?.startsWith('llm-accounts-codex~'));
+    assert.deepEqual(await resolveLlmLabel(gitLabel!.slice(4)), { agentAlias: config.alias, model: model_name });
+  }
+  assert.deepEqual(await resolveLlmLabel('accounts-codex:' + f.model), { agentAlias: config.alias, model: f.model });
+  exists = false;
+  assert.equal(await queuedModelLabel({ agent_alias: config.alias, model_name: f.model }), null);
+  await assert.rejects(resolveLlmLabel('accounts-codex~' + f.model));
+  await assert.rejects(resolveLlmLabel('accounts-codex-' + f.model));
+  exists = true; config.supportedModels = [long];
+  assert.equal(await queuedModelLabel({ agent_alias: config.alias, model_name: f.model }), null);
+  await assert.rejects(resolveLlmLabel('accounts-codex:' + f.model));
+});
+
+test('removing a group during a final runner probe cannot launch its old handle', async () => {
+  const f = await fixture(); await f.start();
+  const pending = f.group(); await pending.select();
+  f.onReady(async () => { await saveProviderAccountGroups([], f.db); });
+  await assert.rejects(pending.analyze('hello'), /no longer available/);
+  assert.deepEqual(f.calls, []);
+});

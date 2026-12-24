@@ -10,7 +10,7 @@ import type { SyntheticUsageReading, SyntheticUsageSnapshot, SyntheticUsageSnaps
 const DEFAULT_USAGE_FRESHNESS_MS = 5 * 60_000;
 const NOT_FRESH = { snapshot: null } as const;
 
-type SettingsLoader = () => Promise<{ enabled: boolean }>;
+type SettingsLoader = () => Promise<{ enabled: boolean; mode?: string }>;
 interface UsageReaderOptions { loadSettings?: SettingsLoader; refresh?: boolean }
 
 export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSnapshotProvider {
@@ -34,8 +34,9 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
 
   async getReading(directAgentAlias: string, limits?: SyntheticUsageLimits, wait: SyntheticUsageWait = 'brief'): Promise<SyntheticUsageReading> {
     try {
-      if (!(await this.loadSettings()).enabled) return { state: 'disabled', ...NOT_FRESH };
-      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, wait);
+      const settings = await this.loadSettings();
+      if (!settings.enabled) return { state: 'disabled', ...NOT_FRESH };
+      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, wait, settings.mode === 'bundled');
     } catch {
       logger.warn({ directAgentAlias }, 'Account-specific subscription usage unavailable');
       return { state: 'error', ...NOT_FRESH };
@@ -47,7 +48,7 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return Number.isFinite(age) && age >= -5_000 && age <= this.freshnessMs;
   }
 
-  private async accountReading(alias: string, limits: SyntheticUsageLimits | undefined, wait: SyntheticUsageWait): Promise<SyntheticUsageReading> {
+  private async accountReading(alias: string, limits: SyntheticUsageLimits | undefined, wait: SyntheticUsageWait, verifiedLogin: boolean): Promise<SyntheticUsageReading> {
     const { readAccountUsageForAlias } = await import('./accountUsageSources.js');
     const project = (sample: UsageSample) => this.project(alias, { name: alias, usage: {}, windows: sample.windows }, new Date(sample.measuredAt));
     const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs,
@@ -66,7 +67,7 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
       return { state: usage.state === 'fresh' ? 'unknown' : usage.state, ...NOT_FRESH };
     }
     if (!this.isFresh(new Date(usage.sample.measuredAt))) return { state: retained ? 'error' : 'stale', ...NOT_FRESH };
-    return { state: usage.state, snapshot: project(usage.sample) };
+    return { state: usage.state, snapshot: { ...project(usage.sample), ...(verifiedLogin && !usage.identityUnverified ? { accountScope: usage.account.scope } : {}) } };
   }
 
   private async legacyReading(alias: string, fetch: (alias: string) => Promise<AgentStatusResponse>): Promise<SyntheticUsageReading> {
@@ -80,10 +81,10 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
   }
 
   private project(alias: string, status: AgentStatusResponse, capturedAt: Date): SyntheticUsageSnapshot {
-    const { session, weekly } = accountUsageWindows(status, capturedAt);
+    const { session, weekly, exhaustedModels } = accountUsageWindows(status, capturedAt);
     return {
       directAgentAlias: alias, capturedAt, sessionPercent: session?.percent, weeklyPercent: weekly?.percent,
-      sessionResetsAt: session?.resetsAt,
+      sessionResetsAt: session?.resetsAt, ...(exhaustedModels.length ? { exhaustedModels } : {}),
     };
   }
 }

@@ -320,12 +320,13 @@ type ReviewRoutingOutcome = { status: 'routed'; assignment: ReviewAssignment }
  * per-agent policy nothing is ever saturated here.
  */
 export async function routeReviewAssignments(
-    registry: AgentRegistry, assignments: ReviewAssignment[], pullRequestNumber: number, correlatedLogger: Logger,
+    registry: AgentRegistry, assignments: ReviewAssignment[], target: number | { pullRequestNumber: number; taskId: string }, correlatedLogger: Logger,
 ): Promise<ReviewRoutingOutcome[]> {
+    const { pullRequestNumber, taskId } = typeof target === 'number' ? { pullRequestNumber: target, taskId: undefined } : target;
     const saturated: Array<{ aliases: string[]; ceilings: Record<string, number> }> = [];
     const outcomes = await Promise.all(assignments.map(async (assignment): Promise<ReviewRoutingOutcome | null> => {
         try {
-            const routingSession = registry.beginRoutingSession({ requestedAgentAlias: assignment.agentAlias, requestedModel: assignment.model, deferOnCapacity: true });
+            const routingSession = registry.beginRoutingSession({ ...(taskId ? { taskId } : {}), requestedAgentAlias: assignment.agentAlias, requestedModel: assignment.model, deferOnCapacity: true });
             const selection = await routingSession.select();
             return {
                 status: 'routed' as const,

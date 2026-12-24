@@ -27,6 +27,27 @@ The member picker contains only configured direct agents and their supported phy
 
 Backend validation is authoritative. A rejected save keeps the editor and unsaved values open and associates a validation message with its nested model/member field when the response contains a field path.
 
+### Automatic accounts for one provider
+
+Under **Coding agents → Direct agents → Account switching**, enable automatic selection for the provider.
+Choose **accounts-codex** or **accounts-claude** and the exact model in the repository or task's model selector.
+Upgrade the server and all workers and apply the database migration before enabling a group.
+Enabling a group does not change any existing repository, agent default, or direct account pin.
+It creates no editable synthetic pool. Keep using Synthetic Pools for cross-agent/model fallback.
+
+Automatic routing considers only enabled accounts of that provider with the exact selected model, a ready runner,
+and fresh, account-specific session **and** weekly usage. It rotates across accounts with more than 10% remaining
+in both windows; if all are low it rotates across non-exhausted accounts. Missing, stale, wrong-account, or exhausted
+readings never authorize a new grouped run. Use bundled Agent Tank: an external alias-only reading cannot prove which login owns a task after a restart. A reported exhausted window for the selected model (for example Sonnet) also excludes that account. A manually selected account remains usable
+under its ordinary policy. Capacity is charged and credentials are handled under the chosen physical account,
+and a running call is not replayed with another account. Task history records the chosen account alongside the group.
+Disabling rotation hides the group for new work; change saved group selectors to a physical account first.
+Each configured credential directory counts once, including aliases or symlinks to the same directory.
+Use distinct login homes for different subscriptions; ProPR does not assume that separately copied login files represent different subscriptions.
+Profiles with custom environment overrides are excluded because they can override which credentials execute.
+Persistent tasks keep the selected account across worker restarts and retries; a changed credential directory, removed account, or exhausted bound account does not silently replace it.
+Native goals and explicit Playground account picks remain direct. Other providers do not yet have supported account-wide quota windows for this policy.
+
 ### Same-provider round robin
 
 Create two direct Codex agents, such as `codex-account-a` and `codex-account-b`, using separate credential directories. Add both with the same physical model to one enabled virtual model, give both priority 100, and choose **Round robin**. Successful calls rotate between the two accounts using a cursor shared by the workers.

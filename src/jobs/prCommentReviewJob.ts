@@ -229,7 +229,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     await registry.ensureInitialized();
     // A reviewer whose direct agent is at its ceiling defers the whole job here, before the starting comment.
     await checkQueuedSubscriptionUsage(job, assignments.map(assignment => ({ agentAlias: assignment.agentAlias, model: assignment.model })));
-    const routingOutcomes = await routeReviewAssignments(registry, assignments, pullRequestNumber, correlatedLogger);
+    const routingOutcomes = await routeReviewAssignments(registry, assignments, { pullRequestNumber, taskId }, correlatedLogger);
     await admitAgentCapacity(job);
     const routedAssignments = routingOutcomes.flatMap(outcome => outcome.status === 'routed' ? [outcome.assignment] : []);
 

@@ -1,3 +1,4 @@
+import { providerGroupsForDefault } from './configRoutesAgentDefaults.js';
 import { newlyIncompatibleModel } from './catalogImageVersions.js';
 import { assertConfigRevision } from './configRevision.js';
 import { reconcileDotSubagentDefaults } from './configDotSubagentDefaults.js';
@@ -207,6 +208,9 @@ async function resolveAgentUpdateDefaults(
 }> {
   const settings = await loadPersistedSettingsRecord(configStore);
   const currentDefault = (settings as Record<string, unknown>).default_agent_alias as string | undefined;
+  const groups = await providerGroupsForDefault(currentDefault, previousAgents, processedAgents, syntheticAgents);
+  if (!groups) return { status: 409, body: { error: 'Choose a different default agent before removing its last available account or model.' } };
+  syntheticAgents = [...syntheticAgents, ...groups];
   const defaultError = validateExecutableSyntheticDefault(
     currentDefault?.trim() || '',
     syntheticAgents,

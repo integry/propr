@@ -24,7 +24,7 @@ import {
   agentRunnerKind,
   getIndexingQueue as loadIndexingQueue,
   loadAgents as loadAgentConfigs,
-  loadSyntheticAgents as loadSyntheticAgentConfigs,
+  loadRoutableAgents as loadSyntheticAgentConfigs,
   readGitHubRateBudgets,
   type GitHubRateBudget,
   loadSummarizationRuntimeState

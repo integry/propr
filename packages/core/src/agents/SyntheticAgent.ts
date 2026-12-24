@@ -1,3 +1,4 @@
+import { isProviderAccountRoute } from '../config/providerAccountGroups.js';
 import type { SyntheticAgentConfig } from '@propr/shared';
 import type { Agent, AgentConfig, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from './types.js';
 import {
@@ -22,7 +23,7 @@ export class SyntheticAgent implements Agent {
       id: syntheticConfig.id,
       // Existing consumers use this only for capability checks. The actual type
       // and credentials always come from the selected physical member.
-      type: 'claude',
+      type: isProviderAccountRoute(syntheticConfig) ? syntheticConfig.providerAccountType : 'claude',
       alias: syntheticConfig.alias,
       enabled: syntheticConfig.enabled,
       dockerImage: '',
@@ -36,6 +37,7 @@ export class SyntheticAgent implements Agent {
     const session = this.routing.begin({
       requestedAgentAlias: this.config.alias,
       requestedModel: options.model || this.config.defaultModel,
+      taskId: options.taskId,
       promptTokens: estimateTokens(`${prompt}${options.context || ''}`),
     });
     return session.analyze(prompt, options);
@@ -47,6 +49,7 @@ export class SyntheticAgent implements Agent {
       requestedAgentAlias: this.config.alias,
       requestedModel,
       requiredTokens: estimateTaskRequiredTokens(options),
+      taskId: options.taskId,
       rejectDotFor,
       // The member the job's capacity pre-check chose (and charged), if any.
       pinnedMemberId: takeAgentCapacityPin(this.config.alias, options.model) ?? takeAgentCapacityPin(this.config.alias, requestedModel),

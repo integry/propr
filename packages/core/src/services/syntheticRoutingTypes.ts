@@ -5,6 +5,9 @@ import type { Agent, AgentExecutionResult, AnalysisResult } from '../agents/type
 export interface SyntheticUsageSnapshot {
   directAgentAlias: string;
   capturedAt: Date;
+  /** Internal verified account scope; never render, log, or include in routing metadata. */
+  accountScope?: string;
+  exhaustedModels?: string[];
   sessionPercent?: number;
   weeklyPercent?: number;
   /** When the session window resets, from the countdown Agent Tank reported at `capturedAt`. */
@@ -45,6 +48,9 @@ export interface SyntheticPhysicalSelection {
   requiredTokens: number;
   diagnostics: SyntheticMemberDiagnostic[];
   synthetic: boolean;
+  /** Group rotation chooses an account for a new run, never retries work under another credential. */
+  accountGroup?: boolean;
+  physicalAccountScope?: string;
 }
 
 export type RestrictedDotInvocation = 'automation' | 'playground';
@@ -57,6 +63,7 @@ export class UnsupportedDotInvocationError extends Error {
 }
 
 export interface BeginSyntheticRoutingOptions {
+  taskId?: string;
   requestedAgentAlias: string;
   requestedModel?: string;
   /** Prompt plus output/runtime reserve. This constraint is immutable for retries. */
@@ -87,6 +94,7 @@ export interface SyntheticRoutingServiceOptions {
   loadSyntheticConfigs?: () => Promise<SyntheticAgentConfig[]>;
   getDirectAgent: (alias: string) => Agent | undefined;
   usageSnapshotProvider?: SyntheticUsageSnapshotProvider;
+  accountReady?: (agent: Agent) => Promise<boolean>;
   now?: () => Date;
   /** Whether a direct agent alias has room under its per-agent ceiling (advisory). */
   aliasCapacity?: (directAgentAlias: string) => Promise<boolean>;

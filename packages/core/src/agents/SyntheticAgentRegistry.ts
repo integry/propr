@@ -1,5 +1,5 @@
 import logger from '../utils/logger.js';
-import { loadSyntheticAgents } from '../config/configManager.js';
+import { loadRoutableAgents } from '../config/providerAccountGroups.js';
 import {
   SyntheticRoutingService,
   type BeginSyntheticRoutingOptions,
@@ -24,7 +24,7 @@ export class SyntheticAgentRegistry {
   }
 
   async register(): Promise<void> {
-    const configs = await loadSyntheticAgents();
+    const configs = await loadRoutableAgents();
     this.routingService = this.createRoutingService();
     for (const config of configs) {
       if (!config.enabled) continue;

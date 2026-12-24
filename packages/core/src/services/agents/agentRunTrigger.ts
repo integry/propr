@@ -4,7 +4,7 @@ import type { Knex } from 'knex';
 import { DOT_AUTOMATION_REFUSAL, syntheticModelMayRouteToDot, agentRuntimeSupportsExtensions, agentSupportsSavedModel, agentTypeSupportsProprMcp, extensionRuntimesLabel, hasAutomationExtensions, parseAutomationExtensions, type AutomationRunTrigger, type AutomationTriggerEvent, type SyntheticAgentConfig } from '@propr/shared';
 import { loadMonitoredReposRaw, loadSettings, type RepoToMonitor } from '../../config/configManager.js';
 import { loadAgents, type AgentConfig } from '../../config/configManagerAgents.js';
-import { loadSyntheticAgents } from '../../config/configManagerSyntheticAgents.js';
+import { loadRoutableAgents } from '../../config/providerAccountGroups.js';
 import { getIssueQueue } from '../../queue/taskQueue.js';
 import type { AgentRunJobData, AgentRunPhase } from '../../queue/taskQueue.types.js';
 import logger from '../../utils/logger.js';
@@ -312,7 +312,7 @@ export async function validateAgentDefinitionRuntime(
   const {
     loadRepos = loadMonitoredReposRaw,
     loadAgents: loadDirectAgents = loadAgents,
-    loadSyntheticAgents: loadSynthetic = () => loadSyntheticAgents(),
+    loadSyntheticAgents: loadSynthetic = () => loadRoutableAgents(),
     loadDefaultAgentAlias = loadConfiguredDefaultAgentAlias,
   } = deps;
 

@@ -11,6 +11,7 @@ import { createModelCatalogRoutes } from './configModelCatalog.js';
 import { createDotWakeEmailRoutes } from './configDotWakeEmail.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
 import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesAgents.js';
+import { createProviderAccountGroupRoutes } from './configProviderAccountGroups.js';
 import { createSyntheticAgentConfigRoutes } from './configRoutesSyntheticAgents.js';
 import { agentNetworkSettingsResponse, agentWatchdogSettingsResponse, followupRequiresAssignmentResponse, reviewContextBudgetSettingsResponse, saveSettingsWithRollback, tokenOutlierSettingsResponse } from './configRoutesSettings.js';
 import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
@@ -402,6 +403,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   return {
     getFollowupKeywords, postFollowupKeywords, getFollowupIgnoreKeywords, postFollowupIgnoreKeywords, getRepos, postRepos, getSettings, postSettings,
     getPrLabel, postPrLabel, getAiPrimaryTag, postAiPrimaryTag, getPrimaryProcessingLabels, postPrimaryProcessingLabels,
+    ...createProviderAccountGroupRoutes(redisClient, database, publishConfigUpdate),
     getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, patchAgentRuntime: agentsRoutes.patchAgentRuntime, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
     postSyntheticAgents: syntheticAgentRoutes.postSyntheticAgents,
     ...createDotWakeEmailRoutes(),

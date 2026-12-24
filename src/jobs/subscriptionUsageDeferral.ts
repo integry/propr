@@ -28,7 +28,7 @@ export async function checkQueuedSubscriptionUsage(
     } = {},
 ): Promise<void> {
     const waitBudgetExhausted = (job.data.subscriptionUsageDeferrals ?? 0) >= MAX_SUBSCRIPTION_DEFERRALS;
-    const loadConfigs = options.loadConfigs ?? (await import('@propr/core')).loadSyntheticAgents;
+    const loadConfigs = options.loadConfigs ?? (await import('@propr/core')).loadRoutableAgents;
     // Some small worker fixtures do not load the package's configuration API.
     if (!loadConfigs) return;
     const capped = new Set((await loadConfigs()).filter(config => config.enabled && config.models.some(model =>

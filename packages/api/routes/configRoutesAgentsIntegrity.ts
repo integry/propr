@@ -1,5 +1,5 @@
 import { isStockDotAgent, type AgentConfig } from '@propr/core';
-import { findSyntheticReferencesToDirectAgent, validateSyntheticAgentReferences, type SyntheticAgentConfig } from '@propr/shared';
+import { findSyntheticReferencesToDirectAgent, reservedAccountAlias, validateSyntheticAgentReferences, type SyntheticAgentConfig } from '@propr/shared';
 import type { ApplyAgentsUpdateResult } from './configRoutesAgentsTypes.js';
 
 export function validateDirectAgentUpdateIntegrity(
@@ -7,6 +7,9 @@ export function validateDirectAgentUpdateIntegrity(
   processedAgents: AgentConfig[],
   syntheticAgents: SyntheticAgentConfig[],
 ): ApplyAgentsUpdateResult | undefined {
+  if (processedAgents.some(agent => reservedAccountAlias(agent.alias) && !previousAgents.some(old => old.id === agent.id && old.alias === agent.alias))) {
+    return { status: 409, body: { error: 'This alias is reserved for automatic provider account routing. Choose another alias.' } };
+  }
   const proposedAliases = new Set(processedAgents.map(agent => agent.alias));
   const removalConflicts = previousAgents.flatMap(agent => {
     if (proposedAliases.has(agent.alias)) return [];

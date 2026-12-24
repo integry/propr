@@ -27,6 +27,7 @@ export async function chooseMemberWithCapacity<T extends CapacityCandidate>(opti
   highestPriority: number;
   aliasCapacity: (directAgentAlias: string) => Promise<boolean>;
   nextCursor: () => Promise<number>;
+  accountPick?: (candidates: T[]) => Promise<{ chosen: T; selectionReason: string }>;
 }): Promise<{ chosen: T; selectionReason: string }> {
   const { eligible, tier, highestPriority } = options;
   const capacity = new Map<string, boolean>();
@@ -47,11 +48,18 @@ export async function chooseMemberWithCapacity<T extends CapacityCandidate>(opti
     return capacity.get(alias)!;
   };
   const refusal = (members: T[]) => new AgentCapacityError([...new Set(members.map(item => item.member.directAgentAlias))]);
+  const withRoomOrWait = (room: T[], selected: T[]) => {
+    if (!room.length && options.defersOnCapacity) throw refusal(selected);
+    return room.length ? room : selected;
+  };
   const pinned = options.pinnedMemberId ? eligible.find(item => item.member.id === options.pinnedMemberId) : undefined;
   const pinnedTier = pinned ? eligible.filter(item => item.member.priority === pinned.member.priority) : tier;
   const withRoom: T[] = [];
   for (const item of pinnedTier) if (await hasCapacity(item)) withRoom.push(item);
   if (withRoom.length === 0 && nestingRefusal) throw nestingRefusal;
+  if (options.accountPick) {
+    return options.accountPick(withRoomOrWait(withRoom, pinnedTier));
+  }
   if (pinned) {
     const reason = `pinned: member selected before deferral (priority ${pinned.member.priority})`;
     if (withRoom.includes(pinned)) return { chosen: pinned, selectionReason: reason };

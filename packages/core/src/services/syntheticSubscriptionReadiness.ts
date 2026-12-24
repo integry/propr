@@ -1,12 +1,13 @@
 import type { SyntheticModelMember, SyntheticUsageLimits } from '@propr/shared';
 import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshot, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 
-type UsageAdmission = { headroom: number } | { refusal: string; state?: SubscriptionTelemetryState };
+type UsageAdmission = { headroom: number; accountScope?: string } | { refusal: string; state?: SubscriptionTelemetryState };
 
 export async function inspectSubscriptionLimits(
   member: Pick<SyntheticModelMember, 'directAgentAlias' | 'usageLimits'>,
   provider: SyntheticUsageSnapshotProvider,
   wait: SyntheticUsageWait = 'brief',
+  exactModel?: string,
 ): Promise<UsageAdmission> {
   const limits = member.usageLimits;
   if (!limits || (limits.sessionMaxPercent === undefined && limits.weeklyMaxPercent === undefined)) return { headroom: 1 };
@@ -19,7 +20,10 @@ export async function inspectSubscriptionLimits(
   }
   if (snapshot.directAgentAlias !== member.directAgentAlias) return { refusal: 'usage data belongs to another account', state: 'wrong_account' };
 
-  return assessSubscriptionWindows(limits, snapshot);
+  if (exactModel && snapshot.exhaustedModels?.some(scope => exhaustedScopeMatches(scope, exactModel))) return { refusal: 'model-specific usage cap reached' };
+  if (exactModel && !snapshot.accountScope) return { refusal: 'verified physical account identity unavailable', state: 'unknown' };
+  const usage = assessSubscriptionWindows(limits, snapshot);
+  return exactModel && 'headroom' in usage ? { ...usage, accountScope: snapshot.accountScope } : usage;
 }
 
 export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot: SyntheticUsageSnapshot): UsageAdmission {
@@ -48,4 +52,10 @@ export function assertSubscriptionTelemetryReady(diagnostics: SyntheticMemberDia
   const waiting = diagnostics.filter(item => item.telemetryState === 'unknown'
     || item.telemetryState === 'stale' || item.telemetryState === 'error');
   if (waiting.length) throw new SubscriptionUsageWaitError(waiting);
+}
+
+function exhaustedScopeMatches(scope: string, exactModel: string): boolean {
+  const name = scope.trim().toLowerCase(), model = exactModel.toLowerCase();
+  if (name === model) return true;
+  return ['sonnet', 'opus', 'haiku', 'fable'].includes(name) && model.startsWith('claude-' + name + '-');
 }

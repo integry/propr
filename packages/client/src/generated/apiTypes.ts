@@ -2742,6 +2742,16 @@ export interface ProprUpdateStatus {
   } | null;
 }
 
+/** Opt in or out for this provider only. */
+export interface ProviderAccountGroupToggle {
+  enabled: boolean;
+}
+
+/** Enabled native account groups. */
+export interface ProviderAccountGroups {
+  providers: Array<"codex" | "claude">;
+}
+
 /** The full settings of a provider-backed runner, replacing its current ones; validated as on creation. */
 export interface ProviderRunnerSettingsRequest {
   /** Must be the runner's plugin when given: the plugin and provider cannot be changed. */
