@@ -27,6 +27,7 @@ function cost(book: Book): number {
 }
 interface Request {
   source: string; scope: string; run(): Promise<LinkedWorkResult>;
+  validate(): Promise<boolean>;
   send(text: string): Promise<void>; rateLimited(error: unknown): boolean;
 }
 async function claim(ctx: PluginContext, request: Request, owner: string): Promise<false | { reply?: LinkedWorkResult }> {
@@ -64,6 +65,12 @@ export async function dispatchTrackerReply(ctx: PluginContext, request: Request)
   let reply: LinkedWorkResult;
   try { reply = admitted.reply ?? await request.run(); }
   catch (error) { await transition(ctx, request, owner, 'retry'); throw error; }
+  // Recheck the provider ticket's current routing after the backend completes.
+  // No response may be written to a ticket which changed audience or mapping.
+  let valid: boolean;
+  try { valid = await request.validate(); }
+  catch (error) { await transition(ctx, request, owner, 'retry', reply); throw error; }
+  if (!valid) { await transition(ctx, request, owner, 'done'); return 'mapping_changed'; }
   // An expired dispatch owner cannot publish an acknowledgment after another
   // handler took over. Only fixed-copy command outcomes are stored; never prose.
   if (!await transition(ctx, request, owner, 'posting', reply)) return 'duplicate';

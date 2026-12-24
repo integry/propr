@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import { PLUGINS_ROOT, loadPluginHandlers } from '../../plugins/src/index.js';
-import { assertSignedTrackerCommands } from './helpers/trackerSignedCommands.js';
+import { assertSignedTrackerCommands, assertSignedTrackerIntake } from './helpers/trackerSignedCommands.js';
 import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { pluginWebhookEndpoints, verifyPluginWebhook } from '../src/plugins/pluginWebhooks.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
@@ -144,4 +144,39 @@ test('signed Linear comments route status and follow-up to the original handoff 
     headers: (signature, delivery) => headers({ signature, delivery, body: '' }, { 'linear-event': 'Comment' }),
     replies: () => s.linear.requests.filter(r => r.body?.toString().includes('commentCreate')).map(r => r.body!.toString()),
   });
+});
+
+
+test('signed Linear listed-user intake requires well formed signed label lists and actual trigger addition', async t => {
+  for (const [label, expected, policy] of [
+    ['create explicit', true, 'listed-users'], ['create missing', false, 'listed-users'],
+    ['create malformed', false, 'listed-users'], ['update explicit', true, 'listed-users'],
+    ['update missing before', false, 'listed-users'], ['update missing after', false, 'listed-users'],
+    ['update null before', false, 'listed-users'], ['update malformed before', false, 'listed-users'],
+    ['update unrelated label', false, 'listed-users'], ['update existing trigger', false, 'listed-users'],
+    ['create missing', true, 'project-editors'], ['update missing after', true, 'project-editors'],
+  ] as const) {
+    await t.test(label + ' ' + policy, async sub => {
+      const fixture = await setup(sub);
+      const actor = '4abb3968-05c7-46d4-b953-84974b3dc235';
+      const e = JSON.parse(HOOKS.requests.labelAdded.body);
+      await fixture.f.store.updateSettings('1', 'linear', { repositoryTeams: { 'owner/allowed': e.data.teamId },
+        labelStartPolicy: policy, repositoryStartAuthors: { 'owner/allowed': actor } });
+      e.actor = { id: actor, type: 'user' };
+      if (label.startsWith('create')) {
+        e.action = 'create'; delete e.updatedFrom;
+        if (label.includes('missing')) delete e.data.labelIds;
+        if (label.includes('malformed')) e.data.labelIds.push(null);
+      } else {
+        if (label.includes('missing before')) delete e.updatedFrom.labelIds;
+        if (label.includes('missing after')) delete e.data.labelIds;
+        if (label.includes('null before')) e.updatedFrom.labelIds = null;
+        if (label.includes('malformed before')) e.updatedFrom.labelIds = [null];
+        if (label.includes('unrelated label')) e.data.labelIds = [...e.updatedFrom.labelIds, '00001234-1b2c-4d5e-8f90-aaaaaaaaaaaa'];
+        if (label.includes('existing trigger')) e.updatedFrom.labelIds = [e.data.labelIds[0]];
+      }
+      await assertSignedTrackerIntake(sub, fixture, { provider: 'linear', secret: HOOKS.signingSecret, receivedAt: HOOKS.receivedAt, expected, payload: e,
+        headers: (signature, delivery) => headers({ signature, delivery, body: '' }) });
+    });
+  }
 });

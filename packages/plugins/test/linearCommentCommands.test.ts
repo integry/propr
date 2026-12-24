@@ -28,7 +28,7 @@ function setup(options: Options = {}) {
     grantedPermissions: options.permissions ?? manifest.permissions,
     state: options.linked === false ? {} : { [ticketKey(id)]: [{ t: id, k: 'ENG-7', r: repo, s: 'created', n: 37, at: Date.now() }] },
     propr: {
-      getLinkedWork: () => ({ state: options.active ?? 'active' }),
+      getLinkedWork: () => { options.beforeStatus?.(); return { state: options.active ?? 'active' }; },
       followUpLinkedWork: async (_r, _k, _n, _body, source) => {
         await options.beforeFollowup?.();
         if (seen.has(source)) return { state: 'duplicate' };
@@ -44,7 +44,7 @@ function setup(options: Options = {}) {
       return { json: { data: { commentCreate: { success: true } } } };
     }
     assert.equal(gql.variables.id, linearIssue);
-    return { json: { data: { issue: { id: linearIssue, identifier: 'ENG-7', team: { id: 'eng-id', key: 'ENG' } } } } };
+    return { json: { data: { issue: { id: linearIssue, identifier: 'ENG-7', team: options.moved?.() ? { id: 'ops-id', key: 'OPS' } : { id: 'eng-id', key: 'ENG' }, project: options.changedAudience?.() ? { id: 'new-project-id' } : null } } } };
   });
   const fire = async (payload: unknown, delivery: number = 1) => {
     const input: PluginWebhookInput = { kind: 'webhook', webhook: 'issues', headers: {}, body: JSON.stringify(payload), receivedAt: Date.now(), deliveryId: 'delivery-' + delivery, attempt: 1 };

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import { PLUGINS_ROOT, loadPluginHandlers } from '../../plugins/src/index.js';
-import { assertSignedTrackerCommands } from './helpers/trackerSignedCommands.js';
+import { assertSignedTrackerCommands, assertSignedTrackerIntake } from './helpers/trackerSignedCommands.js';
 import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { pluginWebhookEndpoints, verifyPluginWebhook } from '../src/plugins/pluginWebhooks.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
@@ -211,4 +211,33 @@ test('signed Jira comments route status and follow-up to the original handoff an
     headers: (sig, identifier) => headers({ signature: 'sha256=' + sig, identifier, body: '' }),
     replies: () => s.jira.requests.filter(r => r.method === 'POST' && r.url.pathname.endsWith('/comment')).map(r => r.body!.toString()),
   });
+});
+
+
+test('signed Jira listed-user intake requires explicit proof the actor added the trigger; legacy mode keeps fallback', async t => {
+  for (const [label, expected, policy] of [
+    ['create explicit', true, 'listed-users'], ['create missing', false, 'listed-users'],
+    ['create malformed', false, 'listed-users'], ['update explicit', true, 'listed-users'],
+    ['update missing before', false, 'listed-users'], ['update missing after', false, 'listed-users'],
+    ['create missing', true, 'project-editors'],
+  ] as const) {
+    await t.test(label + ' ' + policy, async sub => {
+      const fixture = await setup(sub);
+      const actor = 'atlassian:operator';
+      await fixture.f.store.updateSettings('1', 'jira', { siteUrl: SITE, repositoryProjects: { 'owner/allowed': 'ENG' },
+        labelStartPolicy: policy, repositoryStartAuthors: { 'owner/allowed': actor } });
+      const e = JSON.parse(HOOKS.requests.labelAdded.body);
+      e.user = { accountType: 'atlassian', accountId: actor, active: true };
+      if (label.startsWith('create')) {
+        e.webhookEvent = 'jira:issue_created'; delete e.changelog;
+        if (label.includes('missing')) delete e.issue.fields.labels;
+        if (label.includes('malformed')) e.issue.fields.labels = ['propr', null];
+      } else {
+        if (label.includes('missing before')) delete e.changelog.items[0].fromString;
+        if (label.includes('missing after')) delete e.changelog.items[0].toString;
+      }
+      await assertSignedTrackerIntake(sub, fixture, { provider: 'jira', secret: HOOKS.webhookSecret, receivedAt: HOOKS.receivedAt, expected, payload: e,
+        headers: (sig, identifier) => headers({ signature: 'sha256=' + sig, identifier, body: '' }) });
+    });
+  }
 });

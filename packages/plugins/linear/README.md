@@ -134,6 +134,7 @@ Use a Linear workspace you can experiment in and a test repository.
 New installations use **listed-users**: set **Start work user IDs** for each
 repository before testing the trigger label. Only the verified human actor
 who created/labeled the ticket is checked, not the reporter or assignee.
+The signed event must also explicitly prove the trigger label was added; a partial event does not qualify just because the ticket currently has the label.
 An empty list cannot start work. These permissions do not grant status or
 follow-up access. Existing installations retain **project-editors**, which
 trusts anyone or any automation able to add the trigger label. To restrict

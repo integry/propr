@@ -26,7 +26,7 @@ function setup(options: Options = {}) {
     grantedPermissions: options.permissions ?? manifest.permissions,
     state: options.linked === false ? {} : { [ticketKey(id)]: [{ t: id, k: 'ENG-7', r: repo, s: 'created', n: 37, at: Date.now() }] },
     propr: {
-      getLinkedWork: () => ({ state: options.active ?? 'active' }),
+      getLinkedWork: () => { options.beforeStatus?.(); return { state: options.active ?? 'active' }; },
       followUpLinkedWork: async (_r, _k, _n, _body, source) => {
         await options.beforeFollowup?.();
         if (seen.has(source)) return { state: 'duplicate' };
@@ -35,7 +35,7 @@ function setup(options: Options = {}) {
     },
   });
   const acks: string[] = [];
-  k.respond(site + '/rest/api/3/issue/111?', { json: { id: '111', key: 'ENG-7', fields: { project: { id: '10000', key: 'ENG', projectTypeKey: 'software' } } } });
+  k.respond(site + '/rest/api/3/issue/111?', () => ({ json: { id: '111', key: 'ENG-7', fields: { project: { id: options.changedAudience?.() ? '10099' : '10000', key: 'ENG', projectTypeKey: options.moved?.() ? 'service_desk' : 'software' } } } }));
   k.respond(site + '/rest/api/3/issue/111/comment', (_url, init) => { acks.push(JSON.stringify(init.json)); return { status: 201, json: { id: '112' } }; });
   const fire = async (payload: unknown, delivery: number = 1) => {
     const input: PluginWebhookInput = { kind: 'webhook', webhook: 'issues', headers: {}, body: JSON.stringify(payload), receivedAt: Date.now(), deliveryId: 'delivery-' + delivery, attempt: 1 };
@@ -96,4 +96,13 @@ test('Jira requires verified Software project type; a Service Management interna
     k.respond(site + '/rest/api/3/project/search?id=10000&maxResults=1', { status: 403 });
     await k.fire(jira('@ProPR Check mobile')); assert.equal(k.calls.length, 0); assert.equal(k.acks.length, 0);
   }
+});
+
+test('Jira cannot post a cached status to a new audience even when the new project maps to the same repository', async () => {
+  let moved = false;
+  const k = setup({ changedAudience: () => moved }); let attempts = 0;
+  k.respond(site + '/rest/api/3/issue/111/comment', () => { attempts++; return { status: 429 }; });
+  const e = jira('@ProPR status'); await assert.rejects(() => k.fire(e), /RATE_LIMITED/);
+  moved = true; await k.fire(e, 2);
+  assert.equal(attempts, 1); assert.equal(k.calls.length, 1);
 });

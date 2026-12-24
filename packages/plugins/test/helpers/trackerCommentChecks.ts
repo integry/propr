@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PluginPermission } from '@propr/shared';
-export type Options = { beforeFollowup?: () => Promise<void>; grant?: 'none' | 'status' | 'followup' | 'both'; permissions?: PluginPermission[]; mapped?: boolean; linked?: boolean; repositories?: string[]; active?: 'active' | 'ambiguous' };
+export type Options = { beforeFollowup?: () => Promise<void>; beforeStatus?: () => void; moved?: () => boolean; changedAudience?: () => boolean; grant?: 'none' | 'status' | 'followup' | 'both'; permissions?: PluginPermission[]; mapped?: boolean; linked?: boolean; repositories?: string[]; active?: 'active' | 'ambiguous' };
 export function assertTrackerComments(name: string, setup: (options?: Options) => {
   fire(payload: unknown, delivery?: number): Promise<unknown>; calls: {operation:string;args:unknown[]}[]; acks:string[]; seen:Set<string>; requests:unknown[];
 }, event: (text?: string) => unknown) {
@@ -38,6 +38,22 @@ export function assertTrackerComments(name: string, setup: (options?: Options) =
     } finally { release(); await first; }
     await k.fire(e, 3);
     assert.equal(k.calls.length, 1); assert.equal(k.acks.length, 1); assert.match(k.acks[0], /queued/i);
+  });
+  test(`${name}: rechecks the ticket audience after the status read and suppresses a stale reply`, async () => {
+    let moved = false;
+    const k = setup({ beforeStatus: () => { moved = true; }, moved: () => moved });
+    const e = event('@ProPR status');
+    await k.fire(e); await k.fire(e, 2);
+    assert.ok(moved);
+    assert.equal(k.calls.length, 1); assert.equal(k.acks.length, 0);
+  });
+  test(`${name}: even another provider audience mapped to the same repository cannot receive a stale reply`, async () => {
+    let moved = false;
+    const k = setup({ beforeStatus: () => { moved = true; }, changedAudience: () => moved });
+    const e = event('@ProPR status');
+    await k.fire(e); await k.fire(e, 2);
+    assert.ok(moved);
+    assert.equal(k.calls.length, 1); assert.equal(k.acks.length, 0);
   });
   test(`${name}: independent per-action grants and no dangerous alternate commands`, async () => {
     for (const [grant, input] of [['status', '@ProPR Add a regression test'], ['followup', '@ProPR status'], ['both', '@ProPR /deploy main']] as const) {

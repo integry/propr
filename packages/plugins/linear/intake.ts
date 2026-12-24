@@ -40,6 +40,7 @@ interface LinearPayload {
 }
 
 const ids = (value: unknown): string[] | null => (Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : null);
+const signedIds = (value: unknown): string[] | null => Array.isArray(value) && value.every(id => typeof id === 'string' && ID.test(id)) ? value : null;
 const idOrNull = (value: unknown): string | null => (typeof value === 'string' && ID.test(value) ? value : null);
 
 /**
@@ -48,7 +49,14 @@ const idOrNull = (value: unknown): string | null => (typeof value === 'string' &
  * (a title edit, a state change, a label removed only) is ignored before
  * Linear is asked anything.
  */
-function labelsMayBeAdded(payload: LinearPayload): boolean {
+function labelsMayBeAdded(payload: LinearPayload, strict: boolean): boolean {
+  if (strict) {
+    const after = signedIds(payload.data?.labelIds);
+    if (!after?.length) return false;
+    if (payload.action === 'create') return true;
+    const before = signedIds(payload.updatedFrom?.labelIds);
+    return payload.action === 'update' && before !== null && after.some(id => !before.includes(id));
+  }
   if (payload.action === 'create') return (ids(payload.data?.labelIds) ?? []).length > 0 || payload.data?.labelIds === undefined;
   if (payload.action !== 'update' || !payload.updatedFrom || !Object.hasOwn(payload.updatedFrom, 'labelIds')) return false;
   const before = ids(payload.updatedFrom.labelIds) ?? [];
@@ -57,9 +65,11 @@ function labelsMayBeAdded(payload: LinearPayload): boolean {
 }
 
 /** The trigger label's id when the ticket has it now and (for an update) did not before. */
-function triggerAdded(ticket: LinearTicket, payload: LinearPayload, label: string): boolean {
+function triggerAdded(ticket: LinearTicket, payload: LinearPayload, label: string, strict: boolean): boolean {
   const wanted = label.toLowerCase();
-  const trigger = ticket.labels.find(l => typeof l.name === 'string' && l.name.trim().toLowerCase() === wanted);
+  const matching = ticket.labels.filter(l => typeof l.name === 'string' && l.name.trim().toLowerCase() === wanted);
+  const trigger = matching[0];
+  if (strict && (matching.length !== 1 || !signedIds(payload.data?.labelIds)?.includes(trigger?.id))) return false;
   if (!trigger) return false;
   if (payload.action === 'create') return true;
   return !(ids(payload.updatedFrom?.labelIds) ?? []).includes(trigger.id);
@@ -78,7 +88,8 @@ export async function handleLinearWebhook(input: PluginWebhookInput, ctx: Plugin
   if (payload.type !== 'Issue') return result('ignored', 'not_an_issue');
   const id = idOrNull(payload.data?.id);
   if (!id) return result('ignored', 'no_issue_id');
-  if (!labelsMayBeAdded(payload)) return result('ignored', 'no_label_added');
+  const strict = ctx.settings.labelStartPolicy !== 'project-editors';
+  if (!labelsMayBeAdded(payload, strict)) return result('ignored', 'no_label_added');
   // The payload's team and project spare an API call for an unmapped ticket; the ticket's own are checked again below.
   // Only when every team is mapped by id: a team mapped by its key is matched once the ticket is read.
   const early = ticketRepository(ctx.settings, { teamId: idOrNull(payload.data?.teamId), teamKey: null, projectId: idOrNull(payload.data?.projectId) });
@@ -88,7 +99,7 @@ export async function handleLinearWebhook(input: PluginWebhookInput, ctx: Plugin
   try { ticket = await getTicket(ctx, id); } catch (error) { throw deliveryFailure(error, 'reading the ticket'); }
   const reference = typeof ticket.identifier === 'string' && REFERENCE.test(ticket.identifier) ? ticket.identifier : null;
   if (!reference || ticket.id !== id) return result('ignored', 'unreadable_ticket');
-  if (!triggerAdded(ticket, payload, linearTriggerLabel(ctx.settings))) return result('ignored', 'other_label', { ticket: reference });
+  if (!triggerAdded(ticket, payload, linearTriggerLabel(ctx.settings), strict)) return result('ignored', 'other_label', { ticket: reference });
   const mapping = ticketRepository(ctx.settings, { teamId: idOrNull(ticket.team?.id), teamKey: ticket.team?.key ?? null, projectId: idOrNull(ticket.project?.id) });
   if (!mapping.repository) {
     ctx.log.info(`Ticket ${reference} has the trigger label but its ${mapping.problem === 'ambiguous' ? 'team or project is mapped to several repositories' : 'team and project are not mapped to a repository'}; nothing was created`, { ticket: reference });

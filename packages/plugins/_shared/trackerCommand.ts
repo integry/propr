@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { PluginContext, PluginSettingValues } from '@propr/shared';
 import { runLinkedWorkCommand } from './linkedWorkCommands.js';
 import { dispatchTrackerReply } from './trackerReply.js';
@@ -30,7 +31,7 @@ export type CommandResult = { outcome: 'command' | 'ignored'; reason: string; ti
 export const ignoredCommand = (reason: string): CommandResult => ({ outcome: 'ignored', reason, ticket: null, repository: null, issue: null });
 export interface TrackerCommand {
   id: string; author: string; text: string; source: string;
-  currentRepository(): Promise<string | null>;
+  currentRoute(): Promise<{ repository: string; audience: string } | null>;
   reply(text: string): Promise<void>;
   rateLimited(error: unknown): boolean;
 }
@@ -45,12 +46,16 @@ export async function executeTrackerCommand(ctx: PluginContext, command: Tracker
     allowFollowup: trackerActorAllowed(ctx.settings, 'repositoryFollowupAuthors', ticket.r, command.author),
   };
   if (!grants.allowStatus && !grants.allowFollowup) return ignoredCommand('not_authorized');
-  const current = await command.currentRepository();
-  if (!current || current.toLowerCase() !== ticket.r.toLowerCase()) return ignoredCommand('mapping_changed');
+  const current = await command.currentRoute();
+  if (!current || current.repository.toLowerCase() !== ticket.r.toLowerCase()) return ignoredCommand('mapping_changed');
   const reason = await dispatchTrackerReply(ctx, { source: command.source,
     // A cached acknowledgment is never sent after the actor's current grant or linked target changed.
-    scope: JSON.stringify([ticket.r, ticket.n, grants.allowStatus, grants.allowFollowup]),
+    scope: createHash('sha256').update(JSON.stringify([ticket.r, ticket.n, grants.allowStatus, grants.allowFollowup, current.audience])).digest('hex'),
     run: () => runLinkedWorkCommand(ctx, { repository: ticket.r, kind: 'issue', number: ticket.n! }, command.text, command.source, grants),
+    validate: async () => {
+      const fresh = await command.currentRoute();
+      return fresh?.repository.toLowerCase() === ticket.r.toLowerCase() && fresh.audience === current.audience;
+    },
     send: command.reply, rateLimited: command.rateLimited });
   return { outcome: 'command', reason, ticket: null, repository: null, issue: null };
 }

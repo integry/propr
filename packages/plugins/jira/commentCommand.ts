@@ -68,9 +68,12 @@ export async function jiraCommentCommand(body: unknown, received: number, ctx: P
   try {
     return await executeTrackerCommand(ctx, {
       id: key, source: `jira:${key}:${commentId}`, author: authorId, text,
-      currentRepository: async () => {
+      currentRoute: async () => {
         const ticket = await getCommandTicket(ctx, issueId);
-        return !ticket || (!numeric && ticket.key !== ref) ? null : ticketRepository(ctx.settings, { id: str(ticket.fields.project?.id), key: str(ticket.fields.project?.key) }).repository;
+        if (!ticket || typeof ticket.key !== 'string' || (!numeric && ticket.key !== ref)) return null;
+        const project = { id: str(ticket.fields.project?.id), key: str(ticket.fields.project?.key) };
+        const { repository } = ticketRepository(ctx.settings, project);
+        return repository ? { repository, audience: JSON.stringify([site, issueId, ticket.key, project.id, project.key, 'software']) } : null;
       },
       rateLimited: error => error instanceof JiraApiError && error.code === 'RATE_LIMITED',
       reply: message => commentOnTicket(ctx, issueId, adfComment(message, null)),

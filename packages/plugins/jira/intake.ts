@@ -63,15 +63,19 @@ const hasLabel = (labels: readonly unknown[], wanted: string) => labels.some(lab
  * `no_label_added` when the labels did not change, `other_label` when they
  * changed without adding the trigger.
  */
-function triggerAdded(payload: JiraPayload, label: string): { added: true } | { added: false; reason: 'no_label_added' | 'other_label' } {
+function triggerAdded(payload: JiraPayload, label: string, strict: boolean): { added: true } | { added: false; reason: 'no_label_added' | 'other_label' } {
   if (payload.webhookEvent === 'jira:issue_created') {
     const labels = payload.issue?.fields?.labels;
-    if (!Array.isArray(labels)) return labels === undefined ? { added: true } : { added: false, reason: 'no_label_added' };
+    if (!Array.isArray(labels)) return !strict && labels === undefined ? { added: true } : { added: false, reason: 'no_label_added' };
+    if (strict && !labels.every(item => typeof item === 'string' && item.trim())) return { added: false, reason: 'no_label_added' };
     return hasLabel(labels, label) ? { added: true } : { added: false, reason: labels.length ? 'other_label' : 'no_label_added' };
   }
   const items = Array.isArray(payload.changelog?.items) ? payload.changelog!.items as ChangeItem[] : [];
   const changes = items.filter(item => !!item && typeof item === 'object' && (item.fieldId === 'labels' || item.field === 'labels'));
   if (!changes.length) return { added: false, reason: 'no_label_added' };
+  // In restricted mode the signed changelog must explicitly identify one transition.
+  if (strict && (changes.length !== 1 || typeof changes[0].toString !== 'string' || !Object.hasOwn(changes[0], 'fromString') ||
+    !(typeof changes[0].fromString === 'string' || changes[0].fromString === null))) return { added: false, reason: 'no_label_added' };
   return changes.some(item => hasLabel(labelList(item.toString), label) && !hasLabel(labelList(item.fromString), label))
     ? { added: true } : { added: false, reason: 'other_label' };
 }
@@ -91,7 +95,7 @@ export async function handleJiraWebhook(input: PluginWebhookInput, ctx: PluginCo
   if (ctx.settings.labelStartPolicy !== 'project-editors' &&
     (typeof payload.timestamp !== 'number' || !Number.isFinite(payload.timestamp) || Math.abs(payload.timestamp - input.receivedAt) > 30 * 60_000)) return result('ignored', 'stale');
   const label = jiraTriggerLabel(ctx.settings);
-  const added = triggerAdded(payload, label);
+  const added = triggerAdded(payload, label, ctx.settings.labelStartPolicy !== 'project-editors');
   if (!added.added) return result('ignored', added.reason);
   // The payload's project spares an API call for an unmapped ticket; the ticket's own is checked again below.
   const early = ticketRepository(ctx.settings, { id: str(payload.issue?.fields?.project?.id), key: str(payload.issue?.fields?.project?.key) });

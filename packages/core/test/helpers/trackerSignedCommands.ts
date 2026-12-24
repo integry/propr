@@ -50,3 +50,23 @@ export async function assertSignedTrackerCommands(t: TestContext, s: { f: Fixtur
   assert.equal((followups[0].args[0] as { body: string }).body, 'Please add a mobile test');
   assert.equal(s.f.calls.filter(c => c.operation === 'createIssue').length, 1, 'follow-up did not open a second issue');
 }
+
+/** One isolated signed provider event, with a fixture API already showing the trigger label.
+ * This is intentionally not an unsigned handler unit test: omission must be
+ * rejected even after webhook authentication succeeds. */
+export async function assertSignedTrackerIntake(t: TestContext, s: { f: Fixture; runOptions: RunPluginHandlerOptions }, options: {
+  provider: 'jira' | 'linear'; secret: string; receivedAt: number; payload: unknown;
+  headers(signature: string, delivery: string): IncomingHttpHeaders; expected: boolean;
+}) {
+  const now = options.receivedAt;
+  const runner = new PluginWebhookRunner({ ...s.runOptions, now: () => now, timeoutMs: 5000, retryDelaysMs: [5] });
+  t.after(() => runner.stop());
+  const receiver = new PluginWebhookReceiver({ database: s.f.database, runner, catalog: s.f.options.catalog,
+    handlers: s.runOptions.handlers, environment: s.f.options.environment, now: () => now });
+  const { webhooks } = await pluginWebhookEndpoints(s.f.database, options.provider, { manifest: s.f.manifest, origin: 'https://propr.example.com' });
+  const body = JSON.stringify(options.payload);
+  const signature = createHmac('sha256', options.secret).update(body).digest('hex');
+  assert.equal((await receiver.receive({ key: webhooks[0].path.split('/')[3], name: 'issues', headers: options.headers(signature, randomUUID()), body: Buffer.from(body) })).status, 202);
+  await runner.idle();
+  assert.equal(s.f.calls.filter(c => c.operation === 'createIssue').length, Number(options.expected));
+}

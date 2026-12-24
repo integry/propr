@@ -24,11 +24,12 @@ export async function linearCommentCommand(body: unknown, received: number, ctx:
   try {
     return await executeTrackerCommand(ctx, {
       id: issue, author, text, source: `linear:${org}:${issue}:${comment}`,
-      currentRepository: async () => {
+      currentRoute: async () => {
         const ticket = await getCommandTicket(ctx, issue);
-        return ticket?.id !== issue ? null : ticketRepository(ctx.settings, {
-          teamId: ticket.team?.id ?? null, teamKey: ticket.team?.key ?? null, projectId: ticket.project?.id ?? null,
-        }).repository;
+        if (ticket?.id !== issue || !ticket.team?.id || !ticket.team?.key) return null;
+        const route = { teamId: ticket.team.id, teamKey: ticket.team.key, projectId: ticket.project?.id ?? null };
+        const { repository } = ticketRepository(ctx.settings, route);
+        return repository ? { repository, audience: JSON.stringify([org, issue, route.teamId, route.teamKey, route.projectId]) } : null;
       },
       rateLimited: error => error instanceof LinearApiError && error.code === 'RATELIMITED',
       reply: message => commentOnTicket(ctx, issue, `${message}\n\n_Posted by ProPR._`),
