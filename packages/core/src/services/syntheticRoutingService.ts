@@ -90,6 +90,8 @@ export class SyntheticRoutingService {
     if ('refusal' in usage || usage.accountScope !== s.physicalAccountScope || this.getDirectAgent(s.physicalAgentAlias) !== s.physicalAgent) {
       throw new Error('Selected provider account no longer has confirmed quota or runner availability.');
     }
+    // A group can also be disabled while the final usage query is awaiting its source.
+    await this.currentAccountMember(s);
   }
 
   confirmReviewAgent(s: SyntheticPhysicalSelection, input: string | PrepareAnalysis, options: AnalyzeOptions): void { confirmReviewAgent(s, input, options, this.getDirectAgent); }

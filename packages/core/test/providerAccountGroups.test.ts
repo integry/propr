@@ -43,19 +43,20 @@ async function fixture() {
     analyze: async () => { calls.push(config.alias); return { success: !fail, response: '', modelUsed: model, executionTimeMs: 1 }; },
     executeTask: async () => { calls.push(config.alias); return { success: !fail, logs: 'provider error', modifiedFiles: [], modelUsed: model, executionTimeMs: 1 }; },
   } satisfies Agent]));
+  let usageHook: (() => Promise<void>) | undefined;
   let readyHook: (() => Promise<void>) | undefined;
   const router = () => new SyntheticRoutingService({
     database: db, loadSyntheticConfigs: () => loadRoutableAgents(db), getDirectAgent: alias => physical.get(alias),
     accountReady: async agent => { await readyHook?.(); return agent.config.alias !== deny; }, aliasCapacity: async alias => alias !== busy,
-    usageSnapshotProvider: { getSnapshot: async alias => used.get(alias) === undefined ? null : {
+    usageSnapshotProvider: { getSnapshot: async alias => { await usageHook?.(); return used.get(alias) === undefined ? null : {
       accountScope: scopes.get(alias), directAgentAlias: alias === wrong ? 'foreign' : alias, sessionPercent: used.get(alias), weeklyPercent: 10, capturedAt: new Date(),
-    } },
+    }; } },
   });
   const group = (pinnedMemberId?: string, requestedModel = model, taskId?: string) => router().begin({
     requestedAgentAlias: 'accounts-codex', requestedModel, requiredTokens: 0, pinnedMemberId, deferOnCapacity: true, taskId,
   });
   const start = () => saveProviderAccountGroups(['codex'], db);
-  return { onReady: (hook: () => Promise<void>) => { readyHook = hook; }, db, accounts, a, b, foreign, used, scopes, group, start, save, model, calls, router,
+  return { onUsage: (hook: () => Promise<void>) => { usageHook = hook; }, onReady: (hook: () => Promise<void>) => { readyHook = hook; }, db, accounts, a, b, foreign, used, scopes, group, start, save, model, calls, router,
     fail: () => { fail = true; }, deny: (alias: string) => { deny = alias; }, busy: (alias: string) => { busy = alias; }, wrong: (alias: string) => { wrong = alias; } };
 }
 
@@ -276,4 +277,11 @@ test('enabling and disabling a native provider group leaves existing cross-agent
   assert.deepEqual(await loadSyntheticAgents(f.db), expected);
   await saveProviderAccountGroups([], f.db); assert.equal((await rotate()).physicalAgentAlias, before.physicalAgentAlias);
   assert.deepEqual(await loadSyntheticAgents(f.db), expected);
+});
+
+test('revoking account routing while the final quota read is pending prevents physical invocation', async () => {
+  const f = await fixture(); await f.start(); const run = f.group(); await run.select();
+  f.onUsage(async () => { await saveProviderAccountGroups([], f.db); });
+  await assert.rejects(run.analyze('hello'), /no longer available/);
+  assert.deepEqual(f.calls, []);
 });
