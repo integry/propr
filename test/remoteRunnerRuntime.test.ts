@@ -45,6 +45,8 @@ interface Harness {
     timeline: RemoteRunTimelineEvent[];
     /** Instance-side messages sent, in order (acks included). */
     sent: InstanceToRunnerMessage[];
+    /** Actual request replies delivered on the runner channel, correlated by request ID. */
+    responses?: Map<number, Extract<RunnerToInstanceMessage, { type: 'response' }>>;
     /** While true, a reconnect attempt fails (the runner is offline). */
     offline: boolean;
     /** Advertise a different wire version on the next connection (e.g. a pre-probe runner). */
@@ -94,6 +96,7 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
                     if (h.dropOnRunnerSend?.(message)) { pair.instance.close('dropped'); return; }
                     if (message.type === 'hello' && ephemeral) return reply({ ...message, ephemeral });
                     reply(message.type === 'hello' && h.protocolVersion !== undefined ? { ...message, protocolVersion: h.protocolVersion } : message);
+                    if (message.type === 'response') h.responses?.set(message.id, message);
                 };
                 current = pair;
                 // The runner says hello once the instance listens, as over a real transport.
@@ -863,30 +866,130 @@ test('a dropped connection whose revocation check fails waits for the reconnect 
     assert.equal((await handle.wait()).exitCode, 0);
 });
 
-test('a cold image pull that outlasts the initial lease does not lose a connected run: the lease is renewed while the runner prepares it', async t => {
-    const graceMs = 200;
-    const h = await harness(t, { graceMs });
+/** Runs one lease check now, independently of CI's event-loop scheduling (as in runner.test.ts). */
+const checkLeasesNow = (runner: ProprRunner) => (runner as unknown as { checkLeases(): Promise<void> }).checkLeases();
+
+async function holdColdImagePull(h: Harness) {
     // The probe (cached for this worker) ran while the image was present; it was removed since, so the start pulls it.
     await h.runtime.probeAgentImage(IMAGE);
     h.simulator.images.delete(IMAGE);
+    const held = Promise.withResolvers<void>();
+    let pulling = false;
     const pull = h.simulator.pullImage.bind(h.simulator);
     h.simulator.pullImage = async (image, onProgress) => {
-        await new Promise(resolve => setTimeout(resolve, 350));
+        pulling = true;
+        await held.promise;
         await pull(image, onProgress);
     };
+    return { isPulling: () => pulling, release: held.resolve };
+}
+
+function acknowledgedRenewal(h: Harness, runId: string, leaseMs: number, deadline: number): number | undefined {
+    const request = h.sent.find(message => {
+        if (message.type !== 'request' || message.request.op !== 'renew-lease' ||
+            message.request.runId !== runId || message.request.leaseMs !== leaseMs) return false;
+        const response = h.responses?.get(message.id);
+        return response?.ok && (response.result as { leaseExpiresAt?: number } | null)?.leaseExpiresAt === deadline;
+    });
+    return request?.type === 'request' ? request.id : undefined;
+}
+
+test('a cold image pull that outlasts the initial lease does not lose a connected run: the lease is renewed while the runner prepares it', async t => {
+    const graceMs = 200, startedAt = Date.now();
+    let runnerNow = startedAt;
+    // The worker's renewal timer is real. Only the runner's expiry clock is
+    // controlled; a busy CI process cannot expire the lease between acknowledgements.
+    const h = await harness(t, { graceMs, runner: { now: () => runnerNow, leaseCheckMs: 600_000 } });
+    const pull = await holdColdImagePull(h);
+    h.responses = new Map();
     h.simulator.program = (container, docker) => {
         docker.emit(container.name, 'stdout', 'pulled and running\n');
         setTimeout(() => docker.exit(container.name, 0), 50);
     };
     const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
-    const result = await handle.wait();
-    assert.equal(result.exitCode, 0);
-    assert.match(result.stdout, /pulled and running/);
-    assert.deepEqual(h.simulator.pulls, [IMAGE]);
-    const runId = await runIdOf(handle);
-    const renewals = h.sent.filter(message => message.type === 'request' && message.request.op === 'renew-lease' && message.request.runId === runId);
-    assert.ok(renewals.length >= 2, 'the lease was renewed during the pull');
-    await handle.release!();
+    try {
+        await eventually(pull.isPulling, 5_000, 'the runner to start pulling');
+        const runId = await runIdOf(handle);
+        const initialDeadline = startedAt + graceMs;
+        assert.ok(h.sent.some(message => message.type === 'request' && message.request.op === 'start'
+            && message.request.runId === runId && message.request.leaseMs === graceMs), 'the start uses the short lease');
+
+        // Advance within the original lease. Wait for an actual successful
+        // renewal response at the new clock value, not just a sent message.
+        runnerNow = startedAt + graceMs / 2;
+        const firstDeadline = runnerNow + graceMs;
+        await eventually(() => acknowledgedRenewal(h, runId, graceMs, firstDeadline) !== undefined,
+            5_000, 'the first renewal acknowledgement during image pulling');
+        const first = acknowledgedRenewal(h, runId, graceMs, firstDeadline);
+
+        runnerNow = initialDeadline + 1;
+        await checkLeasesNow(h.runner);
+        assert.deepEqual(h.runner.activeRunIds, [runId], 'the first renewal survives the initial expiry sweep');
+        assert.equal(h.simulator.containers.size, 0, 'the image pull is still held');
+
+        const secondDeadline = runnerNow + graceMs;
+        await eventually(() => acknowledgedRenewal(h, runId, graceMs, secondDeadline) !== undefined,
+            5_000, 'the second renewal acknowledgement during image pulling');
+        assert.notEqual(acknowledgedRenewal(h, runId, graceMs, secondDeadline), first, 'a distinct renewal request extended the lease again');
+
+        runnerNow = firstDeadline + 1;
+        await checkLeasesNow(h.runner);
+        assert.deepEqual(h.runner.activeRunIds, [runId], 'the second renewal survives the first renewed deadline');
+        assert.equal(h.simulator.containers.size, 0, 'the command has not yet started');
+
+        pull.release();
+        const result = await handle.wait();
+        assert.equal(result.exitCode, 0);
+        assert.match(result.stdout, /pulled and running/);
+        assert.deepEqual(h.simulator.pulls, [IMAGE]);
+    } finally {
+        pull.release();
+        await handle.release!();
+    }
+});
+
+test('a cold image pull without lease renewal is reaped before startup can create a container', async t => {
+    const graceMs = 200, startedAt = Date.now();
+    let runnerNow = startedAt;
+    const h = await harness(t, { graceMs, runner: { now: () => runnerNow, leaseCheckMs: 600_000 } });
+    const pull = await holdColdImagePull(h);
+    h.responses = new Map();
+    // Negative control: the worker attempts renewals, but none reaches the
+    // runner. Keep all other requests, timer scheduling and the sweep real.
+    const request = h.runtime.connection.request.bind(h.runtime.connection);
+    let withheld = 0;
+    t.mock.method(h.runtime.connection, 'request', (operation: Parameters<typeof request>[0], ...args: unknown[]) => {
+        if (operation.op === 'renew-lease') {
+            withheld++;
+            return Promise.reject(new RemoteRunnerTransportError('fixture renewal unavailable'));
+        }
+        return Reflect.apply(request, h.runtime.connection, [operation, ...args]);
+    });
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    try {
+        await eventually(pull.isPulling, 5_000, 'the runner to start pulling');
+        const runId = await runIdOf(handle);
+        await eventually(() => withheld > 0, 5_000, 'the worker to attempt renewal');
+        assert.equal(h.sent.some(message => message.type === 'request' && message.request.op === 'renew-lease'), false);
+
+        runnerNow = startedAt + graceMs + 1;
+        await checkLeasesNow(h.runner);
+        assert.deepEqual(h.runner.activeRunIds, [], 'the original lease really expires without renewal');
+        assert.equal(h.simulator.containers.size, 0);
+
+        pull.release();
+        await assert.rejects(handle.wait(), /lease lapsed|removed while it was starting/);
+        const start = h.sent.find(message => message.type === 'request' && message.request.op === 'start' && message.request.runId === runId);
+        assert.ok(start?.type === 'request');
+        const response = h.responses.get(start.id);
+        assert.ok(response && !response.ok);
+        assert.match(response.error, /removed while it was starting/);
+        assert.deepEqual(h.simulator.pulls, [IMAGE]);
+        assert.equal(h.simulator.containers.size, 0, 'the expired start never creates a container');
+    } finally {
+        pull.release();
+        await handle.release!();
+    }
 });
 
 test('a lost reply to a successful start is reconciled on reconnect: the same run completes, and it is never started twice', async t => {
