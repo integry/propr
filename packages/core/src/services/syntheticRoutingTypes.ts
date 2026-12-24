@@ -239,16 +239,18 @@ export function isNonRetryableSyntheticFailure(error: unknown): boolean {
     errorName?: string;
     errorCode?: string;
     terminationReason?: string;
-    logs?: string;
   };
   const names = [value?.name, value?.errorName];
   const codes = [value?.code, value?.errorCode];
   const terminationReason = typeof value?.terminationReason === 'string'
     ? value.terminationReason.trim().toLowerCase()
     : undefined;
-  const message = [value?.message, value?.error, value?.logs]
+  // A transcript or setup log may quote cancellation, security or context-limit
+  // messages without reporting that outcome. Classify only the failure fields
+  // (or a directly thrown string), never arbitrary logs or object stringification.
+  const message = [value?.message, value?.error]
     .filter((item): item is string => typeof item === 'string' && item.length > 0)
-    .join('\n') || String(error || '');
+    .join('\n') || (typeof error === 'string' ? error : '');
   // Generic abort names/codes are also emitted for provider timeouts and
   // interrupted transports. Only explicit task-cancellation errors stop
   // failover; an unqualified AbortError/ABORT_ERR/ERR_CANCELED remains retryable.

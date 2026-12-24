@@ -16,6 +16,8 @@ import type {
   AnalyzeOptions,
 } from '../src/agents/types.js';
 import { db as globalDatabase } from '../src/db/connection.js';
+import { ExecutionAbortedError } from '../src/claude/docker/dockerExecutionOwnership.js';
+import { isNonRetryableSyntheticFailure } from '../src/services/syntheticRoutingTypes.js';
 import { up as createSyntheticRoutingCursors } from '../src/db/migrations/20260830000000_create_synthetic_routing_cursors.js';
 
 import { AliasSpecificAgentTankSnapshotProvider } from '../src/services/syntheticUsageSnapshotProvider.js';
@@ -26,6 +28,7 @@ const MEMBER_A = '11111111-1111-4111-8111-111111111111';
 const MEMBER_B = '22222222-2222-4222-8222-222222222222';
 
 class FakeAgent implements Agent {
+  readonly goalCapable = false;
   analyzeCalls: AnalyzeOptions[] = [];
   taskCalls: AgentTaskOptions[] = [];
   analysisResults: Array<AnalysisResult | Error> = [];
@@ -117,6 +120,50 @@ afterEach(async () => {
 
 after(async () => {
   await globalDatabase.destroy();
+});
+
+describe('synthetic failure classification', () => {
+  test('ordinary logs are not failure evidence', () => {
+    const benignLogs = [
+      'PASS task was cancelled: persists the final state',
+      'PASS operation aborted by user: removes the temporary directory',
+      'PASS security policy: rejects the prohibited input',
+      'PASS invalid configuration: renders the form error',
+      'PASS prompt is too long: displays the context warning',
+      'PASS context token limit: formats the help message',
+      'PASS nested agent execution refused: records the guard',
+    ];
+    for (const logs of benignLogs) {
+      assert.equal(isNonRetryableSyntheticFailure({ error: 'Provider usage quota exceeded', logs }), false, logs);
+      assert.equal(isNonRetryableSyntheticFailure({ message: 'Provider connection failed', logs }), false, logs);
+      assert.equal(isNonRetryableSyntheticFailure({ logs }), false, logs);
+    }
+    assert.equal(isNonRetryableSyntheticFailure({ toString: () => benignLogs[0] }), false, 'arbitrary object stringification is not an error report');
+  });
+
+  test('explicit terminal names, codes, reasons and error text still stop failover', () => {
+    const terminal: unknown[] = [
+      new ExecutionAbortedError(),
+      { name: 'IndexingCancelledError' }, { errorName: 'AgentAdmissionNestingError' },
+      { name: 'SecurityException' }, { errorName: 'ContextTokenLimitError' },
+      { name: 'AgentCapacityError' }, { errorName: 'AgentCapacityWaitTimeoutError' },
+      { code: 'SECURITY_POLICY_VIOLATION' }, { errorCode: 'INVALID_CONFIGURATION' }, { errorCode: 'PROMPT_TOO_LARGE' },
+      { terminationReason: 'USER_CANCELLED' }, { terminationReason: 'user_canceled' },
+      { message: 'Operation cancelled by operator' }, { error: 'Task was aborted' },
+      { error: 'Invalid configuration' }, { message: 'Security policy refused the requested operation' },
+      { error: 'Prompt is too long' }, { error: 'Context token limit exceeded' },
+      { message: 'Waiting for agent capacity' }, 'Execution aborted by user request',
+    ];
+    for (const failure of terminal) {
+      assert.equal(isNonRetryableSyntheticFailure(failure), true, JSON.stringify(failure));
+    }
+    for (const failure of [
+      { name: 'AbortError', message: 'Connection closed' },
+      { code: 'ABORT_ERR', message: 'Provider timeout' },
+      { errorCode: 'ERR_CANCELED', error: 'Upstream stream interrupted' },
+      { error: 'Provider quota exceeded' }, undefined,
+    ]) assert.equal(isNonRetryableSyntheticFailure(failure), false, JSON.stringify(failure));
+  });
 });
 
 describe('SyntheticRoutingService', () => {
@@ -498,6 +545,75 @@ describe('SyntheticRoutingService', () => {
     );
     assert.equal(large.taskCalls.length, 1);
     assert.equal(small.taskCalls.length, 0);
+  });
+
+  test('provider quota failure with an incidental test log falls back to another eligible account', async () => {
+    const db = await database();
+    const pool = config({ priorityB: 100 });
+    pool.models[0].members[1].model = 'claude-opus-4-6';
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'claude-opus-4-6');
+    const quota = 'Provider subscription usage limit reached';
+    large.taskResults.push({
+      success: false, error: quota,
+      logs: 'PASS Task was cancelled: previously persisted the draft\nPASS invalid configuration: shows the warning',
+      modifiedFiles: [], modelUsed: 'claude-opus-4-6', executionTimeMs: 1,
+    });
+    const router = service(db, pool, [large, small]);
+    const result = await router.begin({ requestedAgentAlias: 'pool' }).executeTask({
+      worktreePath: '/tmp/worktree', issueRef: { number: 1, repoOwner: 'fixture', repoName: 'repository' },
+      prompt: 'offline synthetic task fixture', githubToken: 'test-token', model: 'smart',
+    });
+
+    assert.equal(result.success, true);
+    assert.equal(large.taskCalls.length, 1);
+    assert.equal(small.taskCalls.length, 1, 'the second eligible account actually receives the task');
+    assert.equal(small.taskCalls[0].isRetry, true);
+    assert.equal(small.taskCalls[0].retryReason, quota, 'fallback reasons use the reported failure, not incidental logs');
+  });
+
+  test('analysis quota failure with an incidental log also falls back', async () => {
+    const db = await database();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const failure = {
+      response: '', modelUsed: 'claude-opus-4-6', executionTimeMs: 1, success: false,
+      error: 'Provider usage quota exceeded', logs: 'PASS prompt is too long: help text is shown',
+    };
+    large.analysisResults.push(failure);
+    const result = await service(db, config({ priorityB: 100 }), [large, small])
+      .begin({ requestedAgentAlias: 'pool' }).analyze('offline synthetic analysis fixture');
+    assert.equal(result.success, true);
+    assert.equal(result.response, 'small');
+    assert.equal(large.analyzeCalls.length, 1);
+    assert.equal(small.analyzeCalls.length, 1);
+  });
+
+  test('returned cancellation, security, configuration and context failures still stop the actual task scheduler', async () => {
+    const terminalErrors = [
+      { result: { error: 'Execution aborted by user request' }, label: 'cancellation' },
+      { result: { error: 'Run refused', errorCode: 'SECURITY_POLICY_VIOLATION' }, label: 'security' },
+      { result: { error: 'Invalid configuration' }, label: 'configuration' },
+      { result: { error: 'Prompt is too long' }, label: 'context' },
+    ];
+    for (const { result: fields, label } of terminalErrors) {
+      const db = await database();
+      const large = direct('large', 'claude-opus-4-6');
+      const small = direct('small', 'gpt-5-mini');
+      const terminal: AgentExecutionResult = {
+        success: false, logs: 'Earlier attempt encountered a provider usage quota', modifiedFiles: [],
+        modelUsed: 'claude-opus-4-6', executionTimeMs: 1, ...fields,
+      };
+      large.taskResults.push(terminal);
+      const result = await service(db, config({ priorityB: 100 }), [large, small])
+        .begin({ requestedAgentAlias: 'pool' }).executeTask({
+          worktreePath: '/tmp/worktree', issueRef: { number: 1, repoOwner: 'fixture', repoName: 'repository' },
+          prompt: 'offline synthetic terminal fixture', githubToken: 'test-token', model: 'smart',
+        });
+      assert.equal(result, terminal, label);
+      assert.equal(large.taskCalls.length, 1, label);
+      assert.equal(small.taskCalls.length, 0, label);
+    }
   });
 
   test('implementation failover preserves virtual task identity and records each physical container', async () => {
