@@ -10,6 +10,7 @@ import { PLUGINS_ROOT, getOfficialPlugin, loadPluginHandlers } from '../src/inde
 import { createTestPluginContext, type ScriptedHttpResponse } from '../testing/index.js';
 import { NOTIFICATION_KINDS } from '../_shared/notifications.js';
 import { issueTitle, quotedRequest, slackPlainText } from '../slack/mentions.js';
+import { COMMAND_LEASE_MS, beginCommand, mentionKey, moveCommand, readMention } from '../slack/mentionRecords.js';
 import { MAX_THREADS, findThread, rememberThread } from '../slack/threads.js';
 import { CHAT_FIXTURE_EVENTS, CHAT_FIXTURE_SETTINGS, eventInput } from './fixtures/chatEvents.js';
 
@@ -211,8 +212,12 @@ test('concurrent signed-event redeliveries share a backend source ID and send on
   const k = await kit(grants('', 'U0ALLOWED'));
   await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
   const input = threadInput('Include a mobile check');
-  const results = await Promise.all([0, 1, 2].map(() => k.onSlackEvent(input, k.ctx)));
-  assert.equal(results.filter(x => x.outcome === 'followup').length, 1);
+  const results = await Promise.allSettled([0, 1, 2].map(() => k.onSlackEvent(input, k.ctx)));
+  assert.equal(results.filter(x => x.status === 'fulfilled' && x.value.outcome === 'followup').length, 1);
+  assert.equal(k.calls.length, 1, 'a concurrent replay cannot run ahead and post an unconfirmed outcome');
+  for (const x of results) if (x.status === 'rejected') assert.equal(x.reason.retryAfterMs, COMMAND_LEASE_MS);
+  assert.equal((await k.onSlackEvent(input, k.ctx)).outcome, 'duplicate');
+  assert.match(String(k.posted()[0].text), /queued/);
   assert.equal(k.posted().length, 1);
   assert.deepEqual([...new Set(k.calls.map(c => c.args[4]))], ['slack:T0ACME:C0APICHAN:1763301650.000200']);
 });
@@ -464,4 +469,43 @@ test('no message contains code, logs, prompt text, tool output or credentials (s
     for (const word of ['Traceback', 'xoxb-', 'diff --git', 'prompt', 'Users land on']) assert.equal(sent.includes(word), false, `${word} in ${sent}`);
   }
   assert.equal(JSON.stringify({ logs: k.logs, results, state: [...k.state] }).includes(SENTINEL), false, 'nor the log lines, results or state');
+});
+
+test('a linked commands message must directly address the uniquely authorized workspace bot before any work or reply', async () => {
+  for (const variant of ['quote', 'third-person', 'wrong-bot', 'missing', 'wrong-team', 'ambiguous', 'code']) {
+    const k = await kit(grants('U0ALLOWED', 'U0ALLOWED'));
+    await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    const input = threadInput('status?'), body = JSON.parse(input.body);
+    if (variant === 'quote') body.event.text = '> ' + body.event.text;
+    if (variant === 'third-person') body.event.text = 'You can ask ' + body.event.text;
+    if (variant === 'code') body.event.text = '`' + body.event.text + '`';
+    if (variant === 'wrong-bot') body.event.text = '<@U0OTHER> ' + body.event.text;
+    if (variant === 'missing') body.authorizations = [];
+    if (variant === 'wrong-team') body.authorizations[0].team_id = 'T0OTHER';
+    if (variant === 'ambiguous') body.authorizations.push({ ...body.authorizations[0], user_id: 'U0OTHER' });
+    assert.equal((await k.onSlackEvent({ ...input, body: JSON.stringify(body) }, k.ctx)).outcome, 'ignored', variant);
+    assert.equal(k.calls.length + k.requests.length, 0, variant);
+  }
+  for (const [phrase, expected] of [['status?', 'status'], ['what is the status?', 'status'], ['help!', 'help'], ['> status', 'refused'], ['`status`', 'refused'], ['status?! task', 'refused'], ['Can you add a regression test?', 'followup']]) {
+    const k = await kit(grants('U0ALLOWED', 'U0ALLOWED'));
+    await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+    assert.equal((await k.onSlackEvent(threadInput(phrase), k.ctx)).outcome, expected, phrase);
+    assert.equal(k.calls.filter(c => c.operation === 'followUpLinkedWork').length, Number(expected === 'followup'), phrase);
+  }
+});
+
+test('a stalled command can be recovered before posting and cannot be acknowledged by its old owner', async () => {
+  const k = await kit(grants('U0ALLOWED', ''));
+  const m = 'C0APICHAN:1763301650.000200', r = 'acme/api';
+  await rememberThread(k.ctx, r, 101, 'issue', 'C0APICHAN', THREAD);
+  assert.equal(await beginCommand(k.ctx, m, r, 'first'), 'acquired');
+  assert.equal(await beginCommand(k.ctx, m, r, 'other'), 'busy');
+  const stalled = await readMention(k.ctx, m);
+  await k.ctx.state.set(mentionKey(m), [{ ...stalled, at: Date.now() - COMMAND_LEASE_MS - 1 }] as unknown as PluginJsonValue);
+  assert.equal(await beginCommand(k.ctx, m, 'acme/other', 'foreign'), 'duplicate');
+  assert.equal((await k.onSlackEvent(threadInput('status'), k.ctx)).outcome, 'status');
+  assert.equal(await moveCommand(k.ctx, m, 'first', 'executing', 'release'), false);
+  assert.equal(await moveCommand(k.ctx, m, 'first', 'executing', 'posting'), false);
+  assert.equal(k.calls.length, 1);
+  assert.equal(k.posted().length, 1);
 });

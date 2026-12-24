@@ -256,3 +256,5 @@ Checked while implementing (November 2026):
 - [`usergroups.users.list` (scope `usergroups:read`)](https://docs.slack.dev/reference/methods/usergroups.users.list)
 - [App manifests](https://docs.slack.dev/reference/app-manifest)
 - [Tokens (bot tokens)](https://docs.slack.dev/authentication/tokens)
+
+**Who sees a reply:** Status replies are visible to everyone who can read the Slack thread. Only address the bot at the start of a message to issue a thread command. Follow-up instructions can appear on the linked GitHub item, potentially in a public repository; do not send Slack-only information.

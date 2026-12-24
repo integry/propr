@@ -2,7 +2,7 @@ import {
   cappedText, PLUGIN_REPOSITORY_PATTERN, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, PluginDeliveryError, PluginSdkError,
   type PluginContext, type PluginJsonValue, type PluginSettingValues, type PluginWebhookInput, type PluginWebhookRequest, type PluginWebhookResponse,
 } from '@propr/shared';
-import { acknowledgeContext, contextualMention } from './contextualMentions.js';
+import { contextualMention } from './contextualMentions.js';
 import { SlackApiError, deliveryFailure, permalink, postMessage, userGroupMembers } from './api.js';
 import { slackEscape } from './format.js';
 import { deleteMention, mentionExpired, readMention, reserveMention, writeMention } from './mentionRecords.js';
@@ -140,7 +140,7 @@ export function issueBody(plain: string, link: string | null): string {
 
 interface SlackEnvelope {
   type?: unknown; event_id?: unknown; team_id?: unknown;
-  authorizations?: { user_id?: unknown; is_bot?: unknown }[];
+  authorizations?: { team_id?: unknown; user_id?: unknown; is_bot?: unknown }[];
   event?: { type?: unknown; user?: unknown; bot_id?: unknown; subtype?: unknown; text?: unknown; ts?: unknown; thread_ts?: unknown; channel?: unknown };
 }
 
@@ -200,8 +200,8 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
   if (!event || event.type !== 'app_mention') return result('ignored', 'not_a_mention');
 
   const authorizations = Array.isArray(envelope.authorizations) ? envelope.authorizations : [];
-  const bot = (authorizations.find(a => a?.is_bot === true) ?? authorizations[0])?.user_id;
-  const botUserId = typeof bot === 'string' && SLACK_USER_ID.test(bot) ? bot : null;
+  const identities = new Set(authorizations.filter(a => a?.is_bot === true && a.team_id === envelope.team_id && typeof a.user_id === 'string' && SLACK_USER_ID.test(a.user_id)).map(a => a.user_id as string));
+  const botUserId = identities.size === 1 ? [...identities][0] : null;
   const user = typeof event.user === 'string' ? event.user.toUpperCase() : '';
   // A bot's message (this app's own included), an edit or any other subtype is never a request; nothing is replied.
   if (event.bot_id !== undefined || event.subtype !== undefined || !SLACK_USER_ID.test(user) || user === botUserId) return result('ignored', 'bot_message');
@@ -217,8 +217,10 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
     return result('ignored', 'expired');
   }
 
+  // An app_mention can also be quoted, addressed to another person, or mentioned in passing.
+  if (event.thread_ts !== undefined && (!botUserId || /^\s*<@([A-Z0-9]+)(?:\|[^>\n]*)?>(?=\s|$)/.exec(typeof event.text === 'string' ? event.text : '')?.[1] !== botUserId)) return result('ignored', 'not_addressed');
   const seen = await readMention(ctx, message);
-  if (seen && seen.s !== 'created') return result('duplicate', seen.s, seen.r ?? null, seen.n ?? null);
+  if (seen && seen.s !== 'created' && seen.s !== 'executing') return result('duplicate', seen.s, seen.r ?? null, seen.n ?? null);
   if (event.thread_ts === undefined && !(await allowed(ctx, user))) {
     await reply(ctx, channel, threadTs, `Sorry <@${user}>, only people on this workspace's ProPR allow-list can start tasks from Slack. Ask your ProPR administrator if you need access.`, 'the refusal');
     await writeMention(ctx, { m: message, s: 'refused' });
@@ -233,7 +235,7 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
     return result('ignored', repositories.length ? 'ambiguous_channel' : 'unmapped_channel');
   }
   const [repository] = repositories;
-  if (seen) {
+  if (seen?.s === 'created') {
     // Never replay an issue link after a channel was remapped or a person's start grant was revoked.
     if (seen.r?.toLowerCase() !== repository.toLowerCase() || event.thread_ts !== undefined) return result('duplicate', 'mapping_changed');
     if (seen.n) {
@@ -247,11 +249,7 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
   if (event.thread_ts !== undefined && !/^T[A-Z0-9]{1,30}$/.test(team)) return result('ignored', 'invalid_workspace');
   if (event.thread_ts === undefined) plain = plain.replace(/^start\s+/i, '').trim();
   const handled = await contextualMention(ctx, { repository, channel, user, ts, thread: event.thread_ts === undefined ? null : threadTs, team, plain });
-  if (handled) {
-    const ack = await acknowledgeContext(ctx, { message, repository, channel, thread: threadTs }, handled);
-    if (ack === 'duplicate') return result('duplicate', 'acknowledging');
-    return result(handled.outcome, null);
-  }
+  if (handled) return result(handled.outcome, null);
   const title = issueTitle(plain);
   if (!title) {
     await reply(ctx, channel, threadTs, 'Mention me with what you want done, for example: `@ProPR Fix the redirect after login`. The first line becomes the issue title.', 'the reply');

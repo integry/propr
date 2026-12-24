@@ -11,10 +11,11 @@ const refusal = (text: string): LinkedWorkResult => ({ outcome: 'refused', text 
 /** The entire allowlist: never split a shell command or pass arguments through to the CLI. */
 export function classifyLinkedCommand(input: string): 'status' | 'help' | 'unsupported' | 'followup' {
   const body = input.trim();
-  if (!body || /^(?:help|\?)$/i.test(body)) return 'help';
-  if (/^status$/i.test(body)) return 'status';
+  const query = body.toLowerCase().replace(/[?!.]+$/, '').trim().replace(/\s+/g, ' ');
+  if (!body || body === '?' || query === 'help') return 'help';
+  if (/^(?:status|(?:what(?:'s| is) (?:the |its )?|check (?:the )?)status|status update|any updates?)$/.test(query)) return 'status';
   // Syntactic commands need an explicit implementation; nested GitHub slash commands are not instructions.
-  if (body.length > 4_000 || /(?:^|\n)\s*\//.test(body) || /^(?:[!$`]|--|(?:propr(?:-cli)?|task|pr|goal|repo|runner|deploy|config|stop|cancel|delete|status|help|start|followup)(?:\s|$))/i.test(body)) return 'unsupported';
+  if (body.length > 4_000 || /(?:^|\n)\s*\//.test(body) || /^(?:[>!$`]|--|(?:propr(?:-cli)?|task|pr|goal|repo|runner|deploy|config|stop|cancel|delete|status|help|start|followup)(?:[\s!?.]|$))/i.test(body)) return 'unsupported';
   return 'followup';
 }
 

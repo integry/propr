@@ -137,6 +137,6 @@ test('a signed Slack thread mention adds instructions only with a grant on its m
     await s2.runner.idle();
   }
   assert.deepEqual(s2.f.calls.map(c => c.operation), ['followUpLinkedWork']);
-  assert.deepEqual(s2.f.calls[0].args.slice(0, 3), ['owner/allowed', 'issue', 11]);
+  assert.deepEqual((s2.f.calls[0].args[0] as { target: unknown }).target, { repository: 'owner/allowed', kind: 'issue', number: 11 });
   assert.match(JSON.stringify(s2.slack.requests.map(r => String(r.body))), /[Ff]ollow-up|[Ii]nstructions/);
 });

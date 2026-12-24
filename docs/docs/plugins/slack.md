@@ -190,6 +190,8 @@ issue in `acme/api`:
 The bot replies in the thread with the issue link, and the issue's pull
 request is then posted in the same thread.
 
+In a linked thread, address the bot at the start of your message. Quoting an example or mentioning the bot in passing does not invoke it. A status reply is visible to everyone who can read the thread. Follow-up instructions can appear on the linked GitHub item, potentially in a public repository; do not send Slack-only information.
+
 Nothing is created when:
 
 | Case | What happens |
