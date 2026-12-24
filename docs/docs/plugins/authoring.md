@@ -987,7 +987,7 @@ Most entries per list (`PLUGIN_LIMITS`); `text` is the longest free text such as
 
 Generated from `packages/shared/src/pluginSdk.ts` and `pluginContract.ts`. Every item is part of the compatibility contract: it is only ever added to.
 
-`ctx` members: `pluginId`, `settings`, `repositories`, `propr`, `http`, `state`, `log`, `signal`. `ctx.state` methods: `get`, `set`, `delete`, `update`, `keys`. `ctx.log` levels: `debug`, `info`, `warn`, `error`.
+`ctx` members: `pluginId`, `settings`, `repositories`, `propr`, `http`, `state`, `log`, `signal`. `ctx.state` methods: `get`, `set`, `delete`, `update`, `keys`, `updatePair`. `ctx.log` levels: `debug`, `info`, `warn`, `error`.
 
 | Operation | Permission |
 | --- | --- |
@@ -1022,7 +1022,7 @@ Handler inputs (a `?` marks an optional field):
 
 `PluginSdkError` codes: `permission_denied`, `repository_not_allowed`, `not_found`, `invalid_input`, `host_not_allowed`, `insecure_url`, `private_address`, `connection_unavailable`, `response_too_large`, `http_failed`, `state_limit`, `unavailable`.
 
-Runtime exports of the SDK module: `PLUGIN_CONNECTION_CHECK_REASON_CHARS`, `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`, `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginConnectionCheckResult`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
+Runtime exports of the SDK module: `PLUGIN_CONNECTION_CHECK_REASON_CHARS`, `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`, `PLUGIN_HANDLER_TIMEOUT_MS`, `PLUGIN_HTTP_LIMITS`, `PLUGIN_LOG_LIMITS`, `PLUGIN_PROPR_LIMITS`, `PLUGIN_PROPR_OPERATIONS`, `PLUGIN_RETRY_AFTER_LIMITS_MS`, `PLUGIN_RUNNER_MACHINE_STATES`, `PLUGIN_SDK_ERROR_CODES`, `PLUGIN_SETTING_OPTIONS_LIMITS`, `PLUGIN_STATE_LIMITS`, `PLUGIN_WEBHOOK_LIMITS`, `PluginDeliveryError`, `PluginSdkError`, `checkedPluginStatePairChanges`, `clampPluginRetryAfter`, `definePluginHandler`, `definePluginWebhookResponder`, `parsePluginConnectionCheckResult`, `parsePluginRetryAfter`, `parsePluginRunnerListResult`, `parsePluginRunnerPriceResult`, `parsePluginRunnerProvisionResult`, `parsePluginRunnerStatusResult`, `parsePluginSettingOptions`.
 
 Limits:
 

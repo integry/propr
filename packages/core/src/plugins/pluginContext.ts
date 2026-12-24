@@ -75,6 +75,11 @@ export function withoutSecretInputs(state: PluginContext['state'], secrets: read
     get: (key => state.get(key)) as PluginContext['state']['get'],
     set: async (key, value) => { refuse(key, value); return state.set(key, value); },
     update: (key, change) => state.update(key, current => { const next = change(current); if (next !== undefined) refuse(key, next); return next; }),
+    updatePair: (keys, change) => state.updatePair(keys, current => {
+      const next = change(current);
+      if (next !== undefined) { refuse(keys[0], next[0]); refuse(keys[1], next[1]); }
+      return next;
+    }),
     delete: key => state.delete(key),
     keys: prefix => state.keys(prefix),
   };

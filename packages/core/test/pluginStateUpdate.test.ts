@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { PluginContext, PluginJsonValue } from '@propr/shared';
+import { withoutSecretInputs } from '../src/plugins/pluginContext.js';
 import { pluginStateStore } from '../src/plugins/pluginStateStore.js';
 import { handOffTicket } from '../../plugins/_shared/trackerIssue.js';
 import { readTicket, ticketKey } from '../../plugins/_shared/trackerRecords.js';
@@ -45,6 +46,7 @@ test('update is refused once the installation is gone', async t => {
   await f.store.setEnabled('1', FIXTURE_ID, false);
   await f.store.uninstall('1', FIXTURE_ID, FIXTURE_ID);
   await assert.rejects(store.update('k', () => 1), { code: 'unavailable' });
+  await assert.rejects(store.updatePair(['k','other'],()=>[{kind:'set',value:1},{kind:'set',value:2}]),{code:'unavailable'});
 });
 
 test('tracker hand-offs in separate stores at the same time keep every ticket and create one issue per ticket', async t => {
@@ -68,4 +70,27 @@ test('tracker hand-offs in separate stores at the same time keep every ticket an
   assert.equal(created.length, ids.length, 'one issue per ticket');
   assert.equal(new Set(created).size, ids.length);
   for (const id of ids) assert.equal((await readTicket(ctx(stores[0]), id))?.s, 'created', id);
+});
+
+test('pair state updates preserve secret-input and cancellation fencing',async t=>{
+  const {f,stores:[store],installedAt}=await guardedStores(t,1);
+  await store.set('first','safe');await store.set('second','original');
+  const wrapped=withoutSecretInputs(store,['synthetic-secret-input']);
+  await assert.rejects(wrapped.updatePair(['first','second'],()=>[{kind:'set',value:'changed'},{kind:'set',value:'synthetic-secret-input'}]),{code:'invalid_input'});
+  assert.equal(await store.get('first'),'safe');assert.equal(await store.get('second'),'original');
+  const controller=new AbortController();
+  const guarded=pluginStateStore(f.database,FIXTURE_ID,Date.now,{installedAt,signal:controller.signal});
+  await assert.rejects(guarded.updatePair(['first','second'],()=>{controller.abort();return [{kind:'delete'},{kind:'set',value:'never'}];}),{code:'unavailable'});
+  assert.equal(await store.get('first'),'safe');assert.equal(await store.get('second'),'original');
+});
+
+test('pair updates cannot read or modify another installation’s state with the same keys',async t=>{
+  const {f,stores:[store]}=await guardedStores(t,1);
+  const other=pluginStateStore(f.database,'other-plugin');
+  await other.set('floor','other-floor');await other.set('binding','other-binding');
+  await store.updatePair(['floor','binding'],([a,b])=>{
+    assert.equal(a,undefined);assert.equal(b,undefined);
+    return [{kind:'set',value:'our-floor'},{kind:'delete'}];
+  });
+  assert.equal(await store.get('floor'),'our-floor');assert.equal(await other.get('floor'),'other-floor');assert.equal(await other.get('binding'),'other-binding');
 });

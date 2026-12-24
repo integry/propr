@@ -1,4 +1,6 @@
-import { PluginDeliveryError, parsePluginRetryAfter, recentDiscordReplies, discordWorkLink, type PluginContext, type PluginJsonValue, type StoredDiscordCommand } from '@propr/shared';
+import { PluginDeliveryError, parsePluginRetryAfter, DISCORD_THREAD_FLOOR, recentDiscordReplies, discordWorkLink, type PluginContext, type PluginJsonValue, type StoredDiscordCommand } from '@propr/shared';
+
+import { aboveDiscordFloor } from './threads.js';
 
 const object = (v: PluginJsonValue | undefined): v is Record<string,PluginJsonValue> => !!v && typeof v === 'object' && !Array.isArray(v);
 const permanent = (s: string) => new PluginDeliveryError(s, { permanent: true });
@@ -17,8 +19,10 @@ export async function reserveDiscordReply(ctx:PluginContext,job:StoredDiscordCom
   const {id,action}=job.request;
   let result:Reservation | undefined;
   let uncertain=false;
-  await ctx.state.update(key,old=>{
+  await ctx.state.updatePair([DISCORD_THREAD_FLOOR,key],([floor,old])=>{
+    result=undefined; uncertain=false;
     const fresh=old===undefined && action==='start' && job.link===null;
+    if(fresh && !aboveDiscordFloor(floor,job.request.channel)) return undefined;
     if(!fresh && !matches(old,job)) return undefined;
     const record = fresh ? {starting:id,repository:job.repository} : old as Record<string,PluginJsonValue>;
     const replies=recentDiscordReplies(record.replies,id);
@@ -29,7 +33,7 @@ export async function reserveDiscordReply(ctx:PluginContext,job:StoredDiscordCom
     if(Object.keys(replies).length>=256) return undefined;
     result={state:'execute'};
     // Allocate the maximum possible response up front, including per-key and aggregate state limits.
-    return {...record,replies:{...replies,[id]:EXECUTING}};
+    return [undefined,{kind:'set',value:{...record,replies:{...replies,[id]:EXECUTING}}}];
   });
   if(!result) throw permanent(uncertain?'The previous command or reply outcome is uncertain; check the thread before requesting again':'Thread mapping or reply capacity changed; no new work started');
   return result;

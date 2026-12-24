@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import { PLUGIN_STATE_LIMITS, PluginSdkError, type PluginJsonValue, type PluginPermission, type PluginStateStore } from '@propr/shared';
+import { PLUGIN_STATE_LIMITS, PluginSdkError, checkedPluginStatePairChanges, type PluginJsonValue, type PluginPermission, type PluginStateStore } from '@propr/shared';
 
 export const PLUGIN_STATE_TABLE = 'plugin_state';
 const KEY_PATTERN = /^[\x21-\x7e]+$/;
@@ -135,6 +135,22 @@ export function pluginStateStore(database: Knex, pluginId: string, now: () => nu
         const text = serialize(next);
         await write(trx, stateKey, text, checkSize(text));
         return JSON.parse(text) as PluginJsonValue;
+      });
+    },
+    async updatePair(keys,change):Promise<void> {
+      if(!Array.isArray(keys)||keys.length!==2||keys[0]===keys[1]||typeof change!=='function') throw new PluginSdkError('invalid_input','updatePair needs two distinct keys and a synchronous callback');
+      const [first,second]=keys.map(checkKey);
+      await fenced(async trx=>{
+        const found=await rows(trx).whereIn('state_key',[first,second]).select('state_key','value');
+        const read=(key:string)=>{const row=found.find(r=>r.state_key===key);return row?JSON.parse(row.value) as PluginJsonValue:undefined;};
+        const changes=checkedPluginStatePairChanges(change([read(first),read(second)]));
+        if(!changes)return;
+        // Remove all changed keys first, so a valid final pair never temporarily exceeds a capacity limit.
+        const actions=[{key:first,change:changes[0]},{key:second,change:changes[1]}];
+        for(const item of actions)if(item.change!==undefined)await rows(trx).where({state_key:item.key}).delete();
+        for(const item of actions)if(item.change?.kind==='set'){
+          const text=serialize(item.change.value);await write(trx,item.key,text,checkSize(text));
+        }
       });
     },
     async delete(key: string): Promise<boolean> {

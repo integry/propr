@@ -1,11 +1,11 @@
 import {
-  PluginDeliveryError, discordCommandRepository, discordDeliveryId, discordThreadKey, discordWorkLink, storedDiscordCommand, validDiscordId,
+  PluginDeliveryError, DISCORD_THREAD_FLOOR, discordCommandRepository, discordDeliveryId, discordThreadKey, discordWorkLink, storedDiscordCommand, validDiscordId,
   type PluginContext, type PluginEventInput, type PluginWebhookInput, type StoredDiscordCommand,
 } from '@propr/shared';
 import { deliverChatNotification } from '../_shared/chatDelivery.js';
 import { neutralizeGitHubMentions } from '../_shared/githubMentions.js';
 import { classifyLinkedCommand, runLinkedWorkCommand } from '../_shared/linkedWorkCommands.js';
-import { makeRoomForThread } from './threads.js';
+import { aboveDiscordFloor, makeRoomForThread } from './threads.js';
 import { postThreadResult, reserveDiscordReply, recordDiscordReply } from './replies.js';
 import { DISCORD } from './format.js';
 
@@ -32,7 +32,9 @@ export async function notifyDiscord(input: PluginEventInput, ctx: PluginContext)
     // Discord assigns a thread created from a message that message's ID. Never parse work IDs out of user text.
     try {
       if (!await makeRoomForThread(ctx, key, msg.id)) { ctx.log.warn('Notification delivered without a thread binding: thread capacity reached'); return; }
-      await ctx.state.update(key, old => old === undefined ? { repository: event.repository.toLowerCase(), kind: 'pull_request', number: event.prNumber! } : undefined);
+      const messageId=msg.id;
+      await ctx.state.updatePair([DISCORD_THREAD_FLOOR,key],([floor,old])=>old===undefined&&aboveDiscordFloor(floor,messageId)?
+        [undefined,{kind:'set',value:{repository:event.repository.toLowerCase(),kind:'pull_request',number:event.prNumber!}}]:undefined);
     } catch { ctx.log.warn('Notification delivered without a thread binding; check Discord state capacity and permissions'); }
   });
 }

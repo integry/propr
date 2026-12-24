@@ -1,12 +1,17 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { discordDeliveryId, discordThreadKey } from '@propr/shared';
+import { DISCORD_THREAD_FLOOR, discordDeliveryId, discordThreadKey, type PluginWebhookInput } from '@propr/shared';
 import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { PluginWebhookReceiver } from '../src/plugins/pluginWebhookReceiver.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
 import { pluginWebhookEndpoints } from '../src/plugins/pluginWebhooks.js';
 import { PluginCommandRunner } from '../src/plugins/pluginCommandDeliveries.js';
+
+import { pluginStateStore } from '../src/plugins/pluginStateStore.js';
+import { createTestPluginContext } from '../../plugins/testing/index.js';
+import { handleDiscordCommand } from '../../plugins/discord/commands.js';
+import { makeRoomForThread } from '../../plugins/discord/threads.js';
 
 const app = '123456789012345678', guild = '223456789012345678', parent = '323456789012345678', thread = '423456789012345678', actor = '523456789012345678';
 const repo = 'owner/allowed', now = 1762992000000;
@@ -111,4 +116,33 @@ test('disable and re-enable scrubs pending Discord input without scrubbing unrel
   await f.store.setEnabled('1','discord',false);await f.store.setEnabled('1','discord',true);
   const done=await f.rows().where({delivery_id:old.delivery_id}).first(); assert.equal(done.status,'failed'); assert.equal(done.command_input,null);
   assert.equal((await f.rows().where({delivery_id:'unrelated-command'}).first()).command_input,'ordinary command');
+});
+
+test('two signed starts queued before binding cannot create a fresh issue after a concurrent retirement',async t=>{
+  const f=await fixture(t);const first=incoming('start',100),second=incoming('start',101);
+  for(const payload of [first,second]){const ack=await f.send(payload);assert.ok(ack.afterFlush);await ack.afterFlush();}
+  const worker=new PluginCommandRunner({...f.options,now:()=>now,batchSize:1,lookup:async()=>[{address:'93.184.216.34',family:4}],transport:async()=>({status:200,headers:{},body:Buffer.from('{}')})});
+  assert.equal(await worker.pass(),1);assert.equal(f.calls.filter(c=>c.operation==='createIssue').length,1);
+  const stores=[pluginStateStore(f.database,'discord'),pluginStateStore(f.database,'discord')];
+  const key=discordThreadKey(app,guild,parent,thread);
+  for(let i=1;i<200;i++)await stores[1].set(discordThreadKey(app,guild,parent,String(BigInt(thread)+BigInt(i))),{repository:repo,kind:'issue',number:i});
+  const kit=createTestPluginContext({settings,pluginId:'discord',repositories:[repo]});
+  const other={...kit.ctx,state:stores[1]}; const next=String(BigInt(thread)+201n),newKey=discordThreadKey(app,guild,parent,next);
+  let interleaved=false;
+  const stale={...stores[0],get:async <T extends import('@propr/shared').PluginJsonValue=import('@propr/shared').PluginJsonValue>(readKey:string)=>{
+    const value=await stores[0].get<T>(readKey);
+    if(readKey===key&&!interleaved){
+      interleaved=true;assert.ok(value);assert.ok(await makeRoomForThread(other,newKey,next));
+      assert.equal(await stores[1].get(DISCORD_THREAD_FLOOR),thread);assert.equal(await stores[1].get(key),undefined);
+    }
+    return value;
+  }};
+  const delayedWorker=new PluginCommandRunner({...f.options,now:()=>now,run:async(_target,_handler,input)=>{
+    try {await handleDiscordCommand(input as PluginWebhookInput,{...kit.ctx,state:stale});return {outcome:'succeeded',durationMs:0,timedOut:false,error:null,logs:[]};}
+    catch(error){return {outcome:'failed',durationMs:0,timedOut:false,permanent:true,error:String(error),logs:[]};}
+  }});
+  assert.equal(await delayedWorker.pass(),1);assert.ok(interleaved);
+  assert.equal(kit.calls.filter(c=>c.operation==='createIssue').length,0);
+  assert.equal(await stores[0].get(key),undefined,'no pinned fresh reservation on the retired thread');
+  assert.equal((await f.rows().where({delivery_id:discordDeliveryId(second.id)}).first()).status,'failed');
 });
