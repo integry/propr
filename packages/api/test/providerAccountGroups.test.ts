@@ -51,3 +51,10 @@ test('operator opt-in is per provider; both endpoints guard access and do not wr
   assert.deepEqual(await loadProviderAccountGroups(db), []);
   assert.deepEqual(await loadSyntheticAgents(db), []);
 });
+
+test('direct updates cannot introduce an identity collision with a native route; existing accounts can still be edited', async () => {
+  const { validateDirectAgentUpdateIntegrity } = await import('../routes/configRoutesAgentsIntegrity.js');
+  const colliding = { id: 'provider-accounts/codex', type: 'codex' as const, alias: 'my-account', enabled: true, configPath: '/fixture', dockerImage: '', supportedModels: [] };
+  assert.equal(validateDirectAgentUpdateIntegrity([], [colliding], [])?.status, 409);
+  assert.equal(validateDirectAgentUpdateIntegrity([colliding], [colliding], []), undefined);
+});
