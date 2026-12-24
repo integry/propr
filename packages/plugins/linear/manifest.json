@@ -3,7 +3,7 @@
   "id": "linear",
   "name": "Linear",
   "description": "Hands Linear tickets to ProPR and keeps them in sync. Adding the trigger label (propr by default) to a ticket of a mapped team or project creates one GitHub issue with the ProPR trigger label, so ProPR starts a task. ProPR then comments on the ticket as the task starts, its pull request opens, the review reaches its goal, the pull request merges or closes, or the task fails, and can move the ticket to a workflow state. No code or logs are posted.",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "category": "issue-tracking",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/linear",
   "icon": "icon.svg",
@@ -11,7 +11,9 @@
     "events.read",
     "issues.create",
     "issues.read",
-    "pull_requests.read"
+    "pull_requests.read",
+    "tasks.read",
+    "tasks.followup"
   ],
   "connections": [
     {
@@ -53,6 +55,26 @@
         "optionsFrom": "projectOptions",
         "label": "Repository projects",
         "help": "Optional: map a repository to a Linear project. A ticket in a mapped project goes to its repository, whatever its team; other tickets follow Repository teams."
+      },
+      "labelStartPolicy": {
+        "type": "string", "enum": ["listed-users", "project-editors"], "default": "listed-users",
+        "label": "Who may start work with a label?",
+        "help": "Listed users: only the repository’s Start work user IDs may hand off a ticket; empty means nobody. Project editors: anyone able to add the trigger label can start work, including automation. This preserves the older label workflow on upgrade. Neither mode grants ticket-comment permissions."
+      },
+      "repositoryStartAuthors": {
+        "type": "object", "format": "repository-map", "additionalProperties": { "type": "string" },
+        "label": "Start work user IDs (listed-users policy)",
+        "help": "Map each repository to comma-separated Linear user author IDs allowed to start work by adding the trigger label. Only applies under listed-users. Empty means nobody. Grant status and follow-up access separately."
+      },
+      "repositoryStatusAuthors": {
+        "type": "object", "format": "repository-map", "additionalProperties": { "type": "string" },
+        "label": "Who may request work status",
+        "help": "Optional: enter comma-separated Linear user IDs for each repository. Only these people may request status with a literal @ProPR status comment on a linked ticket. Empty grants nobody. Select Comments on the signed Linear team webhook."
+      },
+      "repositoryFollowupAuthors": {
+        "type": "object", "format": "repository-map", "additionalProperties": { "type": "string" },
+        "label": "Who may submit follow-ups",
+        "help": "Optional: enter comma-separated Linear user IDs for each repository. Only these people may request changes to existing linked work with a plain-text @ProPR comment. Independent from status access; empty grants nobody."
       },
       "triggerLabel": {
         "type": "string",

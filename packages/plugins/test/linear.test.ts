@@ -28,6 +28,7 @@ const GQL = fixture<{ tickets: Record<string, Answer>; teams: Answer; projects: 
 const answer = (value: Answer): ScriptedHttpResponse => ('json' in value || 'status' in value ? value : { json: value as PluginJsonValue });
 
 const BASE_SETTINGS: PluginSettingValues = {
+  labelStartPolicy: 'project-editors',
   repositoryTeams: { 'acme/api': HOOKS.ids.teams.ENG, 'acme/design': HOOKS.ids.teams.DES },
   repositoryProjects: { 'acme/onboarding': HOOKS.ids.project },
   openedState: 'In Review', mergedState: 'Done',
@@ -168,9 +169,9 @@ test('unmapped tickets, other label changes, a removed label, other updates, oth
   assert.deepEqual(k.linear().map(g => g.variables.id), [HOOKS.ids.tickets.mapped]);
 
   // A team mapped by key is found once the ticket is read; a team mapped to two repositories hands nothing over.
-  const byKey = await kit({ repositoryTeams: { 'acme/ops': 'ops' } });
+  const byKey = await kit({ labelStartPolicy: 'project-editors', repositoryTeams: { 'acme/ops': 'ops' } });
   assert.equal((await byKey.onLinearWebhook(webhook('unmapped'), byKey.ctx) as { repository: string }).repository, 'acme/ops');
-  const twice = await kit({ repositoryTeams: { 'acme/api': HOOKS.ids.teams.ENG, 'acme/web': HOOKS.ids.teams.ENG } });
+  const twice = await kit({ labelStartPolicy: 'project-editors', repositoryTeams: { 'acme/api': HOOKS.ids.teams.ENG, 'acme/web': HOOKS.ids.teams.ENG } });
   assert.deepEqual((await twice.onLinearWebhook(webhook('labelAdded'), twice.ctx) as { reason: string }).reason, 'ambiguous');
   assert.equal(twice.issues().length, 0);
 });
@@ -513,4 +514,23 @@ test('ticket records stay within the state limits: many tickets spread over the 
   assert.ok(keys.length <= TICKET_SHARDS && keys.length > 1);
   const { readTicket } = await import('../_shared/trackerRecords.js');
   for (const id of created) assert.equal((await readTicket(k.ctx, id))?.s, 'created');
+});
+
+test('label start uses its own per-repository authenticated actor grant, never ticket owner, status or follow-up permissions', async () => {
+  const author = 'f7a3a885-3783-4870-9ace-c949cc55cc03';
+  const base = webhook('labelAdded');
+  const body = JSON.parse(base.body);
+  const event = (actor: unknown) => ({ ...base, body: JSON.stringify({ ...body, actor }) });
+  for (const [actor, grants, expected] of [
+    [{ type: 'user', id: author }, { 'acme/api': author }, true],
+    [{ type: 'user', id: author }, undefined, false],
+    [{ type: 'user', id: author }, { 'acme/api': '' }, false],
+    [{ type: 'application', id: author }, { 'acme/api': author }, false],
+    [null, { 'acme/api': author }, false],
+    [{ type: 'user', id: author }, { 'acme/web': author }, false],
+  ] as const) {
+    const k = await kit({ ...BASE_SETTINGS, labelStartPolicy: 'listed-users', repositoryStatusAuthors: { 'acme/api': author }, ...(grants && { repositoryStartAuthors: { ...grants } }) });
+    await k.onLinearWebhook(event(actor), k.ctx);
+    assert.equal(k.issues().length, Number(expected));
+  }
 });

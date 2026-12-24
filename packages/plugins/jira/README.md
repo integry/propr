@@ -207,3 +207,43 @@ Use a Jira Cloud site you can experiment in and a test repository.
 - Rovo MCP server and its API token authentication:
   https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/,
   https://support.atlassian.com/atlassian-rovo-mcp-server/docs/configuring-authentication-via-api-token/
+
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+The signed event must also explicitly prove the trigger label was added; a partial event does not qualify just because the ticket currently has the label.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
+## Optional: follow up on a linked ticket
+
+Grants control who can invoke commands. Everyone who can see the ticket can see the
+status or acknowledgment. Accepted follow-up instructions may also be posted on
+the linked GitHub PR, including in a public repository. Do not send confidential
+ticket-only information as a command.
+
+Leave the two **Who may…** ticket-command settings empty to leave this off.
+For each repository that should accept commands, grant **request work status**
+and/or **submit follow-ups** to specific Atlassian account IDs (comma-separated).
+Use stable account IDs, not account names or email addresses. Approve the new
+ProPR permissions `tasks.read` and `tasks.followup` on upgrade; the existing
+Jira Browse and Add comments permissions suffice. In the **same signed
+webhook**, subscribe to **Comment created** for the test project. Retain the
+existing issue events if you use label handoff.
+
+Only Jira Software projects support these comment commands. Service Management internal notes and unverified project types are excluded. This does not change existing label-based intake.
+
+On a Jira Software ticket previously handed off by this installation:
+
+- Type the literal prefix in a **new plain-text comment**: `@ProPR status` or
+  `@ProPR Also cover the mobile flow`. Do not select a Jira user's mention.
+- The current project must still map uniquely to the recorded repository.
+  ProPR replies on the ticket, without creating another GitHub issue; it never
+  takes the target from a ticket title, a link, or command text.
+- Edits, quotations, app actors and restricted/internal comments do nothing.
+  Missing or ambiguous work cannot start a second task. Replies contain fixed
+  status or acknowledgment text, never task instructions or logs.

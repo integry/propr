@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import { PLUGINS_ROOT, loadPluginHandlers } from '../../plugins/src/index.js';
+import { assertSignedTrackerCommands, assertSignedTrackerIntake } from './helpers/trackerSignedCommands.js';
 import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { pluginWebhookEndpoints, verifyPluginWebhook } from '../src/plugins/pluginWebhooks.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
@@ -44,6 +45,7 @@ function jiraTransport() {
     const json = route.startsWith(`/rest/api/3/issue/${HOOKS.ids.tickets.mapped}?`) ? REST.tickets.mapped
       : route.startsWith('/rest/api/3/project/search?startAt=0&') ? REST.projects[0]
         : route.startsWith('/rest/api/3/project/search?startAt=2&') ? REST.projects[1] : null;
+    if (route === '/rest/api/3/project/search?id=10000&maxResults=1') return { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ values: [{ id: '10000', key: 'ENG', projectTypeKey: 'software' }] })) };
     if (request.method === 'POST' && route === `/rest/api/3/issue/${HOOKS.ids.tickets.mapped}/comment`) return { status: 201, headers: {}, body: Buffer.from('{"id":"9001"}') };
     return json ? { status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(json)) } : { status: 404, headers: {}, body: Buffer.from('{}') };
   };
@@ -55,7 +57,7 @@ async function setup(t: TestContext, options: { enabled?: boolean; apiToken?: bo
   const connections: Record<string, string> = { 'webhook-secret': HOOKS.webhookSecret, ...(options.apiToken === false ? {} : { 'api-token': CREDENTIAL }) };
   const f = await pluginHandlerFixture(t, {
     pluginId: 'jira', official: true, repositories: null, connections, enabled: options.enabled, hostLookup: lookup,
-    settings: { siteUrl: SITE, ...(options.scoped && { tokenMode: 'scoped' }), repositoryProjects: { 'owner/allowed': 'ENG' } },
+    settings: { labelStartPolicy: 'project-editors', siteUrl: SITE, ...(options.scoped && { tokenMode: 'scoped' }), repositoryProjects: { 'owner/allowed': 'ENG' } },
   });
   const jira = jiraTransport();
   const handlers = (id: string) => loadPluginHandlers(id, { includeDevelopment: false });
@@ -193,4 +195,49 @@ test('a scoped webhook hands off with the real site link, then sync-back comment
   assert.equal(write.url.href, `https://api.atlassian.com/ex/jira/${CLOUD_ID}/rest/api/3/issue/${HOOKS.ids.tickets.mapped}/comment`);
   assert.equal(write.headers.authorization, `Basic ${Buffer.from(CREDENTIAL).toString('base64')}`);
   assert.ok(!JSON.stringify(sync).includes(API_TOKEN));
+});
+
+test('signed Jira comments route status and follow-up to the original handoff and acknowledge each once', async t => {
+  const s = await setup(t, { scoped: true });
+  const author = 'atlassian:abc123';
+  const acl = { 'owner/allowed': author };
+  await s.f.store.updateSettings('1', 'jira', { siteUrl: SITE, tokenMode: 'scoped', repositoryProjects: { 'owner/allowed': 'ENG' },
+    labelStartPolicy: 'project-editors', repositoryStatusAuthors: acl, repositoryFollowupAuthors: acl });
+  const label = HOOKS.requests.labelAdded;
+  await assertSignedTrackerCommands(t, s, { provider: 'jira', secret: HOOKS.webhookSecret, receivedAt: HOOKS.receivedAt,
+    label: { body: label.body, headers: headers(label) },
+    comment: (now, index, text) => ({ webhookEvent: 'comment_created', comment: { id: String(701 + index), created: new Date(now).toISOString(),
+      self: SITE + '/rest/api/3/issue/ENG-123/comment/' + (701 + index), author: { accountType: 'atlassian', accountId: author }, body: text } }),
+    headers: (sig, identifier) => headers({ signature: 'sha256=' + sig, identifier, body: '' }),
+    replies: () => s.jira.requests.filter(r => r.method === 'POST' && r.url.pathname.endsWith('/comment')).map(r => r.body!.toString()),
+  });
+});
+
+
+test('signed Jira listed-user intake requires explicit proof the actor added the trigger; legacy mode keeps fallback', async t => {
+  for (const [label, expected, policy] of [
+    ['create explicit', true, 'listed-users'], ['create missing', false, 'listed-users'],
+    ['create malformed', false, 'listed-users'], ['update explicit', true, 'listed-users'],
+    ['update missing before', false, 'listed-users'], ['update missing after', false, 'listed-users'],
+    ['create missing', true, 'project-editors'],
+  ] as const) {
+    await t.test(label + ' ' + policy, async sub => {
+      const fixture = await setup(sub);
+      const actor = 'atlassian:operator';
+      await fixture.f.store.updateSettings('1', 'jira', { siteUrl: SITE, repositoryProjects: { 'owner/allowed': 'ENG' },
+        labelStartPolicy: policy, repositoryStartAuthors: { 'owner/allowed': actor } });
+      const e = JSON.parse(HOOKS.requests.labelAdded.body);
+      e.user = { accountType: 'atlassian', accountId: actor, active: true };
+      if (label.startsWith('create')) {
+        e.webhookEvent = 'jira:issue_created'; delete e.changelog;
+        if (label.includes('missing')) delete e.issue.fields.labels;
+        if (label.includes('malformed')) e.issue.fields.labels = ['propr', null];
+      } else {
+        if (label.includes('missing before')) delete e.changelog.items[0].fromString;
+        if (label.includes('missing after')) delete e.changelog.items[0].toString;
+      }
+      await assertSignedTrackerIntake(sub, fixture, { provider: 'jira', secret: HOOKS.webhookSecret, receivedAt: HOOKS.receivedAt, expected, payload: e,
+        headers: (sig, identifier) => headers({ signature: 'sha256=' + sig, identifier, body: '' }) });
+    });
+  }
 });

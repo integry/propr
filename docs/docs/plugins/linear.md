@@ -195,3 +195,26 @@ events go ahead.
 | `… mapped to several repositories` | Map the team or project to one repository only. |
 | `Ignored a Linear webhook whose webhookTimestamp is more than a minute…` | Check the ProPR server's clock. |
 | A delivery is refused with 401 | The signing secret in ProPR does not match the webhook's in Linear. |
+
+### Who may start work by adding a label?
+
+New installations use **listed-users**: set **Start work user IDs** for each
+repository before testing the trigger label. Only the verified human actor
+who created/labeled the ticket is checked, not the reporter or assignee.
+The signed event must also explicitly prove the trigger label was added; a partial event does not qualify just because the ticket currently has the label.
+An empty list cannot start work. These permissions do not grant status or
+follow-up access. Existing installations retain **project-editors**, which
+trusts anyone or any automation able to add the trigger label. To restrict
+a legacy installation, fill in the lists and switch to **listed-users**.
+
+### Follow up without a task ID
+
+Grants determine who may invoke commands, not who may see the reply. Anyone who can view the ticket can view its status or acknowledgment. Accepted follow-up instructions may be posted on the linked GitHub PR, including in a public repository; do not send confidential ticket-only content as a command.
+
+To opt in, set separate **Who may request work status** and **Who may submit
+follow-ups** account IDs for each repository. An empty list grants no access.
+Subscribe the signed webhook to new comments in the mapped project or team,
+then type a new comment on a linked ticket, for example `@ProPR status` or
+`@ProPR Also test the mobile layout`. Use the literal prefix, not a person
+mention. ProPR answers on that ticket; it does not open a new issue. On upgrade,
+approve the requested ProPR task permissions before testing.

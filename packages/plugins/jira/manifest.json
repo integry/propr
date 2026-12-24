@@ -3,7 +3,7 @@
   "id": "jira",
   "name": "Jira Cloud",
   "description": "Hands Jira Cloud tickets to ProPR and keeps them in sync. Adding the trigger label (propr by default) to a ticket of a mapped project creates one GitHub issue with the ProPR trigger label, so ProPR starts a task. ProPR then comments on the ticket as the task starts, its pull request opens, the review reaches its goal, the pull request merges or closes, or the task fails, and can move the ticket to a workflow status. No code or logs are posted. Jira Data Center is not supported.",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "category": "issue-tracking",
   "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/jira",
   "icon": "icon.svg",
@@ -11,7 +11,9 @@
     "events.read",
     "issues.create",
     "issues.read",
-    "pull_requests.read"
+    "pull_requests.read",
+    "tasks.read",
+    "tasks.followup"
   ],
   "connections": [
     {
@@ -59,6 +61,26 @@
         "optionsFrom": "projectOptions",
         "label": "Repository projects",
         "help": "Map a repository (owner/repo) to the Jira project whose tickets go there. Choices are loaded from Jira once the site URL and API token are set; a project key such as ENG also works. A project mapped to several repositories hands over nothing. Tickets of unmapped projects are ignored."
+      },
+      "labelStartPolicy": {
+        "type": "string", "enum": ["listed-users", "project-editors"], "default": "listed-users",
+        "label": "Who may start work with a label?",
+        "help": "Listed users: only the repository’s Start work user IDs may hand off a ticket; empty means nobody. Project editors: anyone able to add the trigger label can start work, including automation. This preserves the older label workflow on upgrade. Neither mode grants ticket-comment permissions."
+      },
+      "repositoryStartAuthors": {
+        "type": "object", "format": "repository-map", "additionalProperties": { "type": "string" },
+        "label": "Start work user IDs (listed-users policy)",
+        "help": "Map each repository to comma-separated Jira account author IDs allowed to start work by adding the trigger label. Only applies under listed-users. Empty means nobody. Grant status and follow-up access separately."
+      },
+      "repositoryStatusAuthors": {
+        "type": "object", "format": "repository-map", "additionalProperties": { "type": "string" },
+        "label": "Who may request work status",
+        "help": "Optional: enter comma-separated Jira account IDs for each repository. Only these people may request status with a literal @ProPR status comment on a linked ticket. Empty grants nobody. Select Comment created on the signed Jira webhook."
+      },
+      "repositoryFollowupAuthors": {
+        "type": "object", "format": "repository-map", "additionalProperties": { "type": "string" },
+        "label": "Who may submit follow-ups",
+        "help": "Optional: enter comma-separated Jira account IDs for each repository. Only these people may request changes to existing linked work with a plain-text @ProPR comment. Independent from status access; empty grants nobody."
       },
       "triggerLabel": {
         "type": "string",
