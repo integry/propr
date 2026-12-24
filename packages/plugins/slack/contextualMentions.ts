@@ -1,17 +1,9 @@
-import { SLACK_USER_ID, type PluginContext, type PluginSettingValues } from '@propr/shared';
+import { slackRepositoryGrantUsers, type PluginContext, type PluginSettingValues } from '@propr/shared';
 import { classifyLinkedCommand, LINKED_WORK_HELP, runLinkedWorkCommand, type LinkedWorkGrants, type LinkedWorkResult } from '../_shared/linkedWorkCommands.js';
 import { linkedThreadTarget } from './threads.js';
 
-function hasGrant(settings: PluginSettingValues, key: string, repo: string, user: string) {
-  const map = settings[key];
-  if (!map || Array.isArray(map) || typeof map !== 'object') return false;
-  const matches = Object.entries(map).filter(([name]) => name.toLowerCase() === repo.toLowerCase());
-  if (matches.length !== 1 || typeof matches[0][1] !== 'string') return false;
-  const ids = matches[0][1].trim().split(/[\s,]+/);
-  return ids.length > 0 && ids.every(id => SLACK_USER_ID.test(id)) && ids.includes(user);
-}
 export function linkedGrants(settings: PluginSettingValues, repo: string, user: string): LinkedWorkGrants {
-  return { allowStatus: hasGrant(settings, 'repositoryStatusUsers', repo, user), allowFollowup: hasGrant(settings, 'repositoryFollowupUsers', repo, user) };
+  return { allowStatus: slackRepositoryGrantUsers(settings, 'repositoryStatusUsers', repo).includes(user), allowFollowup: slackRepositoryGrantUsers(settings, 'repositoryFollowupUsers', repo).includes(user) };
 }
 
 export async function contextualMention(ctx: PluginContext, input: { repository: string; channel: string; user: string; ts: string; thread: string | null; team: string; plain: string }): Promise<LinkedWorkResult | null> {

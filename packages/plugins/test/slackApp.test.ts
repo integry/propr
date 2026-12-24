@@ -207,6 +207,16 @@ test('refuses unmapped, multi-target, remapped, unauthorized or command-like thr
   }
 });
 
+test('concurrent signed-event redeliveries share a backend source ID and send one contextual acknowledgment', async () => {
+  const k = await kit(grants('', 'U0ALLOWED'));
+  await rememberThread(k.ctx, 'acme/api', 101, 'issue', 'C0APICHAN', THREAD);
+  const input = threadInput('Include a mobile check');
+  const results = await Promise.all([0, 1, 2].map(() => k.onSlackEvent(input, k.ctx)));
+  assert.equal(results.filter(x => x.outcome === 'followup').length, 1);
+  assert.equal(k.posted().length, 1);
+  assert.deepEqual([...new Set(k.calls.map(c => c.args[4]))], ['slack:T0ACME:C0APICHAN:1763301650.000200']);
+});
+
 test('a simultaneous retry of one top-level request reserves only one issue', async () => {
   const k = await kit();
   const events = await Promise.all([0, 1, 2].map(() => k.onSlackEvent(webhookInput('mention'), k.ctx)));

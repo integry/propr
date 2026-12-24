@@ -8,6 +8,7 @@ import { pluginHandlerFixture } from './helpers/pluginHandlerFixture.js';
 import { pluginWebhookEndpoints, verifyPluginWebhook } from '../src/plugins/pluginWebhooks.js';
 import { PluginWebhookRunner } from '../src/plugins/pluginWebhookRunner.js';
 import { PluginWebhookReceiver } from '../src/plugins/pluginWebhookReceiver.js';
+import { pluginStateStore } from '../src/plugins/pluginStateStore.js';
 import { listPluginActivity } from '../src/plugins/pluginDeliveries.js';
 import type { PluginHttpTransport, PluginHttpTransportRequest } from '../src/plugins/pluginHttp.js';
 
@@ -117,4 +118,25 @@ test('the receiver answers the URL verification challenge, refuses unsigned or s
   assert.deepEqual(deliveries.map(d => [d.kind, d.status, d.handler]), [['webhook', 'succeeded', 'onSlackEvent'], ['webhook', 'succeeded', 'onSlackEvent']]);
   assert.equal(JSON.stringify(deliveries).includes(BOT_TOKEN), false);
   assert.equal(JSON.stringify(deliveries).includes('Users land on'), false, 'the request text is not in Activity');
+});
+
+
+test('a signed Slack thread mention adds instructions only with a grant on its mapped repository', async t => {
+  const s = await setup(t);
+  const state = pluginStateStore(s.f.database, 'slack');
+  await state.set('thread:owner/allowed!11', { c: 'C0APICHAN', t: '1763301500.000050', at: EVENTS.receivedAt });
+  const mention = EVENTS.requests.mentionInThread;
+  assert.equal((await s.send(mention.body, headers(mention))).status, 202);
+  await s.runner.idle();
+  assert.deepEqual(s.f.calls, [], 'start permission alone cannot update existing work');
+  const s2 = await setup(t);
+  await s2.f.store.updateSettings('1', 'slack', { mode: 'app', repositoryChannels: { 'owner/allowed': 'C0APICHAN' }, allowedUsers: [], repositoryFollowupUsers: { 'owner/allowed': 'U0ALLOWED' } });
+  await pluginStateStore(s2.f.database, 'slack').set('thread:owner/allowed!11', { c: 'C0APICHAN', t: '1763301500.000050', at: EVENTS.receivedAt });
+  for (let retry = 0; retry < 2; retry++) {
+    assert.equal((await s2.send(mention.body, headers(mention))).status, 202);
+    await s2.runner.idle();
+  }
+  assert.deepEqual(s2.f.calls.map(c => c.operation), ['followUpLinkedWork']);
+  assert.deepEqual(s2.f.calls[0].args.slice(0, 3), ['owner/allowed', 'issue', 11]);
+  assert.match(JSON.stringify(s2.slack.requests.map(r => String(r.body))), /[Ff]ollow-up|[Ii]nstructions/);
 });

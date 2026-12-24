@@ -247,8 +247,19 @@ export async function handleSlackEvent(input: PluginWebhookInput, ctx: PluginCon
   if (event.thread_ts === undefined) plain = plain.replace(/^start\s+/i, '').trim();
   const handled = await contextualMention(ctx, { repository, channel, user, ts, thread: event.thread_ts === undefined ? null : threadTs, team, plain });
   if (handled) {
-    // The operation has its own durable source-id receipt; a failed provider reply cannot repeat a mutation.
-    if (await reply(ctx, channel, threadTs, handled.text, 'the contextual reply')) await writeMention(ctx, { m: message, s: 'replied' });
+    // The operation has its own durable source-id receipt. Concurrent redeliveries may reach it,
+    // but claim the provider acknowledgement once, rather than posting one answer per delivery.
+    const notice = await reserveMention(ctx, message, repository);
+    if (notice === 'duplicate') return result('duplicate', 'acknowledging');
+    if (notice === 'full') throw new PluginDeliveryError('Too many recent mentions to acknowledge this reply now', { retryAfterMs: 600_000 });
+    try {
+      await reply(ctx, channel, threadTs, handled.text, 'the contextual reply');
+    } catch (error) {
+      // Retry the reply, not the work: the same signed source ID will recover its dispatch receipt.
+      await deleteMention(ctx, message);
+      throw error;
+    }
+    await writeMention(ctx, { m: message, s: 'replied' });
     return result(handled.outcome, null);
   }
   const title = issueTitle(plain);

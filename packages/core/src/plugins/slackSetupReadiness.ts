@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import { CHAT_WEBHOOK_DEFAULT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_WEBHOOK_DESTINATION_ID, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, SLACK_SETUP, chatRepositoryMapping,
+import { CHAT_WEBHOOK_DEFAULT, PLUGIN_REPOSITORY_PATTERN, PLUGIN_WEBHOOK_DESTINATION_ID, SLACK_CHANNEL_ID, SLACK_USER_ID, SLACK_USER_GROUP_ID, SLACK_SETUP, slackRepositoryGrantUsers, chatRepositoryMapping,
   defaultPluginSettings, type PluginManifest, type PluginSettingValues } from '@propr/shared';
 import { installationRecord, type PluginInstallationRow, type PluginSecretRow } from './pluginState.js';
 import { storedWebhookDestinations } from './pluginWebhookDestinations.js';
@@ -27,12 +27,12 @@ function appBlockers(settings: PluginSettingValues, has: (name: string) => boole
   const mapped = channels(settings);
   if (!events.length) {
     if (!has('signing-secret')) hints.push(SLACK_SETUP.signing);
-    if (!mapped.some(([repo, value]) => scope.included(repo) && mapped.filter(([, other]) => normalized(other) === normalized(value)).length === 1)) {
-      hints.push(SLACK_SETUP.inboundRoute);
-    }
+    const routable = mapped.filter(([repo, value]) => scope.included(repo) && mapped.filter(([, other]) => normalized(other) === normalized(value)).length === 1);
+    if (!routable.length) hints.push(SLACK_SETUP.inboundRoute);
     const allowed = settings.allowedUsers;
     if (!(Array.isArray(allowed) && allowed.some(id => SLACK_USER_ID.test(normalized(id).toUpperCase()))) &&
-      !SLACK_USER_GROUP_ID.test(normalized(settings.allowedUserGroup).toUpperCase())) hints.push(SLACK_SETUP.inboundUser);
+      !SLACK_USER_GROUP_ID.test(normalized(settings.allowedUserGroup).toUpperCase()) &&
+      !routable.some(([repo]) => slackRepositoryGrantUsers(settings, 'repositoryStatusUsers', repo).length || slackRepositoryGrantUsers(settings, 'repositoryFollowupUsers', repo).length)) hints.push(SLACK_SETUP.inboundUser);
     return hints;
   }
   const muted = (repo: string) => normalized(chatRepositoryMapping(settings, repo)) === 'none';

@@ -358,6 +358,8 @@ expects an answer within three seconds
 | **Repository channels (app mode)** (`repositoryChannels`) | `owner/repo` → Slack channel ID (`C0123ABCDEF`). Updates go there; mentions there create issues in that repository. |
 | **Default channel (app mode)** (`defaultChannel`) | Channel ID for repositories not listed. Mentions in it start nothing unless it is also mapped. |
 | **Who may start tasks: Slack user IDs** (`allowedUsers`) | Member IDs (`U…`, `W…`) whose mentions create issues. |
+| **Status readers per repository** (`repositoryStatusUsers`) | Map a repository to the Slack member IDs allowed to request status in linked threads. |
+| **Follow-up writers per repository** (`repositoryFollowupUsers`) | Map a repository to the Slack member IDs allowed to send follow-up instructions. |
 | **Who may start tasks: Slack user group ID** (`allowedUserGroup`) | A user group (`S…`) whose members may also start tasks; needs `usergroups:read`. |
 | **Trigger label** (`triggerLabel`) | The only label of issues created from Slack; ProPR's trigger label (`AI` by default). |
 
