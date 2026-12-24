@@ -1,7 +1,8 @@
 import type { PluginContext } from '@propr/shared';
 import { commandBody, commandTimeOk, executeTrackerCommand, ignoredCommand, recordOf, type CommandResult } from '../_shared/trackerCommand.js';
+import { uniqueTicketWithKey } from '../_shared/trackerRecords.js';
 import { adfComment } from './adf.js';
-import { commentOnTicket, deliveryFailure, getTicket, jiraSite, siteTicketId } from './api.js';
+import { JiraApiError, commentOnTicket, deliveryFailure, getTicket, jiraSite, siteTicketId, ticketOnSite } from './api.js';
 import { ticketRepository } from './settings.js';
 
 const NUMBER = /^\d{1,18}$/;
@@ -34,7 +35,7 @@ function plainText(body: unknown): string | null {
 // the authoritative tenant + issue + comment tuple; never request that URL.
 function commentIssue(site: string, self: unknown, commentId: string): string | null {
   if (typeof self !== 'string' || !self.startsWith(site + '/rest/api/')) return null;
-  const match = /^\/rest\/api\/[23]\/issue\/(\d{1,18})\/comment\/(\d{1,18})$/.exec(self.slice(site.length));
+  const match = /^\/rest\/api\/[23]\/issue\/(\d{1,18}|[A-Z][A-Z0-9_]{0,254}-\d{1,18})\/comment\/(\d{1,18})$/.exec(self.slice(site.length));
   return match && match[2] === commentId ? match[1] : null;
 }
 
@@ -47,23 +48,31 @@ export async function jiraCommentCommand(body: unknown, received: number, ctx: P
   const authorId = id(author.accountId, ACCOUNT);
   const commentId = id(comment.id, NUMBER);
   const site = jiraSite(ctx.settings);
-  const issueId = site && commentId ? commentIssue(site, comment.self, commentId) : null;
+  const ref = site && commentId ? commentIssue(site, comment.self, commentId) : null;
   const text = commandBody(plainText(comment.body));
   if (text === null) return ignoredCommand('not_a_command');
-  if (!issueId || !commentId || !site || (issue.id !== undefined && issue.id !== issueId)) return ignoredCommand('unknown_ticket');
+  if (!ref || !commentId || !site) return ignoredCommand('unknown_ticket');
   if (!authorId || author.accountType !== 'atlassian' || author.active === false ||
       (payload.user !== undefined && (user.accountId !== authorId || (user.accountType !== undefined && user.accountType !== 'atlassian')))) return ignoredCommand('not_human_author');
   if (comment.visibility || comment.jsdPublic === false) return ignoredCommand('restricted_comment');
   const created = Date.parse(str(comment.created) ?? '');
   if (!commandTimeOk(created, received) || (comment.updated !== undefined && Date.parse(str(comment.updated) ?? '') !== created)) return ignoredCommand('old_or_edited');
+  const numeric = NUMBER.test(ref);
+  // A signed numeric issue ID is preferred. Without it, resolve a key only from
+  // one existing handoff on this site; the key alone never authorizes a target.
+  const explicit = id(issue.id, NUMBER);
+  const known = !numeric && !explicit ? await uniqueTicketWithKey(ctx, new URL(site).host + '/', ref) : null;
+  const issueId = numeric ? ref : explicit ?? (known ? ticketOnSite(ctx.settings, known.t) : null);
+  if (!issueId || (issue.id !== undefined && issue.id !== issueId)) return ignoredCommand('unknown_ticket');
   const key = siteTicketId(site, issueId);
   try {
     return await executeTrackerCommand(ctx, {
       id: key, source: `jira:${key}:${commentId}`, author: authorId, text,
       currentRepository: async () => {
         const ticket = await getTicket(ctx, issueId);
-        return ticket.id !== issueId ? null : ticketRepository(ctx.settings, { id: str(ticket.fields.project?.id), key: str(ticket.fields.project?.key) }).repository;
+        return ticket.id !== issueId || (!numeric && ticket.key !== ref) ? null : ticketRepository(ctx.settings, { id: str(ticket.fields.project?.id), key: str(ticket.fields.project?.key) }).repository;
       },
+      rateLimited: error => error instanceof JiraApiError && error.code === 'RATE_LIMITED',
       reply: message => commentOnTicket(ctx, issueId, adfComment(message, null)),
     });
   } catch (error) { throw deliveryFailure(error, 'handling a linked ticket command'); }

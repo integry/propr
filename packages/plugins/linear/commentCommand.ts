@@ -1,6 +1,6 @@
 import type { PluginContext } from '@propr/shared';
 import { commandBody, commandTimeOk, executeTrackerCommand, ignoredCommand, recordOf, type CommandResult } from '../_shared/trackerCommand.js';
-import { commentOnTicket, deliveryFailure, getTicket } from './api.js';
+import { LinearApiError, commentOnTicket, deliveryFailure, getTicket } from './api.js';
 import { ticketRepository } from './settings.js';
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -30,6 +30,7 @@ export async function linearCommentCommand(body: unknown, received: number, ctx:
           teamId: ticket.team?.id ?? null, teamKey: ticket.team?.key ?? null, projectId: ticket.project?.id ?? null,
         }).repository;
       },
+      rateLimited: error => error instanceof LinearApiError && error.code === 'RATELIMITED',
       reply: message => commentOnTicket(ctx, issue, `${message}\n\n_Posted by ProPR._`),
     });
   } catch (error) { throw deliveryFailure(error, 'handling a linked ticket command'); }

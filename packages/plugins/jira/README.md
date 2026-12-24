@@ -220,6 +220,11 @@ a legacy installation, fill in the lists and switch to **listed-users**.
 
 ## Optional: follow up on a linked ticket
 
+Grants control who can invoke commands. Everyone who can see the ticket can see the
+status or acknowledgment. Accepted follow-up instructions may also be posted on
+the linked GitHub PR, including in a public repository. Do not send confidential
+ticket-only information as a command.
+
 Leave the two **Who may…** ticket-command settings empty to leave this off.
 For each repository that should accept commands, grant **request work status**
 and/or **submit follow-ups** to specific Atlassian account IDs (comma-separated).

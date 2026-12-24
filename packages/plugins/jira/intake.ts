@@ -41,7 +41,7 @@ const result = (outcome: IntakeOutcome, reason: string | null, extra: Partial<In
 
 interface ChangeItem { field?: unknown; fieldId?: unknown; fromString?: unknown; toString?: unknown }
 interface JiraPayload {
-  user?: unknown;
+  user?: unknown; timestamp?: unknown;
   webhookEvent?: unknown;
   issue?: { id?: unknown; key?: unknown; self?: unknown; fields?: { project?: { id?: unknown; key?: unknown } | null; labels?: unknown } | null };
   changelog?: { items?: unknown };
@@ -88,6 +88,8 @@ export async function handleJiraWebhook(input: PluginWebhookInput, ctx: PluginCo
   const from = originOf(payload.issue?.self);
   if (site && from && from !== site) return result('ignored', 'other_site');
   if (ctx.settings.labelStartPolicy !== 'project-editors' && (!site || from !== site)) return result('ignored', 'other_site');
+  if (ctx.settings.labelStartPolicy !== 'project-editors' &&
+    (typeof payload.timestamp !== 'number' || !Number.isFinite(payload.timestamp) || Math.abs(payload.timestamp - input.receivedAt) > 30 * 60_000)) return result('ignored', 'stale');
   const label = jiraTriggerLabel(ctx.settings);
   const added = triggerAdded(payload, label);
   if (!added.added) return result('ignored', added.reason);

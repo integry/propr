@@ -141,6 +141,11 @@ a legacy installation, fill in the lists and switch to **listed-users**.
 
 ## Optional: follow up on a linked ticket
 
+Grants control who can invoke commands. Everyone who can see the ticket can see the
+status or acknowledgment. Accepted follow-up instructions may also be posted on
+the linked GitHub PR, including in a public repository. Do not send confidential
+ticket-only information as a command.
+
 For each repository opt in by granting **request work status** or **submit
 follow-ups** to specific Linear user UUIDs (comma-separated); leaving a list
 empty grants no one that action. Use user IDs, not names or email addresses.

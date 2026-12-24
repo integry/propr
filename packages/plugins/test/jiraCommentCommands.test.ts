@@ -63,3 +63,26 @@ test('Jira: valid ADF literal prefix works without issue object; quotes, marks, 
   ]) await k.fire(payload);
   assert.equal(k.calls.length, 0); assert.equal(k.requests.length, 0);
 });
+test('Jira: a numeric ID or a unique current linked key in the signed comment URL; an old or ambiguous key never routes', async () => {
+  const e = jira();
+  const keyed = { ...e, comment: { ...e.comment, self: site + '/rest/api/3/issue/ENG-7/comment/999' } };
+  const yes = setup(); await yes.fire(keyed); assert.equal(yes.acks.length, 1);
+  const old = setup(); await old.fire({ ...keyed, issue: { id: '111' }, comment: { ...e.comment, self: site + '/rest/api/3/issue/OLD-7/comment/999' } });
+  assert.equal(old.calls.length, 0); assert.equal(old.acks.length, 0);
+  const ambiguous = setup(); const id = 'acme.atlassian.net/222'; const k = ticketKey(id);
+  const entries = ambiguous.state.get(k);
+  ambiguous.state.set(k, [...(Array.isArray(entries) ? entries : []), { t: id, k: 'ENG-7', r: repo, s: 'created', n: 99, at: Date.now() }]);
+  await ambiguous.fire(keyed); assert.equal(ambiguous.requests.length, 0);
+});
+test('Jira retries an explicitly throttled acknowledgment after a follow-up is accepted without queuing it again', async () => {
+  const k = setup(); const e = jira('@ProPR Check mobile'); let n = 0;
+  k.respond(site + '/rest/api/3/issue/111/comment', () => ++n === 1 ? { status: 429, headers: { 'retry-after': '5' } } : { status: 201, json: { id: '113' } });
+  await assert.rejects(() => k.fire(e), /RATE_LIMITED/);
+  await k.fire(e, 2); await k.fire(e, 3); assert.equal(n, 2); assert.equal(k.seen.size, 1);
+});
+test('Jira does not retry an uncertain post or conceal it as a success', async () => {
+  const k = setup(); let n = 0;
+  k.respond(site + '/rest/api/3/issue/111/comment', () => { n++; return { status: 502 }; });
+  const e = jira(); await assert.rejects(() => k.fire(e), /may have received/);
+  await assert.rejects(() => k.fire(e, 2), /may have received/); assert.equal(n, 1);
+});

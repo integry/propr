@@ -16,7 +16,10 @@ export function assertTrackerComments(name: string, setup: (options?: Options) =
   test(`${name}: one stable follow-up on duplicate deliveries, separate from status access`, async () => {
     const k = setup({ grant: 'followup' });
     const e = event('@ProPR Also check mobile');
-    await Promise.all([k.fire(e, 1), k.fire(e, 2)]);
+    const concurrent = await Promise.allSettled([k.fire(e, 1), k.fire(e, 2)]);
+    assert.ok(concurrent.some(r => r.status === 'fulfilled'));
+    for (const r of concurrent) if (r.status === 'rejected') assert.match(String(r.reason), /Another delivery is posting/);
+    await k.fire(e, 3); // A conflicting delivery can now retry safely.
     assert.ok(k.calls.every(c => c.operation === 'followUpLinkedWork'));
     assert.deepEqual(k.calls[0].args.slice(0, 4), ['example/service', 'issue', 37, 'Also check mobile']);
     assert.equal(k.seen.size, 1); assert.equal(k.acks.length, 1);

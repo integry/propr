@@ -68,3 +68,17 @@ test('Linear: genuine recent comment creation by same human actor only; integrat
   ]) await k.fire(payload);
   assert.equal(k.calls.length, 0); assert.equal(k.requests.length, 0);
 });
+test('Linear retries an explicitly throttled GraphQL acknowledgment without duplicating a status answer', async () => {
+  const k = setup(); let n = 0; const e = linear();
+  k.respond((_url, init) => JSON.stringify(init.json).includes('commentCreate'), () =>
+    ++n === 1 ? { status: 429, headers: { 'retry-after': '3' } } : { json: { data: { commentCreate: { success: true } } } });
+  await assert.rejects(() => k.fire(e), /RATELIMITED/);
+  await k.fire(e, 2); await k.fire(e, 3); assert.equal(n, 2);
+});
+test('Linear reserves space for the acknowledgment before ever touching work', async () => {
+  const k = setup(); const data: Record<string, PluginJsonValue> = {};
+  for (let i = 0; i < 145; ++i) data['linear:' + 'abcdef'.repeat(13) + i] = { phase: 'done', at: Date.now() };
+  k.state.set('ticket-command-replies', data);
+  await assert.rejects(() => k.fire(linear('@ProPR Add tests')), /receipts are temporarily full/);
+  assert.equal(k.calls.length, 0); assert.equal(k.acks.length, 0);
+});
