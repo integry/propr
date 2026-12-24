@@ -44,6 +44,7 @@ and a running call is not replayed with another account. Task history records th
 Disabling rotation hides the group for new work; change saved group selectors to a physical account first.
 Each configured credential directory counts once, including aliases or symlinks to the same directory.
 Use distinct login homes for different subscriptions; ProPR does not assume that separately copied login files represent different subscriptions.
+If a verified active CLI is below the catalog minimum for the model, that account is excluded. Readiness is not a paid provider entitlement probe.
 Profiles with custom environment overrides are excluded because they can override which credentials execute.
 Persistent tasks keep the selected account across worker restarts and retries; a changed credential directory, removed account, or exhausted bound account does not silently replace it.
 Native goals and explicit Playground account picks remain direct. Other providers do not yet have supported account-wide quota windows for this policy.

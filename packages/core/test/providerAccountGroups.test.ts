@@ -251,3 +251,12 @@ test('malformed group configuration disables automatic routing without disabling
   const pinned = f.router().begin({ requestedAgentAlias: 'codex-tg', requestedModel: f.model });
   assert.equal((await pinned.select()).physicalAgentAlias, 'codex-tg');
 });
+
+test('known active CLI version below model minimum is excluded without requiring a live entitlement probe', async () => {
+  const { accountModelCompatible } = await import('../src/services/providerAccountReadiness.js');
+  const f = await fixture();
+  const agent = { config: f.a } as Agent;
+  assert.equal(await accountModelCompatible(agent, f.model, '2.1.354', async () => '2.1.353'), false);
+  assert.equal(await accountModelCompatible(agent, f.model, '2.1.354', async () => '2.1.354'), true);
+  assert.equal(await accountModelCompatible(agent, f.model, '2.1.354', async () => undefined), true);
+});

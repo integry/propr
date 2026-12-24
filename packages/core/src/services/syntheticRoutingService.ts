@@ -15,7 +15,7 @@ import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './s
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
 import { advanceRoutingCursor, pickProviderAccount, providerAccountBindingKey, savedAccountMember } from './providerAccountTaskBindings.js';
-import { providerAccountReady } from './providerAccountReadiness.js';
+import { accountModelCompatible, providerAccountReady } from './providerAccountReadiness.js';
 import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCapacitySelection.js';
 
 export * from './syntheticRoutingTypes.js';
@@ -28,6 +28,10 @@ interface EligibleMember extends CapacityCandidate {
   agent: Agent;
   headroom: number;
   accountScope?: string;
+}
+
+function matchesAccountMember(agent: Agent, model: string, memberId: string, type: string): boolean {
+  return agent.config.type === type && agent.config.supportedModels.includes(model) && accountGroupMemberId(agent.config, model) === memberId;
 }
 
 export { SyntheticRoutingSession } from './syntheticRoutingSession.js';
@@ -79,6 +83,7 @@ export class SyntheticRoutingService {
 
   async confirmAccountGroupSelection(s: SyntheticPhysicalSelection): Promise<void> {
     if (!await this.accountReady(s.physicalAgent)) throw new Error('Selected provider account no longer has confirmed quota or runner availability.');
+    if (!await accountModelCompatible(s.physicalAgent, s.physicalModel)) throw new Error('Selected model requires a newer CLI on the selected account.');
     const member = await this.currentAccountMember(s);
     // Inspect the current login *after* potentially slow runner probes, immediately before dispatch.
     const usage = await inspectSubscriptionLimits(member, this.usageProvider, 'probe', s.physicalModel);
@@ -137,14 +142,14 @@ export class SyntheticRoutingService {
     if (session.attemptedMembers.has(member.id)) return reject(session.failureReason(member.id) ? `attempt failed: ${session.failureReason(member.id)}` : 'already attempted');
     const agent = this.getDirectAgent(member.directAgentAlias);
     if (!agent || !agent.config.enabled) return reject('direct agent unavailable or disabled');
-    if (groupType && (agent.config.type !== groupType || accountGroupMemberId(agent.config, member.model) !== member.id
-      || !agent.config.supportedModels.includes(member.model))) return reject('account identity or exact model changed');
+    if (groupType && !matchesAccountMember(agent, member.model, member.id, groupType)) return reject('account identity or exact model changed');
     if (!session.isPhysicalAgentEligible(agent)) return reject('physical agent is ineligible for this routing session');
     if (!antigravitySupportedModel(agent.config, member.model)) return reject('model is not supported by the direct agent');
     if (session.rejectDotFor && agent.config.type === 'dot') throw new UnsupportedDotInvocationError(session.rejectDotFor);
     const hardLimit = getModelHardLimit(`${member.directAgentAlias}:${member.model}`);
     if (session.requiredTokens > hardLimit) return reject(`context window ${hardLimit} is below required ${session.requiredTokens} tokens`);
 
+    if (groupType && !await accountModelCompatible(agent, member.model)) return reject('selected model requires a newer CLI on this account');
     if (groupType && !await this.accountReady(agent)) return reject('direct account or runner is not ready');
     const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWait, groupType ? member.model : undefined);
     if ('refusal' in usage) return reject(usage.refusal, usage.state);

@@ -2,6 +2,17 @@ import type { Agent } from '../agents/types.js';
 import type { ListedAgentRunner } from '../agents/runtime/registry.js';
 import { checkRemoteRuntimeReadiness } from '../agents/runtime/remoteRuntimeReadiness.js';
 
+import { compareStableVersions } from '@propr/shared';
+import { catalogModel } from '../config/modelCatalogView.js';
+import { verifiedLocalCliVersion } from '../agents/localCatalogImage.js';
+
+export async function accountModelCompatible(agent: Agent, model: string,
+  minimum = catalogModel(model)?.minAgentVersion, versionFor = verifiedLocalCliVersion): Promise<boolean> {
+  if (!minimum) return true;
+  const measured = await versionFor(agent.config);
+  return !measured || compareStableVersions(measured, minimum) >= 0;
+}
+
 // A group's admission needs an available runner, not an actual provider invocation. Probe each
 // physical configuration at most once per 30s per worker; replacing the registry object drops its cache.
 const probes = new WeakMap<Agent, { expires: number; ready: Promise<boolean> }>();

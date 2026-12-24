@@ -1,3 +1,4 @@
+import { reservedAccountAlias } from '@propr/shared';
 import type { Knex } from 'knex';
 import { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, type SyntheticAgentConfig, type SyntheticUsageLimits } from '@propr/shared';
 import type { Agent, AgentExecutionResult, AnalysisResult } from '../agents/types.js';
@@ -110,7 +111,7 @@ export class SyntheticPoolExhaustedError extends Error {
     const details = diagnostics.length === 0
       ? 'no configured members'
       : diagnostics.map(item => `${item.directAgentAlias}:${item.model} (${item.reason})`).join('; ');
-    super(`Synthetic pool exhausted for '${virtualAgentAlias}:${virtualModel}' [call ${callId}]: ${details}`);
+    super(`${reservedAccountAlias(virtualAgentAlias) ? 'Provider account group unavailable' : 'Synthetic pool exhausted'} for '${virtualAgentAlias}:${virtualModel}' [call ${callId}]: ${details}`);
     this.name = 'SyntheticPoolExhaustedError';
   }
 
