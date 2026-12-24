@@ -17,12 +17,7 @@ export async function parseExecutionDetailsFromDb(db: Knex, taskId: string, sess
     .select('event_type', 'event_timestamp', 'content', 'is_error', 'tool_name', 'tool_input', 'metadata');
   if (!details.length) return null;
   const result = parseExecutionDetailsRows(details as ExecutionDetailRow[]);
-  if (mode === 'completed' && !result.events.length) {
-    // The provider explicitly finished without any narration. Do not recover
-    // a stale answer from the task-wide Redis log for this completed attempt.
-    const terminal = details[details.length - 1] as ExecutionDetailRow;
-    if (terminal.event_type !== 'result' || !isEmptyStoredLifecycleMessage(terminal)) return null;
-  }
+  if (mode === 'completed' && !hasCompletedOutput(result.events, details[details.length - 1])) return null;
   const hasTokens = (execution.input_tokens ?? 0) || (execution.output_tokens ?? 0) || (execution.cache_creation_input_tokens ?? 0) || (execution.cache_read_input_tokens ?? 0);
   return {
     ...result,
@@ -33,6 +28,12 @@ export async function parseExecutionDetailsFromDb(db: Knex, taskId: string, sess
       cache_read_input_tokens: execution.cache_read_input_tokens ?? 0
     } : null
   };
+}
+
+// An explicitly empty terminal result is authoritative. Otherwise a stale
+// answer from the task-wide Redis log can appear for this completed attempt.
+function hasCompletedOutput(events: ConversationResult['events'], terminal: ExecutionDetailRow): boolean {
+  return events.length > 0 || (terminal.event_type === 'result' && isEmptyStoredLifecycleMessage(terminal));
 }
 
 /**
