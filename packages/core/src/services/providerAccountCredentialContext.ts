@@ -6,7 +6,7 @@ import { currentOpenCodeModel, OPENCODE_MODELS, isManagedAgentConfigPath } from 
 import type { AgentConfig } from '../agents/types.js';
 import { readRegularFileInside, lstatInside } from '../agents/credentials/credentialStoreReads.js';
 import { openCodeLoginSource } from '../agents/credentials/broker.js';
-import { managedOpenCodeProviderCredentialContext, openCodeEntrySecret } from '../agents/credentials/openCodeLoginDatabase.js';
+import { managedOpenCodeProviderCredential, openCodeEntrySecret } from '../agents/credentials/openCodeLoginDatabase.js';
 import { parseDotenv } from '../agents/credentials/dotenv.js';
 import { hasGrokSubscription } from '../agents/credentials/pastedCredentials.js';
 import { claudeLoginFingerprint } from '../agents/credentials/claudeRunLogin.js';
@@ -16,6 +16,7 @@ import { piAuthProvider } from '../agents/impl/utils/piAuthCheck.js';
 import { toOpenCodeExternalModelId } from '../agents/impl/openCodeModelIds.js';
 import { parseJsonc } from '../utils/jsonUtils.js';
 import { usageCredentialIdentity } from './accountUsageCredentialIdentity.js';
+import { accountUsageTokenDigest } from './accountUsageTokenDigest.js';
 import { AGENT_TANK_LOGIN_FILES } from './agentTankBundledConfig.js';
 import { toAgentTankAgent } from './agentTankTypes.js';
 
@@ -29,15 +30,18 @@ export interface ProviderAccountCredentialContext {
     tankIdentity?: string;
 }
 type RecordValue = Record<string, unknown>;
-type Evidence = { provider: string; digest: string; configuration?: string; tankIdentity?: string };
+/** Internal only: `secret` is replaced by its slow digest before anything leaves this module. */
+type Evidence = { provider: string; secret: string; configuration?: string; tankIdentity?: string };
 type Dependencies = {
     env?: NodeJS.ProcessEnv;
     settings?: () => Promise<RecordValue>;
     tank?: (agent: AgentConfig, root: string) => Promise<{ scope: string }>;
 };
 const MAX_FILE = 1024 * 1024;
+/** Fast digest for non-secret metadata and already derived digests only. */
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
-const digestSecret = (value: string) => hash('propr-account-credential-v1\0' + value);
+/** Credentials go through the shared, concurrency-bounded scrypt derivation, separated from usage-probe digests. */
+const digestSecret = (value: string) => accountUsageTokenDigest('propr-account-credential-v1\0' + value);
 const record = (value: unknown): RecordValue | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as RecordValue : undefined;
 const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
 
@@ -110,7 +114,7 @@ async function vibeEvidence(agent: AgentConfig, env: NodeJS.ProcessEnv, settings
     const stored = settingsKey ? undefined : file(root, '.env');
     const key = settingsKey ?? text(stored && parseDotenv(stored.toString('utf8')).get('MISTRAL_API_KEY'));
     if (!key) return undefined;
-    return { provider: 'mistral', digest: digestSecret(key), configuration: hash(JSON.stringify([config.providers, config.models])) };
+    return { provider: 'mistral', secret: key, configuration: hash(JSON.stringify([config.providers, config.models])) };
 }
 
 /** Pi's model names encode the selected provider. Other entries in a multi-provider auth store are not evidence for it. */
@@ -122,7 +126,7 @@ function piEvidence(agent: AgentConfig, model: string, env: NodeJS.ProcessEnv): 
     const entry = record(json(root, 'auth.json')[provider]);
     const secret = entry?.type === 'api_key' ? text(entry.key) : entry?.type === 'oauth' ? text(entry.refresh) ?? text(entry.access) : undefined;
     if (!secret) return undefined;
-    return { provider, digest: digestSecret(secret), configuration: selectedAccount(entry) };
+    return { provider, secret, configuration: selectedAccount(entry) };
 }
 
 const opencodeConfigFiles = ['opencode.json', 'opencode.jsonc', 'config.json'] as const;
@@ -133,7 +137,7 @@ function assertNoOpenCodePluginDirectories(root: string | undefined) {
         if (stat && (stat === 'symlink' || !stat.isDirectory() || readdirSync(path.join(root, directory)).length)) throw new Error('Custom OpenCode plugin credentials cannot be verified');
     }
 }
-function openCodeConfigDigest(root: string | undefined, provider: string): string | undefined {
+function openCodeConfigSecret(root: string | undefined, provider: string): string | undefined {
     assertNoOpenCodePluginDirectories(root);
     const keys: (string | undefined)[] = [];
     for (const name of opencodeConfigFiles) {
@@ -146,13 +150,13 @@ function openCodeConfigDigest(root: string | undefined, provider: string): strin
         if (options.apiKey !== undefined && !text(options.apiKey)) throw new Error('OpenCode provider key is not a literal value');
         const key = text(options.apiKey);
         if (key && /\{[^}]+\}|^!/.test(key)) throw new Error('Dynamic OpenCode credential cannot be verified');
-        keys.push(key && digestSecret(key));
+        keys.push(key);
     }
     return pickUnique(keys);
 }
 
-type OpenCodeCredential = { digest: string; configuration?: string };
-function openCodeLegacyDigest(root: string | undefined, prefix: '' | 'xdg-data/opencode/', provider: string): OpenCodeCredential | undefined {
+type OpenCodeCredential = { secret: string; configuration?: string };
+function openCodeLegacyCredential(root: string | undefined, prefix: '' | 'xdg-data/opencode/', provider: string): OpenCodeCredential | undefined {
     if (!root) return undefined;
     const entry = json(root, prefix + 'auth.json')[provider];
     // Legacy execution stages both auth.json and account.json. An account-only
@@ -169,18 +173,18 @@ function openCodeLegacyDigest(root: string | undefined, prefix: '' | 'xdg-data/o
     const secret = openCodeEntrySecret(entry);
     if (!secret) throw new Error('OpenCode login cannot be verified');
     const selected = selectedAccount(record(entry));
-    return { digest: digestSecret(secret), configuration: populated && account ? hash(JSON.stringify([selected, hash(account)])) : selected };
+    return { secret, configuration: populated && account ? hash(JSON.stringify([selected, hash(account)])) : selected };
 }
 
-function openCodeStoreDigest(root: string | undefined, prefix: '' | 'xdg-data/opencode/', provider: string): OpenCodeCredential | null | undefined {
+function openCodeStoreCredential(root: string | undefined, prefix: '' | 'xdg-data/opencode/', provider: string): OpenCodeCredential | null | undefined {
     if (!root) return null;
     const source = openCodeLoginSource(root, prefix);
-    if (source === 'legacy') return openCodeLegacyDigest(root, prefix, provider) ?? null;
+    if (source === 'legacy') return openCodeLegacyCredential(root, prefix, provider) ?? null;
     if (source === 'unmanaged-database' || source === 'oversized') throw new Error('OpenCode database cannot be verified');
     if (prefix) throw new Error('OpenCode configuration-tree databases are not staged as logins');
-    const digest = managedOpenCodeProviderCredentialContext(source.content, provider);
-    if (digest === undefined) throw new Error('OpenCode provider login cannot be verified');
-    return digest;
+    const credential = managedOpenCodeProviderCredential(source.content, provider);
+    if (credential === undefined) throw new Error('OpenCode provider login cannot be verified');
+    return credential;
 }
 
 function openCodeEvidence(agent: AgentConfig, model: string, env: NodeJS.ProcessEnv): Evidence | undefined {
@@ -193,13 +197,13 @@ function openCodeEvidence(agent: AgentConfig, model: string, env: NodeJS.Process
     const data = dataPath ? rootPath(dataPath) : undefined;
     // The broker treats a managed database as authoritative; never consult stale auth.json beside it.
     const source = data && openCodeLoginSource(data);
-    const primary = openCodeStoreDigest(data, '', provider);
-    const fallback = source && source !== 'legacy' ? undefined : openCodeStoreDigest(config, 'xdg-data/opencode/', provider);
-    const digest = pickUnique([primary?.digest, fallback?.digest, openCodeConfigDigest(config, provider)]);
+    const primary = openCodeStoreCredential(data, '', provider);
+    const fallback = source && source !== 'legacy' ? undefined : openCodeStoreCredential(config, 'xdg-data/opencode/', provider);
+    const secret = pickUnique([primary?.secret, fallback?.secret, openCodeConfigSecret(config, provider)]);
     const configuration = pickUnique([primary?.configuration, fallback?.configuration]);
-    if (digest) return { provider, digest, configuration };
+    if (secret) return { provider, secret, configuration };
     const free = provider === 'opencode' && OPENCODE_MODELS.some(item => item.id === resolved && (item.id.endsWith('-free') || item.id === 'opencode-big-pickle'));
-    return free ? { provider, digest: hash('shared-opencode-free-login-context') } : undefined;
+    return free ? { provider, secret: 'shared-opencode-free-login-context' } : undefined;
 }
 
 function selectedAccount(value: RecordValue | undefined): string | undefined {
@@ -273,9 +277,9 @@ async function knownEvidence(agent: AgentConfig, env: NodeJS.ProcessEnv, tank: N
     const root = knownRoot(agent, env, !!grokKey);
     const canonical = root ? rootPath(root) : undefined;
     if (!standardProviderConfig(agent, canonical)) return undefined;
-    if (grokKey && !hasGrokSubscription(file(canonical, 'auth.json'))) return { provider: 'grok', digest: digestSecret(grokKey) };
+    if (grokKey && !hasGrokSubscription(file(canonical, 'auth.json'))) return { provider: 'grok', secret: grokKey };
     const settingsKey = agent.type === 'claude' ? claudeSettingsKey(canonical) : undefined;
-    if (settingsKey) return { provider: 'claude', digest: digestSecret(settingsKey) };
+    if (settingsKey) return { provider: 'claude', secret: settingsKey };
     const filename = AGENT_TANK_LOGIN_FILES[toAgentTankAgent(agent.type)];
     if (!filename || !canonical || !root) return undefined;
     const input = file(canonical, filename), login = input && knownLogin(agent, input);
@@ -284,7 +288,7 @@ async function knownEvidence(agent: AgentConfig, env: NodeJS.ProcessEnv, tank: N
     // Re-read exactly the bounded store: a new login during the proof cannot inherit its quota.
     const after = file(canonical, filename);
     if (!after || !after.equals(input)) return undefined;
-    return { provider: agent.type, digest: digestSecret(login.secret), configuration: login.configuration, ...(snapshot ? { tankIdentity: hash(snapshot.scope) } : {}) };
+    return { provider: agent.type, secret: login.secret, configuration: login.configuration, ...(snapshot ? { tankIdentity: hash(snapshot.scope) } : {}) };
 }
 
 async function defaultSettings(): Promise<RecordValue> {
@@ -304,7 +308,7 @@ export async function providerAccountCredentialContext(agent: AgentConfig, model
                 agent.type === 'opencode' ? openCodeEvidence(agent, model, env) :
                     await knownEvidence(agent, env, deps.tank ?? usageCredentialIdentity);
         if (!evidence) return undefined;
-        const accountKey = hash(JSON.stringify([evidence.provider, evidence.digest]));
+        const accountKey = hash(JSON.stringify([evidence.provider, await digestSecret(evidence.secret)]));
         const scope = hash(JSON.stringify([agent.type, accountKey, evidence.configuration ?? null]));
         return { scope, accountKey, mayUseTankQuota: !!evidence.tankIdentity, ...(evidence.tankIdentity ? { tankIdentity: evidence.tankIdentity } : {}) };
     } catch { return undefined; }

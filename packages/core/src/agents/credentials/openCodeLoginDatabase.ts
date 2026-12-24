@@ -202,9 +202,10 @@ export function mergeOpenCodeLogin(incoming: Buffer, current?: Buffer): Buffer {
     return snapshot([...retained, ...rows]);
 }
 
-/** Only a digest of a uniquely selected active provider login, never rows, labels or secrets.
+/** The uniquely selected active provider login. `secret` is raw credential material: callers must derive
+ * a slow digest from it and never store, log or return it.
  * Null means a recognized store has no such provider; undefined means invalid or ambiguous. */
-export function managedOpenCodeProviderCredentialContext(input: Buffer, provider: string): { digest: string; configuration?: string } | null | undefined {
+export function managedOpenCodeProviderCredential(input: Buffer, provider: string): { secret: string; configuration?: string } | null | undefined {
     const rows = readRows(input, true);
     if (!rows) return undefined;
     const matches = rows.filter(row => row.integration_id === provider && row.active !== 0);
@@ -214,9 +215,9 @@ export function managedOpenCodeProviderCredentialContext(input: Buffer, provider
         if (!secret) return undefined;
         const ids = ['account_id', 'accountId', 'workspace_id', 'workspaceId'].map(key => entry[key]).filter(value => typeof value === 'string' && value.trim());
         return {
-digest: createHash('sha256').update('propr-account-credential-v1\0').update(secret).digest('hex'),
-            ...(ids.length ? { configuration: createHash('sha256').update(JSON.stringify(ids)).digest('hex') } : {})
-};
+            secret,
+            ...(ids.length ? { configuration: createHash('sha256').update(JSON.stringify(ids)).digest('hex') } : {}),
+        };
     });
     if (contexts.some(value => !value)) return undefined;
     return new Set(contexts.map(value => JSON.stringify(value))).size === 1 ? contexts[0] : undefined;

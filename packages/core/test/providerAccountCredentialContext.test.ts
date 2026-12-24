@@ -1,5 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, scryptSync } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -138,4 +139,20 @@ test('workspace or selected account changes invalidate binding even with same lo
     const auth = (id: string) => writeFileSync(path.join(data, 'auth.json'), JSON.stringify({ opencode: { type: 'oauth', refresh: 'fake-oc-refresh', accountId: id } }));
     auth('one'); const original = await context(oc, free, { env }); assert.ok(original);
     auth('two'); assert.notEqual((await context(oc, free, { env }))?.scope, original.scope);
+});
+
+test('account keys derive from a memory-hard credential digest, identically for every OpenCode credential source', async t => {
+    const f = fixture(t), secret = 'fake-derived-key';
+    const expected = (provider: string) => createHash('sha256').update(JSON.stringify([provider,
+        scryptSync('propr-account-credential-v1\0' + secret, 'propr-usage-probe-token', 32).toString('hex')])).digest('hex');
+    const agent = f.build('vibe', 'vibe', vibe);
+    const mistral = await context(agent, vibe, { env: { MISTRAL_API_KEY: secret } });
+    assert.equal(mistral?.accountKey, expected('mistral'));
+    const configured = f.build('config/.config/opencode', 'opencode', free), stored = f.build('stored/.config/opencode', 'opencode', free);
+    f.set(configured, 'opencode.json', { provider: { opencode: { options: { apiKey: secret } } } });
+    f.set(stored, 'xdg-data/opencode/auth.json', { opencode: { type: 'api', key: secret } });
+    for (const result of [await context(configured, free), await context(stored, free)]) {
+        assert.equal(result?.accountKey, expected('opencode'));
+        assert.doesNotMatch(JSON.stringify(result), /fake-derived-key/);
+    }
 });
