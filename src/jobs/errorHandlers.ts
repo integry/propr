@@ -23,6 +23,7 @@ type Octokit = {
 export interface UsageLimitError extends Error {
     resetTimestamp?: number;
     rawErrorMessage?: string;
+    minimumRetryDelayMs?: number;
 }
 
 interface UsageLimitErrorOptions {
@@ -83,7 +84,7 @@ const CANCELLATION_NOTICE_WINDOW_MS = 10 * 60 * 1000;
 export function calculateUsageLimitDelay(error: UsageLimitError): number {
     const resetTimeMs = error.resetTimestamp ? (error.resetTimestamp * 1000) : (Date.now() + 60 * 60 * 1000);
     const jitter = Math.floor(Math.random() * 60 * 1000);
-    return Math.max(0, (resetTimeMs - Date.now()) + jitter);
+    return Math.max(0, error.minimumRetryDelayMs ?? 0, (resetTimeMs - Date.now()) + jitter);
 }
 
 export async function handleSimpleUsageLimitError(

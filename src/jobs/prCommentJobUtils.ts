@@ -227,6 +227,7 @@ export interface JobErrorOptions {
 
 export class UsageLimitError extends Error {
     resetTimestamp?: number;
+    minimumRetryDelayMs?: number;
     constructor(message: string, resetTimestamp?: number) {
         super(message);
         this.name = 'UsageLimitError';
@@ -260,7 +261,7 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
     correlatedLogger.warn({ pullRequestNumber, resetTimestamp: error.resetTimestamp }, 'Claude usage limit hit during PR comment processing. Requeueing job.');
 
     const resetTimeUTC = error.resetTimestamp ? (error.resetTimestamp * 1000) : (Date.now() + 60 * 60 * 1000);
-    const delay = (resetTimeUTC - Date.now()) + REQUEUE_BUFFER_MS + Math.floor(Math.random() * REQUEUE_JITTER_MS);
+    const delay = Math.max(error.minimumRetryDelayMs ?? 0, (resetTimeUTC - Date.now()) + REQUEUE_BUFFER_MS + Math.floor(Math.random() * REQUEUE_JITTER_MS));
     const readableResetTime = formatResetTime(error.resetTimestamp);
 
     // Use deterministic jobId to prevent duplicate jobs if requeue is triggered multiple times
