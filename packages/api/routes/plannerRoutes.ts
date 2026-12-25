@@ -37,7 +37,7 @@ import {
   planStorageUpdates,
 } from './plannerHelpers/index.js';
 import { parseSearchWords, scoreDrafts, sortDraftsByScore, removeSearchScore } from './plannerSearchHelpers.js';
-import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries } from './plannerDraftHelpers.js';
+import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries, validateDraftUpdateMetadata } from './plannerDraftHelpers.js';
 import { readPlanSpendForResponse } from './planSpendRead.js';
 import { readPlanPauseAndCeiling } from './planSpendCeilingGate.js';
 import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
@@ -269,6 +269,8 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
+      const metadataError = validateDraftUpdateMetadata(status, name, initial_prompt);
+      if (metadataError) { res.status(400).json({ error: metadataError }); return; }
       const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
       if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
       const applyDeferredGeneration = parseDeferredGenerationUpdate(req.body, { source: 'rest', ...restStartRequester(req) });
