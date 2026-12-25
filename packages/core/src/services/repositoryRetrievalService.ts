@@ -18,7 +18,7 @@ import { resolveRepositoryClonePath } from '../git/repositoryPaths.js';
 import { findRelevantFiles, type RelevantFile } from './relevanceService.js';
 import logger from '../utils/logger.js';
 import { selectLines, splitLines } from './repositoryFileLines.js';
-import { GrepAggregator, MAX_GREP_MATCHED_FILES, streamGitGrep } from './repositoryLiteralGrep.js';
+import { GrepAggregator, MAX_GREP_MATCHED_FILES, streamGitGrep, literalScanMetadata } from './repositoryLiteralGrep.js';
 import { readBlob } from './repositoryBlobReader.js';
 import { cachedRelevance, relevanceCacheKey } from './repositoryRelevanceCache.js';
 import { cloneManagedRepository, fetchRequestedRef, isKnownMissingTag, managedRefMappings, resolveCloneToken } from './repositoryManagedClone.js';
@@ -440,9 +440,7 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
     pathPrefix,
     matches,
     pagination: buildPagination(offset, limit, all.length),
-    scanTruncated,
-    literalSearchCaveat: 'Files Git classifies as binary (including text files marked -diff) are skipped and not counted. An empty result does not rule out matches in skipped files.'
-      + (options.caseSensitive ? '' : ' Case-insensitive Unicode matching requests a UTF-8 locale and depends on installed Git and locale support.'),
+    ...literalScanMetadata(scanTruncated, options.caseSensitive),
     ...(target.refCaveat ? { refCaveat: target.refCaveat } : {}),
   };
 }

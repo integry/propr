@@ -114,6 +114,15 @@ export class GrepAggregator {
   }
 }
 
+/** The scan budget and deliberate text-only scope are independent limitations. */
+export function literalScanMetadata(scanTruncated: boolean, caseSensitive?: boolean) {
+  return {
+    scanTruncated,
+    literalSearchCaveat: 'Files Git classifies as binary (including text files marked -diff) are skipped and not counted. An empty result does not rule out matches in skipped files.'
+      + (caseSensitive ? '' : ' Case-insensitive Unicode matching requests a UTF-8 locale and depends on installed Git and locale support.'),
+  };
+}
+
 /** Parses complete `git grep -n -z <commit>` output; see {@link GrepAggregator}. */
 export function parseGitGrepOutput(output: string, commit: string, maxLineMatchesPerFile: number): GrepFileMatch[] {
   const aggregator = new GrepAggregator(commit, maxLineMatchesPerFile);
