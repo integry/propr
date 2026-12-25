@@ -11,6 +11,9 @@ let branchName = 'propr/42-fix';
 const legacyCreator = mock.fn(async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }));
 const reservedCreator = mock.fn(async (..._args: unknown[]) => ({ worktreePath: `/worktrees/${branchName}`, branchName }));
 const assertAuthority = mock.fn(async (..._args: unknown[]) => undefined);
+// No staged local-stop scope is installed in this fixture: the real wrapper
+// executes and awaits the operation directly in that case.
+const withStagedLocalHostOperation = mock.fn(async (_authority: unknown, operation: () => Promise<unknown>) => operation());
 
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', { namedExports: {
@@ -20,7 +23,7 @@ await mock.module('@propr/core', { namedExports: {
     isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp, pollIssueUpdates: noOp,
     materializeSubmissionAttachments: noOp, redactSecrets: noOp, resolveAgentTerminationReason: noOp, sanitizeAgentReport: noOp,
     createWorktreeForIssue: legacyCreator, createReservedWorktreeForIssue: reservedCreator, assertDurableIssueWorktreeAuthority: assertAuthority,
-    pushBranch,
+    withStagedLocalHostOperation, pushBranch,
     TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },
     updateFileChangesFromWorktree: async () => [],
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
@@ -112,6 +115,7 @@ test('actual issue worktree operations select the reserved creator only for an i
     const { octokit } = thread();
     const legacyCount = legacyCreator.mock.callCount();
     reservedCreator.mock.resetCalls(); assertAuthority.mock.resetCalls();
+    withStagedLocalHostOperation.mock.resetCalls();
     const authority = { owner: { generation: 'fixture-generation', runtimeIdentity: 'fixture-runtime', kind: 'attempt' }, admission: Object.freeze({}) };
     await startRun(octokit, 'staged-fixture', undefined, { worktreeAuthority: authority });
     assert.equal(legacyCreator.mock.callCount(), legacyCount);
@@ -119,4 +123,10 @@ test('actual issue worktree operations select the reserved creator only for an i
     assert.equal(reservedCreator.mock.calls[0].arguments[3], authority);
     assert.ok(assertAuthority.mock.callCount() >= 3, 'host boundaries revalidate the admitted owner');
     assert.ok(assertAuthority.mock.calls.every(call => call.arguments[0] === authority));
+    assert.ok(withStagedLocalHostOperation.mock.callCount() >= 4, 'creation and subsequent host boundaries are tracked');
+    assert.ok(withStagedLocalHostOperation.mock.calls.every(call => call.arguments[0] === authority));
+    const stagedCount = withStagedLocalHostOperation.mock.callCount();
+    await startRun(octokit, 'unstaged-fixture');
+    assert.equal(legacyCreator.mock.callCount(), legacyCount + 1);
+    assert.equal(withStagedLocalHostOperation.mock.callCount(), stagedCount, 'ordinary runs do not enter staged host tracking');
 });
