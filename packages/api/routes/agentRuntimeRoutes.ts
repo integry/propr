@@ -1,3 +1,4 @@
+import { createRepositoryImageSourceRoutes } from './repositoryImageSourceRoutes.js';
 import type { Request, Response } from 'express';
 import type { Queue } from 'bullmq';
 import {
@@ -338,6 +339,7 @@ export function createAgentRuntimeRoutes({ runtimeBuildQueue, getRuntimeBuildQue
     }
 
     return {
+        ...createRepositoryImageSourceRoutes(),
         getRuntimePackages,
         searchRuntimePackages,
         validateRuntimePackages,
