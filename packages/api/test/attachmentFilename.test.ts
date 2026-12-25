@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import express, { type Request, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { AttachmentService, type Attachment } from '../../core/src/services/attachmentService.js';
 import { closeConnection } from '../../core/src/db/connection.js';
 import { createAttachmentUploader } from '../routes/attachmentUpload.js';
@@ -45,6 +46,8 @@ async function fixture(t: TestContext) {
   const draftId = randomUUID(), saved: Attachment[] = [];
   const upload = createAttachmentUploader(tempRoot);
   const app = express();
+  // Production bounds every /api route the same way; the budget is far above what a test sends.
+  app.use(rateLimit({ windowMs: 60_000, limit: 600 }));
   async function save(req: Request, res: Response) {
     const files = req.file ? [req.file] : Array.isArray(req.files) ? req.files : [];
     const attachments = await Promise.all(files.map(file => AttachmentService.processUpload(file, draftId, {
