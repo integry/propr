@@ -17,7 +17,7 @@ import { runRepositoryWorkflow } from '../repositoryWorkflow.js';
 import { markAgentExecutionFailure } from '../providerReplacement.js';
 import { redisClient } from './config.js';
 import { pluginCommandIssuePrompt, pluginCommandRunExtensionBase } from '../pluginCommandTask.js';
-import { assertStagedIssueAuthority } from './worktreeAuthority.js';
+import { assertStagedIssueAuthority, withStagedIssueAuthority } from './worktreeAuthority.js';
 
 export function toClaudeResult(response: AgentExecutionResult): ClaudeResult {
   return {
@@ -145,7 +145,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
     if (fileChangesPoll) return;
     const runPoll = () => updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true });
     const authority = context.lifecycle?.worktreeAuthority;
-    fileChangesPoll = (authority ? assertStagedIssueAuthority(authority).then(runPoll) : runPoll())
+    fileChangesPoll = withStagedIssueAuthority(authority, runPoll)
       .catch(err => correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed'))
       .finally(() => { fileChangesPoll = undefined; });
   }, FILE_CHANGES_INTERVAL_MS);

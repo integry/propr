@@ -4,6 +4,7 @@ import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.j
 import { assertNativeLogAdmission, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 import { createExecutionDeadline, type ExecutionDeadline } from './dockerExecutionDeadline.js';
 import { prepareAdmittedAgent, type AdmissionRunnerRef, type AdmittedAgent, type AgentAdmissionExemption, type PlacedAgentAdmission } from '../../agents/agentRunAdmission.js';
+import type { LocallyObservedAdmission } from '../../agents/agentRunAdmissionContainer.js';
 import type { AgentExecutionAdmission } from '../../agents/runtime/types.js';
 import { withWorkflowExecutionDeadline } from '../../workflow/workflowExecution.js';
 import { spawn, SpawnOptions, ChildProcess } from 'child_process';
@@ -21,6 +22,7 @@ import type { AgentRunComputeUsage } from '../../agents/runtime/computeUsage.js'
 import type { ExecutionWatchdogOptions } from './dockerExecutionWatchdog.js';
 import { settleTimeoutStop, settleWatchdogStop } from './dockerExecutionSettlement.js';
 import { startWithNetworkPolicy, type NetworkPolicyOptions } from './dockerNetworkPolicy.js';
+import { assertStagedLocalStartOpen, assertStagedLocalLaunchAuthority, stagedDockerLaunch, rawDockerStarts, type StagedLocalDockerLaunch } from '../../agents/runtime/stagedWorktreeLocalStop.js';
 import { startsContainer, type AgentRunLaunch } from '../../agents/runtime/agentRunLaunch.js';
 export { getDockerRootDir } from './dockerRootDir.js';
 
@@ -225,7 +227,19 @@ function spawnCommandProcess(
     return child;
 }
 
+async function finishAdmission(admission: LocallyObservedAdmission | null, result?: ExecutionResult): Promise<void> {
+    await admission?.finish();
+    if (result && result.exitCode !== null && Number.isInteger(result.exitCode) && result.exitCode >= 0 && !result.outputIncomplete) {
+        await admission?.confirmLocalStop?.();
+    }
+}
+
+async function assertContainerLaunchAuthority(containerLaunch: boolean): Promise<void> {
+    if (containerLaunch) await assertStagedLocalLaunchAuthority();
+}
+
 export async function executeDockerCommand(command: string, args: string[], options: DockerCommandOptions = {}): Promise<ExecutionResult> {
+    const localStopLaunch = stagedDockerLaunch(command, args, options);
     const extensions = extensionLaunchForRun(command, args, options);
     if (extensions) {
         args = [args[0], ...extensions.mounts, ...args.slice(1)];
@@ -242,7 +256,7 @@ export async function executeDockerCommand(command: string, args: string[], opti
             if (refusal) return await refuseCostExecution(refusal, options.preserveOutputOnTimeout ?? false);
         }
         return await startWithNetworkPolicy(command, args, { executionSignal, networkPolicyExempt: options.networkPolicyExempt },
-            runArgs => startDockerCommand(command, runArgs, options, { ownershipContext, executionSignal, deadline, timeoutError }));
+            runArgs => startDockerCommand(command, runArgs, options, { ownershipContext, executionSignal, deadline, timeoutError, localStopLaunch }));
     } catch (error) {
         if (error !== timeoutError) throw error;
         return await new Promise<ExecutionResult>((resolve, reject) => settleTimeoutStop(timeout,
@@ -255,7 +269,7 @@ export async function executeDockerCommand(command: string, args: string[], opti
 
 async function startDockerCommand(
     command: string, args: string[], options: DockerCommandOptions,
-    { ownershipContext, executionSignal, deadline, timeoutError }: { ownershipContext: ReturnType<typeof getExecutionOwnershipContext>; executionSignal: AbortSignal | undefined; deadline: ExecutionDeadline; timeoutError: Error },
+    { ownershipContext, executionSignal, deadline, timeoutError, localStopLaunch }: { ownershipContext: ReturnType<typeof getExecutionOwnershipContext>; executionSignal: AbortSignal | undefined; deadline: ExecutionDeadline; timeoutError: Error; localStopLaunch?: StagedLocalDockerLaunch },
 ): Promise<ExecutionResult> {
     const containerLaunch = startsContainer(command, args, options);
     if (containerLaunch) assertNativeLogAdmission(options.diagnostics);
@@ -274,19 +288,23 @@ async function startDockerCommand(
             hold: options.placedAdmission?.take(),
             setAliasWaiting: deadline.setAliasWaiting,
             cwd: options.cwd && fs.existsSync(options.cwd) ? options.cwd : undefined,
+            localStopLaunch,
         })
         : null;
+    let result: ExecutionResult | undefined;
     try {
         const abortError = getExecutionAbortError(admission?.signal);
         if (abortError) throw abortError;
         await extensionLaunchForRun(command, args, options)?.beforeLaunch(extensionValidationWindow);
+        await assertContainerLaunchAuthority(containerLaunch);
         const remainingMs = deadline.remaining();
         // Transfer the same budget to the subprocess timer. Keep timeout reporting
         // in terms of the caller's original limit and preserve partial output.
         deadline.stop();
-        return await runDockerCommand(command, args, options, { ownershipContext, executionSignal: admission?.signal ?? executionSignal, admission, remainingMs });
+        result = await runDockerCommand(command, args, options, { ownershipContext, executionSignal: admission?.signal ?? executionSignal, admission, remainingMs });
+        return result;
     } finally {
-        await admission?.finish();
+        await finishAdmission(admission, result);
     }
 }
 
@@ -359,8 +377,12 @@ function runDockerCommand(
         if (launch.refusal) { launch.refusal.then(resolve, reject); return; }
         const { pipeline } = launch;
         const { watchdog } = pipeline;
-        try { child = spawnCommandProcess(executablePath, admission?.args ?? executionArgs, { cwd, stdinData, extraEnvVars, environment: admission?.environment }); }
-        catch (error) {
+        try {
+            if (startsContainer(command, args, options) || rawDockerStarts(command, args)) {
+                assertStagedLocalStartOpen();
+            }
+            child = spawnCommandProcess(executablePath, admission?.args ?? executionArgs, { cwd, stdinData, extraEnvVars, environment: admission?.environment });
+        } catch (error) {
             pipeline.finishOutput();
             void pipeline.closeLive();
             void pipeline.finishCost()?.catch(() => null);

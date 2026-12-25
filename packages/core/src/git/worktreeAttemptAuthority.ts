@@ -3,9 +3,12 @@ import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Knex } from 'knex';
 import { resolveRepositoryWorktreePath } from './repositoryPaths.js';
-import { DURABLE_ISSUE_WORKTREE_OWNER_PREFIX, durableWorktreeRuntimeIdentity, issueDurableWorktreeAdmission, snapshotDurableWorktreeClaim, verifyDurableWorktreeAdmission, verifyDurableWorktreeClaim, type DurableIssueWorktreeAdmission, type DurableIssueWorktreeClaim } from '../queue/issueDispatchWorktreeClaimProof.js';
+import { DURABLE_ISSUE_WORKTREE_OWNER_PREFIX, durableWorktreeRuntimeIdentity, issueDurableWorktreeAdmission, snapshotDurableWorktreeClaim, verifyDurableWorktreeAdmission, verifyDurableWorktreeClaim, matchesDurableWorktreeDispatch, type DurableIssueWorktreeAdmission, type DurableIssueWorktreeClaim } from '../queue/issueDispatchWorktreeClaimProof.js';
 
 export type { DurableIssueWorktreeAdmission } from '../queue/issueDispatchWorktreeClaimProof.js';
+
+import { readStagedLocalWorktreeStop, type StagedLocalWorktreeStop } from '../agents/runtime/stagedWorktreeLocalStop.js';
+import type { DispatchOwnership } from '../queue/issueDispatchLedger.js';
 
 const OWNERS = 'worktree_authority_owners';
 const PATHS = 'worktree_authority_paths';
@@ -294,4 +297,39 @@ export async function transferStoppedWorktreePaths(db: Knex, source: WorktreeOwn
         await tx<OwnerRow>(OWNERS).where(identity(from)).update({ stop_receipt: receipt });
         return true;
     });
+}
+
+/** Atomically record a positive local observation and finish this exact successful
+ * ordinary child. This is intentionally NOT stop_receipt/coverage or a release:
+ * other producer, recovery and host callback inventories remain unaudited. */
+export async function finishDurableIssueWithLocalStopObservation(db: Knex, input: DispatchOwnership,
+    stop: StagedLocalWorktreeStop, terminal: { detail: string; now: number }): Promise<boolean> {
+    const { detail, now } = terminal;
+    const dispatch = { ...input, identity: { ...input.identity } };
+    const observed = readStagedLocalWorktreeStop(stop);
+    if (!observed || observed.authority.database !== db) return false;
+    const fence = snapshotFence(observed.authority.owner);
+    const { admission } = observed.authority;
+    if (!matchesDurableWorktreeDispatch(db, admission, dispatch)) return false;
+    return serialized(db, async tx => {
+        if (!await active(tx, fence) || !await verifyDurableWorktreeAdmission(db, tx, fence, admission)) return false;
+        const target = reservationPath(observed.root, observed.worktree);
+        if (!target || !await tx<PathRow>(PATHS).where({ ...target, generation: fence.generation }).first()) return false;
+        // The narrow observation accepts exactly one reserved checkout.
+        const pins = await tx<PathRow>(PATHS).where({ generation: fence.generation }).select('path_key');
+        if (pins.length !== 1) return false;
+        const changed = await tx('issue_dispatch_jobs').where({
+            id: dispatch.jobId, dispatch_id: dispatch.identity.dispatch_id, kind: 'execution', state: 'running',
+            claim_token: dispatch.token, task_key: observed.taskId,
+        }).whereNull('last_finished_claim').whereNull('handoff_from').whereNull('provider_retry_error')
+            .whereNotNull('runtime_started_at').whereNotNull('runtime_stopped_at').update({ state: 'completed', reason: detail, claim_token: null });
+        if (changed !== 1) return false;
+        await tx('worktree_local_stop_observations').insert({
+            generation: fence.generation, dispatch_id: dispatch.identity.dispatch_id, dispatch_generation: dispatch.identity.generation,
+            job_id: dispatch.jobId, task_id: observed.taskId, relative_path: target.relative_path,
+            daemon_id: observed.runtime.daemonId, container_id: observed.runtime.containerId,
+            socket_identity: observed.runtime.socketIdentity, observed_at: now,
+        });
+        return true;
+    }).catch(() => { throw new Error('Local worktree stop observation transaction unavailable'); });
 }

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { finishDurableIssueWithLocalStopObservation } from '../git/worktreeAttemptAuthority.js';
+import type { StagedLocalWorktreeStop } from '../agents/runtime/stagedWorktreeLocalStop.js';
 import { enrollIssueWorktreeClaim } from './issueDispatchWorktreeAuthority.js';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
@@ -397,5 +399,8 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
+        finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
+
+    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

@@ -59,3 +59,12 @@ export async function verifyDurableWorktreeAdmission(database: Knex, tx: Knex.Tr
         && durableWorktreeRuntimeIdentity(record.claim) === owner.runtimeIdentity
         && await verifyDurableWorktreeClaim(tx, record.claim, true));
 }
+
+/** Bind terminal receipt to the exact dispatch argument, not merely any current admission. */
+export function matchesDurableWorktreeDispatch(database: Knex, admission: DurableIssueWorktreeAdmission, owner: DispatchOwnership): boolean {
+    const record = admissions.get(admission);
+    const expected = record?.claim.owner;
+    return Boolean(record?.database === database && expected && expected.jobId === owner.jobId && expected.token === owner.token
+        && expected.identity.issue === owner.identity.issue && expected.identity.dispatch_id === owner.identity.dispatch_id
+        && expected.identity.generation === owner.identity.generation);
+}

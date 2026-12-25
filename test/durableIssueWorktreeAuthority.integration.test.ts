@@ -3,6 +3,7 @@ import { after, before, test, mock } from 'node:test';
 import fs from 'fs-extra';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import knex from 'knex';
 import { simpleGit } from 'simple-git';
 import type { Job } from 'bullmq';
@@ -14,7 +15,10 @@ import { assertDurableIssueWorktreeAuthority, type DurableIssueWorktreeAuthority
 import { withIssueExecutionEvidence, issueExecutionKnownStopped, observeIssueAgentInvocation, witnessIssueRuntime } from '../packages/core/src/agents/runtime/issueExecutionEvidence.js';
 import { up as createDispatch } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as guardEffects } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
+import { up as providerRetries } from '../packages/core/src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
 import { up as restartEvidence } from '../packages/core/src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
+import { withStagedLocalWorktreeStop, withStagedLocalHostOperation, noteStagedProviderInvocation, assertStagedLocalStartOpen } from '../packages/core/src/agents/runtime/stagedWorktreeLocalStop.js';
+import { up as createLocalStop } from '../packages/core/src/db/migrations/20261225001000_create_worktree_local_stop_observations.js';
 import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, retireWorktreeOwner, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
 
@@ -32,6 +36,15 @@ process.env.DATA_DIR = path.join(dir, 'data');
 const bin = path.join(dir, 'bin'); await fs.ensureDir(bin);
 await fs.writeFile(path.join(bin, 'sudo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+class FixtureRedis {
+    status = 'ready';
+    on() { return this; }
+    async eval() { return 0; }
+    async get() { return null; }
+    async quit() { return 'OK'; }
+    disconnect() {}
+}
+await mock.module('ioredis', { namedExports: { Redis: FixtureRedis } });
 const { createReservedWorktreeForIssue, createWorktreeForIssue } = await import('../packages/core/src/git/repoManager.js');
 const file = path.join(dir, 'fixture.sqlite');
 const database = knex({ client: 'better-sqlite3', connection: { filename: file }, useNullAsDefault: true });
@@ -44,7 +57,7 @@ const bindProjectedDispatchTask = (activeLedger: typeof ledger, owner: Parameter
 let processor: (job: Job<IssueJobData>, lifecycle: IssueExecutionLifecycle) => Promise<JobResult> = async () => assert.fail('processor not configured');
 await mock.module('@propr/core', { namedExports: {
     db: database, issueDispatchLedger, consumeIssueDispatch, DURABLE_ISSUE_JOB, currentDispatchProcessIdentity: async () => fixtureProcess,
-    bindProjectedDispatchTask, withIssueExecutionEvidence, issueExecutionKnownStopped,
+    bindProjectedDispatchTask, withIssueExecutionEvidence, issueExecutionKnownStopped, withStagedLocalWorktreeStop, withStagedLocalHostOperation,
     repositoryStorageLifecycle: { use: (fn: () => Promise<unknown>) => fn() },
     deferIssueJobOnDiskPressure: (_job: unknown, fn: () => Promise<unknown>) => fn(), endIssueDiskPressureWait: noOp,
     deliverIssueDispatches: noOp, getIssueQueue: noOp, reconcileIssueDispatchEffects: noOp, recoverInterruptedIssueDispatch: noOp,
@@ -62,6 +75,9 @@ await mock.module('../src/jobs/durableIssueLabelProjection.js', { namedExports: 
 await mock.module('../src/jobs/durableIssueDispatchRecovery.js', { namedExports: { prepareInterruptedIssueTask: () => assert.fail('unexpected recovery') } });
 await mock.module('../src/jobs/issueJobDispatcher.js', { namedExports: { handleDispatch: () => assert.fail('unexpected parent') } });
 await mock.module('../src/jobs/processGitHubIssueJob.js', { namedExports: { processGitHubIssueJob: (job: Job<IssueJobData>, lifecycle: IssueExecutionLifecycle) => processor(job, lifecycle) } });
+const { executeDockerCommand } = await import('../packages/core/src/claude/docker/dockerExecutor.js');
+const { launchResolvedRun } = await import('../packages/core/src/agents/runtime/providerRunLaunch.js');
+const { placedAgentAdmission } = await import('../packages/core/src/agents/agentRunAdmissionHold.js');
 const { processDurableIssueDispatch } = await import('../src/jobs/durableIssueDispatchWorker.js');
 const { createIssueRunWorktree, assertStagedIssueAuthority } = await import('../src/jobs/issueJob/worktreeAuthority.js');
 const stage = { stageWorktreeAuthority: true as const };
@@ -74,7 +90,7 @@ const makeWorktree = (data: IssueJobData, authority?: DurableIssueWorktreeAuthor
 before(async () => {
     await fs.ensureDir(root); await fs.ensureDir(path.dirname(clone));
     await database.raw('PRAGMA journal_mode = WAL');
-    for (const migration of [createDispatch, guardEffects, restartEvidence, createAuthority]) await database.transaction(migration);
+    for (const migration of [createDispatch, guardEffects, providerRetries, restartEvidence, createAuthority, createLocalStop]) await database.transaction(migration);
     await simpleGit().raw(['init', '--bare', '--initial-branch=main', remote]);
     const seed = path.join(dir, 'seed'); await fs.ensureDir(seed);
     const git = simpleGit(seed); await git.init(['--initial-branch=main']);
@@ -326,4 +342,205 @@ test('subsequent reservation and admission recheck authoritative handoff marker'
     assert.equal(await reserveAdmittedWorktreePath(database, authority.owner, { root, candidate }, authority.admission), false);
     assert.equal(await checkWorktreeOwnerAdmission(database, authority.owner, authority.admission), false);
     assert.equal(await pin(candidate), undefined);
+});
+
+
+const fixtureContainerId = 'a'.repeat(64);
+
+async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: string, worktree: string,
+    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id') {
+    const socket = path.join(dir, `socket-${id}`);
+    const state = path.join(dir, `docker-state-${id}`);
+    const daemon = path.join(dir, `docker-daemon-${id}`);
+    await fs.writeFile(daemon, 'fixture-daemon');
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socket, resolve));
+    const previous = { PROPR_AGENT_RUN_LIMIT: process.env.PROPR_AGENT_RUN_LIMIT, PROPR_INSTANCE_ID: process.env.PROPR_INSTANCE_ID };
+    Object.assign(process.env, { PROPR_AGENT_RUN_LIMIT: '1', PROPR_INSTANCE_ID: 'fixture-local-stop' });
+    // Docker itself is replaced at the subprocess boundary. No daemon, provider,
+    // credential store or real container is contacted.
+    await fs.writeFile(path.join(bin, 'docker'), `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+const id = ${JSON.stringify(fixtureContainerId)};
+const state = ${JSON.stringify(state)};
+const daemon = ${JSON.stringify(daemon)};
+const mode = ${JSON.stringify(behavior)};
+if (a[0] === 'context' && a[1] === 'show') console.log('default');
+else if (a[0] === 'info') console.log(fs.readFileSync(daemon, 'utf8'));
+else if (a[0] === 'create') { fs.writeFileSync(state, 'created'); console.log(id); }
+else if (a[0] === 'inspect' && a.at(-1) === id && fs.existsSync(state)) console.log((mode === 'wrong-created-id' ? 'b'.repeat(64) : id) + ' ' + fs.readFileSync(state, 'utf8'));
+else if (a[0] === 'start' && a.at(-1) === id) { fs.writeFileSync(state, 'exited'); console.log('fixture result'); }
+else if (a[0] === 'run' && mode === 'legacy') console.log('fixture legacy result');
+else if (a[0] === 'ps' && mode === 'query-error') process.exitCode = 1;
+else if (a[0] === 'ps' && a.includes('id=' + id)) { if (fs.existsSync(state)) console.log(id); }
+else process.exitCode = 1;
+`, { mode: 0o755 });
+    let container: string | undefined;
+    let callbackDrained = false;
+    const hold = {
+        token: 'fixture-hold', runner: 'docker', signal: new AbortController().signal, runnerShared: false,
+        get handle() { return container; },
+        async attach(handle: string) { assert.equal(handle, fixtureContainerId); container = handle; },
+        async confirmHeld() { assert.equal(container, fixtureContainerId); },
+        async finish() {
+            if (behavior !== 'remaining') await fs.remove(state);
+            if (behavior === 'daemon-changed') await fs.writeFile(daemon, 'different-fixture-daemon');
+        },
+        abandon() {},
+    };
+    try {
+        await lifecycle.startWork();
+        observeIssueAgentInvocation(id, worktree);
+        noteStagedProviderInvocation();
+        const spec = { profile: { agentType: 'codex', image: 'fixture-image' }, name: 'fixture-local',
+            args: [], stdin: false, workdir: worktree, workspace: { kind: 'repository', mode: 'bind', hostPath: worktree, containerPath: worktree, readOnly: false },
+            env: [], mounts: [], envFiles: [], network: {}, security: {}, labels: {} } as never;
+        const result = await witnessIssueRuntime(id, worktree, (observe, starting) => launchResolvedRun({
+            // Real provider wrapper, with only its runtime placement and legacy
+            // handle inspection mocked; actual physical Docker executor below.
+            runtime: {
+                kind: 'docker', capabilities: { supportsBindMounts: true, workspaceTransports: ['bind'] },
+                start: (_spec: unknown, options: Parameters<typeof executeDockerCommand>[2]) => {
+                    const execution = executeDockerCommand('docker', ['run', '--name', 'fixture-local', 'fixture-image'], {
+                        ...options, agentRun: { spec },
+                    });
+                    return { wait: () => execution, inspect: async () => ({ liveness: 'not_found' }) };
+                },
+            } as never, resolved: spec, mode: 'bind', options: {
+                taskId: id, worktreePath: worktree, timeout: 15_000, networkPolicyExempt: 'Synthetic local Docker fixture',
+                extraEnvVars: { DOCKER_HOST: behavior === 'remote' ? 'tcp://fixture.invalid:2375' : `unix://${socket}`, DOCKER_CONTEXT: '', DOCKER_TLS_VERIFY: '', DOCKER_CERT_PATH: '' },
+                ...(behavior === 'legacy' ? { costCapExempt: true } : { placedAdmission: placedAgentAdmission(hold) }),
+                // The actual executor awaits this callback before completing.
+                onContainerId: async () => { await new Promise<void>(resolve => setImmediate(resolve)); callbackDrained = true; },
+            },
+        }, { witness: { observe, starting } }));
+        assert.equal(result.exitCode, 0);
+        if (behavior !== 'legacy') assert.equal(callbackDrained, true);
+        await lifecycle.finishRuntime();
+        return () => assertStagedLocalStartOpen();
+    } finally {
+        for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+}
+
+test('actual staged processor records exact local Docker observation only after awaited host return; retains owner and pin', async () => {
+    const job = await child(240);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    let staleStart: (() => void) | undefined;
+    let lateStart: Promise<unknown> | undefined;
+    let unblock!: () => void;
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(240));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        staleStart = await localRuntimeFixture(lifecycle, taskId(240), candidate, 'normal');
+        assert.equal(await peer('worktree_local_stop_observations').first(), undefined, 'host processor still running');
+        // Async callback inherits the original launch scope and cannot start
+        // after the processor has returned.
+        lateStart = new Promise<void>(resolve => { unblock = resolve; }).then(async () => {
+            assert.throws(staleStart!, /scope is sealed/);
+            await assert.rejects(executeDockerCommand('docker', ['run', 'fixture-image'], { costCapExempt: true }), /scope is sealed/);
+            await assert.rejects(withStagedLocalHostOperation(authority!, async () => assert.fail('late host callback started')), /scope is sealed/);
+        });
+        await fs.writeFile(path.join(candidate, 'host-final.txt'), 'fixture host finalization');
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    unblock(); await lateStart;
+    const observation = await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first();
+    assert.equal(observation.daemon_id, 'fixture-daemon');
+    assert.equal(observation.container_id, fixtureContainerId);
+    assert.equal(observation.job_id, job.id);
+    assert.equal(observation.task_id, taskId(240));
+    assert.equal(observation.relative_path, path.relative(root, candidate).split(path.sep).join('/'));
+    assert.equal((await row(job.id!)).state, 'completed');
+    assert.equal(await fs.readFile(path.join(candidate, 'host-final.txt'), 'utf8'), 'fixture host finalization');
+    assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+    const stored = await peer('worktree_authority_owners').where({ generation: authority!.owner.generation }).first();
+    assert.equal(stored.stop_receipt, null);
+    assert.equal(stored.coverage, 'unknown');
+});
+
+for (const [index, behavior] of (['remaining', 'daemon-changed', 'query-error', 'legacy', 'remote', 'wrong-created-id'] as const).entries()) {
+    test(`staged local observation refuses ${behavior}; legacy terminal success does not retire pin`, async () => {
+        const n = 241 + index; const job = await child(n);
+        let authority: DurableIssueWorktreeAuthority | undefined;
+        let candidate = '';
+        processor = async (scoped, lifecycle) => {
+            authority = lifecycle.worktreeAuthority; assert.ok(authority);
+            await lifecycle.bindTask(taskId(n));
+            candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+            await localRuntimeFixture(lifecycle, taskId(n), candidate, behavior);
+            return { status: 'complete_with_pr' };
+        };
+        assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+        assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+        assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+        assert.equal((await row(job.id!)).state, 'completed');
+    });
+}
+
+
+test('terminal observation insert failure rolls back the observation transaction, retains pin, uses legacy terminal CAS', async () => {
+    const n = 248; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        await database.raw("CREATE TRIGGER fixture_stop_insert_failure BEFORE INSERT ON worktree_local_stop_observations BEGIN SELECT RAISE(ABORT, 'fixture write unavailable'); END");
+        return { status: 'complete_with_pr' };
+    };
+    try {
+        assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+        assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+        assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+        assert.equal((await row(job.id!)).state, 'completed', 'the failed observation transaction did not consume the terminal claim');
+    } finally { await database.raw('DROP TRIGGER IF EXISTS fixture_stop_insert_failure'); }
+});
+
+test('host user still awaiting at processor return prevents local stop observation', async () => {
+    const n = 249; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    let pending: Promise<void> | undefined;
+    let release!: () => void;
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        pending = withStagedLocalHostOperation(authority, () => new Promise<void>(resolve => { release = resolve; }));
+        return { status: 'complete_with_pr' };
+    };
+    try {
+        assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+        assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+        assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+    } finally { release?.(); await pending; }
+});
+
+
+test('second provider invocation invalidates the narrow single-container observation', async () => {
+    const n = 250; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        noteStagedProviderInvocation(); // a later unsupported provider begins
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+    assert.equal((await pin(candidate)).generation, authority!.owner.generation);
 });

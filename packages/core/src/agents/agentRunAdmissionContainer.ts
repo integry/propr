@@ -9,6 +9,8 @@ import logger from '../utils/logger.js';
 import { assertNativeLogAdmission } from '../diagnostics/nativeLogAdmission.js';
 import { resolveAgentRunAdmission } from './agentRunAdmissionConfig.js';
 import { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
+import { assertStagedLocalLaunchAuthority, assertStagedLocalStartOpen, stagedLocalAdmissionOpen, observeStagedLocalDockerStop, type StagedLocalDockerLaunch } from './runtime/stagedWorktreeLocalStop.js';
+import { localDockerStopProbe } from './runtime/localDockerStopProbe.js';
 import {
     DEFAULT_ADMISSION_RUNNER, admissionFailure, admitAgentExecution, checkAdmissionAbort,
     type AdmissionOptions, type AdmissionRunnerRef, type AdmittedAgent, type AgentAdmissionExemption,
@@ -20,8 +22,26 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
  * create -> fenced ID registration -> start ID makes crash recovery safe even
  * when a process resumes after its lease expired. Recovery removes that exact
  * container before freeing capacity; a late start of the removed ID fails. */
-export async function prepareAdmittedAgent(args: string[], options: AdmissionOptions = {}): Promise<AdmittedAgent | null> {
+export type LocallyObservedAdmission = AdmittedAgent & { confirmLocalStop?(): Promise<void> };
+type LocalAdmissionOptions = AdmissionOptions & { localStopLaunch?: StagedLocalDockerLaunch };
+
+async function prepareLocalProbe(options: LocalAdmissionOptions, runner: AdmissionRunnerRef, environment: NodeJS.ProcessEnv, tracked: boolean) {
+    return options.localStopLaunch && tracked && !options.docker && runner.id === DEFAULT_ADMISSION_RUNNER.id
+        ? localDockerStopProbe(options.localStopLaunch, environment, options.cwd) : null;
+}
+
+async function stopConfirmation(launch: StagedLocalDockerLaunch | undefined, probe: Awaited<ReturnType<typeof localDockerStopProbe>>, id: string) {
+    if (!launch || !probe || !await probe.created(id)) return undefined;
+    return async () => {
+        const stop = await probe.stopped(id);
+        if (stop) observeStagedLocalDockerStop(launch, stop);
+    };
+}
+
+export async function prepareAdmittedAgent(args: string[], options: LocalAdmissionOptions = {}): Promise<LocallyObservedAdmission | null> {
     assertNativeLogAdmission(args);
+    const localLaunch = options.localStopLaunch;
+    const trackedLocal = stagedLocalAdmissionOpen(localLaunch);
     const config = options.config ?? resolveAgentRunAdmission();
     if (!config) return null;
     const environment = { ...process.env, ...options.extraEnvVars };
@@ -36,12 +56,16 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
         // call is separately bounded), then remove it without ever starting it.
         const createArgs = await options.createArgs?.() ?? args;
         assertNativeLogAdmission(createArgs);
+        const probe = await prepareLocalProbe(options, runner, environment, trackedLocal);
+        await assertStagedLocalLaunchAuthority();
         const id = await docker.create(['run', '--label', `propr.agent-admission.token=${hold.token}`, '--label', `propr.agent-admission.instance=${sha256(config.instance)}`,
             '--label', `propr.agent-admission.runner=${runner.id}`, ...createArgs.slice(1)], options.extraEnvVars, options.cwd);
         await hold.attach(id).catch(error => {
             throw /lost before the execution started/.test(String((error as Error)?.message)) ? new Error('Agent admission lost before container start') : error;
         });
-        return { id, args: ['start', '--attach', '--interactive', id], environment, signal: hold.signal, finish: hold.finish };
+        const confirmLocalStop = await stopConfirmation(localLaunch, probe, id);
+        return { id, args: ['start', '--attach', '--interactive', id], environment, signal: hold.signal, finish: hold.finish,
+            ...(confirmLocalStop && { confirmLocalStop }) };
     } catch (error) {
         // A created container is removed through the hold's own removal before its capacity is released.
         try { await hold.finish(); }
@@ -63,9 +87,9 @@ export async function spawnAdmittedAgent(args: string[], spawnChild: (args: stri
     const { getExecutionOwnershipContext } = await import('../claude/docker/dockerExecutionOwnership.js');
     const taskLabel = args.find(arg => arg.startsWith('propr.task.id='));
     const admission = await prepareAdmittedAgent(args, { signal: getExecutionOwnershipContext()?.signal, taskId: taskLabel?.slice('propr.task.id='.length), ...identity });
-    if (!admission) return spawnChild(args, { createArgs: args });
+    if (!admission) { assertStagedLocalStartOpen(); return spawnChild(args, { createArgs: args }); }
     let child: ChildProcess;
-    try { checkAdmissionAbort(admission.signal); child = spawnChild(admission.args, { createArgs: args, environment: admission.environment }); }
+    try { assertStagedLocalStartOpen(); checkAdmissionAbort(admission.signal); child = spawnChild(admission.args, { createArgs: args, environment: admission.environment }); }
     catch (error) { await admission.finish(); throw error; }
     const stop = () => { child.kill('SIGKILL'); };
     admission.signal.addEventListener('abort', stop, { once: true });
