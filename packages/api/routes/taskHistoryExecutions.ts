@@ -55,7 +55,11 @@ function runMarkers(history: Row[], reserved: Set<number>): Marker[] {
   const markers: Marker[] = [];
   let active: Marker | null = null;
   let preparingSince: number | null = null;
-  for (const row of [...history].sort((a, b) => Number(a.history_id) - Number(b.history_id))) {
+  // The route reads timestamp ASC, history_id ASC. State timestamps are
+  // assigned before asynchronous SQLite publication, so append ids alone
+  // can invert real lifecycle transitions and associate a later run's metrics
+  // with an earlier session marker.
+  for (const row of history) {
     const meta = historyMetadata(row);
     const id = rowId(row.history_id);
     const at = timestamp(row.timestamp);

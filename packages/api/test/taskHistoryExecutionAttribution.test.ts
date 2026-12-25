@@ -134,3 +134,78 @@ test('legacy same-session markers with no preparation rows match by time but amb
     assert.equal(entries.filter(entry => entry.metadata.tokenUsage).length, 2);
   } finally { await database.destroy(); }
 });
+
+async function getSyntheticHistory(taskId: string, rows: Array<Record<string, unknown>>, executions: Array<Record<string, unknown>>) {
+  const database = await createHistoryDatabase();
+  try {
+    await database('tasks').insert({ task_id: taskId, repository: 'fixture/repo', task_type: 'goal' });
+    await database('task_history').insert(rows.map(row => ({ task_id: taskId, ...row, metadata: JSON.stringify(row.metadata ?? {}) })));
+    await database('llm_executions').insert(executions.map(row => ({ task_id: taskId, ...row })));
+    const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
+    const recorder = responseRecorder();
+    await routes.getTaskHistory({ params: { taskId } } as unknown as FlatRequest, recorder.response);
+    return (recorder.body() as { history: Array<{ state: string; timestamp: string; reason: string; metadata?: Record<string, unknown> }> }).history;
+  } finally { await database.destroy(); }
+}
+
+const stamp = (at: string) => `2026-09-11T${at}.000Z`;
+const transition = (id: number, state: string, at: string, fields: { reason: string; metadata?: Record<string, unknown> }) =>
+  ({ history_id: id, state, timestamp: stamp(at), reason: fields.reason, metadata: fields.metadata ?? {} });
+const metric = (session: string, model: string, times: [string, string], extra: Record<string, unknown> = {}) =>
+  ({ session_id: session, model_name: model, start_time: stamp(times[0]), end_time: stamp(times[1]), ...extra });
+
+test('ordinary container-first completion-only history attributes known metrics once', async () => {
+  const rows = [
+    transition(1, 'pending', '10:00:00', { reason: 'Task created' }),
+    transition(2, 'processing', '10:00:03', { reason: 'Preparing issue', metadata: { previousState: 'pending' } }),
+    transition(3, 'claude_execution', '10:00:10', { reason: 'Docker container started', metadata: { previousState: 'processing', containerId: 'fixture-container' } }),
+    transition(4, 'claude_execution', '10:01:20', { reason: 'codex agent execution completed', metadata: { previousState: 'claude_execution', sessionId: 'ordinary', label: 'completion', note: 'raw completion data' } }),
+    transition(5, 'post_processing', '10:01:25', { reason: 'Post-processing', metadata: { previousState: 'claude_execution' } }),
+    transition(6, 'completed', '10:01:30', { reason: 'Task completed', metadata: { previousState: 'post_processing' } }),
+  ];
+  const result = await getSyntheticHistory('container-first', rows, [
+    metric('ordinary', 'fixture-model', ['10:00:13', '10:01:11'], { input_tokens: 17, duration_ms: 58_000, success: 1 }),
+  ]);
+  assert.equal(result.filter(row => row.metadata?.tokenUsage).length, 1);
+  const completion = result.find(row => row.metadata?.label === 'completion');
+  assert.equal(completion?.metadata?.model, 'fixture-model');
+  assert.equal(completion?.metadata?.note, 'raw completion data');
+  assert.equal(result.find(row => row.reason === 'Docker container started')?.metadata?.containerId, 'fixture-container');
+});
+
+test('final failed resumed run retains failed metrics and excludes lifecycle annotation copies', async () => {
+  const rows = [
+    transition(1, 'processing', '10:00:00', { reason: 'Preparing native goal session', metadata: { previousState: 'pending' } }),
+    transition(2, 'claude_execution', '10:00:01', { reason: 'Native goal execution started', metadata: { sessionId: 'resumed', label: 'older', previousState: 'processing' } }),
+    transition(3, 'processing', '10:00:10', { reason: 'Resuming native goal session', metadata: { previousState: 'claude_execution' } }),
+    transition(4, 'claude_execution', '10:00:11', { reason: 'Native goal execution started', metadata: { sessionId: 'resumed', label: 'latest', previousState: 'processing' } }),
+    transition(5, 'claude_execution', '10:00:12', { reason: 'Event annotation', metadata: { sessionId: 'resumed', event: 'runner.fixture', label: 'note' } }),
+    transition(6, 'failed', '10:00:20', { reason: 'Native goal execution failed', metadata: { previousState: 'claude_execution', error: 'ordinary fixture failure' } }),
+  ];
+  const result = await getSyntheticHistory('failed-last-run', rows, [
+    metric('resumed', 'first-model', ['10:00:02', '10:00:07'], { input_tokens: 40, success: 1 }),
+    metric('resumed', 'second-model', ['10:00:13', '10:00:19'], { input_tokens: 3, success: 0 }),
+  ]);
+  const previous = result.find(row => row.metadata?.label === 'older')?.metadata;
+  const latest = result.find(row => row.metadata?.label === 'latest')?.metadata;
+  assert.deepEqual([previous?.model, previous?.success], ['first-model', 1]);
+  assert.deepEqual([latest?.model, latest?.success], ['second-model', 0]);
+  assert.equal(result.find(row => row.metadata?.label === 'note')?.metadata?.tokenUsage, undefined);
+});
+
+test('out-of-order persisted transition ids do not attribute a later execution to the earlier run', async () => {
+  // Redis CAS and SQLite publication are independent. IDs can arrive after
+  // their lifecycle timestamps; only the second run's metrics survived.
+  const rows = [
+    transition(1, 'processing', '10:00:10', { reason: 'Resuming native goal session', metadata: { previousState: 'claude_execution' } }),
+    transition(2, 'claude_execution', '10:00:11', { reason: 'Native goal execution started', metadata: { sessionId: 'resumed', label: 'later', previousState: 'processing' } }),
+    transition(3, 'processing', '10:00:00', { reason: 'Preparing native goal session', metadata: { previousState: 'pending' } }),
+    transition(4, 'claude_execution', '10:00:01', { reason: 'Native goal execution started', metadata: { sessionId: 'resumed', label: 'earlier', previousState: 'processing' } }),
+    transition(5, 'completed', '10:00:20', { reason: 'Goal completed', metadata: { previousState: 'claude_execution' } }),
+  ];
+  const result = await getSyntheticHistory('out-of-order', rows, [
+    metric('resumed', 'later-model', ['10:00:12', '10:00:19'], { input_tokens: 7, success: 1 }),
+  ]);
+  assert.equal(result.find(row => row.metadata?.label === 'earlier')?.metadata?.model, undefined);
+  assert.equal(result.find(row => row.metadata?.label === 'later')?.metadata?.model, 'later-model');
+});
