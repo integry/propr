@@ -1,14 +1,14 @@
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { Knex } from 'knex';
-import multer from 'multer';
 import { ALL_REPOSITORIES, repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
 import { createListBlockedEventsHandler, createRetryQueueIssueHandler, createSkipQueueIssueHandler } from './planExecutionQueueActionHandlers.js';
 import path from 'path';
 import fs from 'fs-extra';
 import crypto from 'crypto';
 import { validatePagination, validateRepository, validateEnum, validateUUID } from './validation.js';
-import { AttachmentUploadRejectedError, validateAttachmentUpload, wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { createAttachmentUploader } from './attachmentUpload.js';
 import {
   checkDbAndAuth,
   sendCheckError,
@@ -62,16 +62,7 @@ import { attachCreator, projectCreator, rememberCreator } from '../services/crea
 const uploadDir = path.join(process.cwd(), 'temp_uploads');
 fs.ensureDirSync(uploadDir);
 
-const upload = multer({
-  dest: uploadDir,
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const check = validateAttachmentUpload(file);
-    if (!check.valid) return cb(new AttachmentUploadRejectedError(check.error));
-    file.mimetype = check.normalizedMimeType;
-    cb(null, true);
-  },
-});
+const upload = createAttachmentUploader(uploadDir);
 
 export const attachmentUpload = wrapAttachmentUploadMiddleware(upload.single('file'));
 export const goalAttachmentUpload = upload.array('files', 10);
