@@ -9,6 +9,7 @@ import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js'
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type PluginCommandDelivery, type PluginCommandRun } from '../plugins/pluginCommands.js';
 import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
+import { hasCommentAuthor } from './webhookPayloadGuards.js';
 import { enqueueCommentPluginCommand, type PluginCommandContext } from '../plugins/pluginCommandDeliveries.js';
 import {
   issueCommandIntentKey, issueJobCarriesCommand, pendingIssueCommandIntent, readIssueCommandIntent, recordIssueCommandIntent,
@@ -168,6 +169,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
   const repo = payload.repository.name;
   const repository = `${owner}/${repo}`;
   const { comment, issue } = payload;
+  if (!hasCommentAuthor(comment)) return { status: 'ignored', reason: 'filtered_author' };
   const author = comment.user.login;
   const matched = await resolveCommentPluginCommand({ body: comment.body, repository, target: 'issue', author, number: issue.number });
   if (matched.status === 'none') return IGNORED;

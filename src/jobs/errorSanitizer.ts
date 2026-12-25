@@ -1,3 +1,4 @@
+import { cappedText } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 
 /**
@@ -38,7 +39,7 @@ export function sanitizeErrorMessage(message: string | undefined, maxLength = 50
     }
     const withoutPageTitles = stripUpstreamPageTitles(sanitized);
     if (withoutPageTitles.length > maxLength) {
-        return withoutPageTitles.slice(0, maxLength) + '... [truncated]';
+        return cappedText(withoutPageTitles, maxLength) + '... [truncated]';
     }
     return withoutPageTitles;
 }

@@ -27,6 +27,7 @@ for (const width of [1440, 1280, 390, 320]) test(`an administrator routes a repo
   async function openRouting() {
     await page.goto('/ai-agents');
     if (width < 768) await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+    await page.getByRole('button', { name: 'Expand dot configuration and models' }).click();
     await page.locator('summary:visible').filter({ hasText: 'Connected Dots' }).click();
   }
   await openRouting();
@@ -34,6 +35,16 @@ for (const width of [1440, 1280, 390, 320]) test(`an administrator routes a repo
   const editor = page.getByRole('form', { name: 'Routing for fixtures/ui' });
   await expect(editor.getByText('All eligible Dots take turns.')).toBeVisible();
   await editor.getByRole('checkbox', { name: /Design aaaaaaaa/ }).check();
+  const scope = page.getByTestId(width < 768 ? 'ai-agents-mobile-configuration-scroll' : 'ai-agents-configuration-pane');
+  await scope.getByRole('button', {name:'Collapse dot configuration and models'}).click();
+  await expect(scope.getByText('Dot worker setup', {exact:true})).toBeHidden();
+  await expect(scope.getByText('Pending work',{exact:true})).toBeHidden();
+  await expect(scope.getByText('Connected Dots',{exact:true})).toBeHidden();
+  await expect(scope.locator('summary').filter({ hasText: /Email wake-up/ })).toBeHidden();
+  expect(settings.repoRouting['fixtures/ui']).toBeUndefined();
+  await scope.getByRole('button', {name:'Expand dot configuration and models'}).click();
+  await expect(editor.getByRole('checkbox', {name:/Design aaaaaaaa/})).toBeChecked();
+  await expect(editor.getByRole('button', {name:'Save routing'})).toBeEnabled();
   await editor.getByRole('button', { name: 'Save routing' }).click();
   await expect(editor.getByRole('status')).toHaveText('Routing saved.');
   expect(settings.repoRouting['fixtures/ui']).toEqual([{ connectionId: a.connectionId, generation: a.generation }]);

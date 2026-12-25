@@ -57,7 +57,7 @@ export function ticketIssueTitle(reference: string, title: string): string {
  * entity, a broken mention or a character, and ends with `…`.
  */
 export function inertQuote(text: string, maxBytes = Number.POSITIVE_INFINITY): string {
-  const value = plain(text).split('\n').map(line => line.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  const value = plain(text).split('\n').map(line => line.trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   const chars = Array.from(value);
   const capped = chars.length > TICKET_TEXT_LIMITS.descriptionChars ? `${chars.slice(0, TICKET_TEXT_LIMITS.descriptionChars).join('')}${ELLIPSIS}` : value;
   const quoted = capped

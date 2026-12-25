@@ -371,7 +371,7 @@ test('tokens and client secrets never appear in projections, revisions, logs, ta
   }
   const f = await fixture(t, { advertise: { dynamic: true }, accessTtl: 30 });
   await f.database.schema.createTable('tasks', c => { c.string('task_id').primary(); });
-  await f.database.schema.createTable('task_history', c => { c.increments('id'); c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
+  await f.database.schema.createTable('task_history', c => { c.increments('history_id'); c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
   await f.database('tasks').insert({ task_id: 'task-1' });
   await f.save([oauthServer()]);
   await f.connect();

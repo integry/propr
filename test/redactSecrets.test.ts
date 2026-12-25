@@ -715,3 +715,38 @@ test('redactSecrets scrubs opaque OpenCode auth.json secrets in either member or
     const unrelated = JSON.stringify({ key: 'packages/core/src/index.ts', cache: { access: 'read-only-shared-cache' } });
     assert.equal(redactSecrets(unrelated), unrelated);
 });
+
+test('contextual redaction preserves whitespace, labels, delimiters and quotes', () => {
+    const awsPlaceholder = 'ExampleFakeValueForTestOnlyABCDEFGHIJKLM';
+    assert.equal(awsPlaceholder.length, 40);
+    const genericPlaceholder = 'sample-placeholder-for-tests';
+    // Include formatting whitespace beyond a small fixed bound so long-gap
+    // redaction coverage is not traded away for simpler performance.
+    const padding = ' '.repeat(24) + '\t\r\n';
+    for (const [prefix, fakeValue, suffix, replacement] of [
+        [`aws_secret_key${padding}=${padding}'`, awsPlaceholder, "'", '[REDACTED_AWS_SECRET_KEY]'],
+        [`"SecretAccessKey"${padding}:${padding}"`, awsPlaceholder, '"', '[REDACTED_AWS_SECRET_KEY]'],
+        [`AUTHORIZATION${padding}:${padding}'bEaReR${padding}`, 'fake==', "'", '[REDACTED_BEARER_TOKEN]'],
+        [`PROPR_MCP_BEARER_TOKEN${padding}=${padding}"`, 'fake', '"', '[REDACTED_SECRET]'],
+        [`MY_PASSWORD${padding}=${padding}'`, genericPlaceholder, "'", '[REDACTED_SECRET]'],
+    ]) {
+        assert.strictEqual(redactSecrets(prefix + fakeValue + suffix), prefix + replacement + suffix);
+    }
+});
+
+test('contextual redaction preserves ordinary text and redacts successive assignments', () => {
+    const harmless = 'A table\t' + ' '.repeat(30) + 'Column B\n\nNo token was supplied.';
+    assert.strictEqual(redactSecrets(harmless), harmless);
+    const raw = 'MY_PASSWORD=short\nTOKEN=sample-placeholder-for-tests\nNPM_TOKEN=another-placeholder-for-tests';
+    const expected = 'MY_PASSWORD=short\nTOKEN=[REDACTED_SECRET]\nNPM_TOKEN=[REDACTED_SECRET]';
+    assert.strictEqual(redactSecrets(raw), expected);
+    assert.strictEqual(redactSecrets(raw), expected, 'repeated calls must reset regex state');
+});
+
+test('contextual redaction handles incomplete diagnostic assignments followed by another key', () => {
+    const fakeValue = 'ExampleFakeValueForTestOnlyABCDEFGHIJKLM';
+    for (const quote of ['"', "'"]) {
+        const prefix = `${quote}SecretAccessKey${quote}: ${quote}secretAccessKey${quote}: ${quote}`;
+        assert.strictEqual(redactSecrets(prefix + fakeValue + quote), prefix + '[REDACTED_AWS_SECRET_KEY]' + quote);
+    }
+});

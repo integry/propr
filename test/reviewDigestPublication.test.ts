@@ -89,6 +89,31 @@ test('an issue PR description carries the digest of the run diff after the summa
     });
 });
 
+test('issue and follow-up publication identify additions in the middle of a long pyproject list', async () => {
+    await withRepository(async ({ directory }) => {
+        const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: directory, encoding: 'utf8' }).trim();
+        const requirements = Array.from({ length: 18 }, (_, i) => `  "package-${i}>=1",`);
+        const manifest = (lines: string[]) => ['[project]', 'name = "fixture"', 'dependencies = [', ...lines, ']', ''].join('\n');
+        await writeFile(path.join(directory, 'pyproject.toml'), manifest(requirements));
+        git('add', 'pyproject.toml'); git('commit', '-qm', 'manifest base');
+        const base = git('rev-parse', 'HEAD');
+        requirements.splice(9, 0, '  "httpx[http2]>=1",');
+        await writeFile(path.join(directory, 'pyproject.toml'), manifest(requirements));
+        git('add', 'pyproject.toml'); git('commit', '-qm', 'add dependency');
+        const commit = git('rev-parse', 'HEAD');
+        const body = await publish(pullRequestOctokit(), directory, { diffBase: base });
+        assert.match(body, /\*\*New dependencies\*\* \(1\): `httpx` in `pyproject\.toml`/);
+        assert.ok(!body.includes('New dependency coverage incomplete'));
+        assert.ok(!body.includes('httpx[http2]>=1'), 'dependency values are not published');
+        const inserted: Array<Record<string, unknown>> = [];
+        const section = await buildFollowUpReviewDigest({ taskId: 'task-1', worktreePath: directory, commitHash: commit, validation, correlatedLogger: logger,
+            database: fakeDatabase(inserted), currentState: async () => 'post_processing' });
+        assert.match(section, /\*\*New dependencies\*\* \(1\): `httpx` in `pyproject\.toml`/);
+        assert.ok(!section.includes('New dependency coverage incomplete'));
+        assert.deepEqual(JSON.parse(String(inserted[0].metadata)).reviewDigest.newDependencies, { count: 1, entries: [{ name: 'httpx', manifest: 'pyproject.toml' }] });
+    });
+});
+
 test('the digest lists the issue acceptance criteria with the agent statement for each, unaddressed ones included', async () => {
     await withRepository(async ({ directory, base }) => {
         const issueBody = '## Context\n\n- not a criterion\n\n## Acceptance criteria\n\n- [ ] Pads the value\n- [ ] Documents usage\n- [ ] Ships a CLI\n';

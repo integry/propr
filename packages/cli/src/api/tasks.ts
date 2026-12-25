@@ -5,6 +5,7 @@
  * These functions provide a typed interface to list, get, stop, and delete tasks.
  */
 
+import { encodeId } from "../utils/identifiers.js";
 import { ApiClient, createApiClient } from "./client.js";
 
 /**
@@ -261,7 +262,7 @@ export async function stopTask(
 ): Promise<StopTaskResponse> {
   const apiClient = client ?? (await createApiClient());
 
-  const endpoint = `/api/task/${encodeURIComponent(taskId)}/stop`;
+  const endpoint = `/api/task/${encodeId(taskId, "Task ID")}/stop`;
 
   const response = await apiClient.post<StopTaskResponse>(endpoint);
 
@@ -296,7 +297,7 @@ export async function deleteTask(
 ): Promise<void> {
   const apiClient = client ?? (await createApiClient());
 
-  const endpoint = `/api/tasks/${encodeURIComponent(taskId)}`;
+  const endpoint = `/api/tasks/${encodeId(taskId, "Task ID")}`;
   const params: Record<string, string> = {};
 
   if (force) {
@@ -440,7 +441,7 @@ export async function followupTask(
 ): Promise<FollowupTaskResponse> {
   const apiClient = client ?? (await createApiClient());
   const response = await apiClient.post<FollowupTaskResponse>(
-    `/api/tasks/${encodeURIComponent(taskId)}/followup`,
+    `/api/tasks/${encodeId(taskId, "Task ID")}/followup`,
     { body: { body } }
   );
   return response.data;

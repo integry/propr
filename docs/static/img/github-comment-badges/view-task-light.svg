@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="30" viewBox="0 0 108 30" role="img" aria-labelledby="title">
+  <title id="title">View task</title>
+  <defs>
+    <linearGradient id="propr-arrow" x1="4" y1="20" x2="16" y2="4" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#168080"/>
+      <stop offset="1" stop-color="#208a66"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="107" height="29" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+  <g transform="translate(7 5) scale(.83)" fill="none">
+    <circle cx="4" cy="20" r="1.7" fill="url(#propr-arrow)"/>
+    <path d="M4 20c7-1 9-7 10-14M10 9.5 14 4.5l4 5" stroke="url(#propr-arrow)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="31" y="19.5" fill="#24292f" font-family="-apple-system,BlinkMacSystemFont,Arial,sans-serif" font-size="13" font-weight="600">View task</text>
+</svg>

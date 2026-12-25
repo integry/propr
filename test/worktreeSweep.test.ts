@@ -143,16 +143,18 @@ test('null task repositories do not disable sweeping and all canonical terminal 
     assert.ok(JSON.stringify(warningContexts).includes('legacy-invalid-42'));
 });
 
+const fixtureDockerId = (index: number) => index.toString(16).padStart(64, '0');
+
 test('Docker inspection preserves service classification without exempting task ancestor mounts', async () => {
     const rows = [
         [['npm', 'run', 'daemon'], { 'com.docker.compose.service': 'daemon' }],
         [['node', 'dist/src/worker.js'], { 'propr.service': 'worker' }],
         [['node', 'agent.js'], null],
         [['node', 'dist/src/worker.js'], null],
-    ].map(([command, labels]) => [command, labels, [{ Source: '/tmp/git-processor' }]].map(value => JSON.stringify(value)).join('\t')).join('\n');
-    const mounts = await inspectMounts(async (_command, args) => ({ exitCode: 0, stderr: '', stdout: args[0] === 'ps' ? 'containers' : rows }));
+    ].map(([command, labels], index) => [fixtureDockerId(index + 1), ...[command, labels, [{ Source: '/tmp/git-processor' }]].map(value => JSON.stringify(value))].join('\t')).join('\n');
+    const mounts = await inspectMounts(async (_command, args) => ({ exitCode: 0, stderr: '', stdout: args[0] === 'ps' ? [1, 2, 3, 4].map(fixtureDockerId).join('\n') : rows }));
     assert.deepEqual(mounts, [true, true, false, false].map(service => ({ source: '/tmp/git-processor', service })));
-    await assert.rejects(inspectMounts(async (_command, args) => ({ exitCode: 0, stderr: '', stdout: args[0] === 'ps' ? 'container' : '{broken' })));
+    await assert.rejects(inspectMounts(async (_command, args) => ({ exitCode: 0, stderr: '', stdout: args[0] === 'ps' ? fixtureDockerId(1) : '{broken' })));
     await assert.rejects(inspectMounts(async () => { throw Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }); }), /ENOENT/);
 });
 
@@ -173,8 +175,8 @@ test('deployment service labels tolerate wrapper entrypoints and extra arguments
         [['wrapper', 'node', 'dist/src/worker.js', '--production'], { 'propr.service': 'worker' }],
         [['node', 'dist/src/daemon.js', '--production'], { 'com.docker.compose.service': 'daemon' }],
         [['npm', 'run', 'worker'], { 'propr.service': 'agent' }],
-    ].map(([command, labels]) => [command, labels, [{ Source: '/tmp/git-processor' }]].map(value => JSON.stringify(value)).join('\t')).join('\n');
-    assert.deepEqual(await inspectMounts(async (_command, args) => ({ exitCode: 0, stderr: '', stdout: args[0] === 'ps' ? 'containers' : rows })),
+    ].map(([command, labels], index) => [fixtureDockerId(index + 1), ...[command, labels, [{ Source: '/tmp/git-processor' }]].map(value => JSON.stringify(value))].join('\t')).join('\n');
+    assert.deepEqual(await inspectMounts(async (_command, args) => ({ exitCode: 0, stderr: '', stdout: args[0] === 'ps' ? [1, 2, 3].map(fixtureDockerId).join('\n') : rows })),
         [true, true, false].map(service => ({ source: '/tmp/git-processor', service })));
 });
 

@@ -18,7 +18,9 @@ test('instance storage enforces administrator, CSRF, instance and confirmation a
   const { registerRouteEntries } = await import('../routeRegistry.js');
   const { closeConnection } = await import('@propr/core');
   t.after(async () => { await closeConnection(); await fs.rm(root, { recursive: true, force: true }); });
-  const service = new InstanceStorageService({ lifecycle: new StorageLifecycle(path.join(root, 'control')), clonesRoot: path.join(root, 'clones'), roots: [], hasPendingTasks: async () => false });
+  const fixture = path.join(root, 'ordinary-storage-fixture');
+  await fs.writeFile(fixture, 'ordinary synthetic storage file');
+  const service = new InstanceStorageService({ lifecycle: new StorageLifecycle(path.join(root, 'control')), clonesRoot: path.join(root, 'clones'), roots: [{ category: 'database_config', path: fixture }], hasPendingTasks: async () => false });
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => {
     const admin = req.get('x-role') !== 'member';
@@ -35,7 +37,19 @@ test('instance storage enforces administrator, CSRF, instance and confirmation a
   assert.equal((await fetch(`${base}/usage`)).status, 401);
   assert.equal((await fetch(`${base}/usage`, { headers: { 'x-actor': 'member', 'x-role': 'member' } })).status, 403);
   const usage = await fetch(`${base}/usage`, { headers: { 'x-actor': 'admin' } }).then(r => r.json());
-  assert.equal(usage.version, 1); assert.equal(usage.ownedBytes, null);
+  assert.equal(usage.version, 1);
+  if (process.platform === 'linux') {
+    const expected = (await fs.lstat(fixture)).blocks * 512;
+    let completed = usage;
+    for (let attempt = 0; completed.scanning && attempt < 100; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      completed = await fetch(`${base}/usage`, { headers: { 'x-actor': 'admin' } }).then(r => r.json());
+    }
+    assert.equal(completed.scanning, false);
+    assert.equal(completed.ownedBytes, expected);
+    assert.equal(completed.filesystems.length, 1);
+    assert.equal(await fs.readFile(fixture, 'utf8'), 'ordinary synthetic storage file');
+  } else assert.equal(usage.ownedBytes, null);
   const headers = { 'x-actor': 'admin', 'content-type': 'application/json', 'x-propr-storage': '1' };
   const body = { instanceId: usage.instanceId, categories: ['repository_caches'] };
   assert.equal((await fetch(`${base}/cleanup/preview`, { method: 'POST', headers: { 'x-actor': 'admin', 'content-type': 'application/json' }, body: JSON.stringify(body) })).status, 403);
