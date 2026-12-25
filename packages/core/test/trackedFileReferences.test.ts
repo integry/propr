@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import pino from 'pino';
+import { pino } from 'pino';
 import { simpleGit } from 'simple-git';
 import logger from '../src/utils/logger.js';
 import { getResolvedPaths, parseFileReferences } from '../src/services/relevance/fileReferenceParser.js';
