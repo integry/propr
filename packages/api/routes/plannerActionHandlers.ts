@@ -7,6 +7,7 @@ import { Knex } from 'knex';
 import {
   executeDraft,
   claimDraftPublication,
+  assertDraftPublicationEditable,
   failDraftPublication,
   reviseDraftPublication,
   DraftPublicationError,
@@ -27,7 +28,6 @@ import {
   sendCheckError,
   verifyDraftOwnership,
   validateContextRepositories,
-  updateDraftContextConfig,
   runBackgroundGeneration,
   runBackgroundRefinement,
   claimDraftPreparation,
@@ -42,6 +42,7 @@ import {
   validateRefineInput,
   GenerateRequestBody
 } from './plannerHelpers/index.js';
+import { claimPreparedGeneration } from './plannerHelpers/generationAdmission.js';
 import { checkGenerationTextInputs, generationErrorStatus } from './plannerHelpers/generationTextInputs.js';
 import {
   handleGitHubRepositoryAccessError,
@@ -95,6 +96,8 @@ async function getImportGenerationConfig(
 }
 
 const generationErrorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
+const sendGenerationAdmissionError = async (req: Request, res: Response, error: unknown) =>
+  sendPublicationError(res, error) || await handleGitHubRepositoryAccessError(req, res, error);
 
 async function releaseFailedGenerationClaim(db: Knex, draftId: string, error: unknown): Promise<void> {
   try {
@@ -147,7 +150,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
       if (readinessError) { res.status(readinessError.status).json({ error: readinessError.error }); return; }
 
       const accessToken = await resolveMetadataToken(req);
-      await verifyPlannerRepositoryAccess(
+      const verifiedRepositories = await verifyPlannerRepositoryAccess(
         {
           repository: draft.repository as string,
           context_config: draft.context_config,
@@ -158,19 +161,17 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
       );
 
       await checkGenerationTextInputs(body, draft, savedConfig);
+      await db.transaction(trx => assertDraftPublicationEditable(trx, draftId, req.user!.id, {}));
       const { worktreePath, authToken } = importing
         ? { worktreePath: undefined, authToken: '' }
         : await setupRepository({ repository: draft.repository as string }, accessToken);
 
       const config = importing ? await getImportGenerationConfig(body, String(draft.repository), savedConfig?.baseBranch) : body;
-      await updateDraftContextConfig(db, draftId, draft, config);
-
-      generationClaimed = await claimDraftOperation(db, draftId, 'generating', {
-        updates: { generation_trace: JSON.stringify({
-          steps: importing ? [{ name: 'import', status: 'pending' }] : [],
-          startedAt: new Date().toISOString(),
-          runId: correlationId,
-        }) }
+      generationClaimed = await claimPreparedGeneration(db, {
+        draftId, userId: req.user!.id, repository: String(draft.repository), importing, verifiedRepositories, config,
+        explicitBaseBranch: Boolean(body.baseBranch), generationTrace: JSON.stringify({
+          steps: importing ? [{ name: 'import', status: 'pending' }] : [], startedAt: new Date().toISOString(), runId: correlationId,
+        }),
       });
       if (!generationClaimed) { res.status(409).json({ error: 'Another operation is already running for this draft' }); return; }
 
@@ -178,7 +179,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
 
       void runGeneration({ db, draftId, worktreePath, authToken, correlationId, runId: correlationId });
     } catch (error) {
-      if (await handleGitHubRepositoryAccessError(req, res, error)) return;
+      if (await sendGenerationAdmissionError(req, res, error)) return;
       console.error('Generate plan error:', error);
       if (generationClaimed && !res.headersSent) await releaseFailedGenerationClaim(db, draftId, error);
       res.status(generationErrorStatus(error)).json({ error: generationErrorMessage(error, 'Failed to generate plan') });

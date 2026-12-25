@@ -72,7 +72,7 @@ await mock.module('../src/config/planIssueDefaults.js', { namedExports: {
 const helpers = await import('../src/services/taskExecutionHelpers.js');
 await mock.module('../src/services/taskExecutionHelpers.js', { namedExports: { ...helpers, generateAndSaveTaskTitle: async () => {} } });
 const { executeDraft } = await import('../src/services/taskExecutionService.js');
-const { createFinalizeHandler, createReviseDraftHandler } = await import('../../api/routes/plannerActionHandlers.js');
+const { createFinalizeHandler, createReviseDraftHandler, createGenerateHandler } = await import('../../api/routes/plannerActionHandlers.js');
 const { createPlannerRoutes } = await import('../../api/routes/plannerRoutes.js');
 
 after(async () => { await database.destroy(); await realConnection.closeConnection(); });
@@ -579,4 +579,107 @@ test('Back to Setup retains the ordinary unpublished reset and ownership/status 
   assert.equal(stored.chat_history, null);
   assert.deepEqual(JSON.parse(stored.context_config), { baseBranch: 'main' });
   assert.equal((await invoke(planner.resetDraftToSetup, draftId)).status, 400);
+});
+
+
+function preparedGenerationFixture(onSetup: () => Promise<void> = async () => {}) {
+  let runs = 0;
+  let setups = 0;
+  const verified: string[] = [];
+  const handler = createGenerateHandler(database, {
+    hasRunningContainer: async () => false,
+    resolveMetadataToken: async () => 'fixture-token',
+    verifyRepositoryAccess: async repository => { verified.push(repository); },
+    setupRepository: async () => {
+      setups++;
+      await onSetup();
+      return { repository: 'acme/repo', authToken: 'fixture-installation-token', worktreePath: '/tmp/fixture-no-actual-worktree' };
+    },
+    runGeneration: async () => { runs++; },
+  });
+  return { handler, runs: () => runs, setups: () => setups, verified };
+}
+
+test('Generate cannot replace the sole stopped deferred publication evidence', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000021';
+  await insertDraft(draftId, [task('Unknown remote outcome', { id: 'unknown' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ initial_prompt: 'Fixture brief', context_config: JSON.stringify({
+    onPrerequisitesLanded: 'generate_and_start', deferredGeneration: { runId: 'stopped-fixture', step: 'stopped', failedStep: 'publish',
+      publicationStopped: true, reason: 'GitHub response lost before local receipt' },
+  }) });
+  const before = attemptedTitles.length;
+  const row = await database('task_drafts').where({ draft_id: draftId }).first();
+  const fixture = preparedGenerationFixture();
+  const refused = await invoke(fixture.handler, draftId, 'user-1', { baseBranch: 'main' });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, 'PUBLICATION_BUSY');
+  assert.equal(fixture.setups(), 0, 'unresolved evidence is checked before worktree preparation');
+  assert.equal(fixture.runs(), 0);
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), row);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(attemptedTitles.length, before);
+});
+
+test('Generate preparing from a stale Review snapshot cannot overwrite a concurrent lost-response publication', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000022';
+  const title = 'Concurrent lost response';
+  await insertDraft(draftId, [task(title, { id: 'concurrent' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ initial_prompt: 'Fixture brief', context_config: '{"baseBranch":"main"}' });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = preparedGenerationFixture(async () => { entered.resolve(); await release.promise; });
+  const pending = invoke(fixture.handler, draftId, 'user-1', { baseBranch: 'next' });
+  const before = attemptedTitles.length;
+  const remoteBefore = nextIssue;
+  let uncertain;
+  try {
+    await Promise.race([entered.promise, pending.then(() => assert.fail('Generation must wait in setup'))]);
+    lostResponseTitle = title;
+    try { uncertain = await publishThroughRest(draftId); } finally { lostResponseTitle = undefined; }
+    assert.equal(nextIssue, remoteBefore + 1, 'fake GitHub created the first issue before losing the response');
+    assert.equal(JSON.parse(uncertain.context_config).executionFailures[0].creationRejected, false);
+    assert.deepEqual(await rows(draftId), []);
+  } finally { release.resolve(); }
+  const refused = await pending;
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, 'PUBLICATION_BUSY');
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), uncertain);
+  assert.equal(fixture.runs(), 0);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(attemptedTitles.length, before + 1);
+  assert.equal(nextIssue, remoteBefore + 1, 'no second remote issue');
+});
+
+test('Generate merges fresh unrelated execution settings without losing its own request', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000023';
+  await insertDraft(draftId, [task('Editable', { id: 'editable' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ initial_prompt: 'Fixture brief', context_config: '{"baseBranch":"main"}' });
+  const fixture = preparedGenerationFixture(async () => {
+    assert.equal((await invoke(planner.updateExecutionSettings, draftId, 'user-1', { maxPlanCostUsd: 25, autoMerge: true })).status, 200);
+  });
+  const accepted = await invoke(fixture.handler, draftId, 'user-1', { baseBranch: 'next' });
+  assert.equal(accepted.status, 202);
+  assert.equal(fixture.runs(), 1);
+  const row = await database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal(row.status, 'generating');
+  const config = JSON.parse(row.context_config);
+  assert.equal(config.baseBranch, 'next');
+  assert.equal(config.maxPlanCostUsd, 25);
+  assert.equal(config.autoMerge, true);
+});
+
+test('Generate does not extend its previously verified repository scope during preparation', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000024';
+  await insertDraft(draftId, [task('Editable', { id: 'editable' })], 'review');
+  const fixture = preparedGenerationFixture(async () => {
+    assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { contextRepositories: [{ repository: 'acme/new-context' }] } })).status, 200);
+  });
+  const refused = await invoke(fixture.handler, draftId, 'user-1', { baseBranch: 'next' });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, 'PLAN_GENERATION_CONFIGURATION_CHANGED');
+  assert.deepEqual(fixture.verified, ['acme/repo']);
+  assert.equal(fixture.runs(), 0);
+  const row = await database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal(row.status, 'review');
+  assert.deepEqual(JSON.parse(row.context_config), { contextRepositories: [{ repository: 'acme/new-context' }] });
 });
