@@ -10,7 +10,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { assertRealDirectory, StorageLifecycle, storageControlRoot } from '../../storage/lifecycle.js';
+import { StorageLifecycle, storageControlRoot } from '../../storage/lifecycle.js';
+import type { ClaimOwnerProbe } from '../../storage/claimOwner.js';
 
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -60,6 +61,18 @@ type DockerCommand = (args: readonly string[]) => Promise<string>;
 type VolumeMountArgs = readonly ['--mount', string];
 export type DependencySeedAttachment<T> = { attached: false } | { attached: true; value: T };
 const exec = promisify(execFile);
+
+// A storage claim records only host/pid/start, not the daemon or a proven
+// container identity. Even an inspect on the pinned local socket cannot prove
+// a missing container-like hostname was on that daemon. Never reclaim a
+// recorded holder here, and never query the ambient Docker context. An
+// uncertain abandoned holder requires operator recovery; the existing gate's
+// ownerless-directory grace rule still applies.
+const seedClaimOwnerProbe: ClaimOwnerProbe = {
+    hostname: () => '',
+    pidExists: () => true,
+    containerStartedAt: () => Promise.resolve(undefined),
+};
 
 /** The first implementation supports the standard local Unix socket only. */
 export function localDependencySeedDocker(environment: NodeJS.ProcessEnv = process.env): DockerCommand | null {
@@ -111,34 +124,63 @@ export class RepositoryDependencySeedVolumes {
     private readonly root: string;
     private readonly records: string;
     private readonly lifecycle: StorageLifecycle;
+    private readonly uid: number;
 
     constructor(instanceId: string, private readonly docker: DockerCommand, options: { controlRoot?: string; now?: () => number } = {}) {
         if (!instanceId || instanceId.length > 256) throw new Error('Dependency seeds require a stable instance identity');
+        const uid = process.geteuid?.();
+        if (uid === undefined) throw new Error('Dependency seeds require a local Unix ownership boundary');
+        this.uid = uid;
         this.instance = sha256(instanceId);
         this.root = path.join(options.controlRoot ?? storageControlRoot(), 'repository-dependency-seeds', this.instance);
         this.records = path.join(this.root, 'records');
-        this.lifecycle = new StorageLifecycle(path.join(this.root, 'lifecycle'));
+        this.lifecycle = new StorageLifecycle(path.join(this.root, 'lifecycle'), seedClaimOwnerProbe);
         this.now = options.now ?? Date.now;
     }
 
     private readonly now: () => number;
 
+    /**
+     * The registry, its gate and metadata are worker-private authorization.
+     * Check both ownership and writability of every ancestor before creating
+     * anything under it. A root/current-owner sticky directory such as /tmp
+     * cannot be used by another UID to replace an owned child; all other
+     * group/world-writable ancestors are refused. Private registry directories
+     * themselves must be owned by this worker and inaccessible to other UIDs.
+     */
+    private async checkDirectory(directory: string, privateDirectory: boolean): Promise<void> {
+        const stat = await fs.lstat(directory);
+        const trustedOwner = stat.uid === this.uid || stat.uid === 0;
+        const trustedAncestor = trustedOwner && (!(stat.mode & 0o022) || !!(stat.mode & 0o1000));
+        const privateOwner = stat.uid === this.uid && !(stat.mode & 0o077);
+        if (!stat.isDirectory() || stat.isSymbolicLink() || !(privateDirectory ? privateOwner : trustedAncestor)) {
+            throw new Error('Unsafe dependency seed registry directory');
+        }
+    }
+
     /** Create each directory only after checking its parent, never through an existing symlink. */
     private async initialize(): Promise<void> {
+        const privateRoot = path.resolve(path.dirname(this.root));
         for (const directory of [this.records, path.join(this.lifecycle.root, 'readers')]) {
             const absolute = path.resolve(directory);
             let current = path.parse(absolute).root;
+            await this.checkDirectory(current, false);
             for (const part of absolute.slice(current.length).split(path.sep).filter(Boolean)) {
                 current = path.join(current, part);
                 try { await fs.mkdir(current, { mode: 0o700 }); }
                 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-                await assertRealDirectory(current);
+                await this.checkDirectory(current, current === privateRoot || current.startsWith(privateRoot + path.sep));
             }
         }
+        // The lifecycle library's gate directory is created/removed by another
+        // process under the private parent. Never inspect a symlinked gate.
+        const gate = path.join(this.lifecycle.root, 'gate');
+        try { await this.checkDirectory(gate, false); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
 
     private async inventory(): Promise<SeedRecord[]> {
-        await assertRealDirectory(this.records);
+        await this.checkDirectory(this.records, true);
         const dir = await fs.opendir(this.records);
         const records: SeedRecord[] = [];
         for await (const entry of dir) {
@@ -149,7 +191,7 @@ export class RepositoryDependencySeedVolumes {
             const handle = await fs.open(path.join(this.records, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW);
             try {
                 const stat = await handle.stat();
-                if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_RECORD_BYTES) throw new Error('Unsafe dependency seed record');
+                if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_RECORD_BYTES || stat.uid !== this.uid || (stat.mode & 0o7777) !== 0o600) throw new Error('Unsafe dependency seed record');
                 const value: unknown = JSON.parse(await handle.readFile('utf8'));
                 if (!isRecord(value, entry.name.slice(0, -5))) throw new Error('Invalid dependency seed record');
                 records.push(value);
@@ -159,13 +201,15 @@ export class RepositoryDependencySeedVolumes {
     }
 
     private async persist(record: SeedRecord): Promise<void> {
+        await this.checkDirectory(this.root, true);
+        await this.checkDirectory(this.records, true);
         const name = path.join(this.records, `${record.scope}.json`);
         // Temporary files stay outside the inventory; a crash before rename leaves
         // no authorization to use/delete a volume that was not first recorded.
         const temporary = path.join(this.root, `record-${randomUUID()}`);
         const handle = await fs.open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
         try {
-            try { await handle.writeFile(JSON.stringify(record)); await handle.sync(); }
+            try { await handle.chmod(0o600); await handle.writeFile(JSON.stringify(record)); await handle.sync(); }
             finally { await handle.close(); }
             await fs.rename(temporary, name);
             const directory = await fs.open(this.records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);

@@ -239,7 +239,7 @@ test('only the standard local Docker endpoint is accepted without invoking a dae
 test('a symlink in the registry path is refused before creating directories through it', async t => {
     const f = await fixture(t);
     const parent = path.dirname(f.records);
-    await fs.mkdir(path.dirname(parent), { recursive: true });
+    await fs.mkdir(path.dirname(parent), { recursive: true, mode: 0o700 });
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-dependency-seeds-outside-'));
     t.after(() => fs.rm(outside, { recursive: true, force: true }));
     await fs.symlink(outside, parent);
@@ -269,4 +269,104 @@ test('backward wall clock during build cannot publish a malformed idle record', 
     const manager = f.manager();
     assert.equal(await manager.prepare(scope, async () => { f.advance(-60_000); return artifact; }), true);
     assert.deepEqual(await manager.withSeed(scope, async () => 'ok'), { attached: true, value: 'ok' });
+});
+
+test('cleanup never reclaims a recorded gate based on an unproven Docker daemon/hostname', async t => {
+    const f = await fixture(t);
+    const manager = f.manager();
+    assert.equal(await manager.prepare(scope, async () => artifact), true);
+    f.advance(days(8));
+    // A worker with this hostname might be alive on a different daemon. An
+    // ambient inspect returning "missing" is not owner-removal proof.
+    const gate = path.join(path.dirname(f.records), 'lifecycle', 'gate');
+    await fs.mkdir(gate);
+    const ownerFile = path.join(gate, 'owner-other-daemon');
+    await fs.writeFile(ownerFile, JSON.stringify({
+        token: 'other-daemon', takenAt: Date.now() - days(1),
+        owner: { host: 'abcdef123456', pid: 123, startedAt: Date.now() - days(1) },
+    }));
+    // A bounded fake executable ensures even a regression never accesses the
+    // actual daemon. It simulates an ambient daemon that cannot see the owner.
+    const shim = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-seed-docker-shim-'));
+    const called = path.join(shim, 'called');
+    await fs.writeFile(path.join(shim, 'docker'), '#!/bin/sh\n: >"$SEED_TEST_DOCKER_CALLED"\necho "no such container" >&2\nexit 1\n', { mode: 0o700 });
+    const previousPath = process.env.PATH;
+    const previousCalled = process.env.SEED_TEST_DOCKER_CALLED;
+    process.env.PATH = shim;
+    process.env.SEED_TEST_DOCKER_CALLED = called;
+    t.after(async () => {
+        if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+        if (previousCalled === undefined) delete process.env.SEED_TEST_DOCKER_CALLED; else process.env.SEED_TEST_DOCKER_CALLED = previousCalled;
+        await fs.rm(shim, { recursive: true, force: true });
+    });
+    const before = f.calls.length;
+    assert.equal(await manager.cleanupExpired(), 0);
+    assert.equal(f.calls.length, before, 'cleanup never enters an active gate');
+    assert.equal(f.volumes.size, 1);
+    assert.equal(await fs.readFile(ownerFile, 'utf8').then(JSON.parse).then(record => record.token), 'other-daemon');
+    await assert.rejects(fs.stat(called), { code: 'ENOENT' });
+});
+
+test('existing group/world-writable registry, root, or lifecycle directories fail closed before Docker operations', async t => {
+    const f = await fixture(t);
+    const manager = f.manager();
+    await fs.mkdir(f.records, { recursive: true, mode: 0o700 });
+    // The test-created intermediate parents default to 0755. Set the intended
+    // private layout first, then make one directory unsafe at a time.
+    const root = path.dirname(f.records);
+    await fs.chmod(path.dirname(root), 0o700);
+    await fs.chmod(root, 0o700);
+    await fs.chmod(f.records, 0o777);
+    assert.equal(await manager.prepare(scope, async () => assert.fail('unsafe registry')), false);
+    assert.deepEqual(f.calls, []);
+    await fs.chmod(f.records, 0o700);
+    await fs.chmod(root, 0o775);
+    assert.equal(await manager.prepare(scope, async () => assert.fail('unsafe instance root')), false);
+    assert.deepEqual(f.calls, []);
+    await fs.chmod(root, 0o700);
+    const lifecycle = path.join(root, 'lifecycle');
+    await fs.mkdir(lifecycle, { recursive: true, mode: 0o700 });
+    await fs.chmod(lifecycle, 0o777);
+    assert.equal(await manager.prepare(scope, async () => assert.fail('unsafe lifecycle')), false);
+    assert.deepEqual(f.calls, []);
+    await fs.chmod(lifecycle, 0o700);
+    assert.equal(await manager.prepare(scope, async () => artifact), true);
+    const [record] = await fs.readdir(f.records);
+    const info = await fs.stat(path.join(f.records, record));
+    assert.equal(info.uid, process.geteuid?.());
+    assert.equal(info.mode & 0o7777, 0o600);
+    // Permission change on an existing, structurally valid record revokes
+    // its provenance for both read and cleanup, before even asking Docker.
+    await fs.chmod(path.join(f.records, record), 0o666);
+    const before = f.calls.length;
+    f.advance(days(8));
+    assert.deepEqual(await manager.withSeed(scope, async () => assert.fail('unsafe owner file')), { attached: false });
+    assert.equal(await manager.cleanupExpired(), 0);
+    assert.equal(f.calls.length, before);
+    assert.equal(f.volumes.size, 1);
+});
+
+test('a writable nonsticky ancestor is rejected before creating private registry directories', async t => {
+    const f = await fixture(t);
+    const controlRoot = path.dirname(path.dirname(path.dirname(f.records)));
+    await fs.chmod(controlRoot, 0o777);
+    assert.equal(await f.manager().prepare(scope, async () => assert.fail('unsafe ancestor')), false);
+    assert.deepEqual(await fs.readdir(controlRoot), []);
+    assert.deepEqual(f.calls, []);
+});
+
+test('existing symlinked gate is rejected before the storage lifecycle can inspect the target', async t => {
+    const f = await fixture(t);
+    const manager = f.manager();
+    assert.equal(await manager.prepare(scope, async () => artifact), true);
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-dependency-seeds-gate-outside-'));
+    t.after(() => fs.rm(outside, { recursive: true, force: true }));
+    const gate = path.join(path.dirname(f.records), 'lifecycle', 'gate');
+    await fs.symlink(outside, gate);
+    const before = f.calls.length;
+    f.advance(days(8));
+    assert.deepEqual(await manager.withSeed(scope, async () => assert.fail('unsafe gate')), { attached: false });
+    assert.equal(await manager.cleanupExpired(), 0);
+    assert.deepEqual(await fs.readdir(outside), []);
+    assert.equal(f.calls.length, before);
 });
