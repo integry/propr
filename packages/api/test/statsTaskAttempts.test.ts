@@ -66,6 +66,16 @@ test('equal timestamps use history id for status and attempt order, including a 
   assert.deepEqual(result.statusDistribution, [{ status: 'completed', count: 1 }, { status: 'processing', count: 1 }]);
 });
 
+test('clock rollback cannot move a finish to another run or substitute a later start', async () => {
+  await seedTask(db, { taskId: 'clock-rollback', states: [
+    event('processing', 100), event('failed', 110),
+    event('processing', 90), event('processing', 95), event('completed', 80),
+  ] });
+  // The failed attempt's end predates its start; discard that duration
+  // without leaving it open. The retry's first start is 10:30, not 10:25.
+  assert.deepEqual((await stats()).avgProcessingTime, [{ date, avgMinutes: 10 }]);
+});
+
 test('only finished attempts contribute, bucketed and windowed by task creation rather than finish date', async () => {
   await seedTask(db, { taskId: 'old', createdAt: daysAgo(40), states: [event('processing', 100), event('completed', 40)] });
   await seedTask(db, { taskId: 'yesterday', createdAt: daysAgo(2), states: [event('processing', 40), event('completed', 10)] });

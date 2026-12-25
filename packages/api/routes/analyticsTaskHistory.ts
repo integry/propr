@@ -44,15 +44,20 @@ export function loadProcessingTimes(
       WHEN state IN ('completed', 'failed') THEN 'finish'
       WHEN ${queueHandoff} THEN NULL
       WHEN state IN ('cancelled', 'pending') THEN 'reset' END as kind`)))
-    // Number preceding boundaries, so each finish belongs to the interval it
-    // closes. Repeated starts stay in it; extra finishes have no start.
-    .with('intervals', db.from('events').select('task_id', 'date', 'timestamp', 'kind', db.raw(`count(*) FILTER (WHERE kind IN ('finish', 'reset')) OVER (
-      PARTITION BY task_id ORDER BY timestamp, history_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    // Number preceding boundaries in durable append order. A wall clock can
+    // regress; a finish must still close its own attempt even if its time is
+    // invalid. Choose the first start by history_id, not earliest timestamp.
+    .with('intervals', db.from('events').select('task_id', 'date', 'history_id', 'kind', db.raw(`count(*) FILTER (WHERE kind IN ('finish', 'reset')) OVER (
+      PARTITION BY task_id ORDER BY history_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
     ) as attempt`)).whereNotNull('kind'))
     .with('attempts', db.from('intervals').select('date',
-      db.raw("min(julianday(timestamp)) FILTER (WHERE kind = 'start') as start_day"),
-      db.raw("min(julianday(timestamp)) FILTER (WHERE kind = 'finish') as end_day"))
+      db.raw("min(history_id) FILTER (WHERE kind = 'start') as start_id"),
+      db.raw("min(history_id) FILTER (WHERE kind = 'finish') as end_id"))
       .groupBy('task_id', 'date', 'attempt'))
-    .from('attempts').whereRaw('end_day >= start_day').select('date',
-      db.raw('avg((end_day - start_day) * 1440) as avg_minutes')).groupBy('date').orderBy('date');
+    .from('attempts as a')
+    .join('task_history as h_start', 'a.start_id', 'h_start.history_id')
+    .join('task_history as h_end', 'a.end_id', 'h_end.history_id')
+    .whereRaw('julianday(h_end.timestamp) >= julianday(h_start.timestamp)')
+    .select('a.date', db.raw('avg((julianday(h_end.timestamp) - julianday(h_start.timestamp)) * 1440) as avg_minutes'))
+    .groupBy('a.date').orderBy('a.date');
 }
