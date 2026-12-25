@@ -120,12 +120,12 @@ test('an additional quota delay retains the same sealed executor and requires th
     const { handle, queued } = make('primary');
     const due = Date.now() + 600_000;
     const calls: string[] = [];
-    await retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async (_scope, lease, when) => {
+    assert.equal(await retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async (_scope, lease, when) => {
         assert.equal(lease.jobId, queued.id);
         assert.equal(when, due);
         calls.push('persistent');
         return { status: 'deferred' };
-    } }), handle, due);
+    } }), handle, due), 'retained');
     await assert.rejects(delayAutomaticCiJob({ ...queued, token: 'queue-token', async moveToDelayed(when, token) {
         assert.equal(when, due);
         assert.equal(token, 'queue-token');
@@ -133,7 +133,19 @@ test('an additional quota delay retains the same sealed executor and requires th
     } }, due), DelayedError);
     assert.deepEqual(calls, ['persistent', 'queue']);
     await assert.rejects(delayAutomaticCiJob({ ...queued, token: undefined, moveToDelayed: async () => assert.fail('not owned') }, due), /live queue token/);
-    await assert.rejects(retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async () => ({ status: 'closed' }) }), handle, due), /could not retain/);
+});
+
+test('only an explicit closed refusal ends the sealed cooldown; missing, lost, terminal or failed storage is not proof', async () => {
+    const { handle } = make('primary');
+    const due = Date.now() + 600_000;
+    for (const [status, outcome] of [['deferred', 'retained'], ['duplicate', 'retained'], ['closed', 'closed']] as const) {
+        assert.equal(await retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async () => ({ status }) }), handle, due), outcome);
+    }
+    for (const status of ['missing', 'wrong-owner', 'lease-lost', 'terminal', 'not-ready'] as const) {
+        await assert.rejects(retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async () => ({ status }) }), handle, due), /could not retain/);
+    }
+    const failure = new Error('fixture: collector unavailable');
+    await assert.rejects(retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async () => { throw failure; } }), handle, due), failure);
 });
 
 test('live model or reasoning changes cannot run an accepted batch on a different route', () => {

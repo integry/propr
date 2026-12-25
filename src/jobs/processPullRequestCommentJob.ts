@@ -915,7 +915,7 @@ async function processLockedPRCommentJob(
                 }
             }
         };
-        const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, ...{ effectiveModel: state.effectiveFollowupModel }, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
+        const failJob = (failure: Error, terminalFailure = false) => handleJobError(failure, job, { ...(terminalFailure ? { terminalFailure } : {}), pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, ...{ effectiveModel: state.effectiveFollowupModel }, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
         const capacityOrUnavailablePin = async (error: unknown): Promise<JobResult | undefined> => {
             if ((error as Error).name === 'UnavailableUltrafixPin') {
                 const reason = (error as Error).message;
@@ -940,6 +940,31 @@ async function processLockedPRCommentJob(
                 throw error;
             }
         };
+        const finishExpiredBatch = async (handle: NonNullable<typeof batch>, spool: NonNullable<typeof ciSpool>): Promise<JobResult> => {
+            // The sealed ledger explicitly refused this further delay.
+            // Deliver one terminal diagnostic, without granting retry
+            // authority even if subsequent cleanup/acknowledgement fails.
+            capacityRefused = true;
+            if (!await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal })) {
+                throw new Error('Automatic CI batch lost its PR processing lease before reporting expiry');
+            }
+            const expiry = new Error('Automatic CI batch cannot retain the requested cooldown within its original collector window; no additional run was scheduled.');
+            await failJob(expiry, true);
+            const finalState = await stateManager.getTaskState(taskId);
+            if (!finalState || ![TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === finalState.state)) {
+                throw new Error('Automatic CI batch expiry could not verify its terminal task state');
+            }
+            // Keep the publication handoff's ordinary failure/Stop
+            // settlement rules (including retained unpublished work).
+            await settleExecutionHandoffAfterError({ ref: context, taskId, error: expiry,
+                cancelledState: finalState, cancelledStateName: TaskStates.CANCELLED, correlatedLogger });
+            if ((await spool.settleHandoff(handle.scope, handle.lease)).status !== 'terminal') {
+                throw new Error('Could not settle expired automatic CI batch ownership');
+            }
+            if (finalState.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: finalState.terminalReason };
+            if (finalState.state === TaskStates.COMPLETED) return { status: 'skipped', reason: 'automatic_ci_batch_not_owned_or_empty' };
+            return { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber };
+        };
         const delayActiveBatch = async (error: unknown): Promise<JobResult | undefined> => {
             if (!batch || !ciSpool || (!batchActive && !context.automaticCiHead) || !isAutomaticCiDeferralError(error)) return;
             const current = await stateManager.getTaskState(taskId);
@@ -955,8 +980,11 @@ async function processLockedPRCommentJob(
             const wakeAt = error instanceof AutomaticCiRouteChanged ? now + 60_000 : Math.max(now + 60_000,
                 (reset && Number.isFinite(reset) ? reset * 1_000 : now + 60 * 60_000) + 5 * 60_000);
             if (error instanceof AutomaticCiRouteChanged) correlatedLogger.info({ taskId }, error.message);
-            if (batchActive) await retainAutomaticCiQuotaDelay(ciSpool, batch, wakeAt);
-            else if (!await verifyFreshMissingCollector(job.timestamp, wakeAt)) {
+            if (batchActive) {
+                if (await retainAutomaticCiQuotaDelay(ciSpool, batch, wakeAt) === 'closed') {
+                    return finishExpiredBatch(batch, ciSpool);
+                }
+            } else if (!await verifyFreshMissingCollector(job.timestamp, wakeAt)) {
                 capacityRefused = true;
                 const reason = 'Automatic CI retry reached its verification deadline; no additional run was scheduled.';
                 await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason });

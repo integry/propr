@@ -27,8 +27,10 @@ import { schedulePRCommentUsageLimitRetry } from './prCommentUsageLimitRecovery.
 import { automaticCiCooldownSchedulingEnabled, settleAutomaticCiRetryActivation, usageLimitRetryBaseJobId, verifyOriginalAutomaticCiHead, withdrawStoppedAutomaticCiRetry, type OfferAutomaticCiRegistration } from './prCommentAutomaticCiRetry.js';
 import { automaticRetryFailureMetadata } from './prCommentAutomaticRetry.js';
 import { normalFailureHandoffMarkers } from './followupHandoffMarker.js';
-import type { FollowupHandoffRecord } from './followupHandoffStore.js';
+import type { JobErrorOptions } from './prCommentJobErrorTypes.js';
 import { buildAgentCommitMessage } from './agentCommitMessage.js';
+
+export type { JobErrorOptions } from './prCommentJobErrorTypes.js';
 
 export async function fetchOriginalContributionDiscussion(
     octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
@@ -209,22 +211,6 @@ export function buildStartingWorkCommentBody(authorsText: string, unprocessedCom
     return `🔄 **Starting work on follow-up changes** requested by ${authorsText}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.\n\n[View Task Progress](${taskUrl})${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
 }
 
-export interface JobErrorOptions {
-    publicationStatus?: string;
-    pullRequestNumber: number; repoOwner: string; repoName: string; authorsText: string;
-    effectiveModel?: string | null; unprocessedComments: UnprocessedComment[];
-    octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | null;
-    startingWorkComment: { data: { id: number } } | null;
-    claudeResult: ClaudeCodeResponse | null; correlationId: string;
-    correlatedLogger: Logger; stateManager: WorkerStateManager; taskId: string;
-    /** Complete in-memory claim to persist in a delayed retry payload. */
-    retryComments?: UnprocessedComment[];
-    /** Durable publication handoff whose marker the failure notice carries for restart reconciliation. */
-    followupHandoff?: Pick<FollowupHandoffRecord, 'repository' | 'pull_request' | 'incarnation'> | null;
-    /** Durably records the usage-limit retry's ownership of the claim before and after it is scheduled. */
-    checkpointUsageLimitRetry?(stage: 'scheduling' | 'scheduled'): Promise<void>;
-}
-
 export class UsageLimitError extends Error {
     resetTimestamp?: number;
     constructor(message: string, resetTimestamp?: number) {
@@ -319,9 +305,18 @@ async function handleGenericError(error: Error, job: Job<CommentJobData>, option
     // The push failure summary leads with the classification, unblock URL and recovery,
     // so it must not be cut at the generic 500-character limit.
     const sanitizedMessage = sanitizeErrorMessage(error.message, pushFailure ? 4000 : undefined);
-    await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason: pushFailure ? `PR comment processing failed: ${sanitizedMessage}` : 'PR comment processing failed', error: { message: sanitizedMessage, ...(pushFailure ? { category: 'git_operation' } : {}) },
+    const updated = await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason: pushFailure ? `PR comment processing failed: ${sanitizedMessage}` : 'PR comment processing failed', error: { message: sanitizedMessage, ...(pushFailure ? { category: 'git_operation' } : {}) },
         // Names this BullMQ attempt, so only the queue's own retry of it can resume the task.
-        historyMetadata: { ...ultrafixTerminalMetadata(job, 'failed'), ...(pushFailure ? { pushFailure } : {}), ...automaticRetryFailureMetadata(job, taskId) } });
+        // A proven terminal disposition intentionally does not grant that authority.
+        historyMetadata: { ...ultrafixTerminalMetadata(job, 'failed'), ...(pushFailure ? { pushFailure } : {}), ...(!options.terminalFailure && automaticRetryFailureMetadata(job, taskId)) } });
+    if (options.terminalFailure && updated.state !== TaskStates.FAILED) {
+        // A Stop may win the atomic task transition while the diagnostic is
+        // being prepared. Preserve it rather than editing the comment to failed.
+        if (updated.state === TaskStates.CANCELLED && octokit && startingWorkComment) {
+            await postCancellationComment({ octokit, repoOwner, repoName, commentId: startingWorkComment.data.id, correlatedLogger, publicationStatus: options.publicationStatus });
+        }
+        return;
+    }
     if (claudeResult) {
         try {
             await recordLLMMetrics(toClaudeResult(claudeResult), { number: pullRequestNumber, repoOwner, repoName }, { jobType: 'pr_comment', correlationId, taskId, reasoningLevel: claudeResult.reasoningLevel });
@@ -360,7 +355,7 @@ export async function handleJobError(error: Error, job: Job<CommentJobData>, opt
         return;
     }
 
-    if (isUsageLimit) {
+    if (isUsageLimit && !options.terminalFailure) {
         await handleUsageLimitError(error as UsageLimitError, job, options);
     } else if (isUserCancelled) {
         await handleUserCancellation(job, options, error.message);

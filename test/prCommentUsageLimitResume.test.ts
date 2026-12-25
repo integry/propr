@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, beforeEach, describe, mock, test } from 'node:test';
+import { after, beforeEach, describe, mock, test, type TestContext } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -63,7 +63,7 @@ class QueueJob {
     constructor(public id: string, public name: string, public data: Record<string, unknown>, public state = 'waiting', public delay = 0) {}
     async getState() { return this.state; }
     async updateData(data: Record<string, unknown>) { this.data = data; }
-    async moveToDelayed() { this.state = 'delayed'; }
+    async moveToDelayed(when: number, token: string) { this.state = 'delayed'; this.delay = when; assert.equal(token, this.token); }
     async remove() { queued.delete(this.id); }
 }
 const queued = new Map<string, QueueJob>();
@@ -166,7 +166,9 @@ const noOp = async () => {};
 /** Each agent launch, and what it does: hit the provider usage limit or succeed. */
 let agentOutcomes: Array<'usage_limit' | 'succeed'> = [];
 let agentRuns: Array<{ taskId: string; prompt: string }> = [];
-const resetTimestamp = Math.floor(Date.UTC(2026, 9, 18, 23, 5, 0) / 1000);
+const LEGACY_RESET_TIMESTAMP = Math.floor(Date.UTC(2026, 9, 18, 23, 5, 0) / 1000);
+let resetTimestamp = LEGACY_RESET_TIMESTAMP;
+let handoffEvents: string[] = [];
 const worktree = { worktreePath: root, branchName: 'feature' };
 const modules: Record<string, Record<string, unknown>> = {
     runCostCap: {
@@ -199,14 +201,18 @@ const modules: Record<string, Record<string, unknown>> = {
             pendingCompletion = undefined;
             status = '';
             target = { owner: 'acme', repo: 'web', branch: 'feature' };
+            private verifyHead?: () => Promise<void>;
+            pinAutomaticCiHead(_head: string, verify: () => Promise<void>) { this.verifyHead = verify; }
+            async assertAutomaticCiHead() { await this.verifyHead?.(); }
             async prepare() { return { localRepoPath: root, worktreeInfo: worktree }; }
             async finishCompletion() {}
         },
     },
     prCommentHandoffIntegration: {
         recordExecutionHandoff: noOp, gatePredecessorHandoff: async () => undefined,
-        checkpointExecutionHandoffUsageLimitRetry: noOp, settleExecutionHandoffAfterError: noOp,
-        retireExecutionHandoffAfterCleanup: noOp, markExecutionHandoffCleanupPending: noOp,
+        checkpointExecutionHandoffUsageLimitRetry: async (_state: unknown, stage: string) => { handoffEvents.push(stage); },
+        settleExecutionHandoffAfterError: async ({ cancelledState }: { cancelledState: { state: string } | null }) => { handoffEvents.push(`settle:${cancelledState?.state}`); },
+        retireExecutionHandoffAfterCleanup: async () => { handoffEvents.push('retire'); }, markExecutionHandoffCleanupPending: noOp,
         markExecutionHandoffContainer: noOp, markExecutionHandoffAgentExited: noOp,
         // No real worktree to remove.
         writerOwnedWorktree: () => undefined,
@@ -303,6 +309,8 @@ beforeEach(async () => {
     queued.clear();
     agentOutcomes = [];
     agentRuns = [];
+    resetTimestamp = LEGACY_RESET_TIMESTAMP;
+    handoffEvents = [];
     withdrawn = false;
     github.comments = [];
     github.writes = [];
@@ -475,7 +483,7 @@ test('worker pickup: withdrawn bot work makes no writes; a shared batch runs onl
     assert.ok(github.writes.every(w => !w.body.includes(ciId + '✓')));
 });
 
-describe('automatic CI retry when the collector is missing', () => {
+describe('automatic CI retry collector ownership', () => {
     const expectedHead = 'a'.repeat(40);
     const scope = { owner: 'acme', repo: 'web', prNumber: 42 };
     const route = { branchName: 'feature', llm: 'claude-opus-5-5' };
@@ -491,6 +499,177 @@ describe('automatic CI retry when the collector is missing', () => {
         assert.ok(automaticCiReport);
         return { live, queued: { id, author: BOT, type: 'issue', body, automaticCiReport } };
     }
+
+    async function sealedFixture(t: TestContext, role: 'primary' | 'fallback') {
+        const job = Object.assign(originalJob(), { timestamp: Date.now() });
+        const primaryJobId = job.id;
+        const fallbackJobId = 'fixture-fallback';
+        if (role === 'fallback') job.id = fallbackJobId;
+        job.opts.attempts = 3;
+        job.data.automaticCiCooldown = { role, generation: 'fixture', primaryJobId, fallbackJobId, expectedHeadSha: expectedHead, route };
+        const reports = [report(101), report(102)];
+        job.data.comments = role === 'primary' ? [reports[0].queued] : [];
+        await setPersistedConfig(db, 'pr_label', 'AI');
+        t.after(async () => { await setPersistedConfig(db, 'pr_label', 'propr'); });
+        redisValues.set('lock:pr:acme:web:42', 'lease-token');
+        let settled = false;
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'claim', async () => ({ status: settled ? 'terminal' : 'sealed', executionJobId: job.id }));
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'readHandoff', async () => ({ status: 'sealed', comments: reports.slice(role === 'primary' ? 1 : 0).map(({ queued }) => ({
+            id: queued.id, revision: queued.automaticCiReport.updatedAt, payload: JSON.stringify({ evidence: queued.automaticCiReport, headSha: expectedHead }),
+        })) }));
+        const settle = t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'settleHandoff', async () => {
+            handoffEvents.push('settle-spool');
+            settled = true;
+            return { status: 'terminal' } as const;
+        });
+        const originalRequest = octokit.request;
+        t.mock.method(octokit, 'request', async (endpoint: string, params: Record<string, unknown>) => {
+            if (endpoint === 'GET /repos/{owner}/{repo}/issues/comments/{comment_id}') return { data: reports.find(entry => entry.live.id === params.comment_id)!.live };
+            if (endpoint !== 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return originalRequest(endpoint, params);
+            return { data: { id: 8, number: 42, state: 'open', title: 'CI fixture', body: 'Synthetic PR', user: { login: 'integry' }, labels: github.pr.labels,
+                base: { ref: 'main', sha: 'b'.repeat(40), repo: { id: 5, full_name: 'acme/web' } },
+                head: { ref: 'feature', sha: expectedHead, repo: { id: 5, full_name: 'acme/web' } } } };
+        });
+        return { job, settle };
+    }
+
+    for (const role of ['primary', 'fallback'] as const) {
+        test(`sealed ${role}: second quota reset beyond the original collector horizon is terminal`, async t => {
+            const { job, settle } = await sealedFixture(t, role);
+            const { DelayedError } = await import('bullmq');
+            const horizon = Date.now() + core.MAX_AUTOMATIC_CI_COOLDOWN_MS;
+            const defer = t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async (...[, lease, when]: Parameters<InstanceType<typeof core.AutomaticCiCooldownSpool>['deferExecution']>) => {
+                assert.equal(lease.jobId, job.id);
+                return { status: when > horizon ? 'closed' : 'deferred' };
+            });
+            agentOutcomes = ['usage_limit', 'usage_limit'];
+            resetTimestamp = Math.floor(Date.now() / 1000) + 60;
+            await assert.rejects(run(job), DelayedError);
+            assert.equal(job.state, 'delayed');
+            assert.equal(job.attemptsMade, 0);
+            assert.equal(settle.mock.callCount(), 0);
+            assert.deepEqual(handoffEvents, ['scheduling', 'scheduled', 'settle:processing', 'retire']);
+            assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 0);
+            assert.equal(queued.size, 0, 'same-ID delay has no successor');
+            assert.equal(agentRuns.length, 1);
+
+            resetTimestamp = Math.ceil(horizon / 1000) + 60;
+            handoffEvents = [];
+            const result = await run(job);
+            assert.deepEqual(result, { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber: 42 });
+            assert.equal(defer.mock.callCount(), 2);
+            assert.equal(settle.mock.callCount(), 1);
+            assert.deepEqual(handoffEvents, ['settle:failed', 'settle-spool', 'retire']);
+            const { finalizeCompletedPRCommentTask } = await import('../src/jobs/prCommentTaskFinalizer.js');
+            assert.equal((await finalizeCompletedPRCommentTask(job.id, result, stateManager)).outcome, 'already_terminal');
+            const terminal = await stateManager.getTaskState(job.id);
+            assert.equal(terminal?.state, TaskStates.FAILED);
+            assert.match(terminal?.lastError?.message ?? '', /original collector window; no additional run was scheduled/);
+            const failures = terminal?.history.filter(entry => entry.state === TaskStates.FAILED) ?? [];
+            assert.equal(failures.length, 1);
+            assert.equal(failures[0].metadata?.automaticRetry, undefined, 'terminal failure is not retry authority');
+            const diagnostics = github.writes.filter(write => write.method === 'PATCH');
+            assert.equal(diagnostics.length, 1);
+            assert.match(diagnostics[0].body, /original collector window; no additional run was scheduled/);
+            assert.ok(diagnostics[0].body.includes(`phase=failed trigger-comment-ids=${role === 'primary' ? '102,101' : '101,102'} -->`));
+            assert.equal(queued.size, 0);
+            assert.equal(agentRuns.length, 2);
+            assert.equal(completions().length, 0);
+            assert.equal(job.state, 'completed', 'the failed task is a normal terminal queue result, not a thrown retry');
+
+            const writes = github.writes.length;
+            // Even if BullMQ redelivers after an acknowledgement/cleanup failure,
+            // the expired task cannot enter automatic failure retry authorization.
+            job.attemptsMade = 1;
+            assert.equal((await run(job)).status, 'skipped');
+            assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+            assert.equal(agentRuns.length, 2);
+            assert.equal(github.writes.length, writes);
+            assert.equal(queued.size, 0);
+        });
+    }
+
+    test('sealed collector infrastructure failure is not a terminal cooldown refusal', async t => {
+        const { job, settle } = await sealedFixture(t, 'primary');
+        const failure = new Error('fixture: collector storage unavailable');
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => { throw failure; });
+        agentOutcomes = ['usage_limit'];
+        await assert.rejects(run(job), failure);
+        assert.equal(agentRuns.length, 1);
+        assert.equal(settle.mock.callCount(), 0);
+        assert.deepEqual(handoffEvents, ['retire']);
+        assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 0);
+        assert.equal(queued.size, 0);
+    });
+
+    test('Stop while the sealed collector refuses the cooldown wins over expiry', async t => {
+        const { job, settle } = await sealedFixture(t, 'primary');
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => {
+            await stateManager.markTaskCancelled(job.id, 'system', { reason: 'Fixture Stop', terminalReason: 'cancelled_by_user' });
+            return { status: 'closed' };
+        });
+        agentOutcomes = ['usage_limit'];
+        assert.deepEqual(await run(job), { status: 'cancelled', reason: 'cancelled_by_user' });
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.CANCELLED);
+        assert.equal(settle.mock.callCount(), 1);
+        assert.deepEqual(handoffEvents, ['settle:cancelled', 'settle-spool', 'retire']);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 1);
+        assert.match(github.writes.find(write => write.method === 'PATCH')!.body, /Execution Cancelled/);
+        assert.equal(queued.size, 0);
+    });
+
+    test('Stop that wins the terminal task CAS cannot be replaced by an expiry notice', async t => {
+        const { job, settle } = await sealedFixture(t, 'primary');
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => ({ status: 'closed' }));
+        const update = stateManager.updateTaskState.bind(stateManager);
+        t.mock.method(stateManager, 'updateTaskState', async (...args: Parameters<typeof update>) => {
+            if (args[0] === job.id && args[1] === TaskStates.FAILED) {
+                await update(job.id, TaskStates.CANCELLED, { reason: 'Fixture Stop', terminalReason: 'cancelled_by_user' });
+            }
+            return update(...args);
+        });
+        agentOutcomes = ['usage_limit'];
+        assert.deepEqual(await run(job), { status: 'cancelled', reason: 'cancelled_by_user' });
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.CANCELLED);
+        assert.equal(settle.mock.callCount(), 1);
+        assert.deepEqual(handoffEvents, ['settle:cancelled', 'settle-spool', 'retire']);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 1);
+        assert.match(github.writes.find(write => write.method === 'PATCH')!.body, /Execution Cancelled/);
+        assert.equal(queued.size, 0);
+    });
+
+    test('a lost processing lease after a closed refusal cannot publish a terminal diagnostic', async t => {
+        const { job, settle } = await sealedFixture(t, 'primary');
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => {
+            redisValues.delete('lock:pr:acme:web:42');
+            return { status: 'closed' };
+        });
+        agentOutcomes = ['usage_limit'];
+        await assert.rejects(run(job), /lost its PR processing lease before reporting expiry/);
+        assert.equal(agentRuns.length, 1);
+        assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(settle.mock.callCount(), 0);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 0);
+        assert.equal(queued.size, 0);
+    });
+
+    test('unconfirmed spool settlement cannot relaunch a task already terminally diagnosed', async t => {
+        const { job, settle } = await sealedFixture(t, 'primary');
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => ({ status: 'closed' }));
+        settle.mock.mockImplementation(async () => ({ status: 'lease-lost' } as const));
+        agentOutcomes = ['usage_limit'];
+        await assert.rejects(run(job), /Could not settle expired automatic CI batch ownership/);
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 1);
+        assert.equal(queued.size, 0);
+        job.attemptsMade = 1;
+        assert.equal((await run(job)).status, 'skipped');
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(agentRuns.length, 1);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 1);
+        assert.equal(queued.size, 0);
+    });
 
     for (const scenario of ['obsolete', 'unverified', 'expired', 'moves-after-verification'] as const) {
         test(`missing collector: ${scenario}`, async t => {

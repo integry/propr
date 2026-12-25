@@ -296,9 +296,14 @@ export async function verifyFreshMissingCollector(timestamp: number, now = Date.
 
 export async function retainAutomaticCiQuotaDelay(
     spool: WorkerSpool, handle: BatchHandle, when: number,
-): Promise<void> {
+): Promise<'retained' | 'closed'> {
     const delayed = await spool.deferExecution(handle.scope, handle.lease, when);
+    // Closed is an explicit refusal by the current sealed owner, not evidence
+    // of a lost/missing lease or an infrastructure failure. Only it can end
+    // the retry window without a further execution.
+    if (delayed.status === 'closed') return 'closed';
     if (delayed.status !== 'deferred' && delayed.status !== 'duplicate') {
         throw new Error('Automatic CI batch could not retain its sealed ownership through the requested cooldown');
     }
+    return 'retained';
 }
