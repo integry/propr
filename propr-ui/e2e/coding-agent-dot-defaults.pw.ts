@@ -178,6 +178,7 @@ for (const legacyHealth of [false, true]) {
     });
     await page.goto('/ai-agents');
     const workspace = page.getByTestId('ai-agents-configuration-pane');
+    await workspace.getByRole('button', { name: 'Expand external-worker configuration and models' }).click();
     await expect(workspace.getByText('Dot worker setup', { exact: true })).toBeVisible();
     const setup = workspace.locator('details').filter({ hasText: 'Dot worker setup' });
     await setup.locator('summary').click();

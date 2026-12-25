@@ -215,6 +215,8 @@ With `continue` or without the key, prompts and outcomes are unchanged.
 
 Globs are anchored at the repository root. `*` and `?` match within one path segment (including dotfiles), `**` matches any number of directories, and `[...]` is a character class. A pattern that matches a directory protects everything below it, so `infra`, `infra/` and `infra/**` are equivalent. `package.json` matches only the root file; use `**/package.json` to match it at any depth. Matching is case-insensitive. For renames, both the old and the new path are checked.
 
+Use positive globs only; brace expansion (`{...}`) and leading `!` pattern negation are not supported. List alternatives as separate entries, or use `[{]` and `[}]` for literal braces in a filename. Within a character class, `[!a]` and `[^a]` exclude a character; this is not pattern negation. Backslashes in patterns are treated as path separators, not escapes. Empty, root-only and dot-only patterns are invalid; use `"**"` to select every path. Invalid globs make the workflow invalid rather than silently relaxing protection.
+
 ProPR reads the policy from the PR's **base branch** through the GitHub API, never from the PR's head branch, and lists the changed files from a fresh GitHub API fetch of the PR diff, not from the worktree the agent wrote to. A head branch that edits `.propr/workflow.yml` therefore cannot loosen its own policy.
 
 The decision fails closed. Each time ProPR would arm auto-merge (after the PR is created, after Ultrafix reaches its goal, and when an Epic queue head opens its PR) it records exactly one task timeline event with one of these reason codes:
@@ -288,7 +290,7 @@ review:
 | --- | --- | --- |
 | `risk_paths` | none | At most 200 globs. A changed file that matches one is high risk, even when it is a doc or a test. |
 
-Globs work exactly like `auto_merge.protected_paths`: they are anchored at the repository root, matched case-insensitively, and a pattern that matches a directory covers everything below it. `risk_paths` only changes how the digest ranks files; it does not affect auto-merge, which keeps using `protected_paths`. Like the rest of the policy, it is read from the base branch.
+Globs use the same supported syntax and validation as `auto_merge.protected_paths` (see [Auto-merge policy](#auto-merge-policy)): they are anchored at the repository root, matched case-insensitively, and a pattern that matches a directory covers everything below it. `risk_paths` only changes how the digest ranks files; it does not affect auto-merge, which keeps using `protected_paths`. Like the rest of the policy, it is read from the base branch.
 
 ## Network
 

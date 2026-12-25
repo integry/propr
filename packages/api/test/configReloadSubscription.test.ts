@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import { checkCommentTrigger, closeConnection, db, getFollowupKeywords, loadSettingsFromConfig } from '@propr/core';
+import { after, test, type TestContext } from 'node:test';
+import { checkCommentTrigger, closeConnection, db, enableConfigReadCache, getAiPrimaryTag, getFollowupKeywords, getPrimaryProcessingLabels, invalidateConfigReadCache, loadSettingsFromConfig, processDetectedIssue, reloadConfigs } from '@propr/core';
 import { setPersistedConfig } from '../../../test/fixtures/persistedConfig.js';
 import { createConfigRoutes } from '../routes/configRoutes.js';
 import {
@@ -79,8 +79,9 @@ test('API config subscription reloads repository updates', async () => {
   assert.equal(reloads, 2);
 });
 
+after(closeConnection);
+
 test('saving follow-up keywords changes subsequent API comment trigger decisions', async t => {
-  t.after(closeConnection);
   await setPersistedConfig(db, 'followup_keywords', ['!old']);
   const subscriber = new FakeSubscriber();
   const redisClient = {
@@ -109,6 +110,114 @@ test('saving follow-up keywords changes subsequent API comment trigger decisions
   await subscription.close();
   assert.equal(triggers('Please follow up !old'), false);
   assert.equal(triggers('Please follow up !new'), true);
+});
+
+// Read the actual webhook issue admission result without permitting work:
+// a denied actor deliberately stops processing before GitHub or the queue,
+// but only after the current exact processing-label gate passes.
+const issueRedis = new Proxy({}, {
+  get() { throw new Error('Issue label test must not access Redis'); },
+}) as Parameters<typeof processDetectedIssue>[2];
+
+async function checkIssueLabel(label: string) {
+  const timestamp = '2026-01-01T00:00:00.000Z';
+  return processDetectedIssue({
+    id: 1, number: 1, title: 'Fixture', url: 'https://github.com/fixture/repo/issues/1',
+    repoOwner: 'fixture', repoName: 'repo', labels: [label], createdAt: timestamp,
+    updatedAt: timestamp, source: 'webhook', triggeredBy: 'fixture-denied',
+  }, 'config-reload-fixture', issueRedis);
+}
+
+const missingLabel = { status: 'ignored', reason: 'no_processing_label' };
+const deniedActor = { status: 'ignored', reason: 'user_not_allowed' };
+
+async function setupLabelReload(t: TestContext) {
+  await setPersistedConfig(db, 'settings', { github_user_whitelist: ['fixture-allowed'] });
+  enableConfigReadCache();
+  const subscriber = new FakeSubscriber();
+  const updates: string[] = [];
+  const redisClient = {
+    duplicate: () => subscriber,
+    set: async () => 'OK',
+    eval: async () => 1,
+    lPush: async () => 1,
+    lTrim: async () => 'OK',
+    publish: async (channel: string, message: string) => {
+      assert.equal(channel, CONFIG_EVENT_CHANNEL);
+      subscriber.listener?.(message);
+      return 1;
+    },
+  };
+  // Match the API's actual settings read-cache invalidation + reload path.
+  const subscription = await startConfigReloadSubscription(redisClient, async subtype => {
+    invalidateConfigReadCache();
+    await reloadConfigs();
+    if (subtype) updates.push(subtype);
+  });
+  t.after(() => subscription.close());
+  await subscription.reload();
+  const routes = createConfigRoutes({ redisClient: redisClient as never });
+  return { subscription, routes, updates };
+}
+
+function postResponse() {
+  let status: number | undefined;
+  const response = { status: (code: number) => { status = code; return { json() {} }; } };
+  return { response: response as never, status: () => status };
+}
+
+test('saving primary processing labels reloads the direct issue label gate without restart', async t => {
+  await setPersistedConfig(db, 'primary_processing_labels', ['old-label']);
+  const { subscription, routes, updates } = await setupLabelReload(t);
+  assert.deepEqual(await checkIssueLabel('old-label'), deniedActor);
+  assert.deepEqual(await checkIssueLabel('new-label'), missingLabel);
+
+  const { response, status } = postResponse();
+  await routes.postPrimaryProcessingLabels({ body: { primary_processing_labels: ['new-label', 'another-label'] } } as never, response);
+  assert.equal(status(), 200);
+  // Drain only the notification-triggered reload, not a manual reload.
+  await subscription.close();
+  assert.deepEqual(updates, ['primary_processing_labels_update']);
+  assert.deepEqual(getPrimaryProcessingLabels(), ['new-label', 'another-label']);
+  assert.deepEqual(await checkIssueLabel('old-label'), missingLabel);
+  assert.deepEqual(await checkIssueLabel('new-label'), deniedActor);
+  assert.deepEqual(await checkIssueLabel('another-label'), deniedActor);
+  assert.deepEqual(await checkIssueLabel('New-label'), missingLabel);
+});
+
+test('saving an AI primary tag reloads the fallback processing label when no explicit labels are configured', async t => {
+  await setPersistedConfig(db, 'primary_processing_labels', null);
+  await setPersistedConfig(db, 'ai_primary_tag', 'old-tag');
+  const { subscription, routes, updates } = await setupLabelReload(t);
+  assert.equal(getAiPrimaryTag(), 'old-tag');
+  assert.deepEqual(await checkIssueLabel('old-tag'), deniedActor);
+  assert.deepEqual(await checkIssueLabel('new-tag'), missingLabel);
+
+  const { response, status } = postResponse();
+  await routes.postAiPrimaryTag({ body: { ai_primary_tag: 'new-tag' } } as never, response);
+  assert.equal(status(), 200);
+  await subscription.close();
+  assert.deepEqual(updates, ['ai_primary_tag_update']);
+  assert.equal(getAiPrimaryTag(), 'new-tag');
+  assert.deepEqual(getPrimaryProcessingLabels(), ['new-tag']);
+  assert.deepEqual(await checkIssueLabel('old-tag'), missingLabel);
+  assert.deepEqual(await checkIssueLabel('new-tag'), deniedActor);
+});
+
+test('saving an AI primary tag preserves explicitly configured processing labels', async t => {
+  await setPersistedConfig(db, 'primary_processing_labels', ['explicit-label']);
+  await setPersistedConfig(db, 'ai_primary_tag', 'old-tag');
+  const { subscription, routes, updates } = await setupLabelReload(t);
+  const { response, status } = postResponse();
+  await routes.postAiPrimaryTag({ body: { ai_primary_tag: 'new-tag' } } as never, response);
+  assert.equal(status(), 200);
+  await subscription.close();
+  assert.deepEqual(updates, ['ai_primary_tag_update']);
+  assert.equal(getAiPrimaryTag(), 'new-tag');
+  assert.deepEqual(getPrimaryProcessingLabels(), ['explicit-label']);
+  assert.deepEqual(await checkIssueLabel('explicit-label'), deniedActor);
+  assert.deepEqual(await checkIssueLabel('old-tag'), missingLabel);
+  assert.deepEqual(await checkIssueLabel('new-tag'), missingLabel);
 });
 
 test('API config subscription ignores unrelated and malformed events', async () => {

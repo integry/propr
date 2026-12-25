@@ -15,6 +15,7 @@ test('agent names stay on one line when the configuration pane is narrow', async
   await mockConfiguration(page, [...agents, { ...agents[0], id: 'custom', alias }], () => undefined);
   await page.goto('/ai-agents');
   const configuration = page.getByTestId('ai-agents-configuration-pane');
+  await configuration.getByRole('region', { name: 'Antigravity account group' }).getByRole('button', { name: /Antigravity accounts/ }).click();
   const names = configuration.locator('.coding-agent-name [title]');
   await expect(names).toHaveCount(agents.length + 1);
   for (const width of [250, 460, 495, 640]) {

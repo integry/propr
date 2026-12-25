@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createRelayAuth } from '../packages/core/src/auth/relayAuth.js';
+import { createRelayAuth, RelayInstallationSuspendedError } from '../packages/core/src/auth/relayAuth.js';
 
 interface RelayHandlerInfo {
   count: number;
@@ -97,6 +97,86 @@ test('relay auth throws a clear error when the relay rejects the credential', as
   }
 });
 
+function relayError(status: number, error: Record<string, unknown>): (info: RelayHandlerInfo, res: http.ServerResponse) => void {
+  return (_info, res) => {
+    res.statusCode = status;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ error }));
+  };
+}
+
+test('relay auth explains a suspension ProPR is lifting and retries on the next call', async () => {
+  let suspended = true;
+  const relay = await startRelay((info, res) => suspended
+    ? relayError(503, { code: 'installation_suspended_by_propr', message: 'retry shortly', details: { retry_after_seconds: 60 } })(info, res)
+    : jsonToken('ghs_resumed', 3_600_000)(info, res));
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'tok' });
+    await assert.rejects(() => auth(), (error: unknown) => {
+      assert.ok(error instanceof RelayInstallationSuspendedError);
+      assert.equal(error.code, 'installation_suspended_by_propr');
+      assert.equal(error.status, 503);
+      assert.equal(error.retryAfterMs, 60_000);
+      assert.match(error.message, /paused this GitHub App installation/);
+      assert.doesNotMatch(error.message, /PROPR_GH_RELAY_TOKEN/);
+      return true;
+    });
+    // The failed mint is not cached: once ProPR has lifted the pause, the
+    // next call gets a token.
+    suspended = false;
+    assert.equal((await auth()).token, 'ghs_resumed');
+    assert.equal(relay.info.count, 2);
+  } finally {
+    await relay.close();
+  }
+});
+
+test('relay auth reports a suspension ProPR will not lift without blaming the relay token', async () => {
+  const relay = await startRelay(relayError(403, {
+    code: 'installation_suspended', message: 'suspended', details: { circuit_status: 'external_suspension' },
+  }));
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'tok' });
+    await assert.rejects(() => auth(), (error: unknown) => {
+      assert.ok(error instanceof RelayInstallationSuspendedError);
+      assert.equal(error.code, 'installation_suspended');
+      assert.equal(error.retryAfterMs, null);
+      assert.match(error.message, /suspended on GitHub/);
+      assert.doesNotMatch(error.message, /PROPR_GH_RELAY_TOKEN/);
+      return true;
+    });
+  } finally {
+    await relay.close();
+  }
+});
+
+test('relay auth reports a GitHub mint refusal as GitHub\'s, not a bad relay token', async () => {
+  const relay = await startRelay(relayError(403, {
+    code: 'installation_token_request_rejected', message: 'GitHub rejected the installation token request (HTTP 403)',
+  }));
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'tok' });
+    await assert.rejects(() => auth(), (error: unknown) => {
+      assert.match((error as Error).message, /GitHub rejected the installation token request through the relay \(HTTP 403\)/);
+      assert.doesNotMatch((error as Error).message, /PROPR_GH_RELAY_TOKEN/);
+      assert.equal((error as { status?: number }).status, 403);
+      return true;
+    });
+  } finally {
+    await relay.close();
+  }
+});
+
+test('relay auth still blames the relay token for an invalid relay token error', async () => {
+  const relay = await startRelay(relayError(401, { code: 'invalid_relay_token', message: 'Invalid or revoked relay token' }));
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'bad' });
+    await assert.rejects(() => auth(), /rejected the relay credential \(HTTP 401\)\. Check PROPR_GH_RELAY_TOKEN/);
+  } finally {
+    await relay.close();
+  }
+});
+
 test('relay auth hook sets the installation-token Authorization header', async () => {
   const relay = await startRelay(jsonToken('ghs_hooktoken', 3_600_000));
   try {
@@ -182,5 +262,71 @@ test('forced container mints bypass cached and concurrent tokens without changin
     assert.equal((await auth()).token, worker.token);
     assert.equal((await auth(scope)).token, cached.token);
     assert.equal(relay.info.count, 4);
+  } finally { await relay.close(); }
+});
+
+test('relay suspension retry accepts only finite bounded numeric seconds; all malformed hints use the default', async () => {
+  const observations: Array<{ value: unknown; expected: number }> = [
+    { value: 1, expected: 1_000 }, { value: 120.5, expected: 120_500 }, { value: 3600, expected: 3_600_000 },
+    ...[undefined, null, { toString: null }, [30], true, '30', '', 0, -1, 0.1, 3601, 1e308].map(value => ({ value, expected: 60_000 })),
+  ];
+  let value: unknown;
+  const relay = await startRelay((info, res) => relayError(503, {
+    code: 'installation_suspended_by_propr', details: { retry_after_seconds: value },
+  })(info, res));
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'tok' });
+    for (const observation of observations) {
+      value = observation.value;
+      await assert.rejects(() => auth(), (error: unknown) => {
+        assert.ok(error instanceof RelayInstallationSuspendedError);
+        assert.equal(error.status, 503);
+        assert.equal(error.code, 'installation_suspended_by_propr');
+        assert.equal(error.retryAfterMs, observation.expected);
+        assert.match(error.message, new RegExp(`Retry in about ${Math.ceil(observation.expected / 1000)}s`));
+        assert.doesNotMatch(error.message, /Infinity|NaN|PROPR_GH_RELAY_TOKEN/);
+        return true;
+      });
+    }
+    assert.equal(relay.info.count, observations.length, 'no failed mint was cached');
+  } finally { await relay.close(); }
+});
+
+test('structured mint refusal uses only string messages, never coercing other JSON values', async () => {
+  let message: unknown;
+  const relay = await startRelay((info, res) => relayError(403, {
+    code: 'installation_token_request_rejected', message,
+  })(info, res));
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'tok' });
+    for (const value of ['Permissions denied', undefined, null, { toString: null }, ['malformed'], 42, true]) {
+      message = value;
+      await assert.rejects(() => auth(), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as Error & { status: number }).status, 403);
+        assert.equal((error as Error & { code: string }).code, 'installation_token_request_rejected');
+        assert.equal(error.message, `GitHub rejected the installation token request through the relay (HTTP 403): ${typeof value === 'string' ? value : 'no details'}`);
+        return true;
+      });
+    }
+  } finally { await relay.close(); }
+});
+
+test('legacy or unknown relay errors still report authentication failures and other HTTP statuses', async () => {
+  let status = 403, body = 'forbidden';
+  const relay = await startRelay((_info, res) => { res.statusCode = status; res.end(body); });
+  try {
+    const auth = createRelayAuth({ relayUrl: relay.url, relayToken: 'tok' });
+    await assert.rejects(() => auth(), /rejected the relay credential \(HTTP 403\).*PROPR_GH_RELAY_TOKEN/);
+    status = 503;
+    for (const response of ['unavailable', 'null', '{"error":{"code":42}}', '{"error":{"code":"new_code"}}']) {
+      body = response;
+      await assert.rejects(() => auth(), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as Error & { status: number }).status, 503);
+        assert.match(error.message, /GitHub token relay returned HTTP 503/);
+        return true;
+      });
+    }
   } finally { await relay.close(); }
 });
