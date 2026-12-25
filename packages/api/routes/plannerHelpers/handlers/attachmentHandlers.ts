@@ -8,6 +8,7 @@ import { AttachmentService, parseExistingContextConfig, type TaskDraftConfig } f
 import type { MulterFile } from '@propr/core';
 import type { OwnershipResult } from '../types.js';
 import { validateUUID } from '../../validation.js';
+import { inlineAttachmentDisposition } from '../../attachmentDisposition.js';
 
 interface AttachmentContentDeps {
   verifyOwnership: (draftId: string, userId: string, fields: string[]) => Promise<OwnershipResult>;
@@ -45,7 +46,7 @@ export function createGetAttachmentContentHandler(deps: AttachmentContentDeps) {
 
       const content = await AttachmentService.getAttachmentContent(attachment.storedPath);
       res.setHeader('Content-Type', attachment.mimeType);
-      res.setHeader('Content-Disposition', `inline; filename="${attachment.originalName}"`);
+      res.setHeader('Content-Disposition', inlineAttachmentDisposition(attachment.originalName));
       res.send(content);
     } catch (error) {
       console.error('Get attachment content error:', error);

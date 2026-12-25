@@ -1,6 +1,7 @@
 /* eslint-disable max-lines -- goal route regressions share one database and route fixture */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsExtra from 'fs-extra';
 import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
@@ -29,11 +30,12 @@ function request(userId: string, params: Record<string, string> = {}, body: unkn
 }
 
 function response() {
-    const state: { status: number; body?: unknown } = { status: 200 };
+    const state: { status: number; body?: unknown; headers: Record<string, string> } = { status: 200, headers: {} };
     const res = {
         status(code: number) { state.status = code; return this; },
         json(body: unknown) { state.body = body; return this; },
         send(body?: unknown) { state.body = body; return this; },
+        setHeader(name: string, value: string) { state.headers[name.toLowerCase()] = value; return this; },
     } as unknown as Response;
     return { res, state };
 }
@@ -442,19 +444,39 @@ test('goal routes keep metadata owner-scoped and queue ordinary input on the sam
 
         const attachmentInput = request('owner-2', { goalId: 'goal-8' }, { message: 'Match the attached reference.' });
         attachmentInput.get = () => 'owner-attachment-input-1';
-        attachmentInput.files = [{ originalname: 'reference.png', mimetype: 'image/png', size: 128 }] as Express.Multer.File[];
+        attachmentInput.files = [{ originalname: '日本 résumé.png', mimetype: 'image/png', size: 128 }] as Express.Multer.File[];
         const attachmentResponse = response();
         await routes.input(attachmentInput, attachmentResponse.res);
         assert.equal(attachmentResponse.state.status, 200);
         const storedAttachmentInput = await database('goal_inputs').where({ goal_id: 'goal-8' }).first();
         assert.match(storedAttachmentInput.message, /Match the attached reference/);
-        assert.match(storedAttachmentInput.message, /reference\.png/);
+        assert.match(storedAttachmentInput.message, /日本 résumé\.png/);
         assert.match(storedAttachmentInput.message, /\/tmp\/git-processor\/goal-attachments\/goal-8/);
         assert.equal(storedAttachmentInput.display_message, 'Match the attached reference.');
         assert.equal(storedAttachmentInput.attachment_count, 1);
         assert.equal(JSON.parse((await database('goals').where({ goal_id: 'goal-8' }).first()).attachments).length, 1);
         await routes.input(attachmentInput, response().res);
         assert.equal(attachmentProcessCount, 1);
+        // Only the synthetic attachment read is mocked: exercise the owner-
+        // scoped download handler with the persisted Unicode display name.
+        const read = mock.method(fsExtra, 'readFile', async (file: unknown) => {
+            assert.equal(file, '/tmp/git-processor/goal-attachments/goal-8/attachment-1.webp');
+            return Buffer.from('synthetic goal attachment');
+        });
+        try {
+            const downloaded = response();
+            await routes.attachment(request('owner-2', { goalId: 'goal-8', attachmentId: 'attachment-1' }), downloaded.res);
+            assert.equal(downloaded.state.status, 200);
+            assert.equal(downloaded.state.headers['content-type'], 'image/png');
+            const disposition = downloaded.state.headers['content-disposition'];
+            assert.match(disposition, /^[\x20-\x7e]+$/);
+            assert.equal(decodeURIComponent(/filename\*=UTF-8''(.*)$/.exec(disposition)![1]), '日本 résumé.png');
+            assert.deepEqual(downloaded.state.body, Buffer.from('synthetic goal attachment'));
+            const denied = response();
+            await routes.attachment(request('owner-1', { goalId: 'goal-8', attachmentId: 'attachment-1' }), denied.res);
+            assert.equal(denied.state.status, 404);
+            assert.equal(read.mock.callCount(), 1);
+        } finally { read.mock.restore(); }
 
         const runningWholeSessionInput = response();
         const runningInputRequest = request('owner-2', { goalId: 'goal-3' }, { message: 'Apply this at a safe boundary.' });

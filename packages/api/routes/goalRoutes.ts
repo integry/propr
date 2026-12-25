@@ -2,6 +2,7 @@ import { goalPreviewSource, previewMediaReader } from '../services/previewMediaP
 /* eslint-disable max-lines -- goal creation and lifecycle controls share one owner-scoped HTTP boundary */
 import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
+import { inlineAttachmentDisposition } from './attachmentDisposition.js';
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import {
@@ -1539,7 +1540,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     try {
       const content = await getGoalAttachmentContent(item);
       res.setHeader('Content-Type', item.mimeType);
-      res.setHeader('Content-Disposition', `inline; filename=${JSON.stringify(item.originalName)}`);
+      res.setHeader('Content-Disposition', inlineAttachmentDisposition(item.originalName));
       res.send(content);
     } catch (error) {
       logger.warn({ goalId: row.goal_id, attachmentId, error: (error as Error).message }, 'Could not read goal attachment');
