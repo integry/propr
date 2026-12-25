@@ -1,3 +1,5 @@
+export { escapeLikePattern } from './sqlLikePattern.js';
+
 /** Temporary release gate for the experimental dashboard AI activity strip; saved opt-ins remain intact. */
 export const DASHBOARD_AI_ACTIVITY_AVAILABLE: boolean = false;
 

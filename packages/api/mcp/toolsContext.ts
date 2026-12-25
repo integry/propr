@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { z } from 'zod';
 import { agentRunGrantParentScope, loadMonitoredReposRaw, runWithAgentAdmissionParent, searchRepositoryFiles, readRepositoryFileContent, RepositoryRetrievalError, type ReadRepositoryFileResult, type RepositoryRetrievalErrorKind, type SearchRepositoryFilesResult } from '@propr/core';
 import { type McpTool, type ToolDeps, repositorySchema, pageShape, ok } from './tools.js';
@@ -164,7 +165,7 @@ export function addContextTools(tools: McpTool[], { db, policy }: ToolDeps): voi
       const exact = await query.clone().andWhere(builder => builder.where(id, args.query).orWhereRaw('lower(??) = lower(?)', [name, args.query])).select({ id, name }).limit(100);
       if (exact.length) return ok({ match: exact.length === 1 ? 'exact' : 'ambiguous', candidates: exact });
       const words = args.query.trim().split(/\s+/).slice(0, 8);
-      for (const word of words) query.andWhereRaw("lower(??) LIKE lower(?) ESCAPE '\\'", [name, `%${word.replace(/[\\%_]/g, '\\$&')}%`]);
+      for (const word of words) query.andWhereRaw("lower(??) LIKE lower(?) ESCAPE '\\'", [name, `%${escapeLikePattern(word)}%`]);
       const candidates = await query.select({ id, name }).orderBy(id).offset(args.offset).limit(args.limit);
       return ok({ match: candidates.length ? 'candidates' : 'not_found', candidates, nextOffset: candidates.length === args.limit ? args.offset + args.limit : null });
     } });
@@ -180,11 +181,11 @@ export function addContextTools(tools: McpTool[], { db, policy }: ToolDeps): voi
         if (args.mode === 'overview') query.andWhere('path', args.repository);
         else if (args.mode === 'path') query.andWhere('path', prefix);
         else {
-          query.andWhereRaw("path LIKE ? ESCAPE '\\'", [`${prefix.replace(/[\\%_]/g, '\\$&')}/%`]);
-          if (args.mode === 'tree') query.whereRaw("path NOT LIKE ? ESCAPE '\\'", [`${prefix.replace(/[\\%_]/g, '\\$&')}/%/%`]);
+          query.andWhereRaw("path LIKE ? ESCAPE '\\'", [`${escapeLikePattern(prefix)}/%`]);
+          if (args.mode === 'tree') query.whereRaw("path NOT LIKE ? ESCAPE '\\'", [`${escapeLikePattern(prefix)}/%/%`]);
           if (args.mode === 'search') {
             if (!args.query) throw new McpError('MISSING_INPUT', 'A search query is required.');
-            query.andWhereRaw("summary LIKE ? ESCAPE '\\'", [`%${args.query.replace(/[\\%_]/g, '\\$&')}%`]);
+            query.andWhereRaw("summary LIKE ? ESCAPE '\\'", [`%${escapeLikePattern(args.query)}%`]);
           }
         }
         return query.select('path', 'summary').orderBy('path').offset(args.offset).limit(args.limit);

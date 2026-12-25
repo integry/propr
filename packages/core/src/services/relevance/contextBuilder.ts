@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { db } from '../../db/connection.js';
 import { MODEL_LIMITS, TIKTOKEN_TO_CLAUDE_RATIO } from '../../config/modelLimits.js';
 import logger from '../../utils/logger.js';
@@ -229,7 +230,7 @@ export async function buildSummaryContext(options: ContextBuildOptions = {}): Pr
     const repoPrefix = `${repoName}/`;
     // Filter to only this repo and strip the prefix from paths
     const rawFiles = await db('file_summaries')
-      .where('path', 'like', `${repoName}/%`)
+      .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(repoName)}/%`, '\\'])
       .select('path', 'summary', 'commit_hash') as FileSummaryRow[];
     fileSummaries = rawFiles.map(f => ({
       ...f,
@@ -237,7 +238,7 @@ export async function buildSummaryContext(options: ContextBuildOptions = {}): Pr
     }));
 
     const rawDirs = await db('directory_summaries')
-      .where('path', 'like', `${repoName}/%`)
+      .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(repoName)}/%`, '\\'])
       .select('path', 'summary', 'hash') as DirectorySummaryRow[];
     dirSummaries = rawDirs.map(d => ({
       ...d,
