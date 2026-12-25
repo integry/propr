@@ -37,7 +37,9 @@ const routes = createConfigRoutes({ redisClient });
 async function post(handler: (req: Request, res: Response) => Promise<void>, body: Record<string, unknown>) {
     const response = {
         statusCode: 200,
+        headers: {} as Record<string, string>,
         body: {} as Record<string, unknown>,
+        setHeader(name: string, value: string) { this.headers[name.toLowerCase()] = value; return this; },
         status(code: number) { this.statusCode = code; return this; },
         json(value: Record<string, unknown>) { this.body = value; },
     };
@@ -120,6 +122,28 @@ test('repository writes check the persisted revision and preserve persisted opti
     const [persisted] = await core.loadMonitoredReposStrict();
     assert.equal(persisted.alias, 'Renamed');
     assert.equal(persisted.prTitleStatus, false);
+});
+
+test('repository writes return the persisted revision so the next save stays current', async () => {
+    const first = { id: 'one', name: 'acme/one', enabled: true };
+    await core.saveMonitoredRepos([first]);
+    const saved = await post(routes.postRepos, {
+        repos_to_monitor: [first, { id: 'two', name: 'acme/two', enabled: true, alias: '' }]
+    });
+    assert.equal(saved.statusCode, 200);
+    const persisted = await core.loadMonitoredReposRaw({ fresh: true });
+    const revision = saved.headers['x-propr-config-revision'];
+    assert.equal(typeof revision, 'string');
+    assert.equal(revision, configRevision(persisted));
+
+    const next = await post(routes.postRepos, {
+        repos_to_monitor: [...persisted, { id: 'three', name: 'acme/three', enabled: true }],
+        expectedRevision: revision
+    });
+    assert.equal(next.statusCode, 200, JSON.stringify(next.body));
+    const latest = await core.loadMonitoredReposRaw({ fresh: true });
+    assert.deepEqual(latest.map(repo => repo.name), ['acme/one', 'acme/two', 'acme/three']);
+    assert.equal(next.headers['x-propr-config-revision'], configRevision(latest));
 });
 
 test('settings writes check the normalized persisted whitelist under the lock and merge into the latest settings', async () => {

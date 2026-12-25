@@ -18,6 +18,7 @@ import { IndexingUpdatePayload } from '@propr/shared';
 import { buildUpdatedStatus } from '../utils/indexingStatusHelpers';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
 import { isCommittedConfigWriteError } from '../api/apiClient';
+import { StaleConfigRevisionError } from '../api/configApi';
 import {
   buildRepositoriesForDisplay,
   defaultVisualPreview,
@@ -115,6 +116,11 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   const [_userRepoPrefs, setUserRepoPrefs] = useState<UserRepoPreferences>({});
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const configurationReloadRequiredRef = useRef(false);
+  const repoConfigRevisionRef = useRef<string | null>(null);
+  // Saves are serialized so the next whole-list write uses the revision the previous save returned.
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
+  // Bumped whenever the local list is replaced or found stale, so queued saves based on it are dropped.
+  const saveEpochRef = useRef(0);
   const pendingOptimisticUpdatesRef = useRef<Set<string>>(new Set());
   const terminalSocketUpdatesRef = useRef<Set<string>>(new Set());
   const reposRequestIdRef = useRef(0);
@@ -126,12 +132,15 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
       setError(null);
       const [repoData, prefs] = await Promise.all([
         canManageRepositories
-          ? getRepoConfig() as Promise<{ repos_to_monitor?: unknown[] }>
+          ? getRepoConfig() as Promise<{ repos_to_monitor?: unknown[]; revision?: unknown }>
           : getInstanceCatalog().then(catalog => ({ repos_to_monitor: catalog.repositories })),
         getUserRepoPreferences().catch(() => ({} as UserRepoPreferences))
       ]);
       if (requestId !== reposRequestIdRef.current) return;
       const rawRepos = repoData.repos_to_monitor || [];
+      repoConfigRevisionRef.current = canManageRepositories && 'revision' in repoData && typeof repoData.revision === 'string'
+        ? repoData.revision
+        : null;
       setUserRepoPrefs(prefs);
       const seenKeys = new Set<string>();
       const parsedRepos: Repo[] = rawRepos
@@ -177,6 +186,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
           seenKeys.add(key);
           return true;
         });
+      saveEpochRef.current += 1;
       setRepos(parsedRepos);
       configurationReloadRequiredRef.current = false;
     } catch (err) {
@@ -270,48 +280,75 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     return () => { unsubscribe(); };
   }, [onIndexingUpdate, handleIndexingUpdate]);
 
-  const performAutoSave = useCallback(async (reposToSave: Repo[]) => {
-    if (!canManageRepositories) {
-      setError('Administrator access is required to change repository configuration');
-      return false;
-    }
-    if (configurationReloadRequiredRef.current) {
-      setSaveStatus('error');
-      setError('Reload the current repository configuration before saving again.');
-      return false;
-    }
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    setSaveStatus('saving');
-    setError(null);
-    try {
-      const enabledRepos = reposToSave.filter(r => r.enabled);
-      if (enabledRepos.length === 0 && reposToSave.length > 0) {
-        if (!window.confirm('No repositories are enabled. This will effectively disable ProPR monitoring. Continue?')) {
-          setSaveStatus('idle');
+  const performAutoSave = useCallback((reposToSave: Repo[]): Promise<boolean> => {
+    const epoch = saveEpochRef.current;
+    const save = saveChainRef.current.then(async (): Promise<boolean> => {
+      // A reload or stale conflict replaced the list this change was built from.
+      if (epoch !== saveEpochRef.current) return false;
+      if (!canManageRepositories) {
+        setError('Administrator access is required to change repository configuration');
+        return false;
+      }
+      if (configurationReloadRequiredRef.current) {
+        setSaveStatus('error');
+        setError('Reload the current repository configuration before saving again.');
+        return false;
+      }
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      setSaveStatus('saving');
+      setError(null);
+      try {
+        const enabledRepos = reposToSave.filter(r => r.enabled);
+        if (enabledRepos.length === 0 && reposToSave.length > 0) {
+          if (!window.confirm('No repositories are enabled. This will effectively disable ProPR monitoring. Continue?')) {
+            setSaveStatus('idle');
+            return false;
+          }
+        }
+        const expectedRevision = repoConfigRevisionRef.current;
+        const saved = await updateRepoConfig(reposToSave, expectedRevision ? { expectedRevision } : undefined);
+        if (saved.revision) {
+          repoConfigRevisionRef.current = saved.revision;
+        } else if (expectedRevision) {
+          // A save that did not report its revision cannot guard the next one; re-read both.
+          await loadRepos();
+        }
+        setSaveStatus('saved');
+        saveTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 3000);
+        return true;
+      } catch (err) {
+        if (err instanceof StaleConfigRevisionError) {
+          saveEpochRef.current += 1;
+          setSaveStatus('error');
+          try {
+            await loadRepos();
+            setError('The repository list changed since this page loaded it. The latest list has been loaded; review it and repeat your change.');
+          } catch (refreshError) {
+            configurationReloadRequiredRef.current = true;
+            const refreshMessage = refreshError instanceof Error ? refreshError.message : String(refreshError);
+            setError(`The repository list changed since this page loaded it, and refreshing it failed (${refreshMessage}). Reload this page and repeat your change.`);
+          }
           return false;
         }
-      }
-      await updateRepoConfig(reposToSave);
-      setSaveStatus('saved');
-      saveTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 3000);
-      return true;
-    } catch (err) {
-      let reportedError = err instanceof Error ? err : new Error(String(err));
-      if (isCommittedConfigWriteError(err)) {
-        // The write is durable even though publication/lock finalization failed.
-        // Keep the save pending while replacing optimistic state from the server.
-        try {
-          await loadRepos();
-        } catch (refreshError) {
-          configurationReloadRequiredRef.current = true;
-          const refreshMessage = refreshError instanceof Error ? refreshError.message : String(refreshError);
-          reportedError = new Error(`${err.message} Automatic refresh failed (${refreshMessage}). Reload this page before editing repositories again.`);
+        let reportedError = err instanceof Error ? err : new Error(String(err));
+        if (isCommittedConfigWriteError(err)) {
+          // The write is durable even though publication/lock finalization failed.
+          // Keep the save pending while replacing optimistic state from the server.
+          try {
+            await loadRepos();
+          } catch (refreshError) {
+            configurationReloadRequiredRef.current = true;
+            const refreshMessage = refreshError instanceof Error ? refreshError.message : String(refreshError);
+            reportedError = new Error(`${err.message} Automatic refresh failed (${refreshMessage}). Reload this page before editing repositories again.`);
+          }
         }
+        setSaveStatus('error');
+        setError(reportedError.message || 'Failed to save repository configuration');
+        return false;
       }
-      setSaveStatus('error');
-      setError(reportedError.message || 'Failed to save repository configuration');
-      return false;
-    }
+    });
+    saveChainRef.current = save;
+    return save;
   }, [canManageRepositories, loadRepos]);
 
   const handleStopIndexing = async (repoName: string, baseBranch?: string) => {
