@@ -126,9 +126,9 @@ export async function scoreSemanticRelevance(
     }
 
     // 2. Prepare summary items for chunking
-    const allItems: string[] = [
-      ...dirSummaries.map((d: DirectorySummaryRow) => `DIR ${d.path}/: ${d.summary}`),
-      ...fileSummaries.map((f: FileSummaryRow) => `FILE ${f.path}: ${f.summary}`)
+    const allItems = [
+      ...dirSummaries.map((d: DirectorySummaryRow) => ({ label: `DIR ${d.path}/: `, summary: d.summary })),
+      ...fileSummaries.map((f: FileSummaryRow) => ({ label: `FILE ${f.path}: `, summary: f.summary }))
     ];
 
     // 3. Split into chunks that fit within model's token budget
@@ -137,12 +137,21 @@ export async function scoreSemanticRelevance(
     const maxChunkTokens = getMaxChunkTokens(modelId);
     const maxChunkChars = maxChunkTokens * CHARS_PER_TOKEN_ESTIMATE;
 
-    for (const item of allItems) {
-      if ((currentChunk.length + item.length + 1) > maxChunkChars && currentChunk.length > notice.length) {
+    for (const { label, summary } of allItems) {
+      // The entire provenance notice must fit in every chunk. Reserve space
+      // for the item newline and full path label before truncating a summary.
+      const summaryBudget = maxChunkChars - notice.length - label.length - 1;
+      if (summaryBudget < 0 || (summary.length > summaryBudget && summaryBudget < 2)) continue;
+
+      const excerpt = summary.length <= summaryBudget
+        ? summary
+        : summary.slice(0, summaryBudget - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+      const item = label + excerpt + '\n';
+      if (currentChunk.length + item.length > maxChunkChars && currentChunk.length > notice.length) {
         chunks.push(currentChunk);
         currentChunk = notice;
       }
-      currentChunk += item + '\n';
+      currentChunk += item;
     }
     if (currentChunk.length > notice.length) {
       chunks.push(currentChunk);

@@ -47,7 +47,9 @@ await mock.module('@propr/core', { namedExports: {
   getGitHubInstallationToken: async () => 'unused-fixture-token', ensureRepoCloned: async () => '/unused-fixture-path',
   generateCorrelationId: () => 'fixture', loadSettings: async () => ({}), getEffectiveTokenLimit: () => 10_000,
   estimateLlmDuration: async () => ({ estimatedDurationMs: 1, isHistoricalEstimate: false }), estimateTokens: () => 1,
-  getMessagesForRepository: async () => [], saveMessage: async () => undefined, deleteMessage: async () => undefined,
+  getMessagesForRepository: async () => [], saveMessage: async () => undefined,
+  saveMessagesForRepository: async () => undefined, ChatMessageConflictError: class extends Error {},
+  deleteMessage: async () => undefined,
   clearMessagesForRepository: async () => 0, resolveConfiguredModel: async () => 'fixture-model', parseLlmJson: JSON.parse,
 } });
 const { createRepoChatRoutes } = await import('../packages/api/routes/repoChatRoutes.js');
@@ -185,10 +187,44 @@ test('semantic scoring shares branch selection and labels every fallback chunk',
     delivered.push(prompt);
     return { success: true, response: JSON.stringify({ files: [{ path: 'src/common.ts', score: 0.9 }] }), modelUsed: 'fixture' };
   } };
-  await scoreSemanticRelevance('Ordinary question', { agent: fake as never, repoName: repository, branch: 'missing', modelId: 'fixture' });
+  const fallbackScores = await scoreSemanticRelevance('Ordinary question', { agent: fake as never, repoName: repository, branch: 'missing', modelId: 'fixture' });
+  assert.deepEqual(fallbackScores, [{ path: 'src/common.ts', score: 0.9, reason: 'semantic' }]);
   assert.ok(delivered.length > 1);
   for (const prompt of delivered) {
-    assert.ok(prompt.includes('summaries are from indexed branch "HEAD"'));
-    assert.ok(!prompt.includes('Release ordinary'));
+    const context = prompt.split('CODEBASE SUMMARY:\n')[1].split('\n\nTASK:')[0];
+    assert.ok(context.length <= 180, `summary context is ${context.length} characters`);
+    assert.ok(context.startsWith('Note: summaries are from indexed branch "HEAD"'));
+    assert.ok(!context.includes('Release ordinary'));
+    assert.match(context, /\n(?:DIR|FILE) [^\n]+/);
   }
+  delivered.length = 0;
+  const exactScores = await scoreSemanticRelevance('Ordinary question', { agent: fake as never, repoName: repository, branch: 'release', modelId: 'fixture' });
+  assert.deepEqual(exactScores, fallbackScores);
+  assert.ok(delivered.length > 0);
+  assert.ok(delivered.some(prompt => prompt.includes('Release ordinary file.')));
+  assert.ok(delivered.every(prompt => !prompt.includes('summaries are from indexed branch')));
+});
+
+test('semantic chunks truncate only summary text and skip labels or notices that cannot fit', async () => {
+  const longRepo = 'fixture/context_budget';
+  await file(longRepo, 'HEAD', 'src/long.ts',
+    'An ordinary longer description of how the example component renders a list of items and displays their settings in a small form.');
+  await file(longRepo, 'HEAD', 'components/example-settings-with-a-long-file-name/subcomponents/ordinary-configuration-component.ts', 'An ordinary entry.');
+  const delivered: string[] = [];
+  const fake = { config: { alias: 'fixture', defaultModel: 'fixture' }, analyze: async (prompt: string) => {
+    delivered.push(prompt);
+    return { success: true, response: JSON.stringify({ files: [] }), modelUsed: 'fixture' };
+  } };
+  await scoreSemanticRelevance('Ordinary question', { agent: fake as never, repoName: longRepo, branch: 'missing', modelId: 'fixture' });
+  assert.equal(delivered.length, 1);
+  const context = delivered[0].split('CODEBASE SUMMARY:\n')[1].split('\n\nTASK:')[0];
+  assert.ok(context.length <= 180);
+  assert.match(context, /FILE src\/long.ts: An ordinary .*…\n$/);
+  assert.ok(!context.includes('ordinary-configuration-component.ts'));
+
+  delivered.length = 0;
+  const longBranch = 'feature/ordinary-work-to-improve-the-example-settings-and-configuration-screen-for-the-demo-application';
+  const empty = await scoreSemanticRelevance('Ordinary question', { agent: fake as never, repoName: longRepo, branch: longBranch, modelId: 'fixture' });
+  assert.deepEqual(empty, []);
+  assert.equal(delivered.length, 0);
 });
