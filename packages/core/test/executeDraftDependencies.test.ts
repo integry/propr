@@ -69,11 +69,24 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: { ...eventPu
 await mock.module('../src/config/planIssueDefaults.js', { namedExports: {
   resolvePlanIssueDefaultSelection: async () => ({ agent_alias: 'claude', model_name: 'claude-opus-5-5' }),
 } });
+type RegeneratedPreview = import('../src/services/planning/planningTypes.js').RegenerateContextResult;
+const fixturePreviewData: RegeneratedPreview = {
+  repomixContext: '<files><file path="example.txt">Fixture content</file></files>', autoFilePaths: ['example.txt'],
+  includedFiles: ['example.txt'], repomixTokens: 10, smartSummaryTokens: 0, securityWarnings: [],
+  fileTokenCounts: { 'example.txt': 10 }, fileScores: { 'example.txt': 1 },
+};
+let regeneratePreview = async (): Promise<RegeneratedPreview> => fixturePreviewData;
+await mock.module('../src/services/planning/contextRegeneration.js', { namedExports: { regenerateContext: () => regeneratePreview() } });
+const { generateContextPreview } = await import('../src/services/planning/previewService.js');
 const helpers = await import('../src/services/taskExecutionHelpers.js');
 await mock.module('../src/services/taskExecutionHelpers.js', { namedExports: { ...helpers, generateAndSaveTaskTitle: async () => {} } });
 const { executeDraft } = await import('../src/services/taskExecutionService.js');
 const { createFinalizeHandler, createReviseDraftHandler, createGenerateHandler } = await import('../../api/routes/plannerActionHandlers.js');
 const { createPlannerRoutes } = await import('../../api/routes/plannerRoutes.js');
+const { createPreviewContextHandler } = await import('../../api/routes/plannerHelpers/handlers/contextHandlers.js');
+const { verifyDraftOwnership } = await import('../../api/routes/plannerHelpers/auth.js');
+const { validatePreviewInput } = await import('../../api/routes/plannerHelpers/validation.js');
+const { claimDraftPreparation, releaseDraftPreparation } = await import('../../api/routes/plannerHelpers/operationGuard.js');
 
 after(async () => { await database.destroy(); await realConnection.closeConnection(); });
 
@@ -682,4 +695,173 @@ test('Generate does not extend its previously verified repository scope during p
   const row = await database('task_drafts').where({ draft_id: draftId }).first();
   assert.equal(row.status, 'review');
   assert.deepEqual(JSON.parse(row.context_config), { contextRepositories: [{ repository: 'acme/new-context' }] });
+});
+
+
+const previewInput = { prompt: 'Ordinary fixture', baseBranch: 'main', generationModel: 'codex:fixture', excludedFiles: ['generated.json'], granularity: 'balanced', contextLevel: 50, compress: false };
+async function previewRouteFixture(onClone: () => Promise<void> = async () => {}, onPreview: () => Promise<void> = async () => {}) {
+  await database('system_configs').insert({ key: 'settings', value: JSON.stringify({ planner_context_model: 'codex:fixture', planner_generation_model: 'codex:fixture' }) }).onConflict('key').merge();
+  let runs = 0;
+  let clones = 0;
+  const handler = createPreviewContextHandler({
+    db: database, verifyOwnership: (id, user, fields) => verifyDraftOwnership(database, id, user, fields), validateInput: validatePreviewInput,
+    resolveMetadataToken: async () => 'fixture-token', verifyRepositoryAccess: async () => {}, resolveRepoAuthToken: async () => 'fixture-token',
+    cloneRepository: async () => { clones++; await onClone(); return '/tmp/uncreated-preview-fixture'; },
+    generatePreview: async () => { runs++; await onPreview(); return { stats: { totalTokens: 10, fileCount: 1 } } as never; },
+  });
+  return { handler, runs: () => runs, clones: () => clones };
+}
+
+/** A background preview releases its process-local preparation only after its result/failure handler completes. */
+async function previewIdle(draftId: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (claimDraftPreparation(draftId, 'context-preview')) { releaseDraftPreparation(draftId, 'context-preview'); return; }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail('Preview did not settle');
+}
+
+test('Preview cannot erase the sole stopped deferred publication evidence', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000025';
+  await insertDraft(draftId, [task('Unknown remote outcome', { id: 'unknown' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ initial_prompt: 'Fixture brief', context_config: JSON.stringify({
+    onPrerequisitesLanded: 'generate_and_start', deferredGeneration: { runId: 'stopped-fixture', step: 'stopped', failedStep: 'publish',
+      publicationStopped: true, reason: 'GitHub response lost before local receipt' },
+  }) });
+  const row = await database('task_drafts').where({ draft_id: draftId }).first();
+  const before = attemptedTitles.length;
+  const fixture = await previewRouteFixture();
+  const refused = await invoke(fixture.handler, draftId, 'user-1', previewInput);
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, 'PUBLICATION_BUSY');
+  assert.equal(fixture.clones(), 0);
+  assert.equal(fixture.runs(), 0);
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), row);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(attemptedTitles.length, before);
+});
+
+test('Preview preparing from an older Review snapshot cannot discard a concurrent uncertain publication', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000026';
+  const title = 'Preview preparation concurrent lost response';
+  await insertDraft(draftId, [task(title, { id: 'concurrent' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ initial_prompt: 'Fixture brief', context_config: '{"baseBranch":"main"}' });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = await previewRouteFixture(async () => { entered.resolve(); await release.promise; });
+  const pending = invoke(fixture.handler, draftId, 'user-1', previewInput);
+  const before = attemptedTitles.length;
+  const remoteBefore = nextIssue;
+  let uncertain;
+  try {
+    await Promise.race([entered.promise, pending.then(() => assert.fail('Preview must wait in clone'))]);
+    lostResponseTitle = title;
+    try { uncertain = await publishThroughRest(draftId); } finally { lostResponseTitle = undefined; }
+    assert.equal(nextIssue, remoteBefore + 1);
+    assert.equal(JSON.parse(uncertain.context_config).executionFailures[0].creationRejected, false);
+  } finally { release.resolve(); }
+  const refused = await pending;
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, 'PUBLICATION_BUSY');
+  assert.equal(fixture.runs(), 0);
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), uncertain);
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status: 'review', plan_json: [task(title, { id: 'concurrent' })] })).status, 409);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(attemptedTitles.length, before + 1);
+});
+
+const corePreviewOptions = (draftId: string) => ({ draftId, userId: 'user-1', prompt: 'Fixture context request', baseBranch: 'main',
+  granularity: 'balanced' as const, worktreePath: '/tmp/uncreated-preview-fixture', previewRequestId: 'fixture-preview-result' });
+
+test('actual core Preview late successful result cannot replace concurrent lost-response evidence or settings', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000027';
+  const title = 'Preview result concurrent lost response';
+  await insertDraft(draftId, [task(title, { id: 'concurrent' })], 'review');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  regeneratePreview = async () => { entered.resolve(); await release.promise; return fixturePreviewData; };
+  const pending = generateContextPreview(corePreviewOptions(draftId));
+  // Attach before releasing the held preview; its rejection is expected.
+  const outcome = pending.then(value => ({ value }), error => ({ error }));
+  const remoteBefore = nextIssue;
+  let uncertain;
+  try {
+    await Promise.race([entered.promise, outcome.then(() => assert.fail('Core preview must wait at synthetic regeneration'))]);
+    assert.equal((await invoke(planner.updateExecutionSettings, draftId, 'user-1', { maxPlanCostUsd: 25, autoMerge: true })).status, 200);
+    lostResponseTitle = title;
+    try { uncertain = await publishThroughRest(draftId); } finally { lostResponseTitle = undefined; }
+    assert.equal(nextIssue, remoteBefore + 1);
+  } finally { release.resolve(); regeneratePreview = async () => fixturePreviewData; }
+  const rejected = await outcome;
+  assert.ok('error' in rejected);
+  assert.equal(rejected.error.code, 'PUBLICATION_BUSY');
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), uncertain);
+  assert.equal(JSON.parse(uncertain.context_config).maxPlanCostUsd, 25);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(nextIssue, remoteBefore + 1);
+});
+
+test('Preview late failure after concurrent publication does not overwrite its evidence or re-open the draft', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000028';
+  const title = 'Preview failure concurrent lost response';
+  await insertDraft(draftId, [task(title, { id: 'concurrent' })], 'review');
+  const release = Promise.withResolvers<void>();
+  const fixture = await previewRouteFixture(async () => {}, async () => { await release.promise; throw new Error('Fixture preview failed late'); });
+  assert.equal((await invoke(fixture.handler, draftId, 'user-1', previewInput)).status, 202);
+  const remoteBefore = nextIssue;
+  let uncertain;
+  try {
+    assert.equal((await invoke(planner.updateExecutionSettings, draftId, 'user-1', { maxPlanCostUsd: 25 })).status, 200);
+    lostResponseTitle = title;
+    try { uncertain = await publishThroughRest(draftId); } finally { lostResponseTitle = undefined; }
+    assert.equal(nextIssue, remoteBefore + 1);
+  } finally { release.resolve(); await previewIdle(draftId); }
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), uncertain);
+  assert.equal(JSON.parse(uncertain.context_config).maxPlanCostUsd, 25);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(nextIssue, remoteBefore + 1);
+});
+
+test('unpublished Preview configuration and actual result retain unrelated settings and reuse the expected cache', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000029';
+  await insertDraft(draftId, [task('Editable', { id: 'editable' })], 'review');
+  const fixture = await previewRouteFixture(async () => {
+    assert.equal((await invoke(planner.updateExecutionSettings, draftId, 'user-1', { maxPlanCostUsd: 25, autoMerge: true })).status, 200);
+  });
+  assert.equal((await invoke(fixture.handler, draftId, 'user-1', previewInput)).status, 202);
+  await previewIdle(draftId);
+  const prepared = JSON.parse((await database('task_drafts').where({ draft_id: draftId }).first()).context_config);
+  assert.equal(prepared.maxPlanCostUsd, 25);
+  assert.equal(prepared.generationModel, 'codex:fixture');
+  let regenerations = 0;
+  regeneratePreview = async () => { regenerations++; return fixturePreviewData; };
+  try {
+    const first = await generateContextPreview(corePreviewOptions(draftId));
+    assert.equal(first.success, true);
+    const saved = JSON.parse((await database('task_drafts').where({ draft_id: draftId }).first()).context_config);
+    assert.equal(saved.maxPlanCostUsd, 25);
+    assert.equal(saved.autoMerge, true);
+    assert.equal(saved.generationModel, 'codex:fixture');
+    assert.equal(saved.lastPreviewRequestId, 'fixture-preview-result');
+    assert.ok(saved.contextCache.contentHash);
+    const second = await generateContextPreview({ ...corePreviewOptions(draftId), previewRequestId: 'fixture-preview-repeat' });
+    assert.equal(second.success, true);
+    assert.equal(regenerations, 1, 'cached preview is reused');
+  } finally { regeneratePreview = async () => fixturePreviewData; }
+});
+
+test('unpublished Preview failure stores its request error without erasing fresh unrelated settings', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000030';
+  await insertDraft(draftId, [task('Editable', { id: 'editable' })], 'review');
+  const fixture = await previewRouteFixture(async () => {}, async () => {
+    assert.equal((await invoke(planner.updateExecutionSettings, draftId, 'user-1', { maxPlanCostUsd: 31 })).status, 200);
+    throw new Error('Fixture preview failed');
+  });
+  const accepted = await invoke(fixture.handler, draftId, 'user-1', previewInput);
+  assert.equal(accepted.status, 202);
+  await previewIdle(draftId);
+  const config = JSON.parse((await database('task_drafts').where({ draft_id: draftId }).first()).context_config);
+  assert.equal(config.lastPreviewRequestId, accepted.body.previewRequestId);
+  assert.equal(config.lastPreviewError, 'Fixture preview failed');
+  assert.equal(config.maxPlanCostUsd, 31);
 });

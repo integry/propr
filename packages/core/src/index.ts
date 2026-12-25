@@ -305,6 +305,7 @@ export { generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, 
 export type { GeneratePlanOptions, RefinePlanOptions, RefinePlanResult, RefinePlanEstimation, GenerateContextPreviewOptions, PreviewResult, PreviewStats, SmartFileSelection, TaskDraftConfig, Granularity } from './services/taskPlanningService.js';
 export type { IncompleteRefinedTask, NormalizedRefinedPlan, RefinementOutputDetails, RefinementOutputFailureReason } from './services/taskPlanningService.js';
 export { parseExistingContextConfig } from './services/planning/previewUtils.js';
+export { lockEditableContextPreviewDraft } from './services/planning/previewPersistence.js';
 export { pauseDraft, resumeDraft, isDraftPaused, getDraftPauseState } from './services/taskPlanning/draftPauseResume.js';
 export type { PauseResumeResult } from './services/taskPlanning/draftPauseResume.js';
 export { estimateLlmDuration, estimateUsagePercent } from './utils/llmEstimation.js';
