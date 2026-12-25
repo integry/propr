@@ -36,7 +36,12 @@ interface ArchiveLimits { maxInflatedBytes: number; maxEntries: number; maxPaths
 function field(buffer: Buffer): string {
     const end = buffer.indexOf(0);
     if (end >= 0) requireArchive(buffer.subarray(end).every(byte => byte === 0));
-    return new TextDecoder('utf-8', { fatal: true }).decode(end < 0 ? buffer : buffer.subarray(0, end));
+    // USTAR fields are literal byte strings, not BOM-marked text documents.
+    // Preserve a leading BOM rather than silently aliasing a different path,
+    // and decline BOM-containing fields instead of passing ambiguous names.
+    const literal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(end < 0 ? buffer : buffer.subarray(0, end));
+    requireArchive(!literal.includes('\uFEFF'));
+    return literal;
 }
 
 /** Only traditional unsigned, bounded octal fields; no GNU base-256 numeric forms. */

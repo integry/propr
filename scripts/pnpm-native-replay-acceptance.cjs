@@ -18,7 +18,10 @@ const sentinel = path.join(scratch, 'lifecycle-script-ran');
 const field = (buffer) => {
   const end = buffer.indexOf(0);
   if (end >= 0) assert.ok(buffer.subarray(end).every(byte => byte === 0));
-  return new TextDecoder('utf-8', { fatal: true }).decode(end < 0 ? buffer : buffer.subarray(0, end));
+  // Same literal USTAR field policy as the production non-extracting inspector.
+  const literal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(end < 0 ? buffer : buffer.subarray(0, end));
+  assert.ok(!literal.includes('\uFEFF'));
+  return literal;
 };
 const octal = (buffer) => {
   const text = buffer.toString('ascii').replace(/[\x00 ]+$/, '').replace(/^ +/, '');

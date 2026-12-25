@@ -872,7 +872,7 @@ test('unsupported package/platform/build metadata fails closed before replay pla
     assert.equal(JSON.stringify(plan).includes('not forwarded'), false);
 });
 
-function rawTarEntry(name: string, value: string | Buffer, options: { type?: string; link?: string; mode?: number; paddedByte?: number } = {}): Buffer {
+function rawTarEntry(name: string, value: string | Buffer, options: { type?: string; link?: string; prefix?: string; mode?: number; paddedByte?: number } = {}): Buffer {
     const body = Buffer.from(value);
     const header = Buffer.alloc(512);
     header.write(name, 0, 100);
@@ -886,6 +886,7 @@ function rawTarEntry(name: string, value: string | Buffer, options: { type?: str
     if (options.link) header.write(options.link, 157, 100);
     header.write('ustar\0', 257);
     header.write('00', 263);
+    if (options.prefix) header.write(options.prefix, 345, 155);
     header.write([...header].reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148);
     return Buffer.concat([header, body, Buffer.alloc((512 - body.length % 512) % 512, options.paddedByte ?? 0)]);
 }
@@ -958,6 +959,22 @@ test('strict replay tar framing, checksum, padding, gzip output cap and exact pa
     }
     const heavy = await replayArchiveFixture(t, rawArchive(packageA, rawTarEntry('package/big', Buffer.alloc(256 * 1024))));
     assert.equal(await preparePublicPnpmReplay(heavy.directory, heavy.plan, heavy.artifact, { maxInflatedBytes: 32 * 1024 }), null);
+});
+
+test('USTAR literal name, prefix and link fields cannot conceal BOMs or alias the canonical manifest', async t => {
+    const manifest = '{"name":"a","version":"1.2.3"}';
+    const split = await replayArchiveFixture(t, rawArchive(rawTarEntry('package.json', manifest, { prefix: 'package' })));
+    assert.ok(await preparePublicPnpmReplay(split.directory, split.plan, split.artifact), 'ordinary split USTAR path is valid');
+    for (const entry of [
+        rawTarEntry('\uFEFFpackage/package.json', manifest),
+        rawTarEntry('package.json', manifest, { prefix: '\uFEFFpackage' }),
+        rawTarEntry('\uFEFFpackage.json', manifest, { prefix: 'package' }),
+        rawTarEntry('package/package.json', manifest, { link: '\uFEFF' }),
+    ]) {
+        const fixture = await replayArchiveFixture(t, rawArchive(entry));
+        assert.equal(await preparePublicPnpmReplay(fixture.directory, fixture.plan, fixture.artifact), null);
+        assert.deepEqual(await fs.readdir(fixture.directory), [PUBLIC_PNPM_SEED_FILENAME]);
+    }
 });
 
 test('safe package directories and regular descendants are inspected but never extracted', async t => {
