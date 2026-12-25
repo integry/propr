@@ -678,11 +678,13 @@ for (const mode of ['mounted', 'unavailable', 'late-mounted']) {
         await liveDockerTask();
         const docker = path.join(bin, 'docker');
         const count = path.join(root, `docker-count-${serial}`);
+        const id = 'a'.repeat(64), lateId = 'b'.repeat(64);
+        const firstId = mode === 'late-mounted' ? id : lateId;
         await fs.writeFile(docker, `#!/bin/sh
 if [ "$1" = ps ]; then
-  ${mode === 'unavailable' ? 'exit 1' : 'echo container'}
+  ${mode === 'unavailable' ? 'exit 1' : `if [ -f '${count}' ]; then echo '${lateId}'; else echo '${firstId}'; fi`}
 else
-  ${mode === 'late-mounted' ? `if [ -f '${count}' ]; then echo 'null\tnull\t[{"Source":"${path.dirname(worktree)}"}]'; else touch '${count}'; echo 'null\tnull\t[]'; fi` : `echo 'null\tnull\t[{"Source":"${path.dirname(worktree)}"}]'`}
+  ${mode === 'late-mounted' ? `if [ -f '${count}' ]; then echo '${lateId}\tnull\tnull\t[{"Source":"${path.dirname(worktree)}"}]'; else touch '${count}'; echo '${id}\tnull\tnull\t[]'; fi` : `echo '${lateId}\tnull\tnull\t[{"Source":"${path.dirname(worktree)}"}]'`}
 fi
 `, { mode: 0o755 });
         try {
@@ -735,9 +737,14 @@ for (const cleanup of [true, false]) {
             [['npm', 'run', 'daemon'], { 'com.docker.compose.service': 'daemon' }],
             [['npm', 'run', 'worker'], { 'com.docker.compose.service': 'worker' }],
             [['node', 'dist/src/indexing_worker.js'], { 'propr.service': 'indexing-worker' }],
-        ].map(([command, labels]) => [command, labels, [{ Source: root }]].map(value => JSON.stringify(value)).join('\t')).join('\n');
+        ].map(([command, labels], index) => [(index + 1).toString(16).padStart(64, '0'), ...[command, labels, [{ Source: root }]].map(value => JSON.stringify(value))].join('\t')).join('\n');
+        const ids = rows.split('\n').map(row => row.split('\t')[0]).join('\n');
         await fs.writeFile(docker, `#!/bin/sh
-if [ "$1" = ps ]; then echo services; else
+if [ "$1" = ps ]; then
+cat <<'IDS'
+${ids}
+IDS
+else
 cat <<'MOUNTS'
 ${rows}
 MOUNTS
@@ -807,13 +814,16 @@ for (const cleanup of [true, false]) {
         worktree = moved;
         const docker = path.join(bin, 'docker');
         const counter = path.join(root, `late-ancestor-${serial}`);
-        const serviceRow = [['npm', 'run', 'worker'], { 'com.docker.compose.service': 'worker' }, [{ Source: root }]]
-            .map(value => JSON.stringify(value)).join('\t');
-        const taskRow = [['node', 'agent.js'], null, [{ Source: root }]].map(value => JSON.stringify(value)).join('\t');
+        const serviceId = 'a'.repeat(64), taskId = 'b'.repeat(64);
+        const serviceRow = [serviceId, ...[['npm', 'run', 'worker'], { 'com.docker.compose.service': 'worker' }, [{ Source: root }]]
+            .map(value => JSON.stringify(value))].join('\t');
+        const taskRow = [taskId, ...[['node', 'agent.js'], null, [{ Source: root }]].map(value => JSON.stringify(value))].join('\t');
         await fs.writeFile(docker, `#!/bin/sh
-if [ "$1" = ps ]; then echo containers; else
-  count=0
-  if [ -f '${counter}' ]; then read count < '${counter}'; fi
+count=0
+if [ -f '${counter}' ]; then read count < '${counter}'; fi
+if [ "$1" = ps ]; then
+  if [ "$count" -ge ${cleanup ? 1 : 2} ]; then echo '${taskId}'; else echo '${serviceId}'; fi
+else
   count=$((count + 1))
   echo "$count" > '${counter}'
   if [ "$count" -gt ${cleanup ? 1 : 2} ]; then

@@ -293,14 +293,17 @@ export function mountUsesWorktree(mount: WorktreeMount, worktreePath: string, ro
     const sources = [mount.source, ...(mount.mappedSource ? [mount.mappedSource] : [])];
     return sources.some(source => {
         if (mount.service && containsPath(source, root)) return false;
-        if (mount.agentWorkspace && path.resolve(source, 'worktrees') === path.resolve(root)) {
+        if (mount.agentWorkspace && mount.agentMountPaths && path.resolve(source, 'worktrees') === path.resolve(root)) {
             try {
                 const workspace = resolveRepositoryWorktreePath(root, ...mount.agentWorkspace);
                 // A symlinked/missing or differently mapped workspace cannot
                 // prove which checkout the running container actually owns.
                 const expected = path.resolve(realpathSync(root), ...mount.agentWorkspace);
-                if (realpathSync(workspace) === expected && statSync(expected).isDirectory()) {
-                    return pathsOverlap(workspace, worktreePath);
+                if (realpathSync(workspace) === expected && statSync(expected).isDirectory()
+                    && mount.agentMountPaths.every(proof => realpathSync(proof.local) === proof.canonical)) {
+                    const candidate = realpathSync(worktreePath);
+                    return pathsOverlap(workspace, worktreePath) || mount.agentMountPaths
+                        .some(proof => !proof.sharedRoot && pathsOverlap(proof.canonical, candidate));
                 }
             } catch { /* Invalid proof: retain the ordinary overlap check. */ }
         }

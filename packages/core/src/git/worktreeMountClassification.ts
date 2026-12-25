@@ -5,6 +5,8 @@ import { resolveRepositoryWorktreePath } from './repositoryPaths.js';
 
 const GIT_STORAGE_TARGET = '/tmp/git-processor';
 
+interface AgentMountPathProof { local: string; canonical: string; sharedRoot: boolean }
+
 export type WorktreeMount = string | {
     source: string;
     service: boolean;
@@ -12,6 +14,8 @@ export type WorktreeMount = string | {
     mappedSource?: string;
     /** Present only on the exact shared read-only Git bind of a recognized run. */
     agentWorkspace?: [owner: string, repository: string, directory: string];
+    /** Local path resolutions used in that proof, checked again at removal. */
+    agentMountPaths?: AgentMountPathProof[];
 };
 
 interface DockerMount {
@@ -96,14 +100,24 @@ function projectedSource(mount: DockerMount, roots: DockerMount[], localRoot: st
 
 /**
  * The shared root used to protect even another bind whose source was an
- * alias of a checkout. Do not remove that fallback if an additional host
- * mount is not accounted for by the root projection or a resolvable path.
+ * alias of a checkout. Account for each additional host source. When the
+ * Docker host root needed projection, an unrelated path coincidentally
+ * existing in the worker is not evidence that the host bind is accounted for.
  */
-function accountedFor(mount: DockerMount, roots: DockerMount[], localRoot: string): boolean {
-    if (mount.Type === 'tmpfs' && mount.Source === '') return true;
-    if ((mount.Type !== 'bind' && mount.Type !== 'volume') || !absoluteSource(mount.Source)) return false;
-    if (projectedSource(mount, roots, localRoot)) return true;
-    try { realpathSync(mount.Source); return true; } catch { return false; }
+function mountPathProofs(mounts: DockerMount[], shared: DockerMount, localRoot: string): AgentMountPathProof[] | undefined {
+    const proofs: AgentMountPathProof[] = [];
+    const sameNamespace = absoluteSource(shared.Source) === path.posix.resolve(localRoot);
+    for (const mount of mounts) {
+        if (mount.Type === 'tmpfs' && mount.Source === '') continue;
+        if ((mount.Type !== 'bind' && mount.Type !== 'volume') || !absoluteSource(mount.Source)) return undefined;
+        const projected = projectedSource(mount, [shared], localRoot);
+        if (!projected && !sameNamespace) return undefined;
+        const local = projected ?? mount.Source;
+        try {
+            proofs.push({ local, canonical: realpathSync(local), sharedRoot: mount === shared });
+        } catch { return undefined; }
+    }
+    return proofs;
 }
 
 /** The default worker and the normal custom layout share the Git storage's
@@ -119,14 +133,15 @@ export function classifyDockerWorktreeMounts(command: unknown, labels: Record<st
     const roots = mounts.filter(mount => mount.Destination === GIT_STORAGE_TARGET);
     const localRoot = localStorageRoot();
     const shared = !service && roots.length === 1 && identifiedAgent(labels, command) ? roots[0] : undefined;
-    const workspace = shared && mounts.every(mount => accountedFor(mount, roots, localRoot)) ? ownWorkspace(shared, mounts) : undefined;
+    const workspace = shared ? ownWorkspace(shared, mounts) : undefined;
+    const proofs = shared && workspace ? mountPathProofs(mounts, shared, localRoot) : undefined;
     return mounts.map(mount => {
         if (typeof mount.Source !== 'string') throw new Error('Invalid Docker mount source');
         // Keep the original host source even when there is a projection.
         const mappedSource = service ? undefined : projectedSource(mount, roots, localRoot);
         return { source: mount.Source, service,
             ...(mappedSource && mappedSource !== mount.Source ? { mappedSource } : {}),
-            ...(mount === shared && workspace ? { agentWorkspace: workspace } : {}),
+            ...(mount === shared && workspace && proofs ? { agentWorkspace: workspace, agentMountPaths: proofs } : {}),
         };
     });
 }

@@ -67,12 +67,15 @@ async function finishedTask() {
 }
 const registered = async () => (await git.raw(['worktree', 'list', '--porcelain'])).includes(worktree);
 
+const fixtureContainerId = 'a'.repeat(64);
+const nextContainerId = 'b'.repeat(64);
+const foreignContainerId = 'c'.repeat(64);
 const fixtureAgentLabels = { 'propr.task.id': 'fixture-agent-task', 'propr.task.attempt-generation': 'a'.repeat(64) };
 const bindMount = (Source: string, Destination: string, readOnly: boolean) => ({
     Type: 'bind', Source, Destination, RW: !readOnly, Mode: readOnly ? 'ro' : 'rw', Propagation: 'rprivate',
 });
-const mountRow = (mounts: unknown[], labels: unknown = fixtureAgentLabels) => [['agent'], labels, mounts]
-    .map(value => JSON.stringify(value)).join('\t');
+const mountRow = (mounts: unknown[], labels: unknown = fixtureAgentLabels, id = fixtureContainerId) => [id, ...[['agent'], labels, mounts]
+    .map(value => JSON.stringify(value))].join('\t');
 
 async function sharedGitMountFixture(realActiveCheckout = true) {
     await finishedTask();
@@ -103,8 +106,15 @@ ${emit(laterRow)}
 else
 ${emit(row)}
 fi` : emit(row);
+    const firstId = row.split('\t')[0];
+    const nextId = laterRow?.split('\t')[0];
+    const listed = laterRow ? `count=0
+if [ -f '${counter}' ]; then read count < '${counter}'; fi
+if [ "$count" -ge ${threshold} ]; then echo '${nextId}'; else echo '${firstId}'; fi` : `echo '${firstId}'`;
     await fs.writeFile(docker, `#!/bin/sh
-if [ "$1" = ps ]; then echo fixture-container; else
+if [ "$1" = ps ]; then
+${listed}
+else
 ${inspect}
 fi
 `, { mode: 0o755 });
@@ -119,8 +129,11 @@ for (const cleanup of [true, false]) {
             process.env.GIT_WORKTREES_BASE_PATH = base;
             const hostStorage = hostAlias ? path.join('/fixture-host-mount', storage) : storage;
             const hostActive = path.join(hostStorage, path.relative(storage, active));
+            const extraLocal = path.join(root, `ordinary-extra-${serial}`);
+            await fs.writeFile(extraLocal, 'ordinary fixture');
             const restoreDocker = await writeDockerMountFixture(mountRow([
                 bindMount(hostStorage, '/tmp/git-processor', true),
+                ...(!hostAlias ? [bindMount(extraLocal, '/extra', true)] : []),
                 bindMount(hostActive, '/home/node/workspace', false),
                 bindMount(path.join(hostActive, '.git'), '/home/node/workspace/.git', true),
             ]));
@@ -152,6 +165,8 @@ test('shared Git mount exemption rejects ambiguous identity, mount shape, paths 
     const workspace = bindMount(active, '/home/node/workspace', false);
     const alias = path.join('/fixture-host-mount', storage);
     const aliasWorkspace = bindMount(path.join(alias, path.relative(storage, active)), '/home/node/workspace', false);
+    const existingUnmapped = path.join(root, `unmapped-existing-${serial}`);
+    await fs.writeFile(existingUnmapped, 'ordinary worker-local fixture');
     const { runningContainerMountSources } = await import('../packages/core/src/git/worktreeMounts.js');
     const { mountUsesWorktree } = await import('../packages/core/src/git/worktreeReclaim.js');
     const cases: Array<[string, unknown[], unknown?]> = [
@@ -161,6 +176,7 @@ test('shared Git mount exemption rejects ambiguous identity, mount shape, paths 
         ['unrelated destination', [bindMount(storage, '/data', true), workspace]],
         ['read-write', [bindMount(storage, '/tmp/git-processor', false), workspace]],
         ['read-write host alias', [bindMount(alias, '/tmp/git-processor', false), aliasWorkspace]],
+        ['mapped root with coincidentally existing unprojectable host bind', [bindMount(alias, '/tmp/git-processor', true), aliasWorkspace, bindMount(existingUnmapped, '/extra', true)]],
         ['unknown mode', [{ ...shared, RW: undefined }, workspace]],
         ['unknown type', [{ ...shared, Type: 'volume' }, workspace]],
         ['missing workspace', [shared]],
@@ -210,9 +226,9 @@ for (const cleanup of [true, false]) {
         const previousBase = process.env.GIT_WORKTREES_BASE_PATH;
         process.env.GIT_WORKTREES_BASE_PATH = base;
         const shared = bindMount(storage, '/tmp/git-processor', true);
-        const row = (workspace: string) => mountRow([shared, bindMount(workspace, '/home/node/workspace', false)]);
-        // The second liveness pass sees the candidate actively bound.
-        const restore = await writeDockerMountFixture(row(active), row(worktree), cleanup ? 1 : 2);
+        const row = (workspace: string, id: string) => mountRow([shared, bindMount(workspace, '/home/node/workspace', false)], fixtureAgentLabels, id);
+        // The second liveness pass sees a distinct new container binding the candidate.
+        const restore = await writeDockerMountFixture(row(active, fixtureContainerId), row(worktree, nextContainerId), cleanup ? 1 : 2);
         try {
             const { worktreeMountSources } = await import('../packages/core/src/git/worktreeMounts.js');
             if (cleanup) await cleanupWorktree(repo, worktree, 'task');
@@ -226,26 +242,60 @@ for (const cleanup of [true, false]) {
 
 
 
-test('shared mount inspection tolerates a definite stopped container but not incomplete or mixed failures', async () => {
+test('Docker mount inspection requires an exact immutable inventory of rows or explicit disappearances', async () => {
     const { storage, base, active } = await sharedGitMountFixture();
     const previousBase = process.env.GIT_WORKTREES_BASE_PATH;
     process.env.GIT_WORKTREES_BASE_PATH = base;
     const { runningContainerMountSources } = await import('../packages/core/src/git/worktreeMounts.js');
     const { mountUsesWorktree } = await import('../packages/core/src/git/worktreeReclaim.js');
     const row = mountRow([bindMount(storage, '/tmp/git-processor', true), bindMount(active, '/home/node/workspace', false)]);
-    const inspect = (response: { exitCode: number; stdout: string; stderr: string }) =>
-        runningContainerMountSources(async (_command, args) => args[0] === 'ps'
-            ? { exitCode: 0, stdout: 'running-fixture\nstopped-fixture\n', stderr: '' } : response);
+    const stopped = `Error: No such object: ${nextContainerId}`;
+    const inspect = (response: { exitCode: number | null; stdout: string; stderr: string }, listed = `${fixtureContainerId}\n${nextContainerId}\n`) =>
+        runningContainerMountSources(async (_command, args) => {
+            if (args[0] === 'ps') {
+                assert.deepEqual(args, ['ps', '-q', '--no-trunc']);
+                return { exitCode: 0, stdout: listed, stderr: '' };
+            }
+            assert.deepEqual(args, ['inspect', '--format', '{{.Id}}\t{{json .Config.Cmd}}\t{{json .Config.Labels}}\t{{json .Mounts}}', ...listed.trim().split('\n')]);
+            return response;
+        });
     try {
-        const mounts = await inspect({ exitCode: 1, stdout: row, stderr: 'Error: No such object: stopped-fixture' });
+        const mounts = await inspect({ exitCode: 1, stdout: row, stderr: stopped });
         assert.ok(mounts.some(mount => mountUsesWorktree(mount, active, base)));
         assert.ok(!mounts.some(mount => mountUsesWorktree(mount, worktree, base)));
-        await assert.rejects(inspect({ exitCode: 1, stdout: row, stderr: 'Error: No such object: stopped-fixture\npermission denied' }), /docker inspect failed/);
+        assert.equal((await inspect({ exitCode: 0, stdout: `${row}\n${mountRow([], null, nextContainerId)}`, stderr: '' })).length, mounts.length);
+        await assert.rejects(inspect({ exitCode: 1, stdout: row, stderr: `${stopped}\npermission denied` }), /docker inspect failed/);
         await assert.rejects(inspect({ exitCode: 0, stdout: row, stderr: '' }), /incomplete mount information/);
-        await assert.rejects(runningContainerMountSources(async (_command, args) => args[0] === 'ps'
-            ? { exitCode: 0, stdout: 'running-fixture', stderr: '' }
-            : { exitCode: null, stdout: '', stderr: 'Error: No such object: running-fixture' }), /docker inspect failed/);
+        await assert.rejects(inspect({ exitCode: 0, stdout: `${row}\n${row}`, stderr: '' }), /unexpected or duplicate container ID/);
+        await assert.rejects(inspect({ exitCode: 0, stdout: `${row}\n${mountRow([], null, foreignContainerId)}`, stderr: '' }), /unexpected or duplicate container ID/);
+        await assert.rejects(inspect({ exitCode: 0, stdout: `${row}\n${mountRow([], null, nextContainerId)}\n${mountRow([], null, foreignContainerId)}`, stderr: '' }), /unexpected or duplicate container ID/);
+        await assert.rejects(inspect({ exitCode: 1, stdout: row, stderr: `Error response from daemon: No such container: ${foreignContainerId}` }), /unexpected or duplicate container ID/);
+        await assert.rejects(inspect({ exitCode: 1, stdout: row, stderr: `${stopped}\n${stopped}` }), /unexpected or duplicate container ID/);
+        await assert.rejects(inspect({ exitCode: 1, stdout: row, stderr: `Error: No such object: ${fixtureContainerId}` }), /unexpected or duplicate container ID/);
+        await assert.rejects(inspect({ exitCode: null, stdout: '', stderr: stopped }), /docker inspect failed/);
+        await assert.rejects(inspect({ exitCode: 0, stdout: 'malformed', stderr: '' }), /Invalid Docker inspection row/);
+        await assert.rejects(inspect({ exitCode: 0, stdout: row, stderr: '' }, `${fixtureContainerId}\n${fixtureContainerId}\n`), /invalid or duplicate container IDs/);
+        await assert.rejects(inspect({ exitCode: 0, stdout: row, stderr: '' }, 'short-fixture-id\n'), /invalid or duplicate container IDs/);
     } finally { process.env.GIT_WORKTREES_BASE_PATH = previousBase; }
+});
+
+test('shared root exemption revalidates every local mount path before applying its proof', async () => {
+    const { storage, base, active } = await sharedGitMountFixture();
+    const previousBase = process.env.GIT_WORKTREES_BASE_PATH;
+    process.env.GIT_WORKTREES_BASE_PATH = base;
+    const extra = path.join(root, `disappearing-local-source-${serial}`);
+    await fs.writeFile(extra, 'ordinary fixture');
+    const restore = await writeDockerMountFixture(mountRow([
+        bindMount(storage, '/tmp/git-processor', true), bindMount(active, '/home/node/workspace', false), bindMount(extra, '/extra', true),
+    ]));
+    try {
+        const { runningContainerMountSources } = await import('../packages/core/src/git/worktreeMounts.js');
+        const { mountUsesWorktree } = await import('../packages/core/src/git/worktreeReclaim.js');
+        const snapshot = await runningContainerMountSources();
+        assert.ok(!snapshot.some(mount => mountUsesWorktree(mount, worktree, base)));
+        await fs.unlink(extra);
+        assert.ok(snapshot.some(mount => mountUsesWorktree(mount, worktree, base)), 'resolution failure after inspection retains the broad root');
+    } finally { process.env.GIT_WORKTREES_BASE_PATH = previousBase; await restore(); }
 });
 
 test('shared read-only agent Git mount cannot override durable references or dirty Git state', async () => {
