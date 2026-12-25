@@ -115,10 +115,20 @@ async function stageCommitFiles(git: SimpleGit, options: CommitOptions): Promise
     const before = await git.status(['--renames']);
     const selected = selectedCheckpointPaths(before.files, include, exclude);
     await assertRenameSourcesAbsent(git, before.files, selected);
-    // The worker owns the index. Clear it before staging the declared scope so
-    // unrelated parallel work cannot leak into this commit.
-    await git.raw(['reset', 'HEAD', '--', '.']);
-    if (selected.length > 0) await git.raw(['add', '--', ...selected.map(file => `:(literal)${file}`)]);
+    // The worker owns the index. Clear unrelated entries before staging the
+    // declared scope. Keep both endpoints of a selected indexed rename: if its
+    // destination is ignored, resetting it would turn a tracked path into an
+    // untracked/ignored one and a later add could stage only the deletion.
+    const selectedPaths = new Set(selected);
+    const indexedRenames = before.files.filter(file => file.index === 'R' && selectedPaths.has(file.path));
+    const retained = indexedRenames.flatMap(checkpointPaths).map(file => `:(exclude,literal)${file}`);
+    await git.raw(['reset', 'HEAD', '--', '.', ...retained]);
+    // The retained source is already removed from the index. Re-add the
+    // tracked destination to pick up any worktree edits without forcing an
+    // ignored file into the commit or accidentally staging a recreated source.
+    const alreadyRemoved = new Set(indexedRenames.map(file => file.from));
+    const stage = selected.filter(file => !alreadyRemoved.has(file));
+    if (stage.length > 0) await git.raw(['add', '--', ...stage.map(file => `:(literal)${file}`)]);
 }
 
 export interface CommitResult {

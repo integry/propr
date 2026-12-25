@@ -204,3 +204,34 @@ for (const staged of [false, true]) {
     assert.equal((await git.status()).isClean(), true);
   });
 }
+
+test('scoped indexed rename into an ignored destination remains tracked, including worktree edits', async () => {
+  const { repository, git } = await renameFixture();
+  await writeFile(path.join(repository, '.git/info/exclude'), 'new.ts\nprivate.tmp\n');
+  await writeFile(path.join(repository, 'private.tmp'), 'unrelated ignored fixture\n');
+  await writeFile(path.join(repository, 'new.ts'), 'export const original = "rename fixture";\nexport const extra = true;\n');
+  assert.equal((await git.raw(['check-ignore', '--no-index', 'new.ts'])).trim(), 'new.ts');
+  const result = await commitChanges(repository, 'checkpoint ignored move', null, { include: ['new.ts'] });
+  assert.ok(result);
+  assert.deepEqual(await headPaths(git), ['README.md', 'new.ts', 'notes.md']);
+  assert.equal(await git.raw(['show', 'HEAD:new.ts']), 'export const original = "rename fixture";\nexport const extra = true;\n');
+  assert.equal(await git.raw(['show', 'HEAD:notes.md']), 'before\n');
+  assert.deepEqual((await git.status()).files.map(file => [file.path, file.index, file.working_dir]), [['notes.md', ' ', 'M']]);
+  assert.equal(await git.raw(['diff', '--cached', '--name-only']), '');
+  assert.equal(await readFile(path.join(repository, 'private.tmp'), 'utf8'), 'unrelated ignored fixture\n');
+});
+
+test('a rejected unrelated add cannot leave an ignored rename half-staged or force the other file', async () => {
+  const { repository, git } = await renameFixture();
+  await writeFile(path.join(repository, '.git/info/exclude'), 'new.ts\nseparate.tmp\n');
+  await writeFile(path.join(repository, 'separate.tmp'), 'ordinary ignored fixture\n');
+  await git.raw(['add', '--force', '--', 'separate.tmp']);
+  const head = await git.revparse(['HEAD']);
+  await assert.rejects(commitChanges(repository, 'checkpoint mixed selection', null, { include: ['new.ts', 'separate.tmp'] }), /ignored/);
+  assert.equal(await git.revparse(['HEAD']), head);
+  const status = await git.status(['--renames']);
+  assert.deepEqual(status.renamed, [{ from: 'old.ts', to: 'new.ts' }]);
+  assert.deepEqual(status.files.filter(file => file.index !== ' ' && file.index !== '?').map(file => file.path), ['new.ts']);
+  assert.deepEqual(await headPaths(git), ['README.md', 'notes.md', 'old.ts']);
+  assert.equal(await readFile(path.join(repository, 'separate.tmp'), 'utf8'), 'ordinary ignored fixture\n');
+});
