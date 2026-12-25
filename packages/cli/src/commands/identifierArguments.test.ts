@@ -177,12 +177,14 @@ test("a valid opaque ID stays intact, and omitted task inspection/list IDs still
   assert.equal(JSON.parse(inspect.stdout).kind, "task-list");
 });
 
-
 test("explicit deploy, tunnel and runner identity options reject blanks during option parsing only", () => {
   // Deliberately never invoke these commands' actions, including for the valid
   // and omitted cases: no deploy, tunnel, local runner or service is started.
+  const fly = () => createDeployCommand().commands.find(command => command.name() === "fly")!;
   const cases: Array<readonly [() => Command, string, string, string[]]> = [
-    ...["machine", "installation", "instance-id"].map(flag => [() => createDeployCommand().commands.find(command => command.name() === "fly")!, flag, flag.replace(/-([a-z])/g, (_, char) => char.toUpperCase()), ["--app", "fixture-app"]] as const),
+    [fly, "machine", "machine", ["--app", "fixture-app"]],
+    [fly, "installation", "installation", ["--app", "fixture-app"]],
+    [fly, "instance-id", "instanceId", ["--app", "fixture-app"]],
     [createTunnelCommand, "instance-id", "instanceId", ["setup"]],
     [() => createRunnerCommand().commands.find(command => command.name() === "run")!, "instance", "instance", []],
   ];
