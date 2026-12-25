@@ -103,7 +103,7 @@ test('missing explicit branch on populated remote fails with no destination and 
   assert.equal(await clone(name, 'main'), local(name));
   assert.equal(await git(local(name), 'rev-parse', 'HEAD'), revision);
   // An existing ordinary file with the requested name is not a branch.
-  await assert.rejects(clone(name, 'notes'), /invalid reference|pathspec/i);
+  await assert.rejects(clone(name, 'notes'), /couldn't find remote ref|invalid reference|pathspec/i);
   assert.equal(await git(local(name), 'rev-parse', 'HEAD'), revision);
 });
 
@@ -162,7 +162,7 @@ test('remote gains ordinary history between empty probe and clone: no seed or wr
   finally { beforeClone = undefined; }
   assert.equal(await git(remote(name), 'show-ref'), `${fixture.revision} refs/heads/main`);
   assert.equal(await git(local(name), 'rev-parse', 'HEAD'), fixture.revision);
-  await assert.rejects(clone(name, 'missing'), /invalid reference|pathspec/i);
+  await assert.rejects(clone(name, 'missing'), /couldn't find remote ref|invalid reference|pathspec/i);
   assert.equal(await clone(name, 'main'), local(name));
   assert.equal(await git(local(name), 'rev-parse', 'HEAD'), fixture.revision);
 });
@@ -179,4 +179,84 @@ test('requested nondefault branch appearing after empty probe is fetched exactly
   assert.equal(await git(local(name), 'symbolic-ref', '--short', 'HEAD'), 'trunk');
   assert.equal(await git(local(name), 'rev-parse', 'HEAD'), fixture.revision);
   assert.equal(await git(local(name), 'rev-parse', 'origin/trunk'), fixture.revision);
+});
+
+
+test('same-named tag cannot satisfy an explicit branch request', async () => {
+  const name = 'same-named-tag';
+  await initRemote(name);
+  const fixture = await writer(name);
+  await git(fixture.directory, 'tag', 'trunk');
+  await git(fixture.directory, 'push', `file://${remote(name)}`, 'refs/tags/trunk');
+  await assert.rejects(clone(name, 'trunk'), /branch trunk not found/i);
+  await assertAbsent(local(name));
+  assert.equal(await git(remote(name), 'show-ref'), `${fixture.revision} refs/tags/trunk`);
+});
+
+test('concurrent ordinary empty destination creation wins exclusive mkdir and is retained', async t => {
+  const name = 'concurrent-destination';
+  await populated(name);
+  const mkdir = fs.mkdir.bind(fs);
+  let competingIdentity: Awaited<ReturnType<typeof fs.lstat>> | undefined;
+  t.mock.method(fs, 'mkdir', async (...args: Parameters<typeof fs.mkdir>) => {
+    if (args[0] === local(name) && !competingIdentity) {
+      await mkdir(local(name));
+      competingIdentity = await fs.lstat(local(name));
+    }
+    return mkdir(...args);
+  });
+  await assert.rejects(clone(name, 'main'), /uncertain ownership/);
+  assert.ok(competingIdentity);
+  const retained = await fs.lstat(local(name));
+  assert.equal(retained.ino, competingIdentity.ino);
+  assert.equal(retained.dev, competingIdentity.dev);
+  assert.deepEqual(await fs.readdir(local(name)), []);
+});
+
+test('failed clone retains new content and a replacement destination instead of deleting either', async () => {
+  const contentName = 'failed-with-content';
+  await populated(contentName);
+  beforeClone = async () => { await fs.writeFile(path.join(local(contentName), 'notes'), 'ordinary fixture content'); };
+  try { await assert.rejects(clone(contentName, 'main'), /not an empty directory/i); }
+  finally { beforeClone = undefined; }
+  assert.equal(await fs.readFile(path.join(local(contentName), 'notes'), 'utf8'), 'ordinary fixture content');
+
+  const replacedName = 'failed-replaced';
+  await populated(replacedName);
+  const moved = `${local(replacedName)}-moved`;
+  let replacement: Awaited<ReturnType<typeof fs.lstat>> | undefined;
+  beforeClone = async () => {
+    await fs.rename(local(replacedName), moved);
+    await fs.mkdir(local(replacedName));
+    replacement = await fs.lstat(local(replacedName));
+    throw new Error('ordinary simulated clone-command failure');
+  };
+  try { await assert.rejects(clone(replacedName, 'main'), /ordinary simulated clone-command failure/); }
+  finally { beforeClone = undefined; }
+  assert.ok(replacement);
+  assert.equal((await fs.lstat(local(replacedName))).ino, replacement.ino);
+  assert.deepEqual(await fs.readdir(local(replacedName)), []);
+  assert.ok((await fs.lstat(moved)).isDirectory());
+});
+
+test('failed clone in a shared-writable parent is retained rather than cleaned up', { skip: process.platform !== 'linux' }, async () => {
+  const name = 'shared-writable-parent';
+  const parent = path.dirname(local(name));
+  const mode = (await fs.lstat(parent)).mode & 0o777;
+  await fs.chmod(parent, mode | 0o020);
+  try {
+    await assert.rejects(clone(name));
+    assert.deepEqual(await fs.readdir(local(name)), []);
+  } finally { await fs.chmod(parent, mode); }
+});
+
+test('matching remote head and tag still check out the real branch', async () => {
+  const name = 'branch-and-tag';
+  await initRemote(name);
+  const fixture = await writer(name);
+  await git(fixture.directory, 'tag', 'trunk');
+  await git(fixture.directory, 'push', `file://${remote(name)}`, 'HEAD:refs/heads/trunk', 'refs/tags/trunk');
+  assert.equal(await clone(name, 'trunk'), local(name));
+  assert.equal(await git(local(name), 'symbolic-ref', 'HEAD'), 'refs/heads/trunk');
+  assert.equal(await git(local(name), 'rev-parse', 'HEAD'), fixture.revision);
 });

@@ -1,6 +1,7 @@
 import { ensureCommitHistory, fetchWithObjectRecovery, GIT_SHALLOW_CLONE_DEPTH, RepositoryRepairRequiredError } from './objectRecovery.js';
 import { RepositoryPreparationBusyError, withRepositoryPreparation } from './repositoryPreparation.js';
-import { assertRealDirectory, repositoryStorageLifecycle } from '../storage/lifecycle.js';
+import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
+import { assertCloneDestinationAbsent, reserveCloneDestination } from './cloneDestination.js';
 import { registerRepositoryCache } from '../storage/registry.js';
 import { SimpleGit } from 'simple-git';
 import fs from 'fs-extra';
@@ -24,7 +25,7 @@ import {
 import { configureGitRemoteAuthentication, configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, redactAuthenticatedGitUrl } from './repoBranching.js';
 import { commitChanges } from './commitOperations.js';
 import { detectDefaultBranch, getRepoConfigKey, listRepositoryBranchConfigurations } from './branchConfig.js';
-import { ensureSeedCommitIfEmpty, remoteHasAnyRefs } from './seedCommit.js';
+import { ensureSeedCommitIfEmpty, listRemoteRefs } from './seedCommit.js';
 import { fetchLatestChanges, FetchLatestChangesOptions, FetchLatestChangesResult } from './fetchOperations.js';
 import { createHooklessGit } from './hooklessGit.js';
 export { cleanupClosedPullRequestBranch } from './closedPullRequestBranch.js';
@@ -161,7 +162,8 @@ async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }
     if (!wasEmpty) {
         if (!effectiveBranch) targetBranch = await detectDefaultBranch(git, owner, repoName);
         try {
-            await git.checkout([targetBranch, '--']);
+            if (effectiveBranch) await checkoutRequestedBranch(git, effectiveBranch);
+            else await git.checkout([targetBranch, '--']);
             logger.info({ repo: `${owner}/${repoName}`, branch: targetBranch, isBaseBranch: !!baseBranch }, 'Checked out target branch');
         } catch (checkoutError) {
             if (effectiveBranch) throw checkoutError;
@@ -171,50 +173,43 @@ async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }
     logger.info({ repo: `${owner}/${repoName}`, path: localRepoPath, wasEmpty }, 'Repository updated successfully');
 }
 
-async function assertCloneDestinationAbsent(localRepoPath: string): Promise<void> {
-    try {
-        await fs.lstat(localRepoPath);
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-        throw error;
-    }
-    throw new Error('Existing repository directory has uncertain ownership; retained for recovery');
-}
-
 async function cloneNewRepo({ localRepoPath, opts }: UpdateExistingRepoParams): Promise<void> {
     const { repoUrl, owner, repoName, authToken, baseBranch } = opts;
     logger.info({ repo: `${owner}/${repoName}`, path: localRepoPath }, 'Cloning repository...');
 
     await assertCloneDestinationAbsent(localRepoPath);
-    // Let Git create and clean up its own destination on clone failure. Never
-    // remove or reuse a pre-existing directory, even if it looks empty.
-    const parent = path.dirname(localRepoPath);
-    await fs.ensureDir(parent);
-    await assertRealDirectory(parent);
+    await fs.ensureDir(path.dirname(localRepoPath));
 
     const cloneOptions: string[] = [];
     if (GIT_SHALLOW_CLONE_DEPTH) cloneOptions.push(`--depth=${GIT_SHALLOW_CLONE_DEPTH}`);
     const effectiveBranch = baseBranch && baseBranch !== 'HEAD' ? baseBranch : undefined;
     // --branch cannot work on a genuinely empty remote. A failed remote probe
     // is not evidence of emptiness, and tags count as existing refs as well.
-    const requestedBranchOmitted = Boolean(effectiveBranch && !await remoteHasAnyRefs(repoUrl, authToken));
-    if (effectiveBranch && !requestedBranchOmitted) cloneOptions.push(`--branch=${effectiveBranch}`);
+    if (effectiveBranch) {
+        const refs = await listRemoteRefs(repoUrl, authToken);
+        if (refs.size) {
+            if (!refs.has(`refs/heads/${effectiveBranch}`)) throw new Error(`Remote branch ${effectiveBranch} not found in upstream origin`);
+            cloneOptions.push(`--branch=${effectiveBranch}`);
+        }
+    }
 
     const cloneGit = createHooklessGit();
     configureGitAuthentication(cloneGit, authToken);
-    await assertCloneDestinationAbsent(localRepoPath);
+    // The exclusive mkdir is the ownership decision, not an earlier lstat.
+    const cleanupFailedClone = await reserveCloneDestination(localRepoPath);
     try {
         await cloneGit.clone(repoUrl, localRepoPath, cloneOptions);
     } catch (error) {
+        await cleanupFailedClone();
         throw new Error(redactAuthenticatedGitUrl((error as Error).message));
     }
 
     const repoGit: SimpleGit = createHooklessGit(localRepoPath);
     configureGitAuthentication(repoGit, authToken);
-    await withRepositoryPreparation(repoGit, () => finishNewRepoClone(repoGit, { localRepoPath, opts }, requestedBranchOmitted));
+    await withRepositoryPreparation(repoGit, () => finishNewRepoClone(repoGit, { localRepoPath, opts }));
 }
 
-async function fetchBranchAfterEmptyProbe(git: SimpleGit, branch: string): Promise<void> {
+async function fetchRequestedBranch(git: SimpleGit, branch: string): Promise<void> {
     const source = `refs/heads/${branch}`;
     await git.raw(['check-ref-format', source]);
     const refspec = `+${source}:refs/remotes/origin/${branch}`;
@@ -227,7 +222,25 @@ async function fetchBranchAfterEmptyProbe(git: SimpleGit, branch: string): Promi
     }
 }
 
-async function finishNewRepoClone(repoGit: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams, requestedBranchOmitted: boolean): Promise<void> {
+async function refExists(git: SimpleGit, ref: string): Promise<boolean> {
+    const hash = (await git.raw(['show-ref', '--verify', '--hash', ref]).catch(() => '')).trim();
+    return /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(hash);
+}
+
+async function checkoutRequestedBranch(git: SimpleGit, branch: string): Promise<void> {
+    const localRef = `refs/heads/${branch}`;
+    const remoteRef = `refs/remotes/origin/${branch}`;
+    if (branch.startsWith('-')) throw new Error('Invalid requested branch name');
+    await git.raw(['check-ref-format', localRef]);
+    // A shallow clone may not yet track the requested branch. Fetch the exact
+    // remote head, never a same-named tag or an arbitrary local ref.
+    if (!await refExists(git, remoteRef)) await fetchRequestedBranch(git, branch);
+    if (!await refExists(git, localRef)) await git.checkout(['-b', branch, '--track', remoteRef]);
+    else await git.checkout([branch, '--']);
+    if ((await git.raw(['symbolic-ref', 'HEAD'])).trim() !== localRef) throw new Error(`Could not check out requested branch ${branch}`);
+}
+
+async function finishNewRepoClone(repoGit: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams): Promise<void> {
     const { repoUrl, owner, repoName, authToken, baseBranch } = opts;
     await configureGcWorktreePrune(repoGit);
     const effectiveBranch = baseBranch && baseBranch !== 'HEAD' ? baseBranch : undefined;
@@ -237,9 +250,6 @@ async function finishNewRepoClone(repoGit: SimpleGit, { localRepoPath, opts }: U
     const wasEmpty = await ensureSeedCommitIfEmpty(repoGit, { localRepoPath, owner, repoName, defaultBranch: targetBranch, authToken, repoUrl });
 
     if (!wasEmpty) {
-        // A non-default requested branch may have appeared after the empty
-        // probe. A default (especially shallow) clone need not have fetched it.
-        if (requestedBranchOmitted && effectiveBranch) await fetchBranchAfterEmptyProbe(repoGit, effectiveBranch);
         try {
             await repoGit.raw(['remote', 'set-head', 'origin', '--auto']);
         } catch {
@@ -247,7 +257,8 @@ async function finishNewRepoClone(repoGit: SimpleGit, { localRepoPath, opts }: U
         }
         if (!effectiveBranch) targetBranch = await detectDefaultBranch(repoGit, owner, repoName);
         try {
-            await repoGit.checkout([targetBranch, '--']);
+            if (effectiveBranch) await checkoutRequestedBranch(repoGit, effectiveBranch);
+            else await repoGit.checkout([targetBranch, '--']);
             logger.info({ repo: `${owner}/${repoName}`, branch: targetBranch, isBaseBranch: !!effectiveBranch }, 'Checked out target branch after clone');
         } catch (checkoutError) {
             // An empty-remote probe may have raced an initial push. Do not

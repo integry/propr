@@ -60,20 +60,27 @@ async function localRepoHasCommits(git: SimpleGit): Promise<boolean> {
     return revList.trim().length > 0;
 }
 
-/**
- * Return true when the remote already has any ref (branch or tag). Seeding only
- * makes sense for a genuinely brand-new empty remote, so a non-empty result
- * must abort seeding. Errors are propagated rather than swallowed.
- */
-export async function remoteHasAnyRefs(repoUrl: string, authToken: string): Promise<boolean> {
+/** List all advertised refs with the existing authenticated Git transport. */
+export async function listRemoteRefs(repoUrl: string, authToken: string): Promise<Set<string>> {
     const git = createHooklessGit();
     configureGitAuthentication(git, authToken);
     try {
-        const lsRemote = await git.raw(['ls-remote', repoUrl]);
-        return lsRemote.trim().length > 0;
+        const output = (await git.raw(['ls-remote', repoUrl])).trim();
+        const refs = new Set<string>();
+        if (output) for (const line of output.split('\n')) {
+            const match = /^[0-9a-f]{40}(?:[0-9a-f]{24})?\t([^\s]+)$/.exec(line);
+            if (!match) throw new Error('Invalid remote reference listing');
+            refs.add(match[1]);
+        }
+        return refs;
     } catch (error) {
         throw new Error(redactAuthenticatedGitUrl((error as Error).message));
     }
+}
+
+/** A successful listing with no refs is required before seeding. Tags count too. */
+async function remoteHasAnyRefs(repoUrl: string, authToken: string): Promise<boolean> {
+    return (await listRemoteRefs(repoUrl, authToken)).size > 0;
 }
 
 /**
