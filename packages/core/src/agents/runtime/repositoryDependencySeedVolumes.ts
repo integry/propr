@@ -66,8 +66,9 @@ const exec = promisify(execFile);
 // container identity. Even an inspect on the pinned local socket cannot prove
 // a missing container-like hostname was on that daemon. Never reclaim a
 // recorded holder here, and never query the ambient Docker context. An
-// uncertain abandoned holder requires operator recovery; the existing gate's
-// ownerless-directory grace rule still applies.
+// uncertain abandoned holder requires operator recovery. Strict empty-only
+// gate reclamation also refuses malformed/unreadable present records; only a
+// genuinely empty, aged directory can be removed atomically.
 const seedClaimOwnerProbe: ClaimOwnerProbe = {
     hostname: () => '',
     pidExists: () => true,
@@ -134,7 +135,7 @@ export class RepositoryDependencySeedVolumes {
         this.instance = sha256(instanceId);
         this.root = path.join(options.controlRoot ?? storageControlRoot(), 'repository-dependency-seeds', this.instance);
         this.records = path.join(this.root, 'records');
-        this.lifecycle = new StorageLifecycle(path.join(this.root, 'lifecycle'), seedClaimOwnerProbe);
+        this.lifecycle = new StorageLifecycle(path.join(this.root, 'lifecycle'), seedClaimOwnerProbe, { strictEmptyGateReclaim: true });
         this.now = options.now ?? Date.now;
     }
 

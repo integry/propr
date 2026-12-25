@@ -370,3 +370,22 @@ test('existing symlinked gate is rejected before the storage lifecycle can inspe
     assert.deepEqual(await fs.readdir(outside), []);
     assert.equal(f.calls.length, before);
 });
+
+for (const malformed of [false, true]) {
+    test(`old ${malformed ? 'nonempty malformed' : 'genuinely empty'} seed gate has conservative grace behavior`, async t => {
+        const f = await fixture(t);
+        const manager = f.manager();
+        assert.equal(await manager.prepare(scope, async () => artifact), true);
+        f.advance(days(8));
+        const gate = path.join(path.dirname(f.records), 'lifecycle', 'gate');
+        await fs.mkdir(gate, { mode: 0o700 });
+        const record = path.join(gate, 'owner-truncated');
+        if (malformed) await fs.writeFile(record, '{"token":', { mode: 0o600 });
+        const old = new Date(Date.now() - 20 * 60_000);
+        await fs.utimes(gate, old, old);
+        assert.equal(await manager.cleanupExpired(), malformed ? 0 : 1);
+        assert.equal(f.volumes.size, malformed ? 1 : 0);
+        if (malformed) assert.equal(await fs.readFile(record, 'utf8'), '{"token":');
+        else await assert.rejects(fs.stat(gate), { code: 'ENOENT' });
+    });
+}
