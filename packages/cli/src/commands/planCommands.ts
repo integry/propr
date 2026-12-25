@@ -647,11 +647,13 @@ Examples:
   // plan finalize
   plan
     .command("finalize <draft-id>")
-    .description("Start publishing GitHub issues from a plan in the background")
+    .description("Finalize a plan by creating GitHub issues from its items")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
 Argument:
   draft-id    The unique identifier of the plan to finalize
+
+Publication runs in the background; a successful exit means the request was accepted.
 
 Examples:
   $ propr plan finalize abc123-def456
