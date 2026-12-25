@@ -54,3 +54,14 @@ test('agentFailureLine bounds one line and never returns the rest of the output'
     assert.equal(line, `${long.slice(0, AGENT_FAILURE_LINE_MAX_CHARS)}…`);
     assert.ok(!line.includes('\n'));
 });
+
+
+test('agentFailureLine never splits an emoji at the failure-line cap', () => {
+    const header = 'error: ';
+    const prefix = header + 'x'.repeat(AGENT_FAILURE_LINE_MAX_CHARS - header.length - 1);
+    assert.equal(agentFailureLine(`${prefix}🙂 more\nraw output`), `${prefix}…`);
+    const fittingPair = `${prefix.slice(0, -1)}🙂`;
+    assert.equal(fittingPair.length, AGENT_FAILURE_LINE_MAX_CHARS);
+    assert.equal(agentFailureLine(`${fittingPair} more`), `${fittingPair}…`);
+    assert.equal(agentFailureLine(fittingPair), fittingPair);
+});
